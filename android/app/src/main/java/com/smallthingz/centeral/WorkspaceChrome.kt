@@ -165,7 +165,11 @@ internal class WorkspaceChrome(
         body.addView(bottom, LayoutParams(-1, -2))
         barButtons.values.forEach { bottom.addView(it, LayoutParams(0, dp(48), 1f)) }
         bottom.addView(chooser, LayoutParams(0, dp(64), 1f))
-        settings.setGlyph(requireNotNull(context.getDrawable(MobileTab.Account.icon)), ui.environment.palette.onSurface)
+        val settingsInk = ui.environment.palette.onSurface
+        val settingsGlyph = requireNotNull(context.getDrawable(MobileTab.Account.icon)).mutate()
+        // The action's initial tint cache assumes this tint is already on the drawable.
+        settingsGlyph.setTint(settingsInk)
+        settings.setGlyph(settingsGlyph, settingsInk)
         bindPalette()
         paletteObserver = ui.observePalette(::bindPalette)
     }

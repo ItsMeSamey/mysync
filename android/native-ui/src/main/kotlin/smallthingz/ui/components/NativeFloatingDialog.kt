@@ -178,7 +178,9 @@ class NativeFloatingDialog(
         window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
         window.attributes = window.attributes.apply {
             type = WindowManager.LayoutParams.TYPE_APPLICATION
-            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = anchor.resources.getInteger(smallthingz.ui.R.integer.native_sheet_cutout_mode)
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 setFitInsetsSides(0)
                 setFitInsetsTypes(0)

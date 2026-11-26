@@ -2,7 +2,10 @@ package com.smallthingz.centeral
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.ComponentName
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Looper
@@ -60,6 +63,46 @@ import org.robolectric.util.ReflectionHelpers
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class RecoveryDialogBootstrapTest {
+    @Test
+    @Config(sdk = [28])
+    fun api28LauncherDrawsOnboardingAndDismissesRestoreSheet() = withActivity { controller, owner ->
+        val activity = controller.get()
+        val decor = activity.window.decorView
+        val initialSecure = secureFlag(activity.window.attributes.flags)
+        val opener = "Restore with recovery key"
+
+        fun assertWindowDraws(window: View) {
+            val bitmap = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
+            try {
+                window.draw(Canvas(bitmap))
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                assertTrue("Expected visible content in the window", pixels.any { it != pixels[0] })
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+        awaitFrame(controller, "ordinary launcher showing signed-out onboarding") {
+            decor.isAttachedToWindow && decor.isLaidOut && button(decor, opener)?.isEnabled == true
+        }
+        assertWindowDraws(decor)
+        val shown = openSheet(controller, owner, opener, "Restore account")
+        awaitFrame(controller, "Restore editor visible in its own window") {
+            shown.decor.isAttachedToWindow && shown.decor.isLaidOut &&
+                shown.field().getGlobalVisibleRect(Rect())
+        }
+        assertMaskedAndSecure(activity, shown)
+        assertWindowDraws(shown.decor)
+
+        dismiss(shown, useBack = false)
+        awaitFrame(controller, "Cancel returns to onboarding and releases the secure window") {
+            !shown.dialog.isShowing && !shown.decor.isAttachedToWindow && !onboardingDrafts(activity).restoreOpen &&
+                button(decor, opener)?.isEnabled == true && secureFlag(activity.window.attributes.flags) == initialSecure
+        }
+        assertEquals(0, NoNativeLibrary.restoreCalls.get())
+    }
+
     @Test
     fun unsentRestoreDraftKeepsDraftControlsDuringBootstrap() = withActivity { controller, owner ->
         val activity = controller.get()
@@ -467,7 +510,8 @@ class RecoveryDialogBootstrapTest {
             NoNativeLibrary.restoreCalls.set(0)
             NoNativeLibrary.joinCalls.set(0)
             owners.acquire()
-            val fixture = Robolectric.buildActivity(MainActivity::class.java)
+            val launcherIntent = Intent.makeMainActivity(ComponentName(application, MainActivity::class.java))
+            val fixture = Robolectric.buildActivity(MainActivity::class.java, launcherIntent)
             controller = fixture
             fixture.create()
             created = true

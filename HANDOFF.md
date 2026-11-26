@@ -3,23 +3,35 @@
 ## Active continuation: Kotlin-UI and platform readiness
 
 Production readiness is open. Main and standalone/embedded Sync use the
-Android 9+ (API 28) Kotlin-UI port. Main's published library foundation is
-`cab6038a2542a3c3da56beeeae586791778218ac`. Sync's Android port is published at
-`d1ee11a10876c5fc4c4c0aabdeedd3477063c461`; its Linux notice packager is included.
-This Main revision publishes the application port and subsequent fixes.
+Android 9+ (API 28) Kotlin-UI port. Main's application port is published at
+`61ef642f66cfd1708b39b7f9f2abe628e0cb5ea2`. The Sync companion is now pinned to
+`9a2b62c8b684e98d03de74c5c9d70eb46d54c894`, with header insets, Android 9 dialog
+regressions and runtime-notice integration. This checkpoint adds Main's
+verified Settings, dialog and selection-restoration fixes and notice packaging.
 
-Main9 compiled production and test sources, then completed 169 ordinary cases:
-158 passed, 11 failed, none skipped (exit 1; source unchanged). Remaining
-failures cover recreation fixtures, focus/teardown, accessible button setup,
-and managed-folder/transfer layout checks. The appearance model and Settings
-Back regressions passed; follow-up repairs remain in progress. All 55
-selected Sync cases have passing evidence on identical production code across
-Sync4 and Sync5. Sync Debug and Release APKs assembled and passed package,
-API, ZIP alignment, first-party and Kotlin-UI notice checks. Complete external
-runtime attribution, Main APKs and physical checks remain open. See
-[migration status](docs/kotlin-ui-migration.md). Earlier results below apply
-to their baseline sources. Linux is the only available desktop host; Windows
-native execution and macOS build/runtime remain unverified.
+Main11's broad run completed 174 ordinary Android cases: 170 passed, four failed,
+none skipped. Follow-up Main17 passed all 20 dashboard, 14 Chrome and 10 app
+appearance cases, including reversed rename selection across real Activity
+recreation. Its total was 55/59: three failures used obsolete Android 8 test
+configurations and one remained in transfer-receipt spacing at double text size.
+Main18 passed all eight system-bar cases after targeting Android 9/14/15; its
+managed-folder UI case advanced past the earlier Details focus checks, then
+failed in diagnostic output. All runs recorded actual exits and unchanged
+sources. Transfer-receipt and managed-folder test repairs remain unfinished
+working-tree follow-ups; they are not claimed as passes in this checkpoint.
+Sync6 passed all 57 selected cases in one fresh run, including its Android 9
+folder dialog and standalone header insets.
+
+The preliminary Main Debug APK launched on the physical phone. Its Settings
+Light preview, dirty-Back warning, Undo and clean Back passed without persisting
+an appearance change. Final Main and Sync APKs and broader physical checks are
+still pending. The combined Main APK3 build reached release optimization and
+vital lint before a memory-limit termination; it is not a successful release
+build. Runtime notice collection now covers Maven and Rust inputs, with exact
+APK verification still pending. See [migration status](docs/kotlin-ui-migration.md).
+Earlier results below apply to their baseline sources. Linux is the only
+available desktop host; Windows native execution and macOS build/runtime
+remain unverified.
 
 This is a source-only handoff. It preserves the needed source, lockfiles,
 licenses and regression tests. Build outputs, credentials, generated files,

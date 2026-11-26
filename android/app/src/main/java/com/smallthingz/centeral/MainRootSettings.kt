@@ -10,9 +10,11 @@ import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
 import org.json.JSONObject
 import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.components.NativeThemeMode
 import smallthingz.ui.reverb.settings.ReverbThemeSelector
 import smallthingz.ui.text.NativeTypographyRole
+import kotlin.math.roundToInt
 
 internal class MainRootSettings(
     private val ui: CenteralNativeUi,
@@ -61,7 +63,10 @@ internal class MainRootSettings(
 
     val view: View = ui.column(
         heading("Public connection ID"),
-        ui.group(ui.column(publicId, copy)),
+        ui.group(ui.column(publicId, copy).apply {
+            val inset = (NativeScreenSpacing.SECTION_VERTICAL_DP * resources.displayMetrics.density).roundToInt()
+            setPaddingRelative(inset, inset, inset, inset)
+        }),
         heading("Appearance"), themeSelector.view,
         heading("Connection mode"), ui.group(manual, mutual),
         ui.text(

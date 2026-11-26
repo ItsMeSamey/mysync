@@ -4,10 +4,9 @@ import android.os.Bundle
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
 import androidx.activity.ComponentActivity
-import androidx.core.view.OneShotPreDrawListener
-import androidx.core.view.doOnPreDraw
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.smallthingz.centeral.managedsync.AppRemovalReview
@@ -333,7 +332,7 @@ internal class MainRootDashboardDialogs(
         val confirm = ui.button("") {}
         private var displayedConsent: Any? = null
         private var requestedConsent: Any? = null
-        private var renamePreDraw: OneShotPreDrawListener? = null
+        private var cancelRenamePlacement: (() -> Unit)? = null
         private var renameScrollRestore: MainRootDialogScrollRestore? = null
 
         // This route owns the review even if its launching page closes a person-detail sheet.
@@ -383,10 +382,19 @@ internal class MainRootDashboardDialogs(
         }
 
         fun restoreRenameWindow(state: Bundle) {
-            if (renamePreDraw != null) return
+            if (cancelRenamePlacement != null) return
             val editor = checkNotNull(field).editor
-            renamePreDraw = handle.body.doOnPreDraw {
-                if (sheet !== this || pendingRenameWindow !== state || !current()) return@doOnPreDraw
+            val body = handle.body
+            val observer = body.viewTreeObserver
+            // Initial layout can precede window focus. Restore the editor's focus and range
+            // after the dialog owns input, so initial focus dispatch cannot replace them.
+            val onFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+                if (focused) body.invalidate()
+            }
+            val onDraw = ViewTreeObserver.OnPreDrawListener {
+                if (!body.hasWindowFocus()) return@OnPreDrawListener true
+                cancelRenamePlacement?.invoke()
+                if (sheet !== this || pendingRenameWindow !== state || !current()) return@OnPreDrawListener true
                 when (state.getString("focus")) {
                     "editor" -> editor.requestFocus()
                     "cancel" -> cancel.requestFocus()
@@ -396,20 +404,38 @@ internal class MainRootDashboardDialogs(
                 val end = state.getInt("end", -1)
                 if (start >= 0 && end >= 0) {
                     val length = editor.length()
-                    editor.setSelection(start.coerceIn(0, length), end.coerceIn(0, length))
+                    val anchor = start.coerceIn(0, length)
+                    val caret = end.coerceIn(0, length)
+                    editor.setSelection(anchor, caret)
+                    // Creating Android's selection handles can synchronously sort a backward
+                    // range. Once initialized, restore the original anchor and caret once.
+                    if (anchor > caret && editor.selectionStart == caret && editor.selectionEnd == anchor) {
+                        editor.setSelection(anchor, caret)
+                    }
                 }
                 // Focus and caret placement can scroll the form. Restore the reviewed position last.
                 if (state.containsKey("scroll")) {
                     renameScrollRestore = handle.body.restoreMainRootDialogScroll(state.getInt("scroll"))
                 }
                 pendingRenameWindow = null
-                renamePreDraw = null
+                true
             }
+            cancelRenamePlacement = {
+                // On attach Android merges a detached View's observer into the window observer.
+                val tree = if (observer.isAlive) observer else body.viewTreeObserver
+                if (tree.isAlive) {
+                    tree.removeOnWindowFocusChangeListener(onFocus)
+                    tree.removeOnPreDrawListener(onDraw)
+                }
+                cancelRenamePlacement = null
+            }
+            observer.addOnWindowFocusChangeListener(onFocus)
+            observer.addOnPreDrawListener(onDraw)
+            body.invalidate()
         }
 
         fun releaseRenameRestore() {
-            renamePreDraw?.removeListener()
-            renamePreDraw = null
+            cancelRenamePlacement?.invoke()
             renameScrollRestore?.close()
             renameScrollRestore = null
         }

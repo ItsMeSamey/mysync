@@ -21,7 +21,7 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 class SystemBarAppearanceTest {
     @Test
-    @Config(sdk = [27, 34, 35], qualifiers = "notnight")
+    @Config(sdk = [28, 34, 35], qualifiers = "notnight")
     fun darkAppThemeOverridesLightSystemBars() {
         withWindow { activity, controller ->
             assertEquals(
@@ -49,7 +49,7 @@ class SystemBarAppearanceTest {
     }
 
     @Test
-    @Config(sdk = [27, 34, 35], qualifiers = "night")
+    @Config(sdk = [28, 34, 35], qualifiers = "night")
     fun lightAppThemeOverridesDarkSystemBars() {
         withWindow { activity, controller ->
             assertEquals(
@@ -110,21 +110,20 @@ class SystemBarAppearanceTest {
     }
 
     @Test
-    @Config(sdk = [26], qualifiers = "notnight")
-    fun api26RetainsBlackNavigationBarWhileStatusBarFollowsTheAppTheme() {
+    @Config(sdk = [28], qualifiers = "notnight")
+    fun api28RepeatedModeChangesKeepBothSystemBarsFollowingTheAppTheme() {
         withWindow { activity, controller ->
             val window = activity.window
-            assertEquals(Color.BLACK, window.navigationBarColor)
-            assertFalse(controller.isAppearanceLightNavigationBars)
+            assertTrue(controller.isAppearanceLightNavigationBars)
 
-            for (dark in listOf(true, false)) {
+            for (dark in listOf(true, false, true)) {
                 val background = if (dark) Color.rgb(24, 25, 29) else Color.rgb(246, 247, 251)
                 applySystemBarAppearance(window, window.decorView, background, dark)
 
                 assertEquals(background, window.statusBarColor)
                 assertEquals(!dark, controller.isAppearanceLightStatusBars)
-                assertEquals(Color.BLACK, window.navigationBarColor)
-                assertFalse(controller.isAppearanceLightNavigationBars)
+                assertEquals(background, window.navigationBarColor)
+                assertEquals(!dark, controller.isAppearanceLightNavigationBars)
             }
         }
     }

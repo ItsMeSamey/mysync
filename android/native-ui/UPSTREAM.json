@@ -4866,7 +4866,8 @@
     }
   ],
   "local_adaptations": [
-    "build.gradle: use the host settings repositories, align compileSdk to host Android 37.2, and stage original upstream notice/provenance assets."
+    "build.gradle: use the host settings repositories, align compileSdk to host Android 37.2, and stage original upstream notice/provenance assets.",
+    "NativeFloatingDialog uses the library cutout-mode resource for SHORT_EDGES on API 28–29 and ALWAYS on API 30 and higher."
   ],
   "excluded_paths": [
     "docs/qa/** (upstream generated experiment logs and results; not library source)"
@@ -4876,6 +4877,11 @@
       "path": "build.gradle",
       "bytes": 6821,
       "sha256": "56a28266f4378febd98f411f924aefce39443a543b7aa0ab9fc9a4790a63c4b6"
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialog.kt",
+      "bytes": 21719,
+      "sha256": "bea9af0e160efd8b6ebccfe15a223d00c9db8d79cdd4513b4cbd8700d766904e"
     }
   ]
 }

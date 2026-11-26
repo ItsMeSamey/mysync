@@ -1,6 +1,6 @@
 # Kotlin-UI migration
 
-Status: this Main revision publishes the application port; Sync is published.
+Status: Main and Sync use Kotlin-UI; follow-up fixes and qualification continue.
 Full Android checks and all-platform production readiness remain open.
 
 Main and standalone/embedded Sync target Android 9+ (API 28). Main vendors
@@ -16,12 +16,12 @@ scroll position, and that reopening restores the expected route state.
 
 | Area | Evidence at this snapshot and remaining work |
 | --- | --- |
-| Source checkpoints | Main `cab6038` publishes the Kotlin-UI foundation. Sync `d1ee11a` publishes the Android port and includes Linux notice packaging. This revision publishes Main's application port and follow-up fixes. |
+| Source checkpoints | Main `61ef642` publishes the application port. Sync `9a2b62c` adds header insets, Android 9 coverage and runtime notices. This checkpoint publishes Main's verified Settings, dialog and rename-restoration fixes plus runtime-notice packaging. |
 | Library and compilation | Kotlin-UI Debug and Release AAR assembly and exact verification of all 34 library notices passed. Earlier app and embedded Sync sources compiled in the working trees. The inspected production and test runtime graphs contain no Compose components. |
-| Ordinary Android JVM tests | Main9: 158 passed, 11 failed, no skips across 169 fresh results, exit 1 and source unchanged. Production/test compilation passed. Remaining failures cover recreation fixtures, focus/teardown, accessible button setup, and managed-folder/transfer layout. The appearance model and Settings Back regressions passed; repairs continue. Sync: all 55 selected cases have passing evidence on identical production code (36 in Sync4; all 19 native UI cases in Sync5 after a fixture-only correction). The 15 archived Compose cases are inactive and excluded. |
-| Optional physical layout fixture | The source uses native views and tests real layout and focus. Compilation with `-PcenteralPhysicalLayoutFixture=true` and device execution remain pending. |
-| Android APKs | Sync Debug and Release assembly and vital lint passed; both match the app ID, API 28 minimum/API 37 target, ZIP alignment, first-party files and 34 exact Kotlin-UI notices. Sync has no native libraries. Complete external runtime attribution remains open. Main Debug/Release assembly, JNI provenance and 16 KiB alignment remain pending. |
-| Android phones | Install the final candidate and exercise ordinary onboarding, navigation, folder selection/save/reopen, transfer presentation, theme, back, keyboard, large text and rotation. The previous phone results qualify the pre-migration app. |
+| Ordinary Android JVM tests | Main11: 170/174 passed, four failed, no skips. Follow-up Main17: dashboard 20/20, Chrome 14/14 and app appearance 10/10 passed; total 55/59, with three obsolete Android 8 configurations and one receipt-spacing failure. Main18: system bars 8/8 passed on Android 9/14/15; managed-folder Details focus passed before a diagnostic-output failure later in the case. All runs recorded actual exits and unchanged source. Receipt and managed-folder repairs remain unfinished. Sync6: 57/57 passed, including Android 9 and header insets. The 15 archived Compose cases are inactive and excluded. |
+| Optional physical layout fixture | Native-view fixture compilation and physical execution remain pending. A synthetic paused-transfer follow-up is being prepared for double text size, exact references, accessible Resume actions, scrolling and retained keyboard focus, without transfer workers. |
+| Android APKs | Prior Sync Debug/Release assembly and vital lint passed, as did identity, API 28/37, ZIP alignment, first-party files and 34 exact Kotlin-UI notices. Follow-up header, Android 9 and runtime-notice changes require new APKs. Main APK3 reached R8 and vital lint but the daemon was killed at the memory limit; its partial output is not a qualified release. Maven notice staging covered 86 Main runtime artifacts and Rust staging covered 164 build-input packages. Exact final APK attribution, native provenance and alignment remain pending. |
+| Android phones | The migrated Sync Debug screen and Main Debug startup were observed with existing app data preserved. Main's Light preview, dirty-Back warning, Undo and clean Back passed, restoring Auto and the incoming launcher. Phone screenshots identified a Settings glyph tint issue and clipped public-ID card text; fixes are included and require rebuilt-phone verification. Final optimized-release, folder save/reopen, navigation and physical-layout checks remain open. |
 | Linux | Prior x86-64 Main/TUI/Sync builds, five focused regressions and ordinary local workflows still apply to the unchanged desktop code. Sync notice audits passed for both target metadata graphs and all 311 packages in the retained x86-64 build. The actual new distribution ZIP and broader local workflows remain unverified. |
 | Windows and macOS | Earlier Windows cross-build/static checks passed. Windows native execution and macOS build/runtime remain unverified because only Linux desktop hosts are available. |
 

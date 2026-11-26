@@ -32,6 +32,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowChoreographer
 import smallthingz.ui.components.NativeStatusBarProtection
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
@@ -43,6 +44,7 @@ import smallthingz.ui.controls.textSurfaceRange
 class CenteralNativeUiTest {
     @Test
     @Config(qualifiers = "mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun sharedButtonsHaveFullNativeTargetsAndGrowForWrappedLabels() {
         val previousPause = ShadowChoreographer.isPaused()
         val previousDelay = ShadowChoreographer.getFrameDelay()
@@ -79,9 +81,21 @@ class CenteralNativeUiTest {
                 addView(root, FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
             activity.setContentView(host)
-            controller.start().resume().visible()
+            // Robolectric 4.15.1's legacy window session omits ADD_FLAG_APP_VISIBLE by default.
+            val visibilityProperty = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.setProperty(visibilityProperty, "true")
+            try {
+                controller.start().resume().visible()
+            } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityProperty)
+                else System.setProperty(visibilityProperty, previousVisibility)
+            }
             awaitAttachment(root, attached = true)
-            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            for (frame in 0 until 60) {
+                if (root.windowVisibility == View.VISIBLE) break
+                shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            }
+            assertEquals("Mounted Activity window visibility", View.VISIBLE, root.windowVisibility)
 
             // The accessibility delegate clips against the entire visible Activity window.
             val decor = activity.window.decorView
@@ -108,7 +122,14 @@ class CenteralNativeUiTest {
             }
 
             val outlined = buttons[CenteralButtonTier.OUTLINED.ordinal]
-            assertTrue(wrapped.label.height > outlined.label.height)
+            val shortLines = checkNotNull(outlined.label.currentParagraph).lineCount
+            val wrappedLines = checkNotNull(wrapped.label.currentParagraph).lineCount
+            assertEquals("Short action label line count", 1, shortLines)
+            assertTrue("Long action label line count $wrappedLines", wrappedLines > shortLines)
+            assertTrue("Wrapped label height ${wrapped.label.height}, short label ${outlined.label.height}",
+                wrapped.label.height > outlined.label.height)
+            assertTrue("Wrapped action height ${wrapped.height}, short action ${outlined.height}",
+                wrapped.height > outlined.height)
             assertTrue(wrapped.height > minimum)
             assertEquals(wrapped.intrinsicHeight(wrapped.width), wrapped.height)
             val downTime = SystemClock.uptimeMillis()

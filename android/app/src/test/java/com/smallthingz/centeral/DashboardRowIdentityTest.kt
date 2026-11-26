@@ -9,7 +9,12 @@ import smallthingz.ui.components.NativeThemeSelector
 import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbSettingsTopBar
 import smallthingz.ui.reverb.ReverbToolbarActionView
+import android.app.Activity
+import android.app.Application
 import android.app.Dialog
+import android.os.Bundle
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -399,13 +404,37 @@ class DashboardRowIdentityTest {
             assertFalse("An older tab move must not override later keyboard input", focused(tabs().getValue("Send files")))
             restoreSyncWithoutFocusRepair()
             activateSendBeforePlacement()
-            controller.windowFocusChanged(false)
-            awaitFrame(controller, "Send route while original window loses focus") {
-                !toolbarDecor.hasWindowFocus() && tabs().getValue("Send files").isSelected
+            val send = originalTabs.getValue("Send files")
+            val focusObserver = toolbarDecor.viewTreeObserver
+            var sendRegainedFocus = false
+            val recordFocus = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { old, new ->
+                if (old !== send && new === send) sendRegainedFocus = true
             }
-            controller.windowFocusChanged(true)
-            awaitFrame(controller, "Owned window returns without replaying old tab focus") { toolbarDecor.hasWindowFocus() }
-            assertFalse("Window return must not replay an expired tab move", focused(tabs().getValue("Send files")))
+            focusObserver.addOnGlobalFocusChangeListener(recordFocus)
+            try {
+                controller.windowFocusChanged(false)
+                awaitFrame(controller, "Send route while original window loses focus") {
+                    !toolbarDecor.hasWindowFocus() && send.isSelected
+                }
+                // Android can retain the focused child of an inactive window. Give a stale
+                // focus request an observable destination change without sending another input
+                // event, activating a route, or advancing the activity's input epoch.
+                if (send.isFocused) {
+                    val filesRailItem = requireNotNull(filesNavigation())
+                    assertTrue("Files rail item can hold local focus", filesRailItem.requestFocus())
+                    assertSame(filesRailItem, toolbarDecor.findFocus())
+                }
+                assertFalse("Send has relinquished local focus before window return", send.isFocused)
+                controller.windowFocusChanged(true)
+                awaitFrame(controller, "Owned window returns without replaying old tab focus") {
+                    toolbarDecor.hasWindowFocus()
+                }
+                assertEquals(originalTabs, tabs())
+                assertTrue("Send remains selected across window return", send.isSelected)
+                assertFalse("Window return must not replay an expired tab move", sendRegainedFocus || send.isFocused)
+            } finally {
+                focusObserver.removeOnGlobalFocusChangeListener(recordFocus)
+            }
             restoreSyncWithoutFocusRepair()
             assertTrue(NoNativeLibrary.requests.isEmpty())
             assertNull(owner.snapshot().dashboard.operation)
@@ -448,8 +477,19 @@ class DashboardRowIdentityTest {
                 val originalDialog = requireNotNull(removeDialog("Rename device")).first
                 val original = requireNotNull(editor())
                 val draft = "  Conference phone  "
+                val originalDecor = requireNotNull(originalDialog.window).decorView
+                controller.windowFocusChanged(false)
+                val originalRoot = requireNotNull(originalDecor.parent)
+                check(originalRoot.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(originalRoot).callWindowFocusChanged(true)
+                focus(controller, original)
                 original.setText(draft)
                 val save = requireNotNull(button(requireNotNull(removeDialog("Rename device")).second, "Save"))
+                awaitFrame(controller, "focused rename sheet exposes enabled Save") {
+                    val node = save.createAccessibilityNodeInfo()
+                    save.hasWindowFocus() && save.isEnabled && node?.isVisibleToUser == true &&
+                        node.actionList.any { it.id == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK }
+                }
                 click(save)
                 awaitFrame(controller, "scrollable rename rejection") {
                     val nodes = removeDialog("Rename device")?.second.orEmpty()
@@ -470,14 +510,63 @@ class DashboardRowIdentityTest {
                 val submitted = NoNativeLibrary.requests.toList()
                 assertEquals("rename_device", JSONObject(submitted.single()).getString("operation"))
 
-                controller.recreate()
-                assertNotSame(originalActivity, controller.get())
-                awaitFrame(controller, "replacement sheet restores the active rename editor") {
-                    val field = editor() ?: return@awaitFrame false
-                    field !== original && field.isAttachedToWindow && field.rootView.findFocus() === field &&
-                        field.text.toString() == draft && field.selectionStart == 12 && field.selectionEnd == 3 &&
-                        bodyViewport(field).saveScrollPosition() == offset
+                fun recreateRename(retired: EditText, start: Int, end: Int, scroll: Int): EditText {
+                    val previous = controller.get()
+                    var saved: Bundle? = null
+                    val recorder = object : Application.ActivityLifecycleCallbacks {
+                        override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {
+                            if (activity === previous) saved = state.getBundle("main.dashboard")
+                                ?.getBundle("main.root.dashboard.dialogs")?.deepCopy()
+                        }
+                        override fun onActivityCreated(a: Activity, state: Bundle?) = Unit
+                        override fun onActivityStarted(a: Activity) = Unit
+                        override fun onActivityResumed(a: Activity) = Unit
+                        override fun onActivityPaused(a: Activity) = Unit
+                        override fun onActivityStopped(a: Activity) = Unit
+                        override fun onActivityDestroyed(a: Activity) = Unit
+                    }
+                    previous.registerActivityLifecycleCallbacks(recorder)
+                    try {
+                        recreateDashboard(controller, expectedSheet = "Rename device")
+                        val route = requireNotNull(saved) { "Rename route was absent from onSaveInstanceState" }
+                        assertEquals(id, route.getString("renameId"))
+                        assertEquals(draft, route.getString("draft"))
+                        assertEquals(rejection, route.getString("error"))
+                        assertEquals(generation, route.getLong("generation", -1L))
+                        assertEquals(session, route.getLong("session", -1L))
+                        val window = requireNotNull(route.getBundle("renameWindow"))
+                        assertEquals("editor", window.getString("focus"))
+                        assertEquals(start, window.getInt("start", -1))
+                        assertEquals(end, window.getInt("end", -1))
+                        assertEquals(scroll, window.getInt("scroll", -1))
+
+                        awaitFrame(controller, "replacement Rename window restores editor, range and body offset") {
+                            val field = editor() ?: return@awaitFrame false
+                            field !== retired && field.isAttachedToWindow && field.hasWindowFocus() &&
+                                field.rootView.findFocus() === field && field.text.toString() == draft &&
+                                field.selectionStart == start && field.selectionEnd == end &&
+                                bodyViewport(field).saveScrollPosition() == scroll
+                        }
+                        return requireNotNull(editor())
+                    } catch (failure: AssertionError) {
+                        val route = saved
+                        val field = editor()
+                        val viewport = field?.let { ancestors(it).filterIsInstance<NativeVerticalViewport>().firstOrNull() }
+                        val dialogs = ShadowDialog.getShownDialogs().filter { it.isShowing }
+                        throw AssertionError("Rename recreation: savedId=${route?.getString("renameId")}, " +
+                            "savedWindow=${route?.getBundle("renameWindow")}, savedDraftMatches=${route?.getString("draft") == draft}, " +
+                            "shownDialogs=${dialogs.size}, newEditor=${field != null && field !== retired}, " +
+                            "attached=${field?.isAttachedToWindow}, windowFocus=${field?.hasWindowFocus()}, " +
+                            "focused=${field?.rootView?.findFocus()?.javaClass?.simpleName}, draftMatches=${field?.text?.toString() == draft}, " +
+                            "selection=${field?.selectionStart}..${field?.selectionEnd}, fieldBounds=${field?.boundsInWindow}, " +
+                            "scroll=${viewport?.state?.value}/${viewport?.state?.maxValue}, height=${viewport?.height}", failure)
+                    } finally {
+                        previous.unregisterActivityLifecycleCallbacks(recorder)
+                    }
                 }
+
+                val replacement = recreateRename(original, 12, 3, offset)
+                assertNotSame(originalActivity, controller.get())
                 val replacementDialog = requireNotNull(removeDialog("Rename device"))
                 assertNotSame(originalDialog, replacementDialog.first)
                 assertFalse(original.isAttachedToWindow)
@@ -486,15 +575,9 @@ class DashboardRowIdentityTest {
                 assertEquals(session, owner.snapshot().sessionGeneration)
                 assertEquals(submitted, NoNativeLibrary.requests.toList())
 
-                // A later recreation must capture the live caret, not reuse the first saved range.
-                val replacement = requireNotNull(editor())
+                // A later recreation must capture the live caret and its current body position.
                 replacement.setSelection(5)
-                controller.recreate()
-                awaitFrame(controller, "next replacement restores the updated caret") {
-                    val field = editor() ?: return@awaitFrame false
-                    field !== replacement && field.isFocused && field.text.toString() == draft &&
-                        field.selectionStart == 5 && field.selectionEnd == 5
-                }
+                recreateRename(replacement, 5, 5, bodyViewport(replacement).saveScrollPosition())
                 assertEquals(submitted, NoNativeLibrary.requests.toList())
             }
         } finally {
@@ -1722,15 +1805,7 @@ class DashboardRowIdentityTest {
             val oldDecor = oldActivity.window.decorView
             val oldDialog = requireNotNull(removeDialog(title)).first
             val oldUi = ReflectionHelpers.getField<CenteralNativeUi>(oldActivity, "ui")
-            try {
-                controller.recreate()
-            } finally {
-                if (oldActivity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED &&
-                    oldDecor.isAttachedToWindow) {
-                    check(oldActivity.window.peekDecorView() === oldDecor)
-                    oldActivity.windowManager.removeViewImmediate(oldDecor)
-                }
-            }
+            recreateDashboard(controller)
             assertNotSame(oldActivity, controller.get())
             assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, oldActivity.lifecycle.currentState)
             assertFalse(oldDecor.isAttachedToWindow)
@@ -1907,6 +1982,38 @@ class DashboardRowIdentityTest {
         fun palette(controller: ActivityController<MainActivity>) =
             ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui").environment.palette
 
+        fun retireLauncher(controller: ActivityController<MainActivity>) {
+            val activity = controller.get()
+            val decor = activity.window.peekDecorView()
+            val host = ReflectionHelpers.getField<MainRootHost?>(activity, "host")
+            val ui = ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui")
+            // As in withDashboard, remove owned content before pending Robolectric traversals.
+            if (host != null && host.view.parent != null) {
+                val content = checkNotNull(decor?.findViewById<ViewGroup>(android.R.id.content))
+                check(host.view.parent === content)
+                content.removeView(host.view)
+            }
+            activity.finish()
+            controller.close()
+            if (decor?.isAttachedToWindow == true) {
+                check(activity.window.peekDecorView() === decor)
+                activity.windowManager.removeViewImmediate(decor)
+            }
+            check(activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED)
+            check(decor?.isAttachedToWindow != true)
+            ui?.let { window ->
+                val job = window.scope.coroutineContext.job
+                check(job.isCancelled)
+                check(ReflectionHelpers.getField<Collection<*>>(window, "dialogs").isEmpty())
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (!job.isCompleted && System.nanoTime() < deadline) {
+                    drainMainRootFixtureCallbacks()
+                    if (!job.isCompleted) Thread.sleep(2)
+                }
+                check(job.isCompleted) { "Relaunch window scope still has live children" }
+            }
+        }
+
         val system = NativeThemeMode.SYSTEM
         val dark = NativeThemeMode.DARK
         val light = NativeThemeMode.LIGHT
@@ -1914,8 +2021,9 @@ class DashboardRowIdentityTest {
         var originalPreferences: SharedPreferences? = null
         var originalMode: String? = null
         try {
-            withDashboard(snapshot()) { controller, _ ->
+            withDashboard(snapshot()) { controller, owner ->
                 val activity = controller.get()
+                val appearance = ReflectionHelpers.getField<MainRootAppearance>(activity, "appearance")
                 val preferences = activity.getPreferences(Context.MODE_PRIVATE)
                 originalPreferences = preferences
                 originalMode = preferences.getString(preference, null)
@@ -1985,20 +2093,31 @@ class DashboardRowIdentityTest {
                     preferences.getString(preference, null) == ThemeMode.Dark.name &&
                         option(controller, dark) == null && activityNodes(controller).any { hasText(it, "Your devices") }
                 }
-            }
-
-            // A fresh launcher instance goes through the real preference read and owner setup.
-            withDashboard(snapshot()) { controller, _ ->
-                val activity = controller.get()
-                assertEquals(ThemeMode.Dark.name,
-                    activity.getPreferences(Context.MODE_PRIVATE).getString(preference, null))
-                val expected = ReverbDesign.appearance.resolveColorScheme(activity, darkTheme = true)
-                assertEquals(expected.background, palette(controller).background)
-                assertEquals(expected.onSurface, palette(controller).onSurface)
-                openPrimary(controller, "Settings")
-                awaitFrame(controller, "relaunched Settings selects the committed theme without a dirty draft") {
-                    option(controller, dark)?.isChecked == true &&
-                        settingsAction(controller, "Apply")?.isEnabled == false
+                // Close the activity, then start a new launcher without saved state. The shared
+                // process owners stay live until withDashboard retires them after both windows.
+                retireLauncher(controller)
+                val relaunched = Robolectric.buildActivity(MainActivity::class.java)
+                AutoCloseable { retireLauncher(relaunched) }.use {
+                    relaunched.create().start().postCreate(null).resume().visible().topActivityResumed(true)
+                    val replacement = relaunched.get()
+                    assertNotSame(activity, replacement)
+                    assertNotSame(appearance, ReflectionHelpers.getField<MainRootAppearance>(replacement, "appearance"))
+                    assertSame(owner, processAccountOwner())
+                    awaitFrame(relaunched, "fresh launcher opens Devices in the joined fixture") {
+                        replacement.window.decorView.isAttachedToWindow &&
+                            activityNodes(relaunched).any { hasText(it, "Your devices") }
+                    }
+                    relaunched.windowFocusChanged(true)
+                    assertEquals(ThemeMode.Dark.name,
+                        replacement.getPreferences(Context.MODE_PRIVATE).getString(preference, null))
+                    val expected = ReverbDesign.appearance.resolveColorScheme(replacement, darkTheme = true)
+                    assertEquals(expected.background, palette(relaunched).background)
+                    assertEquals(expected.onSurface, palette(relaunched).onSurface)
+                    openPrimary(relaunched, "Settings")
+                    awaitFrame(relaunched, "relaunched Settings selects the committed theme without a dirty draft") {
+                        option(relaunched, dark)?.isChecked == true &&
+                            settingsAction(relaunched, "Apply")?.isEnabled == false
+                    }
                 }
             }
         } finally {
@@ -2340,6 +2459,65 @@ class DashboardRowIdentityTest {
             check(ReflectionHelpers.getStaticField<Any?>(RustBridge::class.java, "INSTANCE") === previous) {
                 "Fixture RustBridge instance was not restored"
             }
+        }
+    }
+
+    /** Deliver focus only after the replacement window has had a traversal on the paused clock. */
+    private fun recreateDashboard(controller: ActivityController<MainActivity>, expectedSheet: String? = null) {
+        val previous = controller.get()
+        val previousDecor = previous.window.decorView
+        val previousJob = ReflectionHelpers.getField<CenteralNativeUi>(previous, "ui").scope.coroutineContext.job
+        val original = Configuration(previous.resources.configuration)
+        val next = Configuration(original).apply {
+            hardKeyboardHidden = if (original.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_YES)
+                Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
+        }
+        val changes = original.diff(next)
+        check(changes == ActivityInfo.CONFIG_KEYBOARD_HIDDEN)
+        // MainActivity does not handle this change. Robolectric saves the Bundle and retained
+        // instances, destroys the old Activity and creates/restores/resumes a new one.
+        try {
+            controller.configurationChange(next, previous.resources.displayMetrics, changes)
+        } finally {
+            if (previous.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED &&
+                previousDecor.isAttachedToWindow) {
+                check(previous.window.peekDecorView() === previousDecor)
+                previous.windowManager.removeViewImmediate(previousDecor)
+            }
+        }
+        val replacement = controller.get()
+        assertNotSame(previous, replacement)
+        assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, previous.lifecycle.currentState)
+        assertFalse(previousDecor.isAttachedToWindow)
+        controller.visible()
+        val decor = replacement.window.decorView
+        awaitFrame(controller, "retired Activity and attached replacement dashboard") {
+            previousJob.isCancelled && previousJob.isCompleted && replacement === controller.get() &&
+                decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null
+        }
+        // If the restored sheet already covers the Activity, its window owns keyboard input.
+        val showing = ShadowDialog.getShownDialogs().filter { it.isShowing }.singleOrNull()
+        if (showing == null) controller.windowFocusChanged(true)
+        val sheet = if (expectedSheet != null) {
+            // Dashboard dialogs post their initial render. WindowManager focus follows the new dialog
+            // even if its Activity finished its first traversal before the dialog was attached.
+            awaitFrame(controller, "restored $expectedSheet dialog attaches to its own window") {
+                removeDialog(expectedSheet)?.first?.window?.decorView?.isAttachedToWindow == true
+            }
+            requireNotNull(removeDialog(expectedSheet)).first
+        } else showing
+        if (sheet != null) {
+            val sheetDecor = requireNotNull(sheet.window).decorView
+            awaitFrame(controller, "attached replacement dialog") {
+                sheet.isShowing && sheetDecor.isAttachedToWindow && sheetDecor.windowToken != null
+            }
+            if (decor.hasWindowFocus()) controller.windowFocusChanged(false)
+            if (!sheetDecor.hasWindowFocus()) {
+                val root = requireNotNull(sheetDecor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+            }
+            awaitFrame(controller, "replacement dialog owns input") { sheetDecor.hasWindowFocus() }
         }
     }
 

@@ -2,6 +2,9 @@ package com.smallthingz.centeral
 
 import android.app.Application
 import android.app.Dialog
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
@@ -16,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
@@ -25,6 +29,7 @@ import com.smallthingz.centeral.transfer.SharedFileActivity
 import com.smallthingz.centeral.transfer.SharedFileInbox
 import com.smallthingz.centeral.transfer.SharedFileSource
 import com.smallthingz.centeral.transfer.TransferAccountTransition
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,12 +43,14 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
+import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.reverb.ReverbSettingsTopBar
 import smallthingz.ui.reverb.ReverbToolbarActionView
 import smallthingz.ui.text.view.ParagraphView
 import java.time.Duration
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w900dp-h412dp-land-mdpi")
@@ -150,17 +157,24 @@ class WorkspaceChromeRailInsetsTest {
 
     }
 
-    private fun withScene(scale: Float = 1f, run: Scene.() -> Unit) {
+    private fun withScene(
+        scale: Float = 1f,
+        dark: Boolean = false,
+        automaticVsync: Boolean = false,
+        run: Scene.() -> Unit,
+    ) {
         val oldScale = RuntimeEnvironment.getFontScale()
         val paused = ShadowChoreographer.isPaused()
         val delay = ShadowChoreographer.getFrameDelay()
         try {
             RuntimeEnvironment.setFontScale(scale)
-            ShadowChoreographer.setPaused(true)
+            // Robolectric shares the paused vsync slot across receivers. Automatic vsync
+            // dispatches to the requesting receiver and allows the tint animation to settle.
+            ShadowChoreographer.setPaused(!automaticVsync)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
                 controller.create()
-                CenteralNativeUi(controller.get(), false).use { ui ->
+                CenteralNativeUi(controller.get(), dark).use { ui ->
                     val scene = Scene(controller, ui)
                     scene.chrome.use {
                         scene.attach()
@@ -350,6 +364,48 @@ class WorkspaceChromeRailInsetsTest {
 
     @Test
     @Config(qualifiers = "w412dp-h800dp-port-mdpi")
+    fun compactSettingsGlyphPaintsPaletteInkOnColdDarkLaunchAndLightPreview() = withScene(
+        dark = true,
+        automaticVsync = true,
+    ) {
+        resize(412, 800)
+        insets()
+        fun settings() = root.tree().filterIsInstance<ReverbToolbarActionView>().single {
+            it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()
+                ?.contentDescription?.toString() == "Settings"
+        }
+        val action = settings()
+
+        fun assertPaintedInk(phase: String) {
+            // Draw the actual glyph layer, excluding the card fill and outline. Checking the
+            // sampled tint alone would miss an untinted vector when the cache already matches.
+            val glyph = action.visual
+            val bitmap = Bitmap.createBitmap(glyph.width, glyph.height, Bitmap.Config.ARGB_8888)
+            try {
+                glyph.draw(Canvas(bitmap))
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val expected = ui.environment.palette.onSurface
+                assertTrue("$phase must paint the Settings strokes in the current palette ink",
+                    pixels.count { it == expected } >= 4)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+        assertPaintedInk("Cold dark launch")
+        val darkInk = ui.environment.palette.onSurface
+        ui.setDark(false)
+        assertNotEquals(darkInk, ui.environment.palette.onSurface)
+        await("Settings tint settles on the light palette") {
+            action.sampledIconTint == ui.environment.palette.onSurface
+        }
+        assertSame(action, settings())
+        assertPaintedInk("Light preview")
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h800dp-port-mdpi")
     fun ordinaryBarPreservesFullLabelsSelectionAndPage() = withScene {
         resize(412, 800)
         insets()
@@ -450,6 +506,76 @@ class WorkspaceChromeRailInsetsTest {
             assertTarget(nextSection)
             assertTrue(nextSection.isFocused)
             assertSame(nextSection, root.button("Apps · Choose section"))
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-port-mdpi")
+    fun settingsPublicIdPaintsEveryWrappedLineInsideRoundedCard() {
+        val id = "9abcdef0".repeat(8)
+        for (scale in listOf(1f, 2f)) withScene(scale = scale) {
+            MainRootSettings(ui, saved = null, debugConfirmLogout = false).use { settings ->
+                settings.bind(
+                    identity = Identity(authenticated = true, publicId = id), snapshot = JSONObject(),
+                    search = "", onSearchChange = {}, mutationsEnabled = false, responsesEnabled = false,
+                    themeMode = ThemeMode.Light, onThemeMode = {}, onPolicy = {}, onRespond = { _, _ -> },
+                    canExport = false, onExport = {}, canLogout = false, onLogout = { false }, onCopy = {},
+                )
+                settings.view.setPaddingRelative(16, 8, 16, 24)
+                val scroll = ui.scroll(settings.view)
+                chrome.page.removeView(content)
+                chrome.page.addView(scroll)
+                try {
+                    bind(MobileTab.Account)
+                    resize(360, 800)
+                    insets()
+                    val label = settings.view.tree().filterIsInstance<TextView>().single {
+                        it.text.toString() == softKey(id)
+                    }
+                    val layout = checkNotNull(label.layout)
+                    assertTrue("Public ID must exercise wrapping at font scale $scale", layout.lineCount > 1)
+                    assertEquals(label.length(), layout.getLineEnd(layout.lineCount - 1))
+                    for (line in 0 until layout.lineCount) assertEquals(0, layout.getEllipsisCount(line))
+
+                    val card = generateSequence(label.parent as? View) { it.parent as? View }
+                        .filterIsInstance<NativeGroupLayout>().first()
+                    val offsetX = bounds(label).left - bounds(card).left
+                    val offsetY = bounds(label).top - bounds(card).top
+                    val raw = Bitmap.createBitmap(label.width, label.height, Bitmap.Config.ARGB_8888)
+                    val drawn = Bitmap.createBitmap(card.width, card.height, Bitmap.Config.ARGB_8888)
+                    try {
+                        // Compare the label's own ink with the same pixels through the card's real clip.
+                        label.draw(Canvas(raw))
+                        card.draw(Canvas(drawn))
+                        var solidPixels = 0
+                        var missingPixels = 0
+                        for (y in 0 until raw.height) for (x in 0 until raw.width) {
+                            val ink = raw.getPixel(x, y)
+                            if (Color.alpha(ink) < 250) continue
+                            solidPixels++
+                            val px = offsetX + x
+                            val py = offsetY + y
+                            if (!card.containsVisualPoint(px + 0.5f, py + 0.5f)) {
+                                missingPixels++
+                                continue
+                            }
+                            val shown = drawn.getPixel(px, py)
+                            // Near-opaque antialiasing can vary slightly when blended over the card.
+                            if (maxOf(abs(Color.red(ink) - Color.red(shown)),
+                                    abs(Color.green(ink) - Color.green(shown)),
+                                    abs(Color.blue(ink) - Color.blue(shown))) > 8) missingPixels++
+                        }
+                        assertTrue("Expected visible glyph ink at font scale $scale", solidPixels > id.length)
+                        assertEquals("Card must paint every solid public ID glyph pixel at font scale $scale", 0, missingPixels)
+                    } finally {
+                        raw.recycle()
+                        drawn.recycle()
+                    }
+                } finally {
+                    chrome.page.removeView(scroll)
+                    ui.release(scroll)
+                }
+            }
         }
     }
 

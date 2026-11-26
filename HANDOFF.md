@@ -294,10 +294,18 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Rebuild Main's native library and APKs from the published
-  source revisions; its recent passing APK uses a retained working inventory.
-  The earlier passing build contains additional uncommitted runtime changes
-  and cannot certify artifacts built from the published sources.
+- **Committed Main source and pending checks.** A fresh arm64 debug native build
+  and debug APK assembly passed from the pinned published inputs. The packaged
+  native library matched its fresh producer, and the APK passed the identity
+  and 16 KiB alignment checks. A narrow annotation for the public keyboard
+  dispatch override removed three ordinary UI lint findings. Full debug lint
+  still exits 1 with seven errors in the excluded network/VPN code: six API-level
+  findings and one foreground-service manifest finding. Those sources remain
+  unchanged; this is not a full lint pass. The selected JVM regressions and
+  fresh release native/APK qualification remain pending. Earlier passing APKs
+  used additional uncommitted runtime changes and do not certify these published
+  inputs. Fresh Linux and Windows builds from the committed native inputs also
+  remain pending; their earlier results used working-source inventories.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

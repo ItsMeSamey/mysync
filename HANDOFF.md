@@ -335,8 +335,14 @@ remains the retained combined-source qualification.
   test copy is SHA-256 `968d4ae3b99cd337ebf994237dd13b5ab4323281efd3b13e5e8df2ba78eef0df`.
   Assembly ran its standard release lintVital tasks; no fresh full-lint or JVM
   invocation is claimed. The unchanged Android source retains the earlier
-  21 JVM passes and seven excluded full-lint findings. Physical qualification
-  of this runtime fix remains pending.
+  21 JVM passes and seven excluded full-lint findings. The test APK then updated
+  Main in place, preserving Main/Sync data, QA packages and the launcher. Main's
+  saved folder reopened with a fresh local result. Two separate cold Sync
+  launches, both starting with Main and Sync stopped, showed the saved folder,
+  ready controls, no bootstrap error and newer local results without refresh or
+  setup input. The four lock regressions and these two physical observations
+  support the startup fix; they do not prove the race can never recur. The
+  separate pre-existing shared-folder recovery notice remains unresolved below.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct

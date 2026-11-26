@@ -131,9 +131,13 @@ remains the retained combined-source qualification.
   A later isolated five-method file-handling run passed the destination-mode
   regression and two descriptor-lifecycle methods. Two other lifecycle methods
   failed with a test-shadow class-cast error. Only the destination implementation
-  and its passing regression were published in that checkpoint. The fixture
-  correction and a fresh combined rerun remain pending; this is not a five-test
-  pass or an independently passing full Android suite.
+  and its passing regression were published in that checkpoint. The subsequent
+  four-file test-fixture correction explicitly maps the ContentResolver wrapper
+  and refreshes the reused Android test sandbox's OS wrappers. A fresh isolated
+  offline run passed all five selected methods with Gradle exit 0, including all
+  four default/owned descriptor transitions in the same sandbox. The original
+  two failures remain recorded separately. This is a selected five-test pass,
+  not an independently rerun full Android suite.
 - **Saved-record initialization.** A new requester record is now written and
   synced in a preparation directory before the complete directory is published
   into the inventory. Interrupted preparation remains outside that inventory.
@@ -219,7 +223,12 @@ remains the retained combined-source qualification.
   banner and unverified-access label remained, so full setup is still open.
   That PNG preceded the final XML and captured the updating view. The newly
   qualified guidance APK then updated Sync in place, preserving app data, QA
-  apps and the exact launcher. Its next runtime observation remains pending.
+  apps and the exact launcher. Two subsequent settled observations showed the
+  new Read-contents review guidance, the same saved folder and its earlier local
+  no-change result. Discovery still left the folder-access label unverified and
+  normal row controls unavailable. A separate Main-created folder remains
+  unreviewed by standalone Sync; ordinary discovery handling of that mixed
+  catalog is the next defect under investigation.
   These checks do not qualify remote sync.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;

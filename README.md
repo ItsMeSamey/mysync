@@ -1,5 +1,9 @@
 # CenteralSSH (alpha)
 
+First-party code is licensed under the [GNU General Public License, version 3
+only](LICENSE) (`GPL-3.0-only`). See [NOTICE](NOTICE). Imported code and assets
+retain their own licenses and copyright notices.
+
 CenteralSSH exposes a device's system shell to Centeral-authenticated devices.
 It redirects the shell process's standard input, output, and error streams over
 a single-use Centeral TCP forward. There is no SSH daemon, username, password,

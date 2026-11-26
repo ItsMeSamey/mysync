@@ -34,8 +34,12 @@ alignment. Sync includes 49 Maven artifacts and all 34 Kotlin-UI files, with
 no native libraries. Main Release completed R8 and both releases completed
 vital lint. The earlier memory-limit termination remains historical diagnostic
 evidence. The separate physical-layout fixture also built and passed its package
-checks. Its physical execution, Sync release folder save/reopen and broader
-navigation checks remain pending. See [migration status](docs/kotlin-ui-migration.md).
+checks. Its synthetic paused-transfer case passed on the phone in a 360×640 dp
+viewport with double text size and the dark palette: native scrolling, complete
+references, retained disclosure/Tab focus and exactly one accessible Resume
+callback. The fixture closed and the original launcher returned. Sync release
+folder save/reopen and broader navigation checks remain pending.
+See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime
 remain unverified.

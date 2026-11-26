@@ -8,15 +8,15 @@
     {
       "directory": "centeralssh",
       "branch": "handoff-20261124-centeralssh",
-      "commit": "086a128a8520454f24d21977ed340e2a1fdd1a53",
-      "tree": "7e58c5ec77f47f0eb5333156ed6c00b0ac390f50",
+      "commit": "68b4091dbd9588dddabf4e59bb10928c56fd3235",
+      "tree": "31074dc42cf99a461080184a2b5356b52ae8bf42",
       "base": "b25b6d0b83d668844ecbc57b1e00345cd951c825"
     },
     {
       "directory": "centeralsync",
       "branch": "handoff-20261124-centeralsync",
-      "commit": "c454297d1aa53ee3729b4397af26746ce1c1c114",
-      "tree": "f0f3ee509eba376e35cd7a6fd2772f6c53615cd8",
+      "commit": "d995cfcfad2bad7afd95ab7d266195273ef35039",
+      "tree": "3156a95012ccce24a0226fd65f312867cf6d2ac8",
       "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
     }
   ]

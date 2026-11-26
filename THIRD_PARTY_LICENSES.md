@@ -1,6 +1,6 @@
 # Imported forks and third-party licenses
 
-Centeral's root `MIT OR Apache-2.0` license applies to Centeral-owned code. It
+Centeral's root `GPL-3.0-only` license applies to Centeral-owned code. It
 does not replace the licenses or copyright notices of imported projects.
 
 The repository contains modified source forks:
@@ -15,7 +15,7 @@ The repository contains modified source forks:
   `MIT OR Apache-2.0`. Its upstream license files are retained, as are
   `THIRD_PARTY_NOTICES` and the per-crate license files.
 - `crates/hyperdrive`: licensed `Apache-2.0` as declared by its package
-  manifest. This package is not relicensed by the root dual-license choice.
+  manifest. This imported package retains its existing license.
 - `crates/lru`: vendored `lru` 0.16.4 (MIT) with the upstream lru-rs#238
   panic-safety fix for `LruCache::pop`; its upstream MIT license is retained.
 - `crates/vendor/windows-capture`: modified `windows-capture` 2.0.1 from

@@ -3,7 +3,7 @@ name = "centeral-android-bridge"
 version = "0.1.0"
 edition = "2024"
 description = "JNI bridge for the Centeral Android application"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 
 [lib]
 crate-type = ["cdylib"]

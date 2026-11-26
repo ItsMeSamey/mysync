@@ -46,7 +46,7 @@ Do not claim maximal throughput, conflict-free arbitrary file merges, or overall
 product superiority from isolated tests. Database convergence and ordinary file
 conflicts have different semantics.
 
-## Ordinary application checks (updated 2026-11-26, Australia/Brisbane)
+## Ordinary application checks (updated 2026-11-27, Australia/Brisbane)
 
 Current user direction limits this continuation to ordinary builds, UI and
 local file/storage behavior. Network qualification, SSH/VPN actions, and
@@ -421,14 +421,27 @@ remains the retained combined-source qualification.
   been established. Closing the dialog restored Files and then the launcher;
   no saved records were reset or modified to bypass the notice.
 
-Full production readiness remains incomplete. First-party Sync release and
-distribution license terms remain unresolved; this is separate from the normal
-Android in-app setup flow.
-Sync now includes an explicit APK notice verifier and a desktop ZIP packager.
-Three local fixture tests passed for complete contents, duplicate or stale
-entries, byte preservation and existing-output preservation. No license terms
-or approved file list were selected. Android asset staging and verification of
-real release artifacts remain pending that owner decision.
+The owner selected `GPL-3.0-only` for first-party code, matching the explicit
+license declaration in SmallThingz/Reverb's `.fdroid.yml`. Main, Sync and SSH
+now include the standard GPLv3 text and their own project notices. Imported
+components retain their existing licenses. Cargo metadata checks passed for
+all three workspaces without changing their lockfiles. Sync's notice list
+contains `LICENSE` and `NOTICE`; final Android asset staging and real artifact
+verification remain separate packaging checks, not an unresolved owner choice.
+
+The owner also authorized uninstalling and reinstalling the disposable Main
+and Sync test apps. Both removals and both fresh installations succeeded on
+the physical Android phone. The QA package metadata and incoming launcher
+activity/window were unchanged. The old test-app recovery record above is
+historical; fresh app state is the current baseline. Production signing keys
+and preservation of these disposable test installations are not prerequisites
+for continuing ordinary app testing.
+
+Full production readiness remains incomplete. Sync's existing APK notice
+verifier and desktop ZIP packager have three passing local fixture tests for
+complete contents, duplicate or stale entries, byte preservation and
+existing-output preservation. Actual packages still need the selected notices
+integrated and verified.
 
 ## Prior qualification and remaining work
 
@@ -461,8 +474,8 @@ request. Use source tests and fresh, isolated fixtures for new changes.
 
 Whole-product readiness remains open. Continue concrete work against the latest
 product direction; do not repeat completed tests just to advance counters.
-Known unqualified prerequisites include authoritative first-party Sync license
-terms; normal authorized installation/testing/removal of the Linux VPN helper;
+Known unqualified prerequisites include normal authorized
+installation/testing/removal of the Linux VPN helper;
 an eligible owned on-link Router sink and actual IPv6 host offer; a usable macOS
 SDK/linker; and an ordinary enabled semantic accessibility session with the
 app's own tree. Previous browser and process-access refusals are unresolved;

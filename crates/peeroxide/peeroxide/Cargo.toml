@@ -2,7 +2,7 @@
 name = "peeroxide"
 version = "1.7.3"
 edition.workspace = true
-license.workspace = true
+license = "MIT OR Apache-2.0"
 rust-version.workspace = true
 repository.workspace = true
 description = "Rust port of Hyperswarm — topic-based P2P peer discovery and connections"

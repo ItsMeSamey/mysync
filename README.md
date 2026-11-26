@@ -194,7 +194,8 @@ Android build requirements and commands are in [docs/android.md](docs/android.md
 
 ## License
 
-Centeral is licensed under either of
-[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Centeral's first-party code is licensed under the
+[GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+See [NOTICE](NOTICE) for the project notice.
 Imported forks retain their upstream copyright and license notices; see
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

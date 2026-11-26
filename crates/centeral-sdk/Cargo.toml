@@ -3,7 +3,7 @@ name = "centeral-sdk"
 version = "0.1.0"
 edition = "2024"
 description = "IPC client SDK for applications using the Centeral daemon"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 
 [features]
 endpoint-dns = ["dep:smoltcp"]

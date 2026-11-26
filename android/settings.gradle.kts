@@ -15,5 +15,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "CenteralSync"
-include(":app")
+include(":app", ":native-ui")
+project(":native-ui").projectDir = file("../../centeral/android/native-ui")
 

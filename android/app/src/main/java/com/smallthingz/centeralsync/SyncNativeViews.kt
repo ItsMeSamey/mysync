@@ -1,0 +1,283 @@
+package com.smallthingz.centeralsync
+
+import android.content.Context
+import android.text.TextUtils
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import smallthingz.ui.components.NativeChip
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import smallthingz.ui.components.NativeIndeterminateLinearProgress
+import smallthingz.ui.components.NativeModalWindowRuntime
+import smallthingz.ui.interaction.view.readCachedAnimatorDurationScale
+import android.widget.ScrollView
+import androidx.core.view.ViewCompat
+import com.smallthingz.centeralsync.ui.theme.SyncTheme
+import smallthingz.ui.components.NativeButtonRecipe
+import smallthingz.ui.components.NativeDialogActionLayout
+import smallthingz.ui.components.forDialogAction
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeText
+import smallthingz.ui.components.NativeTextRole
+import smallthingz.ui.components.NativeTextStyle
+import smallthingz.ui.controls.textSurfaceRange
+import smallthingz.ui.gallery.GalleryPlatformScrollIndicator
+import kotlin.math.roundToInt
+
+internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value).roundToInt()
+
+/** Reconcile by domain identity before moving children. Stable rows keep Android focus, text
+ * selection, input connections and the scroll anchor during snapshots and progress updates. */
+internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(theme.context), AutoCloseable {
+    private val rows = mutableMapOf<String, View>()
+    private val order = linkedSetOf<String>()
+    private data class InlineResult(val stamp: NativeText, val detail: NativeText, val fullStamp: String)
+    private var inlineResult: InlineResult? = null
+
+    init {
+        orientation = VERTICAL
+        val pad = context.dp(inset)
+        setPadding(pad, pad, pad, pad)
+    }
+
+    fun update(content: SyncRows.() -> Unit) {
+        order.clear()
+        inlineResult = null
+        content()
+        val obsolete = rows.keys - order
+        obsolete.forEach { key ->
+            val row = rows.remove(key)!!
+            removeView(row)
+            release(row)
+        }
+        val orderedRows = order.map(rows::getValue)
+        for (row in orderedRows) {
+            if (row.parent == null) addView(row, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = context.dp(4)
+            })
+        }
+        val firstMove = orderedRows.indices.firstOrNull { getChildAt(it) !== orderedRows[it] } ?: return
+        // Reorder the tail in place so focus and input connections stay on their existing views.
+        for (index in firstMove until orderedRows.size) {
+            val row = orderedRows[index]
+            if (row !== getChildAt(childCount - 1)) bringChildToFront(row)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun <V : View> retain(key: String, create: () -> V): V {
+        check(order.add(key)) { "Duplicate sync row $key" }
+        return rows.getOrPut(key) { create().also { it.tag = key } } as V
+    }
+
+    fun label(key: String, value: String, title: Boolean = false, selectable: Boolean = false,
+              error: Boolean = false, live: Boolean = false, maxLines: Int = Int.MAX_VALUE): NativeText {
+        val text = retain("text:$key") {
+            NativeText(context, theme.colors.pageControls,
+                if (title) NativeTextStyle(20f, 26f, 600) else NativeTextStyle(14f, 20f),
+                if (title) NativeTextRole.CONTENT else NativeTextRole.MUTED).apply {
+                setTextIsSelectable(selectable)
+                ViewCompat.setAccessibilityHeading(this, title)
+                if (live || error) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                if (error) setTextColor(theme.colors.error)
+            }
+        }
+        if (text.maxLines != maxLines) text.maxLines = maxLines
+        text.ellipsize = TextUtils.TruncateAt.END.takeIf { maxLines != Int.MAX_VALUE }
+        text.applyPalette(theme.colors.pageControls)
+        if (error) text.setTextColor(theme.colors.error)
+        if (!TextUtils.equals(text.text, value)) text.text = value
+        return text
+    }
+
+    fun fitResult(stamp: NativeText?, detail: NativeText, canCombine: Boolean) {
+        if (stamp == null || !canCombine) {
+            detail.visibility = View.VISIBLE
+            return
+        }
+        inlineResult = InlineResult(stamp, detail, stamp.text.toString())
+        // A snapshot can rebind the timestamp without changing the card's measured dimensions.
+        if (width > 0) fitInlineResult(width)
+    }
+
+    private fun fitInlineResult(cardWidth: Int) {
+        val result = inlineResult ?: return
+        val stamp = result.stamp
+        val candidate = "${result.fullStamp} · No changes"
+        val available = cardWidth - paddingLeft - paddingRight - stamp.compoundPaddingLeft - stamp.compoundPaddingRight
+        val fits = android.text.Layout.getDesiredWidth(candidate, stamp.paint) <= available
+        val value = if (fits) candidate else result.fullStamp
+        if (!TextUtils.equals(stamp.text, value)) stamp.text = value
+        result.detail.visibility = if (fits) View.GONE else View.VISIBLE
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        fitInlineResult(MeasureSpec.getSize(widthMeasureSpec))
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    fun action(key: String, label: String, enabled: Boolean = true,
+               recipe: NativeButtonRecipe = theme.appearance.buttons.text,
+               description: String = label, expanded: Boolean? = null, click: () -> Unit): View {
+        val target = retain("action:$key") {
+            theme.buttonTarget(recipe)
+        }
+        target.button.apply {
+            if (!TextUtils.equals(contentDescription, description)) contentDescription = description
+            if (expanded != null) ViewCompat.setStateDescription(this, if (expanded) "Expanded" else "Collapsed")
+            bind(label, enabled, theme.colors.buttonPalette, onClick = click)
+        }
+        return target.button
+    }
+
+    fun toggle(key: String, label: String, id: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+        retain("check:$key") { NativeChip(context, theme.colors.settingsControls) }.apply {
+            applyPalette(theme.colors.settingsControls)
+            bind(label, checked, enabled)
+            contentDescription = "$label, group ID $id"
+            onCheckedChange = change
+        }
+    }
+
+    fun progress() {
+        retain("progress") { SyncProgress(theme) }.bindColors(theme.colors.primary,
+            theme.colors.secondaryContainer, theme.density.density)
+    }
+
+    fun card(key: String, content: SyncRows.() -> Unit) {
+        retain("card:$key") { SyncCard(theme) }.bind(content)
+    }
+
+    private fun release(view: View) {
+        when (view) {
+            is NativeButtonTouchTarget -> view.button.close()
+            is AutoCloseable -> view.close()
+        }
+    }
+
+    override fun close() {
+        removeAllViews()
+        rows.values.forEach(::release)
+        rows.clear()
+        order.clear()
+    }
+}
+
+private class SyncProgress(theme: SyncTheme, private val runtime: NativeModalWindowRuntime = NativeModalWindowRuntime(theme.context)) :
+    NativeIndeterminateLinearProgress(theme.context, theme.colors.primary, theme.colors.secondaryContainer,
+        theme.density.density, runtime.frames, runtime.scope, { readCachedAnimatorDurationScale(theme.context) }),
+    AutoCloseable {
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        runtime.setStarted(isVisible)
+    }
+
+    override fun close() = runtime.close()
+}
+
+private class SyncCard(private val theme: SyncTheme) : FrameLayout(theme.context), AutoCloseable {
+    val rows = SyncRows(theme, 12)
+    private val recipe = theme.appearance.groupSurfaces.settingsGroup
+    private val group = recipe.create(context)
+    private var colors = theme.colors
+    init {
+        group.addRow(rows)
+        recipe.bindImmediately(group, theme.colors)
+        addView(group)
+    }
+
+    fun bind(content: SyncRows.() -> Unit) {
+        if (colors != theme.colors) {
+            colors = theme.colors
+            recipe.bind(group, colors)
+        }
+        rows.update(content)
+    }
+
+    override fun close() = rows.close()
+}
+
+internal class SyncScroll(theme: SyncTheme, content: View, private val limitToThird: Boolean = false) : ScrollView(theme.context), AutoCloseable {
+    private val indicator = GalleryPlatformScrollIndicator(this, { theme.colors.pageControls },
+        { textSurfaceRange(theme.colors.background) }, { theme.appearance.scrollIndicator })
+
+    init {
+        val gutter = theme.appearance.scrollIndicator.contentGutterPx(theme.density.density)
+        setPadding(0, 0, gutter, 0)
+        addView(content)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val bound = if (limitToThird && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED)
+            MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(heightMeasureSpec) / 3, MeasureSpec.AT_MOST)
+        else heightMeasureSpec
+        super.onMeasure(widthMeasureSpec, bound)
+    }
+
+    override fun close() = indicator.close()
+}
+
+// The wrapper expands finger input. Accessibility reports the button's own visible bounds.
+private fun SyncTheme.buttonTarget(recipe: NativeButtonRecipe): NativeButtonTouchTarget {
+    val surface = recipe.surface.copy(minimumHeightDp = maxOf(recipe.surface.minimumHeightDp, recipe.minimumTouchTargetDp))
+    return NativeButtonTouchTarget(NativeMaterialButtonView(context, recipe.copy(surface = surface), density, fonts) {})
+}
+
+internal data class SyncAction(val label: String, val enabled: Boolean = true,
+                              val description: String = label, val click: () -> Unit)
+
+internal fun SyncRows.actions(key: String, first: SyncAction, second: SyncAction, primarySecond: Boolean = true) {
+    retain("pair:$key") { SyncActionPair(theme) }.bind(first, second, primarySecond)
+}
+
+internal class SyncActionPair(private val theme: SyncTheme, toolbar: Boolean = false) :
+    FrameLayout(theme.context), AutoCloseable {
+    private fun target(recipe: NativeButtonRecipe) = theme.buttonTarget(recipe.forDialogAction())
+    private val first = target(theme.appearance.buttons.neutralText)
+    private val second = target(theme.appearance.buttons.filled.copy(quietPaint = theme.appearance.buttons.tonal.enabledPaint))
+    init {
+        if (toolbar) {
+            val gap = context.dp(smallthingz.ui.components.NativeScreenSpacing.CONTROL_GAP_DP)
+            val row = object : LinearLayout(context) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val required = listOf(first, second).sumOf {
+                        maxOf(it.button.preferredWidth(false), context.dp(48))
+                    } + gap
+                    val stack = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+                        required > MeasureSpec.getSize(widthMeasureSpec)
+                    orientation = if (stack) VERTICAL else HORIZONTAL
+                    val direction = layoutDirection
+                    (second.layoutParams as LinearLayout.LayoutParams).apply {
+                        marginStart = if (stack) 0 else gap
+                        topMargin = if (stack) gap else 0
+                        resolveLayoutDirection(direction)
+                    }
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }.apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.END
+                isBaselineAligned = false
+                addView(first, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                addView(second, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }
+            addView(row, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.END))
+        } else addView(NativeDialogActionLayout(first, second))
+    }
+
+    fun bind(a: SyncAction, b: SyncAction, primarySecond: Boolean) {
+        fun bind(target: NativeButtonTouchTarget, action: SyncAction) {
+            target.button.contentDescription = action.description
+            target.button.bind(action.label, action.enabled, theme.colors.buttonPalette,
+                emphasized = target !== second || primarySecond, onClick = action.click)
+        }
+        bind(first, a)
+        bind(second, b)
+    }
+
+    override fun close() {
+        first.button.close()
+        second.button.close()
+    }
+}

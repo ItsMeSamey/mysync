@@ -2,7 +2,7 @@ package com.smallthingz.centeralsync
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.compose.runtime.Composable
+import android.view.View
 import androidx.lifecycle.ViewModelProvider
 
 /** The host owns this immutable application-scoped adapter, including worker restarts. */
@@ -38,61 +38,26 @@ interface SyncFeatureHost {
     val nativeFolderExecutions: NativeFolderExecutionFactory? get() = null
 }
 
-class EmbeddedFilesController(activity: ComponentActivity, savedState: Bundle? = null) {
+/** Construct in Activity.onCreate. Route visibility never unregisters the outstanding picker. */
+class EmbeddedFilesController(activity: ComponentActivity, savedState: Bundle? = null) : AutoCloseable {
     private val owner = ViewModelProvider(activity, SyncForegroundOwner.Factory(activity.applicationContext))
         .get("centeral.embedded.files", SyncForegroundOwner::class.java)
-    private val nameEditing = NameEditingRestoration().apply { restore(savedState?.getBundle(STATE_KEY)) }
+        .also { it.embeddedPresentationAttached() }
+    private val screen = NativeSyncScreen(activity, owner, savedState?.getBundle(STATE_KEY), embedded = true)
+    val view: View get() = screen.view
 
-    init { owner.embeddedPresentationAttached() }
+    fun bind(visible: Boolean, accountId: String?, accountGeneration: Long, enabled: Boolean = true) =
+        screen.bind(visible, accountId, accountGeneration, enabled)
 
-    fun onResume() {
-        nameEditing.resume()
-        owner.embeddedLifecycleChanged(true)
-    }
-    fun onPause() {
-        nameEditing.captureBeforePause()
-        owner.embeddedLifecycleChanged(false)
-    }
-    fun save(outState: Bundle) {
-        outState.putBundle(STATE_KEY, Bundle().also(nameEditing::save))
-    }
+    /** Mount once in the Main Files header to share its row with the retained Files tabs. */
+    fun takeToolbarActions(): View = screen.takeToolbarActions()
 
-    @Composable
-    internal fun Content(
-        visible: Boolean,
-        accountId: String?,
-        accountGeneration: Long,
-        enabled: Boolean = true,
-        hostContent: (@Composable (@Composable ((@Composable () -> Unit)?) -> Unit) -> Unit)? = null,
-    ) {
-        SyncRoot(owner, nameEditing, embedded = true, visible = visible, enabled = enabled,
-            expectedAccount = accountId, accountGeneration = accountGeneration, hostContent = hostContent)
-    }
+    fun setDark(dark: Boolean) = screen.setDark(dark)
+
+    fun onResume() = screen.onResume()
+    fun onPause() = screen.onPause()
+    fun save(outState: Bundle) = outState.putBundle(STATE_KEY, screen.save())
+    override fun close() = screen.close()
 
     private companion object { const val STATE_KEY = "centeral.embedded.files.editing" }
-}
-
-/** Keep this call mounted even when hidden so returning document-picker results are received. */
-@Composable
-fun EmbeddedFiles(
-    controller: EmbeddedFilesController,
-    visible: Boolean,
-    accountId: String?,
-    accountGeneration: Long,
-    enabled: Boolean = true,
-) {
-    controller.Content(visible, accountId, accountGeneration, enabled)
-}
-
-/** Keep the host outside account/navigation transitions and render filesContent once in the Files route. */
-@Composable
-fun EmbeddedFilesHost(
-    controller: EmbeddedFilesController,
-    accountId: String?,
-    accountGeneration: Long,
-    visible: Boolean,
-    enabled: Boolean = true,
-    content: @Composable (filesContent: @Composable (leadingControls: (@Composable () -> Unit)?) -> Unit) -> Unit,
-) {
-    controller.Content(visible, accountId, accountGeneration, enabled, content)
 }

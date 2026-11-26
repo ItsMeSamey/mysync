@@ -1,0 +1,548 @@
+package com.smallthingz.centeralsync
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.widget.LinearLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import com.smallthingz.centeralsync.ui.theme.SyncAppearancePreference
+import com.smallthingz.centeralsync.ui.theme.SyncTheme
+import smallthingz.ui.components.NativeThemeMode
+import smallthingz.ui.components.NativeChoice
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal class NativeSyncScreen(
+    private val activity: ComponentActivity, val owner: SyncForegroundOwner, saved: Bundle?, val embedded: Boolean,
+    private val appearance: SyncAppearancePreference? = null,
+) : AutoCloseable {
+    val theme = SyncTheme(activity).also { theme -> appearance?.let { theme.updateDark(it.dark) } }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val handler = Handler(Looper.getMainLooper())
+    private var closed = false
+    private var resumed = false
+    private var bound = !embedded
+    private var visible = !embedded
+    private var enabled = true
+    private var expectedAccount: String? = null
+    var generation = 0L
+        private set
+    val draft = SyncDrafts(saved)
+    private val prefs = activity.getSharedPreferences("sync", Context.MODE_PRIVATE)
+    val repository = SyncRepository(activity.applicationContext)
+    private val picker = PendingFolderPicker(prefs)
+    private var pickerGeneration = 0L
+    private var pickerWork = 0
+    private var pickerError: String? = null
+    val pickerPending get() = picker.hasPending()
+    val pickerInFlight get() = pickerWork != 0
+    val currentPickerError get() = pickerError
+    val hostEnabled get() = enabled
+    val foreground get() = owner.state.value
+    val snapshot get() = foreground.snapshot
+    val changing get() = embedded && (expectedAccount == null || expectedAccount != snapshot.accountId)
+    val refreshing get() = foreground.busy || repository.busy.value || pickerWork != 0
+    val busy get() = refreshing || changing || !enabled || !visible
+    val canChoose get() = !busy && !pickerPending && !snapshot.accountId.isNullOrBlank()
+    val controlsReady get() = enabled && visible && !changing
+    val error get() = (snapshot.errors + listOfNotNull(pickerError)).distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
+    val failedLaunch get() = foreground.pickerLaunchRequest?.failure != null
+    private var lastCompletion = 0L
+    private var scheduled = false
+
+    private val gate = if (embedded) null else CenteralAccessGate(activity, ::accessChanged)
+    private var launchedPreparation = saved?.getString("launched-preparation")
+    private val tree = activity.activityResultRegistry.register(
+        if (embedded) "centeral.files.tree" else "centeralsync.tree", activity,
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        // The system result has no request payload. Only settle the exact durable intent
+        // launched by this registry entry, including delivery to its replacement Activity.
+        val preparation = launchedPreparation
+        launchedPreparation = null
+        try {
+            if (preparation != null) synchronized(folderGrantLock) {
+                if (picker.ownsPreparation(preparation)) {
+                    if (uri == null) cancelPicker()
+                    else {
+                        pickerGeneration++
+                        picker.receiveResult(uri)
+                        pickerChanged()
+                        resumePicker()
+                    }
+                }
+            }
+        } catch (failure: Exception) {
+            pickerError = failure.message ?: failure.toString()
+        } finally {
+            invalidate()
+        }
+    }
+
+    val backup = SyncBackupPresentation(repository, scope, saved, ::invalidate)
+    private var recoveryJob: Job? = null
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "pending_folder_picker" || key == PICKER_ERROR_KEY) pickerChanged()
+        if (key in setOf("last_info", "retained_backups", "directory_backups", "sets")) loadRecovery()
+    }
+    private var inputRevision = 0L
+    private var returnFocus: Pair<String, Long>? = null
+    val view: LinearLayout = object : LinearLayout(activity) {
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            invalidateScreen()
+        }
+        override fun onVisibilityAggregated(isVisible: Boolean) {
+            super.onVisibilityAggregated(isVisible)
+            if (isVisible && restoreScroll != null) invalidateScreen()
+        }
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus && returnFocus != null) invalidateScreen()
+        }
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) inputRevision++
+            return super.dispatchTouchEvent(event)
+        }
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_SCROLL) inputRevision++
+            return super.dispatchGenericMotionEvent(event)
+        }
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) inputRevision++
+            return super.dispatchKeyEvent(event)
+        }
+    }.apply {
+        orientation = LinearLayout.VERTICAL
+        isFocusableInTouchMode = true
+        visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private val backdrop = theme.appearance.backdrops.attachPage(view, theme.colors)
+    internal val embeddedActions = if (embedded) SyncActionPair(theme, toolbar = true) else null
+    private val toolbar = SyncRows(theme)
+    private val list = SyncRows(theme, 12)
+    private val feedback = SyncRows(theme, 8)
+    private val feedbackScroll = SyncScroll(theme, feedback, limitToThird = true)
+    private val scroll = SyncScroll(theme, list)
+    private val bottom = SyncRows(theme)
+    private var restoreScroll = saved?.takeIf { it.containsKey("scroll") }?.getInt("scroll")
+    private val restoreScrollListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        applyRestoredScroll()
+    }
+    val expanded = mutableSetOf<String>()
+    val selectedPeers = mutableMapOf<String, NativeFolderPeerTarget>()
+    var reviewOnly = false
+    private data class WorkspaceIdentity(val account: String?, val host: String?, val generation: Long, val provider: String?)
+    private var lastIdentity: WorkspaceIdentity? = null
+    private var pendingWorkspace = saved?.getBundle("workspace")
+    private var lastFeedback: List<Any?>? = null
+    private var dialog: SyncNativeDialog? = null
+    var field: SyncNameField? = null
+    private var pausedName: Bundle? = null
+    private var queued = false
+    private val renderTask = Runnable {
+        queued = false
+        if (!closed) render()
+    }
+
+    init {
+        embeddedActions?.let { view.addView(it) }
+        view.addView(toolbar)
+        view.addView(feedbackScroll)
+        view.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        view.addView(bottom)
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        scope.launch { repository.recoveryChanges.collect { loadRecovery() } }
+        scope.launch { owner.state.collect { invalidate() } }
+        scope.launch { repository.busy.collect { invalidate() } }
+        if (!embedded) accessChanged()
+        if (pickerPending || prefs.contains(PICKER_ERROR_KEY)) resumePicker()
+    }
+
+    fun bind(visible: Boolean, accountId: String?, accountGeneration: Long, enabled: Boolean) {
+        if (closed) return
+        if (bound && this.visible == visible && expectedAccount == accountId && generation == accountGeneration && this.enabled == enabled) return
+        bound = true
+        this.visible = visible
+        this.expectedAccount = accountId
+        generation = accountGeneration
+        this.enabled = enabled
+        owner.embeddedContextChanged(accountId, accountGeneration, visible, enabled)
+        scheduleIfActive(visible && enabled && accountId != null)
+        view.visibility = if (visible) View.VISIBLE else View.GONE
+        embeddedActions?.visibility = view.visibility
+        if (!visible) {
+            returnFocus = null
+            retireDialog()
+        }
+        render()
+    }
+
+    fun takeToolbarActions(): View {
+        val pair = requireNotNull(embeddedActions)
+        if (pair.parent === view) view.removeView(pair)
+        pair.visibility = view.visibility
+        return pair
+    }
+
+    fun bindAppearance(rows: SyncRows) {
+        val pref = appearance ?: return
+        val palette = theme.colors.settingsControls
+        with(rows) {
+            label("appearance", "Theme", title = true)
+            val selector = retain("appearance-selector") {
+                theme.appearance.settingsSelectors.createSegmentedControl(context, palette)
+            }
+            val options = NativeThemeMode.entries.map { mode ->
+                NativeChoice(mode.name, if (mode == NativeThemeMode.SYSTEM) "System" else context.getString(mode.labelRes))
+            }
+            selector.bind(options, pref.mode.name, palette)
+            selector.onSelectionRequest = { id ->
+                val mode = NativeThemeMode.entries.singleOrNull { it.name == id }
+                if (mode != null) {
+                    pref.select(mode)
+                    refreshAppearance()
+                    this@NativeSyncScreen.invalidate()
+                }
+                mode != null
+            }
+        }
+    }
+
+    fun refreshAppearance() {
+        val pref = appearance ?: return
+        setDark(pref.dark)
+    }
+
+    fun setDark(dark: Boolean) {
+        if (closed || dark == theme.dark) return
+        theme.updateDark(dark)
+        theme.appearance.backdrops.bindPage(backdrop, theme.colors)
+        if (!embedded) theme.applyWindow(activity.window, view)
+        invalidate()
+    }
+
+    fun onResume() {
+        resumed = true
+        refreshAppearance()
+        pausedName = null
+        if (embedded) owner.embeddedLifecycleChanged(true) else gate?.refresh()
+        invalidate()
+    }
+
+    fun onPause() {
+        pausedName = captureName()
+        resumed = false
+        if (embedded) owner.embeddedLifecycleChanged(false)
+    }
+
+    private fun captureName(): Bundle? {
+        val editor = field ?: return null
+        editor.captureSelection()
+        return Bundle().apply {
+            putInt("start", draft.start)
+            putInt("end", draft.end)
+            putString("editing", draft.editingAccount ?: (draft.route as? SyncDialogRoute.Add)?.account?.takeIf { editor.isEditing() })
+        }
+    }
+
+    fun save(): Bundle {
+        val name = pausedName ?: captureName()
+        return draft.save().apply {
+            if (name != null) {
+                putInt("start", name.getInt("start"))
+                putInt("end", name.getInt("end"))
+                putString("new_space_name_editing_account", name.getString("editing"))
+            }
+            putString("launched-preparation", launchedPreparation)
+            putInt("scroll", restoreScroll ?: scroll.scrollY)
+            putBundle("workspace", pendingWorkspace ?: lastIdentity?.let { identity ->
+                Bundle().apply {
+                    putString("account", identity.account)
+                    putString("host", identity.host)
+                    putLong("generation", identity.generation)
+                    putString("provider", identity.provider)
+                    putStringArrayList("expanded", ArrayList(expanded))
+                    putBoolean("review", reviewOnly)
+                    putBundle("peers", Bundle().apply {
+                        selectedPeers.forEach { (folder, target) ->
+                            putBundle(folder, Bundle().apply {
+                                putString("account", target.accountPublicKey)
+                                putString("device", target.deviceId)
+                                putLong("generation", target.generation)
+                            })
+                        }
+                    })
+                }
+            })
+            backup.save(this)
+        }
+    }
+
+    private fun scheduleIfActive(active: Boolean) {
+        if (active && !scheduled) schedulePeriodicSync(activity)
+        scheduled = active
+    }
+
+    private fun accessChanged() {
+        val access = gate ?: return
+        owner.accessChanged(access.access.allowed)
+        scheduleIfActive(access.access.allowed)
+        invalidate()
+    }
+
+    private fun loadRecovery() {
+        recoveryJob?.cancel()
+        recoveryJob = scope.launch {
+            backup.notice = try { withContext(Dispatchers.IO) { repository.lastInfoNotice() } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { SyncInfoNotice(failure.message ?: "Could not load sync recovery information") }
+            invalidate()
+        }
+    }
+
+    private fun pickerChanged() {
+        if (!pickerPending && !prefs.contains(PICKER_ERROR_KEY)) {
+            pickerGeneration++
+            pickerError = null
+        }
+        invalidate()
+    }
+
+    private fun resumePicker() {
+        val admission = ++pickerGeneration
+        pickerWork++
+        scope.launch {
+            try {
+                val ready = repository.resumePendingFolderSelection()
+                if (admission == pickerGeneration) {
+                    pickerError = null
+                    if (ready) owner.pickerReady()
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
+                if (admission == pickerGeneration) pickerError = failure.message ?: failure.toString()
+            } finally {
+                pickerWork--
+                invalidate()
+            }
+        }
+        invalidate()
+    }
+
+    fun cancelPicker() {
+        pickerGeneration++
+        if (owner.cancelPreparedPicker()) { pickerChanged(); return }
+        try {
+            picker.requestCancel()
+            pickerChanged()
+            resumePicker()
+        } catch (failure: Exception) {
+            pickerError = failure.message ?: failure.toString()
+            invalidate()
+        }
+    }
+
+    fun choose(operation: PendingFolderOperation) {
+        if (!canChoose || operation.accountId != snapshot.accountId) return
+        try { owner.prepareFolderSelection(operation) } catch (failure: Exception) {
+            owner.reportLocalFailure(failure)
+            gate?.refresh()
+        }
+    }
+
+    private fun launchPrepared() {
+        if (!bound || launchedPreparation != null) return
+        val request = foreground.pickerLaunchRequest ?: return
+        if (request.failure != null) return
+        if (embedded && request.operation.accountId != expectedAccount) {
+            owner.cancelPreparedPicker()
+            return
+        }
+        if (!resumed || !visible || !enabled || gate?.access?.allowed == false) return
+        try {
+            launchedPreparation = request.preparationId
+            tree.launch(null)
+            owner.pickerLaunched(request.token)
+        } catch (failure: Exception) {
+            launchedPreparation = null
+            owner.pickerLaunchFailed(request.token, failure)
+        }
+    }
+
+    private fun invalidateScreen() = invalidate()
+    fun invalidate() {
+        if (!queued && !closed) {
+            queued = true
+            handler.post(renderTask)
+        }
+    }
+
+    private fun render() {
+        if (closed) return
+        launchPrepared()
+        if (!visible) return
+        if (foreground.completionRevision != lastCompletion) {
+            lastCompletion = foreground.completionRevision
+            gate?.refresh()
+        }
+        foreground.pickerCompletionToken?.takeUnless { it == draft.handledToken }?.let {
+            draft.handledToken = it
+            if (draft.route is SyncDialogRoute.Add || draft.route is SyncDialogRoute.Setup) closeRoute()
+            pickerChanged()
+        }
+        val identity = WorkspaceIdentity(snapshot.accountId, expectedAccount, generation, snapshot.providerGeneration)
+        if (lastIdentity != identity) {
+            expanded.clear()
+            selectedPeers.clear()
+            reviewOnly = false
+            lastIdentity = identity
+        }
+
+        pendingWorkspace?.let { state ->
+            if (identity.account != null && !changing &&
+                (identity.provider != null || state.getString("provider") == null)) {
+                val savedIdentity = WorkspaceIdentity(state.getString("account"), state.getString("host"),
+                    state.getLong("generation"), state.getString("provider"))
+                if (identity == savedIdentity) {
+                    expanded.addAll(state.getStringArrayList("expanded").orEmpty())
+                    reviewOnly = state.getBoolean("review")
+                    state.getBundle("peers")?.let { peers ->
+                        for (folder in peers.keySet()) {
+                            val peer = peers.getBundle(folder) ?: continue
+                            val account = peer.getString("account") ?: continue
+                            val device = peer.getString("device") ?: continue
+                            selectedPeers[folder] = NativeFolderPeerTarget(account, device, peer.getLong("generation"))
+                        }
+                    }
+                }
+                pendingWorkspace = null
+            }
+        }
+
+        if (gate != null && !gate.access.allowed) {
+            retireDialog()
+            feedback.update {}
+            feedbackScroll.visibility = View.GONE
+            toolbar.update {}
+            bottom.update {}
+            val warning = listOfNotNull(prefs.getString(PICKER_ERROR_KEY, null), pickerError).distinct()
+                .takeIf { it.isNotEmpty() }?.joinToString("\n")
+            gate.bind(list, warning, pickerWork == 0 && !foreground.busy, ::cancelPicker.takeIf { pickerPending }) {
+                backup.bind(this)
+                bindAppearance(this)
+            }
+        } else {
+            bindWorkspace(toolbar, feedback, list, bottom)
+            val notices = listOf(snapshot.detachedFolder, error, snapshot.reusedFolderSelection, failedLaunch, pickerPending)
+            if (notices != lastFeedback) {
+                feedbackScroll.scrollTo(0, 0)
+                lastFeedback = notices
+            }
+            feedbackScroll.visibility = if (feedback.childCount > 0) View.VISIBLE else View.GONE
+            if (resumed && view.isAttachedToWindow) bindDialogs()
+            restoreSetupFocus()
+        }
+        if (restoreScroll != null && hasScrollContent()) {
+            scroll.addOnLayoutChangeListener(restoreScrollListener)
+            scroll.requestLayout()
+        }
+    }
+
+    private fun hasScrollContent() =
+        list.childCount > 0 && ((snapshot.accountId != null && !changing) || gate?.access?.allowed == false)
+
+    private fun applyRestoredScroll() {
+        val y = restoreScroll ?: return
+        if (!visible || !scroll.isShown || scroll.width <= 0 || scroll.height <= 0 || list.height <= 0 || !hasScrollContent()) return
+        scroll.scrollTo(0, y)
+        restoreScroll = null
+        scroll.removeOnLayoutChangeListener(restoreScrollListener)
+    }
+
+    fun modal(key: String, title: String, guarded: Boolean = false, dismissible: Boolean = true,
+              cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
+        if (dialog?.key != key) {
+            retireDialog()
+            dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel)
+        }
+        dialog!!.bind(title, cancel, dismissible, content, actions)
+    }
+
+    fun retireDialog() {
+        field?.captureSelection()
+        field = null
+        dialog?.close()
+        dialog = null
+    }
+
+    fun closeRoute() {
+        retireDialog()
+        draft.route = null
+        draft.editingAccount = null
+        pausedName = null
+        invalidate()
+    }
+
+    fun dismissFolderDraft() {
+        val setup = (draft.route as? SyncDialogRoute.Setup)?.item
+        closeSyncFolderDraft(owner, ::cancelPicker, ::closeRoute)
+        if (setup != null) returnFocus = "setup:${setup.accountId}:${setup.id}" to inputRevision
+    }
+
+    private fun restoreSetupFocus() {
+        val pending = returnFocus ?: return
+        if (pending.second != inputRevision || draft.route != null || dialog != null || !canChoose) {
+            returnFocus = null
+            return
+        }
+        if (!view.hasWindowFocus()) return
+        view.postOnAnimation {
+            if (returnFocus != pending || pending.second != inputRevision || !view.hasWindowFocus()) return@postOnAnimation
+            returnFocus = null
+            val target = view.findViewWithTag<View>(pending.first) ?: return@postOnAnimation
+            if (!closed && visible && canChoose && target.isEnabled && draft.route == null && dialog == null) {
+                if (!view.isInTouchMode && !target.requestFocus()) return@postOnAnimation
+                target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height))
+            }
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        scroll.removeOnLayoutChangeListener(restoreScrollListener)
+        handler.removeCallbacks(renderTask)
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+        scope.cancel()
+        tree.unregister()
+        gate?.close()
+        retireDialog()
+        feedbackScroll.close()
+        feedback.close()
+        scroll.close()
+        embeddedActions?.apply {
+            visibility = View.GONE
+            close()
+        }
+        toolbar.close()
+        list.close()
+        bottom.close()
+        view.removeAllViews()
+    }
+}

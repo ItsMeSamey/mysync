@@ -1,0 +1,165 @@
+package com.smallthingz.centeralsync
+
+import android.os.Bundle
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
+import com.smallthingz.centeralsync.ui.theme.SyncTheme
+
+internal sealed interface SyncDialogRoute {
+    data class Add(val account: String) : SyncDialogRoute
+    data class Setup(val item: AvailableSet, val provider: String?, val generation: Long) : SyncDialogRoute
+    data class Mode(val setId: String, val account: String?, val original: SyncMode) : SyncDialogRoute
+    data class Sharing(val setId: String, val account: String?) : SyncDialogRoute
+}
+
+internal class SyncDrafts(saved: Bundle?) {
+    private fun mode(value: String?) = SyncMode.entries.firstOrNull { it.wireName == value } ?: SyncMode.SendReceive
+    private val legacyAccount = saved?.getString("new_space_name_editing_account")
+        ?.takeIf { !saved.containsKey("name") && saved.containsKey("new_space_name_editing_text") }
+    var route: SyncDialogRoute? = when (saved?.getString("route")) {
+        "add" -> saved.getString("account")?.let { SyncDialogRoute.Add(it) }
+        "setup" -> saved.getString("id")?.let { id ->
+            SyncDialogRoute.Setup(AvailableSet(id, saved.getString("folderName").orEmpty(), saved.getString("account"),
+                saved.getBoolean("write").takeIf { saved.containsKey("write") }), saved.getString("provider"), saved.getLong("generation"))
+        }
+        "mode" -> saved.getString("id")?.let { SyncDialogRoute.Mode(it, saved.getString("account"), mode(saved.getString("original"))) }
+        "sharing" -> saved.getString("id")?.let { SyncDialogRoute.Sharing(it, saved.getString("account")) }
+        else -> legacyAccount?.let { SyncDialogRoute.Add(it) }
+    }
+    var name = (saved?.getString("name") ?: saved?.getString("new_space_name_editing_text")).orEmpty()
+    var start = saved?.getInt("start", saved.getInt("new_space_name_editing_selection_start"))?.coerceIn(0, name.length) ?: 0
+    var end = saved?.getInt("end", saved.getInt("new_space_name_editing_selection_end"))?.coerceIn(0, name.length) ?: 0
+    var editingAccount = saved?.getString("new_space_name_editing_account")
+    var selectedMode = mode(saved?.getString("mode"))
+    val groups = saved?.getStringArrayList("groups").orEmpty().toMutableSet()
+    val optionModes = saved?.getBundle("options")?.let { Bundle(it) } ?: Bundle()
+    var handledToken = saved?.getString("handled-picker")
+    var setupDetails = saved?.getBoolean("setupDetails") == true
+
+    fun beginAdd(account: String) {
+        route = SyncDialogRoute.Add(account)
+        name = ""
+        start = 0
+        end = 0
+        selectedMode = SyncMode.SendReceive
+        editingAccount = null
+        groups.clear()
+    }
+
+    fun save() = Bundle().apply {
+        when (val current = route) {
+            is SyncDialogRoute.Add -> { putString("route", "add"); putString("account", current.account) }
+            is SyncDialogRoute.Setup -> {
+                putString("route", "setup")
+                putString("id", current.item.id)
+                putString("folderName", current.item.name)
+                putString("account", current.item.accountId)
+                current.item.canWrite?.let { putBoolean("write", it) }
+                putString("provider", current.provider)
+                putLong("generation", current.generation)
+            }
+            is SyncDialogRoute.Mode -> {
+                putString("route", "mode")
+                putString("id", current.setId)
+                putString("account", current.account)
+                putString("original", current.original.wireName)
+            }
+            is SyncDialogRoute.Sharing -> {
+                putString("route", "sharing")
+                putString("id", current.setId)
+                putString("account", current.account)
+            }
+            null -> Unit
+        }
+        putString("name", name)
+        putInt("start", start)
+        putInt("end", end)
+        putString("new_space_name_editing_account", editingAccount)
+        putString("mode", selectedMode.wireName)
+        putStringArrayList("groups", ArrayList(groups))
+        putBundle("options", Bundle(optionModes))
+        putString("handled-picker", handledToken)
+        putBoolean("setupDetails", setupDetails)
+    }
+}
+
+internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, changed: () -> Unit) :
+    FrameLayout(theme.context), AutoCloseable {
+    private val recipe = theme.appearance.joinedFields
+    private val field = recipe.createField(context, theme.colors, "Name (optional)")
+    val editor = field.editor
+    private val account = (draft.route as SyncDialogRoute.Add).account
+
+    private val group = recipe.createGroup(context, theme.colors, field)
+    private var colors = theme.colors
+    private var nameWatcher: TextWatcher? = null
+
+    init {
+        addView(group.view)
+        editor.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        editor.setSingleLine(true)
+        editor.imeOptions = EditorInfo.IME_ACTION_DONE
+        editor.setText(draft.name)
+        editor.setSelection(draft.start, draft.end)
+        nameWatcher = editor.doAfterTextChanged { value ->
+            draft.name = value.toString()
+            draft.editingAccount = null
+            changed()
+        }
+    }
+
+    fun bind(enabled: Boolean, error: String?) {
+        if (nameWatcher == null) return
+        if (colors != theme.colors) {
+            colors = theme.colors
+            group.bindPalette(colors)
+        }
+        if (editor.isEnabled != enabled) field.setEditorEnabled(enabled)
+        field.setError(error)
+        if (enabled && hasWindowFocus() && draft.editingAccount == account) restoreEditing()
+    }
+
+    fun captureSelection() {
+        if (nameWatcher == null) return
+        draft.start = editor.selectionStart.coerceIn(0, draft.name.length)
+        draft.end = editor.selectionEnd.coerceIn(0, draft.name.length)
+    }
+
+    fun isEditing() = editor.isEnabled && editor.hasFocus() &&
+        ViewCompat.getRootWindowInsets(editor)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (nameWatcher != null && hasWindowFocus && editor.isEnabled && draft.editingAccount == account) restoreEditing()
+    }
+
+    private fun restoreEditing() {
+        if (!editor.requestFocus()) return
+        editor.setSelection(draft.start, draft.end)
+        draft.editingAccount = null
+        ViewCompat.getWindowInsetsController(editor)?.show(WindowInsetsCompat.Type.ime())
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (nameWatcher != null && event.actionMasked == MotionEvent.ACTION_DOWN) draft.editingAccount = null
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (nameWatcher != null && event.action == KeyEvent.ACTION_DOWN) draft.editingAccount = null
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun close() {
+        nameWatcher?.let(editor::removeTextChangedListener)
+        nameWatcher = null
+    }
+}

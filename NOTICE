@@ -18,5 +18,10 @@ Imported and vendored code, dependencies, fonts, icons and other third-party
 assets retain their own copyright and license notices. This declaration does
 not replace those notices. Preserve them when redistributing the project.
 
+Android uses Kotlin-UI from https://github.com/SmallThingz/kotlin-ui at
+2157cd709499b520e933ae250aa97134bf93300f. Its Apache-2.0 and component-specific
+notices are preserved in the sibling Centeral source and packaged under
+assets/third_party/kotlin-ui/.
+
 Source: https://github.com/SmallThingz/centeral
-Source branch: handoff-20261124-centeralsync
+Source branch: android-kotlin-ui-20261127-sync

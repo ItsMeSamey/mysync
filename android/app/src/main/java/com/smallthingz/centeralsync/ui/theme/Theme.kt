@@ -1,61 +1,74 @@
 package com.smallthingz.centeralsync.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.view.View
 import android.view.Window
-import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.smallthingz.centeralsync.R
+import smallthingz.ui.components.NativeThemeMode
+import smallthingz.ui.components.NativeUiAppearance
+import smallthingz.ui.text.font.createFontFamilyResolver
+import smallthingz.ui.unit.Density
 
-@Composable
-@Suppress("DEPRECATION") // Status-bar color is set only before enforced edge-to-edge.
-fun CenteralSyncTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else if (dark) darkColorScheme() else lightColorScheme()
-    val activity = LocalActivity.current
-    val view = LocalView.current
-    SideEffect {
-        activity?.window?.let { window ->
-            applyNavigationBarAppearance(window, view, colors.surface.toArgb(), dark)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                val statusBarColor = colors.surface.toArgb()
-                if (window.statusBarColor != statusBarColor) window.statusBarColor = statusBarColor
-            }
-            val controller = WindowCompat.getInsetsController(window, view)
-            val lightStatusBars = !dark
-            if (controller.isAppearanceLightStatusBars != lightStatusBars) {
-                controller.isAppearanceLightStatusBars = lightStatusBars
-            }
-        }
+/** The standalone app owns this setting. Embedded presentation receives its host's resolved mode. */
+internal class SyncAppearancePreference(private val activity: Activity) {
+    private val prefs = activity.getSharedPreferences("centeralsync.appearance", Context.MODE_PRIVATE)
+    val mode get() = NativeThemeMode.entries.firstOrNull { it.name == prefs.getString("theme", null) }
+        ?: NativeThemeMode.SYSTEM
+    val dark get() = when (mode) {
+        NativeThemeMode.SYSTEM -> systemDark(activity)
+        NativeThemeMode.LIGHT -> false
+        NativeThemeMode.DARK -> true
     }
-    MaterialTheme(colorScheme = colors, content = content)
+
+    fun select(value: NativeThemeMode) {
+        prefs.edit().putString("theme", value.name).apply()
+        applyActivityStyle()
+    }
+
+    fun applyActivityStyle() {
+        activity.setTheme(if (dark) R.style.Theme_CenteralSync_Dark else R.style.Theme_CenteralSync_Light)
+    }
 }
 
-@Suppress("DEPRECATION") // Explicit navigation-bar colors apply only before enforced edge-to-edge.
-internal fun applyNavigationBarAppearance(
-    window: Window,
-    view: View,
-    surfaceColor: Int,
-    dark: Boolean,
-) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) return
-    if (window.navigationBarColor != surfaceColor) window.navigationBarColor = surfaceColor
-    val controller = WindowCompat.getInsetsController(window, view)
-    val lightNavigationBars = !dark
-    if (controller.isAppearanceLightNavigationBars != lightNavigationBars) {
-        controller.isAppearanceLightNavigationBars = lightNavigationBars
+private fun systemDark(context: Context) =
+    context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
+/** Resolve against the Activity or dialog window, including its display and font scale. */
+internal class SyncTheme(val context: Context) {
+    val appearance = NativeUiAppearance.Default
+    var dark = systemDark(context)
+        private set
+    var colors = appearance.resolveColorScheme(context, dark)
+        private set
+
+    fun updateDark(value: Boolean) {
+        if (dark == value) return
+        dark = value
+        colors = appearance.resolveColorScheme(context, value)
     }
+
+    val density = Density(context)
+    val fonts = createFontFamilyResolver(context)
+
+    @Suppress("DEPRECATION")
+    fun applyWindow(window: Window, view: View) {
+        window.setBackgroundDrawable(appearance.backdrops.windowBackground(colors))
+        applyNavigationBarAppearance(window, view, colors.background, dark)
+        if (Build.VERSION.SDK_INT < 35) window.statusBarColor = colors.background
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+internal fun applyNavigationBarAppearance(window: Window, view: View, surfaceColor: Int, dark: Boolean) {
+    if (Build.VERSION.SDK_INT >= 35) return
+    if (window.navigationBarColor != surfaceColor) window.navigationBarColor = surfaceColor
+    WindowCompat.getInsetsController(window, view).isAppearanceLightNavigationBars = !dark
 }

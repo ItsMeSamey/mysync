@@ -1,0 +1,932 @@
+package com.smallthingz.centeralsync
+
+import android.app.Activity
+import android.app.Dialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.ComponentDialog
+import androidx.startup.AppInitializer
+import androidx.work.WorkManager
+import androidx.work.WorkManagerInitializer
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.util.ReflectionHelpers
+import smallthingz.ui.components.NativeChip
+import smallthingz.ui.components.NativeFloatingPanelSurface
+import smallthingz.ui.components.NativeMaterialButtonView
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w360dp-h640dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeSyncUiTest : NativeSyncFrameTest() {
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val prefs get() = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
+    private var controller: ActivityController<out Activity>? = null
+
+    @After fun close() {
+        controller?.pause()?.stop()?.destroy()
+        WorkManager.getInstance(app).cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
+    }
+
+    private fun standalone(configure: (AccountTestProvider) -> Unit = {}): ActivityController<MainActivity> {
+        configure(installAccountTestProvider(app))
+        shadowOf(app.packageManager).addOrUpdateProvider(ProviderInfo().apply {
+            authority = ProviderAccess.AUTHORITY
+            packageName = ProviderAccess.PACKAGE
+            name = "TestCenteralProvider"
+            exported = true
+            readPermission = ProviderAccess.PERMISSION
+        })
+        shadowOf(app).grantPermissions(ProviderAccess.PERMISSION)
+        AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
+        return Robolectric.buildActivity(MainActivity::class.java).also {
+            controller = it
+            it.create().start().postCreate(null).resume().visible()
+            it.focusAttachedWindow()
+        }
+    }
+
+    private fun dialog(): Dialog {
+        await("Missing native dialog") { ShadowDialog.getLatestDialog()?.isShowing == true }
+        return requireNotNull(ShadowDialog.getLatestDialog()).also(::focus)
+    }
+
+    private val Dialog.decor: View get() = requireNotNull(window).decorView
+    private fun editor(dialog: Dialog) = dialog.decor.descendants().filterIsInstance<EditText>().single()
+    private fun mode(dialog: Dialog, mode: SyncMode) = dialog.decor.descendants().filterIsInstance<NativeChip>()
+        .single { it.text.toString() == mode.label }
+
+    private fun Dialog.awaitSettledPanel() {
+        val surface = decor.descendants().filterIsInstance<NativeFloatingPanelSurface>().single()
+        val bounds = Rect()
+        await("Dialog panel never reached its final visible bounds") {
+            surface.isLaidOut && !surface.isLayoutRequested && surface.alpha == 1f &&
+                surface.translationX == 0f && surface.translationY == 0f &&
+                surface.getGlobalVisibleRect(bounds) && bounds.width() == surface.width && bounds.height() == surface.height
+        }
+    }
+
+    private fun focus(dialog: Dialog) {
+        await("Dialog decor did not attach") { dialog.decor.isAttachedToWindow && dialog.decor.windowToken != null }
+        val root = requireNotNull(ReflectionHelpers.callInstanceMethod<Any?>(dialog.decor, "getViewRootImpl"))
+        Shadow.extract<ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+        await("Dialog did not receive window focus") { dialog.decor.hasWindowFocus() }
+    }
+
+    // Robolectric models IME requests but not root-window IME insets. Model only
+    // the owned dialog's ViewRootImpl; leave the View/ViewGroup shadow hierarchy intact.
+    @org.robolectric.annotation.Implements(className = "android.view.ViewRootImpl", isInAndroidSdk = false)
+    class DialogRootInsetsShadow : org.robolectric.shadows.ShadowViewRootImpl() {
+        @org.robolectric.annotation.RealObject
+        private lateinit var ownedRoot: Any
+
+        companion object {
+            private val modeled = java.util.IdentityHashMap<Any, android.view.WindowInsets>()
+            fun model(view: View, insets: android.view.WindowInsets): Any {
+                val root = requireNotNull(org.robolectric.util.ReflectionHelpers
+                    .callInstanceMethod<Any?>(view, "getViewRootImpl"))
+                synchronized(modeled) {
+                    check(!modeled.containsKey(root)) { "Dialog root insets already modeled" }
+                    modeled[root] = insets
+                }
+                return root
+            }
+            fun remove(root: Any) = synchronized(modeled) { modeled.remove(root) }
+        }
+
+        @org.robolectric.annotation.Implementation(minSdk = 35)
+        protected fun getWindowInsets(forceConstruct: Boolean): android.view.WindowInsets? =
+            synchronized(modeled) { modeled[ownedRoot] }
+                ?: org.robolectric.shadow.api.Shadow.directlyOn<android.view.WindowInsets?>(
+                    ownedRoot, "android.view.ViewRootImpl", "getWindowInsets",
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                        java.lang.Boolean.TYPE, forceConstruct))
+    }
+
+    @Test @Config(shadows = [DialogRootInsetsShadow::class])
+    fun draftSelectionAndModeSurviveActivityRecreationAndBackClearsDraft() {
+        val host = standalone()
+        click(host.get().window.decorView, "Add folder")
+        val before = dialog()
+        val original = editor(before)
+        original.setText("Family archive")
+        original.setSelection(3, 9)
+        assertTrue(mode(before, SyncMode.SendOnly).performClick())
+        await("Send only was not published") { mode(before, SyncMode.SendOnly).isChecked }
+        assertSame(original, editor(before))
+        val oldActivity = host.get()
+        assertTrue(original.requestFocus())
+        original.setSelection(3, 9)
+        val insets = android.view.WindowInsets.Builder(requireNotNull(before.decor.rootWindowInsets))
+            .setInsets(android.view.WindowInsets.Type.ime(), android.graphics.Insets.of(0, 0, 0, 160))
+            .setVisible(android.view.WindowInsets.Type.ime(), true).build()
+        val modeledRoot = DialogRootInsetsShadow.model(before.decor, insets)
+        try {
+            host.configurationChange(Configuration(oldActivity.resources.configuration).apply {
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+            }).visible()
+        } finally {
+            DialogRootInsetsShadow.remove(modeledRoot)
+        }
+        assertNotSame(oldActivity, host.get())
+        val after = dialog()
+        assertNotSame(before, after)
+        assertFalse(before.isShowing)
+        await("Restored editing focus unavailable") { editor(after).isEnabled && editor(after).hasFocus() }
+        assertEquals("Family archive", editor(after).text.toString())
+        assertEquals(3, editor(after).selectionStart)
+        assertEquals(9, editor(after).selectionEnd)
+        assertTrue(mode(after, SyncMode.SendOnly).isChecked)
+        val retired = editor(after)
+        (after as ComponentDialog).onBackPressedDispatcher.onBackPressed()
+        await("Back did not dismiss draft") { !after.isShowing }
+        click(host.get().window.decorView, "Add folder")
+        val reopened = dialog()
+        assertEquals("", editor(reopened).text.toString())
+        assertTrue(mode(reopened, SyncMode.SendReceive).isChecked)
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        editor(reopened).setText("New draft")
+        retired.setText("Late write from the dismissed dialog")
+        rotate(host)
+        assertEquals("New draft", editor(dialog()).text.toString())
+    }
+
+    @Test fun availableReadOnlyFolderKeepsPublishingModesDisabledThroughRecreation() {
+        val id = "e".repeat(32)
+        val host = standalone {
+            it.availableResources = syncFixtureResources(app, mapOf(id to "Family archive"))
+            it.canWrite = false
+        }
+        click(host.get().window.decorView, "Set up folder Family archive")
+        val first = dialog()
+        assertTrue(mode(first, SyncMode.ReceiveOnly).isChecked)
+        assertFalse(mode(first, SyncMode.SendOnly).isEnabled)
+        assertFalse(mode(first, SyncMode.SendReceive).performClick())
+        click(first.decor, "Folder details for Family archive")
+        host.configurationChange(Configuration(host.get().resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_LANDSCAPE
+        }).visible()
+        val restored = dialog()
+        assertFalse(first.isShowing)
+        assertTrue(mode(restored, SyncMode.ReceiveOnly).isChecked)
+        assertFalse(mode(restored, SyncMode.SendReceive).isEnabled)
+        await("Expanded details did not restore the folder identity") {
+            restored.decor.descendants().filterIsInstance<android.widget.TextView>().any { it.text.toString() == "Space ID: $id" }
+        }
+        await("Restored read-only chooser is not enabled") {
+            button(restored.decor, "Choose local folder for Family archive") != null
+        }
+    }
+
+    @Test @Config(qualifiers = "w900dp-h412dp-land-mdpi")
+    fun readOnlyLandscapeNormalText() = landscapeSetup(1f)
+
+    @Test @Config(qualifiers = "w900dp-h412dp-land-mdpi")
+    fun readOnlyLandscapeLargeText() = landscapeSetup(2f)
+
+    private fun landscapeSetup(font: Float) {
+        RuntimeEnvironment.setFontScale(font)
+        val name = "Centeral-QA-Pair-${"1".repeat(32)}"
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.availableResources = syncFixtureResources(app, mapOf("e".repeat(32) to name))
+            it.canWrite = false
+        }
+        val launcher = "Set up folder $name"
+        click(host.get().window.decorView, launcher)
+        val panel = dialog()
+        val mutations = provider.mutations
+        val reason = requireNotNull(text(panel.decor, "This account currently has read-only access."))
+        val scroll = generateSequence(reason.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        fun rect(view: View): android.graphics.Rect {
+            val bounds = android.graphics.Rect()
+            assertTrue("Clipped ${view.tag}", view.getGlobalVisibleRect(bounds))
+            assertEquals(view.height, bounds.height())
+            assertEquals(view.width, bounds.width())
+            return bounds
+        }
+        panel.awaitSettledPanel()
+        await("Read-only guidance never became fully visible at the initial scroll position") {
+            val bounds = Rect()
+            reason.isLaidOut && !reason.isLayoutRequested && reason.getGlobalVisibleRect(bounds) &&
+                bounds.width() == reason.width && bounds.height() == reason.height
+        }
+        val line = requireNotNull(reason.layout)
+        assertEquals(reason.text.length, line.getLineEnd(line.lineCount - 1))
+        assertEquals(0, scroll.scrollY)
+        assertTrue(rect(reason).bottom <= IntArray(2).also(mode(panel, SyncMode.ReceiveOnly)::getLocationOnScreen)[1])
+        for (choice in SyncMode.entries) {
+            val chip = mode(panel, choice)
+            assertEquals(!choice.publishes, chip.isEnabled)
+            assertEquals(!choice.publishes, chip.isChecked)
+            if (choice.publishes) assertFalse(chip.performClick())
+        }
+        fun actionBounds() = listOf("Choose local folder for $name", "Cancel").map {
+            val action = requireNotNull(button(panel.decor, it))
+            assertFalse(generateSequence(action.parent) { parent -> parent.parent }.any { parent -> parent === scroll })
+            val target = rect(action.parent as View)
+            assertTrue(target.width() >= action.context.dp(48) && target.height() >= action.context.dp(48))
+            target
+        }
+        val before = actionBounds()
+        assertFalse(Rect.intersects(before[0], before[1]))
+        val receive = mode(panel, SyncMode.ReceiveOnly)
+        if (font > 1f) receive.requestRectangleOnScreen(Rect(0, 0, receive.width, receive.height), true)
+        assertTrue("Receive only must fit inside the body", rect(scroll).contains(rect(receive)))
+        assertEquals(before, actionBounds())
+
+        click(panel.decor, "Folder details for $name")
+        val accountLabel = "Account ID: $TEST_SYNC_ACCOUNT"
+        await("Expanded folder identity did not lay out inside the body") {
+            text(panel.decor, accountLabel)?.let { it.isLaidOut && !it.isLayoutRequested } == true && !scroll.isLayoutRequested
+        }
+        val viewport = rect(scroll)
+        val expandedActions = actionBounds()
+        assertFalse(Rect.intersects(expandedActions[0], expandedActions[1]))
+        assertTrue(expandedActions.all { it.top >= viewport.bottom })
+
+        val body = scroll.getChildAt(0)
+        val end = (body.height - scroll.height + scroll.paddingTop + scroll.paddingBottom).coerceAtLeast(0)
+        scroll.scrollTo(0, end)
+        assertEquals("The viewport must reach the end of the expanded details", end, scroll.scrollY)
+        val account = requireNotNull(text(panel.decor, accountLabel))
+        assertTrue("The whole final account ID must be visible", viewport.contains(rect(account)))
+        val accountLayout = requireNotNull(account.layout)
+        assertEquals(accountLabel.length, accountLayout.getLineEnd(accountLayout.lineCount - 1))
+        repeat(accountLayout.lineCount) { assertEquals(0, accountLayout.getEllipsisCount(it)) }
+        assertEquals(expandedActions, actionBounds())
+        assertEquals(mutations, provider.mutations)
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+    }
+
+    @Test fun catalogRenameInsertionAndBackRetainTheExactLauncherAndSetupChoice() {
+        val id = "e".repeat(32)
+        val neighbor = "d".repeat(32)
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.availableResources = syncFixtureResources(app, mapOf(id to "Original folder"))
+        }
+        val root = host.get().window.decorView
+        val launcherLabel = "Set up folder Original folder"
+        await("No catalog action") { button(root, launcherLabel) != null }
+        val launcher = requireNotNull(button(root, launcherLabel))
+        assertTrue(launcher.requestFocusFromTouch())
+        click(root, launcherLabel)
+        val first = dialog()
+        val selected = mode(first, SyncMode.ReceiveOnly)
+        assertTrue(selected.performClick())
+        await("Mode did not update") { selected.isChecked }
+        provider.availableResources = syncFixtureResources(app, linkedMapOf(neighbor to "Adjacent folder", id to "Renamed folder"))
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("Renamed catalog item replaced setup or lost the draft") {
+            first.isShowing && !owner(host).state.value.busy && text(first.decor, "Set up folder · Renamed folder") != null &&
+                button(first.decor, "Choose local folder for Renamed folder") != null && selected.isChecked
+        }
+        val mutations = provider.mutations
+        owner(host).reportLocalFailure(IllegalStateException("Local setup feedback"))
+        await("Refresh feedback replaced the open setup") {
+            text(first.decor, "Local setup feedback") != null && mode(first, SyncMode.ReceiveOnly) === selected && selected.isChecked
+        }
+        click(first.decor, "Folder details for Renamed folder")
+        await("Missing original folder identity after insertion") { text(first.decor, "Space ID: $id") != null }
+        assertNull(text(first.decor, "Space ID: $neighbor"))
+        (first as ComponentDialog).onBackPressedDispatcher.onBackPressed()
+        await("Back left setup open") { !first.isShowing }
+        host.focusAttachedWindow()
+        await("Back did not return keyboard focus to the same renamed launcher") {
+            button(root, "Set up folder Renamed folder") === launcher && launcher.hasFocus()
+        }
+        click(root, "Set up folder Renamed folder")
+        val reopened = dialog()
+        assertTrue(mode(reopened, SyncMode.ReceiveOnly).isChecked)
+        assertNull(text(reopened.decor, "Space ID: $id"))
+        click(reopened.decor, "Cancel")
+        await("Cancel left setup open") { !reopened.isShowing }
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+        assertTrue(SyncRepository(app).sets().isEmpty())
+        assertEquals(mutations, provider.mutations)
+
+        host.focusAttachedWindow()
+        val folder = requireNotNull(root.findViewWithTag<View>("card:offer:$TEST_SYNC_ACCOUNT:$id"))
+        val adjacent = requireNotNull(root.findViewWithTag<View>("card:offer:$TEST_SYNC_ACCOUNT:$neighbor"))
+        val list = folder.parent as ViewGroup
+        assertTrue(list.indexOfChild(adjacent) in 0 until list.indexOfChild(folder))
+        val details = requireNotNull(button(folder, "Folder details for Renamed folder"))
+        assertTrue(details.requestFocusFromTouch())
+        provider.availableResources = syncFixtureResources(app, linkedMapOf(id to "Renamed folder", neighbor to "Adjacent folder"))
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("Reordering existing offers lost the focused details action") {
+            !owner(host).state.value.busy && list.indexOfChild(folder) in 0 until list.indexOfChild(adjacent) &&
+                root.findFocus() === details
+        }
+    }
+
+    @Test fun signedOutAndPendingDiscoveryShowMismatchOnlyAfterTheNewAccountIsKnown() {
+        saveFolders(listOf("Saved account fixture"))
+        lateinit var provider: AccountTestProvider
+        val host = standalone { provider = it; it.account = null }
+        val root = host.get().window.decorView
+        val warning = "Switch to this folder's account and retry discovery before syncing."
+        await("Missing signed-out saved folder") {
+            text(root, "Saved account fixture") != null && !owner(host).state.value.busy &&
+                owner(host).state.value.snapshot.errors.contains("Centeral is not signed in")
+        }
+        assertNull(text(root, warning))
+        assertNull(text(root, "Another account"))
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        provider.account = TEST_OTHER_ACCOUNT
+        provider.beforeScoped = {
+            entered.countDown()
+            check(release.await(20, TimeUnit.SECONDS))
+        }
+        try {
+            click(root, "Refresh and sync")
+            await("Discovery did not reach the held scoped call") { entered.count == 0L && owner(host).state.value.busy }
+            assertNull(text(root, warning))
+            assertNull(text(root, "Another account"))
+        } finally { release.countDown() }
+        await("Missing warning for a verified foreign account") {
+            text(root, warning) != null && text(root, "Another account") != null && !owner(host).state.value.busy
+        }
+        assertNull(button(root, "Resume"))
+        assertNull(button(root, "Sync now"))
+    }
+
+    @Test fun standaloneThemeRebindsSelectorAndSurvivesRecreation() {
+        val host = standalone()
+        val activity = host.get()
+        val root = activity.window.decorView
+        fun choice(view: View, label: String) = view.descendants().filterIsInstance<NativeChip>()
+            .single { it.text.toString() == label }
+        await("Theme selector missing") { root.findViewWithTag<View>("appearance-selector") != null && root.hasWindowFocus() }
+        val selector = root.findViewWithTag<View>("appearance-selector")
+        assertTrue(choice(root, "System").isChecked)
+        assertTrue(choice(root, "Dark").performClick())
+        await("Dark theme was not applied") { choice(root, "Dark").isChecked }
+        assertSame(selector, root.findViewWithTag<View>("appearance-selector"))
+        assertFalse(androidx.core.view.WindowCompat.getInsetsController(activity.window, root).isAppearanceLightStatusBars)
+        host.configurationChange(Configuration(activity.resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_LANDSCAPE
+        }).visible().focusAttachedWindow()
+        val restored = host.get().window.decorView
+        await("Dark preference did not survive recreation") {
+            restored.findViewWithTag<View>("appearance-selector") != null && choice(restored, "Dark").isChecked
+        }
+        assertTrue(choice(restored, "Light").performClick())
+        await("Light system bars not applied") {
+            androidx.core.view.WindowCompat.getInsetsController(host.get().window, restored).isAppearanceLightStatusBars
+        }
+    }
+
+    @Test fun configuredFolderKeepsItsControlsDuringModeChangeResumeAndPause() {
+        val set = JSONObject().put("id", "c".repeat(32)).put("name", "Local archive")
+            .put("tree_uri", "content://test.documents/tree/root").put("group_ids", JSONArray())
+            .put("account_id", TEST_SYNC_ACCOUNT).put("enabled", false)
+        assertTrue(prefs.edit().putString("sets", JSONArray().put(set).toString()).commit())
+        val host = standalone()
+        val root = host.get().window.decorView
+        click(root, "Details & sharing")
+        click(root, "Sync mode: Send and receive")
+        val change = dialog()
+        assertTrue(mode(change, SyncMode.SendOnly).performClick())
+        await("Mode draft did not change") { mode(change, SyncMode.SendOnly).isChecked }
+        click(change.decor, "Save mode")
+        val repository = SyncRepository(app)
+        await("Saved folder did not adopt Send only") {
+            repository.sets().single().mode == SyncMode.SendOnly && !change.isShowing && button(root, "Resume") != null
+        }
+        val resume = requireNotNull(button(root, "Resume"))
+        assertTrue(resume.performClick())
+        await("Folder did not resume") { repository.sets().single().enabled && button(root, "Pause") === resume }
+        click(root, "Pause")
+        await("Folder did not pause") { !repository.sets().single().enabled && button(root, "Resume") === resume }
+    }
+
+    @Test fun admittedFolderSyncRetainsLongNameSharingAndHistoryAtNormalText() = heldFolder(1f)
+
+    @Test fun admittedFolderSyncRetainsLongNameSharingAndHistoryAtLargeText() = heldFolder(2f)
+
+    private fun heldFolder(font: Float) {
+        RuntimeEnvironment.setFontScale(font)
+        val name = "Shared research notes and reference material retained on this device"
+        val id = saveFolders(listOf(name)).single()
+        val key = LOCAL_RESULT_PREFIX + id
+        val rows = JSONArray(prefs.getString("sets", null))
+        rows.getJSONObject(0).put("last_sync_ms", 123456789L).put("last_conflict_count", 2).put("last_conflict_ms", 123456789L)
+        val recorded = JSONObject().put("version", 1).put("set_id", id).put("account_id", TEST_SYNC_ACCOUNT)
+            .put("tree_authority", "test.documents").put("tree_document_id", id).put("completed_at_ms", 123456789L)
+            .put("outgoing_changes", 2).put("incoming_changes", 1).put("conflicts", 2)
+            .put("mode", "send_receive").put("provider_generation", "historical-owner").toString()
+        val error = "Owned cleanup remains unresolved"
+        assertTrue(prefs.edit().putString("sets", rows.toString()).putString(key, recorded).putString("last_error", error).commit())
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.availableResources = syncFixtureResources(app)
+            fun group(label: String, grants: Int?) = JSONObject().put("id", label).put("name", label).apply {
+                grants?.let { put("resources", JSONArray(syncResourceKinds(id).keys.take(it).map { resource ->
+                    JSONObject().put("app_id", CenteralClient.APP_ID).put("resource_id", resource)
+                })) }
+            }
+            it.groups = JSONArray().put(group("Archive", 3)).put(group("Family", 3)).put(group("Work", 3))
+                .put(group("Partial", 1)).put(group("Unknown", null))
+        }
+        val root = host.get().window.decorView
+        val repo = SyncRepository(app)
+        val initial = repo.sets().single()
+        val result = "2 outgoing changes · 1 incoming change"
+        val groups = "Shared with 3 groups; sharing needs attention; other access unavailable\nGroups: Archive, Family · +1 more"
+        await("Collapsed folder history and sharing were lost") {
+            !owner(host).state.value.busy && text(root, result) != null && text(root, groups) != null && text(root, error) != null
+        }
+        assertNull(text(root, "Folder URI: ${initial.treeUri}"))
+        click(root, "Details & sharing")
+        await("Expanded folder did not expose its location and saved count explanation") {
+            text(root, "Folder URI: ${initial.treeUri}") != null && text(root, "Counts include removals; other devices may still need to sync.") != null
+        }
+        val location = requireNotNull(root.findViewWithTag<TextView>("text:location"))
+        assertEquals(1, location.maxLines)
+        click(root, "Hide details & sharing")
+        click(root, "Resume")
+        await("Folder did not become eligible to sync") { button(root, "Sync now") != null && repo.sets().single().enabled }
+        val sync = requireNotNull(button(root, "Sync now"))
+        val pause = requireNotNull(button(root, "Pause"))
+        val selected = repo.sets().single()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val observed = java.util.concurrent.atomic.AtomicReference<SyncFolderActivity?>()
+        val mutations = provider.mutations
+        val revision = owner(host).state.value.completionRevision
+        lateinit var hold: () -> Unit
+        hold = {
+            val active = repo.folderActivity(listOf(selected), TEST_SYNC_ACCOUNT, TEST_SYNC_PROVIDER_GENERATION)
+            if (active == null) provider.beforeScoped = hold
+            else {
+                observed.set(active)
+                entered.countDown()
+                check(release.await(20, TimeUnit.SECONDS))
+                throw kotlinx.coroutines.CancellationException("Release test sync")
+            }
+        }
+        try {
+            provider.beforeScoped = hold
+            assertTrue(sync.performClick())
+            await("Real foreground sync did not publish its admitted session") {
+                entered.count == 0L && owner(host).state.value.snapshot.folderActivity == observed.get() &&
+                    text(root, "Syncing on this device") != null
+            }
+            val active = requireNotNull(observed.get())
+            assertNull(active.progress.plannedChanges)
+            assertTrue(active.token.isNotBlank())
+            assertNotNull(text(root, active.progress.summary()))
+            assertEquals(2, location.maxLines)
+            assertFalse(sync.isEnabled)
+            assertFalse(pause.isEnabled)
+            assertFalse(sync.performClick())
+            assertFalse(pause.performClick())
+            assertTrue(root.descendants().any { it is smallthingz.ui.components.NativeIndeterminateLinearProgress && it.isShown })
+            assertEquals(revision, owner(host).state.value.completionRevision)
+            assertEquals(mutations, provider.mutations)
+            assertEquals(recorded, prefs.getString(key, null))
+        } finally {
+            release.countDown()
+            provider.beforeScoped = null
+        }
+        await("Owned operation did not settle after release") {
+            !repo.busy.value && !owner(host).state.value.busy && text(root, "Syncing on this device") == null &&
+                owner(host).state.value.completionRevision == revision + 1 && button(root, "Pause") === pause
+        }
+        click(root, "Pause")
+        await("Pause did not restore the original folder configuration") { repo.sets().single() == initial }
+        assertEquals(recorded, prefs.getString(key, null))
+        assertEquals(error, prefs.getString("last_error", null))
+        assertEquals(mutations, provider.mutations)
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+    }
+
+    @Test fun expandedBackupAtNormalText() = expandedBackup(1f)
+
+    @Test fun expandedBackupAtLargeText() = expandedBackup(2f)
+
+    private fun expandedBackup(scale: Float) {
+        RuntimeEnvironment.setFontScale(scale)
+        val backups = JSONArray().apply {
+            repeat(8) { i -> put(JSONObject().put("path", "notes/project-$i/review-and-restoration-details.txt")
+                .put("name", ".centeralsync-backup-render-$i").put("tree", "content://test.documents/tree/root")
+                .put("id", "render-$i")) }
+        }
+        fun openCatalog() = BackupCatalog.open(app, prefs) { keys ->
+            val edit = prefs.edit()
+            keys.forEach(edit::remove)
+            assertTrue(edit.commit())
+        }
+        openCatalog().use { catalog ->
+            for (index in 0 until backups.length()) catalog.retain(backups.getJSONObject(index).toString())
+        }
+        val host = standalone()
+        val root = host.get().window.decorView
+        click(root, "Show backup details")
+        await("Full backup snapshot did not load") { text(root, "8 backups in this snapshot") != null }
+        val scroll = root.findViewWithTag<View>("card:empty")
+        await("Expanded backup panel disappeared") { button(root, "Hide backup details") != null }
+        val add = requireNotNull(button(root, "Add a folder"))
+        add.requestRectangleOnScreen(android.graphics.Rect(0, 0, add.width, add.height), true)
+        val pinned = requireNotNull(button(root, "Add folder"))
+        val rowBounds = android.graphics.Rect()
+        val pinnedBounds = android.graphics.Rect()
+        await("Expanded content overlaps or clips the add actions") {
+            scroll.isShown && add.getGlobalVisibleRect(rowBounds) && pinned.getGlobalVisibleRect(pinnedBounds) &&
+                rowBounds.height() == add.height && !android.graphics.Rect.intersects(rowBounds, pinnedBounds)
+        }
+        openCatalog().use { catalog ->
+            catalog.retain(JSONObject(backups.getJSONObject(0).toString()).put("id", "render-later").toString())
+        }
+        // A catalog write in a different owner becomes visible on the next recovery observation.
+        assertTrue(prefs.edit().putString("sets", "[ ]").commit())
+        await("Snapshot changed before explicit refresh") {
+            text(root, "New backup details are available. Refresh to view them.") != null &&
+                text(root, "8 backups in this snapshot") != null
+        }
+        click(root, "Refresh details")
+        await("Refresh did not replace the retained catalog snapshot") { text(root, "9 backups in this snapshot") != null }
+    }
+
+    private fun owner(host: ActivityController<MainActivity>) =
+        androidx.lifecycle.ViewModelProvider(host.get(), SyncForegroundOwner.Factory(app))[SyncForegroundOwner::class.java]
+
+    private fun rotate(host: ActivityController<MainActivity>) {
+        val before = host.get()
+        host.configurationChange(Configuration(before.resources.configuration).apply {
+            orientation = if (orientation == Configuration.ORIENTATION_LANDSCAPE)
+                Configuration.ORIENTATION_PORTRAIT else Configuration.ORIENTATION_LANDSCAPE
+        }).visible().focusAttachedWindow()
+        assertNotSame(before, host.get())
+    }
+
+    private fun saveFolders(names: List<String>): List<String> {
+        val ids = names.indices.map { ('a' + it).toString().repeat(32) }
+        val folders = JSONArray(names.mapIndexed { index, name ->
+            JSONObject().put("id", ids[index]).put("name", name)
+                .put("tree_uri", "content://test.documents/tree/${ids[index]}")
+                .put("group_ids", JSONArray()).put("account_id", TEST_SYNC_ACCOUNT).put("enabled", false)
+        })
+        assertTrue(prefs.edit().putString("sets", folders.toString()).commit())
+        return ids
+    }
+
+    @Test fun catalogHistoryFollowsFoldersAndRecoveryWarningPrecedesThem() {
+        val id = saveFolders(listOf("Local research")).single()
+        val records = JSONArray().put(JSONObject().put("path", "notes.txt").put("name", ".centeralsync-backup-notes")
+            .put("tree", "content://test.documents/tree/root").put("id", "document"))
+        assertTrue(prefs.edit().putString("retained_backups", records.toString()).commit())
+        val host = standalone { it.availableResources = syncFixtureResources(app) }
+        val root = host.get().window.decorView
+        val folderTag = "card:attached:$TEST_SYNC_ACCOUNT:$id"
+        await("Quiet history did not follow the configured folder") {
+            val folder = root.findViewWithTag<View>(folderTag) ?: return@await false
+            val summary = text(root, "1 sync backup retained.") ?: return@await false
+            folder.parent === summary.parent && (folder.parent as ViewGroup).indexOfChild(folder) <
+                (summary.parent as ViewGroup).indexOfChild(summary)
+        }
+        click(root, "Show backup details")
+        await("Legacy backup information is incomplete") {
+            root.descendants().filterIsInstance<android.widget.TextView>().any { it.text.contains("notes.txt") }
+        }
+        val warning = "Folder access needs review."
+        assertTrue(prefs.edit().putString("last_info", warning).commit())
+        await("Recovery warning still ordered as quiet history") {
+            val summary = root.findViewWithTag<android.widget.TextView>("text:backup-summary") ?: return@await false
+            val folder = root.findViewWithTag<View>(folderTag) ?: return@await false
+            val list = folder.parent as ViewGroup
+            summary.text.startsWith(warning) && summary.parent === list && list.indexOfChild(summary) < list.indexOfChild(folder)
+        }
+        assertNull(button(root, "Hide backup details"))
+        assertNull(button(root, "Show backup details"))
+        assertEquals(records.toString(), prefs.getString("retained_backups", null))
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+    }
+
+    @Test fun reviewFilterRestoresAndKeyboardFocusTracksResolvedIssues() {
+        val names = listOf("Healthy folder", "First review folder", "Focused review folder")
+        val ids = saveFolders(names)
+        fun issues(vararg indexes: Int) {
+            val change = prefs.edit()
+            if (indexes.isEmpty()) change.remove(FOLDER_SYNC_NOTICE_KEY)
+            else change.putString(FOLDER_SYNC_NOTICE_KEY, FolderSyncNotice(null, indexes.map {
+                FolderSyncIssue(ids[it], "remote_unavailable", names[it], "Retry when available.")
+            }).json())
+            assertTrue(change.commit())
+        }
+        issues(1, 2)
+        val host = standalone()
+        fun root() = host.get().window.decorView
+        fun enter() {
+            for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP))
+                assertTrue(host.get().dispatchKeyEvent(android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_ENTER)))
+        }
+        click(root(), "Show folders needing review")
+        await("Healthy row remained in the filtered list") { text(root(), names[0]) == null }
+        rotate(host)
+        await("Filter did not survive recreation") {
+            button(root(), "Show all folders") != null && text(root(), names[0]) == null && text(root(), names[2]) != null
+        }
+        val card = requireNotNull(root().findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${ids[2]}"))
+        val details = requireNotNull(button(card, "Details & sharing"))
+        val other = requireNotNull(root().findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${ids[1]}"))
+        val list = card.parent as ViewGroup
+        assertTrue(list.indexOfChild(other) in 0 until list.indexOfChild(card))
+        assertTrue(details.requestFocusFromTouch())
+        val saved = JSONArray(prefs.getString("sets", null))
+        val reordered = JSONArray().put(saved.getJSONObject(0)).put(saved.getJSONObject(2)).put(saved.getJSONObject(1))
+        assertTrue(prefs.edit().putString("sets", reordered.toString()).commit())
+        await("Reordering both filtered folders lost the focused details action") {
+            list.indexOfChild(card) in 0 until list.indexOfChild(other) && root().findFocus() === details
+        }
+        issues(2)
+        await("Resolving the other issue lost the surviving folder's focus") {
+            text(root(), names[1]) == null && root().findFocus() === details
+        }
+        issues()
+        await("Resolving the focused issue did not focus the filter") {
+            text(root(), "No folders need review.") != null && root().findFocus() === button(root(), "Show all folders")
+        }
+        enter()
+        await("Enter did not restore the complete list") {
+            text(root(), names[0]) != null && root().findFocus() === button(root(), "Show folders needing review")
+        }
+    }
+
+    @Test fun changedAccountCannotEditOrLaunchRestoredDraft() {
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.groups = JSONArray().put(JSONObject().put("id", "group-original").put("name", "Original")
+                .put("members", JSONArray().put(JSONObject().put("public_key", TEST_SYNC_ACCOUNT).put("role", "admin"))))
+        }
+        click(host.get().window.decorView, "Add folder")
+        val first = dialog()
+        val name = editor(first)
+        name.setText("Original account draft")
+        name.setSelection(2, 8)
+        fun group(d: Dialog) = d.decor.descendants().filterIsInstance<NativeChip>().single { it.text.toString() == "Original" }
+        first.awaitSettledPanel()
+        val chip = group(first)
+        assertTrue(chip.isEnabled)
+        assertFalse(chip.isChecked)
+        chip.requestRectangleOnScreen(Rect(0, 0, chip.width, chip.height), true)
+        val bounds = Rect()
+        await("Original group chip was clipped") {
+            chip.getGlobalVisibleRect(bounds) && bounds.width() == chip.width && bounds.height() == chip.height
+        }
+        tapFinger(first.decor, chip, chip.height / 2)
+        await("Tapping the original group did not select it") { group(first).isChecked }
+        assertTrue(mode(first, SyncMode.SendOnly).performClick())
+        rotate(host)
+        val second = dialog()
+        await("Selected group, mode and name range did not restore") {
+            editor(second).isEnabled && group(second).isChecked && mode(second, SyncMode.SendOnly).isChecked &&
+                editor(second).selectionStart == 2 && editor(second).selectionEnd == 8
+        }
+        val unscoped = provider.unscopedRequests
+        val mutations = provider.mutations
+        provider.account = TEST_OTHER_ACCOUNT
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("Original owner did not reject the stale refresh") {
+            val state = owner(host).state.value
+            !state.busy && state.snapshot.accountId == null && !editor(second).isEnabled &&
+                state.snapshot.errors.contains("The Centeral account changed. Return to the intended account and retry.")
+        }
+        assertEquals(unscoped, provider.unscopedRequests)
+        assertEquals(mutations, provider.mutations)
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("Replacement account did not settle") {
+            owner(host).state.value.snapshot.accountId == TEST_OTHER_ACCOUNT && !owner(host).state.value.busy
+        }
+        rotate(host)
+        val changed = dialog()
+        await("Changed-account editor remained available") {
+            !editor(changed).isEnabled && !editor(changed).hasFocus() &&
+                text(changed.decor, "The current account changed or is unavailable. Close this dialog and retry discovery before choosing a folder.") != null
+        }
+        assertEquals("Original account draft", editor(changed).text.toString())
+        assertTrue(mode(changed, SyncMode.SendOnly).isChecked)
+        assertNull(button(changed.decor, "Choose folder"))
+        assertTrue(changed.decor.descendants().filterIsInstance<NativeChip>().none { it.text.toString() == "Original" })
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        click(changed.decor, "Cancel")
+        await("Changed-account draft did not close") { !changed.isShowing }
+        click(host.get().window.decorView, "Add folder")
+        assertEquals("", editor(dialog()).text.toString())
+    }
+
+    @Test @Config(shadows = [DialogRootInsetsShadow::class])
+    fun freshAndHiddenKeyboardDraftsStayUnfocusedAfterRecreation() = inactiveEditor(false)
+
+    @Test @Config(shadows = [DialogRootInsetsShadow::class])
+    fun deliberatelyFocusedViewportKeepsEditingInactiveAfterRecreation() = inactiveEditor(true)
+
+    private fun inactiveEditor(moveFocus: Boolean) {
+        val host = standalone()
+        click(host.get().window.decorView, "Add folder")
+        val first = dialog()
+        assertFalse(editor(first).hasFocus())
+        rotate(host)
+        val second = dialog()
+        val source = editor(second)
+        await("Fresh field did not restore without editing") { source.isEnabled && !source.hasFocus() }
+        assertTrue(source.requestFocus())
+        source.setText("Keep this draft")
+        val ime = android.view.WindowInsets.Type.ime()
+        val insets = android.view.WindowInsets.Builder(requireNotNull(second.decor.rootWindowInsets))
+            .setVisible(ime, moveFocus)
+            .setInsets(ime, if (moveFocus) android.graphics.Insets.of(0, 0, 0, 160) else android.graphics.Insets.NONE)
+            .build()
+        val token = DialogRootInsetsShadow.model(second.decor, insets)
+        try {
+            if (moveFocus) {
+                val viewport = generateSequence(source.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+                assertTrue(viewport.requestFocusFromTouch())
+                assertFalse(source.hasFocus())
+            }
+            val keyboard = host.get().getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            keyboard.hideSoftInputFromWindow(source.windowToken, 0)
+            rotate(host)
+            val after = dialog()
+            await("Recreated draft was lost or requested editing") {
+                editor(after).isEnabled && editor(after).text.toString() == "Keep this draft" && !editor(after).hasFocus()
+            }
+            assertFalse(shadowOf(keyboard).isSoftInputVisible)
+        } finally { DialogRootInsetsShadow.remove(token) }
+    }
+
+    @Test fun detachedFolderRemainsVisibleBesideScrollableError() {
+        val id = saveFolders(listOf("Research notes")).single()
+        val host = standalone()
+        val root = host.get().window.decorView
+        val warning = (1..45).joinToString(" ") { "Recovery detail $it." }
+        await("Folder not ready for removal") { button(root, "Details & sharing") != null && !owner(host).state.value.busy }
+        assertTrue(prefs.edit().putString(PICKER_ERROR_KEY, warning).commit())
+        await("Missing retained error") { text(root, warning) != null }
+        val error = requireNotNull(text(root, warning))
+        val viewport = generateSequence(error.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        await("Long error cannot be scrolled") { viewport.canScrollVertically(1) }
+        viewport.scrollTo(0, Int.MAX_VALUE / 2)
+        assertTrue(viewport.scrollY > 0)
+        click(root, "Details & sharing")
+        click(root, "Remove from this device")
+        await("Missing visible named detachment") { text(root, "Detached local folder: Research notes") != null }
+        val notice = requireNotNull(text(root, "Detached local folder: Research notes"))
+        val bounds = android.graphics.Rect()
+        assertTrue(notice.getGlobalVisibleRect(bounds))
+        assertEquals(notice.height, bounds.height())
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, notice.accessibilityLiveRegion)
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, error.accessibilityLiveRegion)
+        assertEquals(0, viewport.scrollY)
+        assertTrue(viewport.canScrollVertically(1))
+        assertSame(error, text(root, warning))
+        assertFalse(SyncRepository(app).sets().any { it.id == id })
+    }
+
+    class FilesActivity : ComponentActivity() {
+        lateinit var files: EmbeddedFilesController
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            files = EmbeddedFilesController(this, savedInstanceState)
+            setContentView(files.view)
+            files.bind(true, "a".repeat(64), 1)
+        }
+        override fun onResume() { super.onResume(); files.onResume() }
+        override fun onPause() { files.onPause(); super.onPause() }
+        override fun onDestroy() { files.close(); super.onDestroy() }
+        override fun onSaveInstanceState(outState: Bundle) { files.save(outState); super.onSaveInstanceState(outState) }
+    }
+
+    @Test @Config(application = EmbeddedSyncGenerationTest.HostApplication::class)
+    fun hiddenFilesReceivesCancellationForTheLaunchedTreePicker() {
+        AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
+        val host = Robolectric.buildActivity(FilesActivity::class.java).also { controller = it }.setup().visible().get()
+        click(host.files.view, "Add folder")
+        val add = dialog()
+        editor(add).setText("Archive")
+        click(add.decor, "Choose folder")
+        var requestCode: Int? = null
+        await("Document-tree picker did not launch") {
+            shadowOf(host).nextStartedActivityForResult?.let { launch ->
+                assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, launch.intent.action)
+                requestCode = launch.requestCode
+            }
+            requestCode != null
+        }
+        assertTrue(PendingFolderPicker(prefs).hasPending())
+        host.files.bind(false, "a".repeat(64), 1)
+        assertEquals(View.GONE, host.files.view.visibility)
+        assertFalse(add.isShowing)
+        assertTrue(host.activityResultRegistry.dispatchResult(requireNotNull(requestCode), Activity.RESULT_CANCELED, null))
+        await("Hidden picker cancellation did not settle the saved operation") { !PendingFolderPicker(prefs).hasPending() }
+        host.files.bind(true, "a".repeat(64), 1)
+        assertEquals("Archive", editor(dialog()).text.toString())
+        assertTrue(SyncRepository(app).sets().isEmpty())
+        assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+    }
+}
+
+internal fun ActivityController<out Activity>.focusAttachedWindow() {
+    val decor = get().window.decorView
+    await("Activity decor did not attach") { decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null }
+    windowFocusChanged(true)
+}
+
+internal fun await(message: String, condition: () -> Boolean) {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+    val looper = Looper.getMainLooper()
+    val queue = shadowOf(looper)
+    val handler = Handler.createAsync(looper)
+    val interval = java.time.Duration.ofMillis(16)
+    do {
+        ShadowSystemClock.advanceBy(interval)
+        var reached = false
+        val marker = Runnable { reached = true }
+        check(handler.post(marker))
+        try {
+            for (turn in 0 until 1024) {
+                if (reached) break
+                queue.runOneTask()
+            }
+            check(reached) { "Main queue did not reach the frame marker while waiting: $message" }
+        } finally { handler.removeCallbacks(marker) }
+        if (condition()) return
+        Thread.sleep(2)
+    } while (System.nanoTime() < deadline)
+    fail(message)
+}
+
+internal fun View.descendants(): Sequence<View> = sequence {
+    yield(this@descendants)
+    if (this@descendants is ViewGroup) for (index in 0 until childCount) yieldAll(getChildAt(index).descendants())
+}
+
+internal fun button(root: View, description: String) = root.descendants().filterIsInstance<NativeMaterialButtonView>()
+    .singleOrNull { it.contentDescription == description && it.isShown && it.isEnabled }
+
+internal fun click(root: View, description: String) {
+    await("Missing enabled action $description") { button(root, description) != null }
+    assertTrue(requireNotNull(button(root, description)).performClick())
+}
+
+
+internal fun text(root: View, label: String) = root.descendants().filterIsInstance<android.widget.TextView>()
+    .firstOrNull { it.text.toString() == label && it.isShown }
+
+/** Keep a held provider operation bounded to a single UI frame per polling step,
+ * including while a native indeterminate progress indicator is running. */
+abstract class NativeSyncFrameTest {
+    private var previousPaused = false
+    private lateinit var previousDelay: java.time.Duration
+
+    @org.junit.Before fun configureFrames() {
+        previousPaused = org.robolectric.shadows.ShadowChoreographer.isPaused()
+        previousDelay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
+    }
+
+    @org.junit.After fun restoreFrames() {
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(previousDelay)
+        org.robolectric.shadows.ShadowChoreographer.setPaused(previousPaused)
+    }
+}

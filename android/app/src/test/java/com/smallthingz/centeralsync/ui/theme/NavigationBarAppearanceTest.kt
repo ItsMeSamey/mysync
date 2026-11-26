@@ -1,15 +1,10 @@
 package com.smallthingz.centeralsync.ui.theme
 
+import smallthingz.ui.components.NativeUiAppearance
 import android.app.Activity
 import android.graphics.Color
-import android.os.Build
 import android.view.View
 import android.view.WindowManager
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.ui.graphics.toArgb
 import androidx.core.view.WindowCompat
 import com.smallthingz.centeralsync.R
 import org.junit.Assert.assertEquals
@@ -22,7 +17,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 27, 34])
+@Config(sdk = [28, 34])
 @Suppress("DEPRECATION")
 class NavigationBarAppearanceTest {
     @Test
@@ -89,12 +84,8 @@ class NavigationBarAppearanceTest {
         }
     }
 
-    private fun effectiveSurface(activity: Activity, dark: Boolean): Int {
-        val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (dark) dynamicDarkColorScheme(activity) else dynamicLightColorScheme(activity)
-        } else if (dark) darkColorScheme() else lightColorScheme()
-        return colors.surface.toArgb()
-    }
+    private fun effectiveSurface(activity: Activity, dark: Boolean): Int =
+        NativeUiAppearance.Default.resolveColorScheme(activity, dark).background
 
     private fun withThemedActivity(block: (Activity) -> Unit) {
         val controller = Robolectric.buildActivity(Activity::class.java)

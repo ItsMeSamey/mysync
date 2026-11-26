@@ -36,7 +36,7 @@ and manifest formats may change without migration or a version bump.
 
 - macOS, Windows, and Linux desktop UI using Iced and the system light/dark mode
   plus system accent color
-- Android client using Jetpack Compose, Material You, Storage Access Framework,
+- Android 9+ client using Kotlin-UI native Views, Reverb appearance, Storage Access Framework,
   and periodic WorkManager synchronization
 - sync-space discovery on another linked device
 - explicit group sharing while every linked device receives implicit access
@@ -108,8 +108,12 @@ keeps the sync space on your own linked devices.
 
 ## Android
 
-Requirements: Android SDK 37.1, build tools 36.0.0, JDK 17–26, and an Android 8+
-device.
+Requirements: Android SDK 37.2, build tools 37.0.0, JDK 21 recommended,
+Gradle 9.7.1, and an Android 9+ (API 28) device. Keep the sibling `centeral`
+checkout: it supplies the pinned Kotlin-UI source at `android/native-ui`.
+Standalone and embedded Sync share the native controls and theme resources.
+The UI migration and final platform verification remain in progress; see
+`../centeral/docs/kotlin-ui-migration.md`.
 
 ```bash
 cd android

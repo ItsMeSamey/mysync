@@ -1,0 +1,442 @@
+package com.smallthingz.centeralsync
+
+import android.graphics.Rect
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.inputmethod.BaseInputConnection
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.core.view.doOnNextLayout
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.startup.AppInitializer
+import androidx.work.WorkManager
+import androidx.work.WorkManagerInitializer
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.LooperMode
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeMaterialButtonView
+import java.util.concurrent.TimeUnit
+
+internal fun tapFinger(root: View, target: View, yInTarget: Int) {
+    val origin = IntArray(2).also(root::getLocationOnScreen)
+    val position = IntArray(2).also(target::getLocationOnScreen)
+    val finger = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+    val point = MotionEvent.PointerCoords().apply {
+        x = position[0] - origin[0] + target.width / 2f
+        y = (position[1] - origin[1] + yInTarget).toFloat()
+        pressure = 1f
+        size = 1f
+    }
+    val downTime = SystemClock.uptimeMillis()
+    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+        val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1, arrayOf(finger),
+            arrayOf(point), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+        try {
+            assertTrue(root.dispatchTouchEvent(event))
+        } finally { event.recycle() }
+    }
+}
+
+/** Drive the production embedded presentation and foreground owner. Only the provider's
+ * observed snapshot and effects are supplied by this fixture. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w320dp-h480dp-notnight-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
+    private class Backend(initial: SyncForegroundSnapshot) : SyncForegroundBackend {
+        var value = initial
+        val actions = mutableListOf<SyncForegroundAction>()
+        private var observer: (() -> Unit)? = null
+        override fun observe(changed: () -> Unit): AutoCloseable {
+            observer = changed
+            return AutoCloseable { observer = null }
+        }
+        override fun snapshot() = value
+        override fun hasPendingPicker() = false
+        fun publish(next: SyncForegroundSnapshot) {
+            value = next
+            observer?.invoke()
+        }
+        override suspend fun execute(action: SyncForegroundAction) {
+            actions += action
+            if (action is SyncForegroundAction.SetEnabled) {
+                value = value.copy(sets = value.sets.map {
+                    if (it == action.expectedSet) it.copy(enabled = action.enabled) else it
+                })
+            }
+        }
+    }
+
+    private lateinit var backend: Backend
+    private lateinit var screen: NativeSyncScreen
+    private lateinit var host: ActivityController<ComponentActivity>
+    private val root get() = screen.view
+    private val set = SyncSet("1".repeat(32), "Shared research and reference archive",
+        "content://test.documents/tree/root", emptySet(), lastSyncMs = 123456789L, accountId = TEST_SYNC_ACCOUNT,
+        lastConflictCount = 2, lastConflictMs = 123456789L, mode = SyncMode.ReceiveOnly)
+    private val initial = SyncForegroundSnapshot(sets = listOf(set), accountId = TEST_SYNC_ACCOUNT,
+        providerGeneration = "fixture-provider", sharingProjectionAvailable = true, reviewIds = emptySet())
+
+    private fun open(snapshot: SyncForegroundSnapshot, font: Float, externalToolbar: Boolean = false, saved: android.os.Bundle? = null) {
+        RuntimeEnvironment.setFontScale(font)
+        val app = RuntimeEnvironment.getApplication()
+        AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
+        backend = Backend(snapshot)
+        host = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        val activity = host.get()
+        val owner = ViewModelProvider(activity, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = SyncForegroundOwner(backend) as T
+        })[SyncForegroundOwner::class.java]
+        owner.embeddedPresentationAttached()
+        screen = NativeSyncScreen(activity, owner, saved, embedded = true)
+        if (externalToolbar) activity.setContentView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(screen.takeToolbarActions())
+            addView(root, LinearLayout.LayoutParams(-1, 0, 1f))
+        }) else activity.setContentView(root)
+        screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
+        host.start().postCreate(null).resume().visible().focusAttachedWindow()
+        screen.onResume()
+        await("Embedded surface did not settle") {
+            root.isLaidOut && root.hasWindowFocus() && !screen.refreshing
+        }
+    }
+
+    @After fun close() {
+        if (::screen.isInitialized) {
+            screen.onPause()
+            screen.close()
+        }
+        if (::host.isInitialized) {
+            host.pause().stop().destroy()
+            WorkManager.getInstance(RuntimeEnvironment.getApplication()).cancelUniqueWork("centeralsync")
+                .result.get(5, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun show(view: View) {
+        await("Target never laid out: ${view.tag}") { view.isLaidOut && view.width > 0 && view.height > 0 }
+        val rect = Rect(0, 0, view.width, view.height)
+        view.requestRectangleOnScreen(rect, true)
+        val bounds = Rect()
+        await("Target clipped: ${view.contentDescription ?: view.tag}") {
+            view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+        }
+    }
+
+    private fun label(value: String): TextView {
+        await("Missing $value") { text(root, value) != null }
+        return requireNotNull(text(root, value))
+    }
+
+    private fun fullyLaidOut(view: TextView) {
+        await("No text layout for ${view.text}") { view.layout != null && !view.isLayoutRequested }
+        val layout = requireNotNull(view.layout)
+        assertEquals(view.text.length, layout.getLineEnd(layout.lineCount - 1))
+        repeat(layout.lineCount) { index ->
+            assertEquals(0, layout.getEllipsisCount(index))
+            assertTrue("Clipped line $index of ${view.text}", layout.getLineLeft(index) >= -.5f &&
+                layout.getLineRight(index) <= layout.width + .5f)
+        }
+    }
+
+    private fun target(view: NativeMaterialButtonView): NativeButtonTouchTarget {
+        val target = view.parent as NativeButtonTouchTarget
+        show(target)
+        assertTrue(target.width >= root.context.dp(48) && target.height >= root.context.dp(48))
+        return target
+    }
+
+    private fun enter() {
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+            assertTrue(host.get().dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+    }
+
+    @Test fun buttonsExpose48DpBoundsAndAcceptAFingerTapAt44Dp() {
+        open(initial, 1f)
+        val detail = requireNotNull(button(root, "Details & sharing"))
+        val refresh = requireNotNull(button(root, "Refresh and sync"))
+        val minimum = root.context.dp(48)
+        for (action in listOf(detail, refresh)) {
+            show(action)
+            val hit = Rect().also(action::getHitRect)
+            val node = requireNotNull(action.createAccessibilityNodeInfo())
+            val accessible = Rect().also(node::getBoundsInScreen)
+            assertTrue("Button hit bounds $hit", hit.width() >= minimum && hit.height() >= minimum)
+            assertTrue("Accessible button bounds $accessible", accessible.width() >= minimum && accessible.height() >= minimum)
+        }
+
+        val previous = backend.actions.count { it == SyncForegroundAction.RefreshAndSync }
+        tapFinger(root, refresh, root.context.dp(44))
+        await("Finger tap did not refresh once") {
+            backend.actions.count { it == SyncForegroundAction.RefreshAndSync } == previous + 1
+        }
+    }
+
+    @Test fun scrollRestoreSurvivesSaveBeforeVisibleLayoutAndAppliesOnce() {
+        val offset = 320
+        val saved = android.os.Bundle().apply { putInt("scroll", offset) }
+        open(initial.copy(accountId = null, sets = emptyList()), 1f, saved = saved)
+        screen.bind(false, TEST_SYNC_ACCOUNT, 1, true)
+        backend.publish(initial.copy(sets = List(8) { set.copy(id = it.toString().padStart(32, '0')) }))
+        await("Folder data did not arrive while hidden") { screen.snapshot.sets.size == 8 }
+        assertEquals(offset, screen.save().getInt("scroll"))
+
+        screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
+        val card = requireNotNull(root.findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${"0".repeat(32)}"))
+        val viewport = generateSequence(card.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        assertEquals(offset, screen.save().getInt("scroll"))
+        await("Populated viewport did not restore the offset") { viewport.scrollY == offset }
+
+        viewport.scrollTo(0, offset / 2)
+        var laidOut = false
+        viewport.doOnNextLayout { laidOut = true }
+        viewport.requestLayout()
+        await("Viewport did not lay out a second time") { laidOut }
+        assertEquals(offset / 2, viewport.scrollY)
+        assertEquals(offset / 2, screen.save().getInt("scroll"))
+    }
+
+    @Test fun narrowCompletedPeers() = completedPeers(320, 1f, false)
+    @Test @Config(qualifiers = "w320dp-h480dp-night-mdpi")
+    fun narrowLargeCompletedPeers() = completedPeers(320, 2f, true)
+    @Test @Config(qualifiers = "w520dp-h480dp-notnight-mdpi")
+    fun wideCompletedPeers() = completedPeers(520, 1f, false)
+    @Test @Config(qualifiers = "w520dp-h480dp-night-mdpi")
+    fun wideLargeCompletedPeers() = completedPeers(520, 2f, true)
+
+    private fun completedPeers(width: Int, font: Float, dark: Boolean) {
+        val local = NativeCompletedView(ManagedFolderRunBundle("owned.sync", "1".repeat(32),
+            "a".repeat(64), "b".repeat(64), "c".repeat(64)), 1, SyncMode.SendReceive, "d".repeat(64), 2)
+        val peer = NativeFolderPeerTarget("0123456789abcdef".repeat(4), "fedcba9876543210".repeat(4), 1)
+        val now = SystemClock.elapsedRealtime()
+        val owned = NativePeerCompletedView("e".repeat(64), "f".repeat(64),
+            "Owned laptop with a long descriptive device name", local.copy(mode = SyncMode.ReceiveOnly), 9000, 40, now)
+        val running = NativePeerCompletedView(peer.accountPublicKey, peer.deviceId, "Owned connected device",
+            null, 42000, 40, now, runningWhenChecked = true, actionCounts = NativePeerActionCounts(1, 2))
+        val details = NativeCompletedDetails(local, now, listOf(owned, running), targets = listOf(peer))
+        fun snapshot(value: NativeCompletedDetails) = initial.copy(completedViews = mapOf(set.id to value))
+        open(snapshot(details), font)
+        assertEquals(width, root.resources.configuration.screenWidthDp)
+        assertEquals(font, root.resources.configuration.fontScale, 0f)
+        assertEquals(dark, screen.theme.dark)
+        click(root, "Details & sharing")
+        val identity = "Account: ${peer.accountPublicKey}\nDevice: ${peer.deviceId}"
+        identity.lines().forEach { line ->
+            val identityText = label(line)
+            fullyLaidOut(identityText)
+            show(identityText)
+            assertTrue(identityText.isTextSelectable)
+        }
+        show(label("Last completed syncs match"))
+        show(label("Checked device: Receive only · last completed sync age when reported: 9s"))
+        val choice = requireNotNull(button(root, "$identity, Select device"))
+        target(choice)
+        assertNull(button(root, "Check device"))
+        assertTrue(choice.performClick())
+        await("Selecting a peer did not retain the original selected action") {
+            button(root, "$identity, Selected") === choice && choice.isSelected
+        }
+        fun checks() = backend.actions.filterIsInstance<SyncForegroundAction.CheckCompletedPeer>()
+        assertTrue(checks().isEmpty())
+        val check = requireNotNull(button(root, "Check device"))
+        target(check)
+        assertTrue(check.performClick())
+        await("One check must use the exact folder, account, device and generation") {
+            checks() == listOf(SyncForegroundAction.CheckCompletedPeer(set, peer))
+        }
+        listOf("Running when checked", "1 of 2 file transfers and local deletions completed when reported.",
+            "Running status recorded 42s before the report.").forEach { show(label(it)) }
+        val history = "These results are from the last reported syncs. Files may have changed since then."
+        val guidance = "Use Check device to request a sync report."
+        show(label(history))
+        backend.publish(snapshot(details.copy(peers = emptyList())))
+        show(label(guidance))
+        assertNull(text(root, history))
+        assertNull(text(root, "Comparison unavailable"))
+        backend.publish(snapshot(NativeCompletedDetails.Unavailable))
+        await("Retired peer still selectable") { button(root, "Check device") == null && text(root, guidance) == null }
+        backend.publish(snapshot(details.copy(peers = listOf(running.copy(ageAtPeerSnapshotMs = 0,
+            runningWhenChecked = false, actionCounts = null)))))
+        show(label("Comparison unavailable"))
+        show(label(history))
+        assertEquals(1, checks().size)
+    }
+
+    @Test fun restoredPeerChoiceAndDisclosureRequireTheSameAccountAndProvider() {
+        val target = NativeFolderPeerTarget(TEST_SYNC_ACCOUNT, "f".repeat(64), 7L)
+        val details = NativeCompletedDetails.Unavailable.copy(targets = listOf(target))
+        val known = initial.copy(completedViews = mapOf(set.id to details))
+        open(known, 1f)
+        click(root, "Details & sharing")
+        val identity = "Account: ${target.accountPublicKey}\nDevice: ${target.deviceId}"
+        click(root, "$identity, Select device")
+        await("Peer did not become selected") { button(root, "Check device") != null }
+        val saved = screen.save()
+        close()
+
+        open(initial.copy(accountId = null, providerGeneration = null), 1f, saved = saved)
+        assertNull(button(root, "Check device"))
+        backend.publish(known)
+        await("Discovery did not restore the selected peer and disclosure") {
+            button(root, "$identity, Selected")?.isSelected == true && button(root, "Check device") != null
+        }
+        assertTrue(backend.actions.none { it is SyncForegroundAction.CheckCompletedPeer })
+        backend.publish(known.copy(providerGeneration = "replacement-provider"))
+        await("Old disclosure crossed a provider boundary") { button(root, "Details & sharing") != null }
+        click(root, "Details & sharing")
+        await("Reopened disclosure did not show the replacement provider’s unselected peer") {
+            button(root, "$identity, Select device")?.isSelected == false
+        }
+        val check = root.descendants().filterIsInstance<NativeMaterialButtonView>()
+            .single { it.contentDescription == "Check device" && it.isShown }
+        assertFalse(check.isEnabled)
+        assertTrue(backend.actions.none { it is SyncForegroundAction.CheckCompletedPeer })
+    }
+
+    @Test @Config(qualifiers = "w900dp-h480dp-land-mdpi") fun quietResultUsesOneLineOnlyWhenItFits() {
+        val quiet = set.copy(lastConflictCount = 0, lastConflictMs = 0)
+        val result = SyncLocalResultView.Recorded(SyncLocalResult(quiet.lastSyncMs, 0, 0, 0, quiet.mode, "fixture-provider"))
+        val snapshot = initial.copy(sets = listOf(quiet), localResults = mapOf(quiet.id to result))
+        open(snapshot, 1f)
+        val stamp = syncLocalResultText(quiet, result, root.resources.configuration.locales[0]).recordedTime
+        val combined = label("Last local sync: $stamp · No changes")
+        fullyLaidOut(combined)
+        assertEquals(1, combined.lineCount)
+        assertNull(text(root, "No changes in the last sync."))
+        val renamed = quiet.copy(name = "Renamed quiet folder")
+        backend.publish(snapshot.copy(sets = listOf(renamed)))
+        label(renamed.name)
+        assertSame(combined, label("Last local sync: $stamp · No changes"))
+        val narrowerPane = combined.paint.measureText(combined.text.toString()).toInt()
+        root.layoutParams = root.layoutParams.apply { width = narrowerPane }
+        await("Narrow card did not split the complete timestamp and result") {
+            text(root, "Last local sync: $stamp") === combined && text(root, "No changes in the last sync.") != null
+        }
+    }
+
+    @Test fun localResultAtNormalText() = savedResult(1f)
+    @Test fun localResultAtLargeText() = savedResult(2f)
+    @Test @Config(qualifiers = "w320dp-h480dp-night-mdpi") fun darkLocalResultAtNormalText() = savedResult(1f)
+    @Test @Config(qualifiers = "w320dp-h480dp-night-mdpi") fun darkLocalResultAtLargeText() = savedResult(2f)
+
+    private fun savedResult(font: Float) {
+        val original = SyncLocalResult(set.lastSyncMs, 0, 0, 0, set.mode, "fixture-provider")
+        val noChanges = SyncLocalResultView.Recorded(original)
+        val counted = SyncLocalResultView.Recorded(original.copy(outgoingChanges = 2, incomingChanges = 1, mode = SyncMode.SendReceive))
+        fun snapshot(result: SyncLocalResultView) = initial.copy(localResults = mapOf(set.id to result))
+        open(snapshot(noChanges), font)
+        val stamp = requireNotNull(syncLocalResultText(set, noChanges, root.resources.configuration.locales[0]).recordedTime)
+        val timestamp = "Last local sync: $stamp"
+        val result = label("No changes in the last sync.")
+        val sync = requireNotNull(button(root, "Sync now"))
+        val pause = requireNotNull(button(root, "Pause"))
+        val time = label(timestamp)
+        fullyLaidOut(time)
+        fun position(view: View): Int = IntArray(2).also(view::getLocationOnScreen)[1]
+        assertTrue(position(time) >= position(label(set.mode.label)) + label(set.mode.label).height)
+        assertTrue(position(sync) >= position(time) + time.height)
+        assertTrue(position(result) >= position(pause) + pause.height)
+        val title = label(set.name)
+        val anchor = position(title)
+        backend.publish(snapshot(counted))
+        val rendered = syncLocalResultText(set, counted, root.resources.configuration.locales[0])
+        fullyLaidOut(label(requireNotNull(rendered.detail)))
+        assertEquals(anchor, position(title))
+        assertSame(time, label(timestamp))
+        assertEquals(1, root.descendants().filterIsInstance<TextView>().count { it.text.toString() == timestamp })
+        target(sync)
+        assertTrue(sync.requestFocusFromTouch())
+        enter()
+        await("Sync now did not finish with its original control focused") {
+            backend.actions.contains(SyncForegroundAction.SyncOne(set.id)) && !screen.refreshing && sync.hasFocus()
+        }
+        // Unhandled Tab advances focus in the ViewRoot, after the activity's key dispatch.
+        val keyboard = BaseInputConnection(host.get().window.decorView, false)
+        val downTime = SystemClock.uptimeMillis()
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            keyboard.sendKeyEvent(KeyEvent(downTime, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_TAB,
+                0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        }
+        await("Tab did not move from Sync now to Pause") { pause.hasFocus() }
+        target(pause)
+        enter()
+        await("Resume lost the focused Pause control") { button(root, "Resume") === pause && pause.hasFocus() }
+        assertNull(button(root, "Sync now"))
+        enter()
+        await("Pause did not retain focus after resuming") { button(root, "Pause") === pause && pause.hasFocus() }
+        assertEquals(listOf(SyncForegroundAction.SyncOne(set.id), SyncForegroundAction.SetEnabled(set, false),
+            SyncForegroundAction.SetEnabled(set.copy(enabled = false), true)), backend.actions.filter {
+            it is SyncForegroundAction.SyncOne || it is SyncForegroundAction.SetEnabled
+        })
+        backend.publish(snapshot(SyncLocalResultView.Unavailable))
+        fullyLaidOut(label("Last sync activity: $stamp\nSaved sync result unavailable"))
+        assertNull(text(root, timestamp))
+        val file = SyncCurrentFile("Camera/November trip/Family-and-friends-at-the-riverside-report.zip",
+            SyncFileDirection.Sending, 4L * 1024 * 1024, 20L * 1024 * 1024)
+        val activity = SyncFolderActivity("token", set, "fixture-provider", 1L,
+            SyncLocalProgress(SyncLocalPhase.Downloading, 0, 1, file))
+        backend.publish(snapshot(counted).copy(folderActivity = activity))
+        show(label("Syncing on this device"))
+        show(label(file.fileLabel()))
+        show(label(file.payloadSummary()))
+        fullyLaidOut(label(rendered.fullText))
+        assertNull(text(root, timestamp))
+        backend.publish(snapshot(counted).copy(accountId = TEST_OTHER_ACCOUNT))
+        screen.bind(true, TEST_OTHER_ACCOUNT, 2, true)
+        show(label("Another account"))
+        assertNull(button(root, "Sync now"))
+        assertNull(button(root, "Pause"))
+        assertNull(text(root, timestamp))
+    }
+
+    @Test fun compactToolbarRetainsActionsAcrossAdmission() = toolbar(2f)
+    @Test @Config(qualifiers = "w960dp-h480dp-land-mdpi") fun landscapeExternalToolbarRetainsActions() = toolbar(1f)
+
+    private fun toolbar(font: Float) {
+        open(initial.copy(accountId = null), font, externalToolbar = true)
+        val decor = host.get().window.decorView
+        val refresh = requireNotNull(button(decor, "Refresh and sync"))
+        fun add() = decor.descendants().filterIsInstance<NativeMaterialButtonView>()
+            .single { it.contentDescription == "Add folder" }
+        val add = add()
+        assertFalse(add.isEnabled)
+        assertFalse(add.performClick())
+        assertTrue(refresh.requestFocusFromTouch())
+        fun bounds(view: View) = Rect().also { assertTrue(view.getGlobalVisibleRect(it)) }
+        val originalRefresh = bounds(target(refresh))
+        val originalAdd = bounds(target(add))
+        backend.publish(initial)
+        await("Toolbar did not retain controls and keyboard focus during admission") {
+            button(decor, "Add folder") === add && button(decor, "Refresh and sync") === refresh && refresh.hasFocus()
+        }
+        assertEquals(originalRefresh, bounds(target(refresh)))
+        assertEquals(originalAdd, bounds(target(add)))
+        val before = backend.actions.size
+        enter()
+        await("Enter did not refresh once") { backend.actions.size == before + 1 }
+        assertEquals(SyncForegroundAction.RefreshAndSync, backend.actions.last())
+        screen.bind(false, TEST_SYNC_ACCOUNT, 1, true)
+        assertFalse(refresh.isShown)
+        assertFalse(add.isShown)
+        screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
+        await("Showing Sync replaced the external toolbar") { button(decor, "Refresh and sync") === refresh }
+    }
+}

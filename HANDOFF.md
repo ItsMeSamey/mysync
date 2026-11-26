@@ -395,7 +395,13 @@ remains the retained combined-source qualification.
   screenshot capture; no folder was saved, and its failed result is retained.
   The helper now discards that observation and requires a fresh inspection;
   three isolated helper regressions passed, and the fresh run completed after
-  that correction. Windows target dependencies were fetched with
+  that correction. Static loader inspection of these exact GNU/Linux artifacts
+  lists `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` and the x86-64 loader. Their
+  highest non-weak GLIBC version requirements are 2.35 for Desktop and Sync,
+  and 2.34 for TUI. This does not qualify an older distribution or the desktop
+  libraries loaded at runtime. Sync's Linux chooser also needs a working
+  desktop portal or its Zenity fallback; that prerequisite is now documented
+  in the Sync branch's README. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”

@@ -343,6 +343,16 @@ remains the retained combined-source qualification.
   setup input. The four lock regressions and these two physical observations
   support the startup fix; they do not prove the race can never recur. The
   separate pre-existing shared-folder recovery notice remains unresolved below.
+  A later fresh empty Sync folder was saved through the normal Android picker.
+  The exact new name and full local path appeared in two settled observations,
+  with Sync now and Pause enabled. Its first local sync did not complete:
+  the app displayed instructions to review Read contents for this folder in
+  Centeral, and the new row showed “No sync recorded”. The older folder still
+  showed a fresh No changes result. No permissions were changed. This confirms
+  the new save, not normal first-sync completion or cold-reopen persistence.
+  The interrupted picker from earlier attempts was closed through normal Back
+  navigation and Cancel folder selection; existing folders and app data remained
+  intact. All these phone turns returned the incoming launcher.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct
@@ -353,8 +363,12 @@ remains the retained combined-source qualification.
   cutoff and setting only Main's test package to eight codegen units. That
   invocation selected the library target for a desktop-only method, so it ran
   zero tests and is not a regression pass. Desktop UI tests require
-  `--bin centeral`; the TUI regression belongs to `--lib`. Corrected tests and
-  release builds remain pending. Windows target dependencies were fetched with
+  `--bin centeral`; the TUI regression belongs to `--lib`. The corrected local
+  continuation subsequently passed both selected regressions: visible TUI
+  navigation after resizing, and Desktop Files cancel restoring keyboard focus
+  with Enter reopening the editor. Each ran exactly one test, with no failures
+  or skips. Sync regressions and normal release builds remain pending; release
+  optimization settings have not changed. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”

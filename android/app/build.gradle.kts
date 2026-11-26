@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+apply(from = "../sync-notices.gradle")
+
 android {
     namespace = "com.smallthingz.centeralsync"
     compileSdk {

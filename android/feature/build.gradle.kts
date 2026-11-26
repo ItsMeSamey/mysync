@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+apply(from = "../sync-notices.gradle")
+
 extensions.configure<com.android.build.api.dsl.LibraryExtension> {
     namespace = "com.smallthingz.centeralsync"
     compileSdk { version = release(37) { minorApiLevel = 2 } }

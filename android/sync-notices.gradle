@@ -1,0 +1,71 @@
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
+
+// Applied by the standalone app and by the library consumed by Main.
+@DisableCachingByDefault(because = "Copies a small set of local notice files")
+abstract class StageSyncNotices extends DefaultTask {
+    // Track the list itself, including additions whose files do not exist yet.
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getNoticeManifest()
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getNoticeFiles()
+
+    @OutputDirectory
+    abstract DirectoryProperty getAssetsDirectory()
+
+    @Inject
+    abstract FileSystemOperations getFileOperations()
+
+    static void validateNoticeFiles(Collection<File> notices) {
+        if (!notices || notices.any { !it.isFile() || java.nio.file.Files.isSymbolicLink(it.toPath()) || it.length() == 0 }) {
+            throw new GradleException("Provide every approved Sync notice listed in distribution/first-party-notices.txt")
+        }
+    }
+
+    @TaskAction
+    void stage() {
+        def notices = noticeFiles.files
+        validateNoticeFiles(notices)
+        fileOperations.sync {
+            into(assetsDirectory)
+            from(notices) { into("notices/centeralsync") }
+        }
+    }
+}
+
+def syncRoot = layout.projectDirectory.dir("../..")
+def manifest = syncRoot.file("distribution/first-party-notices.txt")
+def approved = providers.fileContents(manifest).asText.map { text ->
+    def names = text.readLines().collect { it.trim() }.findAll { it }
+    if (!names || names.any { !(it ==~ /[A-Za-z0-9][A-Za-z0-9._-]*/) } ||
+            names.collect { it.toLowerCase(Locale.ROOT) }.toSet().size() != names.size()) {
+        throw new GradleException("List distinct top-level notice filenames in distribution/first-party-notices.txt")
+    }
+    def files = names.collect { syncRoot.file(it).asFile }
+    // Validate before Gradle's up-to-date check, even for a same-byte symlink replacement.
+    StageSyncNotices.validateNoticeFiles(files)
+    files
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def stageNotices = tasks.register("stage${variant.name.capitalize()}SyncFirstPartyNotices", StageSyncNotices) {
+        noticeManifest.set(manifest)
+        noticeFiles.from(approved)
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(stageNotices) { it.assetsDirectory }
+}

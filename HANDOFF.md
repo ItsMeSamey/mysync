@@ -445,9 +445,17 @@ for continuing ordinary app testing.
 
 On fresh app state, Main completed normal account creation and showed this
 Android device. Sync requested ordinary app access; Main saved exactly the
-three capabilities needed for app-owned resources and managed folder sync.
-The phone returned to its incoming launcher. Sync refresh and a fresh empty
-folder save/reopen check remain pending; no synthetic app records were used.
+three capabilities for app-owned resources and managed folder sync. A later
+refresh requested group discovery; enabling the existing Manage groups and
+membership capability through normal UI made the empty folder page ready.
+The system picker showed the owned `000CenteralCheck-Sync4cLocal02` fixture
+empty. Normal folder confirmation saved `Sync 6c02ee`, and returning from the
+launcher retained that same row. Normal Read contents review saved three
+read resources for that folder.
+The subsequent refresh and one explicit Sync now each reported “The original
+folder execution admission ended.” The first sync is not qualified; the saved
+row and failure are preserved for ordinary lifecycle diagnosis. The incoming
+launcher was restored; no synthetic app records were used.
 
 Full production readiness remains incomplete. Actual Linux and Windows Sync
 notice ZIPs passed byte checks with the previously qualified executables;

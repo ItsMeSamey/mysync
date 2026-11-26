@@ -376,8 +376,16 @@ remains the retained combined-source qualification.
   exited 0 and retained both Desktop and TUI executables. Both passed the retained
   source, default-feature, release-profile and 64-bit ELF checks. The existing
   8 GiB environment completed the build with no new OOM event; release
-  optimization settings were unchanged. Sync's release build and GUI/TUI checks
-  against these new artifacts remain pending. Windows target dependencies were fetched with
+  optimization settings were unchanged. Sync's normal release build also exited
+  0 and passed the same source/default-feature/profile/ELF checks. The local
+  build runner completed with actual exit 0 after all nine Cargo invocations;
+  the two test-listing calls earn no regression credit. The new TUI executable
+  then displayed Welcome at 80×24 and exited 0 after one `q`, with terminal
+  modes restored and no forced cleanup. The new GUI save/reopen check remains
+  in progress. Its first usable run stopped when a native picker opened during
+  screenshot capture; no folder was saved, and its failed result is retained.
+  The helper now discards that observation and requires a fresh inspection;
+  three isolated helper regressions passed. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”

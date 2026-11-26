@@ -51,7 +51,15 @@ class NativeFolderSessionFactory(
             try {
                 val reply = JSONObject(invoke(binding, id, JSONObject().put("action", "command").put("reservation", reservation).put("command", command)))
                 require(reply.keys().asSequence().toSet() == setOf("response", "retired"))
-                if (reply.getBoolean("retired")) { close(); error("The original folder execution admission ended.") }
+                if (reply.getBoolean("retired")) {
+                    close()
+                    if (binding.mode.publishes && command.getString("operation") == "attach" &&
+                        reply.opt("retired") == true && isScopeRejection(reply.optJSONObject("response"))) {
+                        error("For ${binding.mode.label}, enable Read contents and Change or delete contents " +
+                            "for this folder in ${BuildConfig.CENTERAL_PROVIDER_NAME}, or select Receive only in ${BuildConfig.APP_DISPLAY_NAME}.")
+                    }
+                    error("The original folder execution admission ended.")
+                }
                 check(!closed) { "The original folder execution ended during the operation." }
                 return reply.getJSONObject("response")
             } catch (failure: Exception) { close(); throw failure }
@@ -180,6 +188,12 @@ class NativeFolderSessionFactory(
             retire(id, reservation) // Independent fence; never waits for the dispatch monitor or claims a worker join.
         }
         companion object {
+            private fun isScopeRejection(response: JSONObject?): Boolean {
+                val data = response?.optJSONObject("data") ?: return false
+                return response.keys().asSequence().toSet() == setOf("result", "data") && response.opt("result") == "error" &&
+                    data.keys().asSequence().toSet() == setOf("code", "message") && data.opt("code") == "native_scope" &&
+                    data.opt("message") is String
+            }
             private fun count(value: JSONObject, key: String): Long = when (val raw = value.get(key)) {
                 is Int -> raw.toLong()
                 is Long -> raw

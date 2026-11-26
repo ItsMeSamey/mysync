@@ -123,6 +123,20 @@ access was denied, use **Grant access** again or **App settings** to enable it,
 then return to CenteralSync; access is rechecked on return and with **Retry**.
 Use **Open Centeral** when that action is shown to open the installed app.
 
+Centeral also reviews this app's access to the current account. Open **Apps →
+Review permissions** for CenteralSync. Folder creation and discovery use
+**Create/manage this app's resources**, **See this app's resources**,
+**Request managed folder sync**, and **Manage groups and membership**. The last
+capability includes group discovery. These are separate from Android's system
+permission and the document-tree picker.
+
+After choosing a folder, review that folder under **Resource access** in the
+same screen. Enable **Read contents**. **Send and receive** and **Send only**
+also require **Change or delete contents**, including for an empty folder;
+**Receive only** needs read access. The folder controls apply to its contents
+and its sync records together. Sharing with a group is a separate choice.
+Save the review, then return to CenteralSync and use **Refresh and sync**.
+
 At startup, discovery runs after access is granted; automatic sync starts only
 if discovery succeeds. If Centeral is unavailable, open it and sign in, then use
 **Retry discovery and sync**. **Sync now** runs an immediate pass for a saved

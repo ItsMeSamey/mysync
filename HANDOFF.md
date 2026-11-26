@@ -19,9 +19,10 @@ git clone --single-branch --branch handoff-20261124-centeralsync https://github.
 ```
 
 `handoff-sources.json` pins the companion commits. The main checkout's HEAD is
-its snapshot revision. These are parentless snapshots so obsolete binary
-history is not part of the handoff branches. The original local main branches
-were preserved; their base revisions are recorded in the manifest.
+its source revision. These branches began as parentless snapshots; subsequent
+source checkpoints retain that history without importing obsolete binaries.
+The original local main branches were preserved; their base revisions are
+recorded in the manifest.
 
 Main Cargo uses sibling Sync and SSH paths. Main Android includes Sync's
 `android/feature` and test support. Keep the sibling layout even when building
@@ -44,6 +45,121 @@ peer/group grants, folders, standalone app ownership and saved configuration.
 Do not claim maximal throughput, conflict-free arbitrary file merges, or overall
 product superiority from isolated tests. Database convergence and ordinary file
 conflicts have different semantics.
+
+## Ordinary application checks (updated 2026-11-26, Australia/Brisbane)
+
+Current user direction limits this continuation to ordinary builds, UI and
+local file/storage behavior. Network qualification, SSH/VPN actions, and
+security auditing or testing are outside this continuation.
+
+Coding and compilation run in the connected cloud environment. DC is used for
+physical Android checks when needed. Verified source checkpoints are pushed
+regularly to these handoff branches; generated artifacts remain local.
+
+The results below qualify retained working-source inventories, which still
+contain earlier uncommitted changes. They are not claims that each partial Git
+checkpoint has independently passed the complete build. Published checkpoints
+include Main's Sync package visibility, complete saved-record publication and
+source-preparation helpers, plus Sync's desktop focus and paging regressions.
+The corresponding focused source hashes were checked against the retained
+passing results. Remaining working changes must be reviewed separately.
+
+- **Linux Main Desktop and TUI.** Both release builds passed. At 520×480,
+  Desktop UI checks covered account creation, Devices, Files, cancelling Add
+  folder, People, Apps and a return to Devices. Desktop closed with exit 0.
+  TUI checks covered account creation, Overview, Apps and People. Quitting
+  restored the terminal modes and alternate screen and returned exit 0.
+- **Linux standalone Sync.** The release build passed. In the combined Main/Sync
+  run, OCR missed the Add a folder button text. Visual review confirmed the
+  button and the ready, empty view at 560×480. Separate local UI checks verified
+  picker cancellation and persistence of a saved empty-folder entry after
+  reopening. Attachment remained unconfirmed and the status read “Not synced yet”.
+  A subsequent connected Main/Sync run saved a fresh empty folder under the
+  confirmed account and reopened it with the same name, full path, Space ID and
+  account. Sync remained ready; its displayed Last sync was “Just now” before
+  reopening and “19s ago” afterward. The local status reported “No changes
+  needed on this device”. Both Sync launches and Main closed with exit 0, and
+  the fixture remained empty. This verifies local persistence with the account
+  attached, not remote synchronization.
+- **Main Android builds.** All three focused picker JVM tests passed, including
+  cold restore with a file selected. The arm64-v8a debug and release native
+  builds passed. The saved-record initialization change then passed 13 focused
+  JVM tests: ten requester-journal cases and three process-owner cases, with
+  zero failures, errors or skips. Its debug and release APK assembly and lint
+  also passed. Those builds reused the qualified native libraries after a full
+  source inventory confirmed that native inputs were unchanged. Lint reported
+  38 debug warnings and 39 release warnings, with 8 hints and zero errors or
+  fatals in each variant. Both current APKs passed the manifest, packaged JNI
+  and 16 KiB alignment checks. A private release copy signed for device testing
+  passed the same checks and retained every ZIP entry payload. Earlier failed
+  dependency-resolution attempts and the original release runner loss remain
+  recorded separately from these completed runs.
+- **Saved-record initialization.** A new requester record is now written and
+  synced in a preparation directory before the complete directory is published
+  into the inventory. Interrupted preparation remains outside that inventory.
+  This prevents a normal interruption from exposing the formerly possible empty
+  record directory. Existing missing records are preserved and still reported;
+  the change does not silently discard them or claim to repair them.
+- **Android phone.** After a cold restart, Main debug showed the same account
+  and device. Files opened empty, and cancelling a blank Add folder draft
+  returned to empty Files. Cleanup restored the launcher and preserved the QA
+  apps. The private release copy then installed over Main debug with its app
+  data preserved and passed the same cold-start/account/empty Files and blank
+  draft cancellation checks. A typed draft also cancelled correctly and reopened
+  blank. The normal system folder picker opened, and Back followed by Cancel
+  returned to empty Folder sync without selecting a folder. The picker helper's
+  early foreground check failed during the activity transition; subsequent
+  observation and cleanup confirmed the actual UI outcome without replaying
+  the tap. These checks used the prior qualified release copy.
+  Standalone Sync debug installed fresh, cold launched, and completed Android's
+  normal Centeral access prompt. It then displayed “This app needs permission
+  review in Centeral” with Add a folder disabled. Main's Apps page showed the
+  corresponding CenteralSync request and its normal review dialog. That first
+  inspection ended with Cancel and made no changes. All completed phone turns
+  restored the launcher and preserved the existing QA apps and task app data.
+  The current saved-record release test copy then installed over Main with its
+  data, Sync, QA apps and exact incoming launcher preserved. That update did
+  not launch either app. A subsequent cold start showed the same account and
+  Devices page. The setup helper's first three observations still showed the
+  loading spinner, so it stopped before any tap; later observation confirmed
+  the ready page, and cleanup restored the launcher. Setup was not attempted in that turn.
+  The next attempt reached Apps, but Main displayed the installed CenteralSync
+  as unavailable and disabled Review permissions. One normal Apps refresh kept
+  that state; no review, checkbox or save action was sent. Cleanup again
+  preserved the caller and app data. Main's manifest now declares visibility
+  of the matching Sync companion for normal and QA builds. This packaging-only
+  change passed fresh debug and release assembly and lint, with zero errors or
+  fatals and the same 38/39 warnings and 8 hints. Normal merged and packaged
+  manifests contain `com.smallthingz.centeralsync`; the QA manifest contains
+  `com.smallthingz.centeralsync.qa`. Both APKs passed identity, packaged native
+  library and 16 KiB alignment checks. A private release test copy retained
+  every ZIP entry payload and installed over Main with app data and the caller
+  preserved. Main then recognized the installed Sync companion while Sync was
+  stopped. The normal review saved the three requested app capabilities, and
+  the settled Apps page displayed them under Saved capabilities. Cleanup returned
+  to the incoming launcher and preserved the QA apps. Two earlier host preflight
+  checks refused entry before any device command; no UI actions were replayed.
+  Sync's subsequent ready state and local folder save/reopen remain pending.
+  The interrupted earlier run
+  reported a successful debug build but lost its process-completion receipt;
+  the fresh run above has complete actual process results for all three phases.
+- **Windows Main and Sync.** Both ordinary release builds passed. Main used
+  its full default features and normal release profile. Both copied executables
+  passed static import classification with no unresolved module names or
+  external MinGW DLLs required.
+- **Pending checks.** Verify Sync's ready state after setup, then save and reopen
+  a local folder in Main and standalone Sync on Android. Native Windows and
+  macOS runtime checks remain unverified.
+  A later Main release cold start showed “Shared folders · New copies paused”
+  on the empty Files page. The normal recovery dialog reported one Browsing
+  issue: “A saved record was missing during the check.” The initialization defect
+  above is consistent with that symptom, but the phone record's cause has not
+  been established. Closing the dialog restored Files and then the launcher;
+  no saved records were reset or modified to bypass the notice.
+
+Full production readiness remains incomplete. First-party Sync release and
+distribution license terms remain unresolved; this is separate from the normal
+Android in-app setup flow.
 
 ## Prior qualification and remaining work
 

@@ -2,7 +2,7 @@
   "repository": "https://github.com/SmallThingz/centeral",
   "main_branch": "handoff-20261124-centeral",
   "main_base": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-  "snapshot_type": "source-only, no parents",
+  "snapshot_type": "source-only checkpoints rooted in parentless snapshots",
   "layout": "same-parent sibling directories",
   "companions": [
     {
@@ -15,8 +15,8 @@
     {
       "directory": "centeralsync",
       "branch": "handoff-20261124-centeralsync",
-      "commit": "ff8e1b8a422f8061784515592a2b8960d8dbedc4",
-      "tree": "ab7eda287e59cad266f5c7b42f1f21aeb9167a41",
+      "commit": "83323cfc350369490d8a9e6079b243e999c17743",
+      "tree": "b4a252419d347e1424ee18b87d1e70f68971259d",
       "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
     }
   ]

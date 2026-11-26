@@ -20,6 +20,7 @@ android {
         applicationId = "com.smallthingz.centeral"
         buildConfigField("String", "BUILTIN_SSH_APP_ID", "\"com.smallthingz.centeralssh\"")
         buildConfigField("String", "BUILTIN_SYNC_APP_ID", "\"com.smallthingz.centeralsync\"")
+        manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync"
         buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels\"")
         buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop\"")
         minSdk = 26
@@ -62,6 +63,7 @@ android {
             versionNameSuffix = "-qa"
             buildConfigField("String", "BUILTIN_SSH_APP_ID", "\"com.smallthingz.centeralssh.qa\"")
             buildConfigField("String", "BUILTIN_SYNC_APP_ID", "\"com.smallthingz.centeralsync.qa\"")
+            manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync.qa"
             buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels.qa\"")
             buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop.qa\"")
         }

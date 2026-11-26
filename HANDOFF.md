@@ -402,7 +402,13 @@ remains the retained combined-source qualification.
   libraries loaded at runtime. Sync's Linux chooser also needs a working
   desktop portal or its Zenity fallback; that prerequisite is now documented
   in the Sync branch's README. Windows target dependencies were fetched with
-  both committed lockfiles unchanged; no Windows build pass is inferred.
+  both committed lockfiles unchanged. Main's normal Windows GNU release command
+  subsequently exited 0 and produced both Desktop and TUI executables. Both
+  passed the committed-source, default-feature, release-profile and AMD64 PE32+
+  checks. Regular and delay imports were inspected; the delay tables were empty
+  and no import remained unclassified. This local build stayed within the
+  existing 8 GiB environment with no new OOM event. Sync's Windows release build
+  remains in progress.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

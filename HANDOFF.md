@@ -84,6 +84,11 @@ status text now expose explicit accessible names. The two corresponding files
 match the retained 62-test pass and strict Clippy result. These historical checks
 used the combined working-source dependencies; the partial Git checkpoints are
 not independent release qualifications.
+The database checkpoint `df0c769` subsequently passed all three storage-format
+tests from isolated committed sources with its own committed lockfile and
+offline dependencies. Cargo and the resource-bounded local runner both exited
+0; no test was ignored. The Corestore and desktop accessibility evidence above
+remains the retained combined-source qualification.
 
 - **Linux Main Desktop and TUI.** Both release builds passed. At 520×480,
   Desktop UI checks covered account creation, Devices, Files, cancelling Add
@@ -191,6 +196,11 @@ not independent release qualifications.
 Full production readiness remains incomplete. First-party Sync release and
 distribution license terms remain unresolved; this is separate from the normal
 Android in-app setup flow.
+Sync now includes an explicit APK notice verifier and a desktop ZIP packager.
+Three local fixture tests passed for complete contents, duplicate or stale
+entries, byte preservation and existing-output preservation. No license terms
+or approved file list were selected. Android asset staging and verification of
+real release artifacts remain pending that owner decision.
 
 ## Prior qualification and remaining work
 

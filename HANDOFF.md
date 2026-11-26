@@ -60,9 +60,18 @@ The results below qualify retained working-source inventories, which still
 contain earlier uncommitted changes. They are not claims that each partial Git
 checkpoint has independently passed the complete build. Published checkpoints
 include Main's Sync package visibility, complete saved-record publication and
-source-preparation helpers, plus Sync's desktop focus and paging regressions.
+source-preparation helpers, plus Sync's desktop focus and paging regressions,
+bounded local case-change journal reads and Android UI test refinements.
 The corresponding focused source hashes were checked against the retained
 passing results. Remaining working changes must be reviewed separately.
+
+The latest Sync checkpoint retains oversized case-change recovery records and
+original folder contents. Its regression passed in the retained core run
+(182 passed, one ignored). The Android test refinements wait for an enabled
+folder name field, check the full historical status label, and record fixture
+mutation diagnostics. Their exact file hashes match the retained 488-test JVM
+pass. Earlier intermittent extra fixture mutations have no established cause;
+the diagnostics are not a claim that their cause was fixed.
 
 - **Linux Main Desktop and TUI.** Both release builds passed. At 520×480,
   Desktop UI checks covered account creation, Devices, Files, cancelling Add

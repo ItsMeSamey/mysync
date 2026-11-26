@@ -231,8 +231,19 @@ remains the retained combined-source qualification.
   unattached folder with that specific review response and continues discovery
   for other readable folders. It retains their returned read/write flags and
   keeps unexpected failures visible. Six focused discovery tests and the
-  existing setup-guidance regression passed in one local Gradle run. Updated
-  APK build/lint and physical validation remain pending at this checkpoint.
+  existing setup-guidance regression passed in one local Gradle run. Fresh
+  standalone debug and release assembly/lint also exited 0, with zero lint
+  errors (33/32 warnings and 7 hints). APK identity, unchanged native payloads
+  and 16 KiB alignment passed. The debug APK updated Sync in place, preserving
+  app data and the caller. On the next cold launch, both settled observations
+  retained the exact saved folder, cleared the review error and unverified label,
+  enabled Sync now and Pause, and reported a fresh local “No changes” result.
+  The final PNG independently confirmed that ready view. The observation helper
+  retained two false flags because it expected the unavailable view's older
+  status caption; offline review verified the ready view's actual “Last local
+  sync” caption and newer timestamp without replaying phone actions. The exact
+  incoming launcher and own/QA app data were preserved. Standalone normal setup
+  and local folder reopening now pass for this retained working-source build.
   These checks do not qualify remote sync.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
@@ -241,8 +252,8 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Validate standalone Sync's mixed-folder discovery fix on
-  the phone and refresh both apps' Android artifacts after the shared change.
+- **Pending checks.** Refresh Main's Android artifacts after the shared Sync
+  discovery change and validate the updated Main app on the phone.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

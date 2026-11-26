@@ -303,7 +303,10 @@ remains the retained combined-source qualification.
   findings and one foreground-service manifest finding. Those sources remain
   unchanged; this is not a full lint pass. All 21 selected JVM regressions then
   passed with zero failures, errors or skips and actual Gradle exit 0. Fresh
-  release native/APK qualification remains pending. Earlier passing APKs
+  release native/APK qualification remains pending. Two release-native attempts
+  stopped at the connected environment's memory guard with actual child exit
+  143 and no OOM event. Their partial outputs are preserved for a bounded local
+  continuation; neither attempt is counted as a release pass. Earlier passing APKs
   used additional uncommitted runtime changes and do not certify these published
   inputs. Fresh Linux and Windows builds from the committed native inputs also
   remain pending; their earlier results used working-source inventories.

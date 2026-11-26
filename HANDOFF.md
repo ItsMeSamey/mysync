@@ -279,15 +279,22 @@ remains the retained combined-source qualification.
   Gradle exit 0 and zero lint errors (33/32 warnings and 7 hints). Independent
   package checks confirmed identity, native payloads and 16 KiB alignment. A
   private release test copy retained all 140 unsigned ZIP entry payloads and
-  passed the same package checks; its phone validation is pending.
+  passed the same package checks. It then updated Sync in place, preserving
+  existing app data and the caller. A cold launch retained the exact saved
+  folder; both settled observations showed enabled Sync now and Pause controls
+  and a fresh local "No changes" result. The final PNG independently confirmed
+  the ready view. The initial loading observations included a temporary
+  bootstrap message that cleared before those settled observations. The check
+  made no folder saves or display inputs and restored the exact caller and
+  own/QA app data. This qualifies normal setup and local folder reopening for
+  the committed standalone release; remote sync remains outside this check.
   An earlier local Gradle configuration failure occurred before the test task;
   its original result is retained separately from these completed runs.
 - **Windows Main and Sync.** Both ordinary release builds passed. Main used
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Finish phone validation for the committed standalone Sync
-  Android release. Rebuild Main's native library and APKs from the published
+- **Pending checks.** Rebuild Main's native library and APKs from the published
   source revisions; its recent passing APK uses a retained working inventory.
   The earlier passing build contains additional uncommitted runtime changes
   and cannot certify artifacts built from the published sources.

@@ -201,6 +201,13 @@ remains the retained combined-source qualification.
   remains separate from the successful restart check. All these turns restored
   the exact incoming launcher and preserved app and QA data; both empty test
   folders remain saved.
+  Sync's subsequent source checkpoint replaces the generic setup denial with
+  instructions for the existing Main Apps review screen, naming the operation
+  that failed. An isolated test from the committed Sync sources plus this patch
+  passed: guidance survives reopening, the saved folder remains, and retry after
+  normal review does not register duplicate resources. Its Gradle process exited
+  0. New APK assembly/lint and the phone's corresponding setup completion are
+  still pending; the test does not approve permissions or qualify remote sync.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.

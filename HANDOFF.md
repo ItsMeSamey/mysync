@@ -267,14 +267,25 @@ remains the retained combined-source qualification.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.
+- **Committed Android Sync source.** A focused cleanup fix now includes local
+  sync setup in the existing activity-finalization block. The unfixed committed
+  source failed a dedicated test because the folder remained busy after setup
+  threw; the same test passed with the fix, while preserving the original error.
+  The isolated source then passed all eight selected methods: that local UI
+  regression, six discovery cases and the setup-guidance regression, with zero
+  failures, errors or skips and actual Gradle exit 0. All 85 prepared Android
+  source/build files were checked against the published Git contents. Debug and
+  release artifact qualification is continuing on that frozen private source.
+  An earlier local Gradle configuration failure occurred before the test task;
+  its original result is retained separately from these completed runs.
 - **Windows Main and Sync.** Both ordinary release builds passed. Main used
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Independently qualify committed standalone Sync Android sources and a focused
-  local busy-indicator cleanup candidate; the passing working-source build
-  contains additional uncommitted runtime changes and cannot certify that
-  committed-source artifact. The next isolated checks are being prepared locally.
+- **Pending checks.** Finish the debug/release builds and phone validation for
+  the committed standalone Sync Android source. The earlier passing working-
+  source build contains additional uncommitted runtime changes and cannot
+  certify this committed-source artifact.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

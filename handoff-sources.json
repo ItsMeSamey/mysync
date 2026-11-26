@@ -15,8 +15,8 @@
     {
       "directory": "centeralsync",
       "branch": "handoff-20261124-centeralsync",
-      "commit": "30e0142676b5a947fc397d378b2624318bb72f46",
-      "tree": "0c3396fe6c63c9fe7f81f0f5aee901b90879b491",
+      "commit": "c454297d1aa53ee3729b4397af26746ce1c1c114",
+      "tree": "f0f3ee509eba376e35cd7a6fd2772f6c53615cd8",
       "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
     }
   ]

@@ -62,6 +62,8 @@ checkpoint has independently passed the complete build. Published checkpoints
 include Main's Sync package visibility, complete saved-record publication and
 source-preparation helpers, plus Sync's desktop focus and paging regressions,
 bounded local case-change journal reads and Android UI test refinements.
+Main's later picker checkpoint also restores retry after an unavailable picker
+and preserves file review state across a rejected share or a restored result.
 The corresponding focused source hashes were checked against the retained
 passing results. Remaining working changes must be reviewed separately.
 
@@ -103,6 +105,14 @@ the diagnostics are not a claim that their cause was fixed.
   passed the same checks and retained every ZIP entry payload. Earlier failed
   dependency-resolution attempts and the original release runner loss remain
   recorded separately from these completed runs.
+  Three additional ordinary picker JVM methods subsequently passed with zero
+  failures, errors or skips: retry after Android reports no picker activity,
+  preserving the current review when a second share is rejected, and retaining
+  a synchronously restored result until the activity resumes. An initial run
+  stopped at its disk reserve before test completion. The successful local
+  continuation reused its compiled outputs and explicitly placed the test
+  worker's temporary files in the available memory filesystem. An intermediate
+  runner-property check failed before tests and remains recorded separately.
 - **Saved-record initialization.** A new requester record is now written and
   synced in a preparation directory before the complete directory is published
   into the inventory. Interrupted preparation remains outside that inventory.

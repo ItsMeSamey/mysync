@@ -188,6 +188,44 @@ def notice_files(directory: Path, prefixes: tuple[str, ...]) -> set[Path]:
             if item.name.upper().startswith(prefixes) and item.is_file()}
 
 
+# Explicit project boundaries: imported crates never inherit the application GPL.
+FIRST_PARTY_MANIFESTS = {
+    "Cargo.toml": ("centeral", "."),
+    **{f"crates/{name}/Cargo.toml": (name, ".") for name in (
+        "centeral-android-bridge", "centeral-core", "centeral-sdk", "centeral-streaming",
+        "centeral-vpn-windows-adapter", "centeral-vpn", "pretty-hash", "rocksdb-background",
+    )},
+    "crates/centeral-vpn/windows-peer/Cargo.toml": ("centeral-vpn-windows-peer", "."),
+    "../centeralsync/Cargo.toml": ("centeralsync", "../centeralsync"),
+    "../centeralsync/crates/centeralsync-core/Cargo.toml": ("centeralsync-core", "../centeralsync"),
+    "../centeralssh/Cargo.toml": ("centeralssh", "../centeralssh"),
+    **{f"../centeralssh/crates/{name}/Cargo.toml": (name, "../centeralssh") for name in (
+        "centeralssh-core", "centeralssh-host-jni", "centeralssh-host",
+    )},
+}
+
+
+def shared_component_notices(package: dict) -> tuple[set[Path], set[Path]]:
+    """Map declared local components to their own repository's exact notice texts."""
+    if package.get("source") is not None:
+        return set(), set()
+    relative = Path(os.path.relpath(Path(package["manifest_path"]).resolve(), ROOT.resolve())).as_posix()
+    first_party = FIRST_PARTY_MANIFESTS.get(relative)
+    if first_party:
+        name, repository = first_party
+        if package["name"] != name or package.get("license") != "GPL-3.0-only":
+            raise ValueError(f"First-party notice declaration mismatch: {relative}")
+        root = (ROOT / repository).resolve()
+        return {root / "LICENSE"}, {root / "NOTICE"}
+    # This nested imported component retains its upstream libudx grant.
+    if relative == "crates/peeroxide/libudx/windows-unicast/Cargo.toml":
+        if package["name"] != "libudx-windows-unicast" or package.get("license") != "MIT OR Apache-2.0":
+            raise ValueError("Imported libudx notice declaration mismatch")
+        root = ROOT / "crates/peeroxide/libudx"
+        return {root / "LICENSE-MIT", root / "LICENSE-APACHE"}, notice_files(root, ("NOTICE", "COPYRIGHT"))
+    return set(), set()
+
+
 def package_dependency_notices(metadata: dict, output: Path, *,
                                root_packages: tuple[str, ...] | None = None) -> None:
     """Copy source notices and narrowly pinned declared-license supplements for the graph."""
@@ -218,16 +256,11 @@ def package_dependency_notices(metadata: dict, output: Path, *,
             declared_path = Path(declared)
             licenses.add(declared_path if declared_path.is_absolute() else directory / declared_path)
         licenses.update(notice_files(directory, ("LICENSE", "LICENCE", "COPYING")))
-        # In-tree workspace crates may use their repository's actual shared license files.
-        # Registry packages never inherit a license from the registry/cache parent directory.
-        repository = ROOT.resolve()
-        if not licenses and package.get("source") is None and directory.resolve().is_relative_to(repository):
-            for ancestor in directory.resolve().parents:
-                if not ancestor.is_relative_to(repository):
-                    break
-                licenses.update(notice_files(ancestor, ("LICENSE", "LICENCE", "COPYING")))
-                if licenses:
-                    break
+        shared_licenses, shared_notices = shared_component_notices(package)
+        if shared_licenses:
+            licenses = shared_licenses
+        # No generic ancestor fallback: an import without local texts must supply
+        # its own upstream notices, never the first-party GPL or legacy root pair.
         supplement_metadata = {}
         if not licenses:
             licenses, supplement_metadata = declared_license_supplement(package, directory)
@@ -236,7 +269,7 @@ def package_dependency_notices(metadata: dict, output: Path, *,
         if not licenses:
             raise ValueError(f"No actual license file found for {package['name']} {package['version']}; supply its upstream license before packaging")
         # Attribution alone does not replace a license, but must travel with it.
-        candidates = licenses | notice_files(directory, ("NOTICE", "COPYRIGHT"))
+        candidates = licenses | shared_notices | notice_files(directory, ("NOTICE", "COPYRIGHT"))
         # Package names/versions are metadata, not output paths supplied by an installer.
         label = hashlib.sha256(key.encode()).hexdigest()[:16]
         copied = []
@@ -251,6 +284,12 @@ def package_dependency_notices(metadata: dict, output: Path, *,
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
     destination.chmod(0o644)
+
+
+def package_project_notices(output: Path) -> None:
+    """Ship the current first-party license and attribution, not legacy root texts."""
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
+        copy(ROOT / name, output / "share" / name)
 
 
 def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: str = "full") -> None:
@@ -292,8 +331,7 @@ def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: s
         copy(source / name, output / "polkit" / name)
     for name in ("install-vpn-helper.py", "vpn-helper.example.json", "README.md"):
         copy(source / name, output / name)
-    for name in ("LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md"):
-        copy(ROOT / name, output / "share" / name)
+    package_project_notices(output)
     if helper_only:
         package_dependency_notices(metadata, output, root_packages=("centeral-vpn",))
     else:

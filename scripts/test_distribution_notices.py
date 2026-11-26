@@ -40,6 +40,175 @@ class DistributionNoticeTests(unittest.TestCase):
                 (FAMILY / "centeralssh/crates/process-wrap" / name).read_bytes(),
             )
 
+    def test_main_fixed_notices_include_first_party_bytes_and_manifest(self):
+        source = self.directory / "source" / "centeral"
+        for relative, _ in self.notices._DESKTOP_NOTICES:
+            path = source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(("notice fixture: " + relative + "\n").encode())
+        first_party = {"LICENSE": b"GPL-3.0-only license fixture\n",
+                       "NOTICE": b"First-party attribution fixture\n"}
+        for name, content in first_party.items():
+            (source / name).write_bytes(content)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            (source / name).write_bytes(b"legacy root text\n")
+        with patch.object(self.notices, "ROOT", source):
+            sidecar = self.notices.copy_desktop_notices(self.artifact)
+            manifest = self.notices.desktop_notice_manifest(sidecar)
+        for name, content in first_party.items():
+            self.assertEqual((sidecar / name).read_bytes(), content)
+            self.assertEqual(manifest[name], {
+                "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content),
+            })
+        self.assertFalse((sidecar / "LICENSE-MIT").exists())
+        self.assertFalse((sidecar / "LICENSE-APACHE").exists())
+        self.assertIn("process-wrap/LICENSE-MIT", manifest)
+        # Both first-party files are required before replacing an existing sidecar.
+        for name in first_party:
+            with self.subTest(missing=name):
+                (source / name).unlink()
+                previous = (sidecar / "LICENSE").read_bytes()
+                with patch.object(self.notices, "ROOT", source), self.assertRaises(FileNotFoundError):
+                    self.notices.copy_desktop_notices(self.artifact)
+                self.assertEqual((sidecar / "LICENSE").read_bytes(), previous)
+                (source / name).write_bytes(first_party[name])
+
+    def test_linux_project_notices_exclude_legacy_root_licenses(self):
+        collector = load("project_notice_fixture", FAMILY / "centeral/scripts/package-linux.py")
+        source = self.directory / "source"
+        source.mkdir()
+        names = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md")
+        for name in (*names, "LICENSE-MIT", "LICENSE-APACHE"):
+            (source / name).write_bytes(("exact fixture: " + name + "\n").encode())
+        output = self.directory / "package"
+        with patch.object(collector, "ROOT", source):
+            collector.package_project_notices(output)
+        self.assertEqual({p.name for p in (output / "share").iterdir()}, set(names))
+        for name in names:
+            self.assertEqual((output / "share" / name).read_bytes(), (source / name).read_bytes())
+
+    def test_ssh_first_party_notices_are_its_own_exact_bytes(self):
+        sidecar = self.notices.copy_ssh_desktop_notices(self.artifact)
+        for name in ("LICENSE", "NOTICE"):
+            self.assertEqual((sidecar / name).read_bytes(), (FAMILY / "centeralssh" / name).read_bytes())
+        self.assert_process_wrap(sidecar)
+        self.assertFalse((sidecar / "LICENSE-MIT").exists())
+        self.assertFalse((sidecar / "LICENSE-APACHE").exists())
+
+    def test_gpl_repository_notices_override_legacy_root_but_not_vendor_licenses(self):
+        collector = load("gpl_notice_fixture", FAMILY / "centeral/scripts/package-linux.py")
+        source = self.directory / "source"
+        source.mkdir()
+        for name in ("LICENSE", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE"):
+            (source / name).write_bytes(("repository fixture: " + name + "\n").encode())
+        workspace = source / "crates" / "centeral-core"
+        vendor = source / "crates" / "vendor"
+        workspace.mkdir(parents=True)
+        vendor.mkdir()
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            (vendor / name).write_bytes(("vendor fixture: " + name + "\n").encode())
+        for label, name, directory, expression, origin, expected in (
+            ("root", "centeral", source, "GPL-3.0-only", source, {"LICENSE", "NOTICE"}),
+            ("workspace", "centeral-core", workspace, "GPL-3.0-only", source, {"LICENSE", "NOTICE"}),
+            ("vendor", "vendor", vendor, "MIT OR Apache-2.0", vendor, {"LICENSE-MIT", "LICENSE-APACHE"}),
+        ):
+            with self.subTest(package=label):
+                metadata = {"packages": [{"id": label, "name": name, "version": "1",
+                    "source": None, "license": expression, "manifest_path": str(directory / "Cargo.toml")}],
+                    "resolve": {"nodes": [{"id": label, "deps": []}]}}
+                output = self.directory / label
+                with patch.object(collector, "ROOT", source):
+                    collector.package_dependency_notices(metadata, output, root_packages=(name,))
+                index = json.loads((output / "share/dependency-notices.json").read_text())
+                self.assertEqual(index[0]["license_expression"], expression)
+                files = {Path(row["path"]).name.split("-", 1)[1]: output / row["path"]
+                         for row in index[0]["files"]}
+                self.assertEqual(set(files), expected)
+                for name, path in files.items():
+                    self.assertEqual(path.read_bytes(), (origin / name).read_bytes())
+
+    def test_imports_cannot_inherit_first_party_gpl_or_legacy_root_texts(self):
+        collector = load("import_notice_fixture", FAMILY / "centeral/scripts/package-linux.py")
+        root = self.directory / "source"
+        root.mkdir()
+        for name in ("LICENSE", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE"):
+            (root / name).write_bytes(b"first-party or historical root text\n")
+        for name, relative, expression, filename in (
+            ("hyperbee", "crates/hyperbee", "MIT OR Apache-2.0", "LICENSE-MIT"),
+            ("hyperdrive-rs", "crates/hyperdrive", "Apache-2.0", "LICENSE-APACHE"),
+            ("iced_runtime", "crates/vendor/iced_runtime-0.14.0", "MIT", "LICENSE"),
+        ):
+            with self.subTest(component=name):
+                source = root / relative
+                source.mkdir(parents=True)
+                package = {"id": name, "name": name, "version": "1", "source": None,
+                           "license": expression, "manifest_path": str(source / "Cargo.toml")}
+                metadata = {"packages": [package], "resolve": {"nodes": [{"id": name, "deps": []}]}}
+                output = self.directory / name
+                with patch.object(collector, "ROOT", root):
+                    with self.assertRaisesRegex(ValueError, "No actual license file"):
+                        collector.package_dependency_notices(metadata, output, root_packages=(name,))
+                    self.assertFalse(output.exists())
+                    content = (name + " exact upstream license fixture\n").encode()
+                    (source / filename).write_bytes(content)
+                    collector.package_dependency_notices(metadata, output, root_packages=(name,))
+                index = json.loads((output / "share/dependency-notices.json").read_text())
+                self.assertEqual(index[0]["license_expression"], expression)
+                self.assertEqual(len(index[0]["files"]), 1)
+                self.assertEqual((output / index[0]["files"][0]["path"]).read_bytes(), content)
+
+    def test_sibling_first_party_uses_its_own_root_not_main(self):
+        collector = load("sibling_notice_fixture", FAMILY / "centeral/scripts/package-linux.py")
+        main = self.directory / "family/centeral"
+        sync = main.parent / "centeralsync"
+        package = sync / "crates/centeralsync-core"
+        main.mkdir(parents=True)
+        package.mkdir(parents=True)
+        for root in (main, sync):
+            for name in ("LICENSE", "NOTICE"):
+                (root / name).write_bytes((root.name + " " + name + "\n").encode())
+        metadata = {"packages": [{"id": "sync", "name": "centeralsync-core", "version": "1",
+            "source": None, "license": "GPL-3.0-only", "manifest_path": str(package / "Cargo.toml")}],
+            "resolve": {"nodes": [{"id": "sync", "deps": []}]}}
+        output = self.directory / "package"
+        with patch.object(collector, "ROOT", main):
+            collector.package_dependency_notices(metadata, output, root_packages=("centeralsync-core",))
+        index = json.loads((output / "share/dependency-notices.json").read_text())
+        for row in index[0]["files"]:
+            path = output / row["path"]
+            self.assertEqual(path.read_bytes(), (sync / path.name.split("-", 1)[1]).read_bytes())
+
+    def test_android_first_party_notices_are_exact_and_unique(self):
+        root = FAMILY / "centeral"
+        assets = root / "android/app/src/main/assets"
+        entries = {f"assets/{name}": (assets / name).read_bytes() for name in (
+            "third_party/NOTICE.txt", "third_party/peeroxide/THIRD_PARTY_NOTICES",
+            "third_party/endpoint_dns/THIRD_PARTY_NOTICES", "third_party/material_icons/LICENSE.txt",
+            "third_party/material_icons/NOTICE.txt",
+        )}
+        entries.update({f"assets/notices/centeral/{name}": (root / name).read_bytes()
+                        for name in ("LICENSE", "NOTICE")})
+        for filename in ("LICENSE", "NOTICE"):
+            tested = "assets/notices/centeral/" + filename
+            for variant in ("exact", "missing", "altered", "duplicate"):
+                with self.subTest(member=tested, variant=variant):
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w") as archive:
+                        for name, content in entries.items():
+                            if name == tested and variant == "missing":
+                                continue
+                            archive.writestr(name, content + (b"changed" if name == tested and variant == "altered" else b""))
+                        if variant == "duplicate":
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore", UserWarning)
+                                archive.writestr(tested, entries[tested])
+                    with zipfile.ZipFile(buffer) as archive:
+                        if variant == "exact":
+                            self.notices.validate_android_notices(archive)
+                        else:
+                            with self.assertRaisesRegex(ValueError, tested):
+                                self.notices.validate_android_notices(archive)
+
     def test_main_keeps_existing_notices_and_adds_exact_process_wrap(self):
         sidecar = self.notices.copy_desktop_notices(self.artifact)
         self.assert_process_wrap(sidecar)
@@ -114,6 +283,8 @@ class DistributionNoticeTests(unittest.TestCase):
         dns_notice = (assets / "third_party/endpoint_dns/THIRD_PARTY_NOTICES").read_bytes()
         self.assertEqual((assets / "third_party/peeroxide/THIRD_PARTY_NOTICES").read_bytes(), notice)
         entries = {
+            "assets/notices/centeral/LICENSE": (FAMILY / "centeral/LICENSE").read_bytes(),
+            "assets/notices/centeral/NOTICE": (FAMILY / "centeral/NOTICE").read_bytes(),
             "assets/third_party/NOTICE.txt": (assets / "third_party/NOTICE.txt").read_bytes(),
             "assets/third_party/material_icons/LICENSE.txt": (assets / "third_party/material_icons/LICENSE.txt").read_bytes(),
             "assets/third_party/material_icons/NOTICE.txt": (assets / "third_party/material_icons/NOTICE.txt").read_bytes(),
@@ -150,6 +321,8 @@ class DistributionNoticeTests(unittest.TestCase):
             "third_party/endpoint_dns/THIRD_PARTY_NOTICES", "third_party/material_icons/LICENSE.txt",
             "third_party/material_icons/NOTICE.txt",
         )}
+        mandatory.update({f"assets/notices/centeral/{name}": (FAMILY / "centeral" / name).read_bytes()
+                          for name in ("LICENSE", "NOTICE")})
         license_name = "assets/xterm/LICENSE"
         license_bytes = (FAMILY / "centeralssh/android/app/src/main/assets/xterm/LICENSE").read_bytes()
         for variant in ("absent", "directory-only", "present", "missing-license", "altered-license"):
@@ -193,6 +366,7 @@ class DistributionNoticeTests(unittest.TestCase):
             (FAMILY / "centeralssh/THIRD_PARTY_LICENSES.md").read_bytes(),
         )
         self.assertEqual({str(p.relative_to(sidecar)) for p in sidecar.rglob("*") if p.is_file()}, {
+            "LICENSE", "NOTICE",
             "THIRD_PARTY_LICENSES.md", "fonts/OFL-SpaceGrotesk.txt",
             "process-wrap/LICENSE-MIT", "process-wrap/LICENSE-APACHE",
         })

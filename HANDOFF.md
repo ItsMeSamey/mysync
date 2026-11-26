@@ -426,8 +426,14 @@ license declaration in SmallThingz/Reverb's `.fdroid.yml`. Main, Sync and SSH
 now include the standard GPLv3 text and their own project notices. Imported
 components retain their existing licenses. Cargo metadata checks passed for
 all three workspaces without changing their lockfiles. Sync's notice list
-contains `LICENSE` and `NOTICE`; final Android asset staging and real artifact
-verification remain separate packaging checks, not an unresolved owner choice.
+contains `LICENSE` and `NOTICE`. Real Gradle notice staging passed for Main,
+its embedded Sync library, and standalone Sync in Debug and Release, with
+byte-identical output. Main's original outer exit could not be recovered;
+its Gradle success log and exact outputs are retained. Standalone Sync's
+original command exited zero. Eight focused staging fixtures and fifteen
+notice-packaging regressions passed. Imported components cannot inherit the
+first-party GPL through an ancestor-directory fallback; their own license
+texts and attribution are packaged separately.
 
 The owner also authorized uninstalling and reinstalling the disposable Main
 and Sync test apps. Both removals and both fresh installations succeeded on
@@ -437,11 +443,17 @@ historical; fresh app state is the current baseline. Production signing keys
 and preservation of these disposable test installations are not prerequisites
 for continuing ordinary app testing.
 
-Full production readiness remains incomplete. Sync's existing APK notice
-verifier and desktop ZIP packager have three passing local fixture tests for
-complete contents, duplicate or stale entries, byte preservation and
-existing-output preservation. Actual packages still need the selected notices
-integrated and verified.
+On fresh app state, Main completed normal account creation and showed this
+Android device. Sync requested ordinary app access; Main saved exactly the
+three capabilities needed for app-owned resources and managed folder sync.
+The phone returned to its incoming launcher. Sync refresh and a fresh empty
+folder save/reopen check remain pending; no synthetic app records were used.
+
+Full production readiness remains incomplete. Actual Linux and Windows Sync
+notice ZIPs passed byte checks with the previously qualified executables;
+this is not a new native build or complete third-party redistribution check.
+The Windows notice layout fixture also passed. Final APK notice verification
+remains pending for Main and standalone Sync.
 
 ## Prior qualification and remaining work
 

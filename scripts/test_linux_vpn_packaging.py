@@ -285,9 +285,11 @@ class NoticeAttributionTests(unittest.TestCase):
             root, dependency = base / "repository", base / "optional"
             root.mkdir()
             dependency.mkdir()
-            (root / "LICENSE-MIT").write_text("root license")
+            (root / "LICENSE").write_text("root GPL license")
+            (root / "NOTICE").write_text("root attribution")
             metadata = self.metadata(root)
             package = metadata["packages"][0]
+            package["license"] = "GPL-3.0-only"
             package["dependencies"] = [{"name": "actual-package", "rename": "extra-dep",
                 "optional": True, "kind": None, "target": None}]
             package["features"] = {"weak": ["extra-dep?/std"], "direct": ["dep:extra-dep"],
@@ -355,13 +357,16 @@ class NoticeAttributionTests(unittest.TestCase):
     def test_workspace_package_can_copy_its_actual_repository_license(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary) / "repository"
-            package = repository / "crates/example"
+            package = repository / "crates/centeral-core"
             package.mkdir(parents=True)
             license_text = b"actual repository license bytes\n"
-            (repository / "LICENSE-MIT").write_bytes(license_text)
+            (repository / "LICENSE").write_bytes(license_text)
+            (repository / "NOTICE").write_bytes(b"actual repository attribution\n")
             output = Path(temporary) / "output"
+            metadata = self.metadata(package)
+            metadata["packages"][0].update(name="centeral-core", license="GPL-3.0-only")
             with mock.patch.object(PACKAGE, "ROOT", repository):
-                PACKAGE.package_dependency_notices(self.metadata(package), output)
+                PACKAGE.package_dependency_notices(metadata, output, root_packages=("centeral-core",))
             index = json.loads((output / "share/dependency-notices.json").read_text())
             self.assertEqual((output / index[0]["files"][0]["path"]).read_bytes(), license_text)
 
@@ -502,7 +507,7 @@ class NoticeAttributionTests(unittest.TestCase):
                 self.assertEqual({Path(item["path"]).name[3:]: (output / item["path"]).read_bytes()
                                   for item in row["files"]}, files)
 
-    def test_lowercase_repository_license_keeps_existing_ancestor_boundary(self):
+    def test_unmapped_import_cannot_inherit_lowercase_repository_license(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary) / "repository"
             source = repository / "crates/owned"
@@ -510,9 +515,9 @@ class NoticeAttributionTests(unittest.TestCase):
             (repository / "license-mit").write_bytes(b"actual workspace license")
             with mock.patch.object(PACKAGE, "ROOT", repository):
                 output = Path(temporary) / "output"
-                PACKAGE.package_dependency_notices(self.metadata(source), output)
-            row, = json.loads((output / "share/dependency-notices.json").read_text())
-            self.assertEqual((output / row["files"][0]["path"]).read_bytes(), b"actual workspace license")
+                with self.assertRaisesRegex(ValueError, "No actual license file"):
+                    PACKAGE.package_dependency_notices(self.metadata(source), output)
+            self.assertFalse(output.exists())
 
     def test_attribution_alone_or_license_directory_does_not_supply_license(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -586,7 +591,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
             source.mkdir(parents=True)
             for name in (*PACKAGE.POLICIES, "install-vpn-helper.py", "vpn-helper.example.json", "README.md"):
                 (source / name).write_text("synthetic " + name)
-            for name in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_LICENSES.md", "Cargo.lock"):
+            for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "Cargo.lock"):
                 (repository / name).write_text("synthetic " + name)
             target = base / "target"
             binaries = target / "x86_64-unknown-linux-gnu/release"
@@ -600,7 +605,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
             def dep(name):
                 return {"name": name, "optional": False, "kind": None, "target": None}
             packages = [{"id": key, "name": names[key], "version": "0.1", "source": None,
-                         "license": "MIT", "manifest_path": str(path / "Cargo.toml"),
+                         "license": "GPL-3.0-only", "manifest_path": str(path / "Cargo.toml"),
                          "dependencies": [dep("centeral-sdk")] if key == "vpn" else [dep("centeralsync-core")] if key == "desktop" else [],
                          "features": {"linux-backend": ["linux-exit-node"], "linux-exit-node": []} if key == "vpn" else {}}
                         for key, path in package_dirs.items()]
@@ -727,7 +732,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
     def test_required_files_destinations_and_payload_records_are_not_optional(self):
         with self.fixture() as (base, _, _):
             output, original = self.build(base)
-            for name in ("polkit/com.smallthingz.centeral.vpn.policy", "share/LICENSE-MIT", "share/dependency-notices.json"):
+            for name in ("polkit/com.smallthingz.centeral.vpn.policy", "share/LICENSE", "share/dependency-notices.json"):
                 changed = copy.deepcopy(original); del changed["files"][name]
                 self.write_manifest(output, changed)
                 with self.subTest(missing=name), self.assertRaises(ValueError):

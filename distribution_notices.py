@@ -20,10 +20,14 @@ _PROCESS_WRAP_NOTICES = (
     ("../centeralssh/crates/process-wrap/LICENSE-APACHE", "process-wrap/LICENSE-APACHE"),
 )
 _SSH_DESKTOP_NOTICES = (
+    ("../centeralssh/LICENSE", "LICENSE"),
+    ("../centeralssh/NOTICE", "NOTICE"),
     ("../centeralssh/THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"),
     ("assets/OFL-SpaceGrotesk.txt", "fonts/OFL-SpaceGrotesk.txt"),
 ) + _PROCESS_WRAP_NOTICES
 _DESKTOP_NOTICES = (
+    ("LICENSE", "LICENSE"),
+    ("NOTICE", "NOTICE"),
     ("THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"),
     ("crates/peeroxide/THIRD_PARTY_NOTICES", "peeroxide/THIRD_PARTY_NOTICES"),
     ("android/app/src/main/assets/third_party/endpoint_dns/THIRD_PARTY_NOTICES",
@@ -207,6 +211,8 @@ def validate_android_notices(apk: zipfile.ZipFile) -> None:
     """Require exactly one byte-identical copy of each shipped Android notice."""
     assets = ROOT / "android/app/src/main/assets"
     expected = {
+        "assets/notices/centeral/LICENSE": ROOT / "LICENSE",
+        "assets/notices/centeral/NOTICE": ROOT / "NOTICE",
         "assets/third_party/NOTICE.txt": assets / "third_party/NOTICE.txt",
         "assets/third_party/peeroxide/THIRD_PARTY_NOTICES":
             ROOT / "crates/peeroxide/THIRD_PARTY_NOTICES",

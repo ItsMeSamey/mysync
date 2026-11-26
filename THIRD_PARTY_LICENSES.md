@@ -10,14 +10,22 @@ The repository contains modified source forks:
   and compatibility material are retained in that directory.
 - `crates/hyperbee`: fork of `cowlicks/hyperbee`, licensed `MIT OR Apache-2.0`
   by its upstream `Cargo.toml`. The fork retains that license expression and
-  upstream repository attribution.
+  upstream repository attribution. This distribution selects the Apache-2.0
+  alternative. `LICENSE-APACHE` supplies the official canonical text, not a
+  recovered upstream file; `NOTICE` records its URL, hash and source bindings.
 - `crates/peeroxide`: fork of `Rightbracket/peeroxide`, licensed
   `MIT OR Apache-2.0`. Its upstream license files are retained, as are
   `THIRD_PARTY_NOTICES` and the per-crate license files.
 - `crates/hyperdrive`: licensed `Apache-2.0` as declared by its package
   manifest. This imported package retains its existing license.
+  `LICENSE-APACHE` supplies the official canonical text, not a recovered
+  upstream file; `NOTICE` records its URL, hash and source bindings.
 - `crates/lru`: vendored `lru` 0.16.4 (MIT) with the upstream lru-rs#238
   panic-safety fix for `LruCache::pop`; its upstream MIT license is retained.
+- `crates/vendor/iced_runtime-0.14.0`: modified Iced runtime (MIT). Its
+  `LICENSE` is the exact upstream Iced license at commit
+  `3997291f318a8bc06fa522f5579836fb3feb94df`, retaining Héctor Ramón and Iced
+  contributor attribution; `NOTICE` records the URL, hash and source bindings.
 - `crates/vendor/windows-capture`: modified `windows-capture` 2.0.1 from
   `NiiightmareXD/windows-capture` (MIT); its upstream `LICENCE` is retained.
 - `crates/vendor/enigo`: modified `enigo` 0.6.1 from `enigo-rs/enigo` (MIT);

@@ -286,7 +286,7 @@ def stage(output: Path, bin_dir: Path, vendor_archive: Path, arch: str, target: 
         f"Wintun {WINTUN_VERSION} official prebuilt binary ({vendor_arch})\n"
         f"Archive: {WINTUN_ARCHIVE_URL}\nArchive SHA-256: {WINTUN_ARCHIVE_SHA256}\n",
         encoding="utf-8")
-    for license_file in ("LICENSE-APACHE", "LICENSE-MIT"):
+    for license_file in ("LICENSE", "NOTICE"):
         shutil.copyfile(regular(ROOT / license_file), output / license_file)
     if target == GNU_TARGET:
         stage_gnu_runtime(output, mingw_qualification, machine)

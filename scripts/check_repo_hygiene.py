@@ -43,7 +43,7 @@ def main() -> int:
     if any(line.strip().lstrip("/") == "Cargo.lock" for line in root_ignore):
         violations.append("root Cargo.lock must not be ignored for the application workspace")
 
-    for required in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_LICENSES.md"):
+    for required in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
         if not Path(required).is_file():
             violations.append(f"required licensing file is missing: {required}")
 

@@ -45,8 +45,8 @@ def layout_fixture(root):
         archive.writestr("wintun/LICENSE.txt", license_text)
     for name in package.PROGRAMS:
         (root / name).write_bytes(pe(0x8664))
-    for name in ("LICENSE-APACHE", "LICENSE-MIT"):
-        (root / name).write_bytes(b"fixture")
+    for name in ("LICENSE", "NOTICE"):
+        (root / name).write_bytes(b"fixture " + name.encode())
     args = root, vendor, "x64", "x86_64-pc-windows-msvc", "Smallthingz.Centeral", "CN=Publisher", "Publisher", "1.0.0.0"
     digest = hashlib.sha256(vendor.read_bytes()).hexdigest()
     return args, digest, dll, license_text
@@ -96,6 +96,10 @@ class PackageTests(unittest.TestCase):
             self.assertFalse((output / "INCOMPLETE").exists())
             self.assertEqual((output / "wintun.dll").read_bytes(), dll)
             self.assertEqual((output / "share/notices/wintun/LICENSE.txt").read_bytes(), license_text)
+            for name in ("LICENSE", "NOTICE"):
+                self.assertEqual((output / name).read_bytes(), (root / name).read_bytes())
+            self.assertFalse((output / "LICENSE-MIT").exists())
+            self.assertFalse((output / "LICENSE-APACHE").exists())
             for filename, size in package.ASSETS.items():
                 png = (output / "Assets" / filename).read_bytes()
                 self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")

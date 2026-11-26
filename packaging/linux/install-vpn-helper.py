@@ -379,7 +379,7 @@ def validate_helper_component(package: Path, manifest: dict) -> None:
             or not re.fullmatch(r"[0-9a-f]{64}", manifest["cargo_lock_sha256"])):
         raise ValueError("Invalid VPN helper component identity")
     required = set(FILES) | {"install-vpn-helper.py", "vpn-helper.example.json", "README.md",
-                            "share/LICENSE-APACHE", "share/LICENSE-MIT", "share/THIRD_PARTY_LICENSES.md",
+                            "share/LICENSE", "share/NOTICE", "share/THIRD_PARTY_LICENSES.md",
                             "share/dependency-notices.json"}
     records = manifest.get("files")
     if not isinstance(records, dict) or not required <= records.keys():

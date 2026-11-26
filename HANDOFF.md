@@ -358,9 +358,9 @@ remains the retained combined-source qualification.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct
-  from this published-source qualification. Fresh Linux and Windows release
-  qualification from the committed native inputs remains pending; their earlier
-  results used working-source inventories. Linux's test compilation completed
+  from this published-source qualification. Fresh desktop qualification now
+  uses the committed native inputs; earlier desktop results used working-source
+  inventories. Linux's test compilation completed
   within the existing 8 GiB environment after removing the runner's early 7 GiB
   cutoff and setting only Main's test package to eight codegen units. That
   invocation selected the library target for a desktop-only method, so it ran
@@ -372,8 +372,12 @@ remains the retained combined-source qualification.
   or skips. All three selected Sync regressions also passed with one test each
   and no failures or skips: minimum-size folder form visibility, retaining a
   saved folder after first-sync failure, and preserving drafts when reopening
-  Add during a background sync. Normal release builds remain pending; their
-  optimization settings have not changed. Windows target dependencies were fetched with
+  Add during a background sync. Main's normal Linux release command subsequently
+  exited 0 and retained both Desktop and TUI executables. Both passed the retained
+  source, default-feature, release-profile and 64-bit ELF checks. The existing
+  8 GiB environment completed the build with no new OOM event; release
+  optimization settings were unchanged. Sync's release build and GUI/TUI checks
+  against these new artifacts remain pending. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”

@@ -1,7 +1,7 @@
 # Centeral source handoff
 
-This is a source-only snapshot of accumulated work, not a production-readiness
-or release claim. The next thread can resume from these Git branches without
+This source-only handoff records the completed ordinary application checks
+and their limits. The next thread can resume from these Git branches without
 access to the previous PC. No build outputs, APKs, fonts, wrapper JARs, dependency
 caches, credentials, saved accounts, generated test data, logs or recordings are
 included. Required project source, locally modified library source, lockfiles,
@@ -56,7 +56,39 @@ Coding and compilation run in the connected cloud environment. DC is used for
 physical Android checks when needed. Verified source checkpoints are pushed
 regularly to these handoff branches; generated artifacts remain local.
 
-The results below qualify retained working-source inventories, which still
+### Current completion status
+
+The agreed ordinary application goal is complete. The current committed sources
+include the folder-setup guidance fix and GPL packaging changes. Later entries
+below retain the sequence of prior successes, failures and corrections; they
+are historical evidence, not instructions to repeat completed checks.
+
+| Area | Completed checks |
+| --- | --- |
+| Android Main and Sync | Final Debug and Release assembly, exact packaged notices, package identity, 16 KiB alignment and native-library provenance. |
+| Physical Android | Disposable Main/Sync clean installation, Main account creation, Sync discovery, normal local folder setup and save/cold reopen in both apps. |
+| Linux | Main Desktop/TUI and Sync release builds, five focused ordinary regressions, native local UI and empty-folder save/reopen. |
+| Windows | Main Desktop/TUI and Sync cross-builds and static executable/import checks. |
+| Licensing | First-party GPL-3.0-only, matching Reverb; third-party notices preserved; actual Android notice assets and resolved Linux/Windows desktop notice collections verified. |
+
+The final APKs use Main `61b006c` and Sync `09873e0`. Main's later `534082b`
+checkpoint changes desktop notice packaging and documentation only. Its Android
+and native application sources are unchanged. The APK rebuilds reuse verified
+native producers; the new setup-message behavior has three passing focused JVM
+tests. Physical phone flows used the previously qualified runtime before the
+final notice/message-only packaging; these final APKs were not retested on the
+phone. The artifacts and detailed records are retained locally, outside Git.
+
+Native Windows runtime and macOS build/runtime checks remain unverified.
+Cross-device synchronization, network/security qualification and SSH/VPN
+functionality are outside this goal. The retained full Android lint results
+contain seven findings in excluded network/VPN sources and no ordinary findings;
+a new full lint pass is not claimed. Linux artifacts require at least GLIBC 2.35 for Desktop
+and Sync, and 2.34 for TUI; older systems are unqualified.
+
+### Earlier checkpoints and detailed evidence
+
+The early results below qualify retained working-source inventories, which
 contain earlier uncommitted changes. They are not claims that each partial Git
 checkpoint has independently passed the complete build. Published checkpoints
 include Main's Sync package visibility, complete saved-record publication and
@@ -476,8 +508,9 @@ and saved folder remained, and Files again recorded No changes. The system
 notification prompt was declined, and the incoming launcher was restored.
 This covers Main's embedded folder setup and cold reopen on fresh app state.
 
-Actual Linux and Windows Sync notice ZIPs passed byte checks with the
-previously qualified executables. The Windows notice layout fixture also
+Actual Linux and Windows Sync first-party notice ZIPs passed byte checks with
+the previously qualified executables. Those notice ZIP checks do not qualify
+complete standalone third-party redistribution bundles. The Windows notice layout fixture also
 passed. Main's resolved desktop notice collection then passed for all 486
 packages in the qualified Linux build and all 437 in the Windows build. Four
 Windows imports needed their own upstream texts: AccessKit Windows,
@@ -492,10 +525,25 @@ existing registry notices were byte-checked against the retained cache, not
 redownloaded and independently revalidated. A Main Release APK from
 `d9c6703` with Sync `2c9618d` built with actual exit zero and passed exact notice
 bytes, package identity, JNI provenance and 16 KiB alignment checks. That
-packaging build reused the verified native libraries. Final Debug and Release
-packages incorporating the setup-message fix remain pending for both apps.
+packaging build reused the verified native libraries. The final Debug and
+Release packages incorporating the setup-message fix subsequently all passed
+with actual build and checker exit zero. Each APK contains exact approved
+Main/Sync notice bytes as applicable, has the expected package identity and
+16 KiB alignment, and preserves the qualified native payloads. Final APK hash
+prefixes are Main Debug `c272a9954e21`, Main Release `0e933ba4b39a`, Sync Debug
+`7008cafe3e4a`, and Sync Release `a4eec98604b1`.
 
-## Prior qualification and remaining work
+An initial Main Debug packaging attempt hit the connected environment's memory
+limit. Separate compilation and assembly processes, using in-process Kotlin,
+passed with the project heap and release profile unchanged. One Release
+assembly was interrupted by an agent-session loss and earned no success credit;
+the subsequent parent-owned assembly completed with actual exit zero. Both
+Sync variants then passed serial compilation, assembly and checking. No new
+native Rust build, full lint run or phone retest is claimed by this final
+packaging step. Four final APKs, the earlier baseline APK and their small
+records were copied to durable local storage with exact byte/hash verification.
+
+## Historical qualification and excluded work
 
 These are concise historical results, not tests rerun for this publication.
 Generated evidence and binaries were intentionally excluded at the user's
@@ -524,15 +572,14 @@ request. Use source tests and fresh, isolated fixtures for new changes.
   checks are in `qualification/fixtures/`. Their README states ordering and
   scope. They are not automatically wired into normal builds.
 
-Whole-product readiness remains open. Continue concrete work against the latest
-product direction; do not repeat completed tests just to advance counters.
-Known unqualified prerequisites include normal authorized
-installation/testing/removal of the Linux VPN helper;
-an eligible owned on-link Router sink and actual IPv6 host offer; a usable macOS
-SDK/linker; and an ordinary enabled semantic accessibility session with the
-app's own tree. Previous browser and process-access refusals are unresolved;
-do not retry or route around those denied operations. These are separate from
-ordinary source development and permitted checks.
+Whole-product qualification is broader than the completed ordinary goal above.
+Historical network/helper/router prerequisites remain excluded, and do not
+block this goal's completion. Native Windows runtime, a usable macOS SDK/linker
+and runtime, and an enabled semantic accessibility session were unavailable for
+qualification. The earlier network results are historical; this continuation
+did not repeat or extend them. Previous browser and process-access refusals
+remain in force; do not retry or route around those denied operations. New
+work should follow a new user objective and preserve these recorded limits.
 
 Before device or GUI work, inspect actual current use. Shared phones use short
 turns: the first actual user retains control and contenders back off. Never

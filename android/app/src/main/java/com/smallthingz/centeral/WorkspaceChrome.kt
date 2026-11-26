@@ -1,83 +1,32 @@
 package com.smallthingz.centeral
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.view.KeyEvent
+import android.view.Gravity
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import androidx.annotation.DrawableRes
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarDefaults
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailDefaults
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.core.view.AccessibilityDelegateCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
+import com.smallthingz.centeral.nativeui.CenteralNativeDialog
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeToolbarActionTone
+import smallthingz.ui.reverb.ReverbHeaderAction
+import smallthingz.ui.reverb.ReverbSettingsTopBar
+import smallthingz.ui.reverb.ReverbTitledTopBarLayout
+import smallthingz.ui.reverb.ReverbToolbarActionView
+import smallthingz.ui.text.NativeTypographyRole
+import kotlin.math.roundToInt
 
 internal enum class MobileTab(
     val label: String,
@@ -107,300 +56,424 @@ internal fun mobileDestination(value: String?): MobileTab =
         it.name.equals(value, ignoreCase = true) || it.label.equals(value, ignoreCase = true)
     } ?: MobileTab.Overview
 
-/** The same destinations use a bar, full-label chooser or rail without changing screen ownership. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun WorkspaceChrome(
-    destination: MobileTab,
-    onSelect: (MobileTab) -> Unit,
-    progress: String?,
-    accountId: String = "",
-    content: @Composable (PaddingValues) -> Unit,
-) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val expanded = maxWidth >= 600.dp
-        val primaryDestinations = mobileDestinations.filter { it.primary }
-        val density = LocalDensity.current
-        val direction = LocalLayoutDirection.current
-        val textMeasurer = rememberTextMeasurer()
-        val labelStyle = MaterialTheme.typography.labelMedium
-        val longestLabelPixels = primaryDestinations.maxOf { item ->
-            listOf(labelStyle, labelStyle.copy(fontWeight = FontWeight.Bold)).maxOf { style ->
-                textMeasurer.measure(AnnotatedString(item.label), style = style,
-                    softWrap = false, maxLines = 1).size.width
-            }
-        }
-        val barInsets = NavigationBarDefaults.windowInsets
-        val usableBarWidth = with(density) {
-            maxWidth - barInsets.getLeft(this, direction).toDp() - barInsets.getRight(this, direction).toDp()
-        }
-        // Conservative breathing room around measured text, not Material's exact internal padding.
-        val labelsFitBar = with(density) { longestLabelPixels.toDp() + 24.dp } <=
-            usableBarWidth / primaryDestinations.size
-        Row(Modifier.fillMaxSize()) {
-            if (expanded) {
-                val railInsets = NavigationRailDefaults.windowInsets
-                val railViewportHeight = with(density) {
-                    this@BoxWithConstraints.maxHeight - (railInsets.getTop(this) + railInsets.getBottom(this)).toDp()
-                }
-                NavigationRail(
-                    modifier = Modifier.fillMaxHeight()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .windowInsetsPadding(railInsets)
-                        .width(104.dp)
-                        .verticalScroll(rememberScrollState()),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    header = {
-                        CenteralMark(
-                            lineHeight = MaterialTheme.typography.headlineMedium.lineHeight,
-                            modifier = Modifier.padding(vertical = 12.dp),
-                        )
-                    },
-                ) {
-                    mobileDestinations.forEach { item ->
-                        val reveal = remember(item) { BringIntoViewRequester() }
-                        LaunchedEffect(destination, railViewportHeight, density.fontScale, density.density) {
-                            if (destination == item) {
-                                // Let the selected label and updated safe viewport finish layout.
-                                // Scroll position is deliberately not a key: manual browsing stays put.
-                                withFrameNanos { }
-                                withFrameNanos { }
-                                reveal.bringIntoView()
-                            }
-                        }
-                        if (item == MobileTab.Account) {
-                            HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                        }
-                        NavigationRailItem(
-                            modifier = Modifier.bringIntoViewRequester(reveal),
-                            selected = destination == item,
-                            onClick = { onSelect(item) },
-                            icon = { DestinationIcon(item) },
-                            label = {
-                                Text(
-                                    item.label,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center,
-                                )
-                            },
-                        )
-                    }
-                }
-            }
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val accountCaption = if (accountId.isBlank()) null else {
-                    val shortId = if (accountId.length > 12)
-                        accountId.take(6) + "…" + accountId.takeLast(4) else accountId
-                    "Account · $shortId"
-                }
-                val inlineFilesAccount = if (expanded && destination == MobileTab.Files &&
-                    maxHeight < 480.dp && density.fontScale <= 1f && accountCaption != null) {
-                    val title = textMeasurer.measure(AnnotatedString(destination.label),
-                        style = MaterialTheme.typography.titleLarge, softWrap = false, maxLines = 1)
-                    val caption = textMeasurer.measure(AnnotatedString(accountCaption),
-                        style = labelStyle, softWrap = false, maxLines = 1)
-                    val appBarInsets = TopAppBarDefaults.windowInsets
-                    with(density) {
-                        // The remaining pane width already excludes the rail and its safe inset.
-                        // Reserve conservative edge and inter-text space within the app-bar title slot.
-                        val usableWidth = maxWidth - appBarInsets.getLeft(this, direction).toDp() -
-                            appBarInsets.getRight(this, direction).toDp() - 48.dp
-                        (title.size.width + caption.size.width).toDp() + 16.dp <= usableWidth &&
-                            maxOf(title.size.height, caption.size.height).toDp() <= 48.dp
-                    }
-                } else false
-                Scaffold(
-                    topBar = {
-                        Column {
-                            TopAppBar(
-                                title = {
-                                    if (inlineFilesAccount) {
-                                        Row(Modifier.fillMaxWidth().padding(end = 16.dp), horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically) {
-                                            Text(destination.label, style = MaterialTheme.typography.titleLarge,
-                                                maxLines = 1, softWrap = false)
-                                            Text(requireNotNull(accountCaption), style = labelStyle,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1, softWrap = false)
-                                        }
-                                    } else {
-                                        Text(
-                                            if (destination == MobileTab.Overview) stringResource(R.string.app_name)
-                                            else if (destination == MobileTab.Apps) "App integrations"
-                                            else destination.label,
-                                        )
-                                    }
-                                },
-                                actions = {
-                                    if (!expanded) {
-                                        IconButton(
-                                            onClick = { onSelect(MobileTab.Account) },
-                                            modifier = Modifier.size(48.dp).semantics {
-                                                contentDescription = MobileTab.Account.label
-                                            },
-                                        ) { DestinationIcon(MobileTab.Account) }
-                                    }
-                                },
-                            )
-                            // Current account context, not connectivity or provider health.
-                            Box(Modifier.fillMaxWidth().windowInsetsPadding(
-                                TopAppBarDefaults.windowInsets.only(WindowInsetsSides.Horizontal),
-                            )) {
-                                if (!inlineFilesAccount && accountCaption != null) {
-                                    Text(
-                                        accountCaption,
-                                        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            if (progress != null) {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-                                        .semantics { liveRegion = LiveRegionMode.Polite },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(progress)
-                                }
-                            }
-                        }
-                    },
-                    bottomBar = {
-                        if (!expanded) {
-                            if (!labelsFitBar) {
-                                WorkspaceNavigationChooser(destination, primaryDestinations, onSelect)
-                            } else NavigationBar {
-                                primaryDestinations.forEach { item ->
-                                    NavigationBarItem(
-                                        modifier = Modifier.semantics { contentDescription = item.label },
-                                        selected = destination == item,
-                                        colors = NavigationBarItemDefaults.colors(selectedTextColor = MaterialTheme.colorScheme.primary),
-                                        onClick = { onSelect(item) },
-                                        icon = { DestinationIcon(item) },
-                                        label = {
-                                            Text(item.label, style = labelStyle,
-                                                fontWeight = if (destination == item) FontWeight.Bold else labelStyle.fontWeight,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    content = content,
-                )
-            }
-        }
-    }
-}
+internal enum class MainRootNavigationLayout { Rail, Bar, Chooser }
 
-@Composable
-private fun WorkspaceNavigationChooser(
-    destination: MobileTab,
-    choices: List<MobileTab>,
-    onSelect: (MobileTab) -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    var restoreFocus by remember { mutableStateOf(false) }
-    val opener = remember { FocusRequester() }
-    fun dismiss() { open = false; restoreFocus = true }
-    LaunchedEffect(open, restoreFocus) {
-        if (!open && restoreFocus) {
-            withFrameNanos { }
-            opener.requestFocus()
-            restoreFocus = false
-        }
+internal fun mainRootNavigationLayout(width: Int, density: Float, itemWidth: Int, count: Int): MainRootNavigationLayout =
+    when {
+        width >= (600f * density).roundToInt() -> MainRootNavigationLayout.Rail
+        count > 0 && itemWidth <= width / count -> MainRootNavigationLayout.Bar
+        else -> MainRootNavigationLayout.Chooser
     }
-    NavigationBar {
-        TextButton(
-            onClick = { open = true },
-            modifier = Modifier.weight(1f).padding(horizontal = 12.dp).heightIn(min = 64.dp)
-                .focusRequester(opener).semantics { stateDescription = "Current section: ${destination.label}" },
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            DestinationIcon(destination)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(destination.label, style = MaterialTheme.typography.titleMedium)
-                Text("Choose section", style = MaterialTheme.typography.labelLarge)
-            }
-        }
-    }
-    if (open) {
-        AlertDialog(
-            onDismissRequest = ::dismiss,
-            modifier = Modifier.onPreviewKeyEvent {
-                if (it.type == KeyEventType.KeyDown && it.key == Key.Escape) { dismiss(); true } else false
-            },
-            title = { Text("Choose section") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    choices.forEach { item ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                .selectable(selected = destination == item, role = Role.Tab, onClick = {
-                                    dismiss()
-                                    onSelect(item)
-                                }).padding(horizontal = 4.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            RadioButton(selected = destination == item, onClick = null)
-                            Text(item.label, modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (destination == item) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface)
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = ::dismiss) { Text("Cancel") } },
-        )
-    }
-}
 
-@Composable
-private fun DestinationIcon(destination: MobileTab) {
-    Icon(
-        painter = painterResource(destination.icon),
-        contentDescription = null,
-        modifier = Modifier.size(24.dp),
+internal class WorkspaceChrome(
+    private val ui: CenteralNativeUi,
+    private val onSelect: (MobileTab) -> Unit,
+) : LinearLayout(ui.context), AutoCloseable {
+    private val primary = mobileDestinations.filter { it.primary }
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+    private val mark = CenteralMark(context, ui.environment.palette)
+    private val title = ui.text("", NativeTypographyRole.TITLE_LARGE)
+    private val toolbarStyle = ui.environment.appearance.toolbars.let { it.copy(action = it.action.copy(sizeDp = 48f)) }
+    private val inlineCaption = ui.text("", NativeTypographyRole.LABEL_MEDIUM, CenteralTextTone.MUTED)
+    private val titleRow = object : LinearLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY),
+                heightMeasureSpec)
+        }
+    }.apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(title, LayoutParams(-2, -2))
+        addView(View(context), LayoutParams(0, 1, 1f))
+        addView(inlineCaption, LayoutParams(-2, -2).apply { marginStart = dp(16) })
+    }
+    private val settings = ReverbToolbarActionView(context, resources.displayMetrics.density,
+        ui.environment.palette, { this }, MobileTab.Account.label, rolePresent = true).apply { bindStyle(toolbarStyle.action) }
+    private val toolbar = ReverbTitledTopBarLayout(context, resources.displayMetrics.density,
+        ui.environment.palette, mark, titleRow, settings, toolbarStyle)
+    private val settingsBar = ReverbSettingsTopBar(context, ui.environment.theme, this)
+    private val settingsMessage = ui.text("", NativeTypographyRole.BODY_MEDIUM).apply {
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        setPaddingRelative(dp(16), 0, dp(16), dp(4))
+    }
+    private val caption = ui.text("", NativeTypographyRole.LABEL_MEDIUM, CenteralTextTone.MUTED)
+    private val progress = ui.text("", NativeTypographyRole.LABEL_LARGE)
+    val notices: LinearLayout = ui.column(gapDp = 4)
+    val feedback = ui.column(gapDp = 4)
+    private val feedbackScroll = ui.scroll(feedback)
+    val pages = FrameLayout(context)
+    val page = FrameLayout(context)
+    private val body = LinearLayout(context).apply { orientation = VERTICAL }
+    private val bottom = ui.row(gapDp = 0)
+    private val railRows = ui.column(gapDp = 4)
+    private val rail = ui.scroll(railRows)
+    private val barButtons = primary.associateWith { tab ->
+        tabButton(tab) { onSelect(tab) }
+    }
+    private val railButtons = mobileDestinations.associateWith { tab ->
+        tabButton(tab) { onSelect(tab) }
+    }
+    private val chooser = ui.button("Choose section") { openChooser() }
+    private val choices = mutableMapOf<MobileTab, NativeMaterialButtonView>()
+    private var modal: CenteralNativeDialog? = null
+    private var destination = MobileTab.Overview
+    private var layoutMode: MainRootNavigationLayout? = null
+    private val paletteObserver: AutoCloseable
+
+    private var closed = false
+    private var railViewportHeight = -1
+    private var railContentHeight = -1
+    private var revealed: MobileTab? = null
+    private data class SettingsBinding(
+        val back: ReverbHeaderAction,
+        val undo: ReverbHeaderAction?,
+        val apply: ReverbHeaderAction,
+        val message: String?,
+        val backWarning: Any?,
     )
-}
+    private var settingsBinding: SettingsBinding? = null
+    private var lastCue: Any? = null
+    private val settingsBackViews = listOf(settingsBar, settingsMessage, page)
+    private var settingsBackActive = false
+    private var settingsBackFromRight = false
+    private var settingsBackStart = 0f
+    private var settingsBackPose = 0f
+    private var settingsBackReturn: ValueAnimator? = null
 
-@Composable
-internal fun WorkspaceAction(
-    destination: MobileTab,
-    description: String,
-    onNavigate: (MobileTab) -> Unit,
-) {
-    OutlinedButton(
-        onClick = { onNavigate(destination) },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        shape = MaterialTheme.shapes.medium,
+    init {
+        orientation = HORIZONTAL
+        // The rail and content are adjacent panes, with no shared text baseline. A baseline
+        // probe would measure the weighted content (including the toolbar) at unspecified width
+        // before LinearLayout assigns its actual share of the viewport.
+        isBaselineAligned = false
+        railButtons.values.forEach { railRows.addView(it, LayoutParams(-1, dp(64))) }
+        addView(rail, LayoutParams(dp(112), -1))
+        addView(body, LayoutParams(0, -1, 1f))
+        ViewCompat.setAccessibilityHeading(title, true)
+        progress.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        progress.setPaddingRelative(dp(16), 0, dp(16), dp(4))
+        body.addView(toolbar, LayoutParams(-1, -2))
+        body.addView(settingsBar, LayoutParams(-1, -2))
+        body.addView(caption, LayoutParams(-1, -2))
+        body.addView(settingsMessage, LayoutParams(-1, -2))
+        body.addView(progress, LayoutParams(-1, -2))
+        feedback.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        body.addView(notices, LayoutParams(-1, -2))
+        body.addView(feedbackScroll, LayoutParams(-1, -2))
+        body.addView(pages, LayoutParams(-1, 0, 1f))
+        pages.addView(page, FrameLayout.LayoutParams(-1, -1))
+        body.addView(bottom, LayoutParams(-1, -2))
+        barButtons.values.forEach { bottom.addView(it, LayoutParams(0, dp(48), 1f)) }
+        bottom.addView(chooser, LayoutParams(0, dp(64), 1f))
+        settings.setGlyph(requireNotNull(context.getDrawable(MobileTab.Account.icon)), ui.environment.palette.onSurface)
+        bindPalette()
+        paletteObserver = ui.observePalette(::bindPalette)
+    }
+
+    fun showFeedback(visible: Boolean) {
+        feedbackScroll.visibility = if (visible) VISIBLE else GONE
+    }
+
+    fun bind(tab: MobileTab, accountId: String, working: String?) {
+        val next = tab.visibleDestination()
+        val changed = destination != next
+        if (changed && destination == MobileTab.Account) {
+            endSettingsBackPreview(animate = false)
+            settingsBinding = null
+        }
+        destination = next
+        if (changed) bindSettingsBar()
+        title.setText(when (next) {
+            MobileTab.Overview -> context.getString(R.string.app_name)
+            MobileTab.Apps -> "App integrations"
+            else -> next.label
+        })
+        val short = if (accountId.length > 12) accountId.take(6) + "…" + accountId.takeLast(4) else accountId
+        val account = if (accountId.isBlank()) "" else "Account · $short"
+        caption.setText(account)
+        inlineCaption.setText(account)
+        progress.setText(working.orEmpty())
+        progress.visibility = if (working == null) GONE else VISIBLE
+        for (buttons in listOf(barButtons, railButtons, choices)) {
+            for ((item, button) in buttons) button.isSelected = item == next
+        }
+        ui.bindButton(chooser, next.label + " · Choose section") { openChooser() }
+        ViewCompat.setStateDescription(chooser, "Current section: ${next.label}")
+        if (changed) requestLayout()
+    }
+
+    fun bindSettings(
+        dirty: Boolean,
+        saving: Boolean,
+        message: String?,
+        onBack: () -> Unit,
+        onUndo: () -> Unit,
+        onApply: () -> Unit,
+        backWarning: Any? = null,
     ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DestinationIcon(destination)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(destination.label, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        if (closed) return
+        settingsBinding = SettingsBinding(
+            ReverbHeaderAction("Back", onBack, enabled = !saving),
+            if (dirty) ReverbHeaderAction("Undo", onUndo, enabled = !saving) else null,
+            ReverbHeaderAction("Apply", onApply, enabled = dirty && !saving),
+            message?.takeIf { it.isNotBlank() },
+            backWarning,
+        )
+        if (saving) endSettingsBackPreview(animate = false)
+        if (destination == MobileTab.Account) bindSettingsBar()
+    }
+
+    private fun bindSettingsBar() {
+        val active = destination == MobileTab.Account && !closed
+        val binding = settingsBinding.takeIf { active }
+        toolbar.visibility = if (active) GONE else VISIBLE
+        settingsBar.visibility = if (active) VISIBLE else GONE
+        settingsBar.bind(ui.environment.theme, MobileTab.Account.label,
+            binding?.back ?: ReverbHeaderAction("Back", {}, enabled = false),
+            binding?.undo, binding?.apply ?: ReverbHeaderAction("Apply", {}, enabled = false))
+        val message = binding?.message
+        // Explicitly announce a Back attempt once, even if its text is unchanged.
+        settingsMessage.accessibilityLiveRegion = if (binding?.backWarning != null)
+            ACCESSIBILITY_LIVE_REGION_NONE else ACCESSIBILITY_LIVE_REGION_POLITE
+        settingsMessage.visibility = if (message == null) GONE else VISIBLE
+        settingsMessage.setText(message.orEmpty())
+        updateSettingsCue()
+    }
+
+    @Suppress("DEPRECATION") // Match Reverb's explicit announcement on every fresh Back attempt.
+    private fun updateSettingsCue() {
+        val binding = settingsBinding?.takeIf { it.apply.enabled && settingsBar.isShown }
+        val message = binding?.message
+        val warning = binding?.backWarning
+        val cue = warning ?: message
+        if (lastCue == cue) return
+        if (cue == null || message == null) {
+            settingsBar.clearPendingCue()
+        } else {
+            if (!settingsBar.isAttachedToWindow) return
+            settingsBar.showPendingCue()
+            if (warning != null) settingsMessage.announceForAccessibility(message)
+        }
+        lastCue = cue
+    }
+
+    private fun canPreviewSettingsBack() = !closed && destination == MobileTab.Account &&
+        settingsBinding?.back?.enabled == true && settingsBar.isShown &&
+        isAttachedToWindow && hasWindowFocus()
+
+    /** The current Settings surface follows the gesture without changing the route or draft. */
+    fun startSettingsBackPreview(fromRight: Boolean, progress: Float) {
+        if (!canPreviewSettingsBack()) return
+        cancelSettingsBackReturn()
+        // Rebase a new gesture on the current pose if it interrupts a return from the same edge.
+        if (fromRight != settingsBackFromRight) renderSettingsBackPose(0f)
+        settingsBackFromRight = fromRight
+        settingsBackStart = settingsBackPose
+        settingsBackActive = true
+        updateSettingsBackPreview(progress)
+    }
+
+    fun updateSettingsBackPreview(progress: Float) {
+        if (!settingsBackActive || !progress.isFinite()) return
+        if (!canPreviewSettingsBack()) {
+            endSettingsBackPreview(animate = false)
+            return
+        }
+        val fraction = progress.coerceIn(0f, 1f)
+        renderSettingsBackPose(settingsBackStart + (1f - settingsBackStart) * fraction)
+    }
+
+    fun endSettingsBackPreview(animate: Boolean) {
+        if (animate && !settingsBackActive) return
+        settingsBackActive = false
+        cancelSettingsBackReturn()
+        if (!animate || settingsBackPose == 0f || !canPreviewSettingsBack() || !ValueAnimator.areAnimatorsEnabled()) {
+            renderSettingsBackPose(0f)
+            return
+        }
+        val animation = ValueAnimator.ofFloat(settingsBackPose, 0f).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { if (settingsBackReturn === it) renderSettingsBackPose(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (settingsBackReturn === animation) settingsBackReturn = null
+                }
+            })
+        }
+        settingsBackReturn = animation
+        animation.start()
+    }
+
+    private fun cancelSettingsBackReturn() {
+        val previous = settingsBackReturn
+        settingsBackReturn = null
+        previous?.cancel()
+    }
+
+    private fun renderSettingsBackPose(progress: Float) {
+        settingsBackPose = progress
+        val direction = if (settingsBackFromRight) -1 else 1
+        val offset = progress * dp(24) * direction
+        for (view in settingsBackViews) view.translationX = offset
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) endSettingsBackPreview(animate = false)
+    }
+
+    override fun onDetachedFromWindow() {
+        endSettingsBackPreview(animate = false)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        val maxButtonWidth = barButtons.values.maxOf { it.preferredWidth(false) }
+        val next = mainRootNavigationLayout(width, resources.displayMetrics.density, maxButtonWidth, primary.size)
+        if (layoutMode != next) {
+            val wasChooser = layoutMode == MainRootNavigationLayout.Chooser
+            layoutMode = next
+            rail.visibility = if (next == MainRootNavigationLayout.Rail) VISIBLE else GONE
+            bottom.visibility = if (next == MainRootNavigationLayout.Rail) GONE else VISIBLE
+            settings.visibility = if (next == MainRootNavigationLayout.Rail) INVISIBLE else VISIBLE
+            chooser.visibility = if (next == MainRootNavigationLayout.Chooser) VISIBLE else GONE
+            barButtons.values.forEach { it.visibility = if (next == MainRootNavigationLayout.Bar) VISIBLE else GONE }
+            if (wasChooser) {
+                modal?.close()
+                modal = null
+                choices.clear()
             }
+            revealed = null
+        }
+        val density = resources.displayMetrics.density
+        // Match the three pixel-rounded reservations in NativeCenteredTopBarLayout.
+        val edge = (toolbarStyle.action.sizeDp * density).roundToInt() +
+            (toolbarStyle.compactEdgeInsetDp * density).roundToInt() +
+            (toolbarStyle.centeredPaddingDp * density).roundToInt()
+        val paneWidth = width - if (next == MainRootNavigationLayout.Rail) rail.layoutParams.width else 0
+        val titleWidth = title.maxIntrinsicTextWidth()
+        val accountWidth = inlineCaption.maxIntrinsicTextWidth()
+        val hasAccount = caption.getText().isNotEmpty()
+        val inline = hasAccount && destination == MobileTab.Files && next == MainRootNavigationLayout.Rail &&
+            MeasureSpec.getSize(heightMeasureSpec) < dp(480) && resources.configuration.fontScale <= 1f &&
+            titleWidth + dp(16) + accountWidth <= paneWidth - 2 * edge &&
+            maxOf(title.intrinsicTextHeight(titleWidth), inlineCaption.intrinsicTextHeight(accountWidth)) <= dp(48)
+        inlineCaption.visibility = if (inline) VISIBLE else GONE
+        caption.visibility = if (hasAccount && !inline) VISIBLE else GONE
+        caption.setPaddingRelative(edge, 0, dp(16), dp(8))
+        if (next == MainRootNavigationLayout.Rail) {
+            for (button in railButtons.values) {
+                button.layoutParams.height = maxOf(dp(64), button.intrinsicHeight(rail.layoutParams.width))
+            }
+        } else if (next == MainRootNavigationLayout.Bar) {
+            for (button in barButtons.values) {
+                button.layoutParams.height = maxOf(dp(48), button.intrinsicHeight(width / primary.size))
+            }
+        } else {
+            chooser.layoutParams.height = maxOf(dp(64), chooser.intrinsicHeight(width.coerceAtLeast(0)))
+        }
+        // Feedback remains scrollable at large text sizes and with the keyboard open.
+        if (feedbackScroll.visibility == VISIBLE) {
+            feedback.measure(MeasureSpec.makeMeasureSpec(width.coerceAtLeast(0), MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED)
+            val limit = MeasureSpec.getSize(heightMeasureSpec) / 3
+            feedbackScroll.layoutParams.height = minOf(feedback.measuredHeight, limit)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        updateSettingsCue()
+        if (layoutMode != MainRootNavigationLayout.Rail) return
+        val viewport = rail.viewport
+        if (revealed == destination && railViewportHeight == viewport.height && railContentHeight == railRows.height) return
+        revealed = destination
+        railViewportHeight = viewport.height
+        railContentHeight = railRows.height
+        val selected = railButtons.getValue(destination)
+        val y = viewport.scrollY
+        when {
+            selected.top < y -> viewport.scrollTo(0, selected.top)
+            selected.bottom > y + viewport.height -> viewport.scrollTo(0, selected.bottom - viewport.height)
         }
     }
-}
 
+    private fun tabButton(tab: MobileTab, onClick: () -> Unit): NativeMaterialButtonView =
+        ui.button(tab.label, tier = CenteralButtonTier.TEXT, onClick = onClick).apply {
+            ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat(mergedRowAccessibility) {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.roleDescription = host.context.getString(smallthingz.ui.R.string.tab)
+                    info.isSelected = host.isSelected
+                }
+            })
+            bindTabPaint(this)
+        }
+
+    private fun bindTabPaint(button: NativeMaterialButtonView) {
+        val selected = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(ui.environment.palette.surfaceContainerHigh)
+        }
+        button.background = StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_selected), selected) }
+    }
+
+    private fun openChooser() {
+        if (closed || modal != null || layoutMode != MainRootNavigationLayout.Chooser || !isAttachedToWindow) return
+        val restoreFocus = chooser.isFocused || !chooser.isInTouchMode
+        modal = ui.dialog("Choose section", onDismiss = {
+            modal = null
+            choices.clear()
+            chooser.post { if (!closed && modal == null && restoreFocus && chooser.isShown) chooser.requestFocus() }
+        }, anchor = chooser) {
+            val escape = View.OnKeyListener { _, code, event ->
+                if (code != KeyEvent.KEYCODE_ESCAPE || !event.hasNoModifiers()) false else {
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) requestDismiss()
+                    true
+                }
+            }
+            var chosen = false
+            for (tab in primary) {
+                val button = tabButton(tab) {
+                    if (!chosen) {
+                        chosen = true
+                        requestDismiss()
+                        onSelect(tab)
+                    }
+                }
+                choices[tab] = button
+                button.isSelected = tab == destination
+                button.setOnKeyListener(escape)
+                body.addView(button, LayoutParams(-1, maxOf(dp(48), button.intrinsicHeight(button.preferredWidth(false)))))
+            }
+            val cancel = ui.button("Cancel") { requestDismiss() }
+            cancel.setOnKeyListener(escape)
+            actions.addView(cancel, LayoutParams(-1, maxOf(dp(48), cancel.intrinsicHeight(cancel.preferredWidth(false)))))
+        }
+    }
+
+    private fun bindPalette() {
+        val palette = ui.environment.palette
+        (barButtons.values + railButtons.values + choices.values).forEach(::bindTabPaint)
+        mark.bind(palette)
+        toolbar.bindTitledToolbar(resources.displayMetrics.density, palette)
+        bindSettingsBar()
+        settings.bindToolbarAction(resources.displayMetrics.density, palette, true, NativeToolbarActionTone.NEUTRAL) {
+            onSelect(MobileTab.Account)
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        endSettingsBackPreview(animate = false)
+        settingsBinding = null
+        bindSettingsBar()
+        modal?.close()
+        modal = null
+        choices.clear()
+        paletteObserver.close()
+    }
+}

@@ -1,45 +1,16 @@
 package com.smallthingz.centeral.sharedfolders
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.platform.LocalWindowInfo
-import com.smallthingz.centeral.transfer.LocalFilesTabInputEpoch
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import android.view.View
+import android.view.ViewTreeObserver
+import com.smallthingz.centeral.livefolder.SafCopyColdFailure
 import com.smallthingz.centeral.livefolder.SafCopyColdKind
 import com.smallthingz.centeral.livefolder.SafCopyColdReason
 import com.smallthingz.centeral.livefolder.SafCopyColdScope
 import com.smallthingz.centeral.livefolder.SafCopyColdStage
-import com.smallthingz.centeral.livefolder.SafCopyColdFailure
+import com.smallthingz.centeral.nativeui.CenteralNativeDialog
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.transfer.FilesTabInputEpoch
+import smallthingz.ui.components.NativeMaterialButtonView
 
 internal fun SharedFoldersColdIssue.description(): String {
     val diagnostic = diagnostic
@@ -77,83 +48,72 @@ internal fun SharedFoldersColdIssue.scopeLabel(): String = when (diagnostic?.sco
 }
 
 /** Available even when no original live session can supply a SharedFoldersHostBinding. */
-@Composable
-internal fun SharedFoldersColdRecoveryNotice(recovery: SharedFoldersColdRecovery, prominent: Boolean = true) {
-    var details by remember(recovery) { mutableStateOf(false) }
-    val view = LocalView.current
-    val window = LocalWindowInfo.current
-    val inputMode = LocalInputModeManager.current
-    val inputEpoch = LocalFilesTabInputEpoch.current
-    val actionFocus = remember(recovery, view) { FocusRequester() }
-    val currentRecovery by rememberUpdatedState(recovery)
-    var actionFocused by remember(recovery, view) { mutableStateOf(false) }
-    var keyboardOpener by remember(recovery, view) { mutableStateOf<SharedFoldersColdRecovery?>(null) }
-    var returnInput by remember(recovery, view, inputEpoch) { mutableStateOf<Any?>(null) }
-    DisposableEffect(recovery, view, inputEpoch) {
-        val observer = inputEpoch?.observe({}, { returnInput = null })
-        onDispose { observer?.close(); returnInput = null; keyboardOpener = null }
-    }
-    fun closeDetails() {
-        // Arm only an explicit dismissal of this keyboard-opened dialog. Moving
-        // or mounting the notice never requests focus.
-        returnInput = if (keyboardOpener === recovery && inputMode.inputMode == InputMode.Keyboard)
-            inputEpoch?.current else null
-        keyboardOpener = null
-        details = false
-    }
-    LaunchedEffect(details, returnInput, window.isWindowFocused) {
-        val expectedInput = returnInput
-        if (!details && expectedInput != null && window.isWindowFocused) {
-            // The Dialog must leave composition before its original action can
-            // regain focus. Consume once; subsequent input cancels this intent.
-            withFrameNanos { }
-            if (returnInput === expectedInput) {
-                returnInput = null
-                if (currentRecovery === recovery && inputEpoch?.current === expectedInput &&
-                    view.isAttachedToWindow && view.hasWindowFocus() &&
-                    inputMode.inputMode == InputMode.Keyboard) actionFocus.requestFocus()
+internal class SharedFoldersColdRecoveryNotice(
+    private val ui: CenteralNativeUi, private val recovery: SharedFoldersColdRecovery,
+    prominent: Boolean = true, private val inputEpoch: FilesTabInputEpoch? = null,
+) {
+    private var dialog: CenteralNativeDialog? = null
+    val view: NativeMaterialButtonView = ui.button(label(prominent)) { open() }
+    private var prominent = prominent
+    private var pendingEpoch: Any? = null
+    private fun restoreFocus() {
+        val expected = pendingEpoch ?: return
+        view.postOnAnimation {
+            if (pendingEpoch !== expected) return@postOnAnimation
+            if (view.hasWindowFocus()) {
+                pendingEpoch = null
+                if (view.isAttachedToWindow && view.isShown && !view.isInTouchMode &&
+                    inputEpoch?.current === expected) view.requestFocus()
             }
         }
     }
-    Surface(
-        onClick = {
-            returnInput = null
-            keyboardOpener = if (actionFocused && view.hasWindowFocus() && inputMode.inputMode == InputMode.Keyboard)
-                recovery else null
-            details = true
-        },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .focusRequester(actionFocus).onFocusChanged { actionFocused = it.isFocused }
-            .semantics(mergeDescendants = true) { role = Role.Button },
-        shape = MaterialTheme.shapes.medium,
-        color = if (prominent) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-    ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = if (prominent) 8.dp else 4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(if (prominent) "Shared-folder copies need attention" else "Shared folders · New copies paused",
-                style = if (prominent) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall)
-            Text("View recovery details", style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary)
-        }
+    private val windowFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (focused) restoreFocus() }
+    private fun label(prominent: Boolean): String {
+        val title = if (prominent) "Shared-folder copies need attention" else "Shared folders · New copies paused"
+        return "$title\nView recovery details"
     }
-    if (details) AlertDialog(
-        onDismissRequest = { closeDetails() },
-        title = { Text("Shared folders status") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Browsing shared folders and starting new copies are paused.")
-                Text(if (recovery.inventoryFailed) "Some saved records could not be checked." else "Unfinished records were found.")
-                recovery.issues.forEach { issue ->
-                    val kind = issue.scopeLabel()
-                    val reason = issue.description()
-                    val count = if (issue.count == 1) "1 reported issue" else "${issue.count} reported issues"
-                    Text("$kind · $count · $reason")
+
+    fun setProminent(value: Boolean) {
+        if (prominent == value) return
+        prominent = value
+        ui.bindButton(view, label(value), true, ::open)
+    }
+
+    private fun open() {
+        if (view.isAttachedToWindow && view.isShown && dialog == null) {
+            pendingEpoch = null
+            val keyboard = view.isFocused && view.hasWindowFocus() && !view.isInTouchMode
+            dialog = ui.dialog("Shared folders status", onDismiss = {
+                dialog = null
+                pendingEpoch = if (keyboard && !view.isInTouchMode) inputEpoch?.current else null
+                restoreFocus()
+            }) {
+                val paragraphs = buildList {
+                    add(ui.text("Browsing shared folders and starting new copies are paused."))
+                    add(ui.text(if (recovery.inventoryFailed) "Some saved records could not be checked." else "Unfinished records were found."))
+                    recovery.issues.forEach { issue ->
+                        val count = if (issue.count == 1) "1 reported issue" else "${issue.count} reported issues"
+                        add(ui.text("${issue.scopeLabel()} · $count · ${issue.description()}"))
+                    }
+                    add(ui.text("Folder sync and Send files show their own status."))
+                    add(ui.text("Cleanup and retry are unavailable here. Reviewing these details leaves saved records unchanged."))
                 }
-                Text("Folder sync and Send files show their own status.")
-                Text("Cleanup and retry are unavailable here. Reviewing these details leaves saved records unchanged.")
+                body.addView(ui.column(*paragraphs.toTypedArray(), gapDp = 12))
+                actions.addView(ui.button("Close") { requestDismiss() })
             }
-        },
-        confirmButton = { TextButton(onClick = { closeDetails() }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Close") } },
-    )
+        }
+    }
+    init {
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {
+                view.viewTreeObserver.addOnWindowFocusChangeListener(windowFocus)
+            }
+            override fun onViewDetachedFromWindow(view: View) {
+                pendingEpoch = null
+                if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnWindowFocusChangeListener(windowFocus)
+                dialog?.close()
+                dialog = null
+            }
+        })
+    }
 }

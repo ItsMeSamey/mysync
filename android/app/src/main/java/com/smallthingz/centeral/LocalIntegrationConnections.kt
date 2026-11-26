@@ -1,25 +1,5 @@
 package com.smallthingz.centeral
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -242,195 +222,203 @@ private fun localConnectionLabel(rule: LocalConnectionRule): String = buildStrin
 }
 
 /** Stateless grants; the enclosing owner binds the snapshot/revision, scope choices and commit. */
-@Composable
-internal fun LocalIntegrationConnectionsEditor(
-    snapshot: JSONObject,
-    packageName: String,
-    requestedConnections: List<LocalConnectionRule>,
-    requestedPublications: List<LocalPublicationRule>,
-    connectionRules: List<LocalConnectionRule>,
-    publicationRules: List<LocalPublicationRule>,
-    enabled: Boolean,
-    onConnectionsChanged: (List<LocalConnectionRule>) -> Unit,
-    onPublicationsChanged: (List<LocalPublicationRule>) -> Unit,
-) {
-    val identity = listOf(packageName, snapshot.toString())
-    var error by remember(identity) { mutableStateOf<String?>(null) }
-    var shown by remember(identity) { mutableStateOf(20) }
-    var showSaved by remember(identity) { mutableStateOf(false) }
-    var constructIncoming by remember(identity) { mutableStateOf(false) }
-    var incomingTarget by remember(identity) { mutableStateOf<LocalConnectionTarget?>(null) }
-    var incomingProtocol by remember(identity) { mutableStateOf<String?>(null) }
-    var constructedIncoming by remember(identity) { mutableStateOf<Boolean?>(null) }
-    var publicationEndpoint by remember(identity) { mutableStateOf<LocalPublicationRule?>(null) }
-    var publicationTarget by remember(identity) { mutableStateOf<LocalConnectionTarget?>(null) }
-    val choices = runCatching { localConnectionChoices(snapshot, packageName, requestedConnections, requestedPublications, connectionRules, publicationRules) }
-    val displayedTargets = ((requestedConnections + connectionRules).map { it.target } +
-        (requestedPublications + publicationRules).flatMap { it.allowedTargets } +
-        choices.getOrNull()?.incomingTargets.orEmpty() + choices.getOrNull()?.publicationTargets.orEmpty() +
-        choices.getOrNull()?.publications.orEmpty().flatMap { it.targets }).distinct()
-    fun edit(action: () -> Unit) {
-        runCatching(action).onSuccess { error = null }.onFailure { error = it.message ?: "The rule could not be changed." }
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        HorizontalDivider()
-        Text("Connection rules", style = MaterialTheme.typography.titleSmall)
-        Text("Only selected rules are allowed. The other device must also allow access.", style = MaterialTheme.typography.bodySmall)
-        if (choices.isFailure) Text("Current connection choices could not be read. Refresh this review before adding access. Saved rules can still be removed.", color = MaterialTheme.colorScheme.error)
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        val all = choices.getOrNull()?.connections.orEmpty()
-        for (incoming in listOf(false, true)) {
-            Text(if (incoming) "Accept connections for this app" else "Connect to other devices", style = MaterialTheme.typography.titleSmall)
-            val rows = all.filter { it.rule.allowIncoming == incoming }
-            if (rows.isEmpty()) Text("No rules selected or requested.", style = MaterialTheme.typography.bodySmall)
-            for (choice in rows.take(shown)) {
-                val selected = localConnectionSelected(connectionRules, choice.rule)
-                ConnectionTargetToggle(identity + choice.rule, localConnectionSummary(snapshot, choice.rule, displayedTargets), localConnectionLabel(choice.rule), selected, enabled && (selected || choice.available)) { checked ->
-                    edit { onConnectionsChanged(localChangeConnection(connectionRules, choice.rule, checked)) }
-                }
-                if (!choice.available) Text("Target unavailable. Remove the saved rule or refresh after the connection is approved.", style = MaterialTheme.typography.bodySmall)
-                else if (choice.requested) Text("Requested by this app. Approval here does not grant access on the other device.", style = MaterialTheme.typography.bodySmall)
-                if (choice.rule.target.type == "account_device") Text("This device ID was supplied by the app, not selected from a verified device list.", style = MaterialTheme.typography.bodySmall)
-            }
-            if (rows.size > shown) TextButton(enabled = enabled, onClick = { shown += 20 }) { Text("Show 20 more rules (${rows.size - shown} remaining)") }
+internal class NativeLocalConnectionsEditor {
+    private var identity: Pair<String, String>? = null
+    private var error: String? = null
+    private var shown = 20
+    private var showSaved = false
+    private var constructIncoming = false
+    private var incomingTarget: LocalConnectionTarget? = null
+    private var incomingProtocol: String? = null
+    private var constructedIncoming: Boolean? = null
+    private var publicationEndpoint: LocalPublicationRule? = null
+    private var publicationTarget: LocalConnectionTarget? = null
+    private val expandedTargets = mutableSetOf<Any>()
+
+    fun render(
+        content: NativeLocalContent,
+        snapshot: JSONObject,
+        packageName: String,
+        requestedConnections: List<LocalConnectionRule>,
+        requestedPublications: List<LocalPublicationRule>,
+        connectionRules: List<LocalConnectionRule>,
+        publicationRules: List<LocalPublicationRule>,
+        enabled: Boolean,
+        onConnectionsChanged: (List<LocalConnectionRule>) -> Unit,
+        onPublicationsChanged: (List<LocalPublicationRule>) -> Unit,
+    ) {
+        val binding = packageName to snapshot.toString()
+        if (identity != binding) {
+            identity = binding
+            error = null
+            shown = 20
+            showSaved = false
+            constructIncoming = false
+            incomingTarget = null
+            incomingProtocol = null
+            constructedIncoming = null
+            publicationEndpoint = null
+            publicationTarget = null
+            expandedTargets.clear()
         }
-        if (all.isEmpty() && choices.isSuccess) Text("No specific connection requests are available. Ask the app to request a target and protocol or remote service ID.")
-        Text("New permissions are never selected for you. These rules apply on this device.", style = MaterialTheme.typography.bodySmall)
-        Text("A device-specific rule allows only the chosen device. If Centeral cannot verify it, the rule cannot be used; it never expands to the whole account.", style = MaterialTheme.typography.bodySmall)
-        Text("Group rules follow current membership. Adding or removing members changes who is covered. Access on the other device is still required.", style = MaterialTheme.typography.bodySmall)
-        val construction = choices.getOrNull()
-        if (construction != null) {
-            TextButton(enabled = enabled, onClick = { constructIncoming = !constructIncoming }) {
-                Text(if (constructIncoming) "Hide connection rule choices" else "Add a connection rule")
+        with(content) {
+            val choices = runCatching { localConnectionChoices(snapshot, packageName, requestedConnections, requestedPublications, connectionRules, publicationRules) }
+            val displayedTargets = ((requestedConnections + connectionRules).map { it.target } +
+                (requestedPublications + publicationRules).flatMap { it.allowedTargets } +
+                choices.getOrNull()?.incomingTargets.orEmpty() + choices.getOrNull()?.publicationTargets.orEmpty() +
+                choices.getOrNull()?.publications.orEmpty().flatMap { it.targets }).distinct()
+            fun edit(action: () -> Unit) {
+                runCatching(action).onSuccess { error = null }.onFailure { error = it.message ?: "The rule could not be changed." }
             }
-            if (constructIncoming) {
-                Text("Choose a direction, one target and one protocol registered by this app. Existing remote access checks still apply.", style = MaterialTheme.typography.bodySmall)
-                ConnectionToggle("Use connections: outgoing", constructedIncoming == false, enabled) {
-                    constructedIncoming = if (it) false else null
-                }
-                ConnectionToggle("Publish services: incoming", constructedIncoming == true, enabled) {
-                    constructedIncoming = if (it) true else null
-                }
-                if (construction.incomingTargets.isEmpty()) Text("No connected account or linked device is available.")
-                for (target in construction.incomingTargets.take(shown)) {
-                    ConnectionTargetToggle(identity + listOf("construct", target), localConnectionTargetTitle(snapshot, target, displayedTargets), localTargetLabel(target), incomingTarget == target, enabled) {
-                        incomingTarget = if (it) target else null
+            divider("connections")
+            title("Connection rules")
+            small("Only selected rules are allowed. The other device must also allow access.")
+            if (choices.isFailure) error("Current connection choices could not be read. Refresh this review before adding access. Saved rules can still be removed.")
+            error?.let { error(it) }
+            val all = choices.getOrNull()?.connections.orEmpty()
+            for (incoming in listOf(false, true)) {
+                title(if (incoming) "Accept connections for this app" else "Connect to other devices")
+                val rows = all.filter { it.rule.allowIncoming == incoming }
+                if (rows.isEmpty()) small("No rules selected or requested.")
+                for (choice in rows.take(shown)) {
+                    val selected = localConnectionSelected(connectionRules, choice.rule)
+                    targetToggle(choice.rule, localConnectionSummary(snapshot, choice.rule, displayedTargets), localConnectionLabel(choice.rule), selected, enabled && (selected || choice.available)) { checked ->
+                        edit { onConnectionsChanged(localChangeConnection(connectionRules, choice.rule, checked)) }
                     }
+                    if (!choice.available) small("Target unavailable. Remove the saved rule or refresh after the connection is approved.")
+                    else if (choice.requested) small("Requested by this app. Approval here does not grant access on the other device.")
+                    if (choice.rule.target.type == "account_device") small("This device ID was supplied by the app, not selected from a verified device list.")
                 }
-                if (construction.incomingTargets.size > shown) TextButton(enabled = enabled, onClick = { shown += 20 }) { Text("Show 20 more targets") }
-                if (construction.registeredProtocols.isEmpty()) Text("This app has not registered a protocol. For tunnel clients, approve the app's specific remote service request after discovery; a service ID is never guessed.")
-                for (protocol in construction.registeredProtocols) {
-                    ConnectionToggle("Protocol: ${localPermissionDisplayId(protocol)}", incomingProtocol == protocol, enabled) {
-                        incomingProtocol = if (it) protocol else null
-                    }
-                }
-                val target = incomingTarget?.takeIf { it in construction.incomingTargets }
-                val protocol = incomingProtocol?.takeIf { it in construction.registeredProtocols }
-                val incoming = constructedIncoming
-                Button(enabled = enabled && target != null && protocol != null && incoming != null, onClick = {
-                    if (target != null && protocol != null && incoming != null) edit {
-                        onConnectionsChanged(localConstructConnection(connectionRules, construction, target, protocol, incoming))
-                        incomingTarget = null
-                        incomingProtocol = null
-                        constructedIncoming = null
-                    }
-                }) { Text("Add this connection rule") }
+                if (rows.size > shown) action("Show 20 more rules (${rows.size - shown} remaining)", enabled = enabled, onClick = { shown += 20 })
             }
-        }
-        HorizontalDivider()
-        Text("Publish services: local endpoints", style = MaterialTheme.typography.titleSmall)
-        Text("Publishing exposes the exact local address below to linked devices. Additional accounts and groups need explicit selection and the existing remote access rules. Local permission alone does not publish or change remote grants.", style = MaterialTheme.typography.bodySmall)
-        val publications = choices.getOrNull()?.publications.orEmpty()
-        if (publications.isEmpty()) Text("No current or requested local endpoints.", style = MaterialTheme.typography.bodySmall)
-        for (choice in publications.take(shown)) {
-            val endpoint = choice.endpoint
-            val current = publicationRules.singleOrNull { it.sameEndpoint(endpoint) }
-            ConnectionToggle("Service ${localPermissionDisplayId(endpoint.tunnelId)}\n${endpoint.transport.uppercase()} ${localPermissionDisplayId(endpoint.host)}:${endpoint.port}\nAllow publication to linked devices", current != null,
-                enabled && (current != null || choice.available)) { checked -> edit { onPublicationsChanged(localChangePublication(publicationRules, endpoint, checked)) } }
-            if (choice.requested) Text("Requested local endpoint. Verify its address before approval.", style = MaterialTheme.typography.bodySmall)
-            if (!choice.available) Text("This saved endpoint is no longer current. Remove it or refresh the review.", style = MaterialTheme.typography.bodySmall)
-            val targets = (choice.targets + current?.allowedTargets.orEmpty()).distinct()
-            for (target in targets) {
-                val checked = current?.allowedTargets?.contains(target) == true
-                ConnectionTargetToggle(identity + listOf("service", endpoint, target), "Additional access\n${localConnectionTargetTitle(snapshot, target, displayedTargets)}", localTargetLabel(target), checked,
-                    enabled && current != null && (checked || (choice.available && target in choice.targets))) { selected ->
-                    edit {
-                        val exact = checkNotNull(current)
-                        val changed = exact.copy(allowedTargets = if (selected) (exact.allowedTargets + target).distinct() else exact.allowedTargets - target)
-                        onPublicationsChanged(publicationRules.map { if (it == exact) changed else it })
+            if (all.isEmpty() && choices.isSuccess) text("No specific connection requests are available. Ask the app to request a target and protocol or remote service ID.")
+            small("New permissions are never selected for you. These rules apply on this device.")
+            small("A device-specific rule allows only the chosen device. If Centeral cannot verify it, the rule cannot be used; it never expands to the whole account.")
+            small("Group rules follow current membership. Adding or removing members changes who is covered. Access on the other device is still required.")
+            val construction = choices.getOrNull()
+            if (construction != null) {
+                action(if (constructIncoming) "Hide connection rule choices" else "Add a connection rule",
+                    enabled, key = "construct", onClick = { constructIncoming = !constructIncoming })
+                if (constructIncoming) {
+                    small("Choose a direction, one target and one protocol registered by this app. Existing remote access checks still apply.")
+                    toggle("Use connections: outgoing", constructedIncoming == false, enabled) {
+                        constructedIncoming = if (it) false else null
                     }
-                }
-            }
-            TextButton(enabled = enabled && current != null && choice.available, onClick = {
-                publicationEndpoint = endpoint
-                publicationTarget = null
-            }) { Text("Add an account or group to this service") }
-        }
-        if (publications.size > shown) TextButton(enabled = enabled, onClick = { shown += 20 }) { Text("Show 20 more services (${publications.size - shown} remaining)") }
-        val endpoint = publicationEndpoint
-        val publicationChoices = choices.getOrNull()
-        if (endpoint != null && publicationChoices != null) {
-            Text("Additional access for ${localPermissionDisplayId(endpoint.tunnelId)}\n${endpoint.transport.uppercase()} ${localPermissionDisplayId(endpoint.host)}:${endpoint.port}", style = MaterialTheme.typography.titleSmall)
-            Text("Choose one existing account or group. This updates only this app's local permission draft; existing remote grants remain separate.", style = MaterialTheme.typography.bodySmall)
-            if (publicationChoices.publicationTargets.isEmpty()) Text("No connected account or current group is available.")
-            for (target in publicationChoices.publicationTargets.take(shown)) {
-                ConnectionTargetToggle(identity + listOf("publication", endpoint, target), localConnectionTargetTitle(snapshot, target, displayedTargets), localTargetLabel(target), publicationTarget == target, enabled) { selected ->
-                    publicationTarget = if (selected) target else null
+                    toggle("Publish services: incoming", constructedIncoming == true, enabled) {
+                        constructedIncoming = if (it) true else null
+                    }
+                    if (construction.incomingTargets.isEmpty()) text("No connected account or linked device is available.")
+                    for (target in construction.incomingTargets.take(shown)) {
+                        targetToggle(listOf("construct", target), localConnectionTargetTitle(snapshot, target, displayedTargets), localTargetLabel(target), incomingTarget == target, enabled) {
+                            incomingTarget = if (it) target else null
+                        }
+                    }
+                    if (construction.incomingTargets.size > shown) action("Show 20 more targets", enabled) { shown += 20 }
+                    if (construction.registeredProtocols.isEmpty()) text("This app has not registered a protocol. For tunnel clients, approve the app's specific remote service request after discovery; a service ID is never guessed.")
+                    for (protocol in construction.registeredProtocols) {
+                        toggle("Protocol: ${localPermissionDisplayId(protocol)}", incomingProtocol == protocol, enabled) {
+                            incomingProtocol = if (it) protocol else null
+                        }
+                    }
+                    val target = incomingTarget?.takeIf { it in construction.incomingTargets }
+                    val protocol = incomingProtocol?.takeIf { it in construction.registeredProtocols }
+                    val incoming = constructedIncoming
+                    action("Add this connection rule", enabled = enabled && target != null && protocol != null && incoming != null, onClick = {
+                        if (target != null && protocol != null && incoming != null) edit {
+                            onConnectionsChanged(localConstructConnection(connectionRules, construction, target, protocol, incoming))
+                            incomingTarget = null
+                            incomingProtocol = null
+                            constructedIncoming = null
+                        }
+                    })
                 }
             }
-            if (publicationChoices.publicationTargets.size > shown) TextButton(enabled = enabled, onClick = { shown += 20 }) { Text("Show 20 more targets") }
-            val target = publicationTarget?.takeIf { it in publicationChoices.publicationTargets }
-            val current = publicationRules.singleOrNull { it.sameEndpoint(endpoint) }
-            val available = publicationChoices.publications.any { it.available && it.endpoint.sameEndpoint(endpoint) }
-            Button(enabled = enabled && current != null && available && target != null, onClick = {
-                if (target != null) edit {
-                    onPublicationsChanged(localAddPublicationTarget(publicationRules, endpoint, target, publicationChoices))
-                    publicationEndpoint = null
+            divider("publications")
+            title("Publish services: local endpoints")
+            small("Publishing exposes the exact local address below to linked devices. Additional accounts and groups need explicit selection and the existing remote access rules. Local permission alone does not publish or change remote grants.")
+            val publications = choices.getOrNull()?.publications.orEmpty()
+            if (publications.isEmpty()) small("No current or requested local endpoints.")
+            for (choice in publications.take(shown)) {
+                val endpoint = choice.endpoint
+                val current = publicationRules.singleOrNull { it.sameEndpoint(endpoint) }
+                toggle("Service ${localPermissionDisplayId(endpoint.tunnelId)}\n${endpoint.transport.uppercase()} ${localPermissionDisplayId(endpoint.host)}:${endpoint.port}\nAllow publication to linked devices", current != null,
+                    enabled && (current != null || choice.available)) { checked -> edit { onPublicationsChanged(localChangePublication(publicationRules, endpoint, checked)) } }
+                if (choice.requested) small("Requested local endpoint. Verify its address before approval.")
+                if (!choice.available) small("This saved endpoint is no longer current. Remove it or refresh the review.")
+                val targets = (choice.targets + current?.allowedTargets.orEmpty()).distinct()
+                for (target in targets) {
+                    val checked = current?.allowedTargets?.contains(target) == true
+                    targetToggle(listOf("service", endpoint, target), "Additional access\n${localConnectionTargetTitle(snapshot, target, displayedTargets)}", localTargetLabel(target), checked,
+                        enabled && current != null && (checked || (choice.available && target in choice.targets))) { selected ->
+                        edit {
+                            val exact = checkNotNull(current)
+                            val changed = exact.copy(allowedTargets = if (selected) (exact.allowedTargets + target).distinct() else exact.allowedTargets - target)
+                            onPublicationsChanged(publicationRules.map { if (it == exact) changed else it })
+                        }
+                    }
+                }
+                action("Add an account or group to this service", enabled = enabled && current != null && choice.available, key = endpoint, onClick = {
+                    publicationEndpoint = endpoint
                     publicationTarget = null
+                })
+            }
+            if (publications.size > shown) action("Show 20 more services (${publications.size - shown} remaining)", enabled = enabled, onClick = { shown += 20 })
+            val endpoint = publicationEndpoint
+            val publicationChoices = choices.getOrNull()
+            if (endpoint != null && publicationChoices != null) {
+                title("Additional access for ${localPermissionDisplayId(endpoint.tunnelId)}\n${endpoint.transport.uppercase()} ${localPermissionDisplayId(endpoint.host)}:${endpoint.port}")
+                small("Choose one existing account or group. This updates only this app's local permission draft; existing remote grants remain separate.")
+                if (publicationChoices.publicationTargets.isEmpty()) text("No connected account or current group is available.")
+                for (target in publicationChoices.publicationTargets.take(shown)) {
+                    targetToggle(listOf("publication", endpoint, target), localConnectionTargetTitle(snapshot, target, displayedTargets), localTargetLabel(target), publicationTarget == target, enabled) { selected ->
+                        publicationTarget = if (selected) target else null
+                    }
                 }
-            }) { Text("Add this target to this service") }
-            TextButton(onClick = { publicationEndpoint = null; publicationTarget = null }) { Text("Cancel target selection") }
-        }
-        if (connectionRules.isNotEmpty() || publicationRules.isNotEmpty()) {
-            TextButton(onClick = { showSaved = !showSaved }) { Text(if (showSaved) "Hide saved rule removal" else "Remove saved rules") }
-            if (showSaved) {
-                Text("Removal changes this permission draft. Save permissions to apply it.", style = MaterialTheme.typography.bodySmall)
-                connectionRules.forEach { rule ->
-                    Text(localConnectionSummary(snapshot, rule, displayedTargets), style = MaterialTheme.typography.bodySmall)
-                    ConnectionDetails(identity + listOf("remove", rule), localConnectionLabel(rule))
-                    Text(if (rule.allowIncoming && rule.allowOutgoing) "Incoming and outgoing" else if (rule.allowIncoming) "Incoming" else "Outgoing", style = MaterialTheme.typography.bodySmall)
-                    TextButton(enabled = enabled, onClick = { onConnectionsChanged(connectionRules - rule) }) { Text("Remove this connection rule") }
-                }
-                publicationRules.forEach { rule ->
-                    Text("${localPermissionDisplayId(rule.tunnelId)}\n${rule.transport.uppercase()} ${localPermissionDisplayId(rule.host)}:${rule.port}", style = MaterialTheme.typography.bodySmall)
-                    TextButton(enabled = enabled, onClick = { onPublicationsChanged(publicationRules - rule) }) { Text("Remove this service rule") }
+                if (publicationChoices.publicationTargets.size > shown) action("Show 20 more targets", enabled = enabled, onClick = { shown += 20 })
+                val target = publicationTarget?.takeIf { it in publicationChoices.publicationTargets }
+                val current = publicationRules.singleOrNull { it.sameEndpoint(endpoint) }
+                val available = publicationChoices.publications.any { it.available && it.endpoint.sameEndpoint(endpoint) }
+                action("Add this target to this service", enabled = enabled && current != null && available && target != null, onClick = {
+                    if (target != null) edit {
+                        onPublicationsChanged(localAddPublicationTarget(publicationRules, endpoint, target, publicationChoices))
+                        publicationEndpoint = null
+                        publicationTarget = null
+                    }
+                })
+                action("Cancel target selection", onClick = { publicationEndpoint = null; publicationTarget = null })
+            }
+            if (connectionRules.isNotEmpty() || publicationRules.isNotEmpty()) {
+                action(if (showSaved) "Hide saved rule removal" else "Remove saved rules", key = "show saved") { showSaved = !showSaved }
+                if (showSaved) {
+                    small("Removal changes this permission draft. Save permissions to apply it.")
+                    connectionRules.forEach { rule ->
+                        small(localConnectionSummary(snapshot, rule, displayedTargets))
+                        details(listOf("remove", rule), localConnectionLabel(rule))
+                        small(if (rule.allowIncoming && rule.allowOutgoing) "Incoming and outgoing" else if (rule.allowIncoming) "Incoming" else "Outgoing")
+                        action("Remove this connection rule", enabled = enabled, key = rule, onClick = { onConnectionsChanged(connectionRules - rule) })
+                    }
+                    publicationRules.forEach { rule ->
+                        small("${localPermissionDisplayId(rule.tunnelId)}\n${rule.transport.uppercase()} ${localPermissionDisplayId(rule.host)}:${rule.port}")
+                        action("Remove this service rule", enabled = enabled, key = rule, onClick = { onPublicationsChanged(publicationRules - rule) })
+                    }
                 }
             }
         }
     }
-}
 
-@Composable
-private fun ConnectionTargetToggle(identity: Any, label: String, details: String, checked: Boolean, enabled: Boolean, onChanged: (Boolean) -> Unit) {
-    Column {
-        ConnectionToggle(label, checked, enabled, onChanged)
-        // A sibling action: expanding identity details must not toggle the permission.
-        ConnectionDetails(identity, details)
+    private fun NativeLocalContent.targetToggle(
+        identity: Any, label: String, detail: String, checked: Boolean, enabled: Boolean,
+        onChanged: (Boolean) -> Unit,
+    ) = section(identity) {
+        toggle(label, checked, enabled, onChanged = onChanged)
+        details(identity, detail)
     }
-}
 
-@Composable
-private fun ConnectionDetails(identity: Any, details: String) {
-    var expanded by remember(identity) { mutableStateOf(false) }
-    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide target details" else "Target details") }
-    if (expanded) Text(details, style = MaterialTheme.typography.bodySmall)
-}
-
-@Composable
-private fun ConnectionToggle(label: String, checked: Boolean, enabled: Boolean, onChanged: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChanged).padding(vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Checkbox(checked, onCheckedChange = null, enabled = enabled)
-        Text(label, modifier = Modifier.weight(1f))
+    private fun NativeLocalContent.details(identity: Any, detail: String) {
+        val expanded = identity in expandedTargets
+        action(if (expanded) "Hide target details" else "Target details", key = identity) {
+            if (expanded) expandedTargets.remove(identity) else expandedTargets.add(identity)
+        }
+        if (expanded) small(detail)
     }
 }

@@ -1,54 +1,47 @@
 package com.smallthingz.centeral
 
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.TextUnit
-import androidx.compose.ui.unit.dp
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.view.View
+import androidx.core.graphics.ColorUtils
+import smallthingz.ui.components.NativeColorScheme
+import kotlin.math.min
 
-/** Decorative counterpart of the desktop mark, in the former monogram's line-height slot. */
-@Composable
-internal fun CenteralMark(lineHeight: TextUnit, modifier: Modifier = Modifier) {
-    val side = with(LocalDensity.current) {
-        if (lineHeight.isSp) lineHeight.toDp() else 32.dp
+/** Decorative Centeral mark, drawn in the current window palette. */
+internal class CenteralMark(context: Context, private var palette: NativeColorScheme) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bounds = RectF()
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        isFocusable = false
     }
-    val ink = MaterialTheme.colorScheme.onSurface
-    val accent = MaterialTheme.colorScheme.primary
-    // Canvas adds neither a redundant spoken label nor an interactive/focus target.
-    Canvas(modifier.size(side)) {
-        val edge = size.minDimension
-        val origin = Offset((size.width - edge) / 2f, (size.height - edge) / 2f)
-        val corner = edge * 0.27f
-        val stroke = 1.dp.toPx().coerceAtMost(edge)
-        drawRoundRect(
-            color = accent.copy(alpha = 0.04f),
-            topLeft = origin,
-            size = Size(edge, edge),
-            cornerRadius = CornerRadius(corner),
-        )
-        drawRoundRect(
-            color = ink.copy(alpha = 0.45f),
-            topLeft = origin + Offset(stroke / 2f, stroke / 2f),
-            size = Size(edge - stroke, edge - stroke),
-            cornerRadius = CornerRadius((corner - stroke / 2f).coerceAtLeast(0f)),
-            style = Stroke(stroke),
-        )
-        drawCircle(
-            color = ink,
-            radius = edge * 0.10f,
-            center = origin + Offset(edge * 0.295f, edge / 2f),
-        )
-        drawCircle(
-            color = ink,
-            radius = edge * 0.145f,
-            center = origin + Offset(edge * 0.66f, edge / 2f),
-        )
+
+    fun bind(palette: NativeColorScheme) {
+        this.palette = palette
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val side = min(width, height) * .78f
+        if (side <= 0f) return
+        val left = (width - side) / 2
+        val top = (height - side) / 2
+        val radius = side * .27f
+        bounds.set(left, top, left + side, top + side)
+        paint.style = Paint.Style.FILL
+        paint.color = ColorUtils.setAlphaComponent(palette.primary, 10)
+        canvas.drawRoundRect(bounds, radius, radius, paint)
+        paint.strokeWidth = min(resources.displayMetrics.density, side)
+        bounds.inset(paint.strokeWidth / 2, paint.strokeWidth / 2)
+        paint.style = Paint.Style.STROKE
+        paint.color = ColorUtils.setAlphaComponent(palette.onSurface, 115)
+        canvas.drawRoundRect(bounds, radius, radius, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = palette.onSurface
+        canvas.drawCircle(left + side * .295f, height / 2f, side * .10f, paint)
+        canvas.drawCircle(left + side * .66f, height / 2f, side * .145f, paint)
     }
 }

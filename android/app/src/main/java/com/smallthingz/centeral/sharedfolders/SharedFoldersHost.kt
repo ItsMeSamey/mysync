@@ -1,13 +1,34 @@
 package com.smallthingz.centeral.sharedfolders
 
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.State
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+/** The Files route observes these published values without taking ownership of process work. */
+internal interface SharedFoldersPresentation {
+    val binding: SharedFoldersState<SharedFoldersHostBinding?>
+    val notice: SharedFoldersState<String?>
+    val coldRecovery: SharedFoldersState<SharedFoldersColdRecovery?>
+    fun attachVisible(): AutoCloseable
+}
+
+internal interface SharedFoldersState<T> {
+    val value: T
+    fun observe(changed: () -> Unit): AutoCloseable
+}
+
+/** Main-thread presentation state. Subscription observes changes after registration. */
+internal class SharedFoldersMutableState<T>(initial: T) : SharedFoldersState<T> {
+    private val listeners = linkedSetOf<() -> Unit>()
+    override var value = initial
+        set(next) {
+            if (field == next) return
+            field = next
+            listeners.toList().forEach { if (it in listeners) it() }
+        }
+
+    override fun observe(changed: () -> Unit): AutoCloseable {
+        val listener = { changed() }
+        listeners.add(listener)
+        return AutoCloseable { listeners.remove(listener) }
+    }
+}
 
 /** Each capability is backed by its actual owner; none substitutes for a lease. */
 internal enum class SharedFoldersCapability { Start, Browse, SaveCopy, Stop, ManageAccess, CheckAdditions, AddFiles }
@@ -50,12 +71,10 @@ internal data class SharedFoldersHostState(
  * it must never resolve an action against a newly current owner. SaveCopy includes destination commit.
  */
 internal interface SharedFoldersHostBinding {
-    val state: State<SharedFoldersHostState>
+    val state: SharedFoldersState<SharedFoldersHostState>
     fun dispatch(intent: SharedFoldersIntent)
 }
 
-internal val LocalSharedFoldersHost = staticCompositionLocalOf<SharedFoldersHostBinding?> { null }
-internal val LocalSharedFoldersController = staticCompositionLocalOf<SharedFoldersController?> { null }
 internal enum class SharedFoldersRouteMode { Hidden, CleanupOnly, Usable }
 internal data class SharedFoldersRoute(
     val binding: SharedFoldersHostBinding,
@@ -96,13 +115,35 @@ internal fun sharedFoldersRoute(current: SharedFoldersHostBinding?, retained: Sh
     return SharedFoldersRoute(binding, state, mode).takeUnless { mode == SharedFoldersRouteMode.Hidden }
 }
 
-@Composable
-internal fun rememberSharedFoldersRoute(current: SharedFoldersHostBinding?): SharedFoldersRoute? {
-    var retained by remember { mutableStateOf<SharedFoldersHostBinding?>(null) }
-    val route = sharedFoldersRoute(current, retained)
-    // Keep the last visible binding even while idle: an action can create debt just before replacement.
-    SideEffect { retained = route?.binding }
-    return route
+/** Delivers the initial route synchronously and follows retained cleanup through replacement. */
+internal fun observeSharedFoldersRoute(controller: SharedFoldersPresentation,
+    onRoute: (SharedFoldersRoute?) -> Unit): AutoCloseable {
+    var retained: SharedFoldersHostBinding? = null
+    var watches = emptyList<AutoCloseable>()
+    var closed = false
+    fun refresh() {
+        if (closed) return
+        watches.forEach { it.close() }
+        val current = controller.binding.value
+        val route = sharedFoldersRoute(current, retained)
+        retained = route?.binding
+        watches = listOfNotNull(current, retained?.takeUnless { it === current })
+            .map { it.state.observe(::refresh) }
+        onRoute(route)
+    }
+    val bindingWatch = controller.binding.observe(::refresh)
+    try {
+        refresh()
+    } catch (failure: Throwable) {
+        bindingWatch.close()
+        watches.forEach { it.close() }
+        throw failure
+    }
+    return AutoCloseable {
+        closed = true
+        bindingWatch.close()
+        watches.forEach { it.close() }
+    }
 }
 
 /** Existing wires and default stay unchanged. A stale saved fourth pane cannot fall through into Send. */

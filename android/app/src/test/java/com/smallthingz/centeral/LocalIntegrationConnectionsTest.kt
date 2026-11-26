@@ -1,12 +1,16 @@
 package com.smallthingz.centeral
 
+import android.app.Application
+import android.graphics.Rect
+import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
+import android.widget.FrameLayout
+import android.widget.ScrollView
+import androidx.core.view.ViewCompat
+import org.robolectric.shadows.ShadowDialog
+import smallthingz.ui.components.NativeActionSheet
+import smallthingz.ui.components.NativeToggleRow
+import smallthingz.ui.scroll.NativeVerticalViewport
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -16,7 +20,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], manifest = Config.NONE)
+@Config(sdk = [35], application = Application::class)
 class LocalIntegrationConnectionsTest {
     private val own = "1".repeat(64)
     private val peer = "2".repeat(64)
@@ -34,244 +38,168 @@ class LocalIntegrationConnectionsTest {
         LocalPublicationRule(id, "tcp", host, port, listOf(target))
 
     @Test
-    @Config(sdk = [35], manifest = Config.NONE, application = android.app.Application::class,
-        qualifiers = "w480dp-h800dp-mdpi")
+    @Config(qualifiers = "w480dp-h800dp-mdpi")
     @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun permissionReviewPrioritizesResourceRightsAndKeepsNetworkAccessReachable() =
         exercisePermissionReview(480, 800, 1f)
 
     @Test
-    @Config(sdk = [35], manifest = Config.NONE, application = android.app.Application::class,
-        qualifiers = "w960dp-h480dp-land-mdpi")
+    @Config(qualifiers = "w960dp-h480dp-land-mdpi")
     @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun permissionReviewKeepsOriginalAppRulesAndFooterReachableAtLargeLandscapeText() =
         exercisePermissionReview(960, 480, 2f)
 
     private fun exercisePermissionReview(width: Int, height: Int, fontScale: Float) {
-        val previousScale = org.robolectric.RuntimeEnvironment.getFontScale()
         val principal = LocalPackagePrincipal("test.app", 12345, setOf("e".repeat(64)))
         val owner = LocalProviderOwner(own, "f".repeat(64))
-        val review = androidx.compose.runtime.mutableStateOf(LocalPermissionReview(owner, principal, 0))
-        val requested = androidx.compose.runtime.mutableStateOf(emptyList<LocalConnectionRule>())
-        val requestedPublications = androidx.compose.runtime.mutableStateOf(emptyList<LocalPublicationRule>())
-        val busy = androidx.compose.runtime.mutableStateOf(false)
-        val saved = androidx.compose.runtime.mutableStateOf<LocalGrantEntry?>(null)
-        val open = androidx.compose.runtime.mutableStateOf(true)
-        val allowGrant = androidx.compose.runtime.mutableStateOf(true)
+        var review = LocalPermissionReview(owner, principal, 0)
+        var requested = emptyList<LocalConnectionRule>()
+        var requestedPublications = emptyList<LocalPublicationRule>()
+        var busy = false
+        var saved: LocalGrantEntry? = null
+        var allowGrant = true
+        var open = true
+        var mutations = 0
+        var dismissals = 0
         val bundle = listOf("files", "manifest", "entries").map {
             LocalResourceGrant("sync/${"a".repeat(32)}/$it", "4".repeat(64), true, false, false)
         }
         val choices = listOf(LocalResourceChoice("Preferences folder", bundle))
-        val controller = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
-        val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
-        val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
-        var host: ComposeView? = null
-        var primaryFailure: Throwable? = null
-        var mutations = 0
-        var dismissals = 0
-        fun roots(view: View): List<ViewRootForTest> = buildList {
-            fun visit(current: View) {
-                if (current is ViewRootForTest) add(current)
-                if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-            }
-            visit(view)
-        }
-        fun dialog() = org.robolectric.shadows.ShadowDialog.getShownDialogs().single { it.isShowing }
-        fun all(): List<SemanticsNode> = buildList {
-            fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-            roots(requireNotNull(dialog().window).decorView).forEach { visit(it.semanticsOwner.rootSemanticsNode) }
-        }
-        fun hasText(node: SemanticsNode, text: String) = node.config.contains(SemanticsProperties.Text) &&
-            node.config[SemanticsProperties.Text].any { it.text == text }
-        fun text(label: String) = all().first { hasText(it, label) }
-        fun action(label: String) = all().single { hasText(it, label) && it.config.contains(SemanticsActions.OnClick) }
-        fun click(label: String) { assertTrue(requireNotNull(action(label).config[SemanticsActions.OnClick].action).invoke()) }
-        fun frame(description: String, ready: () -> Boolean) {
-            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
-            do {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
-                val views = listOf(controller.get().window.decorView) +
-                    org.robolectric.shadows.ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView }
-                views.forEach { view ->
-                    view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-                    view.layout(0, 0, width, height)
-                    roots(view).forEach { it.measureAndLayoutForTest() }
-                }
-                if (ready()) return
-                Thread.sleep(2)
-            } while (System.nanoTime() < deadline)
-            fail("Permission review did not reach $description; no layout/focus pass established")
-        }
-        fun scrollNode() = all().single { it.config.contains(SemanticsActions.ScrollBy) &&
-            it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-        fun visible(label: String): Boolean {
-            val target = text(label)
-            val viewport = scrollNode().boundsInRoot
-            val top = target.positionInRoot.y
-            val bottom = top + target.size.height
-            return target.size.width > 0 && target.size.height > 0 && top >= viewport.top && bottom <= viewport.bottom
-        }
-        fun reveal(label: String) {
-            val startedNs = System.nanoTime()
-            val startedMs = android.os.SystemClock.uptimeMillis()
-            val observations = ArrayList<String>(12)
-            fun observe(stage: String): String = runCatching {
-                val target = text(label)
-                val scrolling = scrollNode()
-                val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
-                "$stage[elapsedNs=${System.nanoTime() - startedNs},clockAdvanceMs=${android.os.SystemClock.uptimeMillis() - startedMs}," +
-                    "targetPosition=${target.positionInRoot},targetSize=${target.size},targetClipped=${target.boundsInRoot}," +
-                    "viewport=${scrolling.boundsInRoot},scroll=${range.value()},maxScroll=${range.maxValue()}," +
-                    "reverse=${range.reverseScrolling},fullyVisible=${visible(label)}]"
-            }.getOrElse { "$stage[observationUnavailable=${it.javaClass.simpleName}]" }
-            repeat(6) { attempt ->
-                if (visible(label)) return
-                val scroll = scrollNode()
-                val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                val beforeScroll = range.value()
-                val target = text(label)
-                val delta = target.positionInRoot.y + target.size.height / 2f -
-                    (scroll.boundsInRoot.top + scroll.boundsInRoot.height / 2f)
-                // ScrollBy returns before its animation completes. Wait for this request's
-                // bounded destination before starting another scroll or testing focus.
-                val expectedScroll = java.lang.Math.round((beforeScroll + delta).coerceIn(0f, range.maxValue())).toFloat()
-                observations += observe("before$attempt,requestedDelta=$delta,expectedScroll=$expectedScroll")
-                assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                frame("scroll to $label") {
-                    scrollNode().config[SemanticsProperties.VerticalScrollAxisRange].value() == expectedScroll
-                }
-                observations += observe("after$attempt")
-            }
-            val fullyVisible = visible(label)
-            var evidenceFailure: Throwable? = null
-            var diagnostic = ""
-            if (!fullyVisible) {
-                try {
-                    diagnostic = "label=$label; requestedViewport=${width}x${height}; host=${host?.width}x${host?.height}; " +
-                        "density=${controller.get().resources.displayMetrics.density}; fontScale=${controller.get().resources.configuration.fontScale}; " +
-                        "samples=$observations"
-                    println("Permission review scroll failure: $diagnostic")
-                    val captureDirectory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")
-                    if (captureDirectory.isNullOrBlank()) {
-                        println("Owned permission PNG not requested: CENTERAL_TEST_CAPTURE_DIR is unset")
-                    } else {
-                        // This is the test-owned dialog window, not the Activity behind it.
-                        val view = requireNotNull(dialog().window).decorView
-                        check(view.width in 1..width && view.height in 1..height)
-                        val image = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
-                        try {
-                            view.draw(android.graphics.Canvas(image))
-                            val directory = java.io.File(captureDirectory).toPath()
-                            check(java.nio.file.Files.isDirectory(directory))
-                            val output = directory.resolve("permission-scroll-failure-${width}x${height}-font${fontScale.toInt()}.png")
-                            java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
-                                java.nio.file.StandardOpenOption.WRITE).use {
-                                check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
-                            }
-                            println("Owned permission PNG: $output (${view.width}x${view.height})")
-                        } finally { image.recycle() }
-                    }
-                } catch (failure: Throwable) { evidenceFailure = failure }
-            }
-            try { assertTrue("$label remains reachable in the actual scroll viewport; $diagnostic", fullyVisible) }
-            catch (failure: Throwable) { evidenceFailure?.let(failure::addSuppressed); throw failure }
-        }
-        fun captureDialog(name: String) {
-            val captureDirectory = requireNotNull(System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }) {
-                "CENTERAL_TEST_CAPTURE_DIR is required for permission-review renderer evidence"
-            }
-            val dialogView = requireNotNull(dialog().window).decorView
-            check(dialogView.width in 1..width && dialogView.height in 1..height)
-            val image = android.graphics.Bitmap.createBitmap(dialogView.width, dialogView.height, android.graphics.Bitmap.Config.ARGB_8888)
-            try {
-                // Capture only the owned dialog after its actual target/header/footer settled.
-                dialogView.draw(android.graphics.Canvas(image))
-                val directory = java.io.File(captureDirectory).toPath()
-                check(java.nio.file.Files.isDirectory(directory))
-                val output = directory.resolve("$name-${width}x${height}-font${fontScale.toInt()}.png")
-                java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
-                    java.nio.file.StandardOpenOption.WRITE).use {
-                    check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
-                }
-                println("Owned permission success PNG: $output (${dialogView.width}x${dialogView.height})")
-            } finally { image.recycle() }
-        }
-        fun selectedToggles() = all().filter { it.config.contains(SemanticsProperties.ToggleableState) }
-            .associate { it.id to it.config[SemanticsProperties.ToggleableState] }
+        val dashboard = snapshot()
         val jumpLabel = "Go to connection permissions"
+        val fixture = NativeLocalUiFixture(width, height, fontScale, dark = width > height)
+        var editor: NativeLocalPermissionDialog? = null
+        var boundReview: LocalPermissionReview? = null
+        fun dialog() = ShadowDialog.getShownDialogs().last { it.isShowing }
+        fun decor() = requireNotNull(dialog().window).decorView
+        fun all(): List<View> = decor().nativeLocalDescendants().toList()
+        fun hasText(view: View, text: String) = view.nativeLocalLabel() == text
+        fun text(label: String) = all().first { hasText(it, label) }
+        fun action(label: String): View = checkNotNull(decor().nativeLocalActions().firstOrNull { hasText(it, label) }) {
+            "Missing $label. Actions: ${decor().nativeLocalActions().map { it.nativeLocalLabel() }.toList()}"
+        }
+        fun click(label: String) {
+            assertTrue(label, action(label).isEnabled)
+            assertTrue(label, action(label).performClick())
+        }
+        fun focus(view: View) {
+            view.isFocusableInTouchMode = true
+            assertTrue(view.requestFocus())
+        }
+        fun keyboardClick() {
+            assertTrue(decor().dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+            assertTrue(decor().dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+        }
+        fun bind() {
+            if (!open) return
+            val issue = if (allowGrant) null else LocalPackageVerificationIssue.SigningIdentityUnavailable
+            val name = if (allowGrant) "Folder helper" else null
+            if (boundReview != review) {
+                editor?.close()
+                editor = NativeLocalPermissionDialog(fixture.ui, review, dashboard, choices, requested, requestedPublications,
+                    saved, allowGrant, savedAppFolderCount = 0, appFolderCountError = null, displayName = name,
+                    verificationIssue = issue, onConfirm = { _, _, _, _, _ -> mutations++ },
+                    onRevoke = { mutations++ }, onReconcile = { mutations++ }, onManageAppFolders = { mutations++ },
+                    onDismiss = { dismissals++; open = false })
+                boundReview = review
+            }
+            requireNotNull(editor).bind(busy, null, requested, requestedPublications, saved, allowGrant, name, issue)
+        }
+        fun scrollNode(): View {
+            val target = text("Resource access")
+            return generateSequence(target.parent as? View) { it.parent as? View }
+                .first { it is NativeVerticalViewport || it is ScrollView }
+        }
+        fun frame(description: String, ready: () -> Boolean) {
+            bind()
+            var previousBounds: Rect? = null
+            var settledFrames = 0
+            repeat(90) {
+                val sheet = ShadowDialog.getShownDialogs().filterIsInstance<NativeActionSheet>().lastOrNull { it.isShowing }
+                if (sheet != null) fixture.layout(decor())
+                fixture.advanceFrame()
+                if (!open && ready()) return
+                if (sheet != null) {
+                    val bounds = sheet.contentView.nativeLocalBounds()
+                    val inWindow = !bounds.isEmpty && decor().nativeLocalBounds().contains(bounds)
+                    settledFrames = if (inWindow && bounds == previousBounds) settledFrames + 1 else 0
+                    previousBounds = bounds
+                    if (settledFrames >= 2 && ready()) return
+                }
+            }
+            fail("Native permission review did not settle: $description; " +
+                "window=${runCatching { decor().nativeLocalBounds() }.getOrNull()}, sheet=$previousBounds, " +
+                "viewport=${runCatching { scrollNode().nativeLocalBounds() }.getOrNull()}, " +
+                "footer=${runCatching {
+                    decor().nativeLocalActions().filter { it.nativeLocalLabel() in setOf("Cancel", "Save permissions", "Save removals") }
+                        .map { "${it.nativeLocalLabel()} enabled=${it.isEnabled} bounds=${it.nativeLocalBounds()}" }.toList()
+                }.getOrNull()}, views=${runCatching { all().mapNotNull { view -> view.nativeLocalLabel()?.let { it to view.nativeLocalBounds() } }.take(14) }.getOrNull()}")
+        }
+        fun visible(label: String) = text(label).nativeLocalFullyVisibleIn(scrollNode())
+        fun reveal(label: String) {
+            frame("$label is fully scroll-reachable") {
+                val view = text(label)
+                val viewport = scrollNode()
+                if (view.nativeLocalFullyVisibleIn(viewport)) return@frame true
+                val bounds = view.nativeLocalBounds()
+                val visible = viewport.nativeLocalBounds()
+                if (viewport is ScrollView) {
+                    val top = visible.top + viewport.paddingTop
+                    val bottom = visible.bottom - viewport.paddingBottom
+                    val delta = when {
+                        bounds.top < top -> bounds.top - top
+                        bounds.bottom > bottom -> bounds.bottom - bottom
+                        else -> 0
+                    }
+                    if (delta != 0) viewport.scrollBy(0, delta)
+                } else view.requestRectangleOnScreen(Rect(0, 0, view.width, view.height), true)
+                view.nativeLocalFullyVisibleIn(viewport)
+            }
+        }
+        fun captureDialog(name: String) = fixture.capture(decor(), "$name-${width}x$height-${fontScale.toInt()}x")
+        fun selectedToggles() = decor().nativeLocalActions().filterIsInstance<NativeToggleRow>()
+            .map { it.nativeLocalLabel() to (it.createAccessibilityNodeInfo()?.isChecked == true) }.toList()
+        fun assertPinnedAttribution(label: String) {
+            val viewport = scrollNode().nativeLocalBounds()
+            val attribution = text(label).nativeLocalBounds()
+            val window = decor().nativeLocalBounds()
+            assertFalse(attribution.isEmpty)
+            assertTrue("Attribution $attribution must fit window $window", window.contains(attribution))
+            assertTrue("Attribution $attribution must be above viewport $viewport", attribution.bottom <= viewport.top)
+            for (button in listOf("Cancel", "Save permissions")) {
+                val bounds = action(button).nativeLocalBounds()
+                assertFalse(bounds.isEmpty)
+                assertTrue("$button $bounds must fit window $window", window.contains(bounds))
+                assertTrue("$button $bounds must be below viewport $viewport", bounds.top >= viewport.bottom)
+            }
+        }
         fun jumpToCapability(targetLabel: String, keyboard: Boolean) {
             reveal(jumpLabel)
-            assertTrue(visible(jumpLabel))
-            assertFalse(action(jumpLabel).config.contains(SemanticsProperties.Disabled))
+            val jump = action(jumpLabel)
+            assertTrue(jump.isEnabled)
             val before = selectedToggles()
-            assertTrue(requireNotNull(action(jumpLabel).config[SemanticsActions.RequestFocus].action).invoke())
-            frame("requested permission link focus") { action(jumpLabel).config[SemanticsProperties.Focused] }
-            if (keyboard) {
-                val decor = requireNotNull(dialog().window).decorView
-                assertTrue(decor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)))
-                assertTrue(decor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER)))
-            } else click(jumpLabel)
-            var stableFrames = 0
-            var previousScroll: Float? = null
+            focus(jump)
+            if (keyboard) keyboardClick() else click(jumpLabel)
             frame("explicit navigation reveals and focuses $targetLabel") {
-                val position = scrollNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
-                val target = action(targetLabel)
-                val viewport = scrollNode().boundsInRoot
-                val positionInRoot = target.positionInRoot
-                val ready = target.size.width > 0 && target.size.height > 0 &&
-                    positionInRoot.x >= viewport.left && positionInRoot.x + target.size.width <= viewport.right &&
-                    positionInRoot.y >= viewport.top && positionInRoot.y + target.size.height <= viewport.bottom &&
-                    target.config[SemanticsProperties.Focused]
-                if (ready && previousScroll == position) stableFrames++ else stableFrames = 0
-                previousScroll = position
-                stableFrames >= 3
+                visible(targetLabel) && action(targetLabel).hasFocus()
             }
             assertEquals("Navigation must not toggle any scope, resource or rule", before, selectedToggles())
             assertTrue(all().any { hasText(it, "Hide identity details") })
             assertTrue(all().any { hasText(it, "Application ID: ${principal.packageName}") })
             assertTrue(bundle.all { resource -> all().any { hasText(it, localPermissionDisplayId(resource.resourceId)) } })
-            val viewport = scrollNode().boundsInRoot
-            val attribution = text("Folder helper")
-            assertTrue(attribution.size.height > 0 && attribution.positionInRoot.y >= 0 &&
-                attribution.positionInRoot.y + attribution.size.height <= viewport.top)
-            for (label in listOf("Cancel", "Save permissions")) {
-                val bounds = action(label).boundsInRoot
-                assertTrue(bounds.width > 0 && bounds.height > 0 && bounds.left >= 0 && bounds.right <= width &&
-                    bounds.top >= viewport.bottom && bounds.bottom <= height)
-            }
+            assertPinnedAttribution("Folder helper")
             assertEquals(0, mutations)
         }
         try {
-            org.robolectric.shadows.ShadowChoreographer.setPaused(true)
-            org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
-            org.robolectric.RuntimeEnvironment.setFontScale(fontScale)
-            val activity = controller.setup().visible().get()
-            host = ComposeView(activity).also { view ->
-                activity.setContentView(view)
-                view.setContent {
-                    CenteralTheme(if (width > height) ThemeMode.Dark else ThemeMode.Light) {
-                        if (open.value) LocalIntegrationPermissionDialog(
-                            review = review.value, snapshot = snapshot(), choices = choices,
-                            requestedConnections = requested.value, requestedPublications = requestedPublications.value, existing = saved.value,
-                            allowGrant = allowGrant.value, savedAppFolderCount = 0, appFolderCountError = null, busy = busy.value, error = null,
-                            displayName = if (allowGrant.value) "Folder helper" else null,
-                            verificationIssue = if (allowGrant.value) null else LocalPackageVerificationIssue.SigningIdentityUnavailable,
-                            onConfirm = { _, _, _, _, _ -> mutations++ },
-                            onRevoke = { mutations++ }, onReconcile = { mutations++ }, onManageAppFolders = { mutations++ },
-                            onDismiss = { dismissals++; open.value = false },
-                        )
-                    }
-                }
-            }
+            fixture.mount(FrameLayout(fixture.activity))
             frame("resource-only review") {
-                org.robolectric.shadows.ShadowDialog.getShownDialogs().any { it.isShowing } &&
+                ShadowDialog.getShownDialogs().any { it.isShowing } &&
                     all().any { hasText(it, "Read contents") }
             }
             assertFalse(all().any { hasText(it, jumpLabel) })
-            assertTrue(text("Read contents").positionInRoot.y < text("Account capabilities").positionInRoot.y)
+            assertTrue(text("Read contents").nativeLocalBounds().top < text("Account capabilities").nativeLocalBounds().top)
             assertTrue(bundle.all { resource -> all().none { hasText(it, localPermissionDisplayId(resource.resourceId)) || hasText(it, resource.expectedPublicKey) } })
             reveal("Show identity details")
             click("Show identity details")
@@ -279,7 +207,7 @@ class LocalIntegrationConnectionsTest {
                 bundle.all { resource -> all().any { hasText(it, localPermissionDisplayId(resource.resourceId)) } &&
                     all().any { hasText(it, resource.expectedPublicKey) } }
             }
-            assertTrue(text("Share with groups").positionInRoot.y < text(localPermissionDisplayId(bundle.first().resourceId)).positionInRoot.y)
+            assertTrue(text("Share with groups").nativeLocalBounds().top < text(localPermissionDisplayId(bundle.first().resourceId)).nativeLocalBounds().top)
             for (resource in bundle) {
                 reveal(localPermissionDisplayId(resource.resourceId))
                 assertTrue(visible(localPermissionDisplayId(resource.resourceId)))
@@ -297,28 +225,25 @@ class LocalIntegrationConnectionsTest {
             assertTrue(visible("Read contents"))
             reveal("Show connection permissions")
             val disclosure = action("Show connection permissions")
-            val root = roots(requireNotNull(dialog().window).decorView).single()
-            val input = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-            assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-            assertTrue(requireNotNull(disclosure.config[SemanticsActions.RequestFocus].action).invoke())
-            frame("disclosure focus") { action("Show connection permissions").config[SemanticsProperties.Focused] }
+            focus(disclosure)
+            frame("disclosure focus") { action("Show connection permissions").hasFocus() }
             click("Show connection permissions")
             frame("expanded connection policy") { all().any { hasText(it, "Connection rules") } }
-            assertEquals(disclosure.id, action("Hide connection permissions").id)
-            assertTrue(action("Hide connection permissions").config[SemanticsProperties.Focused])
-            assertEquals("Expanded", action("Hide connection permissions").config[SemanticsProperties.StateDescription])
+            assertSame(disclosure, action("Hide connection permissions"))
+            assertTrue(action("Hide connection permissions").hasFocus())
+            assertEquals("Expanded", ViewCompat.getStateDescription(action("Hide connection permissions")))
             reveal("Publish services: local endpoints")
             assertTrue(all().any { hasText(it, "No current or requested local endpoints.") })
             reveal("Hide connection permissions")
             click("Hide connection permissions")
             frame("collapsed policy with focus retained") {
-                all().none { hasText(it, "Connection rules") } && action("Show connection permissions").config[SemanticsProperties.Focused]
+                all().none { hasText(it, "Connection rules") } && action("Show connection permissions").hasFocus()
             }
             click("Show connection permissions")
             frame("expanded before new review") { all().any { hasText(it, "Connection rules") } }
-            review.value = review.value.copy(expectedRevision = 1)
+            review = review.copy(expectedRevision = 1)
             frame("new review resets unrelated disclosure") { all().none { hasText(it, "Connection rules") } }
-            requested.value = listOf(connection(protocol = "chat"))
+            requested = listOf(connection(protocol = "chat"))
             frame("requested network rule appears automatically") { all().any { hasText(it, "Connection rules") } }
             assertTrue(all().any { hasText(it, "No outgoing permissions selected") })
             assertFalse(all().any { hasText(it, "Show connection permissions") })
@@ -335,100 +260,98 @@ class LocalIntegrationConnectionsTest {
             captureDialog("app-permissions-request-jump")
             assertTrue(all().any { hasText(it, "No outgoing permissions selected") })
 
-            requested.value = listOf(connection(incoming = true, protocol = "chat"))
+            requested = listOf(connection(incoming = true, protocol = "chat"))
             frame("incoming request keeps explicit navigation") { all().any { hasText(it, jumpLabel) } }
             jumpToCapability("Publish services", keyboard = true)
-            requested.value = emptyList()
-            requestedPublications.value = listOf(publication())
+            requested = emptyList()
+            requestedPublications = listOf(publication())
             frame("publication request keeps explicit navigation") {
                 all().any { hasText(it, "Requested local endpoint. Verify its address before approval.") }
             }
             jumpToCapability("Publish services", keyboard = false)
-            requested.value = listOf(connection(protocol = "chat"))
+            requested = listOf(connection(protocol = "chat"))
             frame("mixed request keeps explicit navigation") { all().any { hasText(it, "Connect to other devices") } }
             jumpToCapability("Use connections", keyboard = true)
-            requestedPublications.value = emptyList()
+            requestedPublications = emptyList()
             frame("outgoing-only draft settles before disabled-state checks") {
                 all().none { hasText(it, "Requested local endpoint. Verify its address before approval.") }
             }
 
             // Navigation is not an alternate path around disabled permission editing.
             val unchanged = selectedToggles()
-            busy.value = true
-            frame("busy permission review disables navigation") { action(jumpLabel).config.contains(SemanticsProperties.Disabled) }
+            busy = true
+            frame("busy permission review disables navigation") { !action(jumpLabel).isEnabled }
             assertEquals(unchanged, selectedToggles())
-            busy.value = false
-            frame("idle permission review restores navigation") { !action(jumpLabel).config.contains(SemanticsProperties.Disabled) }
-            allowGrant.value = false
-            frame("unverified permission review disables navigation") { action(jumpLabel).config.contains(SemanticsProperties.Disabled) }
+            busy = false
+            frame("idle permission review restores navigation") { action(jumpLabel).isEnabled }
+            allowGrant = false
+            frame("unverified permission review disables navigation") { !action(jumpLabel).isEnabled }
             assertEquals(unchanged, selectedToggles())
-            allowGrant.value = true
-            frame("verified permission review restores navigation") { !action(jumpLabel).config.contains(SemanticsProperties.Disabled) }
-            saved.value = LocalGrantEntry(LocalIntegrationGrant(principal, own, 1, false, emptySet(), emptyList()),
+            allowGrant = true
+            frame("verified permission review restores navigation") { action(jumpLabel).isEnabled }
+            saved = LocalGrantEntry(LocalIntegrationGrant(principal, own, 1, false, emptySet(), emptyList()),
                 pending = true, appliedProviderGeneration = null)
             frame("pending permission change disables navigation") {
-                action(jumpLabel).config.contains(SemanticsProperties.Disabled) && all().any { hasText(it, "Reconcile change") }
+                !action(jumpLabel).isEnabled && all().any { hasText(it, "Reconcile change") }
             }
             assertEquals(unchanged, selectedToggles())
-            saved.value = null
-            frame("original uncommitted review returns without replacement grant") { !action(jumpLabel).config.contains(SemanticsProperties.Disabled) }
+            saved = null
+            frame("original uncommitted review returns without replacement grant") { action(jumpLabel).isEnabled }
             assertEquals(0, mutations)
-            requested.value = emptyList()
+            requested = emptyList()
             frame("removing the request removes its navigation link") { all().none { hasText(it, jumpLabel) } }
-            saved.value = LocalGrantEntry(LocalIntegrationGrant(principal, own, 2, false,
+            saved = LocalGrantEntry(LocalIntegrationGrant(principal, own, 2, false,
                 setOf(LocalIntegrationScope.UseConnections), emptyList(), connectionRules = listOf(connection(protocol = "chat"))), false, owner.providerGeneration)
-            review.value = review.value.copy(expectedRevision = 2)
+            review = review.copy(expectedRevision = 2)
             frame("saved network access remains visible for a resource-only request") {
                 all().any { hasText(it, "Connection rules") } && all().none { hasText(it, "Show connection permissions") }
             }
             assertTrue(all().any { hasText(it, "1 outgoing permission selected") })
             assertFalse("Saved access alone is not a current request", all().any { hasText(it, jumpLabel) })
-            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved.value).policy.connectionRules)
+            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved).policy.connectionRules)
             reveal("Connect to other devices")
             assertTrue(visible("Connect to other devices"))
             val attribution = text("Folder helper")
-            assertTrue(attribution.size.height > 0 && attribution.positionInRoot.y >= 0)
-            assertTrue(attribution.positionInRoot.y + attribution.size.height <= scrollNode().boundsInRoot.top)
-            assertTrue(action("Cancel").boundsInRoot.top >= scrollNode().boundsInRoot.bottom)
-            allowGrant.value = false
+            assertTrue(attribution.height > 0 && attribution.nativeLocalBounds().top >= 0)
+            assertTrue(attribution.nativeLocalBounds().bottom <= scrollNode().nativeLocalBounds().top)
+            assertTrue(action("Cancel").nativeLocalBounds().top >= scrollNode().nativeLocalBounds().bottom)
+            allowGrant = false
             frame("unverified saved review keeps original attribution and disabled Save") {
                 all().any { hasText(it, principal.packageName) } &&
-                    action("Save permissions").config.contains(SemanticsProperties.Disabled)
+                    !action("Save permissions").isEnabled
             }
             reveal(LocalPackageVerificationIssue.SigningIdentityUnavailable.message)
             assertTrue(visible(LocalPackageVerificationIssue.SigningIdentityUnavailable.message))
             reveal("Connect to other devices")
-            assertTrue(text(principal.packageName).positionInRoot.y + text(principal.packageName).size.height <= scrollNode().boundsInRoot.top)
-            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved.value).policy.connectionRules)
+            assertTrue(text(principal.packageName).nativeLocalBounds().bottom <= scrollNode().nativeLocalBounds().top)
+            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved).policy.connectionRules)
             assertEquals(0, mutations)
             val savedRuleLabel = "Account: Mira\nProtocol: \"chat\""
             reveal(savedRuleLabel)
             val fullRuleLabel = "Account: $peer\nProtocol: \"chat\""
             assertFalse(all().any { hasText(it, fullRuleLabel) })
             reveal("Target details")
-            assertTrue(requireNotNull(action("Target details").config[SemanticsActions.RequestFocus].action).invoke())
-            frame("target Details keyboard focus") { action("Target details").config[SemanticsProperties.Focused] }
-            val dialogDecor = requireNotNull(dialog().window).decorView
-            assertTrue(dialogDecor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)))
-            assertTrue(dialogDecor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER)))
+            focus(action("Target details"))
+            frame("target Details keyboard focus") { action("Target details").hasFocus() }
+            keyboardClick()
             frame("target Details exposes exact identity without changing permission") { all().any { hasText(it, fullRuleLabel) } }
             reveal(fullRuleLabel)
             assertTrue(visible(fullRuleLabel))
-            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved.value).policy.connectionRules)
+            assertEquals(listOf(connection(protocol = "chat")), requireNotNull(saved).policy.connectionRules)
             assertEquals(0, mutations)
             reveal("Hide target details"); click("Hide target details")
             frame("collapsed target identity leaves named summary") { all().none { hasText(it, fullRuleLabel) } }
             click("Target details")
             frame("same review details reopened") { all().any { hasText(it, fullRuleLabel) } }
-            review.value = review.value.copy(expectedRevision = 3)
+            review = review.copy(expectedRevision = 3)
             frame("new original review resets target disclosure") { all().none { hasText(it, fullRuleLabel) } }
             // A missing name remains an explicit exact-target fallback, never a guessed relationship.
             val unnamed = connection(protocol = "chat").copy(target = LocalConnectionTarget("account", publicKey = "9".repeat(64)))
-            requested.value = listOf(unnamed)
+            requested = listOf(unnamed)
             val fallback = "Account: 9999999999...999999\nProtocol: \"chat\""
             frame("unavailable unnamed request stays separate") { all().any { hasText(it, fallback) } }
             reveal(fallback); assertTrue(visible(fallback))
-            requested.value = emptyList()
+            requested = emptyList()
             frame("original named saved rule remains") { all().none { hasText(it, fallback) } }
             reveal(savedRuleLabel)
             // Count the complete draft, including selected atoms outside the first20 choices.
@@ -443,16 +366,16 @@ class LocalIntegrationConnectionsTest {
             val countSummary = "21 outgoing permissions selected"
             val largeOutgoingLabel = "Account: Mira\nRemote service ID: \"service-1\""
             val capabilityExplanation = "If saved, Use connections applies to all 21 selected outgoing permissions."
-            saved.value = largeSaved
-            requested.value = listOf(connection(protocol = "unselected-request"),
+            saved = largeSaved
+            requested = listOf(connection(protocol = "unselected-request"),
                 LocalConnectionRule(target, emptySet(), setOf("service-1"), false, true))
-            allowGrant.value = true
-            review.value = review.value.copy(expectedRevision = 4)
+            allowGrant = true
+            review = review.copy(expectedRevision = 4)
             frame("new original review counts all distinct outgoing selections") {
                 all().any { hasText(it, countSummary) } && all().any { hasText(it, "Show 20 more rules (2 remaining)") }
             }
             assertFalse(all().any { hasText(it, "Account: 8888888888...888888\nRemote service ID: \"retained-unavailable\"") })
-            assertEquals(selectedRules, requireNotNull(saved.value).policy.connectionRules)
+            assertEquals(selectedRules, requireNotNull(saved).policy.connectionRules)
             reveal("Use connections"); click("Use connections")
             frame("capability enables the complete draft selection without selecting requests") {
                 all().any { hasText(it, capabilityExplanation) } && all().any { hasText(it, countSummary) }
@@ -469,14 +392,17 @@ class LocalIntegrationConnectionsTest {
             frame("reselecting restores one outgoing atom while incoming selection remains separate") {
                 all().any { hasText(it, countSummary) }
             }
-            assertEquals(selectedRules, requireNotNull(saved.value).policy.connectionRules)
-            assertEquals(emptySet<LocalIntegrationScope>(), requireNotNull(saved.value).policy.scopes)
+            assertEquals(selectedRules, requireNotNull(saved).policy.connectionRules)
+            assertEquals(emptySet<LocalIntegrationScope>(), requireNotNull(saved).policy.scopes)
             assertEquals(0, mutations)
-            allowGrant.value = false
-            frame("large original selection remains visible in unavailable saved review") {
+            // Removing and reselecting an atom can regroup the draft. Entering removal-only
+            // review must still start from the saved rules until a removal is chosen here.
+            allowGrant = false
+            frame("unverified review keeps the original selection and offers removal only") {
                 all().any { hasText(it, principal.packageName) } && all().any { hasText(it, countSummary) } &&
-                    action("Save permissions").config.contains(SemanticsProperties.Disabled)
+                    !action("Save removals").isEnabled
             }
+            assertTrue(all().none { hasText(it, "Save permissions") })
             reveal("Target details")
             assertTrue(visible("Target details"))
             reveal(largeOutgoingLabel)
@@ -484,44 +410,39 @@ class LocalIntegrationConnectionsTest {
             frame("original app, saved outgoing rule and disabled footer ready for capture") {
                 val attribution = text(principal.packageName)
                 val summary = text(countSummary)
-                val viewport = scrollNode().boundsInRoot
-                val ready = visible(largeOutgoingLabel) && attribution.size.height > 0 && attribution.positionInRoot.y >= 0 &&
-                    attribution.positionInRoot.y + attribution.size.height <= viewport.top &&
-                    summary.size.width > 0 && summary.size.height > 0 && summary.positionInRoot.x >= 0 &&
-                    summary.positionInRoot.x + summary.size.width <= width && summary.positionInRoot.y >= 0 &&
-                    summary.positionInRoot.y + summary.size.height <= viewport.top &&
-                    listOf("Cancel", "Save permissions").all { label ->
-                        val bounds = action(label).boundsInRoot
-                        bounds.width > 0 && bounds.height > 0 && bounds.left >= 0 && bounds.right <= width &&
+                val viewport = scrollNode().nativeLocalBounds()
+                val ready = visible(largeOutgoingLabel) && attribution.height > 0 && attribution.nativeLocalBounds().top >= 0 &&
+                    attribution.nativeLocalBounds().bottom <= viewport.top &&
+                    summary.width > 0 && summary.height > 0 && summary.nativeLocalBounds().left >= 0 &&
+                    summary.nativeLocalBounds().right <= width && summary.nativeLocalBounds().top >= 0 &&
+                    summary.nativeLocalBounds().bottom <= viewport.top &&
+                    listOf("Cancel", "Save removals").all { label ->
+                        val bounds = action(label).nativeLocalBounds()
+                        !bounds.isEmpty && bounds.left >= 0 && bounds.right <= width &&
                             bounds.top >= viewport.bottom && bounds.bottom <= height
-                    } && action("Save permissions").config.contains(SemanticsProperties.Disabled)
+                    } && !action("Save removals").isEnabled
                 if (ready) stableFrames++ else stableFrames = 0
                 stableFrames >= 3
             }
             captureDialog("app-permissions-rules")
             assertEquals(0, mutations)
+            reveal("Remove access")
+            click("Remove access")
+            frame("a deliberate removal enables the reduced draft only") {
+                all().any { hasText(it, "20 outgoing permissions selected") } && action("Save removals").isEnabled
+            }
+            assertEquals(selectedRules, requireNotNull(saved).policy.connectionRules)
+            assertEquals(0, mutations)
             click("Cancel")
-            frame("normal cancellation") { org.robolectric.shadows.ShadowDialog.getShownDialogs().none { it.isShowing } }
+            frame("normal cancellation") { ShadowDialog.getShownDialogs().none { it.isShowing } }
             assertEquals(1, dismissals)
             assertEquals(0, mutations)
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
         } finally {
-            var cleanupFailure: Throwable? = null
-            for (cleanup in listOf<() -> Unit>(
-                { controller.close() }, { host?.disposeComposition() },
-                { org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS) },
-                { org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay) },
-                { org.robolectric.shadows.ShadowChoreographer.setPaused(paused) },
-                { org.robolectric.RuntimeEnvironment.setFontScale(previousScale) },
-            )) {
-                try { cleanup() } catch (failure: Throwable) {
-                    val previous = cleanupFailure
-                    if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
-                }
+            try {
+                editor?.close()
+            } finally {
+                fixture.close()
             }
-            cleanupFailure?.let { failure -> primaryFailure?.addSuppressed(failure) ?: throw failure }
         }
     }
 

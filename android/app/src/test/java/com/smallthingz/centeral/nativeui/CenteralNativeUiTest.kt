@@ -1,0 +1,385 @@
+package com.smallthingz.centeral.nativeui
+
+import android.app.Application
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ScrollView
+import androidx.activity.ComponentActivity
+import androidx.core.graphics.ColorUtils
+import androidx.core.view.WindowCompat
+import java.time.Duration
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Job
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowChoreographer
+import smallthingz.ui.components.NativeStatusBarProtection
+import smallthingz.ui.components.NativeBoundedDialogContentLayout
+import smallthingz.ui.controls.textSurfaceForeground
+import smallthingz.ui.controls.textSurfaceRange
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE, application = Application::class)
+class CenteralNativeUiTest {
+    @Test
+    @Config(qualifiers = "mdpi")
+    fun sharedButtonsHaveFullNativeTargetsAndGrowForWrappedLabels() {
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        try {
+            // Let virtual time advance between reposted indication frames.
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            checkSharedButtonTargets()
+        } finally {
+            try {
+                ShadowChoreographer.setFrameDelay(previousDelay)
+            } finally {
+                ShadowChoreographer.setPaused(previousPause)
+            }
+        }
+    }
+
+    private fun checkSharedButtonTargets() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, dark = false)
+        try {
+            var outlinedClicks = 0
+            val buttons = CenteralButtonTier.entries.map { tier ->
+                ui.button("Send files", tier = tier) {
+                    if (tier == CenteralButtonTier.OUTLINED) outlinedClicks++
+                }
+            }
+            val wrapped = ui.button("Send files to the selected device after reviewing the recipient",
+                tier = CenteralButtonTier.OUTLINED) {}
+            val root = ui.column(*(buttons + wrapped).toTypedArray())
+            val width = ui.dp(136f)
+            val host = FrameLayout(activity).apply {
+                addView(root, FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            activity.setContentView(host)
+            controller.start().resume().visible()
+            awaitAttachment(root, attached = true)
+            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+
+            // The accessibility delegate clips against the entire visible Activity window.
+            val decor = activity.window.decorView
+            val display = activity.resources.displayMetrics
+            decor.measure(View.MeasureSpec.makeMeasureSpec(display.widthPixels, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(display.heightPixels, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, display.widthPixels, display.heightPixels)
+            decor.viewTreeObserver.dispatchOnPreDraw()
+            assertEquals(width, root.width)
+            val minimum = ui.dp(48f)
+            for ((tier, button) in CenteralButtonTier.entries.zip(buttons)) {
+                val hit = Rect().also(button::getHitRect)
+                val node = checkNotNull(button.createAccessibilityNodeInfo()) {
+                    val visible = Rect()
+                    val globallyVisible = button.getGlobalVisibleRect(visible)
+                    "$tier accessibility node missing: shown=${button.isShown}, " +
+                        "windowVisibility=${button.windowVisibility}, hit=$hit, " +
+                        "globallyVisible=$globallyVisible, visibleBounds=$visible"
+                }
+                val accessible = Rect().also(node::getBoundsInScreen)
+                assertTrue("$tier hit bounds $hit", hit.width() >= minimum && hit.height() >= minimum)
+                assertTrue("$tier accessibility bounds $accessible",
+                    accessible.width() >= minimum && accessible.height() >= minimum)
+            }
+
+            val outlined = buttons[CenteralButtonTier.OUTLINED.ordinal]
+            assertTrue(wrapped.label.height > outlined.label.height)
+            assertTrue(wrapped.height > minimum)
+            assertEquals(wrapped.intrinsicHeight(wrapped.width), wrapped.height)
+            val downTime = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val finger = MotionEvent.PointerProperties().apply {
+                    id = 0
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                }
+                val point = MotionEvent.PointerCoords().apply {
+                    x = outlined.left + outlined.width / 2f
+                    y = (outlined.top + ui.dp(44f)).toFloat()
+                    pressure = 1f
+                    size = 1f
+                }
+                val event = MotionEvent.obtain(downTime, downTime, action, 1, arrayOf(finger), arrayOf(point),
+                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                try {
+                    assertTrue(root.dispatchTouchEvent(event))
+                } finally {
+                    event.recycle()
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            assertEquals(1, outlinedClicks)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun lightAndDarkEditorInkContrastWhileRetainingTheSelection() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val ui = CenteralNativeUi(controller.get(), dark = false)
+        try {
+            val changes = mutableListOf<String>()
+            val field = ui.field("Name", "Draft", changes::add)
+            val editor = field.editor
+            assertTrue(changes.isEmpty())
+            editor.setSelection(1, 4)
+            val firstEnvironment = ui.environment
+            val firstResolver = firstEnvironment.sharedFontResolver
+            val draft = editor.text
+            val lightInk = editor.currentTextColor
+            assertTrue(ColorUtils.calculateContrast(lightInk, firstEnvironment.palette.background) >= 4.5)
+
+            ui.setDark(true)
+            ui.bindField(field, "Draft", changes::add)
+
+            assertNotSame(firstEnvironment, ui.environment)
+            assertNotEquals(firstEnvironment.palette.background, ui.environment.palette.background)
+            assertNotEquals(lightInk, editor.currentTextColor)
+            assertTrue(ColorUtils.calculateContrast(editor.currentTextColor, ui.environment.palette.background) >= 4.5)
+            assertSame(firstResolver, ui.environment.sharedFontResolver)
+            assertSame(editor, field.editor)
+            assertSame(draft, editor.text)
+            assertEquals(1, editor.selectionStart)
+            assertEquals(4, editor.selectionEnd)
+            assertEquals("Draft", editor.text.toString())
+            assertTrue(changes.isEmpty())
+
+            editor.text.append(" edit")
+            assertEquals(listOf("Draft edit"), changes)
+            ui.bindField(field, "Server value", changes::add)
+            assertEquals("Server value", editor.text.toString())
+            assertEquals(listOf("Draft edit"), changes)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun retiringARouteRemovesItsFieldListenerAndPaletteObserver() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val ui = CenteralNativeUi(controller.get(), dark = false)
+        try {
+            val changes = mutableListOf<String>()
+            val field = ui.field("Name", "Draft", changes::add)
+            val subtree = ui.column(ui.group(field))
+            var updates = 0
+            val observer = ui.observePalette { updates++ }
+
+            ui.setDark(true)
+            ui.setDark(true)
+            assertEquals(1, updates)
+            observer.close()
+            ui.release(subtree)
+            ui.release(subtree)
+            ui.setDark(false)
+            field.editor.text.append(" retired")
+
+            assertEquals(1, updates)
+            assertTrue(changes.isEmpty())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+        assertTrue(ui.scope.coroutineContext[Job]!!.isCancelled)
+        ui.close()
+    }
+
+    @Test
+    fun navigationIconsFollowPaletteWhileStatusProtectionStaysFixed() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, dark = false)
+        try {
+            val original = ColorDrawable(Color.BLUE)
+            val root = ui.column().apply { foreground = original }
+            activity.setContentView(root)
+            ui.bindWindow(root)
+            val protection = root.foreground as NativeStatusBarProtection
+            val icons = WindowCompat.getInsetsController(activity.window, root)
+            assertFalse(protection.darkIcons)
+            assertFalse(icons.isAppearanceLightStatusBars)
+            assertTrue(icons.isAppearanceLightNavigationBars)
+
+            ui.setDark(true)
+
+            assertSame(protection, root.foreground)
+            assertFalse(icons.isAppearanceLightStatusBars)
+            assertFalse(icons.isAppearanceLightNavigationBars)
+            ui.close()
+            assertSame(original, root.foreground)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun scrollRetainsItsFocusViewportAndReleasesItsThemedIndicator() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val ui = CenteralNativeUi(controller.get(), dark = false)
+        try {
+            val before = View(ui.context).apply { minimumHeight = 600 }
+            val after = View(ui.context).apply { minimumHeight = 500 }
+            val target = ui.button("Focus target") {}
+            val content = ui.column(before, target, after)
+            val scroll = ui.scroll(content, initialScrollPosition = 180)
+            val viewport = scroll.viewport
+            val stockScroll = ScrollView(ui.context)
+            val style = ui.environment.appearance.scrollIndicator
+            val gutter = style.contentGutterPx(viewport.resources.displayMetrics.density)
+            assertEquals(stockScroll.paddingRight + gutter, viewport.paddingRight)
+            assertEquals(View.SCROLLBAR_POSITION_RIGHT, viewport.verticalScrollbarPosition)
+            assertFalse(viewport.isScrollbarFadingEnabled)
+            val thumb = viewport.verticalScrollbarThumbDrawable as InsetDrawable
+            fun thumbColor(): Int = (thumb.drawable as GradientDrawable).color!!.defaultColor
+            fun expectedThumbColor(): Int = ui.environment.palette.let {
+                textSurfaceForeground(textSurfaceRange(it.background), it.pageControls.muted)
+            }
+            val lightThumb = thumbColor()
+            assertEquals(expectedThumbColor(), lightThumb)
+            assertEquals(180, scroll.saveScrollPosition())
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(220, View.MeasureSpec.EXACTLY))
+            scroll.layout(0, 0, 320, 220)
+
+            assertEquals(180, viewport.scrollY)
+            scroll.scrollToPosition(270)
+            ui.setDark(true)
+
+            assertEquals(270, scroll.saveScrollPosition())
+            assertSame(content, viewport.getChildAt(0))
+            assertSame(thumb, viewport.verticalScrollbarThumbDrawable)
+            assertEquals(expectedThumbColor(), thumbColor())
+            assertNotEquals(lightThumb, thumbColor())
+            assertTrue(target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true))
+            assertTrue(target.bottom <= viewport.height + viewport.scrollY)
+
+            ui.release(scroll)
+            ui.setDark(false)
+            assertEquals(stockScroll.paddingRight, viewport.paddingRight)
+            assertEquals(stockScroll.scrollBarStyle, viewport.scrollBarStyle)
+            assertEquals(stockScroll.verticalScrollbarPosition, viewport.verticalScrollbarPosition)
+            assertEquals(stockScroll.isScrollbarFadingEnabled, viewport.isScrollbarFadingEnabled)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun relabelingRetainsTheBodyAndParentTeardownSilentlyRetiresNestedReview() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, dark = false)
+        try {
+            val root = ui.column()
+            activity.setContentView(root)
+            ui.bindWindow(root)
+            val editor = ui.field("Name", "Draft") {}
+            var dismissals = 0
+            val parent = ui.dialog("Details", onDismiss = { dismissals++ }) { body.addView(editor) }
+            awaitAttachment(parent.body, attached = true)
+            parent.setTitle("Updated details")
+            assertSame(editor, parent.body.getChildAt(0))
+            val review = ui.dialog("Review", onDismiss = { dismissals++ }, anchor = parent.body) {
+                body.addView(ui.text("Review the draft"))
+            }
+            awaitAttachment(review.body, attached = true)
+            assertNotSame(parent.body.rootView, review.body.rootView)
+            assertEquals(1, review.body.childCount)
+
+            parent.close()
+            assertEquals(0, parent.body.childCount)
+            assertEquals(0, review.body.childCount)
+            assertEquals(0, dismissals)
+            awaitAttachment(parent.body, attached = false)
+            awaitAttachment(review.body, attached = false)
+            review.close()
+            assertEquals(0, dismissals)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun pinnedHeaderAndFooterStayOutsideTheBodyViewportWhileDismissalIsBlocked() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, dark = false)
+        try {
+            val root = ui.column()
+            activity.setContentView(root)
+            ui.bindWindow(root)
+            var dismissals = 0
+            val sheet = ui.dialog("Review", onDismiss = { dismissals++ }, pinHeader = true) {
+                header.addView(ui.text("App attribution"))
+                header.addView(ui.text("2 outgoing items"))
+                body.addView(View(ui.context).apply { minimumHeight = 1_000 })
+                actions.addView(ui.button("Continue") {})
+            }
+            val layout = sheet.header.parent as NativeBoundedDialogContentLayout
+            val bodyViewport = sheet.body.parent as ScrollView
+            val footerViewport = sheet.actions.parent as ScrollView
+            assertSame(layout, bodyViewport.parent)
+            assertSame(layout, footerViewport.parent)
+            layout.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(300, View.MeasureSpec.AT_MOST))
+            layout.layout(0, 0, layout.measuredWidth, layout.measuredHeight)
+            assertTrue(sheet.header.height > 0)
+            assertTrue(bodyViewport.height > 0)
+            assertTrue(footerViewport.height > 0)
+            assertTrue(sheet.header.bottom <= bodyViewport.top)
+            assertEquals(bodyViewport.bottom, footerViewport.top)
+            val headerTop = sheet.header.top
+            val footerTop = footerViewport.top
+            bodyViewport.scrollTo(0, 100)
+
+            sheet.setDismissalAllowed(false)
+            sheet.requestDismiss()
+            sheet.setTitle("Review updated")
+            ui.setDark(true)
+
+            assertEquals(100, bodyViewport.scrollY)
+            assertEquals(headerTop, sheet.header.top)
+            assertEquals(footerTop, footerViewport.top)
+            assertEquals(2, sheet.header.childCount)
+            assertEquals(0, dismissals)
+            sheet.close()
+            assertEquals(0, sheet.header.childCount)
+            assertEquals(0, dismissals)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    private fun awaitAttachment(view: View, attached: Boolean) {
+        val mainLooper = shadowOf(Looper.getMainLooper())
+        repeat(60) {
+            if (view.isAttachedToWindow == attached) return
+            mainLooper.idleFor(16, TimeUnit.MILLISECONDS)
+        }
+        assertEquals("Dialog body window attachment", attached, view.isAttachedToWindow)
+    }
+}

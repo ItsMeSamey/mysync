@@ -4,33 +4,28 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.inputmethod.BaseInputConnection
 import android.view.View
 import android.view.ViewGroup
+import android.graphics.Rect
+import android.graphics.RectF
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ScrollView
+import android.widget.TextView
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeToggleRow
+import smallthingz.ui.text.Paragraph
+import smallthingz.ui.text.view.ParagraphView
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.snapshots.Snapshot
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.InputModeManager
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
-import com.smallthingz.centeral.CenteralTheme
 import com.smallthingz.centeral.ThemeMode
 import com.smallthingz.centeral.livefolder.*
 import com.smallthingz.centeral.transfer.FilesTabInputEpoch
-import com.smallthingz.centeral.transfer.LocalFilesTabInputEpoch
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -48,7 +43,6 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowWindowManagerGlobal
-import org.robolectric.util.ReflectionHelpers
 
 /** Unmounted view with explicitly synthetic owner snapshots; no native IPC, SAF, worker or device. */
 @RunWith(RobolectricTestRunner::class)
@@ -56,6 +50,32 @@ import org.robolectric.util.ReflectionHelpers
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SharedFoldersLayoutTest {
+    private fun descendants(root: View): List<View> = buildList {
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE) return
+            add(view)
+            if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
+        }
+        visit(root)
+    }
+
+    private val View.boundsInRoot: RectF get() {
+        val xy = IntArray(2)
+        getLocationOnScreen(xy)
+        return RectF(xy[0].toFloat(), xy[1].toFloat(), (xy[0] + width).toFloat(), (xy[1] + height).toFloat())
+    }
+
+    private val View.touchBoundsInRoot: RectF get() {
+        val bounds = Rect()
+        requireNotNull(createAccessibilityNodeInfo()).getBoundsInScreen(bounds)
+        return RectF(bounds)
+    }
+
+    private val ScrollView.maximumScroll: Float get() =
+        (getChildAt(0).height - height + paddingTop + paddingBottom).coerceAtLeast(0).toFloat()
+
+    private fun paragraph(view: View): Paragraph = requireNotNull((view as ParagraphView).currentParagraph)
+
     @Test @Config(qualifiers = "w960dp-h720dp-land-mdpi")
     fun overviewAndExplicitActionsRemainBoundAtWideSize() = exercise(960, 720, 1f, ThemeMode.Light)
 
@@ -98,7 +118,7 @@ class SharedFoldersLayoutTest {
         val policyChoices = policyEditorChoices(policy, policyAccounts, policyGroups, policyEdits)
         assertEquals(policy.json().toString(), editedFolderPolicy(policy, policyChoices).json().toString())
         val access = SharedFoldersPage.Access(own, 4, policyChoices, null, false, true, false, false)
-        val current = mutableStateOf(SharedFoldersSnapshot(context, owner, overview, SharedFoldersAvailability.Ready, SharedFoldersCapability.entries.toSet()))
+        var current = SharedFoldersSnapshot(context, owner, overview, SharedFoldersAvailability.Ready, SharedFoldersCapability.entries.toSet())
         val actions = mutableListOf<SharedFoldersIntent>()
         val epoch = FilesTabInputEpoch()
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
@@ -107,26 +127,25 @@ class SharedFoldersLayoutTest {
         val previousPause = ShadowChoreographer.isPaused()
         val previousDelay = ShadowChoreographer.getFrameDelay()
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
-        var compose: ComposeView? = null
-        var observedFont = 0f
+        var ui: CenteralNativeUi? = null
+        lateinit var workspace: SharedFoldersWorkspaceView
+        lateinit var dispatch: (SharedFoldersIntent) -> Unit
         var layoutWidth = width
         var layoutHeight = height
-        fun roots(view: View): List<ViewRootForTest> = buildList {
-            fun visit(v: View) {
-                if (v is ViewRootForTest) add(v)
-                if (v is ViewGroup) repeat(v.childCount) { visit(v.getChildAt(it)) }
-            }
-            visit(view)
+        fun nodes() = descendants(workspace)
+        fun has(node: View, text: String) = when (node) {
+            is ParagraphView -> node.getText() == text
+            is android.widget.EditText -> node.text.toString() == text || node.createAccessibilityNodeInfo()?.hintText?.toString() == text
+            is TextView -> node.text.toString() == text
+            else -> false
         }
-        fun nodes(): List<SemanticsNode> = buildList {
-            fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-            roots(controller.get().window.decorView).forEach { visit(it.semanticsOwner.rootSemanticsNode) }
-        }
-        fun has(node: SemanticsNode, text: String) = node.config.contains(SemanticsProperties.Text) && node.config[SemanticsProperties.Text].any { it.text == text }
-        fun action(text: String) = nodes().single { has(it, text) && it.config.contains(SemanticsActions.OnClick) }
         fun text(value: String) = nodes().first { has(it, value) }
-        fun tagged(id: String) = nodes().single { it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == id }
-        fun focused(id: String) = tagged(id).let { it.config.contains(SemanticsProperties.Focused) && it.config[SemanticsProperties.Focused] }
+        fun action(label: String): View = nodes().single { view ->
+            (view is NativeMaterialButtonView || view is NativeToggleRow) && descendants(view).any { has(it, label) }
+        }
+        fun tagged(id: String) = nodes().single { it.tag == id }
+        fun focused(id: String) = tagged(id).isFocused
+        fun viewport() = nodes().filterIsInstance<ScrollView>().single()
         // Failure-only evidence for the original Review-to-confirmation focus transition.
         val confirmationFocusTrace = ArrayDeque<String>()
         var confirmationInput: Any? = null
@@ -134,21 +153,15 @@ class SharedFoldersLayoutTest {
             if (label != "review" && label != "confirmation safely restores Cancel") return
             val facts = runCatching {
                 val all = nodes()
-                val rootViews = roots(controller.get().window.decorView)
-                val focusedTags = all.filter { it.config.contains(SemanticsProperties.Focused) && it.config[SemanticsProperties.Focused] }
-                    .map { node -> if (node.config.contains(SemanticsProperties.TestTag)) node.config[SemanticsProperties.TestTag]
-                        else "untagged" }.sorted()
-                val cancel = all.singleOrNull { it.config.contains(SemanticsProperties.TestTag) &&
-                    it.config[SemanticsProperties.TestTag] == "shared:cancel-draft" }
-                val mode = rootViews.singleOrNull()?.let {
-                    ReflectionHelpers.callInstanceMethod<InputModeManager>(it, "getInputModeManager").inputMode.toString()
-                }
+                val focusedTags = all.filter { it.isFocused }.map { it.tag ?: "untagged" }
+                val cancel = all.singleOrNull { it.tag == "shared:cancel-draft" }
+                val mode = if (workspace.isInTouchMode) "touch" else "keyboard"
                 "label=$label window=${controller.get().window.decorView.hasWindowFocus()} mode=$mode " +
                     "epochUnchanged=${confirmationInput != null && epoch.current === confirmationInput} " +
-                    "snapshotStage=${(current.value.page as? SharedFoldersPage.Review)?.stage} " +
+                    "snapshotStage=${(current.page as? SharedFoldersPage.Review)?.stage} " +
                     "confirmationVisible=${all.any { has(it, "Review folder sharing") }} focused=$focusedTags " +
-                    "cancelPresent=${cancel != null} cancelDisabled=${cancel?.config?.contains(SemanticsProperties.Disabled)} " +
-                    "cancelRequestFocus=${cancel?.config?.contains(SemanticsActions.RequestFocus)}"
+                    "cancelPresent=${cancel != null} cancelDisabled=${cancel?.isEnabled == false} " +
+                    "cancelRequestFocus=${cancel?.isFocusable}"
             }.getOrElse { "label=$label observation=${it.javaClass.simpleName}: ${it.message}" }
             if (confirmationFocusTrace.lastOrNull() != facts) {
                 if (confirmationFocusTrace.size == 12) confirmationFocusTrace.removeFirst()
@@ -159,12 +172,11 @@ class SharedFoldersLayoutTest {
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             var failure: Throwable? = null
             do {
-                Snapshot.sendApplyNotifications()
+                workspace.bind(current, dispatch)
                 shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
                 val decor = controller.get().window.decorView
                 decor.measure(View.MeasureSpec.makeMeasureSpec(layoutWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(layoutHeight, View.MeasureSpec.EXACTLY))
                 decor.layout(0, 0, layoutWidth, layoutHeight)
-                roots(decor).forEach { it.measureAndLayoutForTest() }
                 recordConfirmationFocus(label)
                 val result = runCatching(ready); result.exceptionOrNull()?.let { failure = it }
                 if (result.getOrDefault(false)) return
@@ -177,25 +189,22 @@ class SharedFoldersLayoutTest {
         }
         fun reveal(label: String) {
             repeat(8) {
-                val scroll = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
+                val scroll = viewport()
                 val node = text(label); val bounds = scroll.boundsInRoot
-                if (node.positionInRoot.y >= bounds.top && node.positionInRoot.y + node.size.height <= bounds.bottom) return
-                val delta = node.positionInRoot.y - bounds.center.y
-                val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                val target = (range.value() + delta).coerceIn(0f, range.maxValue())
-                assertTrue(checkNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                frame("reveal $label") { kotlin.math.abs(nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
-                    .config[SemanticsProperties.VerticalScrollAxisRange].value() - target) <= 1f }
+                if (node.boundsInRoot.top >= bounds.top && node.boundsInRoot.top + node.height <= bounds.bottom) return
+                val delta = node.boundsInRoot.top - bounds.centerY()
+                val target = (scroll.scrollY + kotlin.math.round(delta)).coerceIn(0f, scroll.maximumScroll)
+                scroll.scrollBy(0, kotlin.math.round(delta).toInt())
+                frame("reveal $label") { kotlin.math.abs(viewport().scrollY.toFloat() - target) <= 1f }
             }
             fail("Could not reveal $label")
         }
         fun bounds(label: String) {
-            val node = action(label); val root = roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.boundsInRoot
+            val node = action(label); val root = workspace.boundsInRoot
             assertTrue("Full action $label", node.touchBoundsInRoot.left >= root.left && node.touchBoundsInRoot.top >= root.top &&
                 node.touchBoundsInRoot.right <= root.right && node.touchBoundsInRoot.bottom <= root.bottom)
-            val layouts = mutableListOf<TextLayoutResult>()
-            assertTrue(checkNotNull(text(label).config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-            val layout = layouts.single(); assertEquals(scale, layout.layoutInput.density.fontScale, 0f)
+            assertTrue("Full rendered action $label is inside the window", root.contains(node.boundsInRoot))
+            val layout = paragraph(text(label)); assertEquals(scale, layout.paragraphIntrinsics.density.fontScale, 0f)
             assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1))
             repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
         }
@@ -208,29 +217,27 @@ class SharedFoldersLayoutTest {
             val denied = text("Off denies all folder reads.")
             val audience = text(audienceLabel)
             val combined = text(combinedLabel)
-            assertTrue("Folder scope precedes its ceiling", folder.positionInRoot.y + folder.size.height <= ceiling.positionInRoot.y)
-            assertTrue("Master-Off consequence stays beside the ceiling", ceiling.positionInRoot.y + ceiling.size.height <= denied.positionInRoot.y)
-            assertTrue("Audience scope follows the folder limit", denied.positionInRoot.y + denied.size.height <= audience.positionInRoot.y)
-            assertTrue("Combined-rule lead belongs to the audience", audience.positionInRoot.y + audience.size.height <= combined.positionInRoot.y)
+            assertTrue("Folder scope precedes its ceiling", folder.boundsInRoot.top + folder.height <= ceiling.boundsInRoot.top)
+            assertTrue("Master-Off consequence stays beside the ceiling", ceiling.boundsInRoot.top + ceiling.height <= denied.boundsInRoot.top)
+            assertTrue("Audience scope follows the folder limit", denied.boundsInRoot.top + denied.height <= audience.boundsInRoot.top)
+            assertTrue("Combined-rule lead belongs to the audience", audience.boundsInRoot.top + audience.height <= combined.boundsInRoot.top)
             policyChoices.filter { it.accountId != POLICY_READ_CEILING }.forEach { choice ->
                 assertTrue("Named rule follows the audience lead: ${choice.accountId}",
-                    combined.positionInRoot.y + combined.size.height <= tagged("shared:policy-account:${choice.accountId}").positionInRoot.y)
+                    combined.boundsInRoot.top + combined.height <= tagged("shared:policy-account:${choice.accountId}").boundsInRoot.top)
             }
             for (label in listOf(folderLabel, audienceLabel)) {
                 reveal(label)
                 val heading = text(label)
-                assertTrue("Scope title is an accessible heading: $label", heading.config.contains(SemanticsProperties.Heading))
+                assertTrue("Scope title is an accessible heading: $label", heading.createAccessibilityNodeInfo().isHeading)
                 assertEquals("The ordinary semantics tree exposes one named scope heading: $label", 1,
-                    nodes().count { has(it, label) && it.config.contains(SemanticsProperties.Heading) })
-                val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-                assertTrue("Complete scope heading is reachable: $label", heading.size.width > 0 && heading.size.height > 0 &&
-                    heading.positionInRoot.x >= viewport.left && heading.positionInRoot.y >= viewport.top &&
-                    heading.positionInRoot.x + heading.size.width <= viewport.right &&
-                    heading.positionInRoot.y + heading.size.height <= viewport.bottom)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(checkNotNull(heading.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals(scale, layout.layoutInput.density.fontScale, 0f)
+                    nodes().count { has(it, label) && it.createAccessibilityNodeInfo().let { info -> info.isHeading && info.isImportantForAccessibility } })
+                val viewport = viewport().boundsInRoot
+                assertTrue("Complete scope heading is reachable: $label", heading.width > 0 && heading.height > 0 &&
+                    heading.boundsInRoot.left >= viewport.left && heading.boundsInRoot.top >= viewport.top &&
+                    heading.boundsInRoot.left + heading.width <= viewport.right &&
+                    heading.boundsInRoot.top + heading.height <= viewport.bottom)
+                val layout = paragraph(heading)
+                assertEquals(scale, layout.paragraphIntrinsics.density.fontScale, 0f)
                 assertTrue("Scope heading has rendered lines", layout.lineCount > 0)
                 assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1))
                 repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
@@ -239,19 +246,17 @@ class SharedFoldersLayoutTest {
         fun applyNoticeBounds(ceilingVisible: Boolean = false) {
             val label = "Applying access changes ends current folder transfers. Copies already saved remain on their devices."
             val notice = nodes().single { has(it, label) }
-            val root = roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.boundsInRoot
-            val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-            val left = notice.positionInRoot.x
-            val top = notice.positionInRoot.y
-            val right = left + notice.size.width
-            val bottom = top + notice.size.height
-            assertTrue("Full Apply consequence is inside the actual window", notice.size.width > 0 && notice.size.height > 0 &&
+            val root = workspace.boundsInRoot
+            val viewport = viewport().boundsInRoot
+            val left = notice.boundsInRoot.left
+            val top = notice.boundsInRoot.top
+            val right = left + notice.width
+            val bottom = top + notice.height
+            assertTrue("Full Apply consequence is inside the actual window", notice.width > 0 && notice.height > 0 &&
                 left >= root.left && top >= root.top && right <= root.right && bottom <= root.bottom)
             assertTrue("Apply consequence is outside the scrolling audience", top >= viewport.bottom)
-            val layouts = mutableListOf<TextLayoutResult>()
-            assertTrue(checkNotNull(notice.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-            val layout = layouts.single()
-            assertEquals(scale, layout.layoutInput.density.fontScale, 0f)
+            val layout = paragraph(notice)
+            assertEquals(scale, layout.paragraphIntrinsics.density.fontScale, 0f)
             assertTrue("Apply consequence has rendered lines", layout.lineCount > 0)
             assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1))
             repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
@@ -263,50 +268,62 @@ class SharedFoldersLayoutTest {
             if (ceilingVisible) {
                 val ceiling = tagged("shared:policy-account:$POLICY_READ_CEILING")
                 assertTrue("The remaining body still shows the complete revealed read ceiling",
-                    ceiling.positionInRoot.x >= viewport.left && ceiling.positionInRoot.y >= viewport.top &&
-                        ceiling.positionInRoot.x + ceiling.size.width <= viewport.right &&
-                        ceiling.positionInRoot.y + ceiling.size.height <= viewport.bottom)
+                    ceiling.boundsInRoot.left >= viewport.left && ceiling.boundsInRoot.top >= viewport.top &&
+                        ceiling.boundsInRoot.left + ceiling.width <= viewport.right &&
+                        ceiling.boundsInRoot.top + ceiling.height <= viewport.bottom)
             }
         }
-        fun click(label: String) { assertTrue(checkNotNull(action(label).config[SemanticsActions.OnClick].action).invoke()) }
-        fun entryGeometry(name: String, inline: Boolean): TextLayoutResult {
-            val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
+        fun click(label: String) { assertTrue(action(label).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)) }
+        fun enter(label: String) {
+            val control = action(label)
+            if (!control.isFocused) assertTrue(control.requestFocus())
+            val decor = controller.get().window.decorView
+            for (phase in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                assertTrue(epoch.dispatchKey { decor.dispatchKeyEvent(android.view.KeyEvent(phase, android.view.KeyEvent.KEYCODE_ENTER)) })
+            }
+        }
+        fun entryGeometry(name: String, inline: Boolean): Paragraph {
+            val scroll = viewport()
+            val viewport = scroll.boundsInRoot
+            val content = scroll.getChildAt(0).boundsInRoot
+            val indicator = requireNotNull(ui).environment.appearance.scrollIndicator
+            assertEquals(indicator.contentGutterPx(scroll.resources.displayMetrics.density), scroll.paddingRight)
+            assertEquals("Measured content ends at the native indicator gutter",
+                viewport.right - scroll.paddingRight, content.right, 0f)
             val title = text(name)
             val size = text("512 bytes")
             val control = tagged("shared:item:file-1")
             listOf(title, size, control).forEach { node ->
                 assertTrue("Complete entry summary/action remains visible",
-                    node.positionInRoot.x >= viewport.left && node.positionInRoot.x + node.size.width <= viewport.right &&
-                        node.positionInRoot.y >= viewport.top && node.positionInRoot.y + node.size.height <= viewport.bottom)
+                    node.boundsInRoot.left >= content.left && node.boundsInRoot.left + node.width <= content.right &&
+                        node.boundsInRoot.top >= viewport.top && node.boundsInRoot.top + node.height <= viewport.bottom)
             }
-            assertTrue("Entry action retains its minimum touch target", control.touchBoundsInRoot.width >= 48f && control.touchBoundsInRoot.height >= 48f)
+            assertTrue("Entry action retains its minimum touch target", control.touchBoundsInRoot.width() >= 48f && control.touchBoundsInRoot.height() >= 48f)
             if (inline) {
                 assertTrue("Wide entry action follows its summary without overlap",
-                    control.positionInRoot.x >= maxOf(title.positionInRoot.x + title.size.width, size.positionInRoot.x + size.size.width) + 11f)
-                val actionCenter = control.positionInRoot.y + control.size.height / 2f
+                    control.boundsInRoot.left >= maxOf(title.boundsInRoot.left + title.width, size.boundsInRoot.left + size.width) + 11f)
+                val actionCenter = control.boundsInRoot.top + control.height / 2f
                 assertTrue("Wide entry action shares the summary's vertical band",
-                    actionCenter >= title.positionInRoot.y && actionCenter <= size.positionInRoot.y + size.size.height)
-                assertEquals("Wide entry action aligns to the padded card end", viewport.right - 12f,
-                    control.positionInRoot.x + control.size.width, 1f)
+                    actionCenter >= title.boundsInRoot.top && actionCenter <= size.boundsInRoot.top + size.height)
+                assertEquals("Wide entry action aligns to the padded card end", content.right - 12f,
+                    control.boundsInRoot.left + control.width, 1f)
             } else {
-                assertTrue("Compact and enlarged text keep the stacked action", control.positionInRoot.y >= size.positionInRoot.y + size.size.height + 5f)
-                assertEquals(title.positionInRoot.x, control.positionInRoot.x, 1f)
+                assertTrue("Compact and enlarged text keep the stacked action", control.boundsInRoot.top >= size.boundsInRoot.top + size.height + 5f)
+                assertEquals(title.boundsInRoot.left, control.boundsInRoot.left, 1f)
             }
-            val layouts = mutableListOf<TextLayoutResult>()
-            assertTrue(checkNotNull(title.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-            val layout = layouts.single()
+            val layout = paragraph(title)
             assertEquals(name.length, layout.getLineEnd(layout.lineCount - 1))
             repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
-            assertEquals(listOf("$name; item file-1"), control.config[SemanticsProperties.ContentDescription])
+            assertEquals("$name; item file-1", control.createAccessibilityNodeInfo().contentDescription.toString())
             bounds("Save copy...")
             println("SHARED_ENTRY_GEOMETRY width=$layoutWidth height=$layoutHeight font=$scale inline=$inline " +
-                "title=${title.positionInRoot}/${title.size} action=${control.positionInRoot}/${control.size}")
+                "title=${title.boundsInRoot} action=${control.boundsInRoot}")
             return layout
         }
         fun capture(stage: String, ready: () -> Boolean) {
             var prior: IntArray? = null; var stable = 0
             frame("draw $stage") {
-                if (!ready() || observedFont != scale) { stable = 0; false } else {
+                if (!ready() || workspace.resources.configuration.fontScale != scale) { stable = 0; false } else {
                     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     val pixels = IntArray(width * height)
                     try { controller.get().window.decorView.draw(Canvas(bitmap)); bitmap.getPixels(pixels, 0, width, 0, 0, width, height) }
@@ -329,48 +346,43 @@ class SharedFoldersLayoutTest {
             RuntimeEnvironment.setFontScale(scale)
             ShadowChoreographer.setPaused(true); ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
-            compose = ComposeView(controller.get()).apply { setContent {
-                CompositionLocalProvider(LocalDensity provides Density(1f, scale), LocalFilesTabInputEpoch provides epoch) {
-                    CenteralTheme(theme) {
-                        SideEffect { observedFont = scale }
-                        Surface(Modifier.fillMaxSize()) {
-                            SharedFoldersScreen(current.value, onIntent = { intent ->
-                                assertTrue(current.value.accepts(intent)); actions += intent
-                                current.value = current.value.copy(page = when (intent) {
-                                    is SharedFoldersIntent.SelectFolder -> recipientStep
-                                    is SharedFoldersIntent.SelectRecipient -> (current.value.page as SharedFoldersPage.Review).copy(selectedGroupId = intent.groupId)
-                                    is SharedFoldersIntent.ReviewRecipients -> review
-                                    is SharedFoldersIntent.CancelDraft, is SharedFoldersIntent.Start, is SharedFoldersIntent.Back -> overview
-                                    is SharedFoldersIntent.Browse -> browse
-                                    is SharedFoldersIntent.CheckFileAdditions -> upload
-                                    is SharedFoldersIntent.DismissUpload -> overview
-                                    is SharedFoldersIntent.ChooseUploadSource -> upload.copy(work = uploadConfirmation)
-                                    is SharedFoldersIntent.ConfirmUpload -> upload.copy(work = uploadConfirmation.copy(
-                                        state = SharedUploadState.Uploading, canConfirm = false, busy = true, recipientAcceptedBytes = 512))
-                                    is SharedFoldersIntent.CancelUpload -> (current.value.page as SharedFoldersPage.Upload).let {
-                                        it.copy(work = it.work.copy(state = SharedUploadState.Closing))
-                                    }
-                                    is SharedFoldersIntent.ManageAccess -> access
-                                    is SharedFoldersIntent.PreviewPolicy -> (current.value.page as SharedFoldersPage.Access).copy(preview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeApply), canApply = true)
-                                    is SharedFoldersIntent.SelectPolicyRead -> (current.value.page as SharedFoldersPage.Access).let { page ->
-                                        policyEdits[intent.accountId] = intent.read
-                                        page.copy(choices = policyEditorChoices(policy, policyAccounts, policyGroups, policyEdits), canApply = false)
-                                    }
-                                    is SharedFoldersIntent.ApplyPolicy -> (current.value.page as SharedFoldersPage.Access).copy(canApply = false)
-                                    is SharedFoldersIntent.ClosePolicy -> overview
-                                    else -> current.value.page
-                                })
-                            }, modifier = Modifier.padding(12.dp))
-                        }
+            val native = CenteralNativeUi(controller.get(), theme == ThemeMode.Dark)
+            dispatch = { intent ->
+                assertTrue(current.accepts(intent)); actions += intent
+                current = current.copy(page = when (intent) {
+                    is SharedFoldersIntent.SelectFolder -> recipientStep
+                    is SharedFoldersIntent.SelectRecipient -> (current.page as SharedFoldersPage.Review).copy(selectedGroupId = intent.groupId)
+                    is SharedFoldersIntent.ReviewRecipients -> review
+                    is SharedFoldersIntent.CancelDraft, is SharedFoldersIntent.Start, is SharedFoldersIntent.Back -> overview
+                    is SharedFoldersIntent.Browse -> browse
+                    is SharedFoldersIntent.CheckFileAdditions -> upload
+                    is SharedFoldersIntent.DismissUpload -> overview
+                    is SharedFoldersIntent.ChooseUploadSource -> upload.copy(work = uploadConfirmation)
+                    is SharedFoldersIntent.ConfirmUpload -> upload.copy(work = uploadConfirmation.copy(
+                        state = SharedUploadState.Uploading, canConfirm = false, busy = true, recipientAcceptedBytes = 512))
+                    is SharedFoldersIntent.CancelUpload -> (current.page as SharedFoldersPage.Upload).let {
+                        it.copy(work = it.work.copy(state = SharedUploadState.Closing))
                     }
-                }
-            } }
-            controller.get().setContentView(compose)
+                    is SharedFoldersIntent.ManageAccess -> access
+                    is SharedFoldersIntent.PreviewPolicy -> (current.page as SharedFoldersPage.Access).copy(preview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeApply), canApply = true)
+                    is SharedFoldersIntent.SelectPolicyRead -> (current.page as SharedFoldersPage.Access).let { page ->
+                        policyEdits[intent.accountId] = intent.read
+                        page.copy(choices = policyEditorChoices(policy, policyAccounts, policyGroups, policyEdits), canApply = false)
+                    }
+                    is SharedFoldersIntent.ApplyPolicy -> (current.page as SharedFoldersPage.Access).copy(canApply = false)
+                    is SharedFoldersIntent.ClosePolicy -> overview
+                    else -> current.page
+                })
+            }
+            workspace = SharedFoldersWorkspaceView(native, current, epoch, dispatch)
+            ui = native
+            workspace.setPadding(12, 12, 12, 12)
+            controller.get().setContentView(workspace)
+            native.bindWindow(workspace)
             frame("overview") { nodes().any { has(it, "Photos") } && nodes().any { has(it, "Reference documents") } }
             controller.windowFocusChanged(true)
-            val manager = ReflectionHelpers.callInstanceMethod<InputModeManager>(roots(controller.get().window.decorView).single(), "getInputModeManager")
-            assertTrue(manager.requestInputMode(InputMode.Keyboard))
-            frame("owned window keyboard admission") { controller.get().window.decorView.hasWindowFocus() && manager.inputMode == InputMode.Keyboard }
+            instrumentation.setInTouchMode(false)
+            frame("owned window keyboard admission") { workspace.hasWindowFocus() && !workspace.isInTouchMode }
             reveal("Stop sharing"); bounds("Stop sharing")
             capture("own", { nodes().any { has(it, "Sharing") } })
             reveal("Browse"); bounds("Browse")
@@ -381,220 +393,237 @@ class SharedFoldersLayoutTest {
             if (width >= 960 && scale == 1f) {
                 val priorActions = actions.toList()
                 val originalControl = tagged("shared:item:file-1")
-                assertTrue(checkNotNull(originalControl.config[SemanticsActions.RequestFocus].action).invoke())
+                assertTrue(originalControl.requestFocus())
                 frame("entry action focused before resize") { focused("shared:item:file-1") }
                 layoutWidth = 520; layoutHeight = 480
                 frame("same focused entry at compact width") {
-                    roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.size.width == 520 &&
-                        focused("shared:item:file-1") && tagged("shared:item:file-1").id == originalControl.id
+                    workspace.width == 520 &&
+                        focused("shared:item:file-1") && tagged("shared:item:file-1") === originalControl
                 }
                 entryGeometry("Project notes.txt", inline = false)
                 layoutWidth = width; layoutHeight = height
                 frame("same focused entry after wide return") {
-                    roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.size.width == width &&
-                        focused("shared:item:file-1") && tagged("shared:item:file-1").id == originalControl.id
+                    workspace.width == width &&
+                        focused("shared:item:file-1") && tagged("shared:item:file-1") === originalControl
                 }
                 entryGeometry("Project notes.txt", inline = true)
                 val longName = "Quarterly planning notes and reviewed decisions for the shared project archive ".repeat(3) + "final.txt"
-                current.value = current.value.copy(page = browse.copy(entries = SharedFolderListing.Ready(
+                current = current.copy(page = browse.copy(entries = SharedFolderListing.Ready(
                     listOf(SharedFolderEntry("file-1", longName, false, 512)))))
                 frame("long entry preserves focused action") {
-                    nodes().any { has(it, longName) } && focused("shared:item:file-1") && tagged("shared:item:file-1").id == originalControl.id
+                    nodes().any { has(it, longName) } && focused("shared:item:file-1") && tagged("shared:item:file-1") === originalControl
                 }
                 assertTrue("Long entry name wraps instead of clipping", entryGeometry(longName, inline = true).lineCount > 1)
-                current.value = current.value.copy(page = browse)
+                current = current.copy(page = browse)
                 frame("ordinary entry restored without replacing focus") {
-                    nodes().any { has(it, "Project notes.txt") } && focused("shared:item:file-1") && tagged("shared:item:file-1").id == originalControl.id
+                    nodes().any { has(it, "Project notes.txt") } && focused("shared:item:file-1") && tagged("shared:item:file-1") === originalControl
                 }
                 assertEquals(priorActions, actions)
-                assertEquals(context, current.value.context)
+                assertEquals(context, current.context)
                 entryGeometry("Project notes.txt", inline = true)
             }
             capture("browse", { nodes().any { has(it, "512 bytes") } })
             click("Save copy...")
             assertEquals(SharedFoldersIntent.ChooseCopyDestination(context, export, "root", "file-1"), actions.last())
             assertEquals(1, actions.filterIsInstance<SharedFoldersIntent.ChooseCopyDestination>().size)
-            assertNull((current.value.page as SharedFoldersPage.Browse).copy)
-            assertTrue(checkNotNull(action("Back to shared folders").config[SemanticsActions.RequestFocus].action).invoke())
+            assertNull((current.page as SharedFoldersPage.Browse).copy)
+            assertTrue(action("Back to shared folders").requestFocus())
             frame("back focused") { focused("shared:back") }
-            epoch.dispatchKey { click("Back to shared folders"); true }
-            frame("original Browse focus restored") { current.value.page is SharedFoldersPage.Overview && focused(sharedFolderControlId("browse", export)) }
+            enter("Back to shared folders")
+            frame("original Browse focus restored") { current.page is SharedFoldersPage.Overview && focused(sharedFolderControlId("browse", export)) }
             reveal("Share folder..."); click("Share folder...")
             frame("recipient choice") { nodes().any { has(it, "Choose who can read this folder") } }
             bounds("Cancel"); bounds("Review access")
             reveal("Family"); click("Family")
-            frame("exact group selected") { (current.value.page as SharedFoldersPage.Review).selectedGroupId == "family-group" }
-            assertTrue(checkNotNull(action("Review access").config[SemanticsActions.RequestFocus].action).invoke())
+            frame("exact group selected") { (current.page as SharedFoldersPage.Review).selectedGroupId == "family-group" }
+            assertTrue(action("Review access").requestFocus())
             frame("Review focused") { focused("shared:review") }
-            epoch.dispatchKey { click("Review access"); true }
+            enter("Review access")
             confirmationInput = epoch.current
             frame("review") { nodes().any { has(it, "Review folder sharing") } }
             frame("confirmation safely restores Cancel") { focused("shared:cancel-draft") }
             bounds("Cancel"); bounds("Start sharing")
-            val reviewViewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
+            val reviewViewport = viewport().boundsInRoot
             val accessHeading = text("Shared with")
             val readOnlyWarning = text("This share cannot accept edits.")
-            assertTrue("Read-only scope precedes the audience", readOnlyWarning.positionInRoot.y + readOnlyWarning.size.height <= accessHeading.positionInRoot.y)
+            assertTrue("Read-only scope precedes the audience", readOnlyWarning.boundsInRoot.top + readOnlyWarning.height <= accessHeading.boundsInRoot.top)
             listOf(text("Read-only"), readOnlyWarning, accessHeading, text("Your linked devices"), text("Home laptop"), text("Family member")).forEach { node ->
                 assertTrue("Read-only scope and named device/group member are visible before any review scroll",
-                    node.positionInRoot.x >= reviewViewport.left && node.positionInRoot.x + node.size.width <= reviewViewport.right &&
-                        node.positionInRoot.y >= reviewViewport.top && node.positionInRoot.y + node.size.height <= reviewViewport.bottom)
+                    node.boundsInRoot.left >= reviewViewport.left && node.boundsInRoot.left + node.width <= reviewViewport.right &&
+                        node.boundsInRoot.top >= reviewViewport.top && node.boundsInRoot.top + node.height <= reviewViewport.bottom)
             }
             val accessEnd = text("Start uses this review. If access changes, review the folder again; it will not silently add recipients.")
             val deviceIdentity = text("From this device: ${owner.deviceId}")
             val accountIdentity = text("Account: ${owner.accountId}")
             assertTrue("The complete access review precedes technical identity",
-                accessEnd.positionInRoot.y + accessEnd.size.height <= deviceIdentity.positionInRoot.y)
-            assertTrue("Both full identities remain in order", deviceIdentity.positionInRoot.y + deviceIdentity.size.height <= accountIdentity.positionInRoot.y)
+                accessEnd.boundsInRoot.top + accessEnd.height <= deviceIdentity.boundsInRoot.top)
+            assertTrue("Both full identities remain in order", deviceIdentity.boundsInRoot.top + deviceIdentity.height <= accountIdentity.boundsInRoot.top)
             listOf("From this device: ${owner.deviceId}", "Account: ${owner.accountId}").forEach { label ->
                 val node = text(label)
                 assertTrue("Full identity wraps within the review content",
-                    node.positionInRoot.x >= reviewViewport.left && node.positionInRoot.x + node.size.width <= reviewViewport.right)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(checkNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
+                    node.boundsInRoot.left >= reviewViewport.left && node.boundsInRoot.left + node.width <= reviewViewport.right)
+                val layout = paragraph(node)
                 assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1))
                 repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
             }
-            current.value = current.value.copy(page = review.copy(policyPreview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeStart)))
+            current = current.copy(page = review.copy(policyPreview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeStart)))
             frame("typed effective access before Start") { nodes().any { has(it, "Access after Start") } }
             bounds("Cancel");bounds("Start sharing")
-            assertTrue(text("Access after Start").positionInRoot.y < tagged("shared:local-folder-details").positionInRoot.y)
+            assertTrue(text("Access after Start").boundsInRoot.top < tagged("shared:local-folder-details").boundsInRoot.top)
             capture("review", { nodes().any { has(it, "Effective access: No access") } })
-            assertTrue(checkNotNull(action("Cancel").config[SemanticsActions.RequestFocus].action).invoke())
+            assertTrue(action("Cancel").requestFocus())
             frame("Cancel focused") { focused("shared:cancel-draft") }
-            epoch.dispatchKey { click("Cancel"); true }
-            frame("original Share focus restored") { current.value.page is SharedFoldersPage.Overview && focused("shared:select") }
-            click("Share folder..."); frame("review again") { (current.value.page as? SharedFoldersPage.Review)?.canReview == true }
-            assertTrue(checkNotNull(action("Review access").config[SemanticsActions.RequestFocus].action).invoke())
+            enter("Cancel")
+            frame("original Share focus restored") { current.page is SharedFoldersPage.Overview && focused("shared:select") }
+            click("Share folder..."); frame("review again") { (current.page as? SharedFoldersPage.Review)?.canReview == true }
+            assertTrue(action("Review access").requestFocus())
             frame("Review focused again") { focused("shared:review") }
-            epoch.dispatchKey { click("Review access"); true }
+            enter("Review access")
             // A distinct user key chooses Details before the pending restoration can run.
             // This must cancel the old Review intention, even though owner and draft are unchanged.
             epoch.dispatchKey {
-                assertTrue(checkNotNull(tagged("shared:local-folder-details").config[SemanticsActions.RequestFocus].action).invoke())
+                assertTrue(tagged("shared:local-folder-details").requestFocus())
                 true
             }
             var stableLaterFocusFrames = 0
             frame("later user focus remains on Details") {
-                val unchanged = current.value.page as? SharedFoldersPage.Review
+                val unchanged = current.page as? SharedFoldersPage.Review
                 val retainedChoice = unchanged?.draftId == review.draftId && unchanged.stage == SharedFolderReviewStage.Confirmation &&
                     unchanged.canStart && focused("shared:local-folder-details")
                 // Pump two more frames after the first ready observation so the pending one-frame effect can run.
                 stableLaterFocusFrames = if (retainedChoice) stableLaterFocusFrames + 1 else 0
                 stableLaterFocusFrames >= 3
             }
-            click("Start sharing"); frame("explicit Start intent") { current.value.page is SharedFoldersPage.Overview }
+            click("Start sharing"); frame("explicit Start intent") { current.page is SharedFoldersPage.Overview }
             assertEquals(SharedFoldersIntent.Start(context, "draft-original"), actions.last())
             reveal("Manage access");click("Manage access")
-            frame("owned policy editor") { current.value.page is SharedFoldersPage.Access }
+            frame("owned policy editor") { current.page is SharedFoldersPage.Access }
             bounds("Cancel");bounds("Preview access")
             bounds("Allow reading this folder")
             val ceiling = tagged("shared:policy-account:$POLICY_READ_CEILING")
-            assertEquals(androidx.compose.ui.semantics.Role.Checkbox, ceiling.config[SemanticsProperties.Role])
-            assertEquals(androidx.compose.ui.state.ToggleableState.On, ceiling.config[SemanticsProperties.ToggleableState])
-            assertTrue(checkNotNull(ceiling.config[SemanticsActions.RequestFocus].action).invoke())
+            assertEquals(android.widget.CheckBox::class.java.name, ceiling.createAccessibilityNodeInfo().className)
+            assertTrue(ceiling.createAccessibilityNodeInfo().isCheckable)
+            assertTrue(ceiling.createAccessibilityNodeInfo().isChecked)
+            assertTrue(ceiling.requestFocus())
             frame("read ceiling keyboard focus") { focused("shared:policy-account:$POLICY_READ_CEILING") }
             val ownedDecor = controller.get().window.decorView
             assertTrue(epoch.dispatchKey { ownedDecor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)) })
             assertTrue(epoch.dispatchKey { ownedDecor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER)) })
-            frame("read ceiling explicitly off") { tagged("shared:policy-account:$POLICY_READ_CEILING").config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.Off }
+            frame("read ceiling explicitly off") { tagged("shared:policy-account:$POLICY_READ_CEILING").createAccessibilityNodeInfo().isChecked == false }
             assertEquals(SharedFoldersIntent.SelectPolicyRead(context, own.export, 4, POLICY_READ_CEILING, false), actions.last())
-            epoch.dispatchKey { click("Allow reading this folder");true }
-            frame("read ceiling explicitly restored") { tagged("shared:policy-account:$POLICY_READ_CEILING").config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.On }
+            enter("Allow reading this folder")
+            frame("read ceiling explicitly restored") { tagged("shared:policy-account:$POLICY_READ_CEILING").createAccessibilityNodeInfo().isChecked == true }
             policyScopeBounds()
             reveal("Group: Family")
-            assertEquals(androidx.compose.ui.semantics.Role.Checkbox, tagged("shared:policy-account:group:family-group").config[SemanticsProperties.Role])
+            assertEquals(android.widget.CheckBox::class.java.name, tagged("shared:policy-account:group:family-group").createAccessibilityNodeInfo().className)
             click("Group: Family")
-            frame("group choice explicitly off") { tagged("shared:policy-account:group:family-group").config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.Off }
+            frame("group choice explicitly off") { tagged("shared:policy-account:group:family-group").createAccessibilityNodeInfo().isChecked == false }
             assertEquals(SharedFoldersIntent.SelectPolicyRead(context, own.export, 4, "group:family-group", false), actions.last())
             click("Group: Family")
-            frame("group choice restored") { tagged("shared:policy-account:group:family-group").config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.On }
+            frame("group choice restored") { tagged("shared:policy-account:group:family-group").createAccessibilityNodeInfo().isChecked == true }
             val unrelatedEdit = editedFolderPolicy(policy, policyEditorChoices(policy, policyAccounts, policyGroups,
                 mapOf("e".repeat(64) to true)))
             assertTrue(unrelatedEdit.grants.single { it.principal == FolderPolicyPrincipal.Group("family-group") }.rights.write)
             assertTrue(unrelatedEdit.grants.single { it.principal == FolderPolicyPrincipal.Account("f".repeat(64)) }.rights.write)
             assertTrue(policyChoices.single { it.accountId == "f".repeat(64) }.unavailable)
-            assertTrue(checkNotNull(action("Preview access").config[SemanticsActions.RequestFocus].action).invoke())
+            assertTrue(action("Preview access").requestFocus())
             frame("Preview focused") { focused("shared:policy-preview") }
-            epoch.dispatchKey { click("Preview access");true }
-            frame("policy preview restores Cancel") { focused("shared:policy-close") && (current.value.page as SharedFoldersPage.Access).canApply }
+            enter("Preview access")
+            frame("policy preview restores Cancel") { focused("shared:policy-close") && (current.page as SharedFoldersPage.Access).canApply }
             bounds("Cancel");bounds("Apply access")
             assertEquals(0, actions.filterIsInstance<SharedFoldersIntent.ApplyPolicy>().size)
             assertTrue(nodes().any { has(it, "Applying access changes ends current folder transfers. Copies already saved remain on their devices.") })
             applyNoticeBounds()
             // Keep the first real production-derived choice and fixed decisions visible in this existing frame.
             reveal("Allow reading this folder")
-            bounds("Allow reading this folder");bounds("Cancel");bounds("Apply access")
-            applyNoticeBounds(ceilingVisible = true)
             val firstAudienceChoice = policyChoices.first { it.accountId != POLICY_READ_CEILING }
             val firstAudienceRow = tagged("shared:policy-account:${firstAudienceChoice.accountId}")
-            val audienceViewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-            assertTrue("The complete first named choice shares the existing ceiling capture viewport",
-                firstAudienceRow.size.width > 0 && firstAudienceRow.size.height > 0 &&
-                    firstAudienceRow.positionInRoot.x >= audienceViewport.left &&
-                    firstAudienceRow.positionInRoot.y >= audienceViewport.top &&
-                    firstAudienceRow.positionInRoot.x + firstAudienceRow.size.width <= audienceViewport.right &&
-                    firstAudienceRow.positionInRoot.y + firstAudienceRow.size.height <= audienceViewport.bottom)
+            // Reveal the pair in the same capture. An already-visible ceiling alone does not
+            // determine where native ScrollView left the rest of the audience after preview.
+            val audienceScroll = viewport()
+            val bottomOverflow = firstAudienceRow.boundsInRoot.bottom - audienceScroll.boundsInRoot.bottom
+            if (bottomOverflow > 0) audienceScroll.scrollBy(0, kotlin.math.ceil(bottomOverflow).toInt())
+            bounds("Allow reading this folder");bounds("Cancel");bounds("Apply access")
+            applyNoticeBounds(ceilingVisible = true)
+            val audienceViewport = viewport().boundsInRoot
+            assertTrue("The complete first named choice shares the existing ceiling capture viewport: " +
+                "row=${firstAudienceRow.boundsInRoot}, viewport=$audienceViewport",
+                firstAudienceRow.width > 0 && firstAudienceRow.height > 0 &&
+                    firstAudienceRow.boundsInRoot.left >= audienceViewport.left &&
+                    firstAudienceRow.boundsInRoot.top >= audienceViewport.top &&
+                    firstAudienceRow.boundsInRoot.left + firstAudienceRow.width <= audienceViewport.right &&
+                    firstAudienceRow.boundsInRoot.top + firstAudienceRow.height <= audienceViewport.bottom)
             val firstAudienceLabel = checkNotNull(firstAudienceChoice.name)
-            val firstAudienceLayouts = mutableListOf<TextLayoutResult>()
-            assertTrue(checkNotNull(text(firstAudienceLabel).config[SemanticsActions.GetTextLayoutResult].action).invoke(firstAudienceLayouts))
-            val firstAudienceLayout = firstAudienceLayouts.single()
-            assertEquals(scale, firstAudienceLayout.layoutInput.density.fontScale, 0f)
+            val firstAudienceLayout = paragraph(text(firstAudienceLabel))
+            assertEquals(scale, firstAudienceLayout.paragraphIntrinsics.density.fontScale, 0f)
             assertTrue("First named choice has rendered lines", firstAudienceLayout.lineCount > 0)
             assertEquals(firstAudienceLabel.length, firstAudienceLayout.getLineEnd(firstAudienceLayout.lineCount - 1))
             repeat(firstAudienceLayout.lineCount) { assertFalse(firstAudienceLayout.isLineEllipsized(it)) }
             capture("access", { nodes().any { has(it, "Access after Apply") } })
             val oldApply = SharedFoldersIntent.ApplyPolicy(context, own.export, 4)
-            current.value = current.value.copy(page = (current.value.page as SharedFoldersPage.Access).copy(current = false,
+            current = current.copy(page = (current.page as SharedFoldersPage.Access).copy(current = false,
                 preview = policyPreview.copy(current = false)))
-            frame("stale preview cannot Apply") { action("Apply access").config.contains(SemanticsProperties.Disabled) }
-            assertFalse(current.value.accepts(oldApply));assertTrue(current.value.accepts(SharedFoldersIntent.ClosePolicy(context, own.export)))
-            current.value = current.value.copy(page = access.copy(preview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeApply), canApply = true))
-            frame("exact preview restored by fixture") { !action("Apply access").config.contains(SemanticsProperties.Disabled) }
+            frame("stale preview cannot Apply") { !action("Apply access").isEnabled }
+            assertFalse(current.accepts(oldApply));assertTrue(current.accepts(SharedFoldersIntent.ClosePolicy(context, own.export)))
+            current = current.copy(page = access.copy(preview = policyPreview.copy(kind = SharedFolderPolicyPreviewKind.BeforeApply), canApply = true))
+            frame("exact preview restored by fixture") { action("Apply access").isEnabled }
             click("Apply access")
             assertEquals(oldApply, actions.last())
-            epoch.dispatchKey { click("Cancel");true }
-            frame("Manage access focus restored") { current.value.page is SharedFoldersPage.Overview && focused(sharedFolderControlId("manage", own.export)) }
+            enter("Cancel")
+            frame("Manage access focus restored") { current.page is SharedFoldersPage.Overview && focused(sharedFolderControlId("manage", own.export)) }
             reveal("Stop sharing"); click("Stop sharing")
             assertEquals(SharedFoldersIntent.Stop(context, own.export), actions.last())
             val copying = SharedFolderCopy("copy-original", "file-1", "Project notes.txt", "Chosen downloads destination",
                 SharedCopyState.Copying, copiedBytes = 128, totalBytes = 512)
-            current.value = current.value.copy(page = browse.copy(copy = copying, entries = SharedFolderListing.Ready(
+            current = current.copy(page = browse.copy(copy = copying, entries = SharedFolderListing.Ready(
                 (1..30).map { SharedFolderEntry("long-file-$it", "Directory document $it.txt", false, 512) })))
             frame("active copy strip") { nodes().any { has(it, "Copying: 128 of 512 bytes") } }
             reveal("Directory document 30.txt")
             bounds("Cancel copy")
             val progress = text("Copying: 128 of 512 bytes")
-            assertTrue(progress.positionInRoot.y >= 0 && progress.positionInRoot.y + progress.size.height <= height)
-            capture("copy", { nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
-                .config[SemanticsProperties.VerticalScrollAxisRange].value() > 0 &&
-                !action("Cancel copy").config.contains(SemanticsProperties.Disabled) })
+            assertTrue(progress.boundsInRoot.top >= 0 && progress.boundsInRoot.top + progress.height <= height)
+            capture("copy", { viewport().scrollY.toFloat() > 0 &&
+                action("Cancel copy").isEnabled })
             click("Cancel copy")
             assertEquals(SharedFoldersIntent.CancelCopy(context, export, "copy-original"), actions.last())
             val cleanup = SharedFolderCopy("copy-original", "file-1", "Project notes.txt", "Chosen downloads destination", SharedCopyState.ProviderPending)
-            current.value = current.value.copy(page = browse.copy(copy = cleanup))
+            current = current.copy(page = browse.copy(copy = cleanup))
             frame("copy settlement pending") { nodes().any { has(it, "Closing the connection...") } }
             assertTrue(nodes().none { has(it, "Saved") || has(it, "Done") })
-            assertTrue(action("Back to shared folders").config.contains(SemanticsProperties.Disabled))
-            assertTrue(action("Refresh folder").config.contains(SemanticsProperties.Disabled))
+            assertTrue(!action("Back to shared folders").isEnabled)
+            assertTrue(!action("Refresh folder").isEnabled)
             capture("cleanup", { nodes().any { has(it, "Destination: Chosen downloads destination") } &&
                 nodes().any { has(it, "Closing the connection...") } })
-            current.value = current.value.copy(page = browse.copy(entries = SharedFolderListing.Failed(SharedFolderFailure.PermissionLost)))
+            current = current.copy(page = browse.copy(entries = SharedFolderListing.Failed(SharedFolderFailure.PermissionLost)))
             frame("permission failure distinct from empty") { nodes().any { has(it, SharedFolderFailure.PermissionLost.message) } }
             assertTrue(nodes().none { has(it, "This folder is empty.") })
-            assertTrue(action("Refresh folder").config.contains(SemanticsProperties.Disabled))
+            assertTrue(!action("Refresh folder").isEnabled)
             reveal(SharedFolderFailure.PermissionLost.message)
             capture("error", { nodes().any { has(it, SharedFolderFailure.PermissionLost.message) } })
             val stale = SharedFoldersIntent.ChooseCopyDestination(context, export, "root", "file-1")
-            current.value = current.value.copy(currentOwner = owner.copy(accountGeneration = owner.accountGeneration + 1))
-            assertFalse(current.value.accepts(stale))
+            current = current.copy(currentOwner = owner.copy(accountGeneration = owner.accountGeneration + 1))
+            assertFalse(current.accepts(stale))
             assertEquals(1, actions.filterIsInstance<SharedFoldersIntent.Start>().size)
             assertEquals(1, actions.filterIsInstance<SharedFoldersIntent.Stop>().size)
-            current.value = current.value.copy(currentOwner = owner, page = overview)
+            current = current.copy(currentOwner = owner, page = overview)
             frame("explicit additions discovery available") { nodes().any { has(it, "Check file additions") } }
             fun pressUploadKey(code: Int) {
                 val decor = controller.get().window.decorView
+                if (code == KeyEvent.KEYCODE_TAB) {
+                    // Let the window traverse focus after the focused child declines Tab.
+                    val input = BaseInputConnection(decor, false)
+                    val downTime = SystemClock.uptimeMillis()
+                    fun send(action: Int) = epoch.dispatchKey {
+                        input.sendKeyEvent(KeyEvent(downTime, SystemClock.uptimeMillis(), action, code,
+                            0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+                    }
+                    try {
+                        send(KeyEvent.ACTION_DOWN)
+                    } finally {
+                        send(KeyEvent.ACTION_UP)
+                    }
+                    return
+                }
                 assertTrue(epoch.dispatchKey { decor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code)) })
                 epoch.dispatchKey { decor.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code)) }
             }
@@ -609,21 +638,19 @@ class SharedFoldersLayoutTest {
             fun uploadLimitBounds() {
                 val label = "Maximum file size: 64.0 MiB"
                 val node = tagged("shared:upload-limit")
-                val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-                assertTrue(node.size.width > 0 && node.size.height > 0 &&
-                    node.positionInRoot.x >= viewport.left && node.positionInRoot.x + node.size.width <= viewport.right &&
-                    node.positionInRoot.y >= viewport.top && node.positionInRoot.y + node.size.height <= viewport.bottom)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(checkNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals(label, layout.layoutInput.text.text)
-                assertEquals(scale, layout.layoutInput.density.fontScale, 0f)
+                val viewport = viewport().boundsInRoot
+                assertTrue(node.width > 0 && node.height > 0 &&
+                    node.boundsInRoot.left >= viewport.left && node.boundsInRoot.left + node.width <= viewport.right &&
+                    node.boundsInRoot.top >= viewport.top && node.boundsInRoot.top + node.height <= viewport.bottom)
+                val layout = paragraph(node)
+                assertEquals(label, layout.paragraphIntrinsics.text)
+                assertEquals(scale, layout.paragraphIntrinsics.density.fontScale, 0f)
                 assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1))
                 repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
             }
             reveal("Check file additions")
             val checkAdditionsId = sharedFolderControlId("check-additions", export)
-            assertTrue(checkNotNull(tagged(checkAdditionsId).config[SemanticsActions.RequestFocus].action).invoke())
+            assertTrue(tagged(checkAdditionsId).requestFocus())
             frame("original Check file additions keyboard focus") { focused(checkAdditionsId) }
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
             frame("separate additions entry restores safe Cancel") { nodes().any { has(it, "Add files") } && focused("shared:upload-cancel") }
@@ -634,11 +661,38 @@ class SharedFoldersLayoutTest {
             tabToUploadControl("shared:upload-name")
             reveal("New filename")
             val nameField = tagged("shared:upload-name")
-            val sourceFormViewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-            assertTrue(nameField.positionInRoot.y >= sourceFormViewport.top && nameField.positionInRoot.y + nameField.size.height <= sourceFormViewport.bottom)
-            assertTrue(checkNotNull(nameField.config[SemanticsActions.SetText].action).invoke(
-                androidx.compose.ui.text.AnnotatedString("New project notes.txt")))
-            frame("new filename enables source choice") { !action("Choose file...").config.contains(SemanticsProperties.Disabled) }
+            val sourceFormViewport = viewport().boundsInRoot
+            assertTrue(nameField.boundsInRoot.top >= sourceFormViewport.top && nameField.boundsInRoot.top + nameField.height <= sourceFormViewport.bottom)
+            fun editName(value: String) = nameField.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) })
+            assertTrue(editName("invalid/name"))
+            frame("invalid filename explains disabled source choice") {
+                !action("Choose file...").isEnabled && nodes().any {
+                    has(it, "Use a single filename without path separators or reserved characters.")
+                }
+            }
+            assertTrue(editName("New project notes.txt"))
+            frame("new filename enables source choice") { action("Choose file...").isEnabled }
+            val input = nameField as android.widget.EditText
+            input.setSelection(4, 11)
+            val nextRevision = current.copy(context = context.copy(revision = context.revision + 1))
+            workspace.bind(nextRevision, dispatch)
+            assertSame(input, tagged("shared:upload-name"))
+            assertEquals(4, input.selectionStart)
+            assertEquals(11, input.selectionEnd)
+            val beforeRestore = actions.toList()
+            val saved = workspace.save()
+            val recreated = SharedFoldersWorkspaceView(native, nextRevision, epoch, dispatch, saved)
+            try {
+                val restored = descendants(recreated).single { it.tag == "shared:upload-name" } as android.widget.EditText
+                assertEquals("New project notes.txt", restored.text.toString())
+                assertEquals(4, restored.selectionStart)
+                assertEquals(11, restored.selectionEnd)
+            } finally {
+                recreated.close()
+            }
+            workspace.bind(current, dispatch)
+            assertEquals(beforeRestore, actions)
             bounds("Choose file..."); bounds("Cancel")
             tabToUploadControl("shared:upload-choose")
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
@@ -649,16 +703,14 @@ class SharedFoldersLayoutTest {
             fun uploadNoticeBounds() {
                 bounds("Cancel"); bounds("Add file")
                 val notice = tagged("shared:upload-no-overwrite")
-                val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
-                val root = roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.boundsInRoot
-                val left = notice.positionInRoot.x; val top = notice.positionInRoot.y
-                val right = left + notice.size.width; val bottom = top + notice.size.height
-                assertTrue(notice.size.width > 0 && notice.size.height > 0)
+                val viewport = viewport().boundsInRoot
+                val root = workspace.boundsInRoot
+                val left = notice.boundsInRoot.left; val top = notice.boundsInRoot.top
+                val right = left + notice.width; val bottom = top + notice.height
+                assertTrue(notice.width > 0 && notice.height > 0)
                 assertTrue(top >= viewport.bottom && bottom <= root.bottom && left >= root.left && right <= root.right)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(checkNotNull(notice.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals(scale, layout.layoutInput.density.fontScale, 0f)
+                val layout = paragraph(notice)
+                assertEquals(scale, layout.paragraphIntrinsics.density.fontScale, 0f)
                 assertTrue(layout.lineCount > 0)
                 assertEquals(noOverwrite.length, layout.getLineEnd(layout.lineCount - 1))
                 repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
@@ -667,39 +719,38 @@ class SharedFoldersLayoutTest {
             }
             val checksum = "SHA-256: ${"1".repeat(64)}"
             fun uploadHashAbsent() = nodes().none {
-                has(it, checksum) || (it.config.contains(SemanticsProperties.TestTag) &&
-                    it.config[SemanticsProperties.TestTag] == "shared:upload-sha256")
+                has(it, checksum) || (it.tag == "shared:upload-sha256")
             }
-            fun uploadBodyBounds(node: SemanticsNode) {
-                val viewport = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }.boundsInRoot
+            fun uploadBodyBounds(node: View) {
+                val viewport = viewport().boundsInRoot
                 assertTrue("Full upload content is inside the actual scrolling viewport",
-                    node.size.width > 0 && node.size.height > 0 &&
-                        node.positionInRoot.x >= viewport.left && node.positionInRoot.x + node.size.width <= viewport.right &&
-                        node.positionInRoot.y >= viewport.top && node.positionInRoot.y + node.size.height <= viewport.bottom)
+                    node.width > 0 && node.height > 0 &&
+                        node.boundsInRoot.left >= viewport.left && node.boundsInRoot.left + node.width <= viewport.right &&
+                        node.boundsInRoot.top >= viewport.top && node.boundsInRoot.top + node.height <= viewport.bottom)
             }
             fun groupedUploadConfirmation() {
                 if (width < 960 || scale != 1f) return
-                val scroll = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
+                val scroll = viewport()
                 val viewport = scroll.boundsInRoot
                 val last = tagged("shared:upload-details")
                 val notice = tagged("shared:upload-no-overwrite")
-                val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                assertEquals("Short wide confirmation needs no scrolling", 0f, range.maxValue(), 0f)
-                assertEquals(0f, range.value(), 0f)
+                val range = scroll
+                assertEquals("Short wide confirmation needs no scrolling", 0f, range.maximumScroll, 0f)
+                assertEquals(0f, range.scrollY.toFloat(), 0f)
                 assertTrue("Wide confirmation body ends at its last control, without a filled empty middle",
-                    kotlin.math.abs(viewport.bottom - (last.positionInRoot.y + last.size.height)) <= 1f)
+                    kotlin.math.abs(viewport.bottom - (last.boundsInRoot.top + last.height)) <= 1f)
                 assertTrue("The fixed consequence follows the short confirmation body",
-                    notice.positionInRoot.y >= viewport.bottom && notice.positionInRoot.y - viewport.bottom <= 1f)
+                    notice.boundsInRoot.top >= viewport.bottom && notice.boundsInRoot.top - viewport.bottom <= 1f)
                 uploadNoticeBounds()
             }
             assertTrue(uploadHashAbsent())
-            val beforeUploadDetails = current.value
+            val beforeUploadDetails = current
             val beforeUploadDetailsActions = actions.toList()
             tabToUploadControl("shared:upload-details")
             reveal("Details"); bounds("Details")
             uploadBodyBounds(tagged("shared:upload-details"))
             assertTrue(focused("shared:upload-details"))
-            val uploadDetailsNodeId = tagged("shared:upload-details").id
+            val originalUploadDetails = tagged("shared:upload-details")
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
             frame("exact upload target identity is inspectable") {
                 nodes().any { has(it, "Export: ${export.exportId} (revision ${export.exportRevision})") } &&
@@ -709,19 +760,17 @@ class SharedFoldersLayoutTest {
             val digest = tagged("shared:upload-sha256")
             assertTrue(has(digest, checksum))
             uploadBodyBounds(digest)
-            val digestLayouts = mutableListOf<TextLayoutResult>()
-            assertTrue(checkNotNull(digest.config[SemanticsActions.GetTextLayoutResult].action).invoke(digestLayouts))
-            val digestLayout = digestLayouts.single()
-            assertEquals(scale, digestLayout.layoutInput.density.fontScale, 0f)
+            val digestLayout = paragraph(digest)
+            assertEquals(scale, digestLayout.paragraphIntrinsics.density.fontScale, 0f)
             assertTrue(digestLayout.lineCount > 0)
             assertEquals(checksum.length, digestLayout.getLineEnd(digestLayout.lineCount - 1))
             repeat(digestLayout.lineCount) { assertFalse(digestLayout.isLineEllipsized(it)) }
-            assertEquals(beforeUploadDetails, current.value)
+            assertEquals(beforeUploadDetails, current)
             assertEquals(beforeUploadDetailsActions, actions)
             // A focused disclosure can have scrolled away while inspecting its expanded content.
             reveal("Hide details"); bounds("Hide details")
             uploadBodyBounds(tagged("shared:upload-details"))
-            assertEquals(uploadDetailsNodeId, tagged("shared:upload-details").id)
+            assertEquals(originalUploadDetails, tagged("shared:upload-details"))
             assertTrue(focused("shared:upload-details"))
             if (width >= 960 && scale == 1f) {
                 // Change only the actual owned layout constraints: no refocus, reveal,
@@ -729,9 +778,9 @@ class SharedFoldersLayoutTest {
                 for ((nextWidth, nextHeight) in listOf(520 to 480, 960 to 480, width to height)) {
                     layoutWidth = nextWidth; layoutHeight = nextHeight
                     frame("same expanded upload Details through ${nextWidth}x$nextHeight") {
-                        val root = roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode
-                        root.size.width == nextWidth && root.size.height == nextHeight &&
-                            focused("shared:upload-details") && tagged("shared:upload-details").id == uploadDetailsNodeId
+                        val root = workspace
+                        root.width == nextWidth && root.height == nextHeight &&
+                            focused("shared:upload-details") && tagged("shared:upload-details") === originalUploadDetails
                     }
                     assertTrue(nodes().any { has(it, checksum) })
                     assertTrue(nodes().any { has(it, "Account: ${export.accountId}") })
@@ -739,11 +788,10 @@ class SharedFoldersLayoutTest {
                     uploadBodyBounds(tagged("shared:upload-details")); bounds("Hide details")
                     uploadNoticeBounds()
                     if (nextHeight == 480) {
-                        val range = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
-                            .config[SemanticsProperties.VerticalScrollAxisRange]
-                        assertTrue("Full expanded identities retain real scrolling at constrained height", range.maxValue() > 0f)
+                        val range = viewport()
+                        assertTrue("Full expanded identities retain real scrolling at constrained height", range.maximumScroll > 0f)
                     }
-                    assertEquals(beforeUploadDetails, current.value)
+                    assertEquals(beforeUploadDetails, current)
                     assertEquals(beforeUploadDetailsActions, actions)
                 }
             }
@@ -751,11 +799,11 @@ class SharedFoldersLayoutTest {
             frame("upload identity and digest disclosure closed with original focus") {
                 uploadHashAbsent() && nodes().none {
                     has(it, "Application: ${export.appId}") || has(it, "Export: ${export.exportId} (revision ${export.exportRevision})")
-                } && focused("shared:upload-details") && tagged("shared:upload-details").id == uploadDetailsNodeId
+                } && focused("shared:upload-details") && tagged("shared:upload-details") === originalUploadDetails
             }
             reveal("Details"); bounds("Details")
             uploadBodyBounds(tagged("shared:upload-details"))
-            assertEquals(beforeUploadDetails, current.value)
+            assertEquals(beforeUploadDetails, current)
             assertEquals(beforeUploadDetailsActions, actions)
             tabToUploadControl("shared:upload-confirm")
             listOf("Destination: Reference documents", "Maximum file size: 64.0 MiB", "New file: New project notes.txt", "Selected file size: 512 bytes")
@@ -765,7 +813,7 @@ class SharedFoldersLayoutTest {
             groupedUploadConfirmation()
             capture("upload-review", { uploadHashAbsent() && focused("shared:upload-confirm") })
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
-            current.value = current.value.copy(availability = SharedFoldersAvailability.Unavailable, capabilities = emptySet())
+            current = current.copy(availability = SharedFoldersAvailability.Unavailable, capabilities = emptySet())
             frame("sending hands focus to safe original Cancel") { nodes().any { has(it, "Sending the new file...") } && focused("shared:upload-cancel") }
             assertEquals(SharedFoldersIntent.ConfirmUpload(context, export, "upload-original", 3, "source-original"), actions.last())
             assertEquals(1, actions.filterIsInstance<SharedFoldersIntent.ConfirmUpload>().size)
@@ -775,13 +823,13 @@ class SharedFoldersLayoutTest {
             capture("upload-sending", { nodes().any { has(it, "Recipient has accepted 512 bytes. Waiting for the final result.") } })
             // The same component fixture can present another confirmation to exercise suppression;
             // this does not replay a backend mutation or claim another native upload.
-            current.value = current.value.copy(page = upload.copy(work = uploadConfirmation),
+            current = current.copy(page = upload.copy(work = uploadConfirmation),
                 availability = SharedFoldersAvailability.Ready, capabilities = SharedFoldersCapability.entries.toSet())
             frame("fixture confirmation for later input suppression") { nodes().any { has(it, "Review new file") } }
             tabToUploadControl("shared:upload-confirm")
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
             epoch.dispatchKey {
-                assertTrue(checkNotNull(tagged("shared:upload-details").config[SemanticsActions.RequestFocus].action).invoke())
+                assertTrue(tagged("shared:upload-details").requestFocus())
                 true
             }
             var laterUploadFocusFrames = 0
@@ -798,23 +846,24 @@ class SharedFoldersLayoutTest {
                 restoredWindowFrames = if (focused("shared:upload-details")) restoredWindowFrames + 1 else 0
                 restoredWindowFrames >= 3
             }
-            current.value = current.value.copy(currentOwner = null, availability = SharedFoldersAvailability.Unavailable, capabilities = emptySet())
-            frame("original upload cancellation survives account withdrawal") { !action("Cancel").config.contains(SemanticsProperties.Disabled) }
+            current = current.copy(currentOwner = null, availability = SharedFoldersAvailability.Unavailable, capabilities = emptySet())
+            frame("original upload cancellation survives account withdrawal") { action("Cancel").isEnabled }
             tabToUploadControl("shared:upload-cancel")
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
             assertEquals(SharedFoldersIntent.CancelUpload(context, export, "upload-original"), actions.last())
-            current.value = current.value.copy(currentOwner = owner, availability = SharedFoldersAvailability.Ready,
+            current = current.copy(currentOwner = owner, availability = SharedFoldersAvailability.Ready,
                 capabilities = SharedFoldersCapability.entries.toSet(), page = upload.copy(work = uploadConfirmation.copy(
                     state = SharedUploadState.Ended, canConfirm = false, cleanupSettled = true, canDismiss = true)))
             frame("fixture original cleanup settled") { nodes().any { has(it, "Back to shared folders") } }
             tabToUploadControl("shared:upload-dismiss")
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
-            frame("original Check file additions focus restored") { current.value.page is SharedFoldersPage.Overview && focused(checkAdditionsId) }
+            frame("original Check file additions focus restored") { current.page is SharedFoldersPage.Overview && focused(checkAdditionsId) }
             assertEquals(SharedFoldersIntent.DismissUpload(context, export, "upload-original"), actions.last())
             assertNull(shadowOf(controller.get()).peekNextStartedActivity())
             assertNull(shadowOf(controller.get()).lastRequestedPermission)
         } finally {
-            compose?.disposeComposition()
+            if (ui != null) workspace.close()
+            ui?.close()
             controller.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
             RuntimeEnvironment.setFontScale(previousScale)

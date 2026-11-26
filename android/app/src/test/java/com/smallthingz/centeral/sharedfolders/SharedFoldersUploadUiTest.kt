@@ -61,7 +61,7 @@ class SharedFoldersUploadUiTest {
         assertFalse(withdrawn.accepts(SharedFoldersIntent.DismissUpload(shown.context, row.export, owner.nonce)))
         val dispatched = mutableListOf<SharedFoldersIntent>()
         val binding = object : SharedFoldersHostBinding {
-            override val state = androidx.compose.runtime.mutableStateOf(SharedFoldersHostState(withdrawn, retainedWork = true))
+            override val state = SharedFoldersMutableState(SharedFoldersHostState(withdrawn, retainedWork = true))
             override fun dispatch(intent: SharedFoldersIntent) { dispatched += intent }
         }
         val cleanupRoute = checkNotNull(sharedFoldersRoute(null, binding))

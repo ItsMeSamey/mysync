@@ -1,23 +1,18 @@
 package com.smallthingz.centeral
 
 import android.app.Application
+import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.Recomposer
-import androidx.compose.runtime.snapshots.Snapshot
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.lifecycle.ViewModelStore
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.network.*
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
@@ -34,8 +29,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.text.view.ParagraphView
 
-/** Production failure reporter, retained owner completion and actual Compose controls.
+/** Production failure reporter, retained owner completion and native controls.
  * The pipe substitutes only descriptor ownership: no VpnService, consent, Provider or routes start.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -85,8 +83,8 @@ class VpnFailurePresentationTest {
         }
         f.assertAction("Stop"); f.assertAction("Retry connection")
         f.capture("retained-interface")
-        assertTrue(f.action("Choose device").config.contains(SemanticsProperties.Disabled))
-        assertTrue(f.action("Review connection").config.contains(SemanticsProperties.Disabled))
+        assertFalse(f.action("Choose device").isEnabled)
+        assertFalse(f.action("Review connection").isEnabled)
         try {
             VpnRun.reserve(f.application, f.owner, f.exit) { true }
             fail("Retained interface must keep admission owned")
@@ -96,7 +94,7 @@ class VpnFailurePresentationTest {
         assertTrue(f.slot.disabled.get()); assertTrue(f.slot.noDescriptors())
         assertTrue(VpnRun.status.value is VpnStatus.CleanupPending)
         f.assertAction("Retry cleanup")
-        assertTrue(f.action("Review connection").config.contains(SemanticsProperties.Disabled))
+        assertFalse(f.action("Review connection").isEnabled)
         try {
             VpnRun.reserve(f.application, f.owner, f.exit) { true }
             fail("Stop must retain admission until the original worker joins")
@@ -139,8 +137,8 @@ class VpnFailurePresentationTest {
             private set
         private lateinit var tunnels: BuiltInTunnelModel
         private lateinit var controller: org.robolectric.android.controller.ActivityController<ComponentActivity>
-        private var host: ComposeView? = null
-        private val recomposers = linkedSetOf<Recomposer>()
+        private var host: NetworkWorkspace? = null
+        private var ui: CenteralNativeUi? = null
         private val wasPaused = ShadowChoreographer.isPaused()
         private val frameDelay = ShadowChoreographer.getFrameDelay()
         // Acquisition happens only after fixture() installs its finally block.
@@ -168,61 +166,70 @@ class VpnFailurePresentationTest {
         fun show() {
             ShadowChoreographer.setPaused(true); ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
-            host = ComposeView(controller.get()).apply { setContent {
-                CenteralTheme(ThemeMode.Light) { Surface(Modifier.fillMaxSize()) {
-                    NetworkWorkspace(tunnels, model, binding, true, {}, {})
-                } }
-            } }
-            controller.get().setContentView(host)
+            val activity = controller.get()
+            val presentation = CenteralNativeUi(activity, dark = false).also { ui = it }
+            val root = NetworkWorkspace(presentation, tunnels, model, {}, {}).also { host = it }
+            root.bind(binding, enabled = true)
+            activity.setContentView(root)
+            presentation.bindWindow(root)
         }
-        private fun roots(): List<ViewRootForTest> = buildList {
+        private fun views(): List<View> = buildList {
             fun visit(view: View) {
-                if (view is ViewRootForTest) add(view)
+                if (view.visibility != View.VISIBLE) return
+                add(view)
                 if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
             }
             host?.let(::visit)
         }
-        private fun nodes(): List<SemanticsNode> = buildList {
-            fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-            roots().forEach { visit(it.semanticsOwner.rootSemanticsNode) }
+        private fun label(view: View): String? = when (view) {
+            is ParagraphView -> view.getText()
+            is TextView -> view.text?.toString()
+            is NativeMaterialButtonView -> view.label.getText()
+            else -> null
         }
-        private fun hasText(node: SemanticsNode, value: String) = node.config.contains(SemanticsProperties.Text) &&
-            node.config[SemanticsProperties.Text].any { it.text == value }
-        fun texts() = nodes().flatMap { if (it.config.contains(SemanticsProperties.Text)) it.config[SemanticsProperties.Text].map { text -> text.text } else emptyList() }
-        fun has(value: String) = nodes().any { hasText(it, value) }
-        fun action(value: String) = nodes().single { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
-        fun assertAction(value: String) { assertFalse(action(value).config.contains(SemanticsProperties.Disabled)) }
-        fun assertNoAction(value: String) { assertFalse(nodes().any { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }) }
-        fun click(value: String) { assertAction(value); assertTrue(checkNotNull(action(value).config[SemanticsActions.OnClick].action).invoke()) }
+        fun texts() = views().mapNotNull(::label)
+        fun has(value: String) = views().any { label(it) == value }
+        fun action(value: String) = views().single { it.isClickable && label(it) == value }
+        fun assertAction(value: String) {
+            val view = action(value)
+            assertTrue(view.isEnabled)
+            assertTrue(view.createAccessibilityNodeInfo()?.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true)
+        }
+        fun assertNoAction(value: String) { assertFalse(views().any { it.isClickable && label(it) == value }) }
+        fun click(value: String) {
+            assertAction(value)
+            assertTrue(action(value).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        }
+        private fun windowBounds(view: View): Rect {
+            val location = IntArray(2)
+            view.getLocationInWindow(location)
+            return Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+        }
         fun chooseForNewReview() {
             frame { has("Choose device") && !model.state.value.loading }
             click("Choose device")
-            frame { has("Review connection") && !action("Review connection").config.contains(SemanticsProperties.Disabled) }
+            frame { has("Review connection") && action("Review connection").isEnabled }
             frame { has(availability.label) }
             assertAction("Review connection") // actual selected-device path, not an added redundant Retry
             assertNull(model.state.value.consent)
             val selectedChip = action("Selected")
-            assertEquals(true, selectedChip.config[SemanticsProperties.Selected])
-            assertEquals(listOf("Selected device ${device.name}, ${device.accountName}, device ${device.device}"),
-                selectedChip.config[SemanticsProperties.ContentDescription])
+            val choiceInfo = checkNotNull(selectedChip.createAccessibilityNodeInfo())
+            assertTrue(choiceInfo.isSelected)
+            assertEquals("Selected device ${device.name}, ${device.accountName}, device ${device.device}",
+                choiceInfo.contentDescription?.toString())
             assertAction("Selected")
-            for (node in listOf(nodes().single { hasText(it, availability.label) }, selectedChip, action("Review connection"))) {
-                val viewport = generateSequence(node.parent) { it.parent }.first {
-                    it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
-                }.boundsInRoot
-                val position = node.positionInRoot
-                val size = node.size
-                assertTrue("Selected status and Review must be fully visible: $position $size in $viewport",
-                    size.width > 0 && size.height > 0 && position.x.isFinite() && position.y.isFinite() &&
-                        position.x >= maxOf(0f, viewport.left) && position.y >= maxOf(0f, viewport.top) &&
-                        position.x + size.width <= minOf(480f, viewport.right) &&
-                        position.y + size.height <= minOf(1200f, viewport.bottom))
-                if (node.config.contains(SemanticsActions.OnClick)) {
-                    val touch = node.touchBoundsInRoot
+            for (view in listOf(views().single { label(it) == availability.label }, selectedChip, action("Review connection"))) {
+                val viewport = generateSequence(view.parent as? View) { it.parent as? View }
+                    .filterIsInstance<ScrollView>().first()
+                val visibleBounds = windowBounds(viewport).apply { intersect(0, 0, 480, 1200) }
+                val bounds = windowBounds(view)
+                assertTrue("Selected status and Review must be fully visible: $bounds in $visibleBounds",
+                    bounds.width() > 0 && bounds.height() > 0 && visibleBounds.contains(bounds))
+                if (view.isClickable) {
+                    val target = view.parent as? NativeButtonTouchTarget ?: view
+                    val touch = windowBounds(target)
                     assertTrue("Manual Review needs a complete 48dp touch target: $touch",
-                        touch.width >= 48f && touch.height >= 48f &&
-                            touch.left >= maxOf(0f, viewport.left) && touch.top >= maxOf(0f, viewport.top) &&
-                            touch.right <= minOf(480f, viewport.right) && touch.bottom <= minOf(1200f, viewport.bottom))
+                        touch.width() >= 48 && touch.height() >= 48 && visibleBounds.contains(touch))
                 }
             }
         }
@@ -244,19 +251,11 @@ class VpnFailurePresentationTest {
         fun frame(ready: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             do {
-                Snapshot.sendApplyNotifications()
                 shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
                 val decor = controller.get().window.decorView
-                roots().forEach { root -> generateSequence(root.view) { it.parent as? View }.forEach { it.forceLayout() } }
                 decor.forceLayout()
                 decor.measure(View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY))
                 decor.layout(0, 0, 480, 1200)
-                roots().forEach { root ->
-                    root.measureAndLayoutForTest()
-                    generateSequence(root.view) { it.parent as? View }.map {
-                        it.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                    }.filterIsInstance<Recomposer>().firstOrNull()?.let(recomposers::add)
-                }
                 if (ready()) return
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
@@ -271,14 +270,9 @@ class VpnFailurePresentationTest {
                 { pipeWriter?.close() }, { store.clear() },
                 { if (::model.isInitialized) assertTrue(model.awaitControlClosure(10_000)) },
                 { tunnelExecutor?.let { it.shutdown(); assertTrue(it.awaitTermination(10, TimeUnit.SECONDS)) } },
-                { host?.disposeComposition() }, { if (::controller.isInitialized) controller.close() },
-                {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                    while (recomposers.any { it.currentState.value != Recomposer.State.ShutDown } && System.nanoTime() < deadline) {
-                        shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS); Thread.sleep(2)
-                    }
-                    assertTrue(recomposers.all { it.currentState.value == Recomposer.State.ShutDown })
-                }, { ShadowChoreographer.setFrameDelay(frameDelay); ShadowChoreographer.setPaused(wasPaused) },
+                { host?.close() }, { ui?.close() },
+                { if (::controller.isInitialized) controller.close() },
+                { ShadowChoreographer.setFrameDelay(frameDelay); ShadowChoreographer.setPaused(wasPaused) },
             )) try { close() } catch (problem: Throwable) { if (failure == null) failure = problem else failure!!.addSuppressed(problem) }
             failure?.let { throw it }
         }

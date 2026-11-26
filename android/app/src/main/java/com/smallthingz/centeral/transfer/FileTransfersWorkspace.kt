@@ -1,57 +1,42 @@
 package com.smallthingz.centeral.transfer
 
+import android.content.Context
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.movableContentOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.Saver
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalView
-import com.smallthingz.centeralsync.LocalEmbeddedFilesControlsReady
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.smallthingz.centeral.CenteralApplication
+import com.smallthingz.centeral.managedsync.ManagedFoldersOwner
+import com.smallthingz.centeral.managedsync.NativeManagedFoldersWorkspace
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
+import com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecovery
+import com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecoveryNotice
+import com.smallthingz.centeral.sharedfolders.SharedFoldersController
+import com.smallthingz.centeral.sharedfolders.SharedFoldersHostBinding
+import com.smallthingz.centeral.sharedfolders.SharedFoldersIntent
+import com.smallthingz.centeral.sharedfolders.SharedFoldersPresentation
+import com.smallthingz.centeral.sharedfolders.SharedFoldersWorkspaceView
+import com.smallthingz.centeral.sharedfolders.observeSharedFoldersRoute
+import com.smallthingz.centeral.sharedfolders.sharedFoldersRoute
+import com.smallthingz.centeralsync.EmbeddedFilesController
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import org.json.JSONObject
-import com.smallthingz.centeral.sharedfolders.LocalSharedFoldersHost
-import com.smallthingz.centeral.sharedfolders.SharedFoldersScreen
-import com.smallthingz.centeral.sharedfolders.rememberSharedFoldersRoute
-import com.smallthingz.centeral.sharedfolders.sharedFoldersFilesMode
+import smallthingz.ui.components.ChoiceArrangement
+import smallthingz.ui.components.NativeChoice
+import smallthingz.ui.components.NativeChoiceSemantics
+import smallthingz.ui.components.NativeSegmentedChoice
 
 /** Activity-owned presentation token. Only completed real key dispatch can retarget a pending move. */
 internal class FilesTabInputEpoch {
@@ -86,16 +71,6 @@ internal class FilesTabInputEpoch {
         }
     }
 }
-internal val LocalFilesTabInputEpoch = staticCompositionLocalOf<FilesTabInputEpoch?> { null }
-private data class FilesTabFocusIntent(
-    val destinationMode: String, val focusTarget: String, val owner: TransferOwner?, val input: Any,
-    val sharedBinding: Any? = null,
-)
-private class FilesTabFocusRetention {
-    var pending: FilesTabFocusIntent? = null
-    var focused: String? = null
-}
-
 internal enum class FilesPane(val wire: String) { FolderSync("sync"), SendFiles("send"), AppFolders("apps"), SharedFolders("shared") }
 
 internal data class DeviceSendSelection(val owner: TransferOwner, val recipient: TransferRecipient, val deviceName: String) {
@@ -109,11 +84,6 @@ internal data class DeviceSendSelection(val owner: TransferOwner, val recipient:
         }
     }
 }
-
-internal val deviceSendSelectionSaver = Saver<DeviceSendSelection?, String>(
-    save = { it?.toJson()?.toString() },
-    restore = { runCatching { DeviceSendSelection.fromJson(JSONObject(it)) }.getOrNull() },
-)
 
 /** A device name is presentation only; navigation pins the full current account/Provider owner. */
 internal fun ownDeviceSendSelection(snapshot: JSONObject, owner: TransferOwner?, account: String,
@@ -136,326 +106,536 @@ internal fun deviceSendRecipients(selection: DeviceSendSelection?, owner: Transf
     return recipients.singleOrNull { it == selection.recipient }?.let(::listOf).orEmpty()
 }
 
-/** Report the committed pane to the current owner, including an owner replaced in place. */
-@Composable
-internal fun ReportFolderSyncVisibility(mode: String, requestedPane: FilesPane?, onChanged: (Boolean) -> Unit) {
-    val report by rememberUpdatedState(onChanged)
-    // A pending explicit navigation must not admit discovery for the old saved pane.
-    val visible = mode == "sync" && (requestedPane == null || requestedPane == FilesPane.FolderSync)
-    SideEffect { report(visible) }
-    DisposableEffect(Unit) { onDispose { report(false) } }
-}
 
-/** Activity result correlation is saved; the transfer worker itself belongs to the process service. */
-@Composable
-@OptIn(ExperimentalLayoutApi::class)
-internal fun FileTransfersWorkspace(
-    accountName: (String) -> String,
-    deviceName: (TransferRecipient) -> String,
-    folderSync: @Composable ((@Composable () -> Unit)?) -> Unit,
-    appFolders: @Composable () -> Unit,
-    onOpenDevices: () -> Unit,
-    onOpenPeople: () -> Unit,
-    requestedPane: FilesPane? = null,
-    onPaneOpened: () -> Unit = {},
-    incomingReview: IncomingFileReview? = null,
-    incomingReviewCurrent: (IncomingFileReview) -> Boolean = { false },
-    onIncomingReviewFinished: (IncomingFileReview) -> Unit = {},
-    requestedRecipient: DeviceSendSelection? = null,
-    isRecipientSelectionCurrent: (DeviceSendSelection?) -> Boolean = { it == null },
-    onClearRecipientSelection: () -> Unit = {},
-    onFolderSyncVisibilityChanged: (Boolean) -> Unit = {},
-    coldRecovery: com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecovery? = null,
-) {
-    val app = LocalContext.current.applicationContext
-    val runtime = remember(app) { FileTransferRuntime.get(app) }
-    val sharedUi = LocalSharedFileActivity.current
-    val composer = sharedUi?.let { sharedFileSnapshot(it) }
-    val currentRouteValidator by rememberUpdatedState(isRecipientSelectionCurrent)
-    DisposableEffect(sharedUi) {
-        val registration = sharedUi?.registerSourceRouteValidator { currentRouteValidator(it) }
-        onDispose { registration?.close() }
+/** Supplied from the currently displayed dashboard. Call bind even when Files is hidden. */
+internal data class FilesWorkspaceBinding(
+    val visible: Boolean,
+    val accountId: String?,
+    val accountGeneration: Long,
+    val enabled: Boolean = true,
+    val accountName: (String) -> String = { it },
+    val deviceName: (TransferRecipient) -> String = { it.deviceId },
+    val appName: (String) -> String = { it },
+    val onOpenDevices: () -> Unit = {},
+    val onOpenPeople: () -> Unit = {},
+    val requestedPane: FilesPane? = null,
+    val onPaneOpened: () -> Unit = {},
+    val requestedRecipient: DeviceSendSelection? = null,
+    val isRecipientSelectionCurrent: (DeviceSendSelection?) -> Boolean = { it == null },
+    val onClearRecipientSelection: () -> Unit = {},
+    val incomingReview: IncomingFileReview? = null,
+    val incomingReviewCurrent: (IncomingFileReview) -> Boolean = { false },
+    val onIncomingReviewFinished: (IncomingFileReview) -> Unit = {},
+    val managedOwner: ManagedFoldersOwner? = null,
+    val managedAppFilter: String? = null,
+    val managedOwnerError: String? = null,
+    val onClearManagedAppFilter: () -> Unit = {},
+    val onRefreshManagedOwner: () -> Unit = {},
+)
+
+/**
+ * Tabs and their children stay mounted. Switching between standalone Files screens and embedded
+ * Sync therefore keeps the *same* tab View focused. There is no deferred focus request that can
+ * steal focus after a later key, pointer interaction, route change, or owner replacement.
+ */
+internal class FileTransfersWorkspace(
+    private val activity: ComponentActivity,
+    private val ui: CenteralNativeUi,
+    private val embeddedView: View,
+    private val bindEmbedded: (Boolean, String?, Long, Boolean) -> Unit,
+    private val sharedFileActivity: SharedFileActivity,
+    private val sharedFoldersController: SharedFoldersPresentation,
+    private val inputEpoch: FilesTabInputEpoch,
+    savedState: Bundle?,
+    private val toolbarActions: View? = null,
+) : AutoCloseable {
+    constructor(
+        activity: ComponentActivity, ui: CenteralNativeUi, embedded: EmbeddedFilesController,
+        sharedFileActivity: SharedFileActivity, sharedFoldersController: SharedFoldersController,
+        inputEpoch: FilesTabInputEpoch, savedState: Bundle?,
+    ) : this(activity, ui, embedded.view, embedded::bind, sharedFileActivity, sharedFoldersController, inputEpoch, savedState,
+        embedded.takeToolbarActions())
+
+    private val app = activity.application as CenteralApplication
+    private val runtime = FileTransferRuntime.get(app)
+    private val main = Handler(Looper.getMainLooper())
+    private val restored = savedState?.getBundle(STATE_KEY)
+    private var pane = FilesPane.FolderSync
+    private var restoredPane = restored?.getString("pane")?.let { wire -> FilesPane.entries.find { it.wire == wire } }
+    private val restoredAccount = restored?.getString("account")
+    private val restoredGeneration = restored?.getLong("generation")
+    private var binding = FilesWorkspaceBinding(false, null, 0)
+    private var bound = false
+    private var closed = false
+    private var routeLifetime = Any()
+    private var visibleLease: AutoCloseable? = null
+    private var sourceValidator: AutoCloseable? = null
+    private var lookup: TransferRecipientRefresh? = null
+    private var lookupOwner: TransferOwner? = null
+    private var lookupRevision: Long? = null
+    private var confirmedRevision: Long? = null
+    private var recipients = emptyList<TransferRecipient>()
+    private var loading = false
+    private var lookupError: String? = null
+    private var localError: String? = null
+    private var retainedBinding: SharedFoldersHostBinding? = null
+    private var requestedHandled: FilesPane? = null
+    private var finishingReview: IncomingFileReview? = null
+
+    private val tabs = NativeSegmentedChoice(ui.context, ui.environment.palette.pageControls,
+        gapDp = 8f, arrangement = ChoiceArrangement.Wrap, semantics = NativeChoiceSemantics.TAB,
+        activateOnFocusNavigation = false)
+    private val hostNotice = ui.text("", tone = CenteralTextTone.ERROR)
+    private val toolbar = FilesToolbar(tabs, toolbarActions)
+    private val header = ui.column(hostNotice, toolbar)
+    private val headerScroll = ui.scroll(header, restored?.getInt("headerScroll") ?: 0)
+    private val stages = FrameLayout(ui.context)
+    val view: View = ui.column(gapDp = 0).apply {
+        visibility = View.GONE
+        // Cold-recovery evidence and large system fonts can make the header taller than the
+        // available window. Keep both the header and active workspace independently reachable.
+        val headerFrame = BoundedFilesHeader(context).apply { addView(headerScroll) }
+        addView(headerFrame, LinearLayout.LayoutParams(-1, -2))
+        addView(stages, LinearLayout.LayoutParams(-1, 0, 1f))
     }
-    val main = remember { Handler(Looper.getMainLooper()) }
-    val alive = remember { AtomicBoolean(true) }
-    var runtimeState by remember(runtime) { mutableStateOf(runtime.snapshot()) }
-    var filesMode by rememberSaveable { mutableStateOf("sync") }
-    val sharedFoldersHost = LocalSharedFoldersHost.current
-    val sharedFoldersController = com.smallthingz.centeral.sharedfolders.LocalSharedFoldersController.current
-    DisposableEffect(sharedFoldersController) {
-        val visibility = sharedFoldersController?.attachVisible()
-        onDispose { visibility?.close() }
+    private val selectedLabel = ui.text("")
+    private val selectedAccount = ui.selectableText("")
+    private val selectedDevice = ui.selectableText("")
+    private val clearSelection = ui.button("Show all connected devices") { binding.onClearRecipientSelection() }
+    private val sendError = ui.text("", tone = CenteralTextTone.ERROR)
+    private val dismissError = ui.button("Dismiss") {
+        if (localError != null) localError = null else lookupError = null
+        render()
     }
-    val sharedFoldersRoute = rememberSharedFoldersRoute(sharedFoldersHost)
-    val currentSharedFoldersHost by rememberUpdatedState(sharedFoldersHost)
-    val currentSharedFoldersRoute by rememberUpdatedState(sharedFoldersRoute)
-    val sharedFoldersVisible = sharedFoldersRoute != null
-    val effectiveFilesMode = sharedFoldersFilesMode(filesMode, sharedFoldersVisible)
-    val effectiveRequestedPane = if (requestedPane == FilesPane.SharedFolders && !sharedFoldersVisible) FilesPane.FolderSync else requestedPane
-    ReportFolderSyncVisibility(effectiveFilesMode, effectiveRequestedPane, onFolderSyncVisibilityChanged)
-    LaunchedEffect(incomingReview, effectiveFilesMode, requestedPane) {
-        if (incomingReview != null && effectiveFilesMode != FilesPane.SendFiles.wire && requestedPane != FilesPane.SendFiles) {
-            onIncomingReviewFinished(incomingReview)
+    private val runtimeError = ui.text("", tone = CenteralTextTone.ERROR)
+    private val selectedGroup = ui.column(selectedLabel, selectedAccount, selectedDevice, clearSelection)
+    private val managedFilterLabel = ui.text("")
+    private val clearFilter = ui.button("All app folders") { binding.onClearManagedAppFilter() }
+    private val manageError = ui.text("", tone = CenteralTextTone.ERROR)
+    private val refreshOwner = ui.button("Refresh account status") { binding.onRefreshManagedOwner() }
+    private val managedHeader = ui.column(managedFilterLabel, clearFilter, manageError, refreshOwner)
+
+    private fun selectedOwner(snapshot: TransferRuntimeSnapshot = runtime.snapshot()): TransferOwner? {
+        val transfer = snapshot.transfer ?: return null
+        return transfer.owner?.takeIf {
+            binding.visible && it.accountId == binding.accountId && it.accountGeneration == binding.accountGeneration &&
+                !snapshot.attaching && !snapshot.retiring && !transfer.retiring
         }
     }
-    LaunchedEffect(requestedPane, sharedFoldersVisible) {
-        if (requestedPane != null) {
-            filesMode = sharedFoldersFilesMode(requestedPane.wire, sharedFoldersVisible)
-            onPaneOpened()
-        } else if (filesMode != effectiveFilesMode) filesMode = effectiveFilesMode
-    }
-    var recipients by remember { mutableStateOf(emptyList<TransferRecipient>()) }
-    var recipientsOwner by remember { mutableStateOf<TransferOwner?>(null) }
-    var loadingRecipients by remember { mutableStateOf(false) }
-    var localError by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(runtime) {
-        alive.set(true)
-        val subscription = runtime.subscribe { runtimeState = it }
-        onDispose { alive.set(false); subscription.close() }
+    private fun syncLookup(snapshot: TransferRuntimeSnapshot) {
+        val selected = selectedOwner(snapshot)
+        if (selected != lookupOwner) {
+            clearLookup()
+            lookupOwner = selected
+            if (selected != null) {
+                var readRevision: Long? = null
+                lookup = TransferRecipientRefresh(
+                    isCurrent = { !closed && selectedOwner() == selected },
+                    fetch = { active ->
+                        readRevision = runtime.snapshot().transfer?.recipientRevision
+                        runtime.connectedRecipients(selected, active)
+                    },
+                    post = { action -> main.post { action() } },
+                    loading = {
+                        loading = it
+                        if (it) confirmedRevision = null
+                        invalidate()
+                    },
+                    result = { found, failure ->
+                        val now = runtime.snapshot()
+                        if (selectedOwner(now) == selected && now.transfer?.recipientRevision == readRevision) {
+                            if (failure == null) {
+                                recipients = found.orEmpty()
+                                confirmedRevision = readRevision
+                                lookupError = null
+                            } else lookupError = failure.cause?.message ?: failure.message ?: "Could not load connected devices."
+                            invalidate()
+                        }
+                    },
+                )
+            }
+        }
+        val revision = snapshot.transfer?.recipientRevision
+        if (selected != null && lookupRevision != revision) {
+            lookupRevision = revision
+            lookup?.refresh()
+        }
     }
 
-    fun <T> observe(future: CompletableFuture<T>, success: (T) -> Unit = {}) {
-        future.whenComplete { value, failure -> main.post {
-            if (alive.get()) {
-                if (failure != null) localError = failure.cause?.message ?: failure.message ?: "File transfer did not finish."
-                else success(value)
+    private fun clearLookup() {
+        lookup?.close()
+        lookup = null
+        lookupOwner = null
+        lookupRevision = null
+        confirmedRevision = null
+        recipients = emptyList()
+        lookupError = null
+        loading = false
+    }
+
+    fun bind(next: FilesWorkspaceBinding) {
+        if (closed) return
+        val replaced = bound && (binding.accountId != next.accountId || binding.accountGeneration != next.accountGeneration)
+        if (replaced || binding.visible && !next.visible) {
+            routeLifetime = Any()
+            sourceValidator?.close()
+            sourceValidator = null
+            clearLookup()
+            localError = null
+            finishingReview = null
+            requestedHandled = null
+            inputEpoch.cancel()
+            if (replaced) pane = FilesPane.FolderSync
+        }
+        if (next.accountId != null && restoredPane != null) {
+            if (restoredAccount == next.accountId && restoredGeneration == next.accountGeneration)
+                pane = checkNotNull(restoredPane)
+            restoredPane = null
+        }
+        binding = next
+        bound = true
+        val showing = next.visible && next.accountId != null
+        if (showing && visibleLease == null) visibleLease = sharedFoldersController.attachVisible()
+        if (!showing) { visibleLease?.close(); visibleLease = null }
+        if (showing && sourceValidator == null) sourceValidator =
+            sharedFileActivity.registerSourceRouteValidator { selection ->
+                binding.visible && selectedOwner() == selection.owner && binding.isRecipientSelectionCurrent(selection)
+            }
+        if (next.requestedPane == null) requestedHandled = null
+        if (finishingReview != next.incomingReview) finishingReview = null
+        render()
+    }
+
+    private fun invalidate() {
+        if (!closed && bound && binding.visible && !renderQueued) {
+            renderQueued = true
+            main.post(repaintQueued)
+        }
+    }
+    private var renderQueued = false
+    private val repaintQueued = Runnable { renderQueued = false; if (!closed && bound) render() }
+
+    private fun select(next: FilesPane): Boolean {
+        if (closed || !binding.visible || !view.isShown) return false
+        if (next == FilesPane.SharedFolders && route() == null) return false
+        pane = next
+        render()
+        return true
+    }
+
+    private fun route() = sharedFoldersRoute(
+        sharedFoldersController.binding.value, retainedBinding)
+
+    private fun chooseSource(expected: TransferOwner?, recipient: TransferRecipient) {
+        val selection = binding.requestedRecipient
+        val choices = deviceSendRecipients(selection, selectedOwner(), recipients,
+            binding.isRecipientSelectionCurrent(selection))
+        if (pane != FilesPane.SendFiles || expected == null || selectedOwner() != expected || recipient !in choices) {
+            localError = "The selected device or account changed. Refresh devices before choosing a file."
+        } else runCatching { sharedFileActivity.chooseSource(expected, recipient, selection) }.onFailure {
+            localError = "Finish the current file selection before opening another picker."
+        }
+        invalidate()
+    }
+
+    private fun withSession(expected: TransferOwner?, id: String, action: (TransferOwner, String) -> CompletableFuture<Unit>) {
+        if (expected == null || expected != selectedOwner() || pane != FilesPane.SendFiles) return
+        val lifetime = routeLifetime
+        action(expected, id).whenComplete { _, failure -> main.post {
+            if (!closed && lifetime === routeLifetime && selectedOwner() == expected && failure != null) {
+                localError = failure.cause?.message ?: failure.message ?: "File transfer did not finish."
+                invalidate()
             }
         } }
     }
 
-    val owner = runtimeState.transfer?.owner.takeUnless { runtimeState.retiring || runtimeState.attaching }
-    var recipientLookupError by remember(runtime, owner) { mutableStateOf<String?>(null) }
-    // Composer choices keep their existing retry behavior. History may name a peer only from a successful current read.
-    var confirmedRecipientRevision by remember(runtime, owner) { mutableStateOf<Long?>(null) }
-    val recipientRefresh = remember(runtime, owner) {
-        var readRevision: Long? = null
-        owner?.let { selected -> TransferRecipientRefresh(
-            isCurrent = { alive.get() && runtime.snapshot().let {
-                it.transfer?.owner == selected && !it.retiring && !it.attaching
-            } },
-            fetch = { observed ->
-                readRevision = runtime.snapshot().transfer?.recipientRevision
-                runtime.connectedRecipients(selected, observed)
-            },
-            post = { action -> main.post { action() } },
-            loading = { loading ->
-                loadingRecipients = loading
-                if (loading) confirmedRecipientRevision = null
-            },
-            result = { found, failure ->
-                val currentRuntime = runtime.snapshot()
-                val current = currentRuntime.transfer
-                if (!currentRuntime.retiring && !currentRuntime.attaching && current != null &&
-                    current.owner == selected && current.recipientRevision == readRevision
-                ) {
-                    if (failure == null) {
-                        recipients = found.orEmpty()
-                        recipientsOwner = selected
-                        confirmedRecipientRevision = readRevision
-                        recipientLookupError = null
-                    } else {
-                        recipientLookupError = failure.cause?.message ?: failure.message ?: "Could not load connected devices."
-                    }
-                }
-            },
-        ) }
+    private val panel = FileTransfersPanelController(ui, restored?.getBundle("sendPanel"))
+    private val sendScroll = ui.scroll(ui.column(sendError, dismissError, runtimeError, selectedGroup, panel.view),
+        restored?.getInt("sendScroll") ?: 0)
+    private val managed = NativeManagedFoldersWorkspace(ui, app.managedFoldersUi, restored?.getBundle("managed"))
+    private val apps = ui.column().apply {
+        addView(BoundedFilesHeader(context).apply { addView(ui.scroll(managedHeader)) }, LinearLayout.LayoutParams(-1, -2))
+        addView(managed.view, LinearLayout.LayoutParams(-1, 0, 1f))
     }
-    DisposableEffect(recipientRefresh) {
-        recipients = emptyList(); recipientsOwner = null; loadingRecipients = false
-        onDispose { recipientRefresh?.close() }
-    }
-    LaunchedEffect(recipientRefresh, runtimeState.transfer?.recipientRevision) { recipientRefresh?.refresh() }
-    fun refreshRecipients() { recipientRefresh?.refresh() }
+    private var lastManagedBinding: FilesWorkspaceBinding? = null
+    private var shared: SharedFoldersWorkspaceView? = null
+    private var sharedOwner: SharedFoldersHostBinding? = null
+    private var sharedSaved = restored?.getBundle("shared")
+    private var coldKey: SharedFoldersColdRecovery? = null
+    private var coldNotice: SharedFoldersColdRecoveryNotice? = null
+    private val subscriptions = mutableListOf<AutoCloseable>()
+    private val modelUpdates: Job
 
-    val currentFilesMode by rememberUpdatedState(effectiveFilesMode)
-    val currentTransferOwner by rememberUpdatedState(owner)
-    val currentRequestedPane by rememberUpdatedState(requestedPane)
-    val inputEpoch = LocalFilesTabInputEpoch.current
-    val inputMode = LocalInputModeManager.current
-    val view = LocalView.current
-    val tabFocus = remember(inputEpoch) { FilesTabFocusRetention() }
-    SideEffect {
-        val pending = tabFocus.pending
-        if (pending != null && (effectiveFilesMode != pending.destinationMode || owner != pending.owner || requestedPane != null ||
-            (pending.destinationMode == "shared" && pending.sharedBinding !== sharedFoldersRoute?.binding))) {
-            tabFocus.pending = null
+    init {
+        stages.addView(embeddedView)
+        stages.addView(sendScroll)
+        stages.addView(apps)
+        managed.setVisible(false)
+        tabs.onSelectionRequest = { id -> FilesPane.entries.find { it.wire == id }?.let(::select) == true }
+        subscriptions += ui.observePalette { tabs.applyPalette(ui.environment.palette.pageControls) }
+        subscriptions += observeSharedFoldersRoute(sharedFoldersController) { latest ->
+            retainedBinding = latest?.binding
+            invalidate()
+        }
+        subscriptions += sharedFoldersController.notice.observe(::invalidate)
+        subscriptions += sharedFoldersController.coldRecovery.observe(::invalidate)
+        subscriptions += runtime.subscribe { invalidate() }
+        subscriptions += sharedFileActivity.observePresentation(::invalidate)
+        modelUpdates = ui.scope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.managedFoldersUi.state.map { it.owner to it.error }.distinctUntilChanged().collect {
+                    if (binding.visible && pane == FilesPane.AppFolders) invalidate()
+                }
+            }
         }
     }
-    val keyCompleted by rememberUpdatedState<() -> Unit>({
-        val pending = tabFocus.pending
-        if (pending != null) {
-            val focused = tabFocus.focused
-            tabFocus.pending = if (focused != null && sharedFoldersFilesMode(filesMode, currentSharedFoldersRoute != null) == pending.destinationMode &&
-                currentTransferOwner == pending.owner && runtime.snapshot().transfer?.owner == pending.owner &&
-                currentRequestedPane == null && view.hasWindowFocus() && inputMode.inputMode == InputMode.Keyboard && inputEpoch != null &&
-                (pending.destinationMode != "shared" || pending.sharedBinding === currentSharedFoldersRoute?.binding)) {
-                // Key-down can move focus; key-up advances the Activity token again.
-                // Renew from the actual final choice after each real dispatch only.
-                pending.copy(focusTarget = focused, input = inputEpoch.current)
-            } else null
+
+    private fun render() {
+        if (closed || !bound) return
+        val state = binding
+        val visible = state.visible && state.accountId != null
+        val route = route()
+        val request = state.requestedPane.takeIf { visible && requestedHandled != it }
+        if (request != null) { requestedHandled = request; pane = request }
+        if (pane == FilesPane.SharedFolders && route == null && visible) pane = FilesPane.FolderSync
+        view.show(visible)
+        bindEmbedded(visible && pane == FilesPane.FolderSync, state.accountId, state.accountGeneration, state.enabled)
+        sendScroll.show(visible && pane == FilesPane.SendFiles)
+        val showApps = visible && pane == FilesPane.AppFolders
+        apps.show(showApps)
+        if (!showApps) managed.setVisible(false)
+        val managedOwner = state.managedOwner?.takeIf {
+            it.account == state.accountId && it.accountGeneration == state.accountGeneration
         }
-    })
-    DisposableEffect(inputEpoch, tabFocus) {
-        val observer = inputEpoch?.observe({ keyCompleted() }, { tabFocus.pending = null })
-        onDispose { observer?.close(); tabFocus.pending = null; tabFocus.focused = null }
+        if (state !== lastManagedBinding) {
+            lastManagedBinding = state
+            managed.bind(managedOwner, state.managedAppFilter, state.appName, state.accountId, state.accountGeneration)
+        }
+        if (showApps) managed.setVisible(true)
+        val showShared = visible && pane == FilesPane.SharedFolders && route != null
+        if (shared != null && (route == null || sharedOwner !== route.binding)) {
+            val previous = checkNotNull(shared)
+            stages.removeView(previous)
+            previous.close()
+            shared = null
+            sharedOwner = null
+            sharedSaved = null
+        }
+        shared?.show(showShared)
+        if (showShared && route != null) {
+            val dispatch: (SharedFoldersIntent) -> Unit = { intent ->
+                if (binding.visible && pane == FilesPane.SharedFolders) {
+                    route.dispatch(intent, sharedFoldersController.binding.value)
+                }
+            }
+            val existing = shared
+            if (existing == null) {
+                sharedOwner = route.binding
+                shared = SharedFoldersWorkspaceView(ui, route.ui, inputEpoch, dispatch, sharedSaved).also { stages.addView(it) }
+                sharedSaved = null
+            } else existing.bind(route.ui, dispatch)
+        }
+        bindCold(if (visible) sharedFoldersController.coldRecovery.value else null,
+            pane == FilesPane.SharedFolders || pane == FilesPane.AppFolders)
+        if (!visible) return
+        tabs.bind(if (route == null) ordinaryTabs else allTabs, pane.wire)
+        val notice = sharedFoldersController.notice.value
+        hostNotice.show(notice != null)
+        hostNotice.setText(notice.orEmpty())
+        val live = runtime.snapshot()
+        syncLookup(live)
+        if (showApps) {
+            val appId = state.managedAppFilter
+            managedFilterLabel.show(appId != null)
+            managedFilterLabel.setText(appId?.let(state.appName).orEmpty())
+            clearFilter.show(appId != null)
+            manageError.show(state.managedOwnerError != null)
+            manageError.setText(state.managedOwnerError.orEmpty())
+            val managedState = app.managedFoldersUi.state.value
+            refreshOwner.show(managedOwner == null || state.managedOwnerError != null ||
+                managedState.owner == managedOwner && managedState.error != null)
+            ui.bindButton(refreshOwner, "Refresh account status", state.enabled, state.onRefreshManagedOwner)
+        }
+        if (pane == FilesPane.SendFiles) bindPanel(live)
+        val review = state.incomingReview
+        if (pane != FilesPane.SendFiles && review != null && finishingReview != review) {
+            finishingReview = review
+            state.onIncomingReviewFinished(review)
+        }
+        if (request != null && binding === state) state.onPaneOpened()
     }
-    val selectFilesMode by rememberUpdatedState<(String, Boolean) -> Unit>({ next, focused ->
-        tabFocus.pending = if (focused && ((next == "sync") != (effectiveFilesMode == "sync") || tabFocus.pending != null) &&
-            inputMode.inputMode == InputMode.Keyboard &&
-            view.hasWindowFocus() && inputEpoch != null && requestedPane == null) {
-            FilesTabFocusIntent(next, next, owner, inputEpoch.current, if (next == "shared") currentSharedFoldersRoute?.binding else null)
-        } else null
-        filesMode = next
-    })
-    val currentColdRecovery by rememberUpdatedState(coldRecovery ?: sharedFoldersController?.coldRecovery?.value)
-    val sectionTabs = remember(inputEpoch, view, runtime) { movableContentOf {
-        val controlsReady = LocalEmbeddedFilesControlsReady.current
-        @Composable
-        fun tabFocusModifier(mode: String): Pair<Modifier, () -> Boolean> {
-            val requester = remember { FocusRequester() }
-            var focused by remember { mutableStateOf(false) }
-            val modifier = Modifier.focusRequester(requester).onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) tabFocus.focused = mode
-                else if (tabFocus.focused == mode) tabFocus.focused = null
-            }.onPlaced {
-                val pending = tabFocus.pending
-                if (pending != null && pending.focusTarget == mode && currentFilesMode == pending.destinationMode && controlsReady) {
-                    // Consume before the request. No deferred retry may override a later user choice.
-                    tabFocus.pending = null
-                    if (inputEpoch?.current === pending.input && currentTransferOwner == pending.owner &&
-                        runtime.snapshot().transfer?.owner == pending.owner && currentRequestedPane == null &&
-                        (pending.destinationMode != "shared" || pending.sharedBinding === currentSharedFoldersRoute?.binding) &&
-                        view.hasWindowFocus() && inputMode.inputMode == InputMode.Keyboard && it.isAttached) {
-                        requester.requestFocus()
+
+    private fun bindCold(recovery: SharedFoldersColdRecovery?, prominent: Boolean) {
+        if (recovery === coldKey) {
+            coldNotice?.setProminent(prominent)
+            return
+        }
+        coldNotice?.view?.let { header.removeView(it); ui.release(it) }
+        coldKey = recovery
+        coldNotice = recovery?.let { SharedFoldersColdRecoveryNotice(ui, it, prominent, inputEpoch) }
+        coldNotice?.view?.let { header.addView(it) }
+    }
+
+    private fun bindPanel(live: TransferRuntimeSnapshot) {
+        val state = binding
+        val owner = selectedOwner(live)
+        val actual = live.transfer
+        // A retirement snapshot from another generation must never appear in the next account.
+        val snapshot = actual?.takeIf {
+            it.owner == null || it.owner.accountId == state.accountId && it.owner.accountGeneration == state.accountGeneration
+        } ?: TransferSnapshot(null, emptyList(), live.error, live.retiring)
+        val selection = state.requestedRecipient
+        val choices = deviceSendRecipients(selection, owner, recipients, state.isRecipientSelectionCurrent(selection))
+        val error = localError ?: lookupError
+        sendError.show(error != null)
+        sendError.setText(error.orEmpty())
+        dismissError.show(error != null)
+        runtimeError.show(live.error != null)
+        runtimeError.setText(live.error.orEmpty())
+        val displaySelection = selection?.takeIf {
+            it.owner.accountId == state.accountId && it.owner.accountGeneration == state.accountGeneration
+        }
+        selectedGroup.show(displaySelection != null)
+        if (displaySelection != null) {
+            selectedLabel.setText("Selected device: ${displaySelection.deviceName}")
+            selectedAccount.text = "Account: ${displaySelection.recipient.accountId}"
+            selectedDevice.text = "Device: ${displaySelection.recipient.deviceId}"
+            selectedAccount.show(choices.isEmpty())
+            selectedDevice.show(choices.isEmpty())
+        }
+        fun label(peer: TransferRecipient) = TransferRecipientLabel(peer, state.accountName(peer.accountId), state.deviceName(peer))
+        val receiptPeers = recipients.takeIf { owner != null && lookupOwner == owner && confirmedRevision == snapshot.recipientRevision }
+        panel.render(
+            snapshot = snapshot,
+            recipients = choices.map(::label),
+            receiptPeers = receiptPeers?.map(::label),
+            explicitRecipientSelection = selection != null,
+            restoredComposerReady = error == null && live.error == null && !sharedFileActivity.inbox.snapshot(sharedFileActivity.owner).busy,
+            loadingRecipients = loading,
+            emptyRecipientsMessage = if (selection == null) "Connect a device or person to send a file."
+                else "The selected device is unavailable in the current list. Refresh devices or explicitly choose another recipient.",
+            submittedTransfer = sharedFileActivity.submittedTransfer,
+            requestedSubmittedTransfer = sharedFileActivity.requestedSubmittedTransfer,
+            onSubmittedTransferShown = { if (binding.visible && pane == FilesPane.SendFiles && selectedOwner() == it.owner)
+                sharedFileActivity.observeSubmittedTransferRow(it) },
+            incomingReview = state.incomingReview,
+            incomingReviewCurrent = { binding.visible && pane == FilesPane.SendFiles && binding.incomingReviewCurrent(it) },
+            onIncomingReviewFinished = { binding.onIncomingReviewFinished(it) },
+            onRefreshRecipients = { lookup?.refresh() },
+            onOpenDevices = state.onOpenDevices,
+            onOpenPeople = state.onOpenPeople,
+            onSelectFile = { chooseSource(owner, it) },
+            onChooseDestination = { session ->
+                if (pane == FilesPane.SendFiles && owner != null && selectedOwner() == owner) {
+                    runCatching { sharedFileActivity.chooseDestination(owner, session) }.onFailure {
+                        localError = "Finish the current file selection before choosing a destination."
+                        invalidate()
                     }
                 }
-            }
-            return modifier to { focused }
+            },
+            onAcceptSavedDestination = { withSession(owner, it, runtime::acceptSavedDestination) },
+            onDecline = { withSession(owner, it, runtime::decline) },
+            onCancel = { withSession(owner, it, runtime::cancel) },
+            onResume = { withSession(owner, it, runtime::resume) },
+            onResolve = { withSession(owner, it, runtime::reconcile) },
+            onCloseSession = { withSession(owner, it, runtime::retrySessionClose) },
+        )
+    }
+
+    fun onBack(): Boolean = if (!binding.visible || closed) false else when (pane) {
+        FilesPane.AppFolders -> managed.back()
+        FilesPane.SharedFolders -> shared?.onBack() == true
+        else -> false
+    }
+
+    fun save(outState: Bundle) {
+        outState.putBundle(STATE_KEY, Bundle().apply {
+            putString("pane", (restoredPane ?: pane).wire)
+            putString("account", if (restoredPane != null) restoredAccount else binding.accountId)
+            putLong("generation", if (restoredPane != null) restoredGeneration ?: 0 else binding.accountGeneration)
+            putInt("headerScroll", headerScroll.saveScrollPosition())
+            putInt("sendScroll", sendScroll.saveScrollPosition())
+            putBundle("sendPanel", panel.save())
+            putBundle("managed", managed.save())
+            putBundle("shared", shared?.save() ?: sharedSaved)
+        })
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        main.removeCallbacks(repaintQueued)
+        modelUpdates.cancel()
+        subscriptions.forEach { it.close() }
+        sourceValidator?.close()
+        visibleLease?.close()
+        clearLookup()
+        panel.close()
+        managed.close()
+        shared?.close()
+        bindCold(null, false)
+        if (bound && binding.visible && pane == FilesPane.FolderSync)
+            bindEmbedded(false, binding.accountId, binding.accountGeneration, binding.enabled)
+        toolbarActions?.let(toolbar::removeView)
+        tabs.close()
+        stages.removeView(embeddedView)
+        ui.release(view)
+    }
+
+    private fun View.show(show: Boolean) {
+        visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    /** Both owners keep their original controls mounted. Measuring labels at the current font
+     * scale lets split-screen and larger text stack the action pair without shortening labels.
+     */
+    private class FilesToolbar(private val tabs: View, private val actions: View?) : LinearLayout(tabs.context) {
+        private val gap = (8 * resources.displayMetrics.density + 0.5f).toInt()
+
+        init {
+            isBaselineAligned = false
+            addView(tabs, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            actions?.let { addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)) }
         }
-        val (syncFocus, syncFocused) = tabFocusModifier("sync")
-        val (sendFocus, sendFocused) = tabFocusModifier("send")
-        val (appsFocus, appsFocused) = tabFocusModifier("apps")
-        // Sync embeds these controls in a Box; keep one movable column and one dialog owner.
-        Column {
-            FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { selectFilesMode("sync", syncFocused()) },
-                    modifier = syncFocus.heightIn(min = 48.dp).semantics { selected = currentFilesMode == "sync"; role = Role.Tab },
-                    colors = ButtonDefaults.textButtonColors(containerColor =
-                        if (currentFilesMode == "sync") MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                        contentColor = if (currentFilesMode == "sync") MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.primary),
-                ) { Text("Folder sync") }
-                TextButton(onClick = { selectFilesMode("send", sendFocused()) },
-                    modifier = sendFocus.heightIn(min = 48.dp).semantics { selected = currentFilesMode == "send"; role = Role.Tab },
-                    colors = ButtonDefaults.textButtonColors(containerColor =
-                        if (currentFilesMode == "send") MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                        contentColor = if (currentFilesMode == "send") MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.primary),
-                ) { Text("Send files") }
-                TextButton(onClick = { selectFilesMode("apps", appsFocused()) },
-                    modifier = appsFocus.heightIn(min = 48.dp).semantics { selected = currentFilesMode == "apps"; role = Role.Tab },
-                    colors = ButtonDefaults.textButtonColors(containerColor =
-                        if (currentFilesMode == "apps") MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                        contentColor = if (currentFilesMode == "apps") MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.primary),
-                ) { Text("App folders") }
-                if (currentSharedFoldersRoute != null) {
-                    val (sharedFocus, sharedFocused) = tabFocusModifier("shared")
-                    TextButton(onClick = { if (currentSharedFoldersRoute != null) selectFilesMode("shared", sharedFocused()) },
-                        modifier = sharedFocus.heightIn(min = 48.dp).semantics { selected = currentFilesMode == "shared"; role = Role.Tab },
-                        colors = ButtonDefaults.textButtonColors(containerColor =
-                            if (currentFilesMode == "shared") MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                            contentColor = if (currentFilesMode == "shared") MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.primary),
-                    ) { Text("Shared folders") }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val natural = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            val pair = actions?.takeIf { it.visibility != GONE }
+            val sideBySide = if (pair == null) false else {
+                tabs.measure(natural, natural)
+                pair.measure(natural, natural)
+                View.MeasureSpec.getMode(widthMeasureSpec) == View.MeasureSpec.UNSPECIFIED ||
+                    tabs.measuredWidth.toLong() + gap + pair.measuredWidth <= View.MeasureSpec.getSize(widthMeasureSpec)
+            }
+            orientation = if (sideBySide) HORIZONTAL else VERTICAL
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            (tabs.layoutParams as LayoutParams).width = if (sideBySide) LayoutParams.WRAP_CONTENT else LayoutParams.MATCH_PARENT
+            if (pair != null) {
+                (pair.layoutParams as LayoutParams).apply {
+                    marginStart = if (sideBySide) gap else 0
+                    topMargin = if (sideBySide) 0 else gap
+                    resolveLayoutDirection(this@FilesToolbar.layoutDirection)
                 }
             }
-            currentColdRecovery?.let {
-                com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecoveryNotice(it,
-                    prominent = currentFilesMode == "shared" || currentFilesMode == "apps")
-            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
-    } }
-    Column(Modifier.fillMaxSize()) {
-        sharedFoldersController?.notice?.value?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (effectiveFilesMode == "sync") folderSync(sectionTabs) else {
-          sectionTabs()
-          if (effectiveFilesMode == "apps") appFolders() else if (effectiveFilesMode == "shared") {
-            sharedFoldersRoute?.let { route ->
-                SharedFoldersScreen(route.ui, onIntent = { intent -> route.dispatch(intent, currentSharedFoldersHost) })
-            }
-          } else {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
-                (localError ?: recipientLookupError)?.let { error ->
-                    Text(error, color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = {
-                        if (localError != null) localError = null else recipientLookupError = null
-                    }) { Text("Dismiss") }
-                }
-                runtimeState.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                val snapshot = runtimeState.transfer ?: TransferSnapshot(null, emptyList(), runtimeState.error, runtimeState.retiring)
-                val choices = deviceSendRecipients(requestedRecipient, owner,
-                    recipients.takeIf { recipientsOwner == owner }.orEmpty(), isRecipientSelectionCurrent(requestedRecipient))
-                requestedRecipient?.let { selection ->
-                    Text("Selected device: ${selection.deviceName}", style = MaterialTheme.typography.titleSmall)
-                    if (choices.isEmpty()) TransferIdentityDetails(selection.recipient)
-                    TextButton(onClick = onClearRecipientSelection) { Text("Show all connected devices") }
-                }
-                fun peerLabel(peer: TransferRecipient) = TransferRecipientLabel(peer, accountName(peer.accountId), deviceName(peer))
-                val receiptPeers = recipients.takeIf {
-                    owner != null && recipientsOwner == owner && confirmedRecipientRevision == snapshot.recipientRevision
-                }
-                FileTransfersPanel(
-                    snapshot = snapshot,
-                    submittedTransfer = sharedUi?.submittedTransfer,
-                    requestedSubmittedTransfer = sharedUi?.requestedSubmittedTransfer,
-                    onSubmittedTransferShown = { sharedUi?.observeSubmittedTransferRow(it) },
-                    recipients = choices.map(::peerLabel),
-                    receiptPeers = receiptPeers?.map(::peerLabel),
-                    loadingRecipients = loadingRecipients,
-                    explicitRecipientSelection = requestedRecipient != null,
-                    incomingReview = incomingReview,
-                    incomingReviewCurrent = incomingReviewCurrent,
-                    onIncomingReviewFinished = onIncomingReviewFinished,
-                    restoredComposerReady = localError == null && recipientLookupError == null && runtimeState.error == null &&
-                        sharedUi != null && composer?.busy == false,
-                    emptyRecipientsMessage = if (requestedRecipient != null)
-                        "The selected device is unavailable in the current list. Refresh devices or explicitly choose another recipient."
-                    else "Connect a device or person to send a file.",
-                    onRefreshRecipients = ::refreshRecipients,
-                    onOpenDevices = onOpenDevices,
-                    onOpenPeople = onOpenPeople,
-                    onSelectFile = { recipient ->
-                        val selected = owner
-                        val currentRuntime = runtime.snapshot()
-                        val eligible = deviceSendRecipients(requestedRecipient, selected,
-                            recipients.takeIf { recipientsOwner == selected }.orEmpty(), isRecipientSelectionCurrent(requestedRecipient))
-                        if (selected == null || currentRuntime.transfer?.owner != selected || currentRuntime.retiring || recipient !in eligible) {
-                            localError = "The selected device or account changed. Refresh devices before choosing a file."
-                        } else {
-                            runCatching {
-                                checkNotNull(sharedUi).chooseSource(selected, recipient, requestedRecipient)
-                            }.onFailure {
-                                localError = "Finish the current file selection before opening another picker."
-                            }
-                        }
-                    },
-                    onChooseDestination = { session ->
-                        val selected = owner
-                        if (selected != null) runCatching {
-                            checkNotNull(sharedUi).chooseDestination(selected, session)
-                        }.onFailure {
-                            localError = "Finish the current file selection before choosing a destination."
-                        }
-                    },
-                    onAcceptSavedDestination = { id -> owner?.let { observe(runtime.acceptSavedDestination(it, id)) } },
-                    onDecline = { id -> owner?.let { observe(runtime.decline(it, id)) } },
-                    onCancel = { id -> owner?.let { observe(runtime.cancel(it, id)) } },
-                    onResume = { id -> owner?.let { observe(runtime.resume(it, id)) } },
-                    onResolve = { id -> owner?.let { observe(runtime.reconcile(it, id)) } },
-                    onCloseSession = { id -> owner?.let { observe(runtime.retrySessionClose(it, id)) } },
-                )
-            }
+    }
+
+    private class BoundedFilesHeader(context: Context) : FrameLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val bounded = View.MeasureSpec.getMode(heightMeasureSpec) != View.MeasureSpec.UNSPECIFIED
+            val available = View.MeasureSpec.getSize(heightMeasureSpec)
+            val minimumBody = (96 * resources.displayMetrics.density).toInt()
+            val cap = maxOf(available / 2, available - minimumBody)
+            val spec = if (bounded) View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST) else heightMeasureSpec
+            super.onMeasure(widthMeasureSpec, spec)
         }
-        }
+    }
+
+    private companion object {
+        const val STATE_KEY = "centeral.native.files.workspace"
+        val ordinaryTabs = listOf(NativeChoice("sync", "Folder sync"), NativeChoice("send", "Send files"), NativeChoice("apps", "App folders"))
+        val allTabs = ordinaryTabs + NativeChoice("shared", "Shared folders")
     }
 }
-

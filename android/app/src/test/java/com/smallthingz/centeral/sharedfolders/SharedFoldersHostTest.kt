@@ -1,6 +1,5 @@
 package com.smallthingz.centeral.sharedfolders
 
-import androidx.compose.runtime.mutableStateOf
 import com.smallthingz.centeral.transfer.FilesPane
 import org.junit.Assert.*
 import org.junit.Test
@@ -13,7 +12,7 @@ class SharedFoldersHostTest {
     private fun state() = SharedFoldersHostState(SharedFoldersSnapshot(context, owner, empty, SharedFoldersAvailability.Ready),
         SharedFoldersCapability.entries.toSet())
     private class Host(initial: SharedFoldersHostState) : SharedFoldersHostBinding {
-        override val state = mutableStateOf(initial)
+        override val state = SharedFoldersMutableState(initial)
         val sent = mutableListOf<SharedFoldersIntent>()
         override fun dispatch(intent: SharedFoldersIntent) { sent += intent }
     }

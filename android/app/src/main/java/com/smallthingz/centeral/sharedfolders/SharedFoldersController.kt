@@ -3,8 +3,6 @@ package com.smallthingz.centeral.sharedfolders
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.result.ActivityResult
-import androidx.compose.runtime.State
-import androidx.compose.runtime.mutableStateOf
 import com.smallthingz.centeral.CenteralApplication
 import com.smallthingz.centeral.ProcessAccountOperations
 import com.smallthingz.centeral.livefolder.*
@@ -13,7 +11,7 @@ import org.json.JSONObject
 
 /** Application-lifetime presentation of the retained backend. No Activity, URI, or current-account
  * lookup can replace the original session which issued an entry or a destination request. */
-internal class SharedFoldersController private constructor(private val application: CenteralApplication) {
+internal class SharedFoldersController private constructor(private val application: CenteralApplication) : SharedFoldersPresentation {
     private val main = Handler(Looper.getMainLooper())
     private val process = SafCopyProcessOwner.get(application)
     private val uploads = SafUploadProcessOwner.get(application)
@@ -36,12 +34,12 @@ internal class SharedFoldersController private constructor(private val applicati
     private val draftFailures = mutableSetOf<String>()
     private var preparingFolder = false
     private val account = ProcessAccountOperations.get(application)
-    private val mutableBinding = mutableStateOf<SharedFoldersHostBinding?>(null)
-    val binding: State<SharedFoldersHostBinding?> get() = mutableBinding
-    private val mutableNotice = mutableStateOf<String?>(null)
-    val notice: State<String?> get() = mutableNotice
-    private val mutableColdRecovery = mutableStateOf<SharedFoldersColdRecovery?>(null)
-    val coldRecovery: State<SharedFoldersColdRecovery?> get() = mutableColdRecovery
+    private val mutableBinding = SharedFoldersMutableState<SharedFoldersHostBinding?>(null)
+    override val binding: SharedFoldersState<SharedFoldersHostBinding?> get() = mutableBinding
+    private val mutableNotice = SharedFoldersMutableState<String?>(null)
+    override val notice: SharedFoldersState<String?> get() = mutableNotice
+    private val mutableColdRecovery = SharedFoldersMutableState<SharedFoldersColdRecovery?>(null)
+    override val coldRecovery: SharedFoldersState<SharedFoldersColdRecovery?> get() = mutableColdRecovery
     private var snapshot = process.snapshot()
     private var exportSnapshot = exports.currentView()
     private var revision = 0L
@@ -64,7 +62,7 @@ internal class SharedFoldersController private constructor(private val applicati
     private val quarantined = mutableSetOf<String>()
     private val stoppingExports = mutableSetOf<Pair<String, SafExportOwner>>()
     private inner class Bound(initial: SharedFoldersHostState) : SharedFoldersHostBinding {
-        override val state = mutableStateOf(initial)
+        override val state = SharedFoldersMutableState(initial)
         override fun dispatch(intent: SharedFoldersIntent) = this@SharedFoldersController.dispatch(intent)
     }
     private val processSubscription: AutoCloseable
@@ -119,7 +117,7 @@ internal class SharedFoldersController private constructor(private val applicati
             }
         } }
     }
-    fun attachVisible(): AutoCloseable {
+    override fun attachVisible(): AutoCloseable {
         checkMain(); if (visibleHosts == 0) catalogAttempted = false
         visibleHosts++; onVisible()
         var closed = false

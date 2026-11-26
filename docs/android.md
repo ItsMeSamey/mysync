@@ -1,6 +1,7 @@
 # Android
 
-The Android client is a native Jetpack Compose application backed by the same
+The Android client uses Kotlin-UI native Views, with Reverb appearance and
+interaction patterns. It is backed by the same
 Rust provider, account format, HyperDHT transport, and serialized
 `centeral-sdk` protocol as the desktop application. Centeral uses its internal
 JNI bridge for built-in features. Installed apps send serialized requests
@@ -9,9 +10,10 @@ reviewed package and resource permissions.
 
 ## Requirements
 
+- Android 9+ (API 28) device
 - Android SDK platform 37.2, Build Tools 37.0.0, and NDK 29.0.14206865
 - JDK 17 through 26, or JDK 27 with Gradle 9.8 or newer (the app targets Java 17 bytecode)
-- Installed Gradle 9.7.1 or newer for Main
+- Gradle 9.7.1 or newer for Main and Sync
 - Rust target for the ABI being built (`aarch64-linux-android` by default;
   `x86_64-linux-android` when selecting x86_64)
 - cargo-ndk: `cargo install cargo-ndk --version 4.1.2 --locked`
@@ -35,7 +37,8 @@ python3 scripts/prepare-source.py wrappers
 
 The setup verifies the pinned launcher against the handoff SHA-256 and writes
 the ignored `android/gradle/wrapper/gradle-wrapper.jar` in each checkout. The companion
-wrapper properties select Gradle 9.5.0. Use JDK 21 for both Main and companion
+Sync wrapper properties select Gradle 9.7.1 and verify its distribution hash.
+The SSH companion retains its existing wrapper. Use JDK 21 for Main and Sync
 builds and for Main's Robolectric tests.
 
 Build the ARM64 APKs for Main with the installed Gradle.
@@ -59,9 +62,11 @@ cd android
 JAVA_HOME=/path/to/jdk-21 gradle :app:testDebugUnitTest
 ```
 
-The UI follows Android light/dark mode and Material You dynamic system colors on
-Android 12 and newer. QR codes always render black on white so scanners do not
-receive an inverted payload in dark mode.
+The UI uses Kotlin-UI's Reverb palette, typography, controls and modal behavior.
+System, Light and Dark appearance choices rebind retained views. QR codes always
+render black on white so scanners do not receive an inverted payload in dark
+mode. The [migration status](kotlin-ui-migration.md) lists outstanding build and
+runtime verification; the new UI is not yet qualified for production.
 
 Device invites contain the account public ID plus a short-lived, single-use
 code—not the recovery key. A joining phone uses a fresh device-specific Ed25519

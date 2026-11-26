@@ -2,10 +2,15 @@ import org.gradle.api.tasks.Exec
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 apply(from = "../first-party-notices.gradle")
+
+// NavigationEvent DTO annotations are binary-only; native Views need no Compose runtime.
+configurations.configureEach {
+    exclude(group = "androidx.compose.runtime", module = "runtime-annotation")
+    exclude(group = "androidx.compose.runtime", module = "runtime-annotation-android")
+}
 
 val centeralAndroidAbi = providers.gradleProperty("centeralAndroidAbi").orElse("arm64-v8a")
 val centeralNdkVersion = "29.0.14206865"
@@ -25,7 +30,7 @@ android {
         manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync"
         buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels\"")
         buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop\"")
-        minSdk = 26
+        minSdk = 28
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-alpha"
@@ -41,7 +46,6 @@ android {
         getByName("release").jniLibs.srcDir(layout.buildDirectory.dir("generated/rustJni/release").get().asFile)
     }
     buildFeatures {
-        compose = true
         buildConfig = true
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
@@ -129,18 +133,15 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(buildR
 tasks.matching { it.name == "preQaBuild" }.configureEach { dependsOn(buildRustQa) }
 
 dependencies {
+    implementation(project(":native-ui"))
     implementation(project(":folder-sync-feature"))
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // The main-owned managed folder worker uses WorkManager directly.
     implementation("androidx.work:work-runtime-ktx:2.11.2")
-    implementation("androidx.compose.material:material-icons-extended")
-    implementation(platform("androidx.compose:compose-bom:2026.08.00"))
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.activity:activity-ktx:1.13.0")
     implementation("androidx.core:core-ktx:1.19.0")
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui")
     implementation("androidx.graphics:graphics-path:1.1.0")
     val cameraXVersion = "1.6.2"
     implementation("androidx.camera:camera-core:$cameraXVersion")
@@ -151,7 +152,6 @@ dependencies {
     // Keep the scanner stack aligned with Binary Eye: CameraX frames decoded by
     // the current FOSS ZXing-C++ wrapper, including flexible page-size support.
     implementation("com.github.markusfisch:zxing-cpp:v3.1.1.3")
-    debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.15.1")
 }

@@ -62,7 +62,8 @@
             android:authorities="${applicationId}.ipc"
             android:exported="true"
             android:permission="${applicationId}.permission.USE_PROVIDER" />
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:enableOnBackInvokedCallback="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

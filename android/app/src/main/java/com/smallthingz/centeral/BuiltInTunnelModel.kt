@@ -5,12 +5,11 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -103,8 +102,11 @@ internal class BuiltInTunnelModel(
     private var client: BuiltInTunnelClient? = null
     private var closed = false
     private var polling = false
-    var state by mutableStateOf(BuiltInTunnelUiState())
-        private set
+    private val mutableUiState = MutableStateFlow(BuiltInTunnelUiState())
+    val uiState = mutableUiState.asStateFlow()
+    var state: BuiltInTunnelUiState
+        get() = mutableUiState.value
+        private set(value) { mutableUiState.value = value }
 
     fun bind(binding: BuiltInTunnelBinding?) {
         val previous: BuiltInTunnelClient?

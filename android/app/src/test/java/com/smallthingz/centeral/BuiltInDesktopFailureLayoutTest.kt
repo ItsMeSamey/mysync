@@ -1,22 +1,13 @@
 package com.smallthingz.centeral
 
 import android.app.Application
+import android.graphics.Rect
 import android.os.Looper
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.ComponentActivity
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.Recomposer
-import androidx.compose.runtime.snapshots.Snapshot
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.unit.Density
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -28,9 +19,12 @@ import com.smallthingz.centeral.desktop.DesktopViewerCloseResult
 import com.smallthingz.centeral.desktop.DesktopViewerController
 import com.smallthingz.centeral.desktop.DesktopViewerPhase
 import com.smallthingz.centeral.desktop.DesktopViewerState
+import com.smallthingz.centeral.desktop.DesktopWorkspace
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
@@ -38,16 +32,20 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.text.view.ParagraphView
 import java.time.Duration
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 
-/** Real Compose layout/actions and the normal closure owner; no native session or transport. */
+/** Exercises the mounted native desktop layout and its actions with the normal closure owner. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w360dp-h480dp-port-mdpi")
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -141,7 +139,7 @@ class BuiltInDesktopFailureLayoutTest {
     }
 
     private class Fixture : AutoCloseable {
-        private val activity = Robolectric.buildActivity(ComponentActivity::class.java)
+        private val activity by lazy { Robolectric.buildActivity(ComponentActivity::class.java) }
         private val wasPaused = ShadowChoreographer.isPaused()
         private val frameDelay = ShadowChoreographer.getFrameDelay()
         private val job = SupervisorJob()
@@ -150,9 +148,10 @@ class BuiltInDesktopFailureLayoutTest {
         lateinit var viewer: FailedViewer
         lateinit var model: BuiltInDesktopModel
             private set
-        private var host: ComposeView? = null
+        private val originalFontScale = RuntimeEnvironment.getFontScale()
+        private lateinit var ui: CenteralNativeUi
+        private lateinit var host: BuiltInDesktops
         private lateinit var decor: View
-        private var compositionObserved = false
 
         init {
             try {
@@ -175,65 +174,74 @@ class BuiltInDesktopFailureLayoutTest {
                 val target = RemoteDesktopTarget("b".repeat(64), "b".repeat(64))
                 model.updateTargets(ACCOUNT, 1, listOf(target), loading = false, error = null)
                 model.request(target, ACCOUNT, 1)
+                RuntimeEnvironment.setFontScale(1.3f)
                 val scene = activity.setup().visible().get()
                 decor = scene.window.decorView
-                val view = ComposeView(scene).also { host = it }
-                scene.setContentView(view)
-                view.setContent {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 1.3f)) {
-                        MaterialTheme { BuiltInDesktops(model, onOpenPeople = { error("Unexpected People action") }) }
-                    }
+                ui = CenteralNativeUi(scene, dark = false)
+                host = BuiltInDesktops(ui, model) { error("Unexpected People action") }
+                scene.setContentView(host)
+                ui.bindWindow(host)
+                await("attached failed desktop layout") {
+                    host.isAttachedToWindow && host.isLaidOut &&
+                        shownViews().count { it is DesktopWorkspace } == 1 && viewer.awaitCalls == 1
                 }
-                await("attached failed desktop layout") { roots(decor).size == 1 && viewer.awaitCalls == 1 }
-                compositionObserved = true
             } catch (failure: Throwable) {
                 try { close() } catch (cleanupFailure: Throwable) { failure.addSuppressed(cleanupFailure) }
                 throw failure
             }
         }
 
-        fun textCount(text: String): Int = nodes().count { hasText(it, text) }
+        private fun shownViews(): List<View> = buildList {
+            fun visit(view: View) {
+                if (view.visibility != View.VISIBLE) return
+                add(view)
+                if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
+            }
+            visit(host)
+        }
+
+        fun textCount(text: String): Int = shownViews().filterIsInstance<ParagraphView>().count { it.getText() == text }
+
         fun assertNoVideoOrControlStatus() {
             assertEquals(0, textCount("Viewing only"))
             assertEquals(0, textCount("Control paused"))
             assertEquals(0, textCount("Keyboard"))
             assertEquals(0, textCount("Resume control"))
-            assertFalse(nodes().any { it.config.contains(SemanticsProperties.ContentDescription) &&
-                "Remote desktop video" in it.config[SemanticsProperties.ContentDescription] })
+            assertFalse(shownViews().any { it.contentDescription == "Remote desktop video" })
         }
-        private fun button(label: String): SemanticsNode = nodes().filter { hasText(it, label) }
-            .mapNotNull { initial ->
-                var current: SemanticsNode? = initial
-                while (current != null) {
-                    val node = current
-                    if (node.config.contains(SemanticsActions.OnClick)) return@mapNotNull node
-                    current = node.parent
-                }
-                null
-            }.distinctBy { it.id }.single()
+
+        private fun button(label: String): NativeMaterialButtonView =
+            shownViews().filterIsInstance<NativeMaterialButtonView>().single { it.label.getText() == label }
+
         fun assertVisibleButton(label: String) {
-            val node = button(label)
-            val bounds = node.touchBoundsInRoot
-            assertFalse("$label must be enabled", node.config.contains(SemanticsProperties.Disabled))
-            assertTrue("$label must have a 48dp target: $bounds", bounds.height >= 48f && bounds.width >= 48f)
-            val view = roots(decor).single().view
-            assertTrue("$label must fit the compact viewport: $bounds in ${view.width}x${view.height}",
-                bounds.left >= -0.5f && bounds.top >= -0.5f && bounds.right <= view.width + 0.5f && bounds.bottom <= view.height + 0.5f)
+            val button = button(label)
+            val node = requireNotNull(button.createAccessibilityNodeInfo())
+            assertTrue("$label must be enabled", node.isEnabled)
+            assertTrue("$label must expose its click action",
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+            val target = button.parent as NativeButtonTouchTarget
+            val bounds = Rect()
+            val viewport = Rect()
+            assertTrue("$label must be visible", target.getGlobalVisibleRect(bounds))
+            assertTrue(host.getGlobalVisibleRect(viewport))
+            val minimum = 48 * host.resources.displayMetrics.density
+            assertTrue("$label must have a 48dp target: $bounds", bounds.height() >= minimum && bounds.width() >= minimum)
+            assertTrue("$label must fit the compact viewport: $bounds in $viewport",
+                viewport.contains(bounds) && bounds.width() == target.width && bounds.height() == target.height)
         }
+
         fun click(label: String) {
             assertVisibleButton(label)
-            assertTrue(requireNotNull(button(label).config[SemanticsActions.OnClick].action).invoke())
+            assertTrue(button(label).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         }
+
         fun await(description: String, ready: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             do {
-                // Deliver pending observable writes before advancing this test's frame.
-                Snapshot.sendApplyNotifications()
                 shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
                 decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY))
                 decor.layout(0, 0, 360, 480)
-                roots(decor).forEach { it.measureAndLayoutForTest() }
                 if (ready()) return
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
@@ -247,72 +255,32 @@ class BuiltInDesktopFailureLayoutTest {
             append("cleanupPending=${model.cleanupPending}, cleanupFailed=${model.cleanupFailed}, canRequest=${model.canRequest}; ")
             append("counts[session=${textCount(ERROR)}, cleanup=${textCount(CLEANUP_ERROR)}, ")
             append("retry=${textCount("Retry cleanup")}, dismiss=${textCount("Dismiss")}]; ")
-            val currentRoots = roots(decor)
-            append("rootCount=${currentRoots.size}; ")
-            append("recomposers=" + runCatching {
-                captureFixtureRecomposers().map {
-                    "state=${it.currentState.value}, changes=${it.changeCount}, pending=${it.hasPendingWork}"
-                }.toString()
-            }.getOrElse { "unavailable:${it.javaClass.name}" } + "; ")
-            currentRoots.take(2).forEachIndexed { index, root ->
-                append("root$index=${root.view.width}x${root.view.height}; ")
-                for ((kind, start) in listOf("merged" to root.semanticsOwner.rootSemanticsNode,
-                    "unmerged" to root.semanticsOwner.unmergedRootSemanticsNode)) {
-                    var remaining = 32
-                    fun visit(node: SemanticsNode) {
-                        if (remaining-- <= 0) return
-                        val text = if (node.config.contains(SemanticsProperties.Text))
-                            node.config[SemanticsProperties.Text].joinToString("|") { it.text }.take(160) else ""
-                        append("$kind[id=${node.id}, text=$text, bounds=${node.boundsInRoot}, ")
-                        append("click=${node.config.contains(SemanticsActions.OnClick)}, ")
-                        append("disabled=${node.config.contains(SemanticsProperties.Disabled)}]; ")
-                        node.children.forEach(::visit)
-                    }
-                    visit(start)
-                }
+            append("attached=${host.isAttachedToWindow}, viewport=${host.width}x${host.height}; ")
+            for (view in shownViews().take(64)) {
+                val bounds = Rect()
+                view.getGlobalVisibleRect(bounds)
+                val text = (view as? ParagraphView)?.getText().orEmpty().take(160)
+                append("${view.javaClass.simpleName}[text=$text, bounds=$bounds, enabled=${view.isEnabled}]; ")
             }
         }
-        private fun nodes(): List<SemanticsNode> = buildList {
-            fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-            roots(decor).singleOrNull()?.let { visit(it.semanticsOwner.rootSemanticsNode) }
-        }
-        private fun captureFixtureRecomposers(): List<Recomposer> {
-            if (!::decor.isInitialized) return emptyList()
-            val currentRoots = roots(decor)
-            check(currentRoots.isNotEmpty() || !compositionObserved) {
-                "Fixture Compose roots unavailable before Activity close"
-            }
-            return currentRoots.map { root ->
-                var current = root as? View
-                var context: Any? = null
-                var hops = 0
-                while (current != null && hops < 16) {
-                    context = current.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                    if (context != null || current === decor) break
-                    current = current.parent as? View
-                    hops++
-                }
-                check(context is Recomposer) { "Fixture-owned recomposer unavailable before Activity close (hops=$hops)" }
-                context
-            }.distinct()
-        }
-        private fun awaitFixtureCompositionShutdown(recomposers: List<Recomposer>, deadline: Long) {
-            if (recomposers.isEmpty()) return
-            check(System.nanoTime() < deadline) { "Cleanup deadline elapsed before Compose shutdown" }
-            do {
-                Snapshot.sendApplyNotifications()
+
+        private fun awaitUiShutdown(deadline: Long) {
+            if (!::ui.isInitialized) return
+            val owner = requireNotNull(ui.scope.coroutineContext[Job])
+            check(System.nanoTime() < deadline) { "Cleanup deadline elapsed before native UI shutdown" }
+            fun attached() = ::host.isInitialized && host.isAttachedToWindow
+            while ((!owner.isCompleted || attached()) && System.nanoTime() < deadline) {
                 shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                if (recomposers.all { it.currentState.value == Recomposer.State.ShutDown }) return
                 Thread.sleep(2)
-            } while (System.nanoTime() < deadline)
-            fail("Fixture-owned recomposers did not shut down: ${recomposers.map { it.currentState.value }}")
+            }
+            assertTrue("Fixture-owned UI scope must shut down", owner.isCancelled && owner.isCompleted)
+            assertFalse("Desktop host must detach", attached())
         }
+
         override fun close() {
             val failures = ArrayDeque<Throwable>()
-            var fixtureRecomposers = emptyList<Recomposer>()
-            var compositionCleanupDeadline = 0L
+            var shutdownDeadline = 0L
             for (cleanup in listOf<() -> Unit>(
-                { fixtureRecomposers = captureFixtureRecomposers() },
                 { if (::viewer.isInitialized) {
                     viewer.nextClose.complete(CLOSED)
                     viewer.nextClose = CompletableDeferred(CLOSED)
@@ -323,13 +291,14 @@ class BuiltInDesktopFailureLayoutTest {
                 { shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS) },
                 { assertEquals("No owned closure may remain", 0, closures.state.value.pending) },
                 { assertTrue("No join coroutine may remain", job.children.none()) },
-                { compositionCleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3) },
+                { shutdownDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3) },
                 { activity.close() },
-                { host?.disposeComposition() },
-                { awaitFixtureCompositionShutdown(fixtureRecomposers, compositionCleanupDeadline) },
+                { if (::ui.isInitialized) ui.close() },
+                { awaitUiShutdown(shutdownDeadline) },
                 { job.cancel() },
                 { ShadowChoreographer.setFrameDelay(frameDelay) },
                 { ShadowChoreographer.setPaused(wasPaused) },
+                { RuntimeEnvironment.setFontScale(originalFontScale) },
             )) {
                 try { cleanup() } catch (failure: Throwable) { failures.add(failure) }
             }
@@ -346,14 +315,5 @@ class BuiltInDesktopFailureLayoutTest {
         const val ERROR = "The desktop connection stopped. Reconnect to try again."
         const val CLEANUP_ERROR = "The previous native worker is still closing."
         val CLOSED = DesktopViewerCloseResult(true, true, failure = null, workerJoined = true)
-        fun hasText(node: SemanticsNode, text: String): Boolean = node.config.contains(SemanticsProperties.Text) &&
-            node.config[SemanticsProperties.Text].any { it.text == text }
-        fun roots(view: View): List<ViewRootForTest> = buildList {
-            fun visit(current: View) {
-                if (current is ViewRootForTest) add(current)
-                if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-            }
-            visit(view)
-        }
     }
 }

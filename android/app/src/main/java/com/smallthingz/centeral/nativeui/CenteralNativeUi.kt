@@ -1,0 +1,490 @@
+package com.smallthingz.centeral.nativeui
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import java.util.IdentityHashMap
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import smallthingz.ui.components.NativeColorScheme
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeHorizontalSeparator
+import smallthingz.ui.components.NativeLabeledTextField
+import smallthingz.ui.components.NativeLabeledTextFieldStyle
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeMaterialSwitchView
+import smallthingz.ui.components.NativeModalWindowRuntime
+import smallthingz.ui.components.NativeScreenSpacing
+import smallthingz.ui.components.NativeStatusBarProtection
+import smallthingz.ui.components.NativeText
+import smallthingz.ui.components.NativeTextStyle
+import smallthingz.ui.components.NativeToggleRow
+import smallthingz.ui.components.NativeWindowInsetsBinding
+import smallthingz.ui.reverb.ReverbDesign
+import smallthingz.ui.reverb.ReverbEnvironment
+import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.util.closePreservingPrimaryFailure
+
+internal enum class CenteralTextTone {
+    DEFAULT, MUTED, ERROR;
+
+    fun color(palette: NativeColorScheme): Int = when (this) {
+        DEFAULT -> palette.ink
+        MUTED -> palette.muted
+        ERROR -> palette.error
+    }
+}
+
+internal enum class CenteralButtonTier { FILLED, OUTLINED, TEXT }
+
+/** Main-thread owner for the activity window and its retained Kotlin-UI widgets. */
+internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) : AutoCloseable {
+    val context: Context get() = activity
+    var environment = ReverbEnvironment(context, dark)
+        private set
+    private val runtime = NativeModalWindowRuntime(context)
+    val scope: CoroutineScope get() = runtime.scope
+
+    private var darkTheme = dark
+    private var closed = false
+    private var windowBinding: WindowBinding? = null
+    private val backdrop = ReverbDesign.windowBackdrop(environment.palette)
+    private val controls = IdentityHashMap<View, Control>()
+    private val paletteObservers = LinkedHashMap<Any, () -> Unit>()
+    private val dialogs = mutableListOf<CenteralNativeDialog>()
+
+    private val windowLifecycle = object : DefaultLifecycleObserver {
+        override fun onStart(owner: LifecycleOwner) = runtime.setStarted(true)
+        override fun onStop(owner: LifecycleOwner) = runtime.setStarted(false)
+        override fun onDestroy(owner: LifecycleOwner) = close()
+    }
+
+    init {
+        check(activity.lifecycle.currentState != Lifecycle.State.DESTROYED)
+        activity.lifecycle.addObserver(windowLifecycle)
+    }
+
+    fun bindWindow(root: View, onInsets: (WindowInsetsCompat) -> Unit = {}) {
+        checkOpen()
+        val existing = windowBinding
+        if (existing?.root === root) {
+            existing.onInsets = onInsets
+            existing.latest?.let(onInsets)
+            return
+        }
+        check(existing == null) { "CenteralNativeUi already owns an activity content root" }
+        val window = activity.window
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        if (Build.VERSION.SDK_INT >= 29) root.isForceDarkAllowed = false
+        window.setBackgroundDrawable(backdrop)
+        // Reverb pairs a fixed, contrasting status surface with fixed status icon polarity.
+        val protection = ReverbDesign.statusBarProtection(context)
+        protection.applyWindowAppearance(window)
+        windowBinding = WindowBinding(root, protection, onInsets)
+        applyNavigationAppearance(root)
+    }
+
+    fun setDark(dark: Boolean) {
+        checkOpen()
+        if (darkTheme == dark) return
+        darkTheme = dark
+        val next = environment.withPalette(ReverbDesign.appearance.resolveColorScheme(context, dark))
+        environment = next
+        ReverbDesign.bindWindowBackdrop(backdrop, next.palette)
+        windowBinding?.root?.let(::applyNavigationAppearance)
+        for ((view, control) in controls.toMap()) {
+            if (environment !== next || closed) return
+            if (controls[view] === control) control.rebind(next)
+        }
+        for (dialog in dialogs.toList()) {
+            if (environment !== next || closed) return
+            dialog.bindTheme(next.theme)
+        }
+        for ((key, observer) in paletteObservers.toMap()) {
+            if (environment !== next || closed) return
+            if (paletteObservers[key] === observer) observer()
+        }
+    }
+
+    fun observePalette(onChanged: () -> Unit): AutoCloseable {
+        checkOpen()
+        val key = Any()
+        paletteObservers[key] = onChanged
+        return AutoCloseable { paletteObservers.remove(key) }
+    }
+
+    fun column(vararg children: View, gapDp: Int = NativeScreenSpacing.CONTROL_GAP_DP): LinearLayout =
+        linearLayout(LinearLayout.VERTICAL, children, gapDp)
+
+    fun row(vararg children: View, gapDp: Int = NativeScreenSpacing.CONTROL_GAP_DP): LinearLayout =
+        linearLayout(LinearLayout.HORIZONTAL, children, gapDp)
+
+    fun scroll(content: View, initialScrollPosition: Int = 0): CenteralNativeScroll {
+        checkOpen()
+        return track(CenteralNativeScroll(content, initialScrollPosition, environment),
+            dispose = CenteralNativeScroll::close, rebind = CenteralNativeScroll::bindTheme)
+    }
+
+    fun text(
+        text: String,
+        role: NativeTypographyRole = NativeTypographyRole.BODY_LARGE,
+        tone: CenteralTextTone = CenteralTextTone.DEFAULT,
+    ): ParagraphView = track(environment.paragraph(context, text, role, tone.color(environment.palette)),
+        rebind = { view, next -> next.bindParagraphStyle(view, role, tone.color(next.palette)) })
+
+    fun selectableText(text: String, tone: CenteralTextTone = CenteralTextTone.DEFAULT): TextView {
+        val metrics = NativeTypographyRole.BODY_LARGE.style
+        val view = NativeText(context, environment.palette.settingsControls,
+            NativeTextStyle(metrics.fontSizeSp, metrics.lineHeightSp, metrics.fontWeight)).apply {
+            this.text = text
+            setTextIsSelectable(true)
+        }
+        return track(view, rebind = { label, next ->
+            label.setTextColor(tone.color(next.palette))
+            label.highlightColor = next.appearance.outlinedField.selectionColor(next.palette.primary)
+        })
+    }
+
+    fun divider(): View = track(NativeHorizontalSeparator(context),
+        rebind = { view, next -> view.setColor(next.palette.outlineVariant) })
+
+    fun button(label: String, enabled: Boolean = true, onClick: () -> Unit): NativeMaterialButtonView =
+        button(label, enabled, CenteralButtonTier.FILLED, onClick)
+
+    fun button(
+        label: String,
+        enabled: Boolean = true,
+        tier: CenteralButtonTier,
+        onClick: () -> Unit,
+    ): NativeMaterialButtonView {
+        checkOpen()
+        val recipes = environment.appearance.buttons
+        val baseRecipe = when (tier) {
+            CenteralButtonTier.FILLED -> recipes.filled
+            CenteralButtonTier.OUTLINED -> recipes.text.copy(surface = recipes.filled.surface)
+            CenteralButtonTier.TEXT -> recipes.text
+        }
+        // Android parents dispatch inside the measured child bounds. Give the standalone
+        // button its full touch height while allowing wrapped labels to grow beyond it.
+        val recipe = baseRecipe.copy(surface = baseRecipe.surface.copy(
+            minimumHeightDp = maxOf(baseRecipe.surface.minimumHeightDp, baseRecipe.minimumTouchTargetDp),
+        ))
+        val view = NativeMaterialButtonView(context, recipe, environment.textDensity,
+            environment.sharedFontResolver, onClick = {})
+        val outline = if (tier == CenteralButtonTier.OUTLINED) GradientDrawable().also {
+            it.cornerRadius = dp(recipe.surface.radiusDp ?: 20f).toFloat()
+            it.setColor(Color.TRANSPARENT)
+            view.background = it
+        } else null
+        val control = ButtonControl(view, label, enabled, onClick, outline)
+        controls[view] = control
+        control.rebind(environment)
+        return view
+    }
+
+    fun bindButton(view: NativeMaterialButtonView, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+        val control = requireNotNull(controls[view] as? ButtonControl) { "Button belongs to a different owner" }
+        control.label = label
+        control.enabled = enabled
+        control.onClick = onClick
+        control.rebind(environment)
+    }
+
+    fun field(label: String, value: String, onChanged: (String) -> Unit): NativeLabeledTextField {
+        checkOpen()
+        val palette = environment.palette
+        val view = NativeLabeledTextField(context, palette.settingsControls, label,
+            NativeLabeledTextFieldStyle(errorColor = palette.error))
+        view.editor.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        view.editor.setSingleLine(true)
+        val control = FieldControl(view)
+        controls[view] = control
+        control.bind(value, onChanged)
+        return view
+    }
+
+    fun bindField(view: NativeLabeledTextField, value: String, onChanged: (String) -> Unit) {
+        val control = requireNotNull(controls[view] as? FieldControl) { "Field belongs to a different owner" }
+        control.bind(value, onChanged)
+    }
+
+    fun toggle(
+        label: String,
+        checked: Boolean,
+        enabled: Boolean = true,
+        onChanged: (Boolean) -> Unit,
+    ): NativeToggleRow {
+        checkOpen()
+        val control = ToggleControl(checked, enabled, onChanged,
+            environment.paragraph(context, label, NativeTypographyRole.BODY_LARGE, environment.palette.ink))
+        controls[control.view] = control
+        control.rebind(environment)
+        return control.view
+    }
+
+    fun bindToggle(view: NativeToggleRow, checked: Boolean, enabled: Boolean = true, onChanged: (Boolean) -> Unit) {
+        val control = requireNotNull(controls[view] as? ToggleControl) { "Toggle belongs to a different owner" }
+        control.checked = checked
+        control.enabled = enabled
+        control.onChanged = onChanged
+        control.rebind(environment)
+    }
+
+    fun group(vararg children: View): NativeGroupLayout {
+        checkOpen()
+        val recipe = environment.appearance.groupSurfaces.settingsGroup
+        val view = recipe.create(context)
+        children.forEach { view.addRow(it) }
+        return track(view, rebind = { group, next -> recipe.bind(group, next.palette) })
+    }
+
+    fun dialog(
+        title: String,
+        onDismiss: () -> Unit,
+        anchor: View? = null,
+        pinHeader: Boolean = false,
+        content: CenteralNativeDialog.() -> Unit,
+    ): CenteralNativeDialog {
+        checkOpen()
+        val launchAnchor = requireNotNull(anchor ?: dialogs.lastOrNull()?.body ?: windowBinding?.root) {
+            "Bind the activity content root before opening a dialog"
+        }
+        require(launchAnchor.isAttachedToWindow) { "Attach the activity or parent sheet before opening a dialog" }
+        val parent = dialogs.lastOrNull { it.contains(launchAnchor) }
+        val handle = CenteralNativeDialog(this, launchAnchor, parent, title, onDismiss, pinHeader)
+        dialogs.add(handle)
+        try {
+            handle.content()
+            handle.show()
+        } catch (failure: Throwable) {
+            throw checkNotNull(closePreservingPrimaryFailure(failure, handle::close))
+        }
+        return handle
+    }
+
+    internal fun isTopDialog(dialog: CenteralNativeDialog): Boolean = !closed && dialogs.lastOrNull() === dialog
+
+    internal fun removeDialog(dialog: CenteralNativeDialog) {
+        dialogs.remove(dialog)
+        var failure: Throwable? = null
+        for (child in dialogs.toList().asReversed()) {
+            if (child.parentDialog === dialog) {
+                failure = closePreservingPrimaryFailure(failure, child::close)
+            }
+        }
+        failure?.let { throw it }
+    }
+
+    /** Retire resources for a subtree that the route will not mount again. */
+    fun release(view: View) {
+        var failure: Throwable? = null
+        if (view is ViewGroup) {
+            val children = List(view.childCount) { view.getChildAt(it) }
+            for (child in children) failure = closePreservingPrimaryFailure(failure) { release(child) }
+        }
+        controls.remove(view)?.let { failure = closePreservingPrimaryFailure(failure, it::close) }
+        failure?.let { throw it }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        activity.lifecycle.removeObserver(windowLifecycle)
+        paletteObservers.clear()
+        var failure: Throwable? = null
+        for (dialog in dialogs.toList().asReversed()) {
+            failure = closePreservingPrimaryFailure(failure, dialog::close)
+        }
+        for (view in controls.keys.toList()) {
+            failure = closePreservingPrimaryFailure(failure) { controls.remove(view)?.close() }
+        }
+        failure = closePreservingPrimaryFailure(failure) { windowBinding?.close() }
+        windowBinding = null
+        failure = closePreservingPrimaryFailure(failure, runtime::close)
+        failure?.let { throw it }
+    }
+
+    internal fun dp(value: Float): Int = (value * environment.textDensity.density).roundToInt()
+
+    private fun checkOpen() = check(!closed) { "CenteralNativeUi is closed" }
+
+    private fun applyNavigationAppearance(root: View) {
+        WindowCompat.getInsetsController(activity.window, root).isAppearanceLightNavigationBars = !darkTheme
+    }
+
+    private fun linearLayout(orientation: Int, views: Array<out View>, gapDp: Int): LinearLayout {
+        checkOpen()
+        require(gapDp >= 0)
+        val gap = dp(gapDp.toFloat())
+        return LinearLayout(context).apply {
+            this.orientation = orientation
+            if (orientation == LinearLayout.HORIZONTAL) gravity = Gravity.CENTER_VERTICAL
+            views.forEachIndexed { index, view ->
+                val vertical = orientation == LinearLayout.VERTICAL
+                val params = LinearLayout.LayoutParams(if (vertical) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT)
+                if (index > 0) {
+                    if (vertical) params.topMargin = gap else params.marginStart = gap
+                }
+                addView(view, params)
+            }
+        }
+    }
+
+    private fun <V : View> track(
+        view: V,
+        dispose: (V) -> Unit = {},
+        rebind: (V, ReverbEnvironment) -> Unit,
+    ): V {
+        checkOpen()
+        controls[view] = object : Control {
+            override fun rebind(next: ReverbEnvironment) = rebind(view, next)
+            override fun close() = dispose(view)
+        }
+        rebind(view, environment)
+        return view
+    }
+
+    private interface Control : AutoCloseable {
+        fun rebind(next: ReverbEnvironment)
+        override fun close() = Unit
+    }
+
+    private inner class ButtonControl(
+        private val view: NativeMaterialButtonView,
+        var label: String,
+        var enabled: Boolean,
+        var onClick: () -> Unit,
+        private val outline: GradientDrawable?,
+    ) : Control {
+        override fun rebind(next: ReverbEnvironment) {
+            val palette = next.palette
+            outline?.setStroke(dp(1f).coerceAtLeast(1), if (enabled) palette.outline else palette.outlineVariant)
+            view.bind(label, enabled, palette.buttonPalette) {
+                if (!closed && enabled && controls[view] === this) onClick()
+            }
+        }
+
+        override fun close() {
+            onClick = {}
+            view.close()
+        }
+    }
+
+    private inner class FieldControl(private val view: NativeLabeledTextField) : Control, TextWatcher {
+        private var onChanged: (String) -> Unit = {}
+        private var ownerUpdate = false
+
+        init {
+            view.editor.addTextChangedListener(this)
+        }
+
+        fun bind(value: String, onChanged: (String) -> Unit) {
+            this.onChanged = onChanged
+            if (view.editor.text.toString() == value) return
+            ownerUpdate = true
+            try {
+                view.editor.setTextKeepState(value)
+            } finally {
+                ownerUpdate = false
+            }
+        }
+
+        override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+        override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
+        override fun afterTextChanged(text: Editable?) {
+            if (!closed && !ownerUpdate) onChanged(text?.toString().orEmpty())
+        }
+
+        override fun rebind(next: ReverbEnvironment) {
+            view.applyStyle(NativeLabeledTextFieldStyle(errorColor = next.palette.error))
+            view.applyPalette(next.palette.settingsControls)
+        }
+
+        override fun close() {
+            onChanged = {}
+            val editor = view.editor
+            editor.removeTextChangedListener(this)
+            val token = editor.windowToken.takeIf { editor.hasFocus() && editor.hasWindowFocus() }
+            view.setEditorEnabled(false)
+            editor.clearFocus()
+            if (token != null) context.getSystemService(InputMethodManager::class.java)
+                ?.hideSoftInputFromWindow(token, 0)
+        }
+    }
+
+    private inner class ToggleControl(
+        var checked: Boolean,
+        var enabled: Boolean,
+        var onChanged: (Boolean) -> Unit,
+        private val title: ParagraphView,
+    ) : Control {
+        val view = NativeToggleRow(context, title, null, NativeMaterialSwitchView(context, environment.palette),
+            onChanged = ::requestChange)
+
+        private fun requestChange(value: Boolean) {
+            if (!closed && enabled && controls[view] === this) onChanged(value)
+        }
+
+        override fun rebind(next: ReverbEnvironment) {
+            next.bindParagraphStyle(title, NativeTypographyRole.BODY_LARGE, next.palette.ink)
+            view.bindToggle(checked, enabled, next.palette, next.textDensity.density)
+        }
+
+        override fun close() {
+            onChanged = {}
+            view.close()
+        }
+    }
+
+    private class WindowBinding(
+        val root: View,
+        private val protection: NativeStatusBarProtection,
+        var onInsets: (WindowInsetsCompat) -> Unit,
+    ) : AutoCloseable {
+        var latest: WindowInsetsCompat? = null
+            private set
+        private val previousForeground = root.foreground
+        private val binding = NativeWindowInsetsBinding(root) { insets ->
+            latest = insets
+            protection.updateInsets(insets)
+            this.onInsets(insets)
+        }
+
+        init {
+            root.foreground = protection
+        }
+
+        override fun close() {
+            binding.close()
+            if (root.foreground === protection) root.foreground = previousForeground
+            onInsets = {}
+            latest = null
+        }
+    }
+}

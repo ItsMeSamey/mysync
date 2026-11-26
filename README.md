@@ -69,8 +69,8 @@ Centeral is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
 encrypted service tunnels.
 
-The desktop app is an Iced 0.14 application; Android uses Jetpack Compose over
-a thin Rust JNI bridge. Local calendar, contact, photo,
+The desktop app is an Iced 0.14 application; Android uses Kotlin-UI native Views
+and Reverb appearance over a thin Rust JNI bridge. Local calendar, contact, photo,
 file, or database apps use [`centeral-sdk`](crates/centeral-sdk); it discovers
 the running desktop app and sends operations over authenticated local IPC.
 Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
@@ -103,7 +103,7 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - Centralized KV, append-log, Hyperdrive, blob, reliable-message,
   stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
 - A responsive native Iced management interface with light and dark themes.
-- A Material You Android client that follows system color/appearance, scans and
+- An Android 9+ Kotlin-UI client with System, Light and Dark appearance, which scans and
   renders device-invite QR codes, and uses the same provider protocol as desktop.
 
 ## App integration

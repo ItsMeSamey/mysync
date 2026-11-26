@@ -123,7 +123,7 @@ class AccountOperationOwnerTest {
                 val retry = OnboardingCallbacks(owner, "", seen.last().accountGeneration)
                 assertTrue(retry.controls().draftEnabled)
                 assertTrue(retry.controls().submitEnabled)
-                // ActivityResult uses the latest callback after recomposition. Its
+                // ActivityResult uses the latest callback after rebinding. Its
                 // pre-Join/Restore launch ticket must still reject this late result.
                 assertFalse(retry.acceptsResult(launchGeneration))
                 if (retry.acceptsResult(launchGeneration)) edit("late scanner result")
@@ -1379,7 +1379,7 @@ class AccountOperationOwnerTest {
             assertNull(owner.snapshot().dashboard.error)
             assertFalse(owner.snapshot().dashboard.connectionSent)
             val cleared = owner.snapshot()
-            // Another character can arrive before Compose receives the cleared-error snapshot.
+            // Another character can arrive before the field receives the cleared-error snapshot.
             assertTrue(owner.acceptConnectDraftEdit(
                 "account", newUi, generation, failed, "b2".repeat(32), "c3".repeat(32),
             ))
@@ -1849,27 +1849,27 @@ class AccountOperationOwnerTest {
         for ((currentGroup, expectedError) in rejectionCases) {
             val retryController = GroupDeleteConfirmationController(key, 3, ui)
             assertTrue(retryController.open(group.id, group.name))
-            val rendered = androidx.compose.runtime.mutableStateOf(
-                retryController.snapshot(),
-                androidx.compose.runtime.referentialEqualityPolicy(),
-            )
             var admissionCalls = 0
-            repeat(2) {
-                val previous = rendered.value!!
+            repeat(2) { attempt ->
+                val previous = retryController.snapshot()!!
                 assertFalse(retryController.confirm(previous, key, 3, ui, currentGroup, key, true) {
                     admissionCalls++
                     false
                 })
                 val next = retryController.snapshot()!!
-                rendered.value = next
-                assertSame(next, rendered.value)
-                assertFalse(previous === next)
-                assertEquals(expectedError, rendered.value!!.error)
-                assertFalse(rendered.value!!.submitting)
+                if (attempt == 1) assertEquals(previous, next)
+                assertNotSame(previous, next)
+                assertEquals(expectedError, next.error)
+                assertFalse(next.submitting)
                 assertFalse(retryController.dismiss(previous))
+                assertFalse(retryController.confirm(previous, key, 3, ui, group, key, true) {
+                    fail("A callback from the previous rejection cannot authorize deletion")
+                    true
+                })
+                assertSame(next, retryController.snapshot())
             }
             assertEquals(if (currentGroup == null) 0 else 2, admissionCalls)
-            assertTrue(retryController.dismiss(rendered.value!!))
+            assertTrue(retryController.dismiss(retryController.snapshot()!!))
             assertNull(retryController.snapshot())
         }
     }

@@ -10,26 +10,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.RadioButton
+import kotlin.properties.Delegates
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
@@ -64,17 +55,35 @@ internal class SharedFileActivity internal constructor(
     private val main = Handler(Looper.getMainLooper())
     private var destroyed = false
     private data class RouteValidator(val key: Any, val validate: (DeviceSendSelection) -> Boolean)
-    private var routeValidator by mutableStateOf<RouteValidator?>(null)
+    private val observers = mutableSetOf<() -> Unit>()
+    private fun <T> observed(initial: T) = Delegates.observable(initial) { _, before, after ->
+        if (before != after) observers.toList().forEach { it() }
+    }
+
+    fun observePresentation(listener: () -> Unit): AutoCloseable {
+        val active = java.util.concurrent.atomic.AtomicBoolean(true)
+        val notify = Runnable { if (active.get() && !destroyed) listener() }
+        val callback = { main.post(notify); Unit }
+        observers.add(callback)
+        val subscription = inbox.subscribe(owner) { callback() }
+        return AutoCloseable {
+            active.set(false)
+            observers.remove(callback)
+            subscription.close()
+            main.removeCallbacks(notify)
+        }
+    }
+    private var routeValidator by observed<RouteValidator?>(null)
     private var routedClaim: Pair<String, Any>? = null
-    var notice by mutableStateOf(initialNotice)
+    var notice by observed(initialNotice)
         private set
-    var submittedTransfer by mutableStateOf<SubmittedSharedTransfer?>(null)
+    var submittedTransfer by observed<SubmittedSharedTransfer?>(null)
         private set
-    var requestedSubmittedTransfer by mutableStateOf<SubmittedSharedTransfer?>(null)
+    var requestedSubmittedTransfer by observed<SubmittedSharedTransfer?>(null)
         private set
     private var previewedFile: Pair<String, Int>? = null
     private var reviewOnResume: String? = null
-    var freshReviewId by mutableStateOf<String?>(null)
+    var freshReviewId by observed<String?>(null)
         private set
     private val reviewLifecycle = object : DefaultLifecycleObserver {
         override fun onResume(owner: LifecycleOwner) { publishFreshReview() }
@@ -458,46 +467,6 @@ internal data class SubmittedSharedTransfer(val owner: TransferOwner, val recipi
         snapshot.entries.singleOrNull { it.id == id }?.let { !it.incoming && it.recipient == recipient } == true
 }
 
-internal val LocalSharedFileActivity = staticCompositionLocalOf<SharedFileActivity?> { null }
-
-@Composable
-internal fun sharedFileSnapshot(ui: SharedFileActivity): SharedFileSnapshot {
-    var state by remember(ui) { mutableStateOf(ui.inbox.snapshot(ui.owner)) }
-    DisposableEffect(ui) {
-        val handler = Handler(Looper.getMainLooper())
-        var alive = true
-        val subscription = ui.inbox.subscribe(ui.owner) { next -> handler.post {
-            if (alive && next.revision >= state.revision) state = next
-        } }
-        onDispose { alive = false; subscription.close() }
-    }
-    return state
-}
-
-@Composable
-internal fun SharedFileLoggedOutNotice() {
-    val ui = LocalSharedFileActivity.current ?: return
-    SideEffect { ui.clearFreshReview() }
-    val state = sharedFileSnapshot(ui)
-    val slot = state.slot?.takeIf { it.kind == SharedFileKind.Share }
-    if (slot == null && ui.notice == null && !state.cleanupPending) return
-    Column(Modifier.fillMaxWidth().heightIn(max = 168.dp).verticalScroll(rememberScrollState()).padding(16.dp)) {
-        SharedFileCleanupNotice(state, ui::retryDestinationCleanup)
-        if (slot != null || ui.notice != null) Text(ui.notice ?: if ((slot?.sources?.size ?: 0) > 1)
-            "Shared files are waiting. Sign in to review them and choose a recipient."
-        else "A file is waiting. Sign in to review it and choose a recipient.")
-        if (slot != null || ui.notice != null) TextButton(onClick = { slot?.let { ui.inbox.cancel(ui.owner, it.id) }; ui.clearNotice() }) { Text("Dismiss") }
-    }
-}
-
-@Composable
-internal fun SharedFileCleanupNotice(state: SharedFileSnapshot, retry: () -> Boolean) {
-    if (!state.cleanupPending) return
-    Text(if (state.cleanupRunning) "Finishing file selection cleanup…" else "File selection cleanup needs attention.")
-    if (state.canRetryCleanup) TextButton(onClick = { retry() }) { Text("Retry file selection cleanup") }
-    else if (!state.cleanupRunning) Text("The earlier cleanup could not be confirmed. Finish the existing transfer cleanup before choosing another file.")
-}
-
 private fun SharedFileSlot.previousTransferBlock(transfer: TransferSnapshot?): String? {
     val original = previousTransferId ?: return null
     val row = transfer?.entries?.singleOrNull { it.id == original && !it.incoming }
@@ -511,11 +480,11 @@ private fun SharedFileSlot.previousTransferBlock(transfer: TransferSnapshot?): S
 }
 
 internal class SharedFileReviewFeedback {
-    var recipientsResolved by mutableStateOf(false)
-    var recipients by mutableStateOf(emptyList<TransferRecipient>())
+    var recipientsResolved = false
+    var recipients = emptyList<TransferRecipient>()
         private set
-    var actionError by mutableStateOf<String?>(null)
-    private var lookupError by mutableStateOf<String?>(null)
+    var actionError: String? = null
+    private var lookupError: String? = null
 
     val error: String? get() = actionError ?: lookupError
 
@@ -533,264 +502,6 @@ internal class SharedFileReviewFeedback {
         actionError = null
         lookupError = null
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun SharedFileReviewHost(
-    accountId: String,
-    accountGeneration: Long,
-    enabled: Boolean,
-    accountName: (String) -> String,
-    deviceName: (TransferRecipient) -> String,
-    onOpenSend: () -> Unit,
-) {
-    val ui = LocalSharedFileActivity.current ?: return
-    val state = sharedFileSnapshot(ui)
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val applicationContext = context.applicationContext
-    val runtime = remember(applicationContext) { FileTransferRuntime.get(applicationContext) }
-    var live by remember(runtime) { mutableStateOf(runtime.snapshot()) }
-    val handler = remember { Handler(Looper.getMainLooper()) }
-    var attached by remember { mutableStateOf(true) }
-    DisposableEffect(runtime) {
-        attached = true
-        val subscription = runtime.subscribe { live = it }
-        onDispose { attached = false; subscription.close() }
-    }
-    val current = live.transfer?.owner?.takeIf {
-        it.accountId == accountId && it.accountGeneration == accountGeneration && !live.retiring && !live.attaching
-    }
-    SideEffect { ui.inbox.observeTransferOwner(live.transfer?.owner.takeUnless { live.retiring || live.attaching }) }
-    val slot = state.slot?.takeIf { it.kind == SharedFileKind.Share }
-    var open by rememberSaveable(ui.owner.token, slot?.id) { mutableStateOf(false) }
-    var keptDraft by rememberSaveable(ui.owner.token, slot?.id) { mutableStateOf(false) }
-    val reviewFocus = remember(ui) { FocusRequester() }
-    val hostWindowInfo = LocalWindowInfo.current
-    val dismissFocus = remember(ui) { FocusRequester() }
-    val progressFocus = remember(ui) { FocusRequester() }
-    val acknowledgement = ui.submittedTransfer?.takeIf { slot == null && ui.notice == null && it.owner == current }
-    var restoreHostFocus by remember(ui) { mutableStateOf(false) }
-    LaunchedEffect(restoreHostFocus, open, slot?.phase, ui.notice, acknowledgement, hostWindowInfo.isWindowFocused) {
-        if (restoreHostFocus && !open && hostWindowInfo.isWindowFocused && (slot != null || ui.notice != null || acknowledgement != null)) {
-            withFrameNanos { }
-            when {
-                slot?.phase == SharedFilePhase.Dispatching -> progressFocus.requestFocus()
-                keptDraft && slot?.phase == SharedFilePhase.Pending -> reviewFocus.requestFocus()
-                else -> dismissFocus.requestFocus()
-            }
-            restoreHostFocus = false
-        }
-    }
-    val feedback = remember(ui, slot?.id, current) { SharedFileReviewFeedback() }
-    var loading by remember(ui, slot?.id, current) { mutableStateOf(false) }
-    var requestGeneration by remember { mutableStateOf(0L) }
-    var sendPending by remember(ui, slot?.id, current) { mutableStateOf(false) }
-    var previewIndex by remember(ui, slot?.id, current) { mutableIntStateOf(slot?.fileIndex ?: 0) }
-    var details by remember(ui, slot?.id, current) { mutableStateOf<SharedFileDetails?>(null) }
-    var detailsLoading by remember(ui, slot?.id, current) { mutableStateOf(false) }
-    var detailsError by remember(ui, slot?.id, current) { mutableStateOf<String?>(null) }
-    val metadataRequest = remember(ui, slot?.id, current) { arrayOfNulls<SharedFileMetadata.Request>(1) }
-    val metadataActive = remember(ui, slot?.id, current) { java.util.concurrent.atomic.AtomicBoolean(true) }
-    DisposableEffect(metadataActive) {
-        onDispose { metadataActive.set(false); metadataRequest[0]?.cancel() }
-    }
-    fun preview(index: Int) {
-        val claim = slot ?: return
-        val bound = current ?: return
-        if (detailsLoading || claim.invalidated || claim.phase != SharedFilePhase.Pending || !ui.pickedRouteCurrent(claim)) return
-        if (index !in claim.fileIndex..claim.sources.lastIndex) return
-        ui.notePreviewStarted(claim.id, claim.fileIndex)
-        previewIndex = index
-        val source = claim.sources[index]
-        metadataRequest[0]?.cancel()
-        details = null
-        detailsError = null
-        if (!ui.canRead(source.uri)) {
-            detailsError = if (claim.pickedOrigin != null) "Access to this file expired. Choose the file again."
-                else "Access to this file expired. Share it again."
-            return
-        }
-        detailsLoading = true
-        try {
-            metadataRequest[0] = SharedFileMetadata.query(applicationContext.contentResolver, source.uri,
-                canRead = { uri -> applicationContext.checkUriPermission(uri, Process.myPid(), Process.myUid(),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED }) { result ->
-                if (metadataActive.get()) {
-                    detailsLoading = false
-                    if (ui.previewIsCurrent(claim, bound, index, source)) {
-                        result.onSuccess { details = it }.onFailure {
-                            detailsError = if (claim.pickedOrigin != null) "File details are unavailable. Choose the file again."
-                                else "File details are unavailable. You can share the file again."
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            detailsLoading = false
-            detailsError = "File details are unavailable. Another file preview is still closing."
-        }
-    }
-    fun openReview() {
-        val claim = slot ?: return
-        feedback.recipientsResolved = false
-        open = true
-        preview(claim.fileIndex)
-    }
-    val freshReviewId = ui.freshReviewId
-    LaunchedEffect(freshReviewId, slot?.id) {
-        if (freshReviewId != null && freshReviewId == slot?.id &&
-            ui.takeFreshReview(freshReviewId, current, enabled && !open)) openReview()
-    }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val foreground by lifecycle.currentStateFlow.collectAsState()
-    val restoreRouteCurrent = slot?.let(ui::pickedRouteCurrent) == true
-    LaunchedEffect(ui, open, slot?.id, slot?.fileIndex, current, enabled, foreground, restoreRouteCurrent) {
-        val claim = slot ?: return@LaunchedEffect
-        val bound = current ?: return@LaunchedEffect
-        if (open && foreground == Lifecycle.State.RESUMED && restoreRouteCurrent && ui.takeRestoredPreview(claim, bound, enabled)) {
-            preview(claim.fileIndex)
-        }
-    }
-    val reviewOpen by rememberUpdatedState(open)
-    val sendingNow by rememberUpdatedState(sendPending)
-    val recipientRefresh = remember(ui, slot?.id, current, open, sendPending, requestGeneration, slot?.phase, slot?.invalidated) {
-        val bound = current
-        val claim = slot
-        if (!open || sendPending || bound == null || claim == null || claim.invalidated ||
-            claim.phase != SharedFilePhase.Pending) null else TransferRecipientRefresh(
-            isCurrent = { attached && reviewOpen && !sendingNow && runtime.snapshot().let {
-                it.transfer?.owner == bound && !it.retiring && !it.attaching
-            } && ui.inbox.snapshot(ui.owner).slot?.let {
-                it.id == claim.id && !it.invalidated && it.phase == SharedFilePhase.Pending
-            } == true },
-            fetch = { observed -> runtime.connectedRecipients(bound, observed) },
-            post = { action -> handler.post { action() } },
-            loading = { loading = it },
-            result = feedback::recordRecipientResult,
-        )
-    }
-    DisposableEffect(recipientRefresh) { onDispose { recipientRefresh?.close() } }
-    LaunchedEffect(recipientRefresh, live.transfer?.recipientRevision) { recipientRefresh?.refresh() }
-    fun refresh() {
-        if (recipientRefresh == null || sendPending) return
-        feedback.clearErrors()
-        recipientRefresh.refresh()
-    }
-    if (slot == null && ui.notice == null && acknowledgement == null && !state.cleanupPending) return
-    val previousBlock = slot?.previousTransferBlock(live.transfer)
-    Column(Modifier.fillMaxWidth().heightIn(max = 168.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        SharedFileCleanupNotice(state, ui::retryDestinationCleanup)
-        if (slot != null || ui.notice != null || acknowledgement != null) Text(ui.notice ?: if (acknowledgement != null) "File submitted for transfer."
-            else if (slot?.phase == SharedFilePhase.Dispatching) "Sending the shared file. See Send for its progress."
-            else if (slot != null && slot.invalidated) "The account changed. Dismiss the remaining file selection."
-            else if (slot != null && previousBlock != null) "${slot.sources.size - slot.fileIndex} unsent. $previousBlock"
-            else if (keptDraft) "Draft kept. Connect a device or person, then choose Review file."
-            else if (slot != null && slot.sources.size > 1) "Shared file ${slot.fileIndex + 1} of ${slot.sources.size} is ready to review."
-            else "A shared file is ready to review.", style = MaterialTheme.typography.bodyMedium)
-        if (slot != null || ui.notice != null || acknowledgement != null) FlowRow {
-            if (acknowledgement != null) TextButton(onClick = {
-                if (ui.requestSubmittedTransfer(acknowledgement)) onOpenSend()
-            }) { Text("View transfer") }
-            if (slot?.phase == SharedFilePhase.Pending) TextButton(modifier = Modifier.focusRequester(reviewFocus),
-                onClick = ::openReview) { Text("Review file") }
-            if (slot?.phase == SharedFilePhase.Dispatching || slot?.previousTransferId != null) {
-                TextButton(modifier = Modifier.focusRequester(progressFocus), onClick = onOpenSend) { Text("View progress") }
-            }
-            if (slot?.phase != SharedFilePhase.Dispatching) TextButton(modifier = Modifier.focusRequester(dismissFocus), onClick = {
-                if (acknowledgement != null) ui.dismissSubmittedTransfer(acknowledgement)
-                else {
-                    slot?.let { ui.inbox.cancel(ui.owner, it.id) }
-                    ui.clearNotice()
-                }
-                open = false
-            }) { Text("Dismiss") }
-        }
-    }
-    if (!open || slot == null) return
-    val routeCurrent = ui.pickedRouteCurrent(slot)
-    val selectionRecovery = if (slot.pickedOrigin != null) "choose the files again" else "share the file again"
-    val recipients = feedback.recipients
-    val reviewRecipients = if (slot.pickedOrigin == null) recipients else recipients.filter { it == slot.recipient }
-    val recipientListResolved = feedback.recipientsResolved && !loading && current != null && enabled && !slot.invalidated && routeCurrent
-    val blocked = when {
-        slot.phase == SharedFilePhase.Dispatching -> feedback.error
-        slot.invalidated -> "The account changed. Dismiss this draft and $selectionRecovery."
-        !routeCurrent -> "The original device selection changed. Dismiss these files and choose the device again."
-        slot.pickedOrigin != null && recipientListResolved && reviewRecipients.isEmpty() ->
-            "The selected recipient is unavailable. Refresh recipients or dismiss this selection."
-        current == null || !enabled -> "Wait for the current account to be ready before sending."
-        previewIndex == slot.fileIndex && !ui.canRead(checkNotNull(slot.source).uri) ->
-            "Access to this file expired. Dismiss this draft and $selectionRecovery."
-        else -> previousBlock
-            ?: if (live.transfer?.canStartTransfer != true) "Finish the current transfer or its cleanup before sending this file."
-            else feedback.error
-    }
-    SharedFileReviewDialog(
-        recipients = reviewRecipients.map { recipient ->
-            val name = deviceName(recipient)
-            TransferRecipientLabel(recipient, accountName(recipient.accountId),
-                if (slot.pickedOrigin != null) name else name.ifBlank { "Device ${recipient.deviceId.take(12)}" })
-        },
-        selected = slot.recipient,
-        fixedRecipient = slot.pickedOrigin != null,
-        fileProgress = if (slot.sources.size > 1) "File ${previewIndex + 1} of ${slot.sources.size}" else null,
-        previewingLaterFile = previewIndex != slot.fileIndex,
-        onPreviewPrevious = if (previewIndex > slot.fileIndex && !slot.invalidated && routeCurrent) ({ preview(previewIndex - 1) }) else null,
-        onPreviewNext = if (previewIndex < slot.sources.lastIndex && !slot.invalidated && routeCurrent) ({ preview(previewIndex + 1) }) else null,
-        details = details.takeIf { routeCurrent && !slot.invalidated },
-        detailsLoading = detailsLoading && routeCurrent && !slot.invalidated,
-        detailsError = detailsError.takeIf { routeCurrent && !slot.invalidated },
-        loading = loading,
-        recipientsResolved = recipientListResolved,
-        error = blocked,
-        sending = slot.phase == SharedFilePhase.Dispatching,
-        onRefresh = ::refresh,
-        onRefreshDetails = { preview(previewIndex) },
-        onSelect = { recipient ->
-            runCatching { ui.inbox.selectRecipient(ui.owner, slot.id, checkNotNull(current), recipient, feedback.recipients.toSet()) }
-                .onFailure { feedback.actionError = "The account or recipient changed. Refresh the recipient list." }
-        },
-        onSend = send@{
-            if (loading || !enabled || previewIndex != slot.fileIndex) return@send
-            val bound = current ?: return@send
-            val claimId = slot.id
-            val generation = ++requestGeneration
-            recipientRefresh?.close()
-            sendPending = true
-            loading = true
-            feedback.clearErrors()
-            ui.sendShared(claimId).whenComplete { _, failure -> handler.post {
-                val remaining = ui.inbox.snapshot(ui.owner).slot
-                // Successful submission removes its own claim; a replacement draft owns new UI state.
-                if (!attached || generation != requestGeneration || runtime.snapshot().transfer?.owner != bound ||
-                    (remaining != null && remaining.id != claimId)) return@post
-                sendPending = false
-                loading = false
-                if (failure == null) open = false
-                else feedback.actionError = "Send did not complete. Check the existing transfer before trying again."
-            } }
-        },
-        onCancel = { if (ui.inbox.cancel(ui.owner, slot.id)) {
-            recipientRefresh?.close()
-            requestGeneration++
-            metadataRequest[0]?.cancel()
-            ui.report(if (slot.sources.size > 1) "Remaining shared files dismissed." else "Shared file dismissed.")
-            open = false
-            restoreHostFocus = true
-        } },
-        onCloseReview = { recipientRefresh?.close(); metadataRequest[0]?.cancel(); open = false; restoreHostFocus = true },
-        onKeepDraft = if (recipientListResolved && recipients.isEmpty() && !sendPending &&
-            slot.phase == SharedFilePhase.Pending && blocked == null && !slot.invalidated) ({
-            recipientRefresh?.close()
-            requestGeneration++
-            metadataRequest[0]?.cancel()
-            detailsLoading = false
-            keptDraft = true
-            open = false
-            restoreHostFocus = true
-        }) else null,
-    )
 }
 
 /** Hint only. The exact selected account/device pair is kept independently of visible labels. */
@@ -816,147 +527,588 @@ internal fun sharedFileRecipientHints(
     return deviceHint to accountHint
 }
 
-/** Pure presentation: selection and Send are distinct user actions. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun SharedFileReviewDialog(
-    recipients: List<TransferRecipientLabel>,
-    selected: TransferRecipient?,
-    details: SharedFileDetails?,
-    detailsLoading: Boolean,
-    detailsError: String?,
-    loading: Boolean,
-    recipientsResolved: Boolean,
-    error: String?,
-    sending: Boolean,
-    onRefresh: () -> Unit,
-    onRefreshDetails: () -> Unit,
-    onSelect: (TransferRecipient) -> Unit,
-    onSend: () -> Unit,
-    onCancel: () -> Unit,
-    onCloseReview: () -> Unit,
-    fileProgress: String? = null,
-    previewingLaterFile: Boolean = false,
-    onPreviewPrevious: (() -> Unit)? = null,
-    onPreviewNext: (() -> Unit)? = null,
-    onKeepDraft: (() -> Unit)? = null,
-    fixedRecipient: Boolean = false,
-) {
-    val cancelFocus = remember { FocusRequester() }
-    Dialog(onDismissRequest = { if (sending) onCloseReview() else (onKeepDraft ?: onCancel)() }) {
-        val windowInfo = LocalWindowInfo.current
-        var cancelPlaced by remember { mutableStateOf(false) }
-        var initialFocusAttempted by remember { mutableStateOf(false) }
-        // Dialog composition precedes window admission; later window returns keep the user's focus.
-        LaunchedEffect(windowInfo.isWindowFocused, cancelPlaced) {
-            if (windowInfo.isWindowFocused && cancelPlaced && !initialFocusAttempted) {
-                initialFocusAttempted = true
-                cancelFocus.requestFocus()
+internal class NativeSharedFileReviewHost(
+    private val ui: CenteralNativeUi,
+    private val shared: SharedFileActivity,
+    savedState: Bundle? = null,
+) : AutoCloseable {
+    private val activity = ui.activity
+    private val applicationContext = activity.applicationContext
+    private val runtime = FileTransferRuntime.get(applicationContext)
+    private val handler = Handler(Looper.getMainLooper())
+    private val cleanupNotice = NativeSharedFileCleanupNotice(ui)
+    private val banner = ReviewRows(ui)
+    val view: View = object : ScrollView(activity) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val limit = (168 * resources.displayMetrics.density).toInt()
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(
+                if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) limit
+                else minOf(limit, MeasureSpec.getSize(heightMeasureSpec)), MeasureSpec.AT_MOST))
+        }
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus) invalidateReview()
+        }
+        override fun onAttachedToWindow() { super.onAttachedToWindow(); invalidateReview() }
+    }.apply { addView(ui.column(cleanupNotice.view, banner.layout, gapDp = 0)); visibility = View.GONE }
+    private var accountId: String? = null
+    private var accountGeneration = 0L
+    private var configured = false
+    private var enabled = false
+    private var accountName: (String) -> String = { it }
+    private var deviceName: (TransferRecipient) -> String = { it.deviceId }
+    private var onOpenSend: () -> Unit = {}
+    private var attached = true
+    private var open = false
+    private var keptDraft = false
+    private var restoreHostFocus = false
+    private var claimId: String? = null
+    private var boundOwner: TransferOwner? = null
+    private var feedback = SharedFileReviewFeedback()
+    private var loading = false
+    private var sendPending = false
+    private var requestGeneration = 0L
+    private var previewIndex = 0
+    private var details: SharedFileDetails? = null
+    private var detailsLoading = false
+    private var detailsError: String? = null
+    private var metadataRequest: SharedFileMetadata.Request? = null
+    private var metadataGeneration = 0L
+    private var recipientRefresh: TransferRecipientRefresh? = null
+    private var revision: Long? = null
+    private var dialog: NativeSharedFileReviewDialog? = null
+    private val stateKey = "shared-file-review-" + shared.owner.token
+    private var restored = savedState?.getBundle(stateKey)
+    private var visible = false
+    private val redraw = Runnable { if (attached && configured) render() }
+    private fun invalidateReview() {
+        handler.removeCallbacks(redraw)
+        handler.post(redraw)
+    }
+    private val paletteSub = ui.observePalette(::invalidateReview)
+    private val activitySub = shared.observePresentation(::invalidateReview)
+    private val runtimeSub = runtime.subscribe { invalidateReview() }
+    private val lifecycleObserver = object : DefaultLifecycleObserver {
+        override fun onResume(owner: LifecycleOwner) = invalidateReview()
+        override fun onDestroy(owner: LifecycleOwner) = close()
+    }
+    init {
+        activity.lifecycle.addObserver(lifecycleObserver)
+    }
+    fun save(state: Bundle) {
+        state.putBundle(stateKey, restored ?: Bundle().apply {
+            putString("claim", claimId)
+            putString("account", accountId)
+            putLong("generation", accountGeneration)
+            putString("provider", boundOwner?.providerGeneration)
+            putBoolean("open", open)
+            putBoolean("kept", keptDraft)
+        })
+    }
+
+    fun onBack(): Boolean = dialog?.back() ?: false
+
+    fun bind(visible: Boolean, accountId: String?, accountGeneration: Long, enabled: Boolean,
+        accountName: (String) -> String, deviceName: (TransferRecipient) -> String, onOpenSend: () -> Unit) {
+        if (this.accountId != null && (this.accountId != accountId || this.accountGeneration != accountGeneration)) {
+            claimId = null
+            open = false
+            keptDraft = false
+            restoreHostFocus = false
+            dialog?.close()
+            dialog = null
+        }
+        this.visible = visible
+        this.accountId = accountId
+        this.accountGeneration = accountGeneration
+        this.enabled = enabled
+        this.accountName = accountName
+        this.deviceName = deviceName
+        this.onOpenSend = onOpenSend
+        configured = true
+        render()
+    }
+    private fun stopReads() {
+        metadataGeneration++
+        metadataRequest?.cancel()
+        metadataRequest = null
+        detailsLoading = false
+        recipientRefresh?.close()
+        recipientRefresh = null
+        revision = null
+        loading = sendPending
+    }
+    override fun close() {
+        if (!attached) return
+        attached = false
+        stopReads()
+        dialog?.close()
+        dialog = null
+        paletteSub.close()
+        activitySub.close()
+        runtimeSub.close()
+        activity.lifecycle.removeObserver(lifecycleObserver)
+        ui.release(view)
+        handler.removeCallbacks(redraw)
+    }
+    private fun render() {
+        if (!attached) return
+        if (!visible) {
+            open = false
+            stopReads()
+            dialog?.close()
+            dialog = null
+            view.visibility = View.GONE
+            shared.clearFreshReview()
+            return
+        }
+        val live = runtime.snapshot()
+        val current = live.transfer?.owner?.takeIf {
+            it.accountId == accountId && it.accountGeneration == accountGeneration && !live.retiring && !live.attaching
+        }
+        if (accountId != null) shared.inbox.observeTransferOwner(live.transfer?.owner.takeUnless { live.retiring || live.attaching })
+        val state = shared.inbox.snapshot(shared.owner)
+        val slot = state.slot?.takeIf { it.kind == SharedFileKind.Share }
+        if (claimId != slot?.id || boundOwner != current || accountId == null && open) {
+            stopReads()
+            requestGeneration++
+            sendPending = false
+            loading = false
+            feedback = SharedFileReviewFeedback()
+            details = null
+            detailsError = null
+            previewIndex = slot?.fileIndex ?: 0
+            if (claimId != slot?.id || accountId == null) {
+                open = false
+                keptDraft = false
+                dialog?.close()
+                dialog = null
+            }
+            claimId = slot?.id
+            boundOwner = current
+        }
+        restored?.let { saved ->
+            val original = slot?.originalOwner
+            // Older saved states can only be attributed when the original claim pins its owner.
+            val account = saved.getString("account") ?: original?.accountId
+            val generation = if (saved.containsKey("generation")) saved.getLong("generation") else original?.accountGeneration
+            val provider = saved.getString("provider") ?: original?.providerGeneration
+            when {
+                slot == null || slot.id != saved.getString("claim") || slot.invalidated ||
+                    !state.attached || state.finishing -> restored = null
+                accountId == null -> Unit // Dashboard identity is still loading. save() carries this same bundle forward.
+                accountId != account || accountGeneration != generation ||
+                    (original != null && (original.accountId != account || original.accountGeneration != generation)) ||
+                    (provider != null && (live.retiring || (current != null && current.providerGeneration != provider))) -> restored = null
+                provider != null && current == null -> Unit
+                else -> {
+                    open = saved.getBoolean("open")
+                    keptDraft = saved.getBoolean("kept")
+                    restored = null
+                }
             }
         }
-        Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 600.dp).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Send file", style = MaterialTheme.typography.headlineSmall)
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).selectableGroup(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    fileProgress?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-                    if (detailsLoading) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Reading file details…")
-                    } else {
-                        Text(details?.displayName ?: "Filename unavailable", style = MaterialTheme.typography.titleMedium)
-                        details?.sizeBytes?.let { Text(formatTransferBytes(it), style = MaterialTheme.typography.bodySmall) }
-                        detailsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        if (details == null || detailsError != null) TextButton(onClick = onRefreshDetails, enabled = !sending) {
-                            Text("Read file details")
-                        }
-                    }
-                    if (fileProgress != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(enabled = onPreviewPrevious != null && !sending && !detailsLoading,
-                            onClick = { onPreviewPrevious?.invoke() }) { Text("Previous file") }
-                        TextButton(enabled = onPreviewNext != null && !sending && !detailsLoading,
-                            onClick = { onPreviewNext?.invoke() }) { Text("Next file") }
-                    }
-                    if (previewingLaterFile) Text("Preview only. Return to the first unsent file to send it.")
-                    else if (!fixedRecipient && recipients.isNotEmpty() && error == null) {
-                        Text("Choose a recipient, then press Send.")
-                    }
-                    if (sending && loading) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Starting file transfer…")
-                    } else if (sending) {
-                        Text("Check the transfer status in Files.")
-                    } else if (loading) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Loading recipients…")
-                    }
-                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    if (!fixedRecipient && !loading && !sending && recipientsResolved && error == null && recipients.isEmpty()) {
-                        if (onKeepDraft != null) {
-                            Text("No recipients yet. Connect a device or person.")
-                        } else Text("No recipients are available. Connect a device or person, then refresh.")
-                    }
-                    TextButton(onClick = onRefresh, enabled = !loading && !sending) { Text("Refresh recipients") }
-                    if (fixedRecipient) {
-                        recipients.singleOrNull { it.recipient == selected }?.let { item ->
-                            val recipient = item.recipient
-                            val deviceId = "Device ${recipient.deviceId.take(12)}"
-                            val deviceName = item.deviceName.trim().takeUnless {
-                                it.isBlank() || it.replace("\u200B", "") == recipient.deviceId ||
-                                    it == "Connected device" || it == "Unnamed device"
-                            }
-                            val accountName = item.accountName.trim().takeUnless {
-                                it.isBlank() || it.replace("\u200B", "") == recipient.accountId || it == "Connected account"
-                            }
-                            Column(Modifier.fillMaxWidth()) {
-                                Text("To", style = MaterialTheme.typography.labelMedium)
-                                Text(deviceName?.let { "$it · $deviceId" } ?: deviceId,
-                                    style = MaterialTheme.typography.titleSmall)
-                                val accountLabel = if (accountName == "Your account") accountName
-                                    else "Account · ${accountName ?: recipient.accountId.take(12)}"
-                                Text(accountLabel, style = MaterialTheme.typography.bodySmall)
-                                TransferIdentityDetails(recipient)
-                            }
-                        }
-                    } else {
-                        val selectionEnabled = !sending && error == null
-                        val byLabel = recipients.groupBy { it.deviceName.trim() to it.accountName.trim() }
-                        recipients.forEach { item ->
-                            key(item.recipient) {
-                                val matches = byLabel.getValue(item.deviceName.trim() to item.accountName.trim())
-                                val (deviceLabel, accountLabel) = sharedFileRecipientHints(item.recipient, matches.map { it.recipient })
-                                Column(Modifier.fillMaxWidth()) {
-                                    Row(Modifier.fillMaxWidth().selectable(selected == item.recipient, enabled = selectionEnabled,
-                                        role = Role.RadioButton, onClick = { onSelect(item.recipient) }).padding(vertical = 8.dp)) {
-                                        RadioButton(selected == item.recipient, onClick = null, enabled = selectionEnabled)
-                                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                                            Text(item.deviceName, style = MaterialTheme.typography.titleSmall)
-                                            Text(item.accountName, style = MaterialTheme.typography.bodySmall)
-                                            if (deviceLabel != null) Text(deviceLabel, style = MaterialTheme.typography.bodySmall)
-                                            if (accountLabel != null) Text(accountLabel, style = MaterialTheme.typography.bodySmall)
-                                        }
-                                    }
-                                    if (deviceLabel != null && selected == item.recipient) TransferIdentityDetails(item.recipient)
-                                }
+        val acknowledgement = shared.submittedTransfer?.takeIf { slot == null && shared.notice == null && it.owner == current }
+        fun preview(index: Int) {
+            val claim = slot ?: return
+            val bound = current ?: return
+            if (detailsLoading || claim.invalidated || claim.phase != SharedFilePhase.Pending || !shared.pickedRouteCurrent(claim)) return
+            if (index !in claim.fileIndex..claim.sources.lastIndex) return
+            shared.notePreviewStarted(claim.id, claim.fileIndex)
+            previewIndex = index
+            val source = claim.sources[index]
+            val ticket = ++metadataGeneration
+            metadataRequest?.cancel()
+            details = null
+            detailsError = null
+            if (!shared.canRead(source.uri)) {
+                detailsError = if (claim.pickedOrigin != null) "Access to this file expired. Choose the file again."
+                    else "Access to this file expired. Share it again."
+                return
+            }
+            detailsLoading = true
+            try {
+                metadataRequest = SharedFileMetadata.query(applicationContext.contentResolver, source.uri,
+                    canRead = { uri -> applicationContext.checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED }) { result ->
+                    if (attached && ticket == metadataGeneration) {
+                        detailsLoading = false
+                        invalidateReview()
+                        if (shared.previewIsCurrent(claim, bound, index, source)) {
+                            result.onSuccess { details = it }.onFailure {
+                                detailsError = if (claim.pickedOrigin != null) "File details are unavailable. Choose the file again."
+                                    else "File details are unavailable. You can share the file again."
                             }
                         }
                     }
                 }
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(modifier = Modifier.focusRequester(cancelFocus).onPlaced {
-                        cancelPlaced = it.isAttached && it.size.width > 0 && it.size.height > 0
-                    }, onClick = if (sending) onCloseReview else onKeepDraft ?: onCancel) {
-                        Text(when {
-                            sending -> "Close review"
-                            onKeepDraft != null -> "Keep draft"
-                            else -> "Cancel"
-                        })
-                    }
-                    if (onKeepDraft != null) TextButton(onClick = onCancel) { Text("Discard") }
-                    Button(onClick = onSend, enabled = !previewingLaterFile && !sending && !loading && !detailsLoading && error == null && selected != null &&
-                        recipients.any { it.recipient == selected }) { Text(if (sending) "Sending…" else "Send") }
+            } catch (_: Exception) {
+                detailsLoading = false
+                detailsError = "File details are unavailable. Another file preview is still closing."
+            }
+        }
+        fun openReview() {
+            val claim = slot ?: return
+            feedback.recipientsResolved = false
+            open = true
+            preview(claim.fileIndex)
+        }
+        if (slot != null && accountId != null && shared.takeFreshReview(slot.id, current, enabled && !open)) openReview()
+        if (open && current != null && slot != null && shared.takeRestoredPreview(slot, current, enabled)) preview(slot.fileIndex)
+        if (!open || sendPending || current == null || slot == null || slot.invalidated || slot.phase != SharedFilePhase.Pending) {
+            recipientRefresh?.close()
+            recipientRefresh = null
+            revision = null
+        } else {
+            val bound = current
+            val claim = slot
+            val initial = recipientRefresh == null
+            if (initial) recipientRefresh = TransferRecipientRefresh(
+                isCurrent = { attached && open && !sendPending && runtime.snapshot().let {
+                    it.transfer?.owner == bound && !it.retiring && !it.attaching
+                } && shared.inbox.snapshot(shared.owner).slot?.let {
+                    it.id == claim.id && !it.invalidated && it.phase == SharedFilePhase.Pending
+                } == true },
+                fetch = { observed -> runtime.connectedRecipients(bound, observed) },
+                post = { action -> handler.post { action() } },
+                loading = { loading = it; invalidateReview() },
+                result = { found, failure -> feedback.recordRecipientResult(found, failure); invalidateReview() },
+            )
+            if (initial || revision != live.transfer?.recipientRevision) {
+                revision = live.transfer?.recipientRevision
+                recipientRefresh?.refresh()
+            }
+        }
+        banner.begin()
+        cleanupNotice.bind(state, shared::retryDestinationCleanup)
+        val previousBlock = slot?.previousTransferBlock(live.transfer)
+        if (accountId == null) {
+            shared.clearFreshReview()
+            if (slot != null || shared.notice != null) {
+                banner.text("notice", shared.notice ?: if ((slot?.sources?.size ?: 0) > 1)
+                    "Shared files are waiting. Sign in to review them and choose a recipient."
+                    else "A file is waiting. Sign in to review it and choose a recipient.")
+                banner.action("Dismiss") { slot?.let { shared.inbox.cancel(shared.owner, it.id) }; shared.clearNotice() }
+            }
+        } else if (slot != null || acknowledgement != null || shared.notice != null) {
+            banner.text("notice", shared.notice ?: if (acknowledgement != null) "File submitted for transfer."
+            else if (slot?.phase == SharedFilePhase.Dispatching) "Sending the shared file. See Send for its progress."
+            else if (slot != null && slot.invalidated) "The account changed. Dismiss the remaining file selection."
+            else if (slot != null && previousBlock != null) "${slot.sources.size - slot.fileIndex} unsent. $previousBlock"
+            else if (keptDraft) "Draft kept. Connect a device or person, then choose Review file."
+            else if (slot != null && slot.sources.size > 1) "Shared file ${slot.fileIndex + 1} of ${slot.sources.size} is ready to review."
+            else "A shared file is ready to review.")
+            if (acknowledgement != null) banner.action("View transfer") {
+                if (shared.requestSubmittedTransfer(acknowledgement)) onOpenSend()
+            }
+            if (slot?.phase == SharedFilePhase.Pending) banner.action("Review file") { openReview(); render() }
+            if (slot?.phase == SharedFilePhase.Dispatching || slot?.previousTransferId != null)
+                banner.action("View progress", click = onOpenSend)
+            if (slot?.phase != SharedFilePhase.Dispatching) banner.action("Dismiss") {
+                if (acknowledgement != null) shared.dismissSubmittedTransfer(acknowledgement)
+                else { slot?.let { shared.inbox.cancel(shared.owner, it.id) }; shared.clearNotice() }
+                open = false
+                render()
+            }
+        }
+        banner.end()
+        view.visibility = if (!state.cleanupPending && banner.layout.childCount == 0) View.GONE else View.VISIBLE
+        if (!open || slot == null) {
+            dialog?.close()
+            dialog = null
+            if (restoreHostFocus && view.hasWindowFocus()) {
+                val target = when {
+                    slot?.phase == SharedFilePhase.Dispatching -> "View progress"
+                    keptDraft && slot?.phase == SharedFilePhase.Pending -> "Review file"
+                    else -> "Dismiss"
                 }
+                if (banner.focus(target)) restoreHostFocus = false
+            }
+            return
+        }
+        if (!view.isAttachedToWindow) return
+        val window = dialog ?: NativeSharedFileReviewDialog(ui, view, ::invalidateReview).also { dialog = it }
+        val routeCurrent = shared.pickedRouteCurrent(slot)
+        val selectionRecovery = if (slot.pickedOrigin != null) "choose the files again" else "share the file again"
+        val recipients = feedback.recipients
+        val reviewRecipients = if (slot.pickedOrigin == null) recipients else recipients.filter { it == slot.recipient }
+        val recipientListResolved = feedback.recipientsResolved && !loading && current != null && enabled && !slot.invalidated && routeCurrent
+        val blocked = when {
+            slot.phase == SharedFilePhase.Dispatching -> feedback.error
+            slot.invalidated -> "The account changed. Dismiss this draft and $selectionRecovery."
+            !routeCurrent -> "The original device selection changed. Dismiss these files and choose the device again."
+            slot.pickedOrigin != null && recipientListResolved && reviewRecipients.isEmpty() ->
+                "The selected recipient is unavailable. Refresh recipients or dismiss this selection."
+            current == null || !enabled -> "Wait for the current account to be ready before sending."
+            previewIndex == slot.fileIndex && !shared.canRead(checkNotNull(slot.source).uri) ->
+                "Access to this file expired. Dismiss this draft and $selectionRecovery."
+            else -> previousBlock
+                ?: if (live.transfer?.canStartTransfer != true) "Finish the current transfer or its cleanup before sending this file."
+                else feedback.error
+        }
+        window.bind(
+            recipients = reviewRecipients.map { recipient ->
+                val name = deviceName(recipient)
+                TransferRecipientLabel(recipient, accountName(recipient.accountId),
+                    if (slot.pickedOrigin != null) name else name.ifBlank { "Device ${recipient.deviceId.take(12)}" })
+            },
+            selected = slot.recipient,
+            fixedRecipient = slot.pickedOrigin != null,
+            fileProgress = if (slot.sources.size > 1) "File ${previewIndex + 1} of ${slot.sources.size}" else null,
+            previewingLaterFile = previewIndex != slot.fileIndex,
+            onPreviewPrevious = if (previewIndex > slot.fileIndex && !slot.invalidated && routeCurrent) ({ preview(previewIndex - 1) }) else null,
+            onPreviewNext = if (previewIndex < slot.sources.lastIndex && !slot.invalidated && routeCurrent) ({ preview(previewIndex + 1) }) else null,
+            details = details.takeIf { routeCurrent && !slot.invalidated },
+            detailsLoading = detailsLoading && routeCurrent && !slot.invalidated,
+            detailsError = detailsError.takeIf { routeCurrent && !slot.invalidated },
+            loading = loading,
+            recipientsResolved = recipientListResolved,
+            error = blocked,
+            sending = slot.phase == SharedFilePhase.Dispatching,
+            onRefresh = { feedback.clearErrors(); recipientRefresh?.refresh() },
+            onRefreshDetails = { preview(previewIndex) },
+            onSelect = { recipient ->
+                runCatching { shared.inbox.selectRecipient(shared.owner, slot.id, checkNotNull(current), recipient, feedback.recipients.toSet()) }
+                    .onFailure { feedback.actionError = "The account or recipient changed. Refresh the recipient list." }
+            },
+            onSend = send@{
+                if (loading || !enabled || previewIndex != slot.fileIndex) return@send
+                val bound = current ?: return@send
+                val claimId = slot.id
+                val generation = ++requestGeneration
+                recipientRefresh?.close()
+                sendPending = true
+                loading = true
+                feedback.clearErrors()
+                shared.sendShared(claimId).whenComplete { _, failure -> handler.post {
+                    if (!attached || generation != requestGeneration) return@post
+                    val remaining = shared.inbox.snapshot(shared.owner).slot
+                    // Successful submission removes its own claim; a replacement draft owns new UI state.
+                    if (runtime.snapshot().transfer?.owner != bound ||
+                        (remaining != null && remaining.id != claimId)) return@post
+                    sendPending = false
+                    loading = false
+                    invalidateReview()
+                    if (failure == null) open = false
+                    else feedback.actionError = "Send did not complete. Check the existing transfer before trying again."
+                } }
+            },
+            onCancel = { if (shared.inbox.cancel(shared.owner, slot.id)) {
+                recipientRefresh?.close()
+                requestGeneration++
+                stopReads()
+                shared.report(if (slot.sources.size > 1) "Remaining shared files dismissed." else "Shared file dismissed.")
+                open = false
+                restoreHostFocus = true
+            } },
+            onCloseReview = { recipientRefresh?.close(); stopReads(); open = false; restoreHostFocus = true },
+            onKeepDraft = if (recipientListResolved && recipients.isEmpty() && !sendPending &&
+                slot.phase == SharedFilePhase.Pending && blocked == null && !slot.invalidated) ({
+                recipientRefresh?.close()
+                requestGeneration++
+                stopReads()
+                detailsLoading = false
+                keptDraft = true
+                open = false
+                restoreHostFocus = true
+            }) else null,
+        )
+    }
+}
+
+internal class NativeSharedFileReviewDialog(
+    private val ui: CenteralNativeUi,
+    anchor: View,
+    private val changed: () -> Unit,
+) {
+    private lateinit var bodyRows: ReviewRows
+    private lateinit var actionRows: ReviewRows
+    private var dismissAction: () -> Unit = {}
+    private var expanded: TransferRecipient? = null
+    private var initialFocus = true
+    private val sheet = ui.dialog("Send file", onDismiss = { dismissAction(); changed() }, anchor = anchor) {
+        bodyRows = ReviewRows(ui, body)
+        actionRows = ReviewRows(ui, actions)
+        actions.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (focused && initialFocus && actionRows.focus("cancel")) initialFocus = false
+        }
+    }
+    fun back(): Boolean { sheet.requestDismiss(); return true }
+    fun close() = sheet.close()
+    fun bind(
+        recipients: List<TransferRecipientLabel>,
+        selected: TransferRecipient?,
+        details: SharedFileDetails?,
+        detailsLoading: Boolean,
+        detailsError: String?,
+        loading: Boolean,
+        recipientsResolved: Boolean,
+        error: String?,
+        sending: Boolean,
+        onRefresh: () -> Unit,
+        onRefreshDetails: () -> Unit,
+        onSelect: (TransferRecipient) -> Unit,
+        onSend: () -> Unit,
+        onCancel: () -> Unit,
+        onCloseReview: () -> Unit,
+        fileProgress: String? = null,
+        previewingLaterFile: Boolean = false,
+        onPreviewPrevious: (() -> Unit)? = null,
+        onPreviewNext: (() -> Unit)? = null,
+        onKeepDraft: (() -> Unit)? = null,
+        fixedRecipient: Boolean = false,
+    ) {
+        val body = bodyRows
+        body.begin()
+        fileProgress?.let { body.text("progress", it) }
+        if (detailsLoading) {
+            body.progress("reading-progress")
+            body.text("reading", "Reading file details…")
+        } else {
+            body.text("filename", details?.displayName ?: "Filename unavailable")
+            details?.sizeBytes?.let { body.text("size", formatTransferBytes(it)) }
+            detailsError?.let { body.text("details-error", it, CenteralTextTone.ERROR) }
+            if (details == null || detailsError != null)
+                body.action("Read file details", !sending) { onRefreshDetails(); changed() }
+        }
+        if (fileProgress != null) {
+            body.action("Previous file", onPreviewPrevious != null && !sending && !detailsLoading) {
+                onPreviewPrevious?.invoke(); changed()
+            }
+            body.action("Next file", onPreviewNext != null && !sending && !detailsLoading) {
+                onPreviewNext?.invoke(); changed()
+            }
+        }
+        if (previewingLaterFile) body.text("instruction", "Preview only. Return to the first unsent file to send it.")
+        else if (!fixedRecipient && recipients.isNotEmpty() && error == null)
+            body.text("instruction", "Choose a recipient, then press Send.")
+        if (loading) body.progress("operation-progress")
+        if (sending || loading) body.text("operation", when {
+            sending && loading -> "Starting file transfer…"
+            sending -> "Check the transfer status in Files."
+            else -> "Loading recipients…"
+        })
+        error?.let { body.text("error", it, CenteralTextTone.ERROR) }
+        if (!fixedRecipient && !loading && !sending && recipientsResolved && error == null && recipients.isEmpty())
+            body.text("empty", if (onKeepDraft != null) "No recipients yet. Connect a device or person."
+                else "No recipients are available. Connect a device or person, then refresh.")
+        body.action("Refresh recipients", !loading && !sending) { onRefresh(); changed() }
+        val byLabel = recipients.groupBy { it.deviceName.trim() to it.accountName.trim() }
+        var identity: TransferRecipient? = null
+        for (item in recipients) {
+            val recipient = item.recipient
+            if (fixedRecipient) {
+                if (recipient != selected) continue
+                val deviceId = "Device ${recipient.deviceId.take(12)}"
+                val device = item.deviceName.trim().takeUnless {
+                    it.isBlank() || it.replace("\u200B", "") == recipient.deviceId ||
+                        it == "Connected device" || it == "Unnamed device"
+                }
+                val account = item.accountName.trim().takeUnless {
+                    it.isBlank() || it.replace("\u200B", "") == recipient.accountId || it == "Connected account"
+                }
+                body.text("to", "To")
+                body.text("device", device?.let { "$it · $deviceId" } ?: deviceId)
+                body.text("account", if (account == "Your account") account else "Account · ${account ?: recipient.accountId.take(12)}")
+                identity = recipient
+            } else {
+                val matches = byLabel.getValue(item.deviceName.trim() to item.accountName.trim())
+                val (deviceHint, accountHint) = sharedFileRecipientHints(recipient, matches.map { it.recipient })
+                val label = listOfNotNull(item.deviceName, item.accountName, deviceHint, accountHint).joinToString("\n")
+                body.radio(recipient, label, selected == recipient, !sending && error == null) {
+                    onSelect(recipient); changed()
+                }
+                if (deviceHint != null && selected == recipient) identity = recipient
+            }
+            if (identity == recipient) {
+                val showing = expanded == recipient
+                body.action(if (showing) "Hide identity" else "Identity details", key = "identity") {
+                    expanded = if (showing) null else recipient
+                    changed()
+                }
+                if (showing) body.text("ids", "Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}")
+            }
+        }
+        if (expanded != identity) expanded = null
+        body.end()
+        dismissAction = if (sending) onCloseReview else onKeepDraft ?: onCancel
+        actionRows.begin()
+        actionRows.action(if (sending) "Close review" else if (onKeepDraft != null) "Keep draft" else "Cancel",
+            key = "cancel", tier = CenteralButtonTier.OUTLINED) { dismissAction(); changed() }
+        if (onKeepDraft != null) actionRows.action("Discard") { onCancel(); changed() }
+        actionRows.action(if (sending) "Sending…" else "Send", !previewingLaterFile && !sending && !loading &&
+            !detailsLoading && error == null && selected != null && recipients.any { it.recipient == selected },
+            key = "send", tier = CenteralButtonTier.FILLED) { onSend(); changed() }
+        actionRows.end()
+        if (initialFocus && actionRows.layout.hasWindowFocus() && actionRows.focus("cancel")) initialFocus = false
+    }
+}
+
+internal class NativeSharedFileCleanupNotice(ui: CenteralNativeUi) {
+    private val rows = ReviewRows(ui)
+    val view: View get() = rows.layout
+
+    fun bind(state: SharedFileSnapshot, retry: () -> Boolean) {
+        rows.begin()
+        if (state.cleanupPending) {
+            rows.text("cleanup", if (state.cleanupRunning) "Finishing file selection cleanup…" else "File selection cleanup needs attention.")
+            if (state.canRetryCleanup) rows.action("Retry file selection cleanup") { retry() }
+            else if (!state.cleanupRunning) rows.text("cleanup-help", "The earlier cleanup could not be confirmed. Finish the existing transfer cleanup before choosing another file.")
+        }
+        rows.end()
+        view.visibility = if (state.cleanupPending) View.VISIBLE else View.GONE
+    }
+}
+
+/** Retain controls by action or recipient identity across inbox, metadata and runtime callbacks. */
+private class ReviewRows(private val ui: CenteralNativeUi, val layout: LinearLayout = ui.column()) {
+    private val views = mutableMapOf<Any, View>()
+    private val used = mutableSetOf<Any>()
+    fun begin() = used.clear()
+    private fun <T : View> row(key: Any, create: () -> T): T {
+        used.add(key)
+        @Suppress("UNCHECKED_CAST")
+        val view = views.getOrPut(key, create) as T
+        return view
+    }
+    fun end() {
+        for (key in views.keys - used) {
+            val view = views.remove(key) ?: continue
+            layout.removeView(view)
+            ui.release(view)
+        }
+        used.forEachIndexed { index, key ->
+            val view = views.getValue(key)
+            if (layout.indexOfChild(view) != index) {
+                layout.removeView(view)
+                layout.addView(view, index)
             }
         }
     }
+    fun progress(key: String) {
+        row(key) { android.widget.ProgressBar(layout.context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        } }.indeterminateTintList = android.content.res.ColorStateList.valueOf(ui.environment.palette.primary)
+    }
+    fun text(key: String, label: String, tone: CenteralTextTone = CenteralTextTone.DEFAULT) {
+        row(key) { ui.text(label, tone = tone) }.setText(label)
+    }
+    fun action(label: String, enabled: Boolean = true, key: String = label,
+        tier: CenteralButtonTier = CenteralButtonTier.TEXT, click: () -> Unit) {
+        val button = row(key) { ui.button(label, enabled, tier, click) }
+        ui.bindButton(button, label, enabled, click)
+    }
+    fun radio(key: TransferRecipient, label: String, checked: Boolean, enabled: Boolean, click: () -> Unit) {
+        row(key) { RadioButton(layout.context) }.apply {
+            text = label
+            setTextColor(if (enabled) ui.environment.palette.onSurface else ui.environment.palette.muted)
+            buttonTintList = android.content.res.ColorStateList.valueOf(
+                if (enabled && checked) ui.environment.palette.primary else ui.environment.palette.muted)
+            isChecked = checked
+            isEnabled = enabled
+            setOnClickListener { click() }
+        }
+    }
+    fun focus(key: String) = views[key]?.requestFocus() == true
 }

@@ -1,44 +1,19 @@
 package com.smallthingz.centeral
 
+import android.graphics.Typeface
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import androidx.annotation.MainThread
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.key
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.smallthingz.centeral.desktop.DesktopChoiceRow
 import com.smallthingz.centeral.desktop.DesktopRoute
 import com.smallthingz.centeral.desktop.DesktopStreamOwner
 import com.smallthingz.centeral.desktop.DesktopViewerController
@@ -46,6 +21,9 @@ import com.smallthingz.centeral.desktop.DesktopViewerPhase
 import com.smallthingz.centeral.desktop.DesktopViewerRequest
 import com.smallthingz.centeral.desktop.DesktopWorkspace
 import com.smallthingz.centeral.desktop.NativeDesktopViewerController
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
@@ -57,7 +35,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.withContext
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.text.NativeTypographyRole
+import kotlin.math.roundToInt
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 import java.util.UUID
 import java.util.IdentityHashMap
 
@@ -193,34 +177,47 @@ internal class BuiltInDesktopModel(
         val returnAfterClose: Boolean = false,
     )
 
-    var accountId: String? by mutableStateOf(null)
+    private val revision = MutableStateFlow(0L)
+    val changes = revision.asStateFlow()
+
+    private fun <T> observed(initial: T) = object : ReadWriteProperty<Any?, T> {
+        private var value = initial
+        override fun getValue(thisRef: Any?, property: KProperty<*>) = value
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
+            if (this.value == value) return
+            this.value = value
+            revision.value++
+        }
+    }
+
+    var accountId: String? by observed<String?>(null)
         private set
-    var accountGeneration: Long by mutableStateOf(0L)
+    var accountGeneration: Long by observed(0L)
         private set
-    var targets: List<RemoteDesktopTarget> by mutableStateOf(emptyList())
+    var targets: List<RemoteDesktopTarget> by observed(emptyList<RemoteDesktopTarget>())
         private set
-    var loading: Boolean by mutableStateOf(true)
+    var loading: Boolean by observed(true)
         private set
-    var providerError: String? by mutableStateOf(null)
+    var providerError: String? by observed<String?>(null)
         private set
-    var requestError: String? by mutableStateOf(null)
+    var requestError: String? by observed<String?>(null)
         private set
-    var attempt: Attempt? by mutableStateOf(null)
+    var attempt: Attempt? by observed<Attempt?>(null)
         private set
-    var selectedRoute: DesktopRoute by mutableStateOf(DesktopRoute.Direct)
+    var selectedRoute: DesktopRoute by observed(DesktopRoute.Direct)
         private set
-    var enabled: Boolean by mutableStateOf(false)
+    var enabled: Boolean by observed(false)
         private set
-    var visible: Boolean by mutableStateOf(false)
+    var visible: Boolean by observed(false)
         private set
-    private var resumed by mutableStateOf(false)
-    private var windowFocused by mutableStateOf(false)
+    private var resumed by observed(false)
+    private var windowFocused by observed(false)
     private var nextStreamGeneration = 0L
     private var cleared = false
     private var stateObserver: Job? = null
     private var closeObserver: Job? = null
     private var closeTicket: DesktopCloseTicket? = null
-    private var cleanup by mutableStateOf(closures.state.value)
+    private var cleanup by observed(closures.state.value)
 
     val cleanupPending: Boolean get() = cleanup.pending != 0
     val cleanupFailed: Boolean get() = cleanup.failed != 0
@@ -418,174 +415,252 @@ private fun DesktopRoute.displayLabel(): String = when (this) {
 }
 
 /** Targets are connected routes; the native request checks current desktop availability. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun BuiltInDesktops(
-    model: BuiltInDesktopModel,
-    modifier: Modifier = Modifier,
-    onOpenPeople: () -> Unit,
-) {
-    val active = model.attempt
-    val renderedAccountId = model.accountId
-    val renderedAccountGeneration = model.accountGeneration
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val feedbackLimit = maxHeight / 3
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (model.cleanupPending || model.cleanupCompletionError != null) {
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = feedbackLimit)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (!model.cleanupPending) {
-                        Text(
-                            model.cleanupCompletionError.orEmpty(),
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        TextButton(onClick = model::dismissCleanupCompletionError) { Text("Dismiss") }
-                    } else if (model.cleanupFailed) {
-                        Text(
-                            model.cleanupError ?: "The previous session could not finish closing.",
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Button(onClick = model::retryCleanup) { Text("Retry cleanup") }
-                    } else {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text("Closing the previous desktop session...", modifier = Modifier.semantics {
-                            liveRegion = LiveRegionMode.Polite
-                        })
-                    }
-                }
-            }
-            if (active != null) {
-                key(active.controller) {
-                    val sessionState by active.controller.state.collectAsState()
-                    val actualRoute = sessionState.activeRoute
-                    Text(
-                        if (actualRoute == null) "Requested: " + sessionState.requestedRoute.displayLabel()
-                        else "Route: " + actualRoute.displayLabel(),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                }
-                DesktopWorkspace(
-                    controller = active.controller,
-                    currentOwner = active.owner.takeIf {
-                        it.accountId == model.accountId && it.accountGeneration == model.accountGeneration && model.enabled
-                    },
-                    visible = model.sceneVisible,
-                    modifier = Modifier.weight(1f, fill = false),
-                    reportedError = model.cleanupCompletionError.takeIf { !model.cleanupPending },
-                )
-                TextButton(
-                    onClick = model::backToTargets,
-                    enabled = !active.returnAfterClose,
-                ) {
-                    Text(if (active.joined) "Choose another desktop" else "Close and choose another")
-                }
-            } else {
-                LazyColumn(
-                    Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item(key = "intro") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Choose a connected account or linked device. Requests include keyboard and mouse control, subject to system support and permission. The sharing computer can choose Allow viewing to share without control.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    item(key = "connection-route") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Connection route", style = MaterialTheme.typography.titleSmall)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                DesktopRoute.entries.forEach { route ->
-                                    FilterChip(
-                                        selected = model.selectedRoute == route,
-                                        onClick = {
-                                            model.selectRoute(route, renderedAccountId, renderedAccountGeneration)
-                                        },
-                                        enabled = model.canChooseRoute,
-                                        label = { Text(route.displayLabel()) },
-                                    )
-                                }
-                            }
-                            Text(
-                                "Direct is the default. Centeral relay is a compatibility option. Switching routes requires a new request and sharing approval.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    model.providerError?.let { message ->
-                        item(key = "provider-error") {
-                            Text(message, color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        }
-                    }
-                    model.requestError?.let { message ->
-                        item(key = "request-error") {
-                            Text(message, color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        }
-                    }
-                    when {
-                        model.loading -> item(key = "loading") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CircularProgressIndicator()
-                                Text("Loading accounts and linked devices...")
-                            }
-                        }
-                        model.targets.isEmpty() && model.providerError == null -> item(key = "empty") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("No other accounts or devices", style = MaterialTheme.typography.titleMedium)
-                                Text("Connect to an account in People or link another device from Account, then return here.")
-                                Button(onClick = onOpenPeople) { Text("Open People") }
-                            }
-                        }
-                        else -> items(model.targets, key = { "target:" + it.accountId + "/" + it.deviceId.orEmpty() }) { target ->
-                            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    target.displayName.takeUnless {
-                                        it.isBlank() || it == target.accountId || it == target.deviceId
-                                    } ?: if (target.deviceId == null) "Connected account" else "Linked device",
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                SelectionContainer {
-                                    Text(target.accountId, fontFamily = FontFamily.Monospace,
-                                        style = MaterialTheme.typography.bodySmall)
-                                }
-                                target.deviceId?.let { device ->
-                                    Text("Device", style = MaterialTheme.typography.labelSmall)
-                                    SelectionContainer {
-                                        Text(device, fontFamily = FontFamily.Monospace,
-                                            style = MaterialTheme.typography.bodySmall)
+internal class BuiltInDesktops(
+    private val ui: CenteralNativeUi,
+    private val model: BuiltInDesktopModel,
+    private val onOpenPeople: () -> Unit,
+) : LinearLayout(ui.context) {
+    private val closing = ui.text("Closing the previous desktop session...").polite()
+    private val cleanupProgress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+        isIndeterminate = true
+    }
+    private val cleanupError = ui.text("", tone = CenteralTextTone.ERROR).polite()
+    private val dismiss = NativeButtonTouchTarget(
+        ui.button("Dismiss", tier = CenteralButtonTier.TEXT, onClick = model::dismissCleanupCompletionError),
+    )
+    private val retry = NativeButtonTouchTarget(ui.button("Retry cleanup", onClick = model::retryCleanup))
+    private var feedbackLimit = 0
+    private val feedback = object : FrameLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(feedbackLimit, MeasureSpec.AT_MOST))
+        }
+    }
+    private val route = ui.text("", NativeTypographyRole.LABEL_LARGE, CenteralTextTone.MUTED).polite()
+    private val content = FrameLayout(context)
+    private val back = NativeButtonTouchTarget(
+        ui.button("Close and choose another", tier = CenteralButtonTier.TEXT, onClick = model::backToTargets),
+    )
+    private var chooser: DesktopTargets? = null
+    private var workspace: DesktopWorkspace? = null
+    private var observation: Job? = null
+    private var attachment: Any? = null
+
+    init {
+        orientation = VERTICAL
+        feedback.addView(ui.scroll(ui.column(cleanupProgress, closing, cleanupError, dismiss, retry)))
+        addView(feedback, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(route, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(content, LayoutParams(MATCH_PARENT, 0, 1f))
+        addView(back, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        dismiss.layoutParams.width = WRAP_CONTENT
+        retry.layoutParams.width = WRAP_CONTENT
+        feedback.show(false)
+        route.show(false)
+        back.show(false)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val limit = MeasureSpec.getSize(heightMeasureSpec) / 3
+        if (feedbackLimit != limit) {
+            feedbackLimit = limit
+            feedback.forceLayout()
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val currentAttachment = Any()
+        attachment = currentAttachment
+        observation = ui.scope.launch {
+            ui.activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var watched: DesktopViewerController? = null
+                var viewerJob: Job? = null
+                try {
+                    model.changes.collect {
+                        // Bind after all synchronous assignments in the model operation have completed.
+                        yield()
+                        if (attachment !== currentAttachment) return@collect
+                        val active = model.attempt
+                        if (watched !== active?.controller) {
+                            viewerJob?.cancel()
+                            watched = active?.controller
+                            viewerJob = watched?.let { controller ->
+                                launch {
+                                    controller.state.collect {
+                                        yield()
+                                        val attempt = model.attempt
+                                        if (attachment === currentAttachment && attempt != null &&
+                                            attempt.controller === controller && workspace?.controller === controller) {
+                                            bindViewer(attempt)
+                                        }
                                     }
                                 }
-                                Row {
-                                    Button(
-                                        onClick = {
-                                            model.request(target, renderedAccountId, renderedAccountGeneration)
-                                        },
-                                        enabled = model.canRequest,
-                                    ) {
-                                        Text("Check and request desktop")
-                                    }
-                                }
-                                HorizontalDivider()
                             }
                         }
+                        bind(active)
                     }
+                } finally {
+                    if (attachment === currentAttachment) workspace?.unmount()
                 }
             }
         }
     }
+
+    override fun onDetachedFromWindow() {
+        attachment = null
+        observation?.cancel()
+        observation = null
+        workspace?.unmount()
+        super.onDetachedFromWindow()
+    }
+
+    private fun bind(active: BuiltInDesktopModel.Attempt?) {
+        val pending = model.cleanupPending
+        feedback.show(pending || model.cleanupCompletionError != null)
+        cleanupProgress.show(pending && !model.cleanupFailed)
+        closing.show(pending && !model.cleanupFailed)
+        retry.show(pending && model.cleanupFailed)
+        dismiss.show(!pending && model.cleanupCompletionError != null)
+        val message = when {
+            !pending -> model.cleanupCompletionError
+            model.cleanupFailed -> model.cleanupError ?: "The previous session could not finish closing."
+            else -> null
+        }
+        cleanupError.show(message != null)
+        if (message != null) cleanupError.setText(message)
+
+        route.show(active != null)
+        back.show(active != null)
+        if (active == null) {
+            if (chooser == null) {
+                retireContent()
+                chooser = DesktopTargets(ui, model, onOpenPeople).also { content.addView(it) }
+            }
+            chooser?.bind()
+        } else {
+            if (workspace?.controller !== active.controller) {
+                retireContent()
+                workspace = DesktopWorkspace(ui, active.controller).also { content.addView(it) }
+            }
+            bindViewer(active)
+            ui.bindButton(back.button, if (active.joined) "Choose another desktop" else "Close and choose another",
+                !active.returnAfterClose, model::backToTargets)
+        }
+    }
+
+    private fun bindViewer(active: BuiltInDesktopModel.Attempt) {
+        val state = active.controller.state.value
+        val actualRoute = state.activeRoute
+        route.setText(if (actualRoute == null) "Requested: " + state.requestedRoute.displayLabel()
+            else "Route: " + actualRoute.displayLabel())
+        workspace?.bind(
+            currentOwner = active.owner.takeIf {
+                it.accountId == model.accountId && it.accountGeneration == model.accountGeneration && model.enabled
+            },
+            visible = model.sceneVisible,
+            reportedError = model.cleanupCompletionError.takeIf { !model.cleanupPending },
+        )
+    }
+
+    private fun retireContent() {
+        val child = content.getChildAt(0) ?: return
+        content.removeView(child)
+        ui.release(child)
+        workspace = null
+        chooser = null
+    }
 }
+
+private class DesktopTargets(
+    private val ui: CenteralNativeUi,
+    private val model: BuiltInDesktopModel,
+    onOpenPeople: () -> Unit,
+) : FrameLayout(ui.context) {
+    private val routeChoices = DesktopChoiceRow(ui, DesktopRoute.entries) { it.displayLabel() }
+    private val providerError = ui.text("", tone = CenteralTextTone.ERROR).polite()
+    private val requestError = ui.text("", tone = CenteralTextTone.ERROR).polite()
+    private val loading = ui.column(ProgressBar(context), ui.text("Loading accounts and linked devices..."))
+    private val empty = ui.column(
+        ui.text("No other accounts or devices", NativeTypographyRole.TITLE_MEDIUM),
+        ui.text("Connect to an account in People or link another device from Account, then return here."),
+        NativeButtonTouchTarget(ui.button("Open People", onClick = onOpenPeople)),
+    )
+    private val list = ui.column()
+    private val rows = mutableMapOf<Pair<String, String?>, TargetRow>()
+
+    init {
+        val intro = ui.text(
+            "Choose a connected account or linked device. Requests include keyboard and mouse control, subject to system support and permission. The sharing computer can choose Allow viewing to share without control.",
+            tone = CenteralTextTone.MUTED,
+        )
+        val routes = ui.column(
+            ui.text("Connection route", NativeTypographyRole.TITLE_SMALL), routeChoices,
+            ui.text("Direct is the default. Centeral relay is a compatibility option. Switching routes requires a new request and sharing approval.",
+                NativeTypographyRole.BODY_SMALL, CenteralTextTone.MUTED),
+        )
+        addView(ui.scroll(ui.column(intro, routes, providerError, requestError, loading, empty, list, gapDp = 12)))
+    }
+
+    fun bind() {
+        val renderedAccountId = model.accountId
+        val renderedAccountGeneration = model.accountGeneration
+        routeChoices.bind(model.selectedRoute, model.canChooseRoute) { route ->
+            model.selectRoute(route, renderedAccountId, renderedAccountGeneration)
+        }
+        providerError.show(model.providerError != null)
+        model.providerError?.let(providerError::setText)
+        requestError.show(model.requestError != null)
+        model.requestError?.let(requestError::setText)
+        loading.show(model.loading)
+        empty.show(!model.loading && model.targets.isEmpty() && model.providerError == null)
+
+        val targets = if (model.loading) emptyList() else model.targets
+        val keys = targets.mapTo(mutableSetOf()) { it.accountId to it.deviceId }
+        for (key in rows.keys - keys) {
+            val row = rows.remove(key) ?: continue
+            list.removeView(row.view)
+            ui.release(row.view)
+        }
+        targets.forEachIndexed { index, target ->
+            val row = rows.getOrPut(target.accountId to target.deviceId) { TargetRow(target) }
+            if (list.getChildAt(index) !== row.view) {
+                list.removeView(row.view)
+                list.addView(row.view, index)
+            }
+            row.name.setText(target.displayName.takeUnless {
+                it.isBlank() || it == target.accountId || it == target.deviceId
+            } ?: if (target.deviceId == null) "Connected account" else "Linked device")
+            ui.bindButton(row.request.button, "Check and request desktop", model.canRequest) {
+                model.request(target, renderedAccountId, renderedAccountGeneration)
+            }
+        }
+    }
+
+    private inner class TargetRow(target: RemoteDesktopTarget) {
+        val name = ui.text("", NativeTypographyRole.TITLE_MEDIUM)
+        val request = NativeButtonTouchTarget(ui.button("Check and request desktop") {})
+        val view = run {
+            val children = mutableListOf<View>(name, identity(target.accountId))
+            target.deviceId?.let {
+                children += ui.text("Device", NativeTypographyRole.LABEL_SMALL)
+                children += identity(it)
+            }
+            children += request
+            children += ui.divider()
+            ui.column(*children.toTypedArray()).apply {
+                request.layoutParams.width = WRAP_CONTENT
+                val inset = (4 * resources.displayMetrics.density).roundToInt()
+                setPadding(0, inset, 0, inset)
+            }
+        }
+    }
+
+    private fun identity(value: String) = ui.selectableText(value).apply {
+        typeface = Typeface.MONOSPACE
+        textSize = NativeTypographyRole.BODY_SMALL.style.fontSizeSp
+    }
+}
+
+private fun <T : View> T.polite(): T = apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+private fun View.show(shown: Boolean) { visibility = if (shown) View.VISIBLE else View.GONE }

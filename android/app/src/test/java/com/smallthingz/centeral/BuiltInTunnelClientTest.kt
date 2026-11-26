@@ -1,22 +1,15 @@
 package com.smallthingz.centeral
 
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.lifecycle.ViewModelStore
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -25,7 +18,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.RuntimeEnvironment
-import androidx.lifecycle.ViewModelStore
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.reverb.ReverbDesign
+import smallthingz.ui.text.view.ParagraphView
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.TimeUnit
 
@@ -599,52 +594,79 @@ class BuiltInTunnelClientTest {
         val controller = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
         val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
         val frameDelay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
-        var host: ComposeView? = null
+        var host: BuiltInTunnels? = null
+        var presentation: CenteralNativeUi? = null
+        var restoreConfiguration: (() -> Unit)? = null
         var primaryFailure: Throwable? = null
         try {
             org.robolectric.shadows.ShadowChoreographer.setPaused(true)
             org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
             val activity = controller.setup().visible().get()
-            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(activity.window, false)
             val binding = BuiltInTunnelBinding(account, 7)
-            val displayedBinding = mutableStateOf(binding)
             model.bind(binding); worker.drain()
             model.open(tcp); worker.drain()
             assertNull(model.state.error)
-            val fontScale = mutableStateOf(1f)
-            val theme = mutableStateOf(ThemeMode.Light)
-            val observedFontScale = java.util.concurrent.atomic.AtomicReference(0f)
-            val observedTheme = java.util.concurrent.atomic.AtomicReference<ThemeMode?>(null)
-            host = ComposeView(activity).also { view ->
-                activity.setContentView(view)
-                view.setContent {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale.value)) {
-                        val density = LocalDensity.current
-                        val currentTheme = theme.value
-                        CenteralTheme(currentTheme) {
-                            SideEffect { observedFontScale.set(density.fontScale); observedTheme.set(currentTheme) }
-                            androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
-                                BuiltInTunnels(model, displayedBinding.value, true, Modifier.padding(horizontal = 16.dp))
-                            }
-                        }
+            val resources = activity.resources
+            val originalConfiguration = Configuration(resources.configuration)
+            @Suppress("DEPRECATION")
+            fun updateConfiguration(configuration: Configuration) {
+                resources.updateConfiguration(configuration, resources.displayMetrics)
+            }
+            restoreConfiguration = { updateConfiguration(originalConfiguration) }
+            var fontScale = 1f
+            var dark = false
+            var expectedPalette = ReverbDesign.appearance.resolveColorScheme(activity, dark)
+            fun mount(scale: Float, darkTheme: Boolean) {
+                if (host == null || fontScale != scale) {
+                    val saved = host?.saveState()
+                    host?.close()
+                    presentation?.close()
+                    updateConfiguration(Configuration(originalConfiguration).apply { this.fontScale = scale })
+                    val ui = CenteralNativeUi(activity, darkTheme)
+                    presentation = ui
+                    host = BuiltInTunnels(ui, model, saved).apply {
+                        setPaddingRelative(16, 0, 16, 0)
+                        bind(binding, enabled = true)
+                        activity.setContentView(this)
+                        ui.bindWindow(this)
                     }
+                } else {
+                    checkNotNull(presentation).setDark(darkTheme)
                 }
+                fontScale = scale
+                dark = darkTheme
+                expectedPalette = ReverbDesign.appearance.resolveColorScheme(activity, darkTheme)
             }
+            mount(1f, false)
             val decor = activity.window.decorView
-            fun roots(): List<ViewRootForTest> = buildList {
-                fun visit(view: View) { if (view is ViewRootForTest) add(view); if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) } }
-                visit(decor)
+            fun views(root: View): List<View> = buildList {
+                fun visit(view: View) {
+                    if (view.visibility != View.VISIBLE) return
+                    add(view)
+                    if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
+                }
+                visit(root)
             }
-            fun all(): List<SemanticsNode> = buildList {
-                fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-                roots().forEach { visit(it.semanticsOwner.unmergedRootSemanticsNode) }
+            fun all() = views(checkNotNull(host))
+            fun renderedText(view: View): String? = when (view) {
+                is ParagraphView -> view.getText()
+                is TextView -> view.text.toString()
+                else -> null
             }
-            fun hasText(node: SemanticsNode, label: String) = node.config.contains(SemanticsProperties.Text) &&
-                node.config[SemanticsProperties.Text].any { it.text == label }
-            fun text(label: String) = all().single { hasText(it, label) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
-            fun action(label: String): SemanticsNode = all().filter { hasText(it, label) }.mapNotNull { start ->
-                generateSequence(start) { it.parent }.firstOrNull { it.config.contains(SemanticsActions.OnClick) }
-            }.distinctBy { it.id }.single()
+            fun hasText(view: View, label: String) = renderedText(view) == label
+            fun text(label: String) = all().single { hasText(it, label) }
+            fun action(label: String) = all().filterIsInstance<NativeMaterialButtonView>().single { it.label.getText() == label }
+            fun scrolling() = all().filterIsInstance<ScrollView>().single()
+            fun bounds(view: View): Rect {
+                val location = IntArray(2)
+                view.getLocationInWindow(location)
+                return Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+            }
+            fun visible(view: View): Boolean {
+                val viewport = bounds(scrolling())
+                val target = bounds(view)
+                return view.isAttachedToWindow && view.isShown && !target.isEmpty && viewport.contains(target)
+            }
             fun frame(label: String, failureDiagnostics: ((String) -> Unit)? = null, ready: () -> Boolean) {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 var previous: List<List<Int>>? = null
@@ -652,88 +674,99 @@ class BuiltInTunnelClientTest {
                 var lastSettled = false
                 do {
                     iterations++
-                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                     org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                    roots().forEach { root -> generateSequence(root.view) { it.parent as? View }.forEach { it.forceLayout() } }
                     decor.forceLayout()
                     decor.measure(View.MeasureSpec.makeMeasureSpec(412, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
                     decor.layout(0, 0, 412, 800)
-                    roots().forEach { it.measureAndLayoutForTest() }
-                    val geometry = roots().flatMap { root -> generateSequence(root.view) { it.parent as? View }.map {
+                    val root = checkNotNull(host)
+                    val hierarchy = generateSequence(root as View) { it.parent as? View }.toList()
+                    val geometry = hierarchy.map {
                         listOf(it.left, it.top, it.width, it.height, it.measuredWidth, it.measuredHeight)
-                    }.toList() }
-                    val settled = roots().singleOrNull()?.view?.let { it.width == 412 && it.height == 800 } == true &&
-                        geometry == previous && roots().all { root -> generateSequence(root.view) { it.parent as? View }.all {
-                            !it.isLayoutRequested && it.width > 0 && it.height > 0 && it.width == it.measuredWidth && it.height == it.measuredHeight
-                        } }
-                    lastSettled = settled
-                    if (settled && observedFontScale.get() == fontScale.value && observedTheme.get() == theme.value && ready()) return
+                    }
+                    lastSettled = root.width == 412 && root.height == 800 && geometry == previous && hierarchy.all {
+                        !it.isLayoutRequested && it.width > 0 && it.height > 0 && it.width == it.measuredWidth && it.height == it.measuredHeight
+                    }
+                    val environment = checkNotNull(presentation).environment
+                    if (lastSettled && environment.textDensity.fontScale == fontScale &&
+                        environment.palette == expectedPalette && ready()) return
                     previous = geometry
                     Thread.sleep(2)
                 } while (System.nanoTime() < deadline)
                 val failure = AssertionError("Tunnels did not reach $label; no layout or focus pass established")
                 try {
                     failureDiagnostics?.invoke("iterations=$iterations settled=$lastSettled geometry=$previous " +
-                        "font=${observedFontScale.get()}/${fontScale.value} theme=${observedTheme.get()}/${theme.value}")
+                        "font=${presentation?.environment?.textDensity?.fontScale}/$fontScale dark=$dark")
                 } catch (evidenceFailure: Throwable) { failure.addSuppressed(evidenceFailure) }
                 throw failure
             }
-            fun scrolling() = all().single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && it.config.contains(SemanticsActions.ScrollBy) }
-            fun visible(node: SemanticsNode): Boolean {
-                val viewport = scrolling().boundsInRoot
-                return node.size.width > 0 && node.size.height > 0 && node.positionInRoot.x >= viewport.left - .5f &&
-                    node.positionInRoot.x + node.size.width <= viewport.right + .5f && node.positionInRoot.y >= viewport.top - .5f &&
-                    node.positionInRoot.y + node.size.height <= viewport.bottom + .5f
-            }
-            fun reveal(label: String, scoped: (() -> SemanticsNode)? = null) {
+            fun reveal(label: String, scoped: (() -> View)? = null) {
                 fun target() = scoped?.invoke() ?: runCatching { action(label) }.getOrElse { text(label) }
                 repeat(6) {
                     if (visible(target())) return
-                    val scroll = scrolling()
-                    val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                    val node = target()
-                    val delta = node.positionInRoot.y + node.size.height / 2 -
-                        (scroll.boundsInRoot.top + scroll.boundsInRoot.height / 2)
-                    val destination = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
-                    assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                    frame("scroll to $label") { kotlin.math.abs(scrolling().config[SemanticsProperties.VerticalScrollAxisRange].value() - destination) <= .5f }
+                    val viewport = scrolling()
+                    val maximum = (viewport.getChildAt(0).height - viewport.height).coerceAtLeast(0)
+                    val delta = bounds(target()).centerY() - bounds(viewport).centerY()
+                    val destination = (viewport.scrollY + delta).coerceIn(0, maximum)
+                    assertTrue(viewport.createAccessibilityNodeInfo().isScrollable)
+                    viewport.scrollTo(0, destination)
+                    frame("scroll to $label") { scrolling().scrollY == destination }
                 }
                 assertTrue("Text and control must be scroll reachable: $label", visible(target()))
             }
-            fun fullText(label: String, scoped: (() -> SemanticsNode)? = null) {
+            data class Line(val start: Int, val end: Int, val visibleEnd: Int, val ellipsized: Boolean,
+                            val left: Float, val right: Float, val top: Float, val bottom: Float)
+            fun fullText(label: String, scoped: (() -> View)? = null) {
                 reveal(label, scoped)
                 val node = scoped?.invoke() ?: text(label)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals(label, layout.layoutInput.text.text)
-                assertTrue(layout.lineCount > 0 && !layout.didOverflowHeight && !layout.multiParagraph.didExceedMaxLines)
-                assertTrue(layout.size.width in 1..node.size.width && layout.size.height in 1..node.size.height)
+                assertEquals(label, renderedText(node))
+                val lines = when (node) {
+                    is ParagraphView -> {
+                        val layout = requireNotNull(node.createOriginalSemanticsParagraph())
+                        assertFalse(layout.didExceedMaxLines)
+                        assertTrue(layout.width > 0 && layout.width <= node.width && layout.height > 0 && layout.height <= node.height)
+                        List(layout.lineCount) { line ->
+                            Line(layout.getLineStart(line), layout.getLineEnd(line), layout.getLineEnd(line, visibleEnd = true),
+                                layout.isLineEllipsized(line), layout.getLineLeft(line), layout.getLineRight(line),
+                                layout.getLineTop(line), layout.getLineBottom(line))
+                        }
+                    }
+                    is TextView -> {
+                        val layout = requireNotNull(node.layout)
+                        assertEquals(label, layout.text.toString())
+                        assertTrue(layout.width in 1..node.width && layout.height in 1..node.height)
+                        List(layout.lineCount) { line ->
+                            Line(layout.getLineStart(line), layout.getLineEnd(line), layout.getLineVisibleEnd(line),
+                                layout.getEllipsisCount(line) != 0, layout.getLineLeft(line), layout.getLineRight(line),
+                                layout.getLineTop(line).toFloat(), layout.getLineBottom(line).toFloat())
+                        }
+                    }
+                    else -> error("Missing text layout for $label")
+                }
+                assertTrue(lines.isNotEmpty())
                 var covered = 0
-                repeat(layout.lineCount) { line ->
-                    val start = layout.getLineStart(line); val end = layout.getLineEnd(line); val visibleEnd = layout.getLineEnd(line, visibleEnd = true)
-                    assertEquals(covered, start)
-                    assertTrue(end in start..label.length && visibleEnd in start..end && !layout.isLineEllipsized(line))
-                    assertTrue(label.substring(visibleEnd, end).all { it.isWhitespace() })
-                    assertTrue(layout.getLineLeft(line) >= 0f && layout.getLineRight(line) <= layout.size.width.toFloat())
-                    assertTrue(layout.getLineTop(line) >= 0f && layout.getLineBottom(line) <= layout.size.height.toFloat())
-                    covered = end
+                lines.forEach { line ->
+                    assertEquals(covered, line.start)
+                    assertTrue(line.end in line.start..label.length && line.visibleEnd in line.start..line.end && !line.ellipsized)
+                    assertTrue(label.substring(line.visibleEnd, line.end).all { it.isWhitespace() })
+                    assertTrue(line.left >= 0f && line.right <= node.width.toFloat())
+                    assertTrue(line.top >= 0f && line.bottom <= node.height.toFloat())
+                    covered = line.end
                 }
                 assertEquals(label.length, covered)
                 assertTrue(visible(node))
             }
+            fun disabled(view: View) = !view.createAccessibilityNodeInfo().isEnabled
+            fun activate(view: View) = view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
             fun focus(label: String) {
                 fullText(label)
-                val root = roots().single()
-                val mode = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                assertTrue(mode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                assertTrue(requireNotNull(action(label).config[SemanticsActions.RequestFocus].action).invoke())
-                frame("keyboard focus on $label") { action(label).config[SemanticsProperties.Focused] && visible(action(label)) && visible(text(label)) }
+                reveal(label) { action(label) }
+                assertTrue(action(label).requestFocusFromTouch())
+                frame("keyboard focus on $label") { action(label).isFocused && visible(action(label)) && visible(text(label)) }
             }
             fun click(label: String) {
                 fullText(label)
-                assertFalse(action(label).config.contains(SemanticsProperties.Disabled))
-                assertTrue(requireNotNull(action(label).config[SemanticsActions.OnClick].action).invoke())
+                assertFalse(disabled(action(label)))
+                assertTrue(activate(action(label)))
             }
             fun capture(name: String) {
                 System.getenv("CENTERAL_WORKSPACE_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
@@ -747,21 +780,13 @@ class BuiltInTunnelClientTest {
                 }
             }
             fun identityTag(remote: TunnelDescriptor) = "shared-service:${remote.accountId}:${remote.deviceId}:${remote.serviceId}:${remote.tunnelId}:${remote.transport}"
-            fun identityCard(remote: TunnelDescriptor) = all().single {
-                it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == identityTag(remote)
+            fun identityCard(remote: TunnelDescriptor) = all().single { it.tag == identityTag(remote) }
+            fun identityNodes(remote: TunnelDescriptor) = views(identityCard(remote))
+            fun identityText(remote: TunnelDescriptor, label: String) = identityNodes(remote).single { hasText(it, label) }
+            fun details(remote: TunnelDescriptor) = identityNodes(remote).filterIsInstance<NativeMaterialButtonView>().single {
+                it.contentDescription == "Identity details for " + remote.name
             }
-            fun identityNodes(remote: TunnelDescriptor): List<SemanticsNode> = buildList {
-                fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-                visit(identityCard(remote))
-            }
-            fun identityText(remote: TunnelDescriptor, label: String) = identityNodes(remote).single {
-                hasText(it, label) && it.config.contains(SemanticsActions.GetTextLayoutResult)
-            }
-            fun details(remote: TunnelDescriptor) = identityNodes(remote).single {
-                it.config.contains(SemanticsActions.OnClick) && it.config.contains(SemanticsProperties.ContentDescription) &&
-                    it.config[SemanticsProperties.ContentDescription] == listOf("Identity details for " + remote.name)
-            }
-            fun expanded(remote: TunnelDescriptor) = details(remote).config[SemanticsProperties.StateDescription] == "Expanded"
+            fun expanded(remote: TunnelDescriptor) = ViewCompat.getStateDescription(details(remote)) == "Expanded"
             fun identityAbsent(remote: TunnelDescriptor) = identityNodes(remote).none {
                 hasText(it, "Account " + remote.accountId) || hasText(it, "Device " + remote.deviceId)
             }
@@ -771,68 +796,54 @@ class BuiltInTunnelClientTest {
                 for ((label, full) in listOf("Account bbbbbbbb…bbbb" to "Account " + remote.accountId,
                     "Device desktop_…9999" to "Device " + remote.deviceId)) {
                     fullText(label) { identityText(remote, label) }
-                    assertEquals(listOf(full), identityText(remote, label).config[SemanticsProperties.ContentDescription])
+                    assertEquals(full, identityText(remote, label).createAccessibilityNodeInfo().contentDescription?.toString())
                 }
             }
-            fun focusDetails(remote: TunnelDescriptor): Int {
+            fun reachableTouchTarget(view: View): Boolean {
+                val touch = bounds(view)
+                return touch.width() >= 48 && touch.height() >= 48 && visible(view)
+            }
+            fun focusDetails(remote: TunnelDescriptor): NativeMaterialButtonView {
                 val label = if (expanded(remote)) "Hide details" else "Details"
                 fullText(label) { identityText(remote, label) }
                 reveal(label) { details(remote) }
-                val root = roots().single()
-                val input = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                assertTrue(requireNotNull(details(remote).config[SemanticsActions.RequestFocus].action).invoke())
-                frame("owned identity keyboard focus") { details(remote).config[SemanticsProperties.Focused] && visible(details(remote)) }
-                val touch = details(remote).touchBoundsInRoot
-                val viewport = scrolling().boundsInRoot
-                assertTrue(touch.width + .5f >= 48f && touch.height + .5f >= 48f)
-                assertTrue(touch.left >= viewport.left - .5f && touch.right <= viewport.right + .5f &&
-                    touch.top >= viewport.top - .5f && touch.bottom <= viewport.bottom + .5f)
-                return details(remote).id
+                assertTrue(details(remote).requestFocusFromTouch())
+                frame("owned identity keyboard focus") { details(remote).isFocused && visible(details(remote)) }
+                assertTrue(reachableTouchTarget(details(remote)))
+                return details(remote)
             }
             frame("initial mixed-service catalog") { all().any { hasText(it, "Open UDP port") } }
             controller.windowFocusChanged(true)
-            frame("owned window focus") {
-                val root = roots().single()
-                root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                    .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
-            }
-            val presentations = listOf(ThemeMode.Light to "light", ThemeMode.Dark to "dark").flatMap { (mode, name) ->
+            frame("owned window focus") { checkNotNull(host).hasWindowFocus() }
+            val presentations = listOf(false to "light", true to "dark").flatMap { (mode, name) ->
                 listOf(1f, 2f).map { scale -> Triple(mode, name, scale) }
             }
             for ((mode, themeName, scale) in presentations) {
-                theme.value = mode
-                fontScale.value = scale
+                mount(scale, mode)
                 frame("$themeName theme, font scale $scale") { all().any { hasText(it, "Open UDP port") } }
                 fullText("TCP · Local listener")
                 fullText("This address accepts repeated TCP connections. Each connection checks access to the remote service.")
                 identityPreviews(udp)
-                val detailsId = focusDetails(udp)
+                val retainedDetails = focusDetails(udp)
                 val beforeDisclosure = provider.operations.toList()
-                assertTrue(requireNotNull(details(udp).config[SemanticsActions.OnClick].action).invoke())
-                // No test scroll/focus correction is allowed between activation and this
-                // simultaneous visibility check: the focused disclosure must reveal itself.
+                assertTrue(activate(retainedDetails))
+                // Keep the activation and simultaneous visibility check free of test scroll or focus correction.
                 frame("expanded identities and actions naturally visible together", failureDiagnostics = { frameFacts ->
                     fun fact(block: () -> Any?): String = runCatching { block().toString() }
                         .getOrElse { "unavailable:${it.javaClass.simpleName}" }
-                    fun nodeFacts(find: () -> SemanticsNode): String = fact {
+                    fun nodeFacts(find: () -> View): String = fact {
                         val node = find()
-                        "id=${node.id} attached=${node.layoutInfo.isAttached} position=${node.positionInRoot} size=${node.size} " +
-                            "bounds=${node.boundsInRoot} touch=${node.touchBoundsInRoot} visible=${visible(node)} " +
-                            "focused=${if (node.config.contains(SemanticsProperties.Focused)) node.config[SemanticsProperties.Focused] else null} disabled=${node.config.contains(SemanticsProperties.Disabled)}"
+                        "id=${System.identityHashCode(node)} attached=${node.isAttachedToWindow} bounds=${bounds(node)} " +
+                            "visible=${visible(node)} focused=${node.isFocused} disabled=${disabled(node)}"
                     }
-                    println("IDENTITY_VISIBILITY_FAILURE $frameFacts expectedDetailsId=$detailsId " +
+                    println("IDENTITY_VISIBILITY_FAILURE $frameFacts expectedDetailsId=${System.identityHashCode(retainedDetails)} " +
                         "expanded=${fact { expanded(udp) }} busy=${model.state.busy} " +
-                        "viewport=${fact { scrolling().boundsInRoot }} " +
-                        "scroll=${fact { scrolling().config[SemanticsProperties.VerticalScrollAxisRange].let { "${it.value()}/${it.maxValue()} reverse=${it.reverseScrolling}" } }}")
-                    println("IDENTITY_VISIBILITY_ROOTS " + fact { roots().take(4).map { root ->
-                        val window = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo")
-                        val input = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                        "window=${root.view.hasWindowFocus()}/${window.isWindowFocused} input=${input.inputMode} " +
-                            "ancestors=" + generateSequence(root.view) { it.parent as? View }.take(8).map {
-                                listOf(it.left, it.top, it.width, it.height, it.measuredWidth, it.measuredHeight, it.isLayoutRequested)
-                            }.toList()
-                    } })
+                        "viewport=${fact { bounds(scrolling()) }} scroll=${fact { scrolling().scrollY }}")
+                    println("IDENTITY_VISIBILITY_ROOTS " + fact {
+                        generateSequence(checkNotNull(host) as View) { it.parent as? View }.take(8).map {
+                            "window=${it.hasWindowFocus()} touchMode=${it.isInTouchMode} bounds=${bounds(it)} requested=${it.isLayoutRequested}"
+                        }.toList()
+                    })
                     println("IDENTITY_VISIBILITY_ACCOUNT " + nodeFacts { identityText(udp, "Account " + udp.accountId) })
                     println("IDENTITY_VISIBILITY_DEVICE " + nodeFacts { identityText(udp, "Device " + udp.deviceId) })
                     println("IDENTITY_VISIBILITY_DETAILS " + nodeFacts { details(udp) })
@@ -841,51 +852,42 @@ class BuiltInTunnelClientTest {
                     capture("tunnels-identity-visibility-failure-$themeName-412x800-font${scale.toInt()}.png")
                 }) {
                     val nodes = identityNodes(udp)
-                    val fullAccount = nodes.singleOrNull { hasText(it, "Account " + udp.accountId) &&
-                        it.config.contains(SemanticsActions.GetTextLayoutResult) }
-                    val fullDevice = nodes.singleOrNull { hasText(it, "Device " + udp.deviceId) &&
-                        it.config.contains(SemanticsActions.GetTextLayoutResult) }
-                    val viewport = scrolling().boundsInRoot
+                    val fullAccount = nodes.singleOrNull { hasText(it, "Account " + udp.accountId) }
+                    val fullDevice = nodes.singleOrNull { hasText(it, "Device " + udp.deviceId) }
                     fullAccount != null && fullDevice != null && expanded(udp) &&
-                        details(udp).id == detailsId && details(udp).config[SemanticsProperties.Focused] &&
+                        details(udp) === retainedDetails && retainedDetails.isFocused &&
                         visible(fullAccount) && visible(fullDevice) &&
-                        listOf(details(udp), action("Open UDP port")).all { control ->
-                            val touch = control.touchBoundsInRoot
-                            visible(control) && touch.width + .5f >= 48f && touch.height + .5f >= 48f &&
-                                touch.left >= viewport.left - .5f && touch.right <= viewport.right + .5f &&
-                                touch.top >= viewport.top - .5f && touch.bottom <= viewport.bottom + .5f
-                        }
+                        listOf(retainedDetails, action("Open UDP port")).all(::reachableTouchTarget)
                 }
                 fullText("Account " + udp.accountId) { identityText(udp, "Account " + udp.accountId) }
                 fullText("Device " + udp.deviceId) { identityText(udp, "Device " + udp.deviceId) }
-                assertEquals(detailsId, focusDetails(udp))
+                assertSame(retainedDetails, focusDetails(udp))
                 capture("tunnels-identity-expanded-$themeName-412x800-font${scale.toInt()}.png")
-                val retainedSemanticsAction = requireNotNull(details(udp).config[SemanticsActions.OnClick].action)
+                val retainedAction = { activate(retainedDetails) }
                 model.refresh()
-                frame("busy identity remains focused") { model.state.busy && expanded(udp) && details(udp).id == detailsId &&
-                    details(udp).config.contains(SemanticsProperties.Disabled) && details(udp).config[SemanticsProperties.Focused] }
+                frame("busy identity remains focused") { model.state.busy && expanded(udp) && details(udp) === retainedDetails &&
+                    disabled(retainedDetails) && retainedDetails.isFocused }
                 val busyState = model.state
-                assertTrue(requireNotNull(details(udp).config[SemanticsActions.OnClick].action).invoke())
-                assertTrue(retainedSemanticsAction.invoke())
-                frame("busy disclosure activation suppressed") { expanded(udp) && details(udp).id == detailsId && details(udp).config[SemanticsProperties.Focused] }
+                assertFalse(activate(details(udp)))
+                assertFalse(retainedAction())
+                frame("busy disclosure activation suppressed") { expanded(udp) && details(udp) === retainedDetails && retainedDetails.isFocused }
                 assertSame(busyState, model.state)
                 assertEquals(beforeDisclosure, provider.operations)
                 worker.drain()
-                frame("identity refresh recovered") { !model.state.busy && expanded(udp) && details(udp).id == detailsId &&
-                    !details(udp).config.contains(SemanticsProperties.Disabled) && details(udp).config[SemanticsProperties.Focused] }
+                frame("identity refresh recovered") { !model.state.busy && expanded(udp) && details(udp) === retainedDetails &&
+                    !disabled(retainedDetails) && retainedDetails.isFocused }
                 assertNull(model.state.error)
                 val afterRefresh = provider.operations.toList()
-                assertTrue(retainedSemanticsAction.invoke())
-                // The stored semantic action delegates through the persistent clickable node
-                // to its current callback; after Refresh it is a legitimate current activation.
-                frame("current identity callback collapses and retains focus") { !expanded(udp) && details(udp).id == detailsId &&
-                    details(udp).config[SemanticsProperties.Focused] && identityAbsent(udp) }
+                assertTrue(retainedAction())
+                // The retained native target dispatches through its current accessibility action after Refresh.
+                frame("current identity callback collapses and retains focus") { !expanded(udp) && details(udp) === retainedDetails &&
+                    retainedDetails.isFocused && identityAbsent(udp) }
                 worker.drain()
                 assertEquals(afterRefresh, provider.operations)
                 focus("Open UDP port")
                 capture("tunnels-open-control-$themeName-412x800-font${scale.toInt()}.png")
                 click("Open UDP port")
-                frame("queued UDP opening") { model.state.busy && action("Open UDP port").config.contains(SemanticsProperties.Disabled) }
+                frame("queued UDP opening") { model.state.busy && disabled(action("Open UDP port")) }
                 worker.drain()
                 frame("mixed open ports") { !model.state.busy && all().any { hasText(it, "Stop local UDP port") } }
                 assertNull(model.state.error)
@@ -899,7 +901,7 @@ class BuiltInTunnelClientTest {
                 capture("tunnels-mixed-open-$themeName-412x800-font${scale.toInt()}.png")
                 pendingClose = true
                 click("Stop local UDP port")
-                frame("queued UDP Stop") { model.state.busy && action("Stop local UDP port").config.contains(SemanticsProperties.Disabled) }
+                frame("queued UDP Stop") { model.state.busy && disabled(action("Stop local UDP port")) }
                 worker.drain()
                 frame("retained UDP cleanup") { !model.state.busy && model.state.error != null && all().any { hasText(it, "Retry cleanup") } }
                 assertEquals(udpId, model.state.persistentForwards.single { it.transport == "udp" }.id)
@@ -929,20 +931,20 @@ class BuiltInTunnelClientTest {
             frame("original TCP normally closed") { !model.state.busy && model.state.persistentForwards.isEmpty() }
             assertTrue(records.values.all { it.getString("phase") == "closed" })
             focusDetails(udp)
-            assertTrue(requireNotNull(details(udp).config[SemanticsActions.OnClick].action).invoke())
+            assertTrue(activate(details(udp)))
             frame("identity open before descriptor replacement") { expanded(udp) }
             val oldDescriptorNode = details(udp)
             val replacement = udp.copy(tunnelId = "8".repeat(32), name = "Replacement UDP service")
             provider.add(replacement)
             model.refresh(); worker.drain()
             frame("replacement descriptor starts collapsed") { replacement in model.state.catalog.remote &&
-                all().any { it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == identityTag(replacement) } }
+                all().any { it.tag == identityTag(replacement) } }
             assertFalse(expanded(replacement)); assertTrue(identityAbsent(replacement))
             val replacementState = model.state
             val replacementCalls = provider.operations.toList()
-            assertFalse(oldDescriptorNode.layoutInfo.isAttached)
-            assertTrue(all().none { it.id == oldDescriptorNode.id })
-            assertTrue(details(replacement).id != oldDescriptorNode.id)
+            assertFalse(oldDescriptorNode.isAttachedToWindow)
+            assertTrue(all().none { it === oldDescriptorNode })
+            assertTrue(details(replacement) !== oldDescriptorNode)
             frame("replacement identity stays collapsed") { !expanded(replacement) && identityAbsent(replacement) }
             assertSame(replacementState, model.state)
             worker.drain(); assertEquals(replacementCalls, provider.operations)
@@ -950,33 +952,33 @@ class BuiltInTunnelClientTest {
             provider.values.remove(replacement.resourceId); provider.resources.remove(replacement.resourceId)
             model.refresh(); worker.drain()
             frame("removed descriptor absent") { replacement !in model.state.catalog.remote && all().none {
-                it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == identityTag(replacement)
+                it.tag == identityTag(replacement)
             } }
             val removedState = model.state
-            assertFalse(removedNode.layoutInfo.isAttached)
-            assertTrue(all().none { it.id == removedNode.id })
+            assertFalse(removedNode.isAttachedToWindow)
+            assertTrue(all().none { it === removedNode })
             assertSame(removedState, model.state)
             provider.add(udp); model.refresh(); worker.drain()
             frame("reintroduced descriptor starts collapsed") { udp in model.state.catalog.remote &&
-                all().any { it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == identityTag(udp) } }
+                all().any { it.tag == identityTag(udp) } }
             assertFalse(expanded(udp)); assertTrue(identityAbsent(udp))
             focusDetails(udp)
-            assertTrue(requireNotNull(details(udp).config[SemanticsActions.OnClick].action).invoke())
+            assertTrue(activate(details(udp)))
             frame("identity open before generation replacement") { expanded(udp) }
             val oldBindingNode = details(udp)
             val sameModelSnapshot = model.state
             val nextBinding = binding.copy(accountGeneration = binding.accountGeneration + 1)
-            displayedBinding.value = nextBinding
+            checkNotNull(host).bind(nextBinding, enabled = true)
             frame("new presentation binding starts collapsed") { !expanded(udp) && identityAbsent(udp) }
             assertSame(sameModelSnapshot, model.state)
-            assertFalse(oldBindingNode.layoutInfo.isAttached)
-            assertTrue(all().none { it.id == oldBindingNode.id })
-            assertTrue(details(udp).id != oldBindingNode.id)
+            assertFalse(oldBindingNode.isAttachedToWindow)
+            assertTrue(all().none { it === oldBindingNode })
+            assertTrue(details(udp) !== oldBindingNode)
             frame("new binding remains collapsed before model refresh") { !expanded(udp) && identityAbsent(udp) }
             assertSame(sameModelSnapshot, model.state)
             model.bind(nextBinding); worker.drain()
             frame("new generation catalog ready") { !model.state.busy && udp in model.state.catalog.remote &&
-                all().any { it.config.contains(SemanticsProperties.TestTag) && it.config[SemanticsProperties.TestTag] == identityTag(udp) } }
+                all().any { it.tag == identityTag(udp) } }
             assertFalse(expanded(udp)); assertTrue(identityAbsent(udp))
             assertNull(model.state.error)
             assertEquals(listOf(1L to "tcp", 2L to "udp", 3L to "udp", 4L to "udp", 5L to "udp"), opened)
@@ -987,7 +989,7 @@ class BuiltInTunnelClientTest {
         } finally {
             var cleanupFailure: Throwable? = null
             for (cleanup in listOf<() -> Unit>(
-                { host?.disposeComposition() }, { controller.close() },
+                { host?.close() }, { presentation?.close() }, { controller.close() }, { restoreConfiguration?.invoke() },
                 {
                     pendingClose = false
                     worker.drain()

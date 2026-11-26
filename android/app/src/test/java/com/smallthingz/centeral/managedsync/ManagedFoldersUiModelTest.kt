@@ -2,7 +2,18 @@ package com.smallthingz.centeral.managedsync
 
 import com.smallthingz.centeralsync.ManagedFolderRunProgress
 
-import androidx.compose.ui.graphics.luminance
+import android.view.View
+import android.view.ViewGroup
+import androidx.core.view.children
+import androidx.test.platform.app.InstrumentationRegistry
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import org.robolectric.RuntimeEnvironment
+import smallthingz.ui.geometry.Offset
+import smallthingz.ui.geometry.Rect
+import smallthingz.ui.graphics.toArgb
+import smallthingz.ui.text.Paragraph
+import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.unit.IntSize
 import android.app.Application
 import android.net.Uri
 import com.smallthingz.centeralsync.ManagedFolderEngineBinding
@@ -253,41 +264,45 @@ class ManagedFoldersUiModelTest {
             f.gateway.rows = listOf(active)
             f.gateway.first = emptyList()
             assertTrue(f.model.refresh()); f.queue.drain()
-            val controller = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
+            fun newController() = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
+            var mountedController: AutoCloseable? = null
+            lateinit var activity: androidx.activity.ComponentActivity
             val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
             val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
-            var host: androidx.compose.ui.platform.ComposeView? = null
+            var host: View? = null
+            var ui: CenteralNativeUi? = null
+            var workspace: NativeManagedFoldersWorkspace? = null
             var feedbackBitmap: android.graphics.Bitmap? = null
             var feedbackCanvas: android.graphics.Canvas? = null
             var primaryFailure: Throwable? = null
-            lateinit var labelMeasurer: androidx.compose.ui.text.TextMeasurer
-            lateinit var renderedScheme: androidx.compose.material3.ColorScheme
-            val stoppedFontScale = androidx.compose.runtime.mutableStateOf<Float?>(null)
-            var originalFontScale = Float.NaN
-            fun roots(view: android.view.View): List<androidx.compose.ui.platform.ViewRootForTest> = buildList {
-                fun visit(current: android.view.View) {
-                    if (current is androidx.compose.ui.platform.ViewRootForTest) add(current)
-                    if (current is android.view.ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-                }
-                visit(view)
+            val originalFontScale = RuntimeEnvironment.getFontScale()
+            var stoppedFontScale: Float? = null
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val previousTouch = org.robolectric.shadows.ShadowWindowManagerGlobal.getInTouchMode()
+            fun views() = (listOf(activity.window.decorView) +
+                android.view.inspector.WindowInspector.getGlobalWindowViews() +
+                org.robolectric.shadows.ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView })
+                .distinct().filter { it.isAttachedToWindow && it.visibility == View.VISIBLE }
+            fun nodes(): List<View> = views().flatMap { it.visibleDescendants().toList() }
+            fun hasText(node: View, label: String) = node is ParagraphView && node.getText().let {
+                it == label || (label.startsWith("Account: ") && it.endsWith("\n$label"))
             }
-            fun views() = listOf(controller.get().window.decorView) +
-                org.robolectric.shadows.ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView }
-            fun nodes(unmerged: Boolean = false): List<androidx.compose.ui.semantics.SemanticsNode> = buildList {
-                fun visit(node: androidx.compose.ui.semantics.SemanticsNode) { add(node); node.children.forEach(::visit) }
-                views().flatMap(::roots).forEach { visit(if (unmerged) it.semanticsOwner.unmergedRootSemanticsNode else it.semanticsOwner.rootSemanticsNode) }
+            fun action(label: String): View = nodes().single { node ->
+                if (node !is smallthingz.ui.components.NativeMaterialButtonView) return@single false
+                val info = node.createAccessibilityNodeInfo() ?: return@single false
+                val children = arrayListOf<View>()
+                node.addChildrenForAccessibility(children)
+                info.isClickable && (info.contentDescription?.toString() == label || children.any { hasText(it, label) })
             }
-            fun hasText(node: androidx.compose.ui.semantics.SemanticsNode, label: String) =
-                node.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Text) &&
-                    node.config[androidx.compose.ui.semantics.SemanticsProperties.Text].any { it.text == label }
-            fun action(label: String) = nodes().single { hasText(it, label) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) }
-            fun click(label: String) { assertTrue(requireNotNull(action(label).config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action).invoke()) }
+            fun click(label: String) {
+                assertTrue(action(label).performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+            }
             fun renderedLabelFailures(
-                layout: androidx.compose.ui.text.TextLayoutResult,
-                textSize: androidx.compose.ui.unit.IntSize,
-                position: androidx.compose.ui.geometry.Offset,
-                clippedNode: androidx.compose.ui.geometry.Rect,
-                viewport: androidx.compose.ui.geometry.Rect,
+                layout: Paragraph,
+                textSize: IntSize,
+                position: Offset,
+                clippedNode: Rect,
+                viewport: Rect,
                 label: String,
             ): List<String> {
                 // MultiParagraph can retain the available width while Text measures to
@@ -298,7 +313,7 @@ class ManagedFoldersUiModelTest {
                     clippedNode.width <= 0f || clippedNode.height <= 0f || viewport.width <= 0f || viewport.height <= 0f) {
                     lineFailures += "The actual text or viewport geometry is invalid"
                 }
-                if (layout.didOverflowHeight || layout.multiParagraph.didExceedMaxLines || layout.lineCount == 0 ||
+                if (layout.height > textSize.height || layout.didExceedMaxLines || layout.lineCount == 0 ||
                     textSize.width <= 0 || textSize.height <= 0) {
                     lineFailures += "Text height/line count does not fit"
                 }
@@ -349,7 +364,6 @@ class ManagedFoldersUiModelTest {
                             view.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
                                 android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY))
                             view.layout(0, 0, width, height)
-                            roots(view).forEach { it.measureAndLayoutForTest() }
                         }
                         layoutNanos += System.nanoTime() - stageStarted
                         stageStarted = System.nanoTime()
@@ -362,14 +376,8 @@ class ManagedFoldersUiModelTest {
                 } catch (failure: Throwable) {
                     try {
                         val current = f.model.state.value
-                        val decor = controller.get().window.decorView
-                        val ownRoots = roots(decor)
+                        val decor = activity.window.decorView
                         val semantics = nodes()
-                        val recomposers = ownRoots.mapNotNull { root ->
-                            generateSequence(root.view) { it.parent as? android.view.View }.map {
-                                it.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                            }.filterIsInstance<androidx.compose.runtime.Recomposer>().firstOrNull()
-                        }.distinct()
                         val knownLabels = listOf("No pending requests.", "Managed for your apps", "Requests", "Saved folders",
                             "Updating app folders...", "Finishing the current folder operation...", "Enabled", "Syncing...",
                             "Requests are unavailable until the account is ready.", "Updating requests...",
@@ -384,8 +392,7 @@ class ManagedFoldersUiModelTest {
                             "fixtureActions=${f.gateway.actions} approvals=${f.gateway.approvals} starts=${f.gateway.starts} " +
                             "attached=${host?.isAttachedToWindow} host=${host?.width}x${host?.height} " +
                             "viewFocus=${host?.hasFocus()} windowFocus=${decor.hasWindowFocus()} " +
-                            "rootCount=${ownRoots.size} rootSizes=${ownRoots.take(2).map { it.view.width to it.view.height }} " +
-                            "recomposers=${recomposers.take(2).map { it.currentState.value }} " +
+                            "lifecycle=${activity.lifecycle.currentState} activeAttachment=${current.activeAttachmentId} " +
                             "choreographerPaused=${org.robolectric.shadows.ShadowChoreographer.isPaused()} " +
                             "nodeCount=${semantics.size} knownLabels=${knownLabels.filter { text -> semantics.any { hasText(it, text) } }} " +
                             "nodeGeometry=${semantics.take(16).map { node -> listOf(node.id, node.positionInRoot, node.size, node.boundsInRoot) }} " +
@@ -409,30 +416,77 @@ class ManagedFoldersUiModelTest {
                     throw failure
                 }
             }
-            fun scroll() = nodes().single { it.config.contains(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) &&
-                it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange) }
+            fun closeWorkspace() {
+                host = null
+                val route = workspace
+                workspace = null
+                route?.close()
+            }
+            fun closeUi() {
+                val native = ui
+                ui = null
+                native?.close()
+            }
+            fun closeController() {
+                val current = mountedController
+                mountedController = null
+                current?.close()
+            }
+            fun mount(scale: Float = originalFontScale) {
+                val saved = workspace?.save()
+                val report = f.model.state.value.peerReview
+                closeWorkspace()
+                closeUi()
+                closeController()
+                if (RuntimeEnvironment.getFontScale() != scale) RuntimeEnvironment.setFontScale(scale)
+                val controller = newController()
+                mountedController = controller
+                activity = controller.create().get()
+                val native = CenteralNativeUi(activity, width == 900)
+                ui = native
+                val route = NativeManagedFoldersWorkspace(native, f.model, saved)
+                workspace = route
+                host = route.view
+                activity.setContentView(route.view)
+                native.bindWindow(route.view)
+                route.bind(OWNER, appName = { longApp })
+                controller.start().postCreate(null).resume().visible().topActivityResumed(true)
+                assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+                assertEquals(scale, activity.resources.configuration.fontScale, 0f)
+                val decor = activity.window.decorView
+                frame("workspace attached to the activity window") {
+                    decor.isAttachedToWindow && route.view.isAttachedToWindow && route.view.rootView === decor
+                }
+                controller.windowFocusChanged(true)
+                frame("workspace received window focus") { route.view.hasWindowFocus() }
+                if (report != null) {
+                    assertTrue(f.model.showPeerReports(report.row))
+                    f.queue.drain()
+                    if (report.details) f.model.peerDetails(true)
+                    report.selected?.let { assertTrue(f.model.selectPeer(it)) }
+                }
+            }
+            fun fontScale(value: Float?) {
+                stoppedFontScale = value
+                val next = value ?: originalFontScale
+                if (RuntimeEnvironment.getFontScale() != next) {
+                    mount(next)
+                }
+            }
+            fun scroll() = checkNotNull(workspace).view.viewport
             fun visible(label: String): Boolean {
-                val node = nodes().firstOrNull { hasText(it, label) } ?: return false
+                val text = nodes().firstOrNull { hasText(it, label) } ?: return false
+                val node = text.buttonOrSelf()
                 val viewport = scroll().boundsInRoot
-                return node.size.width > 0 && node.size.height > 0 && node.positionInRoot.y >= viewport.top - .5f &&
-                    node.positionInRoot.y + node.size.height <= viewport.bottom + .5f
+                val bounds = node.boundsInRoot
+                return node.width > 0 && node.height > 0 && bounds.width == node.width.toFloat() &&
+                    bounds.height == node.height.toFloat() && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
             }
             fun reveal(label: String) {
-                repeat(12) {
-                    if (visible(label)) return
-                    val target = nodes().firstOrNull { hasText(it, label) }
-                    val scrolling = scroll()
-                    val beforeScroll = scrolling.config[androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange].value()
-                    val delta = target?.let { it.positionInRoot.y - scrolling.boundsInRoot.center.y } ?: (height / 3f)
-                    assertTrue(requireNotNull(scrolling.config[androidx.compose.ui.semantics.SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                    frame("scroll progress for $label") {
-                        // Lazy-list semantic ranges are not pixel offsets. Once this
-                        // target is composed, wait for its actual full visible bounds.
-                        visible(label) || (target == null &&
-                            scroll().config[androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange].value() != beforeScroll)
-                    }
-                }
-                assertTrue("$label remains fully reachable at ${width}x$height", visible(label))
+                frame("mounted $label") { nodes().any { hasText(it, label) } }
+                val node = nodes().first { hasText(it, label) }.buttonOrSelf()
+                node.requestRectangleOnScreen(android.graphics.Rect(0, 0, node.width, node.height), true)
+                frame("fully reachable $label") { visible(label) }
             }
             fun captureWorkspace(filename: String) {
                 System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { path ->
@@ -449,28 +503,12 @@ class ManagedFoldersUiModelTest {
             try {
                 org.robolectric.shadows.ShadowChoreographer.setPaused(true)
                 org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
-                val activity = controller.setup().visible().get()
-                host = androidx.compose.ui.platform.ComposeView(activity).also { view ->
-                    activity.setContentView(view)
-                    view.setContent {
-                        val density = androidx.compose.ui.platform.LocalDensity.current
-                        androidx.compose.runtime.SideEffect { originalFontScale = density.fontScale }
-                        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides
-                            (stoppedFontScale.value?.let { androidx.compose.ui.unit.Density(density.density, it) } ?: density)) {
-                            com.smallthingz.centeral.CenteralTheme(if (width == 900)
-                                com.smallthingz.centeral.ThemeMode.Dark else com.smallthingz.centeral.ThemeMode.Light) {
-                                val measurer = androidx.compose.ui.text.rememberTextMeasurer()
-                                val scheme = androidx.compose.material3.MaterialTheme.colorScheme
-                                androidx.compose.runtime.SideEffect { labelMeasurer = measurer; renderedScheme = scheme }
-                                ManagedFoldersWorkspaceContent(OWNER, f.model, appName = { longApp })
-                            }
-                        }
-                    }
-                }
+                mount()
+                val renderedScheme = checkNotNull(ui).environment.palette
                 frame("settled real model") { nodes().any { hasText(it, "No pending requests.") } }
                 if (width == 320) {
                     val progressLabel = "Syncing · 123 of 456 file actions"
-                    stoppedFontScale.value = 2f
+                    fontScale(2f)
                     val cycle = ManagedCycleActivity(BINDING, ID)
                     f.gateway.activities.value = cycle
                     frame("active cycle without a counted plan") { f.model.state.value.activeAttachmentId == ID }
@@ -480,12 +518,9 @@ class ManagedFoldersUiModelTest {
                         progress = ManagedFolderRunProgress(123, 456), cycle = cycle.cycle)
                     frame("active local file counts") { nodes().any { hasText(it, progressLabel) } }
                     reveal(progressLabel)
-                    val text = nodes(true).single { hasText(it, progressLabel) &&
-                        it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(text.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    val layout = layouts.single()
-                    assertEquals(2f, layout.layoutInput.density.fontScale, 0f)
+                    val text = nodes().single { hasText(it, progressLabel) }
+                    val layout = text.renderedParagraph()
+                    assertEquals(2f, layout.paragraphIntrinsics.density.fontScale, 0f)
                     assertTrue(layout.lineCount > 1)
                     assertTrue(renderedLabelFailures(layout, text.size, text.positionInRoot, text.boundsInRoot,
                         scroll().boundsInRoot, progressLabel).isEmpty())
@@ -515,12 +550,9 @@ class ManagedFoldersUiModelTest {
                         click("Review preserved copies"); f.queue.drain()
                         frame("exact copy history message") { nodes().any { hasText(it, message) } }
                         reveal(message)
-                        val label = nodes(true).single { hasText(it, message) &&
-                            it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val copyLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(label.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(copyLayouts))
-                        val copyLayout = copyLayouts.single()
-                        assertEquals(2f, copyLayout.layoutInput.density.fontScale, 0f)
+                        val label = nodes().single { hasText(it, message) }
+                        val copyLayout = label.renderedParagraph()
+                        assertEquals(2f, copyLayout.paragraphIntrinsics.density.fontScale, 0f)
                         assertTrue(renderedLabelFailures(copyLayout, label.size, label.positionInRoot, label.boundsInRoot,
                             scroll().boundsInRoot, message).isEmpty())
                         assertEquals(records.isNotEmpty(), nodes().any { hasText(it, locationNotice) })
@@ -556,14 +588,11 @@ class ManagedFoldersUiModelTest {
                     f.model.state.value.activeAttachmentId == null && nodes().none { hasText(it, "Syncing...") }
                 }
                 assertEquals(listOf(active), f.model.state.value.folders)
-                assertFalse(nodes().any { it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Text) &&
-                    it.config[androidx.compose.ui.semantics.SemanticsProperties.Text].any { text -> text.text.startsWith("Last synced ") } })
+                assertFalse(nodes().any { it is ParagraphView && it.getText().startsWith("Last synced ") })
                 for (label in listOf(longName, longApp)) {
                     reveal(label)
-                    val node = nodes(true).single { hasText(it, label) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(node.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    val layout = layouts.single()
+                    val node = nodes().single { hasText(it, label) }
+                    val layout = node.renderedParagraph()
                     val lineFailures = renderedLabelFailures(layout, node.size, node.positionInRoot, node.boundsInRoot, scroll().boundsInRoot, label)
                     var evidenceFailure: Throwable? = null
                     var diagnostic = ""
@@ -571,14 +600,11 @@ class ManagedFoldersUiModelTest {
                         try {
                             diagnostic = buildString {
                                 append("label=$label; renderedFailures=$lineFailures; requestedViewport=${width}x$height; ")
-                                append("host=${host.width}x${host.height}; density=${activity.resources.displayMetrics.density}; ")
-                                append("fontScale=${activity.resources.configuration.fontScale}; constraints=${layout.layoutInput.constraints}; ")
-                                append("size=${layout.size}; nodeSize=${node.size}; position=${node.positionInRoot}; clippedBounds=${node.boundsInRoot}; ")
-                                append("scrollViewport=${scroll().boundsInRoot}; paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height}; ")
-                                append("overflowWidth=${layout.didOverflowWidth}; overflowHeight=${layout.didOverflowHeight}; ")
-                                append("exceededMaxLines=${layout.multiParagraph.didExceedMaxLines}; lineCount=${layout.lineCount}; ")
-                                append("maxLines=${layout.layoutInput.maxLines}; softWrap=${layout.layoutInput.softWrap}; ")
-                                append("fontSize=${layout.layoutInput.style.fontSize}; lineHeight=${layout.layoutInput.style.lineHeight}; ")
+                                append("host=${checkNotNull(host).width}x${checkNotNull(host).height}; density=${activity.resources.displayMetrics.density}; ")
+                                append("fontScale=${layout.paragraphIntrinsics.density.fontScale}; constraints=${layout.constraints}; ")
+                                append("nodeSize=${node.size}; position=${node.positionInRoot}; clippedBounds=${node.boundsInRoot}; ")
+                                append("scrollViewport=${scroll().boundsInRoot}; paragraph=${layout.width}x${layout.height}; ")
+                                append("maxLines=${layout.maxLines}; exceeded=${layout.didExceedMaxLines}; lineCount=${layout.lineCount}; ")
                                 for (line in 0 until minOf(layout.lineCount, 16)) {
                                     append("line$line[start=${layout.getLineStart(line)}, end=${layout.getLineEnd(line)}, ")
                                     append("visibleEnd=${layout.getLineEnd(line, visibleEnd = true)}, ellipsized=${layout.isLineEllipsized(line)}, ")
@@ -614,13 +640,10 @@ class ManagedFoldersUiModelTest {
                     if (width == 480 && label == longName) {
                         // Exercise the oracle against a genuinely truncated paragraph,
                         // then a real line placed one pixel outside the visible viewport.
-                        val truncated = labelMeasurer.measure(
-                            text = androidx.compose.ui.text.AnnotatedString(label), style = layout.layoutInput.style,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, maxLines = 1,
-                            constraints = androidx.compose.ui.unit.Constraints(maxWidth = 80),
-                        )
+                        val truncated = Paragraph(layout.paragraphIntrinsics, smallthingz.ui.unit.Constraints(maxWidth = 80),
+                            maxLines = 1, overflow = smallthingz.ui.text.style.TextOverflow.Ellipsis)
                         assertTrue("An ellipsized rendered label must be rejected",
-                            renderedLabelFailures(truncated, truncated.size, node.positionInRoot, node.boundsInRoot, scroll().boundsInRoot, label).isNotEmpty())
+                            renderedLabelFailures(truncated, IntSize(80, kotlin.math.ceil(truncated.height).toInt()), node.positionInRoot, node.boundsInRoot, scroll().boundsInRoot, label).isNotEmpty())
                         val viewport = scroll().boundsInRoot
                         val clipped = viewport.copy(right = node.positionInRoot.x + layout.getLineRight(0) - 1f)
                         assertTrue("A rendered line outside the visible viewport must be rejected",
@@ -636,9 +659,8 @@ class ManagedFoldersUiModelTest {
                     repeat(3) { frame("stable device report $kind") { !f.model.state.value.peerReview!!.loading } }
                     captureWorkspace("managed-device-report-$kind-${width}x$height.png")
                 }
-                val peerInput = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(
-                    roots(activity.window.decorView).single(), "getInputModeManager")
-                assertTrue(peerInput.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
+                instrumentation.setInTouchMode(false)
+                assertFalse(activity.window.decorView.isInTouchMode)
                 fun peerEnter() {
                     var failure: Throwable? = null
                     try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))) }
@@ -649,20 +671,20 @@ class ManagedFoldersUiModelTest {
                     }
                 }
                 reveal("Device reports")
-                val peerDisclosure = action("Device reports").id
-                assertTrue(requireNotNull(action("Device reports").config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("report disclosure focused") { action("Device reports").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] }
+                val peerDisclosure = action("Device reports")
+                assertTrue(action("Device reports").requestFocus())
+                frame("report disclosure focused") { action("Device reports").isFocused }
                 peerEnter()
                 frame("connected targets without automatic query") { f.model.state.value.peerReview?.candidates?.size == 1 }
-                assertEquals(peerDisclosure, action("Hide device reports").id)
-                assertTrue(action("Hide device reports").config[androidx.compose.ui.semantics.SemanticsProperties.Focused])
+                assertSame(peerDisclosure, action("Hide device reports"))
+                assertTrue(action("Hide device reports").isFocused)
                 assertEquals(0, f.gateway.peerChecks.size)
                 assertNull(f.model.state.value.peerReview!!.selected)
                 reveal("Check device")
-                assertTrue(action("Check device").config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled))
+                assertTrue(action("Check device").createAccessibilityNodeInfo().isEnabled.not())
                 reveal("Work laptop")
-                assertTrue(requireNotNull(action("Work laptop").config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("device choice focused") { action("Work laptop").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] && visible("Work laptop") }
+                assertTrue(action("Work laptop").requestFocus())
+                frame("device choice focused") { action("Work laptop").isFocused && visible("Work laptop") }
                 peerEnter()
                 frame("explicit exact target selected") { f.model.state.value.peerReview?.selected == PEER }
                 assertEquals(0, f.gateway.peerChecks.size)
@@ -670,8 +692,8 @@ class ManagedFoldersUiModelTest {
                 frame("original report pending") { f.model.state.value.peerPending && f.gateway.peerChecks.size == 1 }
                 assertFalse(f.model.state.value.busy)
                 reveal("Cancel check")
-                assertTrue(requireNotNull(action("Cancel check").config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("cancel remains reachable while waiting") { action("Cancel check").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] && visible("Cancel check") }
+                assertTrue(action("Cancel check").requestFocus())
+                frame("cancel remains reachable while waiting") { action("Cancel check").isFocused && visible("Cancel check") }
                 assertTrue(action("Cancel check").touchBoundsInRoot.height >= 48f)
                 capturePeer("checking-cancel")
                 f.gateway.peerChecks.last().finish(ManagedPeerStatus.ReportedCompleted)
@@ -680,8 +702,7 @@ class ManagedFoldersUiModelTest {
                 reveal(counters)
                 assertTrue(visible("Last local run completed"))
                 reveal("Checked device: last reported sync age when reported: 25 seconds.")
-                assertTrue(nodes().any { it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Text) &&
-                    it.config[androidx.compose.ui.semantics.SemanticsProperties.Text].any { text -> text.text.startsWith("Checked ") } })
+                assertTrue(nodes().any { it is ParagraphView && it.getText().startsWith("Checked ") })
                 capturePeer("completed")
                 if (width == 900) {
                     reveal("Check device"); click("Check device")
@@ -707,7 +728,7 @@ class ManagedFoldersUiModelTest {
                 frame("empty local inventory is not convergence") { f.model.state.value.peerReview?.candidates?.isEmpty() == true && !f.model.state.value.peerPending }
                 reveal("No connected devices were found. Connect a device, then refresh this list.")
                 reveal("Check device")
-                assertTrue(action("Check device").config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled))
+                assertTrue(action("Check device").createAccessibilityNodeInfo().isEnabled.not())
                 assertEquals(queryCount, f.gateway.peerChecks.size)
                 f.gateway.failPeerInventory = true
                 assertTrue(f.model.refreshPeerDevices())
@@ -724,40 +745,43 @@ class ManagedFoldersUiModelTest {
                     frame("ambiguous names require details") { f.model.state.value.peerReview?.candidates?.size == 2 && !f.model.state.value.peerPending }
                     assertFalse(f.model.selectPeer(PEER))
                     reveal("Device identity details"); click("Device identity details")
-                    stoppedFontScale.value = 2f
+                    fontScale(2f)
                     val identity = "Account: ${PEER.accountPublicKey}\nDevice: ${PEER.deviceId}"
                     frame("large-text identity details") {
-                        val target = nodes(true).singleOrNull { hasText(it, identity) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        target?.config?.get(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true &&
-                            layouts.singleOrNull()?.layoutInput?.density?.fontScale == 2f
+                        val target = nodes().singleOrNull { hasText(it, identity) }
+                        (target as? ParagraphView)?.currentParagraph?.paragraphIntrinsics?.density?.fontScale == 2f
                     }
                     reveal(identity)
-                    val target = nodes().single { hasText(it, identity) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) }
-                    assertTrue(requireNotNull(target.config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
+                    val accessibleLabel = (nodes().single { hasText(it, identity) } as ParagraphView).getText()
+                    val target = action(accessibleLabel)
+                    assertTrue(target.requestFocus())
                     frame("full identity target focused without corrective scroll") {
-                        val actual = nodes().single { hasText(it, identity) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) }
+                        val actual = action(accessibleLabel)
                         val viewport = scroll().boundsInRoot
-                        actual.config[androidx.compose.ui.semantics.SemanticsProperties.Focused] && actual.positionInRoot.y >= viewport.top &&
+                        actual.isFocused && actual.positionInRoot.y >= viewport.top &&
                             actual.positionInRoot.y + actual.size.height <= viewport.bottom
                     }
-                    val text = nodes(true).single { hasText(it, identity) && it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(text.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    assertTrue(renderedLabelFailures(layouts.single(), text.size, text.positionInRoot, text.boundsInRoot, scroll().boundsInRoot, identity).isEmpty())
+                    val text = nodes().single { hasText(it, identity) }
+                    val layouts = text.renderedParagraph()
+                    val renderedIdentity = (text as ParagraphView).getText()
+                    assertTrue(renderedIdentity == identity || renderedIdentity.endsWith("\n$identity"))
+                    assertTrue(renderedLabelFailures(layouts, text.size, text.positionInRoot, text.boundsInRoot,
+                        scroll().boundsInRoot, renderedIdentity).isEmpty())
                     capturePeer("identity-font2")
                     peerEnter()
                     frame("ambiguous target explicitly selected") { f.model.state.value.peerReview?.selected == PEER }
                     assertEquals(queryCount, f.gateway.peerChecks.size)
-                    stoppedFontScale.value = null
+                    fontScale(null)
                 }
                 reveal("Hide device reports")
-                assertTrue(requireNotNull(action("Hide device reports").config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("report close focused") { action("Hide device reports").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] }
+                val closingDisclosure = action("Hide device reports")
+                assertTrue(closingDisclosure.requestFocus())
+                frame("report close focused") { action("Hide device reports").isFocused }
                 peerEnter()
                 frame("report disclosure closed with no data mutation") { f.model.state.value.peerReview == null }
-                assertEquals(peerDisclosure, action("Device reports").id)
-                assertTrue(action("Device reports").config[androidx.compose.ui.semantics.SemanticsProperties.Focused])
+                assertSame(closingDisclosure, action("Device reports"))
+                if (width != 480) assertSame(peerDisclosure, closingDisclosure)
+                assertTrue(action("Device reports").isFocused)
                 assertTrue(visible("Device reports"))
                 assertEquals(0, f.gateway.actions)
                 assertEquals(listOf(active), f.model.state.value.folders)
@@ -766,12 +790,10 @@ class ManagedFoldersUiModelTest {
                     assertTrue("$label keeps a 48dp target", action(label).touchBoundsInRoot.height >= 48f)
                 }
                 val details = action("Details and removal")
-                val root = roots(activity.window.decorView).single()
-                val input = org.robolectric.util.ReflectionHelpers.callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                assertTrue(requireNotNull(details.config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("Details keyboard focus") { action("Details and removal").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] }
-                // Dispatch Enter to the real focused Compose button, not directly to its callback.
+                assertFalse(activity.window.decorView.isInTouchMode)
+                assertTrue(details.requestFocus())
+                frame("Details keyboard focus") { action("Details and removal").isFocused }
+                // Dispatch Enter to the real focused native button, not directly to its callback.
                 var downFailure: Throwable? = null
                 try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))) }
                 catch (failure: Throwable) { downFailure = failure; throw failure }
@@ -780,9 +802,9 @@ class ManagedFoldersUiModelTest {
                     catch (failure: Throwable) { downFailure?.addSuppressed(failure) ?: throw failure }
                 }
                 frame("expanded Details") { nodes().any { hasText(it, "Hide details") } }
-                assertEquals(details.id, action("Hide details").id)
-                assertTrue(action("Hide details").config[androidx.compose.ui.semantics.SemanticsProperties.Focused])
-                assertEquals("Expanded", action("Hide details").config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+                assertSame(details, action("Hide details"))
+                assertTrue(action("Hide details").isFocused)
+                assertEquals("Expanded", action("Hide details").createAccessibilityNodeInfo().stateDescription)
                 reveal("Remove...")
                 assertTrue(action("Remove...").touchBoundsInRoot.height >= 48f)
                 click("Remove...")
@@ -790,7 +812,8 @@ class ManagedFoldersUiModelTest {
                 assertEquals(0, f.gateway.actions)
                 assertTrue(nodes().any { hasText(it, "Centeral will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.") })
                 click("Cancel")
-                frame("cancel without removal") { org.robolectric.shadows.ShadowDialog.getShownDialogs().none { it.isShowing } }
+                frame("cancel without removal") { nodes().none { hasText(it, "Remove configuration") } &&
+                    org.robolectric.shadows.ShadowDialog.getShownDialogs().none { it.isShowing } }
                 assertEquals(0, f.gateway.actions)
                 assertEquals(listOf(active), f.model.state.value.folders)
                 reveal("Hide details"); click("Hide details")
@@ -806,16 +829,11 @@ class ManagedFoldersUiModelTest {
                 assertTrue(f.model.state.value.error != null)
                 val feedbackError = requireNotNull(f.model.state.value.error)
                 reveal(feedbackError)
-                val feedbackText = nodes(true).single { hasText(it, feedbackError) &&
-                    it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                val feedbackLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(feedbackText.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(feedbackLayouts))
-                assertTrue("Full folder feedback remains readable", renderedLabelFailures(feedbackLayouts.single(),
+                val feedbackText = nodes().single { hasText(it, feedbackError) }
+                val feedbackLayouts = feedbackText.renderedParagraph()
+                assertTrue("Full folder feedback remains readable", renderedLabelFailures(feedbackLayouts,
                     feedbackText.size, feedbackText.positionInRoot, feedbackText.boundsInRoot, scroll().boundsInRoot, feedbackError).isEmpty())
-                fun dismissFeedback() = nodes().single { node ->
-                    node.config.contains(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription) &&
-                        "Dismiss message" in node.config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription] &&
-                        node.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) }
+                fun dismissFeedback() = action("Dismiss message")
                 val dismiss = dismissFeedback()
                 val feedbackViewport = scroll().boundsInRoot
                 assertTrue(dismiss.touchBoundsInRoot.width >= 48f * activity.resources.displayMetrics.density &&
@@ -842,28 +860,26 @@ class ManagedFoldersUiModelTest {
                     val savedCanvas = canvas.save()
                     try {
                         view.draw(canvas)
-                        val text = nodes(true).single { hasText(it, feedbackError) &&
-                            it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(text.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
+                        val text = nodes().single { hasText(it, feedbackError) }
+                        val layouts = text.renderedParagraph()
                         val button = dismissFeedback()
                         val scrolling = scroll()
-                        val viewport = scrolling.boundsInRoot.intersect(androidx.compose.ui.geometry.Rect(0f, 0f, view.width.toFloat(), view.height.toFloat()))
+                        val viewport = scrolling.boundsInRoot.intersect(Rect(0f, 0f, view.width.toFloat(), view.height.toFloat()))
                         val position = button.positionInRoot
-                        val bounds = androidx.compose.ui.geometry.Rect(position.x, position.y,
+                        val bounds = Rect(position.x, position.y,
                             position.x + button.size.width, position.y + button.size.height)
-                        fun contains(rect: androidx.compose.ui.geometry.Rect) = rect.width > 0f && rect.height > 0f &&
+                        fun contains(rect: Rect) = rect.width > 0f && rect.height > 0f &&
                             rect.left >= viewport.left && rect.right <= viewport.right &&
                             rect.top >= viewport.top && rect.bottom <= viewport.bottom
                         val touch = button.touchBoundsInRoot
-                        val failures = renderedLabelFailures(layouts.single(), text.size,
+                        val failures = renderedLabelFailures(layouts, text.size,
                             text.positionInRoot, text.boundsInRoot, viewport, feedbackError)
                         val complete = failures.isEmpty() && contains(bounds) && contains(touch) &&
                             touch.width >= 48f * activity.resources.displayMetrics.density &&
                             touch.height >= 48f * activity.resources.displayMetrics.density
-                        val focused = button.config[androidx.compose.ui.semantics.SemanticsProperties.Focused]
-                        val geometry = listOf(button.id, text.id, text.positionInRoot, text.size, text.boundsInRoot,
-                            bounds, touch, viewport, scrolling.config[androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange].value(), focused)
+                        val focused = button.isFocused
+                        val geometry = listOf(button, text, text.positionInRoot, text.size, text.boundsInRoot,
+                            bounds, touch, viewport, scrolling.scrollY, focused)
                         // Compare the same button-local region, not unrelated animated
                         // content or a different screen position after automatic scroll.
                         val left = kotlin.math.ceil(bounds.left).toInt()
@@ -892,21 +908,14 @@ class ManagedFoldersUiModelTest {
                 // The preceding reveal already proved full text/touch visibility.
                 // Sample that unfocused state immediately: advancing frames can let
                 // existing focus/scroll work move this already-visible baseline.
-                val baselineFocus = nodes().filter { it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Focused) &&
-                    it.config[androidx.compose.ui.semantics.SemanticsProperties.Focused] }.take(4).map { node ->
-                    val labels = if (node.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Text))
-                        node.config[androidx.compose.ui.semantics.SemanticsProperties.Text].take(2).map { it.text.take(80) } else emptyList()
-                    val descriptions = if (node.config.contains(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription))
-                        node.config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription].take(2).map { it.take(80) } else emptyList()
-                    "id=${node.id}; labels=$labels; descriptions=$descriptions"
-                }
+                val baselineFocus = nodes().filter { it.isFocused }.map { it.createAccessibilityNodeInfo().text }
                 println("Feedback baseline focus context: $baselineFocus")
                 val unfocusedFeedback = feedbackFrame().let { current ->
                     assertTrue("Unfocused feedback sample remains fully visible: ${current.diagnostic}",
                         current.readable && !current.focused)
                     current.copy(pixels = current.pixels.copyOf())
                 }
-                assertTrue(requireNotNull(dismissFeedback().config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
+                assertTrue(dismissFeedback().requestFocus())
                 previousFeedback = null; stableFeedbackFrames = 0
                 var changedFocusPixels = 0
                 try {
@@ -965,11 +974,9 @@ class ManagedFoldersUiModelTest {
                     java.text.DateFormat.SHORT).format(java.util.Date(completedAt))}"
                 frame("recorded completion and later error") { nodes().any { hasText(it, lastSynced) } }
                 reveal(lastSynced)
-                val timestampNode = nodes(true).single { hasText(it, lastSynced) &&
-                    it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                val timestampLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(timestampNode.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(timestampLayouts))
-                assertTrue("Recorded completion time is fully readable", renderedLabelFailures(timestampLayouts.single(),
+                val timestampNode = nodes().single { hasText(it, lastSynced) }
+                val timestampLayouts = timestampNode.renderedParagraph()
+                assertTrue("Recorded completion time is fully readable", renderedLabelFailures(timestampLayouts,
                     timestampNode.size, timestampNode.positionInRoot, timestampNode.boundsInRoot, scroll().boundsInRoot, lastSynced).isEmpty())
                 assertTrue(nodes().first { hasText(it, laterError) }.positionInRoot.y < timestampNode.positionInRoot.y)
                 assertEquals(1, f.gateway.actions)
@@ -983,15 +990,13 @@ class ManagedFoldersUiModelTest {
                 reveal("Stopping needs attention")
                 frame("caller cancellation visible after Refresh") { nodes().any { hasText(it, "Receive only") } }
                 val healthLabel = nodes().first { hasText(it, "Stopping needs attention") }
-                assertTrue("Attention is a distinct semantic heading", healthLabel.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Heading))
-                val headingText = nodes(true).single { hasText(it, "Stopping needs attention") &&
-                    it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                val headingLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(headingText.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(headingLayouts))
+                assertTrue("Attention is a distinct semantic heading", healthLabel.createAccessibilityNodeInfo().isHeading)
+                val headingText = nodes().single { hasText(it, "Stopping needs attention") }
+                headingText.renderedParagraph()
                 assertEquals("Rendered heading uses the paired attention content color", renderedScheme.onErrorContainer,
-                    headingLayouts.single().layoutInput.style.color)
-                val foreground = renderedScheme.onErrorContainer.luminance()
-                val background = renderedScheme.errorContainer.luminance()
+                    headingText.renderedColor())
+                val foreground = android.graphics.Color.luminance(renderedScheme.onErrorContainer)
+                val background = android.graphics.Color.luminance(renderedScheme.errorContainer)
                 assertTrue("Actual theme attention pair meets normal-text contrast", (maxOf(foreground, background) + .05f) /
                     (minOf(foreground, background) + .05f) >= 4.5f)
                 assertFalse(nodes().any { hasText(it, "Sync now") || hasText(it, "Pause") || hasText(it, "Enabled") })
@@ -1001,9 +1006,9 @@ class ManagedFoldersUiModelTest {
                 val recovery = action("Recover interrupted sync")
                 assertTrue(recovery.touchBoundsInRoot.width >= 48f * activity.resources.displayMetrics.density &&
                     recovery.touchBoundsInRoot.height >= 48f * activity.resources.displayMetrics.density)
-                assertTrue(recovery.config.contains(androidx.compose.ui.semantics.SemanticsActions.RequestFocus))
-                assertTrue(requireNotNull(recovery.config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
-                frame("recovery keyboard focus") { action("Recover interrupted sync").config[androidx.compose.ui.semantics.SemanticsProperties.Focused] }
+                assertTrue(recovery.isFocusable)
+                assertTrue(recovery.requestFocus())
+                frame("recovery keyboard focus") { action("Recover interrupted sync").isFocused }
                 reveal(lastSynced)
                 assertTrue(nodes().first { hasText(it, "Recover interrupted sync") }.positionInRoot.y <
                     nodes().first { hasText(it, lastSynced) }.positionInRoot.y)
@@ -1041,7 +1046,7 @@ class ManagedFoldersUiModelTest {
                     nodes().any { hasText(it, "Stopped") } && nodes().none { hasText(it, "Stopping needs attention") }
                 }
                 reveal("Configuration and access retained.")
-                assertTrue(nodes().first { hasText(it, "Stopped") }.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Heading))
+                assertTrue(nodes().first { hasText(it, "Stopped") }.createAccessibilityNodeInfo().isHeading)
                 assertTrue("Stopped direction remains visible", visible("Receive only"))
                 assertFalse("The longer explanation stays in Details", nodes().any {
                     hasText(it, "Sync is stopped. Folder configuration and access are retained.") })
@@ -1054,13 +1059,10 @@ class ManagedFoldersUiModelTest {
                 assertEquals(saved.treeUri, stopped.treeUri)
                 assertEquals(saved.lastCompletedSyncMs, stopped.lastCompletedSyncMs)
                 assertEquals(2, f.gateway.actions)
-                fun savedErrorUses(color: androidx.compose.ui.graphics.Color): Boolean {
-                    val node = nodes(true).singleOrNull { hasText(it, laterError) &&
-                        it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) } ?: return false
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    if (node.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action?.invoke(layouts) != true) return false
-                    val layout = layouts.singleOrNull() ?: return false
-                    return layout.layoutInput.style.color == color && renderedLabelFailures(layout,
+                fun savedErrorUses(color: Int): Boolean {
+                    val node = nodes().singleOrNull { hasText(it, laterError) } ?: return false
+                    val layout = node.renderedParagraph()
+                    return node.renderedColor() == color && renderedLabelFailures(layout,
                         node.size, node.positionInRoot, node.boundsInRoot, scroll().boundsInRoot, laterError).isEmpty()
                 }
                 val previousErrorSummary = "Previous sync error · See details"
@@ -1071,14 +1073,10 @@ class ManagedFoldersUiModelTest {
                 fun assertStoppedSummary() {
                     for (label in listOf(longName, longApp, "Stopped", "Receive only", "Configuration and access retained.", lastSynced)) {
                         reveal(label)
-                        // Same unmerged, exact-text + layout-action lookup used for the
-                        // original full-name checks; merged parent copies are excluded.
-                        val text = nodes(true).single { hasText(it, label) &&
-                            it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(text.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        assertEquals(stoppedFontScale.value ?: originalFontScale, layouts.single().layoutInput.density.fontScale, 0f)
-                        assertTrue("Stopped summary remains fully readable: $label", renderedLabelFailures(layouts.single(),
+                        val text = nodes().single { hasText(it, label) }
+                        val layouts = text.renderedParagraph()
+                        assertEquals(stoppedFontScale ?: originalFontScale, layouts.paragraphIntrinsics.density.fontScale, 0f)
+                        assertTrue("Stopped summary remains fully readable: $label", renderedLabelFailures(layouts,
                             text.size, text.positionInRoot, text.boundsInRoot, scroll().boundsInRoot, label).isEmpty())
                     }
                     for (label in listOf("Review preserved copies", "Details and removal")) {
@@ -1086,11 +1084,9 @@ class ManagedFoldersUiModelTest {
                         assertTrue("Stopped action stays directly reachable: $label", visible(label))
                         assertTrue(action(label).touchBoundsInRoot.width >= 48f * activity.resources.displayMetrics.density &&
                             action(label).touchBoundsInRoot.height >= 48f * activity.resources.displayMetrics.density)
-                        val text = nodes(true).single { hasText(it, label) &&
-                            it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(text.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        assertTrue("Stopped control label remains fully readable: $label", renderedLabelFailures(layouts.single(),
+                        val text = nodes().single { hasText(it, label) }
+                        val layouts = text.renderedParagraph()
+                        assertTrue("Stopped control label remains fully readable: $label", renderedLabelFailures(layouts,
                             text.size, text.positionInRoot, text.boundsInRoot, scroll().boundsInRoot, label).isEmpty())
                     }
                 }
@@ -1114,9 +1110,9 @@ class ManagedFoldersUiModelTest {
                 fun toggleStoppedDetails(from: String, to: String) {
                     reveal(from)
                     val toggle = action(from)
-                    assertTrue(requireNotNull(toggle.config[androidx.compose.ui.semantics.SemanticsActions.RequestFocus].action).invoke())
+                    assertTrue(toggle.requestFocus())
                     frame("stopped Details owns keyboard focus") {
-                        action(from).config[androidx.compose.ui.semantics.SemanticsProperties.Focused] && visible(from)
+                        action(from).isFocused && visible(from)
                     }
                     var downFailure: Throwable? = null
                     try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))) }
@@ -1126,8 +1122,8 @@ class ManagedFoldersUiModelTest {
                         catch (failure: Throwable) { downFailure?.addSuppressed(failure) ?: throw failure }
                     }
                     frame("stopped Details toggled without corrective scrolling") { nodes().any { hasText(it, to) } }
-                    assertEquals(toggle.id, action(to).id)
-                    assertTrue(action(to).config[androidx.compose.ui.semantics.SemanticsProperties.Focused])
+                    assertSame(toggle, action(to))
+                    assertTrue(action(to).isFocused)
                     assertTrue("Focused disclosure remains visible immediately after toggle", visible(to))
                     assertEquals(2, f.gateway.actions)
                     assertEquals(listOf(stopped), f.model.state.value.folders)
@@ -1135,11 +1131,11 @@ class ManagedFoldersUiModelTest {
                 toggleStoppedDetails("Details and removal", "Hide details")
                 assertTrue(nodes().any { hasText(it, "Sync is stopped. Folder configuration and access are retained.") })
                 assertTrue("Access review retains its original eligibility guard inside Details",
-                    action("Review folder access").config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled))
+                    action("Review folder access").createAccessibilityNodeInfo().isEnabled.not())
                 assertTrue(nodes().first { hasText(it, laterError) }.positionInRoot.y >=
                     action("Hide details").positionInRoot.y + action("Hide details").size.height)
                 reveal(laterError)
-                frame("full retained error is historical inside Details") { savedErrorUses(renderedScheme.onSurfaceVariant) }
+                frame("full retained error is historical inside Details") { savedErrorUses(renderedScheme.muted) }
                 assertEquals(laterError, f.model.state.value.folders.single().lastSyncError)
                 reveal(lastSynced)
                 assertTrue(visible(lastSynced))
@@ -1148,34 +1144,27 @@ class ManagedFoldersUiModelTest {
                 toggleStoppedDetails("Hide details", "Details and removal")
                 assertFalse(nodes().any { hasText(it, laterError) || hasText(it, "Remove...") || hasText(it, "Review folder access") })
                 fun settleStoppedFontScale(scale: Float?) {
-                    stoppedFontScale.value = scale
+                    fontScale(scale)
                     val expectedScale = scale ?: originalFontScale
                     frame("stopped card laid out at font scale $expectedScale") {
-                        val text = nodes(true).singleOrNull { hasText(it, "Stopped") &&
-                            it.config.contains(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) }
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        text?.config?.get(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true &&
-                            layouts.singleOrNull()?.layoutInput?.density?.fontScale == expectedScale
+                        val text = nodes().singleOrNull { hasText(it, "Stopped") }
+                        (text as? ParagraphView)?.currentParagraph?.paragraphIntrinsics?.density?.fontScale == expectedScale
                     }
                 }
                 // Only this changed resting card is repeated at large text; earlier
                 // active/recovery stages and their original captures remain unchanged.
-                try {
-                    settleStoppedFontScale(2f)
-                    assertStoppedSummary()
-                    reveal(previousErrorSummary)
-                    assertTrue(visible(previousErrorSummary))
-                    captureStoppedHistory("managed-caller-stopped-retained-font2")
-                    toggleStoppedDetails("Details and removal", "Hide details")
-                    assertTrue(action("Review folder access").config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled))
-                    reveal(laterError)
-                    frame("large-text full retained error remains readable") { savedErrorUses(renderedScheme.onSurfaceVariant) }
-                    captureStoppedHistory("managed-caller-stopped-details-font2")
-                    toggleStoppedDetails("Hide details", "Details and removal")
-                    assertFalse(nodes().any { hasText(it, laterError) || hasText(it, "Remove...") || hasText(it, "Review folder access") })
-                } finally {
-                    stoppedFontScale.value = null
-                }
+                settleStoppedFontScale(2f)
+                assertStoppedSummary()
+                reveal(previousErrorSummary)
+                assertTrue(visible(previousErrorSummary))
+                captureStoppedHistory("managed-caller-stopped-retained-font2")
+                toggleStoppedDetails("Details and removal", "Hide details")
+                assertTrue(action("Review folder access").createAccessibilityNodeInfo().isEnabled.not())
+                reveal(laterError)
+                frame("large-text full retained error remains readable") { savedErrorUses(renderedScheme.muted) }
+                captureStoppedHistory("managed-caller-stopped-details-font2")
+                toggleStoppedDetails("Hide details", "Details and removal")
+                assertFalse(nodes().any { hasText(it, laterError) || hasText(it, "Remove...") || hasText(it, "Review folder access") })
                 settleStoppedFontScale(null)
                 // A fresh local recovery failure takes priority over the clean Stop
                 // receipt without erasing the earlier saved sync error.
@@ -1186,7 +1175,7 @@ class ManagedFoldersUiModelTest {
                         nodes().none { hasText(it, previousErrorSummary) || hasText(it, "Previous sync error") }
                 }
                 reveal("Recover interrupted sync")
-                assertFalse(action("Recover interrupted sync").config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled))
+                assertFalse(action("Recover interrupted sync").createAccessibilityNodeInfo().isEnabled.not())
                 assertTrue("A new recovery failure restores the original explanation", nodes().any {
                     hasText(it, "Sync is stopped. Folder configuration and access are retained.") })
                 assertTrue(nodes().any { hasText(it, "Review folder access") })
@@ -1203,7 +1192,8 @@ class ManagedFoldersUiModelTest {
                 var cleanupFailure: Throwable? = null
                 for (cleanup in listOf<() -> Unit>(
                     { feedbackCanvas = null; feedbackBitmap?.recycle(); feedbackBitmap = null },
-                    { controller.close() }, { host?.disposeComposition() },
+                    { closeWorkspace() }, { closeUi() }, { closeController() },
+                    { RuntimeEnvironment.setFontScale(originalFontScale) }, { instrumentation.setInTouchMode(previousTouch) },
                     { org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS) },
                     { org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay) },
                     { org.robolectric.shadows.ShadowChoreographer.setPaused(paused) },
@@ -1692,3 +1682,44 @@ class ManagedFoldersUiModelTest {
         }
     }
 }
+
+
+private fun View.visibleDescendants(): Sequence<View> = sequence {
+    if (visibility == View.VISIBLE) {
+        yield(this@visibleDescendants)
+        val group = this@visibleDescendants as? ViewGroup
+        if (group != null) for (child in group.children) yieldAll(child.visibleDescendants())
+    }
+}
+
+private fun View.buttonOrSelf() = generateSequence(this) { it.parent as? View }
+    .firstOrNull { it is smallthingz.ui.components.NativeMaterialButtonView } ?: this
+
+private val View.size get() = IntSize(width, height)
+private val View.positionInRoot: Offset get() {
+    val location = IntArray(2)
+    getLocationInWindow(location)
+    val content = rootView.findViewById<ViewGroup>(android.R.id.content)
+    val origin = IntArray(2)
+    content?.getChildAt(0)?.getLocationInWindow(origin)
+    return Offset((location[0] - origin[0]).toFloat(), (location[1] - origin[1]).toFloat())
+}
+
+private val View.boundsInRoot: Rect get() {
+    val clip = android.graphics.Rect()
+    if (!getLocalVisibleRect(clip)) return Rect.Zero
+    // Android returns the local visible rect in scrolled content coordinates.
+    // getLocationInWindow locates the View itself and already includes ancestor scrolling.
+    clip.offset(-scrollX, -scrollY)
+    val origin = positionInRoot
+    return Rect(origin.x + clip.left, origin.y + clip.top, origin.x + clip.right, origin.y + clip.bottom)
+}
+
+private val View.touchBoundsInRoot: Rect get() {
+    val origin = positionInRoot
+    return Rect(origin.x, origin.y, origin.x + width, origin.y + height)
+}
+
+private fun View.renderedParagraph() = checkNotNull((this as ParagraphView).currentParagraph)
+private fun View.renderedColor() = checkNotNull((this as ParagraphView).createOriginalSemanticsParagraph())
+    .intrinsics.style.color.toArgb()

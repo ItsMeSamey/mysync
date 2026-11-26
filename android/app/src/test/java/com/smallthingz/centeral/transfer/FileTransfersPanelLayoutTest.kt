@@ -5,31 +5,28 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.InputModeManager
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.Density
-import com.smallthingz.centeral.CenteralTheme
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
+import android.util.Size
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.ScrollView
+import androidx.core.view.children
+import androidx.test.platform.app.InstrumentationRegistry
+import com.smallthingz.centeral.CenteralApplication
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecovery
+import com.smallthingz.centeral.sharedfolders.SharedFoldersHostBinding
+import com.smallthingz.centeral.sharedfolders.SharedFoldersMutableState
+import com.smallthingz.centeral.sharedfolders.SharedFoldersPresentation
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.text.view.ParagraphView
+import kotlin.math.roundToInt
 import com.smallthingz.centeral.ThemeMode
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -41,86 +38,112 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.util.ReflectionHelpers
 
-/** Owned panel pixels and callbacks only: no transfer runtime, service, native account or network. */
+/** Native Files pane admission and transfer-panel layout, accessibility and input scenarios. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE, qualifiers = "w360dp-h640dp-mdpi")
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FileTransfersPanelLayoutTest {
-    @Test fun folderPaneVisibilityReportsReplacementOwnerAndPendingNavigation() {
-        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
-        val paused = ShadowChoreographer.isPaused()
-        val delay = ShadowChoreographer.getFrameDelay()
-        val mode = mutableStateOf("sync")
-        val requested = mutableStateOf<FilesPane?>(FilesPane.SendFiles)
-        val mounted = mutableStateOf(true)
-        val first = mutableListOf<Boolean>()
-        val replacement = mutableListOf<Boolean>()
-        val callback = mutableStateOf<(Boolean) -> Unit>({ first += it })
-        var host: ComposeView? = null
-        var recomposer: androidx.compose.runtime.Recomposer? = null
-        var primaryFailure: Throwable? = null
-        fun pump(ready: () -> Boolean) {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-            do {
-                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
-                shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                if (ready()) return
-                Thread.sleep(2)
-            } while (System.nanoTime() < deadline)
-            fail("Folder visibility composition did not settle")
+    @get:Rule val transferRuntime = IdleTransferRuntimeRule()
+
+    private class Input<T>(initial: T, private val changed: () -> Unit) {
+        var value = initial
+            set(next) {
+                if (field != next) {
+                    field = next
+                    changed()
+                }
+            }
+    }
+
+    private val View.positionInRoot: PointF get() {
+        val point = IntArray(2)
+        getLocationInWindow(point)
+        return PointF(point[0].toFloat(), point[1].toFloat())
+    }
+    private val View.size get() = Size(width, height)
+    private val View.touchBoundsInRoot: RectF get() {
+        val top = positionInRoot
+        return RectF(top.x, top.y, top.x + width, top.y + height)
+    }
+    private val View.boundsInRoot: RectF get() {
+        val local = Rect()
+        if (!getLocalVisibleRect(local)) return RectF()
+        return RectF(local).also { it.offset(positionInRoot.x, positionInRoot.y) }
+    }
+    private val RectF.width get() = width()
+    private val RectF.height get() = height()
+    private operator fun PointF.minus(other: PointF) = PointF(x - other.x, y - other.y)
+
+    private val View.paragraphView: ParagraphView get() = when (this) {
+        is NativeMaterialButtonView -> label
+        else -> this as ParagraphView
+    }
+    private fun View.layoutText() = requireNotNull(paragraphView.currentParagraph)
+    private val View.clickLabel get() = createAccessibilityNodeInfo()?.actionList
+        ?.singleOrNull { it.id == AccessibilityNodeInfo.ACTION_CLICK }?.label?.toString()
+    private fun ScrollView.value() = scrollY.toFloat()
+    private fun ScrollView.maxValue() =
+        (getChildAt(0).height + paddingTop + paddingBottom - height).coerceAtLeast(0).toFloat()
+    private fun ScrollView.scrollVertically(delta: Float): Boolean {
+        val expected = (scrollY + delta.roundToInt()).coerceIn(0, maxValue().roundToInt())
+        scrollBy(0, delta.roundToInt())
+        return scrollY == expected
+    }
+
+    @Test
+    @Config(application = CenteralApplication::class)
+    fun folderPaneVisibilityReportsReplacementOwnerAndPendingNavigation() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, false)
+        val shared = SharedFileActivity.attach(activity, null, inbox = SharedFileInbox())
+        val embedded = View(activity)
+        val source = object : SharedFoldersPresentation {
+            override val binding = SharedFoldersMutableState<SharedFoldersHostBinding?>(null)
+            override val coldRecovery = SharedFoldersMutableState<SharedFoldersColdRecovery?>(null)
+            override val notice = SharedFoldersMutableState<String?>(null)
+            override fun attachVisible() = AutoCloseable {}
         }
+        val reported = mutableListOf<Pair<Long, Boolean>>()
+        val files = FileTransfersWorkspace(activity, ui, embedded, { show, _, generation, _ ->
+            reported += generation to show
+            embedded.visibility = if (show) View.VISIBLE else View.GONE
+        }, shared, source, FilesTabInputEpoch(), null)
         try {
-            ShadowChoreographer.setPaused(true)
-            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-            controller.setup().visible()
-            host = ComposeView(controller.get()).apply {
-                setContent {
-                    if (mounted.value) ReportFolderSyncVisibility(mode.value, requested.value, callback.value)
-                }
-            }
-            controller.get().setContentView(host)
-            pump { first.isNotEmpty() }
-            assertTrue("Pending Send must not admit the saved sync pane", first.none { it })
-            fun findRecomposer(view: View): androidx.compose.runtime.Recomposer? {
-                (view.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                    as? androidx.compose.runtime.Recomposer)?.let { return it }
-                if (view is ViewGroup) repeat(view.childCount) {
-                    findRecomposer(view.getChildAt(it))?.let { found -> return found }
-                }
-                return null
-            }
-            recomposer = findRecomposer(controller.get().window.decorView)
-            check(recomposer != null) { "Own visibility Recomposer is unavailable" }
-            requested.value = null
-            pump { first.lastOrNull() == true }
-            callback.value = { replacement += it }
-            pump { replacement.lastOrNull() == true }
-            assertEquals("Same mounted pane reports to replacement owner", listOf(true), replacement)
-            mode.value = "send"
-            pump { replacement.lastOrNull() == false }
-            requested.value = FilesPane.FolderSync
-            pump { recomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle }
-            assertFalse("Requested sync is not visible before the pane changes", replacement.last())
-            mode.value = "sync"
-            requested.value = null
-            pump { replacement.lastOrNull() == true }
-            mounted.value = false
-            pump { replacement.lastOrNull() == false }
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
+            activity.setContentView(files.view)
+            controller.start().resume().visible()
+            val first = mutableListOf<Boolean>()
+            val replacement = mutableListOf<Boolean>()
+            val base = FilesWorkspaceBinding(true, "a".repeat(64), 1, enabled = false,
+                requestedPane = FilesPane.SendFiles, onPaneOpened = { first += embedded.isShown })
+            files.bind(base)
+            assertEquals("Pending Send must not expose Sync", listOf(false), first)
+            files.bind(base.copy(requestedPane = FilesPane.FolderSync))
+            assertEquals(listOf(false, true), first)
+            val next = base.copy(accountGeneration = 2, requestedPane = FilesPane.FolderSync,
+                onPaneOpened = { replacement += embedded.isShown })
+            files.bind(next)
+            assertEquals("Replacement owner observes its mounted sync pane", listOf(true), replacement)
+            files.bind(next.copy(requestedPane = FilesPane.SendFiles))
+            assertFalse(embedded.isShown)
+            assertFalse(replacement.last())
+            val pendingSync = next.copy(requestedPane = FilesPane.FolderSync)
+            files.bind(pendingSync.copy(visible = false))
+            assertFalse("Pending Sync cannot expose the hidden workspace", embedded.isShown)
+            assertEquals("Hidden navigation is pending", listOf(true, false), replacement)
+            files.bind(pendingSync)
+            assertTrue(replacement.last())
+            files.bind(next.copy(visible = false, requestedPane = null))
+            assertFalse(embedded.isShown)
+            assertEquals(listOf(false, true), first)
+            assertEquals(listOf(1L to false, 1L to true, 2L to true, 2L to false,
+                2L to false, 2L to true, 2L to false), reported)
         } finally {
-            var cleanupFailure: Throwable? = null
-            for (cleanup in listOf<() -> Unit>({ controller.close() }, { host?.disposeComposition() }, {
-                pump { recomposer == null || recomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.ShutDown }
-            }, { ShadowChoreographer.setFrameDelay(delay) }, { ShadowChoreographer.setPaused(paused) })) {
-                try { cleanup() } catch (failure: Throwable) {
-                    val previous = cleanupFailure
-                    if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
-                }
-            }
-            cleanupFailure?.let { failure -> primaryFailure?.addSuppressed(failure) ?: throw failure }
+            files.close()
+            shared.destroy()
+            ui.close()
+            controller.close()
         }
     }
 
@@ -147,12 +170,14 @@ class FileTransfersPanelLayoutTest {
             else -> listOf(Triple(360, 640, ThemeMode.Light), Triple(360, 640, ThemeMode.Dark), Triple(900, 412, ThemeMode.Dark))
         }
         for ((width, height, mode) in cases) {
+            var dirty = true
+            fun <T> input(initial: T) = Input(initial) { dirty = true }
             var viewportWidth = width
-            val textScale = mutableStateOf(1f)
-            val showDevices = mutableStateOf(false)
-            val reviewActive = mutableStateOf(true)
-            val heldDraft = mutableStateOf(false)
-            val incomingReview = mutableStateOf<IncomingFileReview?>(null)
+            val textScale = input(1f)
+            val showDevices = input(false)
+            val reviewActive = input(true)
+            val heldDraft = input(false)
+            val incomingReview = input<IncomingFileReview?>(null)
             val recipient = TransferRecipient("2".repeat(64), "3".repeat(64))
             val owner = TransferOwner("1".repeat(64), 7, "fixture-provider")
             val longName = "Research notes and extension settings for the entire shared project archive.txt"
@@ -162,61 +187,80 @@ class FileTransfersPanelLayoutTest {
             val saved = completed.copy(id = "saved", incoming = true,
                 offer = offer.copy(fileName = "Earlier selected document.txt"), phase = TransferPhase.SavedToProvider,
                 destinationUri = "content://fixture/saved", historicalReceipt = true)
-            val state = mutableStateOf(TransferSnapshot(owner, listOf(completed, saved), null, false, true))
+            val state = input(TransferSnapshot(owner, listOf(completed, saved), null, false, true))
             fun observedOfferReview(): IncomingFileReview? = TransferRuntimeSnapshot(state.value, false, false, null)
                 .incomingFileReview(owner.accountId, owner.accountGeneration)
                 .takeIf { reviewActive.value && !heldDraft.value }
-            val recipientLabels = mutableStateOf(emptyList<TransferRecipientLabel>())
-            val receiptDirectoryAvailable = mutableStateOf(true)
-            val composerFilter = mutableStateOf<TransferRecipient?>(null)
-            val recipientsLoading = mutableStateOf(false)
-            val explicitRecipientSelection = mutableStateOf(false)
-            val restoredComposerReady = mutableStateOf(true)
+            val recipientLabels = input(emptyList<TransferRecipientLabel>())
+            val receiptDirectoryAvailable = input(true)
+            val composerFilter = input<TransferRecipient?>(null)
+            val recipientsLoading = input(false)
+            val explicitRecipientSelection = input(false)
+            val restoredComposerReady = input(true)
             val unavailable = "The selected device is unavailable in the current list. Refresh devices or explicitly choose another recipient."
-            val emptyMessage = mutableStateOf("Connect a device or person to send a file.")
+            val emptyMessage = input("Connect a device or person to send a file.")
             val actions = mutableListOf<String>()
             val selectedRecipients = mutableListOf<TransferRecipient>()
             val controller = Robolectric.buildActivity(ComponentActivity::class.java)
             val paused = ShadowChoreographer.isPaused()
             val delay = ShadowChoreographer.getFrameDelay()
-            var host: ComposeView? = null
-            var ownedRecomposer: androidx.compose.runtime.Recomposer? = null
+            var host: ScrollView? = null
+            lateinit var ui: CenteralNativeUi
+            lateinit var panel: FileTransfersPanelController
+            lateinit var bind: () -> Unit
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            var previousTouch = false
+            val originalScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
             var primaryFailure: Throwable? = null
-            fun roots(view: View): List<ViewRootForTest> = buildList {
-                fun visit(current: View) {
-                    if (current is ViewRootForTest) add(current)
-                    if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
+            fun nodes(unmerged: Boolean = false): List<View> = buildList {
+                fun visit(view: View) {
+                    if (view.visibility != View.VISIBLE) return
+                    if (view.id == View.NO_ID) view.id = View.generateViewId()
+                    if (!unmerged || view !is NativeMaterialButtonView) add(view)
+                    if (view is NativeMaterialButtonView && !unmerged) return
+                    if (view is ViewGroup) view.children.forEach(::visit)
                 }
-                visit(view)
+                host?.let(::visit)
             }
-            fun nodes(unmerged: Boolean = false): List<SemanticsNode> = buildList {
-                fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-                roots(controller.get().window.decorView).forEach { root ->
-                    visit(if (unmerged) root.semanticsOwner.unmergedRootSemanticsNode else root.semanticsOwner.rootSemanticsNode)
+            fun hasText(view: View, value: String): Boolean {
+                val label = when (view) {
+                    is NativeMaterialButtonView -> view.label
+                    is ParagraphView -> view
+                    else -> return false
                 }
+                return label.getText() == value || (view is NativeMaterialButtonView ||
+                    generateSequence(view.parent) { it.parent }.any { it is NativeMaterialButtonView }) &&
+                    label.getText().lineSequence().any { it == value }
             }
-            fun hasText(node: SemanticsNode, value: String) = node.config.contains(SemanticsProperties.Text) &&
-                node.config[SemanticsProperties.Text].any { it.text == value }
             fun text(value: String) = nodes().first { hasText(it, value) }
-            fun action(value: String) = nodes().first { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
+            fun action(value: String) = nodes().first { it is NativeMaterialButtonView && hasText(it, value) }
+            fun drawWindow(image: android.graphics.Bitmap) {
+                // Positions are in window coordinates. Include the actual opaque window backdrop.
+                controller.get().window.decorView.draw(android.graphics.Canvas(image))
+            }
             fun frame(description: String, ready: () -> Boolean) {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 do {
-                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    if (dirty) {
+                        dirty = false
+                        bind()
+                    }
                     shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
                     val decor = controller.get().window.decorView
                     decor.measure(View.MeasureSpec.makeMeasureSpec(viewportWidth, View.MeasureSpec.EXACTLY),
                         View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                     decor.layout(0, 0, viewportWidth, height)
-                    roots(decor).forEach { it.measureAndLayoutForTest() }
-                    if (ready()) return
+                    decor.viewTreeObserver.dispatchOnPreDraw()
+                    if (!dirty && ready()) return
                     Thread.sleep(2)
                 } while (System.nanoTime() < deadline)
-                fail("Send panel did not reach $description at ${width}x$height")
+                val headings = nodes().filter { hasText(it, "Recipient") || hasText(it, "Transfers") }
+                    .joinToString { "${it.paragraphView.getText()}=${it.positionInRoot}/${it.size}" }
+                fail("Send panel did not reach $description at ${viewportWidth}x$height. " +
+                    "Panel width=${panel.view.width}, text scale=${textScale.value}, headings=$headings")
             }
-            fun scroll() = nodes().single { it.config.contains(SemanticsActions.ScrollBy) &&
-                it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-            fun visible(node: SemanticsNode): Boolean {
+            fun scroll() = requireNotNull(host)
+            fun visible(node: View): Boolean {
                 val viewport = scroll().boundsInRoot
                 val position = node.positionInRoot
                 return position.x.isFinite() && position.y.isFinite() && node.size.width > 0 && node.size.height > 0 &&
@@ -227,9 +271,9 @@ class FileTransfersPanelLayoutTest {
             fun observeTouch(value: String, phase: String) {
                 val sample = runCatching {
                     val scrolling = scroll()
-                    val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                    val range = scrolling
                     val label = text(value)
-                    val control = nodes().firstOrNull { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
+                    val control = nodes().firstOrNull { hasText(it, value) && it.isClickable }
                     "$phase textId=${label.id},textPosition=${label.positionInRoot},textSize=${label.size}," +
                         "textVisual=${label.boundsInRoot},actionId=${control?.id},actionPosition=${control?.positionInRoot}," +
                         "actionSize=${control?.size},actionVisual=${control?.boundsInRoot},touch=${control?.touchBoundsInRoot}," +
@@ -249,15 +293,15 @@ class FileTransfersPanelLayoutTest {
                         bounds.right <= viewport.right && bounds.bottom <= viewport.bottom
                 }
                 repeat(4) {
-                    if (ready()) return
+                    if (!dirty && ready()) return
                     val scrolling = scroll()
-                    val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
-                    val delta = text(value).positionInRoot.y - scrolling.boundsInRoot.center.y
+                    val range = scrolling
+                    val delta = text(value).positionInRoot.y - scrolling.boundsInRoot.centerY()
                     val expected = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
                     observeTouch(value, "before scroll delta=$delta expected=$expected")
-                    assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                    assertTrue(scrolling.scrollVertically(delta))
                     frame("scroll to $value") {
-                        val current = scroll().config[SemanticsProperties.VerticalScrollAxisRange]
+                        val current = scroll()
                         observeTouch(value, "scroll frame expected=$expected")
                         ready() || kotlin.math.abs(current.value() - expected) <= .5f
                     }
@@ -267,16 +311,15 @@ class FileTransfersPanelLayoutTest {
             fun assertFullText(value: String) {
                 reveal(value)
                 val node = text(value)
-                val layouts = mutableListOf<TextLayoutResult>()
-                assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals(value, layout.layoutInput.text.text)
+                val layout = node.layoutText()
+                val displayed = node.paragraphView.getText()
+                assertTrue(displayed == value || displayed.lineSequence().contains(value))
                 assertTrue(layout.lineCount > 0)
-                assertEquals(value.length, layout.getLineEnd(layout.lineCount - 1))
+                assertEquals(displayed.length, layout.getLineEnd(layout.lineCount - 1))
                 for (line in 0 until layout.lineCount) {
                     assertFalse(layout.isLineEllipsized(line))
                     assertTrue(layout.getLineLeft(line).isFinite() && layout.getLineLeft(line) >= -.5f)
-                    assertTrue(layout.getLineRight(line).isFinite() && layout.getLineRight(line) <= node.size.width + .5f)
+                    assertTrue(layout.getLineRight(line).isFinite() && layout.getLineRight(line) <= node.paragraphView.width + .5f)
                 }
             }
             fun click(value: String) {
@@ -292,10 +335,10 @@ class FileTransfersPanelLayoutTest {
                     assertTrue("48dp touch target for $value", bounds.width >= 48f * density && bounds.height >= 48f * density)
                     assertTrue("Touch target fully visible for $value", bounds.left >= viewport.left && bounds.top >= viewport.top &&
                         bounds.right <= viewport.right && bounds.bottom <= viewport.bottom)
-                    assertFalse(node.config.contains(SemanticsProperties.Disabled))
-                    assertTrue(requireNotNull(node.config[SemanticsActions.RequestFocus].action).invoke())
-                    frame("keyboard focus on $value") { action(value).config[SemanticsProperties.Focused] }
-                    assertTrue(requireNotNull(action(value).config[SemanticsActions.OnClick].action).invoke())
+                    assertTrue(node.isEnabled)
+                    assertTrue(node.requestFocus())
+                    frame("keyboard focus on $value") { action(value).isFocused }
+                    assertTrue(action(value).performClick())
                 } catch (failure: Throwable) {
                     try {
                         observeTouch(value, "failure")
@@ -309,7 +352,7 @@ class FileTransfersPanelLayoutTest {
                             check(view.width == width && view.height == height)
                             val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                             try {
-                                view.draw(android.graphics.Canvas(image))
+                                drawWindow(image)
                                 val directory = java.io.File(captureDirectory).toPath()
                                 check(java.nio.file.Files.isDirectory(directory))
                                 val output = directory.resolve("send-touch-failure-${width}x$height-${mode.name.lowercase()}.png")
@@ -321,14 +364,11 @@ class FileTransfersPanelLayoutTest {
                     throw failure
                 }
             }
-            fun recipientRow() = nodes().single {
-                it.config.contains(SemanticsProperties.TestTag) &&
-                    it.config[SemanticsProperties.TestTag] == "transfer-recipient-actions"
-            }
+            fun recipientRow() = action("Choose files").parent as ViewGroup
             fun recipientAction(label: String) = recipientRow().children.single {
-                hasText(it, label) && it.config.contains(SemanticsActions.OnClick)
+                hasText(it, label) && it is NativeMaterialButtonView
             }
-            fun fullTouchVisible(node: SemanticsNode): Boolean {
+            fun fullTouchVisible(node: View): Boolean {
                 val touch = node.touchBoundsInRoot
                 val viewport = scroll().boundsInRoot
                 val density = controller.get().resources.displayMetrics.density
@@ -374,65 +414,87 @@ class FileTransfersPanelLayoutTest {
                 // Ordinary frames only: do not reveal or refocus after changing disclosure state.
                 frame("recipient disclosure keeps the same visible focused action") {
                     val node = recipientAction(label)
-                    node.id == id && node.config[SemanticsProperties.Focused] && fullTouchVisible(node)
+                    node.id == id && node.isFocused && fullTouchVisible(node)
                 }
                 assertEquals(id, recipientAction(label).id)
-                assertTrue(recipientAction(label).config[SemanticsProperties.Focused])
+                assertTrue(recipientAction(label).isFocused)
                 assertTrue(fullTouchVisible(recipientAction(label)))
             }
             try {
                 ShadowChoreographer.setPaused(true)
                 ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-                controller.setup().visible()
-                host = ComposeView(controller.get()).apply {
-                    setContent {
-                        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, textScale.value)) {
-                            CenteralTheme(mode) {
-                                Surface(Modifier.fillMaxSize()) {
-                                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                                        if (showDevices.value) {
-                                            observedOfferReview()?.let { review ->
-                                                ReviewIncomingFilesButton(review, ::observedOfferReview) {
-                                                    incomingReview.value = it
-                                                    showDevices.value = false
-                                                }
-                                            }
-                                        } else FileTransfersPanel(state.value, recipientLabels.value.filter { composerFilter.value == null || it.recipient == composerFilter.value }, recipientsLoading.value,
-                                            onRefreshRecipients = { actions += "refresh" }, onOpenDevices = { actions += "devices" },
-                                            onOpenPeople = { actions += "people" },
-                                            onSelectFile = { selectedRecipients += it; actions += "select" },
-                                            onChooseDestination = { actions += "choose:$it" }, onAcceptSavedDestination = { actions += "ack:$it" },
-                                            onDecline = { actions += "decline:$it" }, onCancel = { actions += "cancel:$it" },
-                                            onResume = { actions += "resume:$it" }, onResolve = { actions += "resolve:$it" },
-                                            onCloseSession = { actions += "cleanup:$it" }, emptyRecipientsMessage = emptyMessage.value,
-                                            explicitRecipientSelection = explicitRecipientSelection.value,
-                                            restoredComposerReady = restoredComposerReady.value,
-                                            incomingReview = incomingReview.value,
-                                            incomingReviewCurrent = { observedOfferReview() == it },
-                                            onIncomingReviewFinished = { incomingReview.value = null },
-                                            receiptPeers = recipientLabels.value.takeIf { receiptDirectoryAvailable.value && !recipientsLoading.value })
-                                    }
-                                }
-                            }
+                controller.create()
+                val activity = controller.get()
+                ui = CenteralNativeUi(activity, mode == ThemeMode.Dark)
+                panel = FileTransfersPanelController(ui)
+                val content = ui.column(panel.view)
+                val padding = (16 * activity.resources.displayMetrics.density).roundToInt()
+                content.setPadding(padding, padding, padding, padding)
+                val scrollHost = ui.scroll(content)
+                host = scrollHost.viewport
+                activity.setContentView(scrollHost)
+                ui.bindWindow(scrollHost)
+                var devices: View? = null
+                bind = {
+                    if (activity.resources.configuration.fontScale != textScale.value) {
+                        org.robolectric.RuntimeEnvironment.setFontScale(textScale.value)
+                        panel.view.requestLayout()
+                    }
+                    panel.view.visibility = if (showDevices.value) View.GONE else View.VISIBLE
+                    devices?.let { content.removeView(it); ui.release(it) }
+                    devices = null
+                    if (showDevices.value) {
+                        observedOfferReview()?.let { review ->
+                            devices = ReviewIncomingFilesButton(ui, review, ::observedOfferReview) {
+                                incomingReview.value = it
+                                showDevices.value = false
+                            }.also(content::addView)
                         }
+                    } else {
+                        panel.render(
+                            state.value, recipientLabels.value.filter { composerFilter.value == null || it.recipient == composerFilter.value },
+                            recipientsLoading.value,
+                            onRefreshRecipients = { actions += "refresh" }, onOpenDevices = { actions += "devices" },
+                            onOpenPeople = { actions += "people" },
+                            onSelectFile = { selectedRecipients += it; actions += "select" },
+                            onChooseDestination = { actions += "choose:$it" }, onAcceptSavedDestination = { actions += "ack:$it" },
+                            onDecline = { actions += "decline:$it" }, onCancel = { actions += "cancel:$it" },
+                            onResume = { actions += "resume:$it" }, onResolve = { actions += "resolve:$it" },
+                            onCloseSession = { actions += "cleanup:$it" }, emptyRecipientsMessage = emptyMessage.value,
+                            explicitRecipientSelection = explicitRecipientSelection.value,
+                            restoredComposerReady = restoredComposerReady.value,
+                            incomingReview = incomingReview.value,
+                            incomingReviewCurrent = { observedOfferReview() == it },
+                            onIncomingReviewFinished = { incomingReview.value = null },
+                            receiptPeers = recipientLabels.value.takeIf { receiptDirectoryAvailable.value && !recipientsLoading.value })
                     }
                 }
-                controller.get().setContentView(host)
-                frame("header and terminal history") { nodes().any { hasText(it, "Recipient") } && nodes().any { hasText(it, longName) } }
-                val composeRoot = roots(controller.get().window.decorView).single()
-                assertEquals(width, composeRoot.view.width)
-                assertEquals(height, composeRoot.view.height)
-                println("Owned Send panel viewport=${composeRoot.view.width}x${composeRoot.view.height}, density=${controller.get().resources.displayMetrics.density}, theme=$mode")
-                ownedRecomposer = generateSequence(composeRoot.view) { it.parent as? View }.map {
-                    it.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                }.filterIsInstance<androidx.compose.runtime.Recomposer>().firstOrNull()
-                check(ownedRecomposer != null) { "Own panel Recomposer is unavailable for cleanup observation" }
-                val inputMode = ReflectionHelpers.callInstanceMethod<InputModeManager>(composeRoot, "getInputModeManager")
-                assertTrue(inputMode.requestInputMode(InputMode.Keyboard))
+                controller.start().resume().visible()
+                frame("attached and measured native panel") {
+                    scrollHost.isAttachedToWindow && scrollHost.isLaidOut &&
+                        nodes().any { hasText(it, "Recipient") } && nodes().any { hasText(it, longName) }
+                }
+                previousTouch = activity.window.decorView.isInTouchMode
+                controller.windowFocusChanged(true)
+                frame("focused native panel window") { panel.view.hasWindowFocus() }
+                val refresh = action("Refresh devices")
+                assertTrue("Refresh enters keyboard mode on the attached root", refresh.requestFocusFromTouch())
+                frame("Refresh owns keyboard focus") {
+                    panel.view.hasWindowFocus() && !host.isInTouchMode && refresh.isFocused
+                }
+                assertEquals(width, host.width)
+                assertEquals(height, host.height)
+                assertFalse(host.isInTouchMode)
                 assertEquals(0, nodes().count { hasText(it, "Send files") })
-                assertEquals(1, nodes().count { hasText(it, "Refresh devices") && it.config.contains(SemanticsActions.OnClick) })
-                val traversalIds = nodes().map { it.id }
-                assertTrue(traversalIds.indexOf(text("Recipient").id) < traversalIds.indexOf(action("Refresh devices").id))
+                assertEquals(1, nodes().count { hasText(it, "Refresh devices") && it.isClickable })
+                val refreshInfo = requireNotNull(refresh.createAccessibilityNodeInfo())
+                assertEquals("android.widget.Button", refreshInfo.className)
+                assertEquals("Refresh devices", refreshInfo.contentDescription?.toString())
+                assertTrue(refreshInfo.isEnabled && refreshInfo.isClickable)
+                assertTrue(refreshInfo.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                val traversal = nodes()
+                val recipientIndex = traversal.indexOf(text("Recipient"))
+                assertTrue(recipientIndex >= 0 && traversal.indexOf(refresh) > recipientIndex)
                 assertTrue(text("Recipient").positionInRoot.y <= action("Refresh devices").positionInRoot.y + action("Refresh devices").size.height)
                 assertFalse(nodes().any { hasText(it, "Cancel") || hasText(it, "Resume") || hasText(it, "Acknowledge previous receipt") })
                 assertTrue(actions.isEmpty())
@@ -445,15 +507,15 @@ class FileTransfersPanelLayoutTest {
                     else kotlin.math.abs(history.positionInRoot.x - composer.positionInRoot.x) <= .5f &&
                         history.positionInRoot.y > composer.positionInRoot.y + composer.size.height
                 }
+                frame("actual-width columns before inspecting the panel") { columnsMatch(width == 900) }
                 assertTrue("Actual available width determines the two task columns", columnsMatch(width == 900))
                 assertEquals("The panel retains a single outer vertical scroller", 1, nodes().count {
-                    it.config.contains(SemanticsActions.ScrollBy) && it.config.contains(SemanticsProperties.VerticalScrollAxisRange) })
+                    it is ScrollView })
                 val captureDirectory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")
                 if (!pausedReferenceOnly && !captureDirectory.isNullOrBlank()) {
-                    val view = requireNotNull(host)
                     val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                     try {
-                        view.draw(android.graphics.Canvas(image))
+                        drawWindow(image)
                         val directory = java.io.File(captureDirectory).toPath()
                         check(java.nio.file.Files.isDirectory(directory))
                         val output = directory.resolve("send-panel-${width}x$height-${mode.name.lowercase()}.png")
@@ -465,7 +527,7 @@ class FileTransfersPanelLayoutTest {
                     if (captureDirectory.isNullOrBlank()) return
                     val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                     try {
-                        requireNotNull(host).draw(android.graphics.Canvas(image))
+                        drawWindow(image)
                         val output = java.io.File(captureDirectory).toPath()
                             .resolve("send-history-$label-${width}x$height-${mode.name.lowercase()}.png")
                         java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
@@ -480,9 +542,9 @@ class FileTransfersPanelLayoutTest {
                     reveal(label, requireTouch = true)
                     val node = action(label)
                     assertTrue(fullTouchVisible(node))
-                    assertTrue(requireNotNull(node.config[SemanticsActions.RequestFocus].action).invoke())
+                    assertTrue(node.requestFocus())
                     frame("paused keyboard action $label") {
-                        action(label).id == node.id && action(label).config[SemanticsProperties.Focused]
+                        action(label).id == node.id && action(label).isFocused
                     }
                     val pressed = controller.get().dispatchKeyEvent(android.view.KeyEvent(
                         android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER,
@@ -530,31 +592,33 @@ class FileTransfersPanelLayoutTest {
                         }
                         assertTrue("The reference precedes progress, device and account labels",
                             listOf(progress, peers[index], accounts[index]).all { refBottom <= it.positionInRoot.y + .5f })
-                        if (presentation == "short" && scale == 1f) assertTrue("The short reference fits beside status", sameLine)
+                        if (presentation == "short" && scale == 1f) {
+                            assertTrue("The short reference fits beside status: " +
+                                "status=${phase.positionInRoot}/${phase.size}, reference=${reference.positionInRoot}/${reference.size}", sameLine)
+                        }
                         if (presentation == "collision" && width == 360 && scale == 2f) {
-                            val layouts = mutableListOf<TextLayoutResult>()
-                            assertTrue(requireNotNull(reference.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                            assertTrue("The exact collision ID wraps at compact doubled text", layouts.single().lineCount >= 2)
+                            val layouts = reference.layoutText()
+                            assertTrue("The exact collision ID wraps at compact doubled text", layouts.lineCount >= 2)
                         }
                         println("Paused reference $mode ${width}x$height ${scale}x $presentation card ${index+1}: " +
                             "title=${title.positionInRoot}/${title.size}, status=${phase.positionInRoot}/${phase.size}, " +
                             "reference=${reference.positionInRoot}/${reference.size}, checkpoint=${progress.positionInRoot}/${progress.size}")
                     }
                     val topReference = "Transfer ${references.first()}"
-                    fun anchorDestination(scrolling: SemanticsNode): Float {
-                        val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                    fun anchorDestination(scrolling: ScrollView): Float {
+                        val range = scrolling
                         val delta = text(longName).positionInRoot.y - scrolling.boundsInRoot.top - 16 * density
                         return java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
                     }
                     repeat(4) { attempt ->
                         val scrolling = scroll()
-                        val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                        val range = scrolling
                         val start = range.value()
                         val destination = anchorDestination(scrolling)
                         val titleTop = text(longName).positionInRoot.y
                         val referenceTop = text(topReference).positionInRoot.y
-                        val focused = nodes().filter { it.config.contains(SemanticsProperties.Focused) &&
-                            it.config[SemanticsProperties.Focused] }.map { it.id }
+                        val focused = nodes().filter { it.isFocusable &&
+                            it.isFocused }.map { it.id }
                         println("Paused capture anchor $presentation attempt=$attempt scroll=$start/$destination " +
                             "title=$titleTop reference=$referenceTop viewport=${scrolling.boundsInRoot} focused=$focused")
                         if (kotlin.math.abs(destination - start) <= 1f && visible(text(longName)) &&
@@ -567,9 +631,9 @@ class FileTransfersPanelLayoutTest {
                                     val description = if (label == "Resume") "Resume transfer ${references.first()}"
                                         else "Identity details for transfer ${references.first()}"
                                     val control = nodes().single { node ->
-                                        node.config.contains(SemanticsActions.OnClick) &&
-                                            node.config.contains(SemanticsProperties.ContentDescription) &&
-                                            node.config[SemanticsProperties.ContentDescription] == listOf(description)
+                                        node.isClickable &&
+                                            !node.contentDescription.isNullOrEmpty() &&
+                                            node.contentDescription?.toString() == description
                                     }
                                     assertTrue("$label is fully visible on the named card", fullTouchVisible(control))
                                 }
@@ -577,11 +641,10 @@ class FileTransfersPanelLayoutTest {
                             captureHistory("paused-reference-$presentation-font-${scale.toInt()}")
                             return
                         }
-                        assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action)
-                            .invoke(0f, destination - start))
+                        assertTrue(scrolling.scrollVertically(destination - start))
                         var previous: Triple<Float, Float, Float>? = null
                         frame("first-card anchor scroll settles for $presentation") {
-                            val current = scroll().config[SemanticsProperties.VerticalScrollAxisRange]
+                            val current = scroll()
                             val sample = Triple(current.value(), text(longName).positionInRoot.y, text(topReference).positionInRoot.y)
                             val stable = previous == sample
                             previous = sample
@@ -602,10 +665,10 @@ class FileTransfersPanelLayoutTest {
                     val firstCopy = completed.copy(id = firstOffer.id, offer = firstOffer,
                         phase = TransferPhase.ReadyToResume, transferredBytes = 0)
                     val secondCopy = firstCopy.copy(id = secondOffer.id, offer = secondOffer)
-                    fun referencedControl(description: String, label: String): SemanticsNode = nodes().single {
-                        it.config.contains(SemanticsActions.OnClick) && hasText(it, label) &&
-                            it.config.contains(SemanticsProperties.ContentDescription) &&
-                            it.config[SemanticsProperties.ContentDescription] == listOf(description)
+                    fun referencedControl(description: String, label: String): View = nodes().single {
+                        it.isClickable && hasText(it, label) &&
+                            !it.contentDescription.isNullOrEmpty() &&
+                            it.contentDescription?.toString() == description
                     }
                     val scales = if (wideDoubledCollisionOnly || knownPausedRecipientOnly) listOf(2f) else listOf(1f, 2f)
                     for (scale in scales) {
@@ -654,7 +717,7 @@ class FileTransfersPanelLayoutTest {
                         activatePausedAction("Hide identity")
                         frame("reference disclosure restores the same focused control") {
                             action("Identity details").id == referenceDisclosure &&
-                                action("Identity details").config[SemanticsProperties.Focused]
+                                action("Identity details").isFocused
                         }
                         val resume = referencedControl("Resume transfer 87654321…", "Resume")
                         assertEquals(action("Resume").id, resume.id)
@@ -692,9 +755,8 @@ class FileTransfersPanelLayoutTest {
                     }
                 }
                 if (pausedReferenceOnly) {
-                    controller.windowFocusChanged(true)
                     frame("paused reference window accepts keyboard input") {
-                        composeRoot.view.hasWindowFocus() && inputMode.inputMode == InputMode.Keyboard
+                        requireNotNull(host).hasWindowFocus() && !requireNotNull(host).isInTouchMode
                     }
                     inspectPausedReferences()
                     continue
@@ -713,25 +775,25 @@ class FileTransfersPanelLayoutTest {
                     "Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}") } }
                 assertFullText("Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}")
                 val focusedIdentity = action(savedTitle).id
-                assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
+                assertTrue(action(savedTitle).isFocused)
                 viewportWidth = if (width == 900) 360 else 900
                 frame("adaptive placement without replacing focused identity") { columnsMatch(viewportWidth == 900) }
                 assertEquals(focusedIdentity, action(savedTitle).id)
-                assertTrue("Resizing preserves keyboard focus", action(savedTitle).config[SemanticsProperties.Focused])
-                assertTrue(action(savedTitle).config[SemanticsProperties.StateDescription] == "Expanded")
+                assertTrue("Resizing preserves keyboard focus", action(savedTitle).isFocused)
+                assertTrue(action(savedTitle).stateDescription?.toString() == "Expanded")
                 assertFullText("Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}")
                 viewportWidth = 900
                 textScale.value = 1.5f
                 frame("larger text returns to a readable stacked layout") { columnsMatch(false) }
                 assertEquals(focusedIdentity, action(savedTitle).id)
-                assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
+                assertTrue(action(savedTitle).isFocused)
                 assertFullText(longName)
                 textScale.value = 1f
                 viewportWidth = width
                 frame("original layout restored without resetting disclosure") { columnsMatch(width == 900) }
                 assertEquals(focusedIdentity, action(savedTitle).id)
-                assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
-                assertTrue(action(savedTitle).config[SemanticsProperties.StateDescription] == "Expanded")
+                assertTrue(action(savedTitle).isFocused)
+                assertTrue(action(savedTitle).stateDescription?.toString() == "Expanded")
                 val awaitingDestination = saved.copy(phase = TransferPhase.AwaitingDestination)
                 state.value = TransferSnapshot(owner, listOf(awaitingDestination.copy(
                     destinationUri = null, historicalReceipt = false, transferredBytes = 0)), null, false, true)
@@ -788,7 +850,7 @@ class FileTransfersPanelLayoutTest {
                     frame("one reviewable incoming file on Devices") { nodes().any { hasText(it, "Review incoming file") } }
                     assertFullText("Review incoming file")
                     assertTrue(fullTouchVisible(action("Review incoming file")))
-                    val oldClick = checkNotNull(action("Review incoming file").config[SemanticsActions.OnClick].action)
+                    val oldClick = action("Review incoming file")::performClick
                     state.value = existing.copy(entries = excluded + first + second)
                     oldClick()
                     assertTrue("An outdated offer set cannot open Files", showDevices.value)
@@ -797,21 +859,21 @@ class FileTransfersPanelLayoutTest {
                     assertFullText(label)
                     assertTrue(fullTouchVisible(action(label)))
                     captureHistory("devices-incoming-review-font2")
-                    val clickReview = checkNotNull(action(label).config[SemanticsActions.OnClick].action)
+                    val clickReview = action(label)::performClick
                     heldDraft.value = true
                     clickReview()
                     assertTrue("A newer draft prevents a stale action from navigating", showDevices.value)
                     frame("held draft hides incoming route") { nodes().none { hasText(it, label) } }
                     heldDraft.value = false
                     frame("review action reattaches after the draft clears") { nodes().any { hasText(it, label) } }
-                    val foregroundClick = checkNotNull(action(label).config[SemanticsActions.OnClick].action)
+                    val foregroundClick = action(label)::performClick
                     reviewActive.value = false
                     foregroundClick()
                     assertTrue("Background cannot navigate", showDevices.value)
                     frame("background hides incoming route") { nodes().none { hasText(it, label) } }
                     reviewActive.value = true
                     frame("review action reattaches in foreground") { nodes().any { hasText(it, label) } }
-                    val ownerClick = checkNotNull(action(label).config[SemanticsActions.OnClick].action)
+                    val ownerClick = action(label)::performClick
                     state.value = state.value.copy(owner = owner.copy(accountGeneration = owner.accountGeneration + 1))
                     ownerClick()
                     assertTrue("A replacement owner cannot use the old offer action", showDevices.value)
@@ -829,9 +891,9 @@ class FileTransfersPanelLayoutTest {
                 }
                 state.value = state.value.copy(retiring = true)
                 frame("retiring owner hides the offer name and disables its decision") {
-                    nodes().any { hasText(it, bareOffer) } && action("Decline").config.contains(SemanticsProperties.Disabled)
+                    nodes().any { hasText(it, bareOffer) } && action("Decline").isEnabled.not()
                 }
-                assertTrue(action("Save to…").config.contains(SemanticsProperties.Disabled))
+                assertTrue(action("Save to…").isEnabled.not())
                 recipientLabels.value = emptyList()
                 receiptDirectoryAvailable.value = true
                 composerFilter.value = null
@@ -899,24 +961,24 @@ class FileTransfersPanelLayoutTest {
                     startBlock = TransferStartBlock.PreviousTransferRecovery)
                 val blocked = "A previous transfer needs attention. Review its status in Transfers."
                 frame("local admission reason and unavailable Choose file") {
-                    nodes().any { hasText(it, blocked) } && action("Choose files").config.contains(SemanticsProperties.Disabled)
+                    nodes().any { hasText(it, blocked) } && action("Choose files").isEnabled.not()
                 }
                 assertFullText(blocked)
                 assertFullText("Check and close the earlier connection. Your saved file is kept; this does not send it again.")
                 assertFullText("Finish previous attempt")
                 if (width == 360) {
                     val scrolling = scroll()
-                    val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
-                    assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, -range.value()))
+                    val range = scrolling
+                    assertTrue(scrolling.scrollVertically(-range.value()))
                     frame("blocked recipient at initial scroll position") {
-                        scroll().config[SemanticsProperties.VerticalScrollAxisRange].value() <= .5f &&
+                        scroll().value() <= .5f &&
                             visible(text(blocked)) && visible(action("Choose files"))
                     }
                     if (!captureDirectory.isNullOrBlank()) {
                         val view = requireNotNull(host)
                         val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                         try {
-                            view.draw(android.graphics.Canvas(image))
+                            drawWindow(image)
                             val output = java.io.File(captureDirectory).toPath()
                                 .resolve("send-blocked-recipient-${width}x$height-${mode.name.lowercase()}.png")
                             java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
@@ -925,17 +987,17 @@ class FileTransfersPanelLayoutTest {
                     }
                 }
                 val beforeRecovery = actions.toList()
-                assertFalse(action("Finish previous attempt").config.contains(SemanticsProperties.Disabled))
+                assertTrue(action("Finish previous attempt").isEnabled)
                 click("Finish previous attempt")
                 assertEquals(beforeRecovery + "resolve:${completed.id}", actions)
-                assertTrue(action("Finish previous attempt").config[SemanticsProperties.Focused])
+                assertTrue(action("Finish previous attempt").isFocused)
                 assertFullText("Check and close the earlier connection. Your saved file is kept; this does not send it again.")
                 reveal("Finish previous attempt", requireTouch = true)
                 assertTrue("Recovery explanation remains visible with its action", visible(text("Check and close the earlier connection. Your saved file is kept; this does not send it again.")))
                 if (!captureDirectory.isNullOrBlank()) {
                     val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                     try {
-                        requireNotNull(host).draw(android.graphics.Canvas(image))
+                        drawWindow(image)
                         val output = java.io.File(captureDirectory).toPath()
                             .resolve("send-recovery-action-${width}x$height-${mode.name.lowercase()}.png")
                         java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
@@ -943,7 +1005,7 @@ class FileTransfersPanelLayoutTest {
                     } finally { image.recycle() }
                 }
                 state.value = state.value.copy(retiring = true)
-                frame("retirement disables recovery") { action("Finish previous attempt").config.contains(SemanticsProperties.Disabled) }
+                frame("retirement disables recovery") { action("Finish previous attempt").isEnabled.not() }
                 state.value = state.value.copy(retiring = false, entries = listOf(state.value.entries.single().copy(canResolve = false)))
                 frame("unidentified connection offers no recovery action") {
                     !nodes().any { hasText(it, "Finish previous attempt") } && nodes().any { hasText(it, "The earlier connection could not be identified. Your saved file is kept and will not be sent again automatically.") }
@@ -952,7 +1014,7 @@ class FileTransfersPanelLayoutTest {
                 assertEquals(beforeRecovery + "resolve:${completed.id}", actions)
                 state.value = state.value.copy(entries = emptyList(), canStartTransfer = true, startBlock = null)
                 frame("local admission restored") {
-                    !nodes().any { hasText(it, blocked) } && !action("Choose files").config.contains(SemanticsProperties.Disabled)
+                    !nodes().any { hasText(it, blocked) } && action("Choose files").isEnabled
                 }
                 assertFalse(actions.any { it == "select" || it.startsWith("choose:") || it.startsWith("cancel:") })
 
@@ -982,17 +1044,17 @@ class FileTransfersPanelLayoutTest {
                     assertTrue(text("To device ${latestPeer.deviceId.take(12)}").positionInRoot.y <
                         text("To device ${recipient.deviceId.take(12)}").positionInRoot.y)
                     assertEquals(olderIdentityId, action("Hide identity").id)
-                    assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                    assertTrue(action("Hide identity").isFocused)
                     assertEquals(1, nodes().count { hasText(it, olderIdentity) })
                     assertFalse(nodes().any { hasText(it, latestIdentity) })
                     assertEquals(2, nodes().count { hasText(it, longName) })
                 }
-                fun assertReceiptOutline(row: SemanticsNode, stage: String, outlineExpected: Boolean) {
+                fun assertReceiptOutline(row: View, stage: String, outlineExpected: Boolean) {
                     assertTrue("The entire receipt control is in view", visible(row))
                     val density = controller.get().resources.displayMetrics.density
                     val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
                     try {
-                        requireNotNull(host).draw(android.graphics.Canvas(image))
+                        drawWindow(image)
                         val left = kotlin.math.round(row.positionInRoot.x).toInt()
                         val top = kotlin.math.round(row.positionInRoot.y).toInt()
                         val right = left + row.size.width - 1
@@ -1069,11 +1131,11 @@ class FileTransfersPanelLayoutTest {
                         nodes().none { hasText(it, latestIdentity) || hasText(it, pausedResumeHelp) }
                     }
                     assertEquals(pausedIdentityId, action("Identity details").id)
-                    assertTrue(action("Identity details").config[SemanticsProperties.Focused])
+                    assertTrue(action("Identity details").isFocused)
                     try {
                         frame("collapsed identity remains focused and fully visible") {
                             val identity = action("Identity details")
-                            identity.id == pausedIdentityId && identity.config[SemanticsProperties.Focused] && visible(identity)
+                            identity.id == pausedIdentityId && identity.isFocused && visible(identity)
                         }
                         assertTrue(visible(action("Identity details")))
                     } catch (failure: Throwable) {
@@ -1082,12 +1144,12 @@ class FileTransfersPanelLayoutTest {
                             fun collapseGeometry(): String {
                                 val node = action("Identity details")
                                 val scrolling = scroll()
-                                val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
-                                return "id=${node.id},focused=${node.config[SemanticsProperties.Focused]}," +
+                                val range = scrolling
+                                return "id=${node.id},focused=${node.isFocused}," +
                                     "position=${node.positionInRoot},size=${node.size},bounds=${node.boundsInRoot}," +
                                     "touch=${node.touchBoundsInRoot},viewport=${scrolling.boundsInRoot}," +
                                     "scroll=${range.value()}/${range.maxValue()},visible=${visible(node)}," +
-                                    "recomposer=${ownedRecomposer?.currentState?.value}"
+                                    "layoutRequested=${host.isLayoutRequested}"
                             }
                             println("Identity collapse original failure viewport=${viewportWidth}x$height theme=$mode " +
                                 "font=$scale density=${controller.get().resources.displayMetrics.density}; " +
@@ -1102,7 +1164,7 @@ class FileTransfersPanelLayoutTest {
                                 previousGeometry = geometry
                                 observedFrames++
                                 if (observedFrames <= 6) println("Identity collapse diagnostic frame=$observedFrames $geometry")
-                                stableFrames >= 3 && ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle
+                                stableFrames >= 3 && !dirty && !requireNotNull(host).isLayoutRequested
                             }
                             println("Identity collapse settled after=$observedFrames frames ${collapseGeometry()}")
                             captureHistory("identity-collapse-failure-settled-font${scale.toInt()}")
@@ -1116,8 +1178,8 @@ class FileTransfersPanelLayoutTest {
                 click("Resume")
                 assertEquals(priorActions + "resume:${latest.id}", actions)
                 reveal("Hide identity", requireTouch = true)
-                assertTrue(requireNotNull(action("Hide identity").config[SemanticsActions.RequestFocus].action).invoke())
-                frame("older identity focus restored explicitly") { action("Hide identity").config[SemanticsProperties.Focused] }
+                assertTrue(action("Hide identity").requestFocus())
+                frame("older identity focus restored explicitly") { action("Hide identity").isFocused }
                 for ((phase, bytes, label) in listOf(
                     Triple(TransferPhase.AwaitingAcceptance, 0L, "Waiting for the recipient"),
                     Triple(TransferPhase.Sending, 1536L, "Sending"),
@@ -1141,22 +1203,20 @@ class FileTransfersPanelLayoutTest {
                 }
                 assertTrue(text(latestNamedPeer).positionInRoot.y < text(olderNamedPeer).positionInRoot.y)
                 assertEquals(olderIdentityId, action("Hide identity").id)
-                assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide identity").isFocused)
                 reveal("Transfers")
                 captureHistory("newest-complete")
                 if (width == 360) {
-                    val shortLayout = mutableListOf<TextLayoutResult>()
-                    assertTrue(requireNotNull(text(olderNamedPeer).config[SemanticsActions.GetTextLayoutResult].action).invoke(shortLayout))
-                    assertEquals(1, shortLayout.single().lineCount)
+                    val shortLayout = text(olderNamedPeer).layoutText()
+                    assertEquals(1, shortLayout.lineCount)
                     val longName = "Research laptop used for the shared editorial workspace"
                     val largeLabel = "To $longName · ${recipient.deviceId.take(12)}"
                     textScale.value = 2f
                     recipientLabels.value = listOf(TransferRecipientLabel(recipient, "Research team", longName))
                     frame("the receipt keeps a full named identity at 2×") { nodes().any { hasText(it, largeLabel) } }
                     assertFullText(largeLabel)
-                    val largeLayout = mutableListOf<TextLayoutResult>()
-                    assertTrue(requireNotNull(text(largeLabel).config[SemanticsActions.GetTextLayoutResult].action).invoke(largeLayout))
-                    assertTrue(largeLayout.single().lineCount > 1)
+                    val largeLayout = text(largeLabel).layoutText()
+                    assertTrue(largeLayout.lineCount > 1)
                     captureHistory("completed-named-peer-font2")
                     textScale.value = 1f
                 }
@@ -1197,7 +1257,7 @@ class FileTransfersPanelLayoutTest {
                 }
                 assertTrue(nodes().any { hasText(it, olderIdentity) })
                 assertEquals(olderIdentityId, action("Hide identity").id)
-                assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide identity").isFocused)
                 recipientLabels.value = emptyList()
                 state.value = state.value.copy(owner = owner.copy(accountGeneration = owner.accountGeneration + 1))
                 frame("new owner does not inherit history disclosures") { !nodes().any { hasText(it, "Hide identity") } }
@@ -1227,12 +1287,12 @@ class FileTransfersPanelLayoutTest {
                 assertTrue("All four timing lines fit after ordinary scroll", timingLines.all { visible(text(it)) })
                 assertEquals(measuredIdentityId, action("Hide identity").id)
                 assertEquals(measuredReceiptId, action("Hide receipt").id)
-                assertTrue(action("Hide receipt").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide receipt").isFocused)
                 assertTrue(nodes().any { hasText(it, olderIdentity) })
                 captureHistory("sender-timing")
                 click("Hide receipt")
                 frame("timing receipt dismissed") { nodes().none { hasText(it, timingText.payload) } }
-                assertTrue(action("Receipt details").config[SemanticsProperties.Focused])
+                assertTrue(action("Receipt details").isFocused)
                 assertEquals(measuredIdentityId, action("Hide identity").id)
                 assertTrue(nodes().any { hasText(it, olderIdentity) })
                 state.value = state.value.copy(entries = listOf(completed))
@@ -1257,12 +1317,12 @@ class FileTransfersPanelLayoutTest {
                             nodes().any { hasText(it, "Transfer 22222222…") }
                     }
                     val scrolling = scroll()
-                    val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                    val range = scrolling
                     val delta = text("Transfers").positionInRoot.y - scrolling.boundsInRoot.top
                     val expected = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
-                    assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                    assertTrue(scrolling.scrollVertically(delta))
                     frame("same history heading anchor") {
-                        kotlin.math.abs(scroll().config[SemanticsProperties.VerticalScrollAxisRange].value() - expected) <= .5f
+                        kotlin.math.abs(scroll().value() - expected) <= .5f
                     }
                     val duplicateTitles = nodes().filter { hasText(it, repeatedName) }.sortedBy { it.positionInRoot.y }
                     assertEquals(2, duplicateTitles.size)
@@ -1274,18 +1334,18 @@ class FileTransfersPanelLayoutTest {
                     val nextTurn = "Transfer 11111111…"
                     assertTrue(nodes().none { hasText(it, "Identity details") || hasText(it, "Receipt details") })
                     for (label in listOf(newestTurn, nextTurn, "Tickets.txt")) {
+                        reveal(label, requireTouch = true)
                         val node = action(label)
-                        assertEquals(androidx.compose.ui.semantics.Role.Button, node.config[SemanticsProperties.Role])
+                        assertEquals("android.widget.Button", node.createAccessibilityNodeInfo()?.className)
                         assertTrue(node.size.width >= 48 && node.size.height >= 48)
                     }
-                    controller.windowFocusChanged(true)
                     frame("owned receipt window receives keyboard input") {
-                        controller.get().window.decorView.hasWindowFocus() && inputMode.inputMode == InputMode.Keyboard
+                        controller.get().window.decorView.hasWindowFocus() && !requireNotNull(host).isInTouchMode
                     }
                     reveal(newestTurn, requireTouch = true)
-                    assertTrue(requireNotNull(action(newestTurn).config[SemanticsActions.RequestFocus].action).invoke())
+                    assertTrue(action(newestTurn).requestFocus())
                     frame("keyboard focus on the first duplicate receipt") {
-                        action(newestTurn).config[SemanticsProperties.Focused] && visible(action(newestTurn))
+                        action(newestTurn).isFocused && visible(action(newestTurn))
                     }
                     assertReceiptOutline(action(newestTurn), "saved focused", true)
                     val firstFocus = action(newestTurn).id
@@ -1298,15 +1358,15 @@ class FileTransfersPanelLayoutTest {
                     }
                     pressEnter()
                     frame("Enter expands only the focused duplicate and keeps focus") {
-                        action(newestTurn).id == firstFocus && action(newestTurn).config[SemanticsProperties.Focused] &&
-                            action(newestTurn).config[SemanticsProperties.StateDescription] == "Expanded" &&
+                        action(newestTurn).id == firstFocus && action(newestTurn).isFocused &&
+                            action(newestTurn).stateDescription?.toString() == "Expanded" &&
                             nodes().any { hasText(it, "Transfer reference\n${secondReceipt.offer!!.id}") } &&
                             nodes().none { hasText(it, "Transfer reference\n${firstReceipt.offer!!.id}") }
                     }
                     pressEnter()
                     frame("Enter collapses to the same duplicate receipt heading") {
-                        action(newestTurn).id == firstFocus && action(newestTurn).config[SemanticsProperties.Focused] &&
-                            action(newestTurn).config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        action(newestTurn).id == firstFocus && action(newestTurn).isFocused &&
+                            action(newestTurn).stateDescription?.toString() == "Collapsed" &&
                             visible(action(newestTurn)) && nodes().none { hasText(it, "Transfer reference\n${secondReceipt.offer!!.id}") }
                     }
                     val key = android.view.KeyEvent.KEYCODE_TAB
@@ -1314,7 +1374,7 @@ class FileTransfersPanelLayoutTest {
                         controller.get().dispatchKeyEvent(android.view.KeyEvent(direction, key))
                     }
                     frame("Tab moves from the first settled receipt to the next") {
-                        action(nextTurn).config[SemanticsProperties.Focused]
+                        action(nextTurn).isFocused
                     }
                     assertEquals(rows, state.value.entries)
                     assertEquals(beforeDisclosure, actions)
@@ -1351,28 +1411,27 @@ class FileTransfersPanelLayoutTest {
                         }
                         present(rows, titleDisclosure = true)
                         val scrolling = scroll()
-                        val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                        val range = scrolling
                         val headingOffset = range.value() + text("Transfers").positionInRoot.y - scrolling.boundsInRoot.top
                         val commonOffset = Math.round(headingOffset.coerceIn(0f, range.maxValue())).toFloat()
                         val viewport = scrolling.boundsInRoot
                         fun titleTops(label: String): List<Pair<Float, Boolean>> {
                             val container = scroll()
-                            val axis = container.config[SemanticsProperties.VerticalScrollAxisRange]
+                            val axis = container
                             assertEquals(viewport, container.boundsInRoot)
                             assertTrue("Matched scroll offset is available", commonOffset <= axis.maxValue())
                             val delta = commonOffset - axis.value()
-                            if (delta != 0f) assertTrue(requireNotNull(container.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                            if (delta != 0f) assertTrue(container.scrollVertically(delta))
                             frame("matched scroll offset at $scale for $label") {
-                                kotlin.math.abs(scroll().config[SemanticsProperties.VerticalScrollAxisRange].value() - commonOffset) <= .5f
+                                kotlin.math.abs(scroll().value() - commonOffset) <= .5f
                             }
                             val titles = nodes().filter { hasText(it, repeatedName) }.sortedBy { it.positionInRoot.y }
                             assertEquals(2, titles.size)
                             val positions = titles.map { title ->
                                 assertTrue(title.positionInRoot.y.isFinite() && title.size.width > 0 && title.size.height > 0)
-                                val layouts = mutableListOf<TextLayoutResult>()
-                                assertTrue(requireNotNull(title.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                                val layout = layouts.single { it.layoutInput.text.text == repeatedName }
-                                assertEquals(repeatedName.length, layout.getLineEnd(layout.lineCount - 1))
+                                val layout = title.layoutText()
+                                assertTrue(title.paragraphView.getText().lineSequence().contains(repeatedName))
+                                assertEquals(title.paragraphView.getText().length, layout.getLineEnd(layout.lineCount - 1))
                                 assertTrue((0 until layout.lineCount).none(layout::isLineEllipsized))
                                 title.positionInRoot.y to visible(title)
                             }
@@ -1391,18 +1450,18 @@ class FileTransfersPanelLayoutTest {
                         assertTrue("Compact delivery uses less space between laid-out titles", compactPitch > 0f && compactPitch < legacyPitch)
                         val newest = "Transfer bbbbbbbb…"
                         val oldest = "Transfer aaaaaaaa…"
+                        reveal(newest, requireTouch = true)
                         val collapsed = action(newest)
                         assertTrue(hasText(collapsed, repeatedName))
-                        assertEquals(androidx.compose.ui.semantics.Role.Button, collapsed.config[SemanticsProperties.Role])
-                        assertEquals("Show identity details", collapsed.config[SemanticsActions.OnClick].label)
+                        assertEquals("android.widget.Button", collapsed.createAccessibilityNodeInfo()?.className)
+                        assertEquals("Show identity details", collapsed.clickLabel)
                         assertTrue(collapsed.size.height >= 48f * controller.get().resources.displayMetrics.density)
                         reveal(newest, requireTouch = true)
-                        val layouts = mutableListOf<TextLayoutResult>()
-                        assertTrue(requireNotNull(action(newest).config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        val titleLayout = layouts.single { it.layoutInput.text.text == repeatedName }
-                        assertEquals(repeatedName.length, titleLayout.getLineEnd(titleLayout.lineCount - 1))
+                        val titleLayout = action(newest).layoutText()
+                        assertTrue(action(newest).paragraphView.getText().lineSequence().contains(repeatedName))
+                        assertEquals(action(newest).paragraphView.getText().length, titleLayout.getLineEnd(titleLayout.lineCount - 1))
                         assertTrue((0 until titleLayout.lineCount).none(titleLayout::isLineEllipsized))
-                        fun sampleReceiptOutline(stage: String, outlineExpected: Boolean): Pair<androidx.compose.ui.unit.IntSize, androidx.compose.ui.geometry.Offset> {
+                        fun sampleReceiptOutline(stage: String, outlineExpected: Boolean): Pair<Size, PointF> {
                             val row = action(newest)
                             assertTrue("The entire receipt control is in view", visible(row))
                             val density = controller.get().resources.displayMetrics.density
@@ -1418,13 +1477,12 @@ class FileTransfersPanelLayoutTest {
                             captureHistory("restored-delivered-outline-$stage-font${scale.toInt()}")
                             return row.size to relativeTitle
                         }
-                        assertFalse(action(newest).config.contains(SemanticsProperties.Focused) &&
-                            action(newest).config[SemanticsProperties.Focused])
+                        assertFalse(action(newest).isFocusable &&
+                            action(newest).isFocused)
                         val unfocusedGeometry = sampleReceiptOutline("unfocused", false)
-                        controller.windowFocusChanged(true)
-                        assertTrue(requireNotNull(action(newest).config[SemanticsActions.RequestFocus].action).invoke())
+                        assertTrue(action(newest).requestFocus())
                         frame("restored heading takes keyboard focus") {
-                            action(newest).config[SemanticsProperties.Focused] && visible(action(newest))
+                            action(newest).isFocused && visible(action(newest))
                         }
                         assertEquals(unfocusedGeometry, sampleReceiptOutline("focused", true))
                         val focusId = action(newest).id
@@ -1435,8 +1493,8 @@ class FileTransfersPanelLayoutTest {
                         }
                         keyPress(android.view.KeyEvent.KEYCODE_ENTER)
                         frame("expanded restored delivery keeps focus and shows only the chosen identity") {
-                            action(newest).id == focusId && action(newest).config[SemanticsProperties.Focused] &&
-                                action(newest).config[SemanticsActions.OnClick].label == "Hide identity details" &&
+                            action(newest).id == focusId && action(newest).isFocused &&
+                                action(newest).clickLabel == "Hide identity details" &&
                                 visible(action(newest)) && nodes().any { hasText(it, "Transfer reference\n${restoredSecond.offer!!.id}") } &&
                                 nodes().any { hasText(it, olderIdentity) } &&
                                 nodes().none { hasText(it, "Transfer reference\n${restoredFirst.offer!!.id}") }
@@ -1447,14 +1505,14 @@ class FileTransfersPanelLayoutTest {
                         captureHistory("restored-delivered-expanded-font${scale.toInt()}")
                         keyPress(android.view.KeyEvent.KEYCODE_ENTER)
                         frame("collapsed delivered receipt keeps the same visible keyboard stop") {
-                            action(newest).id == focusId && action(newest).config[SemanticsProperties.Focused] &&
-                                action(newest).config[SemanticsProperties.StateDescription] == "Collapsed" && visible(action(newest)) &&
+                            action(newest).id == focusId && action(newest).isFocused &&
+                                action(newest).stateDescription?.toString() == "Collapsed" && visible(action(newest)) &&
                                 nodes().none { hasText(it, olderIdentity) }
                         }
                         assertEquals(unfocusedGeometry, sampleReceiptOutline("collapsed", true))
                         captureHistory("restored-delivered-collapsed-font${scale.toInt()}")
                         keyPress(android.view.KeyEvent.KEYCODE_TAB)
-                        frame("Tab reaches the other restored delivery") { action(oldest).config[SemanticsProperties.Focused] }
+                        frame("Tab reaches the other restored delivery") { action(oldest).isFocused }
                         assertEquals(rows, state.value.entries)
                     }
                     for (exception in listOf(
@@ -1470,7 +1528,7 @@ class FileTransfersPanelLayoutTest {
                         frame("non-quiet delivered row keeps the separate details and actions") {
                             nodes().any { hasText(it, "Identity details") }
                         }
-                        assertTrue(nodes().none { hasText(it, repeatedName) && it.config.contains(SemanticsActions.OnClick) })
+                        assertTrue(nodes().none { hasText(it, repeatedName) && it.isClickable })
                         if (exception.sessionCleanupPending) assertFullText("Finish session cleanup")
                         if (exception.timing != null) assertFullText("Receipt details")
                         exception.error?.let { assertFullText(it) }
@@ -1504,7 +1562,7 @@ class FileTransfersPanelLayoutTest {
                 receiptDirectoryAvailable.value = true
                 frame("successful directory restores the exact receipt name") { nodes().any { hasText(it, terminalNamed) } }
                 assertEquals(terminalIdentityId, action(savedTitle).id)
-                assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
+                assertTrue(action(savedTitle).isFocused)
                 // Matching only one half of the identity, ambiguous matches and placeholder/raw labels are not names.
                 val sameDeviceOtherAccount = recipient.copy(accountId = latestPeer.accountId)
                 val labelCases = listOf(
@@ -1526,7 +1584,7 @@ class FileTransfersPanelLayoutTest {
                     }
                     assertFalse(nodes().any { hasText(it, terminalNamed) })
                     assertEquals(terminalIdentityId, action(savedTitle).id)
-                    assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
+                    assertTrue(action(savedTitle).isFocused)
                     assertTrue(nodes().any { hasText(it, olderIdentity) })
                 }
                 recipientLabels.value = emptyList()
@@ -1539,16 +1597,16 @@ class FileTransfersPanelLayoutTest {
                     assertFullText("Saved earlier · Current file not rechecked")
                     assertFullText(olderIdentity)
                     assertEquals(terminalIdentityId, action(savedTitle).id)
-                    assertTrue(action(savedTitle).config[SemanticsProperties.Focused])
+                    assertTrue(action(savedTitle).isFocused)
                     val receiptWarning = "Already received and verified earlier. Acknowledging this receipt does not write the document again; its current contents have not been rechecked."
                     assertFullText(receiptWarning)
                     click(savedTitle)
                     frame("terminal details collapse without losing focus") {
                         nodes().none { hasText(it, olderIdentity) || hasText(it, receiptWarning) } &&
-                            action(savedTitle).config[SemanticsProperties.Focused] && visible(action(savedTitle))
+                            action(savedTitle).isFocused && visible(action(savedTitle))
                     }
                     assertEquals(terminalIdentityId, action(savedTitle).id)
-                    assertEquals("Collapsed", action(savedTitle).config[SemanticsProperties.StateDescription])
+                    assertEquals("Collapsed", action(savedTitle).stateDescription?.toString())
                     if (scale == 2f) {
                         reveal(savedTitle, requireTouch = true)
                         captureHistory("terminal-summary-font2")
@@ -1612,12 +1670,12 @@ class FileTransfersPanelLayoutTest {
                 frame("restored pending identity expanded") { nodes().any { hasText(it, latestIdentity) } }
                 val priorityIdentityId = action("Hide identity").id
                 reveal("Hide identity", requireTouch = true)
-                assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide identity").isFocused)
                 fun observePriorityFocus(stage: String) {
                     val node = action("Hide identity")
                     println("History priority focus $stage viewport=${width}x$height id=${node.id} " +
                         "position=${node.positionInRoot} size=${node.size} bounds=${node.boundsInRoot} " +
-                        "touch=${node.touchBoundsInRoot} scroll=${scroll().config[SemanticsProperties.VerticalScrollAxisRange].value()} " +
+                        "touch=${node.touchBoundsInRoot} scroll=${scroll().value()} " +
                         "viewportBounds=${scroll().boundsInRoot} visible=${visible(node)}")
                 }
                 observePriorityFocus("before completion")
@@ -1631,7 +1689,7 @@ class FileTransfersPanelLayoutTest {
                 observePriorityFocus("after completion before reveal")
                 assertPriorityOrder(receiptName, pendingName)
                 assertEquals(priorityIdentityId, action("Hide identity").id)
-                assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide identity").isFocused)
                 assertTrue("Completed row keeps its focused disclosure visible after moving groups", visible(action("Hide identity")))
                 val movedTouch = action("Hide identity").touchBoundsInRoot
                 val movedViewport = scroll().boundsInRoot
@@ -1647,12 +1705,12 @@ class FileTransfersPanelLayoutTest {
                 assertFullText(latestIdentity)
                 reveal("Hide identity", requireTouch = true)
                 assertEquals(priorityIdentityId, action("Hide identity").id)
-                assertTrue(action("Hide identity").config[SemanticsProperties.Focused])
+                assertTrue(action("Hide identity").isFocused)
                 click("Hide identity")
                 frame("moved disclosure collapses its own identity only") { nodes().none { hasText(it, latestIdentity) } }
                 val movedToggle = nodes().single { it.id == priorityIdentityId }
                 assertTrue(hasText(movedToggle, "Identity details"))
-                assertTrue(movedToggle.config[SemanticsProperties.Focused])
+                assertTrue(movedToggle.isFocused)
                 assertEquals(priorityActions + "resume:${restoredPending.id}", actions)
 
                 // Both groups retain their previous reverse insertion order, including terminal warnings/debt.
@@ -1711,8 +1769,8 @@ class FileTransfersPanelLayoutTest {
                     val rowTitleId = text(currentName).id
                     reveal("Identity details", requireTouch = true)
                     val identityId = action("Identity details").id
-                    assertTrue(requireNotNull(action("Identity details").config[SemanticsActions.RequestFocus].action).invoke())
-                    frame("current transfer identity focused") { action("Identity details").config[SemanticsProperties.Focused] }
+                    assertTrue(action("Identity details").requestFocus())
+                    frame("current transfer identity focused") { action("Identity details").isFocused }
                     state.value = state.value.copy(entries = listOf(firstWork, oldReceipt, ended),
                         canStartTransfer = true, startBlock = null)
                     frame("observed decline remains before old unfinished work") {
@@ -1722,7 +1780,7 @@ class FileTransfersPanelLayoutTest {
                     assertPriorityOrder(currentName, pendingName, "Older completed copy.txt")
                     assertEquals(rowTitleId, text(currentName).id)
                     assertEquals(identityId, action("Identity details").id)
-                    assertTrue(action("Identity details").config[SemanticsProperties.Focused])
+                    assertTrue(action("Identity details").isFocused)
                     assertEquals(listOf(firstWork, oldReceipt, ended), state.value.entries)
                     assertFullText(currentName)
                     assertFullText("Declined by the recipient")
@@ -1730,7 +1788,7 @@ class FileTransfersPanelLayoutTest {
                     // The old recovery control still belongs to the old transfer.
                     reveal("Resume", requireTouch = true)
                     assertFullText(pendingName)
-                    assertEquals(1, nodes().count { hasText(it, "Resume") && it.config.contains(SemanticsActions.OnClick) })
+                    assertEquals(1, nodes().count { hasText(it, "Resume") && it.isClickable })
                     assertEquals(priorityActions + "resume:${restoredPending.id}", actions)
 
                     val changedRecipient = ended.copy(recipient = recipient.copy(deviceId = "9".repeat(64)))
@@ -1785,27 +1843,27 @@ class FileTransfersPanelLayoutTest {
                     nodes().any { hasText(it, lastConfirmed) } && nodes().any { hasText(it, "Resume") }
                 }
                 frame("restored actionable history gets one compact default") {
-                    action("Recipient").config[SemanticsProperties.StateDescription] == if (width == 360) "Collapsed" else "Expanded"
+                    action("Recipient").stateDescription?.toString() == if (width == 360) "Collapsed" else "Expanded"
                 }
                 assertFullText(lastConfirmed)
                 assertFalse(nodes().any { hasText(it, resumeHelp) })
                 reveal("Resume", requireTouch = true)
-                assertFalse(action("Resume").config.contains(SemanticsProperties.Disabled))
+                assertTrue(action("Resume").isEnabled)
                 captureHistory("checkpoint-paused")
                 if (width == 360) {
                     assertFalse(nodes().any { hasText(it, "Choose files") })
                     assertFullText("1 recipient")
                     click("Send a file")
                     frame("explicit new send expands without choosing a file") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
-                            action("Recipient").config[SemanticsProperties.Focused] &&
-                            !action("Choose files").config.contains(SemanticsProperties.Disabled)
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
+                            action("Recipient").isFocused &&
+                            action("Choose files").isEnabled
                     }
                     assertEquals(checkpointActions, actions)
                 }
                 click("Recipient")
                 frame("idle disclosure uses a singular recipient count") {
-                    action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                    action("Recipient").stateDescription?.toString() == "Collapsed" &&
                         nodes().any { hasText(it, "1 recipient") }
                 }
                 assertFullText("1 recipient")
@@ -1817,8 +1875,8 @@ class FileTransfersPanelLayoutTest {
                 assertEquals(checkpointActions + "resume:${pausedCheckpoint.id}", actions)
                 // Automatic compact collapse must not discard a currently focused composer control.
                 reveal("Choose files", requireTouch = true)
-                assertTrue(requireNotNull(action("Choose files").config[SemanticsActions.RequestFocus].action).invoke())
-                frame("composer owns focus before the active transition") { action("Choose files").config[SemanticsProperties.Focused] }
+                assertTrue(action("Choose files").requestFocus())
+                frame("composer owns focus before the active transition") { action("Choose files").isFocused }
                 val awaitingCheckpoint = pausedCheckpoint.copy(phase = TransferPhase.AwaitingAcceptance, transferredBytes = 0)
                 state.value = state.value.copy(entries = listOf(awaitingCheckpoint), canStartTransfer = false,
                     startBlock = TransferStartBlock.ActiveTransfer)
@@ -1827,11 +1885,11 @@ class FileTransfersPanelLayoutTest {
                         !nodes().any { hasText(it, resumeHelp) || hasText(it, lastConfirmed) }
                 }
                 frame("recipient presentation follows the actual width") {
-                    action("Recipient").config[SemanticsProperties.StateDescription] == if (width == 360) "Collapsed" else "Expanded"
+                    action("Recipient").stateDescription?.toString() == if (width == 360) "Collapsed" else "Expanded"
                 }
                 val disclosureId = action("Recipient").id
                 if (width == 360) {
-                    assertTrue(action("Recipient").config[SemanticsProperties.Focused])
+                    assertTrue(action("Recipient").isFocused)
                     assertFalse(nodes().any { hasText(it, "Choose files") })
                     val summary = "To QA desktop · QA account"
                     val fallback = "To device ${recipient.deviceId.take(12)} · Account ${recipient.accountId.take(12)}"
@@ -1842,7 +1900,7 @@ class FileTransfersPanelLayoutTest {
                     recipientLabels.value = listOf(unrelated) + knownLabels
                     frame("collapsed recipient matches the exact active target") { nodes().any { hasText(it, summary) } }
                     assertEquals(disclosureId, action("Recipient").id)
-                    assertTrue(action("Recipient").config[SemanticsProperties.Focused])
+                    assertTrue(action("Recipient").isFocused)
                     for (labels in listOf(
                         listOf(unrelated),
                         listOf(TransferRecipientLabel(recipient, recipient.accountId, "   ")),
@@ -1854,8 +1912,8 @@ class FileTransfersPanelLayoutTest {
                         }
                         assertFullText(fallback)
                         assertEquals(disclosureId, action("Recipient").id)
-                        assertTrue(action("Recipient").config[SemanticsProperties.Focused])
-                        assertEquals("Collapsed", action("Recipient").config[SemanticsProperties.StateDescription])
+                        assertTrue(action("Recipient").isFocused)
+                        assertEquals("Collapsed", action("Recipient").stateDescription?.toString())
                     }
                     recipientLabels.value = knownLabels
                     frame("restored current labels keep the user's collapsed state") { nodes().any { hasText(it, summary) } }
@@ -1863,78 +1921,78 @@ class FileTransfersPanelLayoutTest {
                     click("Recipient")
                 }
                 frame("user can review the inactive recipient chooser") {
-                    action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
-                        action("Choose files").config.contains(SemanticsProperties.Disabled)
+                    action("Recipient").stateDescription?.toString() == "Expanded" &&
+                        action("Choose files").isEnabled.not()
                 }
                 reveal("Recipient", requireTouch = true)
-                assertTrue(requireNotNull(action("Recipient").config[SemanticsActions.RequestFocus].action).invoke())
-                frame("recipient disclosure owns focus") { action("Recipient").config[SemanticsProperties.Focused] }
+                assertTrue(action("Recipient").requestFocus())
+                frame("recipient disclosure owns focus") { action("Recipient").isFocused }
                 val activeError = "The recipient list could not refresh. The current transfer is unchanged."
                 state.value = state.value.copy(error = activeError, entries = listOf(awaitingCheckpoint.copy(
                     phase = TransferPhase.Sending, transferredBytes = 256L * 1024)))
                 frame("checkpoint and error updates preserve the explicit expansion") {
-                    action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
+                    action("Recipient").stateDescription?.toString() == "Expanded" &&
                         nodes().any { hasText(it, activeError) }
                 }
                 assertEquals(disclosureId, action("Recipient").id)
-                assertTrue(action("Recipient").config[SemanticsProperties.Focused])
+                assertTrue(action("Recipient").isFocused)
                 assertFullText(activeError)
-                assertTrue(action("Choose files").config.contains(SemanticsProperties.Disabled))
+                assertTrue(action("Choose files").isEnabled.not())
                 if (width == 360) captureHistory("recipient-expanded-error")
                 reveal("Cancel", requireTouch = true)
-                assertTrue(requireNotNull(action("Cancel").config[SemanticsActions.RequestFocus].action).invoke())
-                frame("active Cancel owns focus") { action("Cancel").config[SemanticsProperties.Focused] }
+                assertTrue(action("Cancel").requestFocus())
+                frame("active Cancel owns focus") { action("Cancel").isFocused }
                 val activeCancelId = action("Cancel").id
                 val confirmed512 = "Last confirmed: ${formatTransferBytes(512L * 1024)} / ${formatTransferBytes(checkpointOffer.size)} · 25%"
                 state.value = state.value.copy(entries = listOf(awaitingCheckpoint.copy(
                     phase = TransferPhase.Sending, transferredBytes = 512L * 1024)))
                 frame("another checkpoint updates the same active card") { nodes().any { hasText(it, confirmed512) } }
                 assertEquals(activeCancelId, action("Cancel").id)
-                assertTrue(action("Cancel").config[SemanticsProperties.Focused])
-                assertEquals("Expanded", action("Recipient").config[SemanticsProperties.StateDescription])
+                assertTrue(action("Cancel").isFocused)
+                assertEquals("Expanded", action("Recipient").stateDescription?.toString())
                 state.value = state.value.copy(startBlock = TransferStartBlock.SessionClosing,
                     entries = listOf(awaitingCheckpoint.copy(phase = TransferPhase.Completed,
                         transferredBytes = checkpointOffer.size)))
                 frame("completion preserves explicit recipient expansion while cleanup blocks admission") {
                     nodes().any { hasText(it, "Delivered and verified") } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
-                        action("Choose files").config.contains(SemanticsProperties.Disabled)
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
+                        action("Choose files").isEnabled.not()
                 }
                 state.value = state.value.copy(error = null, startBlock = TransferStartBlock.SessionClosing,
                     entries = listOf(pausedCheckpoint.copy(transferredBytes = 512L * 1024,
                         phase = TransferPhase.Interrupted, sessionCleanupPending = true)))
                 frame("cleanup guidance remains available without collapse") {
                     nodes().any { hasText(it, "Finish session cleanup") } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded"
+                        action("Recipient").stateDescription?.toString() == "Expanded"
                 }
                 reveal("Finish session cleanup", requireTouch = true)
-                assertFalse(action("Finish session cleanup").config.contains(SemanticsProperties.Disabled))
+                assertTrue(action("Finish session cleanup").isEnabled)
                 state.value = state.value.copy(entries = listOf(pausedCheckpoint.copy(transferredBytes = 512L * 1024)),
                     canStartTransfer = true, startBlock = null)
-                frame("idle admission restores the full chooser") { !action("Choose files").config.contains(SemanticsProperties.Disabled) }
+                frame("idle admission restores the full chooser") { action("Choose files").isEnabled }
                 click("Resume")
                 reveal("Refresh devices", requireTouch = true)
-                assertTrue(requireNotNull(action("Refresh devices").config[SemanticsActions.RequestFocus].action).invoke())
-                frame("persistent Refresh owns focus before collapse") { action("Refresh devices").config[SemanticsProperties.Focused] }
+                assertTrue(action("Refresh devices").requestFocus())
+                frame("persistent Refresh owns focus before collapse") { action("Refresh devices").isFocused }
                 val refreshId = action("Refresh devices").id
                 state.value = state.value.copy(entries = listOf(awaitingCheckpoint), canStartTransfer = false,
                     startBlock = TransferStartBlock.ActiveTransfer)
                 frame("the next active attempt gets its own compact default") {
                     nodes().any { hasText(it, noConfirmed) } && nodes().any { hasText(it, "Cancel") } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == if (width == 360) "Collapsed" else "Expanded"
+                        action("Recipient").stateDescription?.toString() == if (width == 360) "Collapsed" else "Expanded"
                 }
                 assertEquals(refreshId, action("Refresh devices").id)
-                assertTrue("Collapse must not steal focus from surviving Refresh", action("Refresh devices").config[SemanticsProperties.Focused])
+                assertTrue("Collapse must not steal focus from surviving Refresh", action("Refresh devices").isFocused)
                 if (width == 360) {
                     fun renderedScale(): Float? {
-                        val layouts = mutableListOf<TextLayoutResult>()
-                        val read = text(noConfirmed).config[SemanticsActions.GetTextLayoutResult].action
-                        return if (read?.invoke(layouts) == true) layouts.singleOrNull()?.layoutInput?.density?.fontScale else null
+                        val label = text(noConfirmed).paragraphView
+                        if (label.currentParagraph == null) return null
+                        return ReflectionHelpers.getField<smallthingz.ui.unit.Density>(label, "density").fontScale
                     }
                     textScale.value = 2f
                     frame("doubled text retains the collapsed choice") {
                         renderedScale() == 2f &&
-                            action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                            action("Recipient").stateDescription?.toString() == "Collapsed" &&
                             !nodes().any { hasText(it, "Choose files") }
                     }
                     assertFullText(noConfirmed)
@@ -1944,8 +2002,8 @@ class FileTransfersPanelLayoutTest {
                     captureHistory("recipient-collapsed-font2")
                     click("Recipient")
                     frame("expanded chooser at doubled text") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
-                            action("Choose files").config.contains(SemanticsProperties.Disabled)
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
+                            action("Choose files").isEnabled.not()
                     }
                     assertFullText("QA desktop")
                     assertFullText("QA account")
@@ -1954,7 +2012,7 @@ class FileTransfersPanelLayoutTest {
                     captureHistory("recipient-expanded-font2")
                     textScale.value = 1f
                     frame("restoring text size preserves explicit expansion") {
-                        renderedScale() == 1f && action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded"
+                        renderedScale() == 1f && action("Recipient").stateDescription?.toString() == "Expanded"
                     }
                     click("Recipient")
                 }
@@ -1967,7 +2025,7 @@ class FileTransfersPanelLayoutTest {
                 click("Cancel")
                 assertEquals(checkpointActions + List(2) { "resume:${pausedCheckpoint.id}" } + "cancel:${pausedCheckpoint.id}", actions)
                 assertEquals(cancelId, action("Cancel").id)
-                assertTrue(action("Cancel").config[SemanticsProperties.Focused])
+                assertTrue(action("Cancel").isFocused)
                 state.value = state.value.copy(entries = listOf(awaitingCheckpoint.copy(phase = TransferPhase.Cancelled)),
                     canStartTransfer = true, startBlock = null)
                 frame("cancelled unapproved attempt retains honest unknown progress") {
@@ -1998,14 +2056,14 @@ class FileTransfersPanelLayoutTest {
                     val cleanupMessage = "A transfer connection still needs to close. Review its status in Transfers."
                     state.value = state.value.copy(canStartTransfer = false, startBlock = TransferStartBlock.SessionClosing)
                     frame("terminal collapsed choice retains admission guidance") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        action("Recipient").stateDescription?.toString() == "Collapsed" &&
                             nodes().any { hasText(it, cleanupMessage) } &&
                             nodes().none { hasText(it, "Choose files") || hasText(it, "Send a file") }
                     }
                     assertFullText(cleanupMessage)
                     state.value = state.value.copy(canStartTransfer = true, startBlock = null)
                     frame("settled receipt offers an explicit next-file entry point") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        action("Recipient").stateDescription?.toString() == "Collapsed" &&
                             nodes().any { hasText(it, "Send a file") }
                     }
                     val currentLabels = recipientLabels.value
@@ -2016,24 +2074,24 @@ class FileTransfersPanelLayoutTest {
                     recipientLabels.value = currentLabels + TransferRecipientLabel(
                         TransferRecipient("8".repeat(64), "9".repeat(64)), "Another account", "Another desktop")
                     frame("new current choices preserve the terminal disclosure state") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        action("Recipient").stateDescription?.toString() == "Collapsed" &&
                             nodes().any { hasText(it, "Send a file") }
                     }
                     reveal("Send a file", requireTouch = true)
                     click("Send a file")
                     frame("next-file action reveals choices without choosing an arbitrary recipient") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
                             nodes().count { hasText(it, "Choose files") } == 2 &&
-                            action("Recipient").config[SemanticsProperties.Focused]
+                            action("Recipient").isFocused
                     }
                     assertEquals(unchangedActions, actions)
                     click("Recipient")
                     frame("recipient choices can be collapsed again") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed"
+                        action("Recipient").stateDescription?.toString() == "Collapsed"
                     }
                     state.value = state.value.copy(owner = owner.copy(accountGeneration = owner.accountGeneration + 1))
                     frame("replacement owner starts with visible current recipient choices") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
                             nodes().count { hasText(it, "Choose files") } == 2
                     }
                     assertEquals(unchangedActions, actions)
@@ -2041,12 +2099,12 @@ class FileTransfersPanelLayoutTest {
                     // Loading, blocked admission and errors must not consume its default.
                     fun focusedDisclosure(id: Int): Boolean {
                         val node = nodes().singleOrNull { it.id == id && hasText(it, "Recipient") &&
-                            it.config.contains(SemanticsActions.OnClick) } ?: return false
+                            it.isClickable } ?: return false
                         val touch = node.touchBoundsInRoot
                         val viewport = scroll().boundsInRoot
                         val minimum = 48f * controller.get().resources.displayMetrics.density
-                        return !node.config.contains(SemanticsProperties.Disabled) &&
-                            node.config.contains(SemanticsProperties.Focused) && node.config[SemanticsProperties.Focused] &&
+                        return node.isEnabled &&
+                            node.isFocusable && node.isFocused &&
                             visible(node) && touch.width >= minimum && touch.height >= minimum &&
                             touch.left >= viewport.left && touch.top >= viewport.top &&
                             touch.right <= viewport.right && touch.bottom <= viewport.bottom
@@ -2057,8 +2115,8 @@ class FileTransfersPanelLayoutTest {
                         // disclosure stays enabled and focusing it does not toggle it.
                         reveal("Recipient", requireTouch = true)
                         val disclosure = action("Recipient")
-                        assertFalse(disclosure.config.contains(SemanticsProperties.Disabled))
-                        assertTrue(requireNotNull(disclosure.config[SemanticsActions.RequestFocus].action).invoke())
+                        assertTrue(disclosure.isEnabled)
+                        assertTrue(disclosure.requestFocus())
                         frame("same visible Recipient owns focus before owner replacement") { focusedDisclosure(disclosure.id) }
                         state.value = TransferSnapshot(requireNotNull(state.value.owner).copy(
                             accountGeneration = requireNotNull(state.value.owner).accountGeneration + 1), entries, error, false, canStart, block)
@@ -2068,31 +2126,31 @@ class FileTransfersPanelLayoutTest {
                     recipientsLoading.value = true
                     val loadingDisclosure = freshHistory(emptyList())
                     frame("loading new owner starts expanded with the same visible focused disclosure") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" && focusedDisclosure(loadingDisclosure)
+                        action("Recipient").stateDescription?.toString() == "Expanded" && focusedDisclosure(loadingDisclosure)
                     }
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint))
                     frame("loading history keeps chooser visible") { nodes().any { hasText(it, checkpointOffer.fileName) } &&
                         nodes().any { hasText(it, "Ready to resume") } && nodes().any { hasText(it, lastConfirmed) } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     recipientsLoading.value = false
                     // Workspace local recipient/picker errors are separate from snapshot.error.
                     restoredComposerReady.value = false
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint.copy(offer = checkpointOffer.copy(fileName = "History after a recipient refresh error.txt"))))
                     frame("Workspace local error or picker keeps the chooser expanded") { nodes().any { hasText(it, "History after a recipient refresh error.txt") } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     assertNull(state.value.error)
                     restoredComposerReady.value = true
                     state.value = state.value.copy(error = "Transfer history could not refresh")
                     frame("snapshot error also keeps the chooser expanded") { nodes().any { hasText(it, "Transfer history could not refresh") } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     state.value = state.value.copy(error = null, canStartTransfer = false, startBlock = TransferStartBlock.DocumentClosing)
                     val documentClosing = "Waiting for a document operation to finish closing before a new file can be chosen."
                     frame("document closure retains the disabled chooser and guidance") { nodes().any { hasText(it, documentClosing) } &&
-                        action("Choose files").config.contains(SemanticsProperties.Disabled) &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Choose files").isEnabled.not() &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     state.value = state.value.copy(canStartTransfer = true, startBlock = null)
                     frame("only the settled restored result applies the compact default") {
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        action("Recipient").stateDescription?.toString() == "Collapsed" &&
                             focusedDisclosure(loadingDisclosure) && nodes().any { hasText(it, "Send a file") }
                     }
                     click("Send a file")
@@ -2100,36 +2158,36 @@ class FileTransfersPanelLayoutTest {
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint.copy(transferredBytes = 256L * 1024)))
                     textScale.value = 2f
                     frame("late history and font changes retain manual expansion") { action("Recipient").id == manualDisclosure &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
-                        action("Recipient").config[SemanticsProperties.Focused] }
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
+                        action("Recipient").isFocused }
                     assertFullText("Choose files")
                     textScale.value = 1f
                     freshHistory(emptyList())
                     frame("new owner clears previous manual choice") { nodes().none { hasText(it, checkpointOffer.fileName) } &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     reveal("Choose files", requireTouch = true)
-                    assertTrue(requireNotNull(action("Choose files").config[SemanticsActions.RequestFocus].action).invoke())
-                    frame("chooser focus precedes late restored history") { action("Choose files").config[SemanticsProperties.Focused] }
+                    assertTrue(action("Choose files").requestFocus())
+                    frame("chooser focus precedes late restored history") { action("Choose files").isFocused }
                     val focusedChooser = action("Choose files").id
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint))
                     frame("late history does not hide a focused chooser") { nodes().any { hasText(it, checkpointOffer.fileName) } &&
                         nodes().any { hasText(it, "Ready to resume") } && nodes().any { hasText(it, lastConfirmed) } &&
-                        action("Choose files").id == focusedChooser && action("Choose files").config[SemanticsProperties.Focused] &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        action("Choose files").id == focusedChooser && action("Choose files").isFocused &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     explicitRecipientSelection.value = true
                     val routeHistoryName = "History beside the explicit device send route.txt"
                     freshHistory(listOf(pausedCheckpoint.copy(offer = checkpointOffer.copy(fileName = routeHistoryName))))
-                    frame("explicit Devices send route is actually composed and remains expanded") {
+                    frame("explicit Devices send route is mounted and remains expanded") {
                         nodes().any { hasText(it, routeHistoryName) } &&
-                        ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
+                        !dirty && !requireNotNull(host).isLayoutRequested &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" &&
                         nodes().any { hasText(it, "Choose files") } }
                     explicitRecipientSelection.value = false
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint.copy(transferredBytes = 256L * 1024)))
                     frame("clearing the explicit route does not belatedly collapse it") {
                         nodes().none { hasText(it, routeHistoryName) } &&
-                        ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle &&
-                        action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
+                        !dirty && !requireNotNull(host).isLayoutRequested &&
+                        action("Recipient").stateDescription?.toString() == "Expanded" }
                     assertEquals(unchangedActions, actions)
                 }
                 inspectPausedReferences()
@@ -2142,7 +2200,7 @@ class FileTransfersPanelLayoutTest {
                         nodes().none { hasText(it, "Transfer ${firstOffer.id}") || hasText(it, "Transfer 12345678…") }
                 }
                 val beforeIncomingDisclosure = actions.toList()
-                assertFalse(action("Identity details").config.contains(SemanticsProperties.ContentDescription))
+                assertTrue(action("Identity details").contentDescription.isNullOrEmpty())
                 click("Identity details")
                 frame("incoming disclosure uses protocol offer not local session ID") {
                     nodes().any { hasText(it, "Transfer reference\n${firstOffer.id}") }
@@ -2157,7 +2215,7 @@ class FileTransfersPanelLayoutTest {
                 explicitRecipientSelection.value = true
                 frame("explicit recipient choice is available") {
                     nodes().any { hasText(it, "Choose files") } &&
-                        !action("Choose files").config.contains(SemanticsProperties.Disabled)
+                        action("Choose files").isEnabled
                 }
                 click("Choose files")
                 assertEquals(beforeRecipientSelection + "select", actions)
@@ -2167,18 +2225,10 @@ class FileTransfersPanelLayoutTest {
                 throw failure
             } finally {
                 var cleanupFailure: Throwable? = null
-                for (cleanup in listOf<() -> Unit>({ controller.close() }, { host?.disposeComposition() },
-                    {
-                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                        val recomposer = ownedRecomposer
-                        do {
-                            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                            if (recomposer == null || recomposer.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown) break
-                            Thread.sleep(2)
-                        } while (System.nanoTime() < deadline)
-                        assertTrue("Owned panel composition must close", recomposer == null ||
-                            recomposer.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown)
-                    },
+                for (cleanup in listOf<() -> Unit>({ panel.close() }, { ui.close() }, { controller.close() },
+                    { assertFalse("Owned panel must detach", panel.view.isAttachedToWindow) },
+                    { org.robolectric.RuntimeEnvironment.setFontScale(originalScale) },
+                    { instrumentation.setInTouchMode(previousTouch) },
                     { ShadowChoreographer.setFrameDelay(delay) }, { ShadowChoreographer.setPaused(paused) })) {
                     try { cleanup() } catch (failure: Throwable) {
                         val previous = cleanupFailure

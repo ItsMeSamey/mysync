@@ -1,297 +1,518 @@
 package com.smallthingz.centeral
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.referentialEqualityPolicy
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
+import android.os.Bundle
+import android.view.View
+import androidx.core.view.doOnAttach
+import androidx.lifecycle.ViewModelProvider
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONObject
+import java.util.UUID
 
-/** UI only: mutations are admitted and executed by the dashboard's account owner. */
-@Composable
-internal fun GroupPermissionsDialog(
-    snapshot: JSONObject,
-    groupId: String,
-    accountId: String,
-    accountGeneration: Long,
-    revision: Long,
-    operationRunning: Boolean,
-    mutationError: String?,
-    onApply: (GroupPermissionCommand) -> Boolean,
-    onRefresh: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val controller = remember(accountId, accountGeneration, groupId) {
-        GroupPermissionReviewController(accountId, accountGeneration)
+/** Mutations are admitted and executed by the dashboard's account owner. */
+internal class GroupPermissionsDialog(
+    private val ui: CenteralNativeUi,
+    savedState: Bundle? = null,
+) : AutoCloseable {
+    private data class Binding(
+        val snapshot: JSONObject,
+        val groupId: String,
+        val accountId: String,
+        val accountGeneration: Long,
+        val revision: Long,
+        val operationRunning: Boolean,
+        val mutationError: String?,
+        val onApply: (GroupPermissionCommand) -> Boolean,
+        val onRefresh: () -> Unit,
+        val onDismiss: () -> Unit,
+    ) {
+        val identity get() = Triple(accountId, accountGeneration, groupId)
     }
-    var review by remember(controller) { mutableStateOf<PermissionReviewState?>(null, referentialEqualityPolicy()) }
-    DisposableEffect(controller) { onDispose { controller.invalidate() } }
-    LaunchedEffect(controller, revision, operationRunning, review?.submittedAtRevision) {
-        controller.observe(accountId, accountGeneration, revision, operationRunning, mutationError)
-        review = controller.snapshot()
+
+    private var binding: Binding? = null
+    private var controller: GroupPermissionReviewController? = null
+    private var modal: NativeLocalModal? = null
+    private var reviewModal: NativeLocalModal? = null
+    private var waitingForReviewAnchor: View? = null
+    private val expandedIdentities = mutableSetOf<Pair<String, String>>()
+    private val retained get() = ViewModelProvider(ui.activity)[NativeLocalGroupSavedState::class.java]
+    private var pendingState = savedState
+    private var restoredReviewError: String? = null
+    private var restoredUncertain = false
+    private var restoreNotice: String? = null
+    private var refreshAtRevision: Long? = null
+
+    fun bind(
+        snapshot: JSONObject,
+        groupId: String,
+        accountId: String,
+        accountGeneration: Long,
+        revision: Long,
+        operationRunning: Boolean,
+        mutationError: String?,
+        onApply: (GroupPermissionCommand) -> Boolean,
+        onRefresh: () -> Unit,
+        onDismiss: () -> Unit,
+    ) {
+        val next = Binding(snapshot, groupId, accountId, accountGeneration, revision, operationRunning,
+            mutationError, onApply, onRefresh, onDismiss)
+        if (binding?.identity != next.identity) {
+            close()
+            controller = restoredController(next) ?: GroupPermissionReviewController(accountId, accountGeneration)
+        }
+        binding = next
+        render()
     }
-    val group = snapshot.permissionGroup(groupId)
-    val people = snapshot.permissionPeople()
-    val resources = snapshot.permissionResources()
-    val canManage = group?.isAdmin(accountId) == true && !operationRunning
-    fun open(change: PermissionChange) {
-        if (group != null && canManage && controller.open(group, change)) review = controller.snapshot()
-    }
-    val submitting = review?.submittedAtRevision != null
-    AlertDialog(
-        onDismissRequest = { if (!submitting) onDismiss() },
-        title = { Text(group?.name?.takeIf { it.isNotBlank() } ?: "Group access") },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (group == null) {
-                    Text("This group is unavailable or its membership cannot be verified. Refresh to load its current access.")
-                } else {
-                    Text("Roles apply to every resource shared with this group.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (!group.isAdmin(accountId)) Text("Only group admins can change this access.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    PermissionIdentity("Group ID", group.id)
-                    Text("People", style = MaterialTheme.typography.titleMedium)
-                    group.members.forEach { member ->
-                        key(member.publicKey) {
-                            val isSelf = member.publicKey.equals(accountId, ignoreCase = true)
-                            val name = if (isSelf) "You" else people.singleOrNull { it.publicKey == member.publicKey }?.name
-                                ?: "Account ${member.publicKey.take(8)}"
-                            PermissionEntry(name, member.role.label) {
-                                PermissionIdentity("Account ID", member.publicKey)
-                                Text(member.role.description, style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (!isSelf && group.isAdmin(accountId)) {
-                                    TextButton(enabled = canManage, onClick = { open(PermissionChange.SetRole(member.publicKey, member.role)) },
-                                        modifier = Modifier.semantics { contentDescription = "Change access for $name" }) { Text("Change access") }
-                                    TextButton(enabled = canManage, onClick = { open(PermissionChange.RemovePerson(member.publicKey)) },
-                                        modifier = Modifier.semantics { contentDescription = "Remove $name from this group" }) { Text("Remove from group") }
-                                }
-                            }
+
+    private fun render() {
+        val current = binding ?: return
+        val owner = controller ?: return
+        val (snapshot, groupId, accountId, accountGeneration, revision, operationRunning, mutationError) = current
+        owner.observe(accountId, accountGeneration, revision, operationRunning, mutationError)
+        if (!operationRunning && refreshAtRevision?.let { revision > it } == true) {
+            refreshAtRevision = null
+            restoreNotice = null
+        }
+        val review = owner.snapshot()
+        val submitting = review?.submittedAtRevision != null
+        val group = snapshot.permissionGroup(groupId)
+        val people = snapshot.permissionPeople()
+        val resources = snapshot.permissionResources()
+        val admin = group?.isAdmin(accountId) == true
+        val canManage = admin && !operationRunning && restoreNotice == null
+        val groupTitle = group?.name?.takeIf { it.isNotBlank() } ?: "Group access"
+        val groupDialog = modal ?: NativeLocalModal(ui, groupTitle) {
+            if (controller?.snapshot()?.submittedAtRevision == null) {
+                val dismiss = binding?.onDismiss
+                close()
+                dismiss?.invoke()
+            }
+        }.apply {
+            body.onInteraction = ::render
+            actions.onInteraction = ::render
+        }.also { modal = it }
+
+        fun open(change: PermissionChange) {
+            if (group != null && canManage && binding === current && owner.open(group, change)) {
+                restoredReviewError = null
+                restoredUncertain = false
+                restoreNotice = null
+            }
+        }
+
+        groupDialog.setTitle(groupTitle)
+        groupDialog.setDismissalAllowed(!submitting && review == null)
+        groupDialog.body.render {
+            restoreNotice?.let { error(it) }
+            if (group == null) {
+                text("This group is unavailable or its membership cannot be verified. Refresh to load its current access.")
+                return@render
+            }
+            small("Roles apply to every resource shared with this group.")
+            if (!admin) small("Only group admins can change this access.")
+            expandableIdentity("Group ID", group.id)
+            title("People")
+            group.members.forEach { member ->
+                section("member" to member.publicKey, grouped = true) {
+                    val isSelf = member.publicKey.equals(accountId, ignoreCase = true)
+                    val name = if (isSelf) "You" else people.singleOrNull { it.publicKey == member.publicKey }?.name
+                        ?: "Account ${member.publicKey.take(8)}"
+                    title(name)
+                    small(member.role.label)
+                    expandableIdentity("Account ID", member.publicKey)
+                    small(member.role.description)
+                    if (!isSelf && admin) {
+                        action("Change access", canManage, accessibilityLabel = "Change access for $name") {
+                            open(PermissionChange.SetRole(member.publicKey, member.role))
+                        }
+                        action("Remove from group", canManage, accessibilityLabel = "Remove $name from this group") {
+                            open(PermissionChange.RemovePerson(member.publicKey))
                         }
                     }
-                    if (group.members.isEmpty()) Text("No people in this group.")
-                    val eligible = people.filter { person -> group.members.none { it.publicKey == person.publicKey } }
-                    if (group.isAdmin(accountId) && eligible.isNotEmpty()) {
-                        Text("Add a connected account", style = MaterialTheme.typography.titleSmall)
-                        eligible.forEach { person ->
-                            key(person.publicKey) {
-                                PermissionEntry(person.name, "Not a member") {
-                                    TextButton(enabled = canManage, onClick = { open(PermissionChange.AddPerson(person.publicKey, PermissionRole.ReadOnly)) },
-                                        modifier = Modifier.semantics { contentDescription = "Review adding ${person.name} to this group" }) { Text("Review access") }
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider()
-                    Text("Shared resources", style = MaterialTheme.typography.titleMedium)
-                    Text("Read-only members can read these resources. Read & write members and admins can also change their data.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (group.resources.isEmpty()) Text("No resources are shared with this group.")
-                    group.resources.forEach { resource ->
-                        key(resource.appId, resource.resourceId) {
-                            val reviewedResource = resources.singleOrNull { it.key == resource }
-                            val name = reviewedResource?.name ?: "Unavailable resource"
-                            PermissionEntry(name, resource.appId) {
-                                PermissionIdentity("Resource ID", resource.resourceId)
-                                if (group.isAdmin(accountId)) TextButton(enabled = canManage,
-                                    onClick = { open(PermissionChange.ShareResource(resource, false, reviewedResource)) },
-                                    modifier = Modifier.semantics { contentDescription = "Stop sharing $name with this group" }) { Text("Stop sharing with group") }
-                            }
-                        }
-                    }
-                    val available = resources.filter { it.key !in group.resources }
-                    if (group.isAdmin(accountId) && available.isNotEmpty()) {
-                        Text("Available to share", style = MaterialTheme.typography.titleSmall)
-                        available.forEach { resource ->
-                            key(resource.key.appId, resource.key.resourceId) {
-                                PermissionEntry(resource.name, resource.key.appId) {
-                                    TextButton(enabled = canManage,
-                                        onClick = { open(PermissionChange.ShareResource(resource.key, true, resource)) },
-                                        modifier = Modifier.semantics { contentDescription = "Review sharing ${resource.name} with this group" }) { Text("Review sharing") }
-                                }
-                            }
-                        }
-                    }
-                    Text("Other groups can grant additional access. Removing a group grant does not remove copies already received.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        },
-        confirmButton = { TextButton(enabled = !submitting, onClick = onDismiss) { Text("Close") } },
-        dismissButton = { TextButton(enabled = !operationRunning && !submitting, onClick = onRefresh) { Text("Refresh") } },
-    )
-    review?.let { expected ->
+            if (group.members.isEmpty()) text("No people in this group.")
+            val eligible = people.filter { person -> group.members.none { it.publicKey == person.publicKey } }
+            if (admin && eligible.isNotEmpty()) {
+                title("Add a connected account")
+                eligible.forEach { person ->
+                    section("eligible" to person.publicKey, grouped = true) {
+                        title(person.name)
+                        small("Not a member")
+                        action("Review access", canManage, accessibilityLabel = "Review adding ${person.name} to this group") {
+                            open(PermissionChange.AddPerson(person.publicKey, PermissionRole.ReadOnly))
+                        }
+                    }
+                }
+            }
+            divider("shared resources")
+            title("Shared resources")
+            small("Read-only members can read these resources. Read & write members and admins can also change their data.")
+            if (group.resources.isEmpty()) text("No resources are shared with this group.")
+            group.resources.forEach { resource ->
+                section("shared" to resource, grouped = true) {
+                    val reviewedResource = resources.singleOrNull { it.key == resource }
+                    val name = reviewedResource?.name ?: "Unavailable resource"
+                    title(name)
+                    small(resource.appId)
+                    expandableIdentity("Resource ID", resource.resourceId)
+                    if (admin) action("Stop sharing with group", canManage,
+                        accessibilityLabel = "Stop sharing $name with this group") {
+                        open(PermissionChange.ShareResource(resource, false, reviewedResource))
+                    }
+                }
+            }
+            val available = resources.filter { it.key !in group.resources }
+            if (admin && available.isNotEmpty()) {
+                title("Available to share")
+                available.forEach { resource ->
+                    section("available" to resource.key, grouped = true) {
+                        title(resource.name)
+                        small(resource.key.appId)
+                        action("Review sharing", canManage,
+                            accessibilityLabel = "Review sharing ${resource.name} with this group") {
+                            open(PermissionChange.ShareResource(resource.key, true, resource))
+                        }
+                    }
+                }
+            }
+            small("Other groups can grant additional access. Removing a group grant does not remove copies already received.")
+        }
+        groupDialog.actions.render {
+            action("Refresh", !operationRunning && !submitting) {
+                if (restoreNotice != null) refreshAtRevision = revision
+                current.onRefresh()
+            }
+            action("Close", !submitting, onClick = groupDialog::requestDismiss)
+        }
+
+        if (review == null) {
+            waitingForReviewAnchor = null
+            reviewModal?.close()
+            reviewModal = null
+        } else renderReview(groupDialog, current, owner, review)
+    }
+
+    private fun renderReview(
+        group: NativeLocalModal,
+        current: Binding,
+        owner: GroupPermissionReviewController,
+        expected: PermissionReviewState,
+    ) {
+        val anchor = group.body.view
+        if (!anchor.isAttachedToWindow) {
+            if (waitingForReviewAnchor !== anchor) {
+                waitingForReviewAnchor = anchor
+                anchor.doOnAttach {
+                    anchor.post {
+                        if (waitingForReviewAnchor === anchor && modal === group) {
+                            waitingForReviewAnchor = null
+                            render()
+                        }
+                    }
+                }
+            }
+            return
+        }
         val command = expected.command
         val pending = expected.submittedAtRevision != null
-        val validation = command.validationError(snapshot)
+        val validation = command.validationError(current.snapshot)
         val role = when (val change = command.change) {
             is PermissionChange.SetRole -> change.role
             is PermissionChange.AddPerson -> change.role
             else -> null
         }
-        val title = when (val change = command.change) {
+        val reviewTitle = when (val change = command.change) {
             is PermissionChange.SetRole -> "Change group access"
             is PermissionChange.AddPerson -> "Add person to group"
             is PermissionChange.RemovePerson -> "Remove group access?"
             is PermissionChange.ShareResource -> if (change.shared) "Share with this group?" else "Stop group sharing?"
         }
-        AlertDialog(
-            onDismissRequest = { if (controller.dismiss(expected)) review = controller.snapshot() },
-            title = { Text(title) },
-            text = {
-                Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(command.group.name, style = MaterialTheme.typography.titleSmall)
-                    when (val change = command.change) {
-                        is PermissionChange.SetRole -> PermissionReviewedIdentity("Account", change.publicKey)
-                        is PermissionChange.AddPerson -> PermissionReviewedIdentity("Account", change.publicKey)
-                        is PermissionChange.RemovePerson -> PermissionReviewedIdentity("Account", change.publicKey)
-                        is PermissionChange.ShareResource -> {
-                            Text(change.reviewedResource?.name ?: "Resource", style = MaterialTheme.typography.titleSmall)
-                            PermissionReviewedIdentity("App", change.resource.appId)
-                            PermissionReviewedIdentity("Resource", change.resource.resourceId)
-                        }
-                    }
-                    if (role != null) {
-                        Text("Choose access for all ${command.group.resources.size} resources in this group.")
-                        PermissionRole.entries.forEach { choice ->
-                            Row(Modifier.fillMaxWidth().selectable(selected = role == choice, enabled = !pending,
-                                role = Role.RadioButton, onClick = {
-                                    controller.chooseRole(expected, choice); review = controller.snapshot()
-                                }).padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                RadioButton(selected = role == choice, enabled = !pending, onClick = null)
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(choice.label, style = MaterialTheme.typography.titleSmall)
-                                    Text(choice.description, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                        }
-                    }
-                    when (val change = command.change) {
-                        is PermissionChange.ShareResource -> if (change.shared) {
-                            Text("All ${command.group.members.size} group members receive access according to their group role. Future members will receive the same group access.")
-                        } else {
-                            Text("This removes the resource grant from this group. Other groups may still grant access, and copies already received remain on those devices.")
-                        }
-                        is PermissionChange.RemovePerson -> Text("This removes access provided by this group. Other groups may still grant access. Copies already received are not deleted.")
-                        else -> Text("This role also applies to resources shared with the group in the future.")
-                    }
-                    if (pending) Text("Applying change...", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    (expected.error ?: validation?.takeUnless { it == "Choose a different access level." })?.let {
-                        Text(it, color = MaterialTheme.colorScheme.error)
+        val review = reviewModal ?: NativeLocalModal(ui, reviewTitle, anchor = anchor) {
+            owner.snapshot()?.let(owner::dismiss)
+            if (restoredUncertain) restoreNotice = "The earlier change could not be confirmed. Refresh the group before reviewing another change."
+            restoredUncertain = false
+            restoredReviewError = null
+            render()
+        }.apply {
+            body.onInteraction = ::render
+            actions.onInteraction = ::render
+        }.also { reviewModal = it }
+
+        review.setTitle(reviewTitle)
+        review.setDismissalAllowed(!pending)
+        review.body.render {
+            title(command.group.name)
+            when (val change = command.change) {
+                is PermissionChange.SetRole -> selectableIdentity("Account", change.publicKey)
+                is PermissionChange.AddPerson -> selectableIdentity("Account", change.publicKey)
+                is PermissionChange.RemovePerson -> selectableIdentity("Account", change.publicKey)
+                is PermissionChange.ShareResource -> {
+                    title(change.reviewedResource?.name ?: "Resource")
+                    selectableIdentity("App", change.resource.appId)
+                    selectableIdentity("Resource", change.resource.resourceId)
+                }
+            }
+            if (role != null) {
+                text("Choose access for all ${command.group.resources.size} resources in this group.")
+                PermissionRole.entries.forEach { choice ->
+                    radio("${choice.label}\n${choice.description}", role == choice, !pending && !restoredUncertain, choice) {
+                        restoredReviewError = null
+                        owner.chooseRole(expected, choice)
                     }
                 }
-            },
-            confirmButton = {
-                Button(enabled = !pending && !operationRunning && validation == null, onClick = {
-                    controller.confirm(expected, snapshot, accountId, accountGeneration, revision, !operationRunning, onApply)
-                    review = controller.snapshot()
-                }) { Text(if (pending) "Applying..." else "Apply change") }
-            },
-            dismissButton = { TextButton(enabled = !pending, onClick = {
-                if (controller.dismiss(expected)) review = controller.snapshot()
-            }) { Text("Cancel") } },
-        )
-    }
-}
-
-@Composable
-private fun PermissionEntry(title: String, subtitle: String, content: @Composable () -> Unit) {
-    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            content()
+            }
+            when (val change = command.change) {
+                is PermissionChange.ShareResource -> if (change.shared) {
+                    text("All ${command.group.members.size} group members receive access according to their group role. Future members will receive the same group access.")
+                } else {
+                    text("This removes the resource grant from this group. Other groups may still grant access, and copies already received remain on those devices.")
+                }
+                is PermissionChange.RemovePerson -> text("This removes access provided by this group. Other groups may still grant access. Copies already received are not deleted.")
+                else -> text("This role also applies to resources shared with the group in the future.")
+            }
+            if (pending) small("Applying change...")
+            if (restoredUncertain) error("The earlier change could not be confirmed. Close this review and refresh the group.")
+            (expected.error ?: restoredReviewError ?: validation?.takeUnless { it == "Choose a different access level." })?.let { error(it) }
+        }
+        review.actions.render {
+            action(if (pending) "Applying..." else "Apply change", !pending && !restoredUncertain && !current.operationRunning && validation == null,
+                key = "submit", tier = CenteralButtonTier.FILLED) {
+                val latest = binding ?: return@action
+                restoredReviewError = null
+                owner.confirm(expected, latest.snapshot, latest.accountId, latest.accountGeneration, latest.revision,
+                    !latest.operationRunning, latest.onApply)
+            }
+            action("Cancel", !pending, onClick = review::requestDismiss)
         }
     }
-}
 
-@Composable
-private fun PermissionIdentity(label: String, value: String) {
-    var expanded by remember(label, value) { mutableStateOf(false) }
-    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide $label" else "Show $label") }
-    if (expanded) PermissionReviewedIdentity(label, value)
-}
-
-@Composable
-private fun PermissionReviewedIdentity(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
-        SelectionContainer { Text(value, modifier = Modifier.fillMaxWidth(), softWrap = true, fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall) }
+    private fun NativeLocalContent.expandableIdentity(label: String, value: String) {
+        val identity = label to value
+        val expanded = identity in expandedIdentities
+        action(if (expanded) "Hide $label" else "Show $label", key = identity) {
+            if (expanded) expandedIdentities.remove(identity) else expandedIdentities.add(identity)
+        }
+        if (expanded) selectableIdentity(label, value)
     }
-}
 
-@Composable
-internal fun CreatePermissionGroupDialog(
-    accountId: String,
-    accountGeneration: Long,
-    revision: Long,
-    operationRunning: Boolean,
-    mutationError: String?,
-    onCreate: (String) -> Boolean,
-    onRefresh: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val controller = remember(accountId, accountGeneration) { GroupCreationController(accountId, accountGeneration) }
-    var state by remember(controller) { mutableStateOf(controller.snapshot(), referentialEqualityPolicy()) }
-    DisposableEffect(controller) { onDispose { controller.invalidate() } }
-    LaunchedEffect(controller, revision, operationRunning, state.submittedAtRevision) {
-        controller.observe(accountId, accountGeneration, revision, operationRunning, mutationError)
-        state = controller.snapshot()
-        if (state.completed) onDismiss()
+    private fun restoredController(next: Binding): GroupPermissionReviewController? {
+        val state = pendingState ?: return null
+        pendingState = null
+        if (state.getString("account") != next.accountId || state.getLong("generation") != next.accountGeneration ||
+            state.getString("groupId") != next.groupId) return null
+        state.getStringArrayList("expanded")?.chunked(2)?.forEach { if (it.size == 2) expandedIdentities += it[0] to it[1] }
+        restoreNotice = state.getString("notice")
+        val preserved = retained.access?.takeIf { it.token == state.getString("token") && it.identity == next.identity }
+        if (preserved != null) {
+            retained.access = null
+            restoredReviewError = state.getString("reviewError")
+            restoredUncertain = state.getBoolean("reviewUncertain")
+            return preserved.controller
+        }
+        val savedReview = state.getBundle("review") ?: return null
+        val reviewed = runCatching { savedReview.nativeLocalRestoreReview(next.groupId) }.getOrNull()
+        if (reviewed == null) {
+            restoreNotice = if (savedReview.getBoolean("submitted") || state.getBoolean("reviewUncertain"))
+                "The earlier change could not be confirmed. Refresh the group before reviewing another change."
+            else "Open the review again to check the current group."
+            return null
+        }
+        restoredReviewError = state.getString("reviewError") ?: savedReview.getString("error")
+        restoredUncertain = savedReview.getBoolean("submitted") || state.getBoolean("reviewUncertain")
+        val owner = GroupPermissionReviewController(next.accountId, next.accountGeneration)
+        owner.open(reviewed.first, reviewed.second)
+        return owner
     }
-    val pending = state.submittedAtRevision != null
-    AlertDialog(
-        onDismissRequest = { if (!pending) onDismiss() },
-        title = { Text("New sharing group") },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Create a group, then choose its people and resources. A new group shares nothing until you add a resource.")
-                OutlinedTextField(value = state.name, onValueChange = { controller.edit(it); state = controller.snapshot() }, enabled = state.editable,
-                    modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Group name") })
-                if (state.name.isNotBlank() && !state.validName) Text("Use a group name of up to 256 UTF-8 bytes.", color = MaterialTheme.colorScheme.error)
-                state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (state.outcomeUncertain) Text("Creation could not be confirmed. A group may already have been created. Check the current group list before starting another request.")
+
+    fun saveState(): Bundle = pendingState ?: Bundle().apply {
+        val current = binding ?: return@apply
+        val owner = controller ?: return@apply
+        val token = UUID.randomUUID().toString()
+        retained.access = NativeLocalGroupSavedState.Access(token, current.identity, owner)
+        putString("token", token)
+        putString("account", current.accountId)
+        putLong("generation", current.accountGeneration)
+        putString("groupId", current.groupId)
+        putString("notice", restoreNotice)
+        putString("reviewError", restoredReviewError)
+        putBoolean("reviewUncertain", restoredUncertain)
+        putStringArrayList("expanded", ArrayList(expandedIdentities.flatMap { listOf(it.first, it.second) }.take(120)))
+        putBundle("review", owner.snapshot()?.nativeLocalSaveReview())
+    }
+
+    override fun close() {
+        binding = null
+        controller?.let { owner ->
+            val saved = retained.access?.controller === owner
+            if (!saved || !ui.activity.isChangingConfigurations) {
+                if (saved) retained.access = null
+                owner.invalidate()
             }
-        },
-        confirmButton = {
-            if (state.outcomeUncertain) Button(enabled = !operationRunning, onClick = { onRefresh(); onDismiss() }) { Text("View groups") }
-            else Button(enabled = state.editable && !operationRunning && state.validName, onClick = {
-                controller.submit(state, accountId, accountGeneration, revision, !operationRunning, onCreate)
-                state = controller.snapshot()
-            }) { Text(if (pending) "Creating..." else "Create group") }
-        },
-        dismissButton = { TextButton(enabled = !pending, onClick = onDismiss) { Text("Cancel") } },
-    )
+        }
+        controller = null
+        waitingForReviewAnchor = null
+        reviewModal?.close()
+        reviewModal = null
+        modal?.close()
+        modal = null
+        expandedIdentities.clear()
+        restoredReviewError = null
+        restoredUncertain = false
+        restoreNotice = null
+        refreshAtRevision = null
+    }
+}
+
+internal class CreatePermissionGroupDialog(
+    private val ui: CenteralNativeUi,
+    savedState: Bundle? = null,
+) : AutoCloseable {
+    private data class Binding(
+        val accountId: String,
+        val accountGeneration: Long,
+        val revision: Long,
+        val operationRunning: Boolean,
+        val mutationError: String?,
+        val onCreate: (String) -> Boolean,
+        val onRefresh: () -> Unit,
+        val onDismiss: () -> Unit,
+    ) {
+        val identity get() = accountId to accountGeneration
+    }
+
+    private var binding: Binding? = null
+    private var controller: GroupCreationController? = null
+    private var modal: NativeLocalModal? = null
+    private val retained get() = ViewModelProvider(ui.activity)[NativeLocalGroupSavedState::class.java]
+    private var pendingState = savedState
+    private var restoredError: String? = null
+    private var restoredUncertain = false
+
+    fun bind(
+        accountId: String,
+        accountGeneration: Long,
+        revision: Long,
+        operationRunning: Boolean,
+        mutationError: String?,
+        onCreate: (String) -> Boolean,
+        onRefresh: () -> Unit,
+        onDismiss: () -> Unit,
+    ) {
+        val next = Binding(accountId, accountGeneration, revision, operationRunning, mutationError,
+            onCreate, onRefresh, onDismiss)
+        if (binding?.identity != next.identity) {
+            close()
+            controller = restoredController(next) ?: GroupCreationController(accountId, accountGeneration)
+        }
+        binding = next
+        render()
+    }
+
+    private fun dismiss() {
+        val callback = binding?.onDismiss
+        close()
+        callback?.invoke()
+    }
+
+    private fun render() {
+        val current = binding ?: return
+        val owner = controller ?: return
+        val (accountId, accountGeneration, revision, operationRunning, mutationError) = current
+        owner.observe(accountId, accountGeneration, revision, operationRunning, mutationError)
+        val state = owner.snapshot()
+        val uncertainty = state.outcomeUncertain || restoredUncertain
+        if (state.completed) {
+            dismiss()
+            return
+        }
+        val pending = state.submittedAtRevision != null
+        val dialog = modal ?: NativeLocalModal(ui, "New sharing group") {
+            if (controller?.snapshot()?.submittedAtRevision == null) dismiss()
+        }.apply {
+            body.onInteraction = ::render
+            actions.onInteraction = ::render
+        }.also { modal = it }
+
+        dialog.setDismissalAllowed(!pending)
+        dialog.body.render {
+            text("Create a group, then choose its people and resources. A new group shares nothing until you add a resource.")
+            field("Group name", state.name, state.editable && !uncertainty,
+                error = "Use a group name of up to 256 UTF-8 bytes.".takeIf { state.name.isNotBlank() && !state.validName }) {
+                restoredError = null
+                owner.edit(it)
+            }
+            (state.error ?: restoredError)?.let { error(it) }
+            if (uncertainty) text("Creation could not be confirmed. A group may already have been created. Check the current group list before starting another request.")
+        }
+        dialog.actions.render {
+            if (uncertainty) {
+                action("View groups", !operationRunning, tier = CenteralButtonTier.FILLED) {
+                    current.onRefresh()
+                    if (binding?.identity == current.identity) dismiss()
+                }
+            } else {
+                action(if (pending) "Creating..." else "Create group", state.editable && !operationRunning && state.validName,
+                    key = "submit", tier = CenteralButtonTier.FILLED) {
+                    val latest = binding ?: return@action
+                    restoredError = null
+                    owner.submit(state, latest.accountId, latest.accountGeneration, latest.revision,
+                        !latest.operationRunning, latest.onCreate)
+                }
+            }
+            action("Cancel", !pending, onClick = dialog::requestDismiss)
+        }
+    }
+
+    private fun restoredController(next: Binding): GroupCreationController? {
+        val state = pendingState ?: return null
+        pendingState = null
+        if (state.getString("account") != next.accountId || state.getLong("generation") != next.accountGeneration)
+            return null
+        val preserved = retained.creation?.takeIf { it.token == state.getString("token") && it.identity == next.identity }
+        restoredError = state.getString("restoredError")
+        restoredUncertain = state.getBoolean("restoredUncertain")
+        if (preserved != null) {
+            retained.creation = null
+            return preserved.controller
+        }
+        restoredError = restoredError ?: state.getString("error")
+        restoredUncertain = restoredUncertain || state.getBoolean("outcomeUncertain") || state.getBoolean("submitted")
+        return GroupCreationController(next.accountId, next.accountGeneration).also { owner ->
+            state.getString("name")?.let(owner::edit)
+        }
+    }
+
+    fun saveState(): Bundle = pendingState ?: Bundle().apply {
+        val current = binding ?: return@apply
+        val owner = controller ?: return@apply
+        val state = owner.snapshot()
+        val token = UUID.randomUUID().toString()
+        retained.creation = NativeLocalGroupSavedState.Creation(token, current.identity, owner)
+        putString("token", token)
+        putString("account", current.accountId)
+        putLong("generation", current.accountGeneration)
+        putString("name", state.name.take(16_384))
+        putString("error", state.error)
+        putBoolean("outcomeUncertain", state.outcomeUncertain)
+        putBoolean("submitted", state.submittedAtRevision != null)
+        putString("restoredError", restoredError)
+        putBoolean("restoredUncertain", restoredUncertain)
+    }
+
+    override fun close() {
+        binding = null
+        controller?.let { owner ->
+            val saved = retained.creation?.controller === owner
+            if (!saved || !ui.activity.isChangingConfigurations) {
+                if (saved) retained.creation = null
+                owner.invalidate()
+            }
+        }
+        controller = null
+        modal?.close()
+        modal = null
+        restoredError = null
+        restoredUncertain = false
+    }
 }

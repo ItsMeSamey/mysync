@@ -1,68 +1,24 @@
 package com.smallthingz.centeral.transfer
 
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Bundle
+import android.graphics.Rect
 import android.icu.lang.UCharacter
 import android.icu.lang.UProperty
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.testTag
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import androidx.core.view.ViewCompat
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.unit.Density
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import kotlin.math.roundToInt
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.constrainWidth
-import androidx.compose.ui.unit.constrainHeight
 import com.smallthingz.centeral.deviceNameError
 import com.smallthingz.centeral.normalizedDeviceName
 
@@ -84,580 +40,720 @@ private fun TransferRecipientLabel.receiptDeviceName(): String? {
 internal fun distinguishingTransferIdentityPrefix(identity: String, others: Sequence<String>): String =
     identity.take(maxOf(12, others.filter { it != identity }.maxOfOrNull { identity.commonPrefixWith(it).length + 1 } ?: 0))
 
-/** Presentation only. The service-owned runtime and Activity result adapter own all work and grants. */
-internal fun Modifier.reportVisibleTransferHeader(onShown: () -> Unit): Modifier =
-    onGloballyPositioned { coordinates ->
-        if (coordinates.isAttached) {
-            val full = coordinates.boundsInWindow(clipBounds = false)
-            val clipped = coordinates.boundsInWindow()
-            if (clipped.width > 0f && clipped.height > 0f &&
-                clipped.width >= full.width - 0.5f && clipped.height >= full.height - 0.5f) {
-                onShown()
+
+/** Attach view to the host viewport. Render on the main thread, save with host state, close at retirement. */
+internal class FileTransfersPanelController(
+    private val ui: CenteralNativeUi,
+    savedState: Bundle? = null,
+) : AutoCloseable {
+    private var pendingState = savedState?.let { Bundle(it) }
+    private var closed = false
+    private var binding = Any()
+    private data class Disclosure(
+        val kind: String, val recipient: TransferRecipient, val id: String? = null,
+        val occurrence: Int = 0, val variant: Boolean = false,
+    ) {
+        fun save() = Bundle().apply {
+            putString("kind", kind)
+            putString("account", recipient.accountId)
+            putString("device", recipient.deviceId)
+            putString("id", id)
+            putInt("occurrence", occurrence)
+            putBoolean("variant", variant)
+        }
+
+        companion object {
+            fun restore(state: Bundle): Disclosure? {
+                return Disclosure(
+                    state.getString("kind") ?: return null,
+                    TransferRecipient(state.getString("account") ?: return null, state.getString("device") ?: return null),
+                    state.getString("id"), state.getInt("occurrence"), state.getBoolean("variant"),
+                )
             }
         }
     }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun FileTransfersPanel(
-    snapshot: TransferSnapshot,
-    recipients: List<TransferRecipientLabel>,
-    loadingRecipients: Boolean,
-    onRefreshRecipients: () -> Unit,
-    onOpenDevices: () -> Unit,
-    onOpenPeople: () -> Unit,
-    onSelectFile: (TransferRecipient) -> Unit,
-    onChooseDestination: (String) -> Unit,
-    onAcceptSavedDestination: (String) -> Unit,
-    onDecline: (String) -> Unit,
-    onCancel: (String) -> Unit,
-    onResume: (String) -> Unit,
-    onResolve: (String) -> Unit,
-    onCloseSession: (String) -> Unit,
-    emptyRecipientsMessage: String = "Connect a device or person to send a file.",
-    explicitRecipientSelection: Boolean = false,
-    restoredComposerReady: Boolean = true,
-    incomingReview: IncomingFileReview? = null,
-    incomingReviewCurrent: (IncomingFileReview) -> Boolean = { false },
-    onIncomingReviewFinished: (IncomingFileReview) -> Unit = {},
-    receiptPeers: List<TransferRecipientLabel>?,
-    submittedTransfer: SubmittedSharedTransfer? = null,
-    requestedSubmittedTransfer: SubmittedSharedTransfer? = null,
-    onSubmittedTransferShown: (SubmittedSharedTransfer) -> Unit = {},
-) {
-    val windowInfo = LocalWindowInfo.current
-    val windowFocused = windowInfo.isWindowFocused
-    val ready = snapshot.owner != null && !snapshot.retiring
-    val activeOutgoing = snapshot.entries.lastOrNull { entry ->
-        !entry.incoming && entry.phase in setOf(TransferPhase.Preparing,
-            TransferPhase.AwaitingAcceptance, TransferPhase.Sending)
-    }.takeIf { ready && !snapshot.canStartTransfer && snapshot.startBlock == TransferStartBlock.ActiveTransfer }
-    // Replayed receipts may arrive last after restore; keep unfinished work ahead of them.
-    val (actionable, receipts) = snapshot.entries.asReversed().partition { entry ->
-        entry.phase !in setOf(TransferPhase.Completed, TransferPhase.SavedToProvider, TransferPhase.Cancelled, TransferPhase.Declined) ||
-            entry.sessionCleanupPending || entry.canResolve || entry.error != null
-    }
-    // Keep an attempt observed here in place when its result arrives. Restored
-    // receipts still follow unfinished work; this does not classify work as active.
-    var observedOutgoing by remember(snapshot.owner) {
-        mutableStateOf<Pair<String, TransferRecipient>?>(null)
-    }
-    val observedEntry = observedOutgoing?.let { (id, recipient) ->
-        snapshot.entries.singleOrNull { it.id == id }
-            ?.takeIf { !it.incoming && it.recipient == recipient }
-    }
-    val currentOutgoing = activeOutgoing?.takeIf { active ->
-        snapshot.entries.count { it.id == active.id } == 1
-    }
-    LaunchedEffect(snapshot.owner, ready, currentOutgoing?.id, currentOutgoing?.recipient, observedEntry != null) {
-        observedOutgoing = when {
-            !ready -> null
-            currentOutgoing != null -> currentOutgoing.id to currentOutgoing.recipient
-            observedEntry == null -> null
-            else -> observedOutgoing
+    private val composer = ui.column()
+    private val history = ui.column()
+    private var wide = false
+    private var measured = false
+    private var textDensity = ui.environment.textDensity
+    val view: ViewGroup = TransferPanelColumns(ui.context, composer, history, ::onColumnsMeasured)
+    private val paletteRegistration = ui.observePalette { update?.invoke() }
+    private var owner: TransferOwner? = null
+    private var observedOutgoing: Pair<String, TransferRecipient>? = null
+    private var recipientsExpanded = true
+    private var manual = false
+    private var restored = false
+    private var collapsed: String? = null
+    private val expanded = mutableSetOf<Disclosure>()
+    private var update: (() -> Unit)? = null
+    private var visibilityCheck: (() -> Unit)? = null
+    private var handledReview: Pair<IncomingFileReview, String?>? = null
+    private var revealed: SubmittedSharedTransfer? = null
+    fun save(): Bundle {
+        pendingState?.let { return Bundle(it) }
+        val current = owner ?: return Bundle()
+        return Bundle().apply {
+            putString("owner", current.accountId)
+            putLong("generation", current.accountGeneration)
+            putString("provider", current.providerGeneration)
+            putBoolean("expanded", recipientsExpanded)
+            putBoolean("manual", manual)
+            putBoolean("restored", restored)
+            putString("collapsed", collapsed)
+            observedOutgoing?.let { (id, recipient) ->
+                putString("observed", id)
+                putString("account", recipient.accountId)
+                putString("device", recipient.deviceId)
+            }
+            putParcelableArrayList("disclosures", ArrayList(expanded.map { it.save() }))
         }
     }
-    val foregroundEntry = (currentOutgoing ?: observedEntry).takeIf { ready }
-    val displayEntries = if (foregroundEntry == null) actionable + receipts
-        else listOf(foregroundEntry) + (actionable + receipts).filterNot { it === foregroundEntry }
-    // Include exact peers already in history as well as current choices. Several receipts for one peer are not a collision.
-    val peersByDevicePrefix = (displayEntries.map { it.recipient } + receiptPeers.orEmpty().map { it.recipient })
-        .distinct().groupBy { it.deviceId.take(12) }
-    // A protocol offer reference distinguishes repeated files without inventing a timestamp or attempt order.
-    val referencesByFile = displayEntries.filter { it.offer != null }
-        .groupBy { Triple(it.incoming, it.recipient, checkNotNull(it.offer).fileName) }
-        .mapValues { (_, entries) -> entries.map { checkNotNull(it.offer).id }.distinct() }
-    var recipientsExpanded by remember(snapshot.owner) { mutableStateOf(true) }
-    var recipientsManuallyChosen by remember(snapshot.owner) { mutableStateOf(false) }
-    var restoredHistoryHandled by remember(snapshot.owner) { mutableStateOf(false) }
-    var collapsedTransfer by remember(snapshot.owner) { mutableStateOf<String?>(null) }
-    var recipientCardsHaveFocus by remember(snapshot.owner) { mutableStateOf(false) }
-    val recipientDisclosureFocus = remember { FocusRequester() }
-    val incomingAnchor = incomingReview?.takeIf { ready && it.owner == snapshot.owner }
-        ?.let { review -> displayEntries.firstOrNull(review::includes) }
-    val incomingBounds = remember(incomingReview) { BringIntoViewRequester() }
-    val verifyReview by androidx.compose.runtime.rememberUpdatedState(incomingReviewCurrent)
-    val finishReview by androidx.compose.runtime.rememberUpdatedState(onIncomingReviewFinished)
-    LaunchedEffect(incomingReview, incomingAnchor?.id) {
-        val review = incomingReview ?: return@LaunchedEffect
-        androidx.compose.runtime.withFrameNanos { }
-        if (incomingAnchor != null && verifyReview(review)) incomingBounds.bringIntoView()
-        finishReview(review)
+
+    @Suppress("DEPRECATION")
+    private fun restore(current: TransferOwner) {
+        val state = pendingState ?: return
+        pendingState = null
+        if (state.getString("owner") != current.accountId || state.getLong("generation") != current.accountGeneration ||
+            state.getString("provider") != current.providerGeneration) return
+        recipientsExpanded = state.getBoolean("expanded", true)
+        manual = state.getBoolean("manual")
+        restored = state.getBoolean("restored")
+        collapsed = state.getString("collapsed")
+        val account = state.getString("account")
+        val device = state.getString("device")
+        if (account != null && device != null) observedOutgoing = state.getString("observed")?.let { it to TransferRecipient(account, device) }
+        state.getParcelableArrayList<Bundle>("disclosures")?.mapNotNullTo(expanded) { Disclosure.restore(it) }
     }
-    AdaptiveTransferColumns(
-        composer = { compact ->
-        // Disabling Choose file during apply can clear focus before this effect runs.
-        val cardsFocusedBeforeTransition = recipientCardsHaveFocus
-        LaunchedEffect(activeOutgoing?.id, compact, recipients.isNotEmpty()) {
-            if (activeOutgoing == null) {
-                // Keep the user's choice at terminal; a later attempt gets its own compact default.
-                collapsedTransfer = null
-            } else if (compact && recipients.isNotEmpty() && collapsedTransfer != activeOutgoing.id) {
-                // Preserve user expansion across checkpoints; default collapse only for a new active attempt.
-                if (cardsFocusedBeforeTransition) recipientDisclosureFocus.requestFocus()
-                recipientsExpanded = false
-                collapsedTransfer = activeOutgoing.id
+    private val preDraw = ViewTreeObserver.OnPreDrawListener { visibilityCheck?.invoke(); true }
+    private val attach = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) { v.viewTreeObserver.addOnPreDrawListener(preDraw) }
+        override fun onViewDetachedFromWindow(v: View) { v.viewTreeObserver.removeOnPreDrawListener(preDraw) }
+    }
+
+    init { view.addOnAttachStateChangeListener(attach) }
+
+    private fun onColumnsMeasured(nextWide: Boolean, metricsChanged: Boolean) {
+        val rebind = !measured || wide != nextWide || metricsChanged
+        measured = true
+        wide = nextWide
+        if (rebind) view.post { update?.invoke() }
+    }
+
+    // Keys belong to one owner. Rebind controls in place on progress and callback changes.
+    private val nodes = mutableMapOf<List<Any?>, View>()
+    private val used = mutableSetOf<List<Any?>>()
+    private val positions = mutableMapOf<LinearLayout, Int>()
+    private fun <T : View> mount(parent: LinearLayout, key: List<Any?>, create: () -> T): T {
+        used.add(key)
+        @Suppress("UNCHECKED_CAST")
+        val child = nodes.getOrPut(key, create) as T
+        val index = positions[parent] ?: 0
+        positions[parent] = index + 1
+        if (parent.getChildAt(index) !== child) {
+            val focused = child.findFocus()
+            (child.parent as? LinearLayout)?.removeView(child)
+            parent.addView(child, index)
+            focused?.requestFocus()
+        }
+        return child
+    }
+
+    private fun retireUnused() {
+        val obsolete = nodes.keys.filterNot(used::contains)
+        // Children were registered after their parent. Release each helper exactly once.
+        for (key in obsolete.asReversed()) {
+            val child = nodes.remove(key) ?: continue
+            (child.parent as? LinearLayout)?.removeView(child)
+            ui.release(child)
+        }
+    }
+
+    private fun reveal(child: View) {
+        child.requestRectangleOnScreen(Rect(0, 0, child.width, child.height), true)
+    }
+
+    fun render(
+        snapshot: TransferSnapshot,
+        recipients: List<TransferRecipientLabel>,
+        loadingRecipients: Boolean,
+        onRefreshRecipients: () -> Unit,
+        onOpenDevices: () -> Unit,
+        onOpenPeople: () -> Unit,
+        onSelectFile: (TransferRecipient) -> Unit,
+        onChooseDestination: (String) -> Unit,
+        onAcceptSavedDestination: (String) -> Unit,
+        onDecline: (String) -> Unit,
+        onCancel: (String) -> Unit,
+        onResume: (String) -> Unit,
+        onResolve: (String) -> Unit,
+        onCloseSession: (String) -> Unit,
+        emptyRecipientsMessage: String = "Connect a device or person to send a file.",
+        explicitRecipientSelection: Boolean = false,
+        restoredComposerReady: Boolean = true,
+        incomingReview: IncomingFileReview? = null,
+        incomingReviewCurrent: (IncomingFileReview) -> Boolean = { false },
+        onIncomingReviewFinished: (IncomingFileReview) -> Unit = {},
+        receiptPeers: List<TransferRecipientLabel>?,
+        submittedTransfer: SubmittedSharedTransfer? = null,
+        requestedSubmittedTransfer: SubmittedSharedTransfer? = null,
+        onSubmittedTransferShown: (SubmittedSharedTransfer) -> Unit = {},
+    ) {
+        if (closed) return
+        val metrics = ui.context.resources
+        if (metrics.displayMetrics.density != textDensity.density || metrics.configuration.fontScale != textDensity.fontScale) {
+            textDensity = Density(ui.context)
+        }
+        val currentBinding = Any()
+        binding = currentBinding
+        update = { render(snapshot,
+            recipients,
+            loadingRecipients,
+            onRefreshRecipients,
+            onOpenDevices,
+            onOpenPeople,
+            onSelectFile,
+            onChooseDestination,
+            onAcceptSavedDestination,
+            onDecline,
+            onCancel,
+            onResume,
+            onResolve,
+            onCloseSession,
+            emptyRecipientsMessage,
+            explicitRecipientSelection,
+            restoredComposerReady,
+            incomingReview,
+            incomingReviewCurrent,
+            onIncomingReviewFinished,
+            receiptPeers,
+            submittedTransfer,
+            requestedSubmittedTransfer,
+            onSubmittedTransferShown) }
+        if (owner != snapshot.owner) {
+            used.clear()
+            retireUnused()
+            owner = snapshot.owner
+            observedOutgoing = null
+            recipientsExpanded = true
+            manual = false
+            restored = false
+            collapsed = null
+            expanded.clear()
+            handledReview = null
+            revealed = null
+            snapshot.owner?.let(::restore)
+        }
+        used.clear()
+        positions.clear()
+        val ready = snapshot.owner != null && !snapshot.retiring
+        val activeOutgoing = snapshot.entries.lastOrNull { entry ->
+            !entry.incoming && entry.phase in setOf(TransferPhase.Preparing,
+                TransferPhase.AwaitingAcceptance, TransferPhase.Sending)
+        }.takeIf { ready && !snapshot.canStartTransfer && snapshot.startBlock == TransferStartBlock.ActiveTransfer }
+        // Replayed receipts may arrive last after restore; keep unfinished work ahead of them.
+        val (actionable, receipts) = snapshot.entries.asReversed().partition { entry ->
+            entry.phase !in setOf(TransferPhase.Completed, TransferPhase.SavedToProvider, TransferPhase.Cancelled, TransferPhase.Declined) ||
+                entry.sessionCleanupPending || entry.canResolve || entry.error != null
+        }
+        val observedEntry = observedOutgoing?.let { (id, recipient) ->
+            snapshot.entries.singleOrNull { it.id == id }
+                ?.takeIf { !it.incoming && it.recipient == recipient }
+        }
+        val currentOutgoing = activeOutgoing?.takeIf { active ->
+            snapshot.entries.count { it.id == active.id } == 1
+        }
+        observedOutgoing = if (!ready) null else (currentOutgoing ?: observedEntry)?.let { it.id to it.recipient }
+        val foregroundEntry = (currentOutgoing ?: observedEntry).takeIf { ready }
+        val displayEntries = if (foregroundEntry == null) actionable + receipts
+            else listOf(foregroundEntry) + (actionable + receipts).filterNot { it === foregroundEntry }
+        // Include exact peers already in history as well as current choices. Several receipts for one peer are not a collision.
+        val peersByDevicePrefix = (displayEntries.map { it.recipient } + receiptPeers.orEmpty().map { it.recipient })
+            .distinct().groupBy { it.deviceId.take(12) }
+        // A protocol offer reference distinguishes repeated files without inventing a timestamp or attempt order.
+        val referencesByFile = displayEntries.filter { it.offer != null }
+            .groupBy { Triple(it.incoming, it.recipient, checkNotNull(it.offer).fileName) }
+            .mapValues { (_, entries) -> entries.map { checkNotNull(it.offer).id }.distinct() }
+
+        var parent = composer
+        var scope = listOf<Any?>("composer")
+        fun section(container: LinearLayout, key: List<Any?>): LinearLayout =
+            mount(container, key) { ui.column(gapDp = 4) }
+        fun wrap(container: LinearLayout, key: List<Any?>): LinearLayout =
+            mount(container, key) { TransferWrapRow(ui.context) }
+
+        fun label(id: String, value: String, live: Boolean = false, error: Boolean = false): View {
+            val role = when (id) {
+                "title", "filename", "recipientLabel" -> NativeTypographyRole.TITLE_MEDIUM
+                "device" -> NativeTypographyRole.TITLE_SMALL
+                "account", "empty" -> NativeTypographyRole.BODY_MEDIUM
+                "phase", "error", "owner", "retiring" -> NativeTypographyRole.BODY_LARGE
+                else -> NativeTypographyRole.BODY_SMALL
+            }
+            val tone = when {
+                error -> CenteralTextTone.ERROR
+                id == "pausedRef" -> CenteralTextTone.MUTED
+                else -> CenteralTextTone.DEFAULT
+            }
+            val text = mount(parent, scope + id) { ui.text(value, role, tone) }
+            text.setTypography(ui.environment.appearance.typography[role], textDensity, ui.environment.sharedFontResolver)
+            text.setText(value)
+            if (live) text.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            return text
+        }
+        fun action(id: String, title: String, enabled: Boolean = true, click: () -> Unit): NativeMaterialButtonView {
+            val key = scope + id
+            val tier = when (id) {
+                "choose", "send", "accept", "save" -> CenteralButtonTier.FILLED
+                "resume", "resolve", "cleanup", "cancel", "devices" -> CenteralButtonTier.OUTLINED
+                else -> CenteralButtonTier.TEXT
+            }
+            val button = mount(parent, key) { ui.button(title, enabled, tier) {} }
+            button.contentDescription = null
+            button.bindTypography(textDensity, ui.environment.sharedFontResolver)
+            ui.bindButton(button, title, enabled) {
+                if (binding === currentBinding && nodes[key] === button && button.isEnabled &&
+                    button.isAttachedToWindow && button.isShown && button.hasWindowFocus()) click()
+            }
+            return button
+        }
+        fun disclosure(id: String, title: String, key: Disclosure): View {
+            val open = key in expanded
+            val control = action(id, title) {
+                if (open) expanded.remove(key) else expanded.add(key)
+                val focused = view.findFocus()
+                update?.invoke()
+                if (open && focused != null) focused.post { if (focused.hasFocus()) reveal(focused) }
+            }
+            ViewCompat.setStateDescription(control, if (open) "Expanded" else "Collapsed")
+            return control
+        }
+        fun progressBar(id: String, fraction: Float? = null) {
+            val bar = mount(parent, scope + id) {
+                ProgressBar(ui.context, null, android.R.attr.progressBarStyleHorizontal)
+            }
+            bar.isIndeterminate = fraction == null
+            if (fraction != null) { bar.max = 1000; bar.progress = (fraction * 1000).roundToInt() }
+        }
+        val cardsFocused = nodes.any { (key, node) -> key.firstOrNull() == "choice" && node.hasFocus() }
+        val collapseNow = measured && !wide && activeOutgoing != null && recipients.isNotEmpty() && collapsed != activeOutgoing.id
+        if (activeOutgoing == null) collapsed = null
+        if (collapseNow) {
+            collapsed = activeOutgoing?.id
+            recipientsExpanded = false
+        }
+        if (!restored && measured && !wide && ready && restoredComposerReady && snapshot.canStartTransfer &&
+            snapshot.error == null && !loadingRecipients && recipients.isNotEmpty() && actionable.isNotEmpty()) {
+            restored = true
+            if (!explicitRecipientSelection && !manual && !cardsFocused) recipientsExpanded = false
+        }
+        val recipientButton = if (recipients.isEmpty()) {
+            label("recipientLabel", "Recipient")
+            null
+        } else action("recipient", "Recipient") {
+            manual = true
+            recipientsExpanded = !recipientsExpanded
+            update?.invoke()
+        }.also {
+            ViewCompat.setStateDescription(it, if (recipientsExpanded) "Expanded" else "Collapsed")
+            it.contentDescription = if (recipientsExpanded) "Recipient, Hide recipients" else "Recipient, Show recipients"
+            if (collapseNow && cardsFocused) it.requestFocus()
+        }
+        action("refresh", "Refresh devices", ready && !loadingRecipients, onRefreshRecipients)
+        if (recipientsExpanded || recipients.isEmpty()) label("intro", "Send a copy without syncing a folder.")
+        else {
+            val activeRecipient = activeOutgoing?.recipient
+            val choice = recipients.singleOrNull { it.recipient == activeRecipient }
+            val deviceName = choice?.deviceName?.trim()?.takeUnless {
+                it.isBlank() || it.replace("\u200B", "") == activeRecipient?.deviceId
+            }
+            val accountName = choice?.accountName?.trim()?.takeUnless {
+                it.isBlank() || it.replace("\u200B", "") == activeRecipient?.accountId
+            }
+            val summary = activeRecipient?.let {
+                "To ${deviceName ?: "device ${it.deviceId.take(12)}"} · ${accountName ?: "Account ${it.accountId.take(12)}"}"
+            } ?: if (recipients.size == 1) "1 recipient" else "${recipients.size} recipients"
+
+            label("summary", summary)
+            if (ready && snapshot.canStartTransfer) action("send", "Send a file") {
+                manual = true
+                recipientsExpanded = true
+                update?.invoke()
+                recipientButton?.requestFocus()
             }
         }
-        LaunchedEffect(snapshot.owner, compact, ready, snapshot.canStartTransfer, snapshot.error,
-            restoredComposerReady, loadingRecipients, recipients.isNotEmpty(), actionable.isNotEmpty(), explicitRecipientSelection,
-            recipientsManuallyChosen, recipientCardsHaveFocus) {
-            if (!restoredHistoryHandled && compact && ready && restoredComposerReady && snapshot.canStartTransfer && snapshot.error == null &&
-                !loadingRecipients && recipients.isNotEmpty() && actionable.isNotEmpty()) {
-                // Wait for a meaningful restored result. Never hide a deliberate
-                // device route, manual disclosure choice, or focused chooser.
-                restoredHistoryHandled = true
-                if (!explicitRecipientSelection && !recipientsManuallyChosen && !recipientCardsHaveFocus) {
-                    recipientsExpanded = false
-                }
-            }
+        if (snapshot.retiring) label("retiring", "Finishing transfer cleanup…", live = true)
+        else if (snapshot.owner == null) label("owner", if (snapshot.error == null)
+            "Connecting to your file transfer service…" else "File transfers are unavailable.")
+        snapshot.error?.let { label("error", it, error = true) }
+        if (ready && !snapshot.canStartTransfer) snapshot.startBlock?.let { block ->
+            label("block", when (block) {
+                TransferStartBlock.HistoryRecovery -> "Saved transfer history needs recovery before a new file can be chosen."
+                TransferStartBlock.DocumentClosing -> "Waiting for a document operation to finish closing before a new file can be chosen."
+                TransferStartBlock.IncomingClosing -> "Waiting for an incoming transfer connection to close before a new file can be chosen."
+                TransferStartBlock.PreviousTransferRecovery -> "A previous transfer needs attention. Review its status in Transfers."
+                TransferStartBlock.ActiveTransfer -> "Finish or cancel the current transfer in Transfers before choosing another file."
+                TransferStartBlock.SessionClosing -> "A transfer connection still needs to close. Review its status in Transfers."
+
+            }, live = true)
         }
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (recipients.isEmpty()) {
-                    Text("Recipient", style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.align(Alignment.CenterVertically))
-                } else {
-                    TextButton(onClick = { recipientsManuallyChosen = true; recipientsExpanded = !recipientsExpanded },
-                        modifier = Modifier.focusRequester(recipientDisclosureFocus).semantics {
-                            stateDescription = if (recipientsExpanded) "Expanded" else "Collapsed"
-                        }) {
-                        Text("Recipient", style = MaterialTheme.typography.titleMedium)
-                        Icon(if (recipientsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = if (recipientsExpanded) "Hide recipients" else "Show recipients")
-                    }
-                }
-                TextButton(onClick = onRefreshRecipients, enabled = ready && !loadingRecipients) { Text("Refresh devices") }
-            }
-            if (recipientsExpanded || recipients.isEmpty()) {
-                Text("Send a copy without syncing a folder.", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                val activeRecipient = activeOutgoing?.recipient
-                val choice = recipients.singleOrNull { it.recipient == activeRecipient }
-                val deviceName = choice?.deviceName?.trim()?.takeUnless {
-                    it.isBlank() || it.replace("\u200B", "") == activeRecipient?.deviceId
-                }
-                val accountName = choice?.accountName?.trim()?.takeUnless {
-                    it.isBlank() || it.replace("\u200B", "") == activeRecipient?.accountId
-                }
-                val summary = activeRecipient?.let {
-                    "To ${deviceName ?: "device ${it.deviceId.take(12)}"} · ${accountName ?: "Account ${it.accountId.take(12)}"}"
-                } ?: if (recipients.size == 1) "1 recipient" else "${recipients.size} recipients"
-                Text(summary, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (ready && snapshot.canStartTransfer) {
-                    Button(onClick = {
-                        recipientsManuallyChosen = true
-                        recipientsExpanded = true
-                        recipientDisclosureFocus.requestFocus()
-                    }) { Text("Send a file") }
-                }
-            }
-        }
-        if (snapshot.retiring) {
-            Text("Finishing transfer cleanup…", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        } else if (snapshot.owner == null) {
-            Text(if (snapshot.error == null) "Connecting to your file transfer service…" else "File transfers are unavailable.")
-        }
-        snapshot.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (ready && !snapshot.canStartTransfer) {
-            snapshot.startBlock?.let { block ->
-                Text(when (block) {
-                    TransferStartBlock.HistoryRecovery -> "Saved transfer history needs recovery before a new file can be chosen."
-                    TransferStartBlock.DocumentClosing -> "Waiting for a document operation to finish closing before a new file can be chosen."
-                    TransferStartBlock.IncomingClosing -> "Waiting for an incoming transfer connection to close before a new file can be chosen."
-                    TransferStartBlock.PreviousTransferRecovery -> "A previous transfer needs attention. Review its status in Transfers."
-                    TransferStartBlock.ActiveTransfer -> "Finish or cancel the current transfer in Transfers before choosing another file."
-                    TransferStartBlock.SessionClosing -> "A transfer connection still needs to close. Review its status in Transfers."
-                }, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        if (loadingRecipients) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (loadingRecipients) progressBar("loading")
         if (ready && !loadingRecipients && receiptPeers != null && recipients.isEmpty()) {
-            Text(emptyRecipientsMessage,
-                style = MaterialTheme.typography.bodyMedium)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onOpenDevices,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-                ) { Text("Devices") }
-                TextButton(onClick = onOpenPeople) { Text("People") }
-            }
+            label("empty", emptyRecipientsMessage)
+            action("devices", "Devices", click = onOpenDevices)
+            action("people", "People", click = onOpenPeople)
         }
-        if (recipientsExpanded) {
-            Column(Modifier.onFocusChanged { recipientCardsHaveFocus = it.hasFocus }.focusGroup(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                recipients.forEach { choice ->
-                    Card(Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(choice.deviceName.ifBlank { "Unnamed device" }, style = MaterialTheme.typography.titleSmall)
-                            // A missing name arrives as the full verification key; keep that in identity details.
-                            val accountName = choice.accountName.takeUnless {
-                                it.isBlank() || it.replace("\u200B", "") == choice.recipient.accountId
-                            }
-                            val accountLabel = accountName ?: "Account · ${choice.recipient.accountId.take(12)}"
-                            Text(accountLabel, style = MaterialTheme.typography.bodyMedium)
-                            val shortIdentity = if (accountName == null) "Device ${choice.recipient.deviceId.take(12)}"
-                                else "Device ${choice.recipient.deviceId.take(12)} · Account ${choice.recipient.accountId.take(12)}"
-                            Text(shortIdentity,
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            TransferIdentityDetails(choice.recipient) {
-                                Button(onClick = {
-                                    recipientsManuallyChosen = true
-                                    onSelectFile(choice.recipient)
-                                }, enabled = ready && snapshot.canStartTransfer) { Text("Choose files") }
-                            }
-                        }
-                    }
-                }
+        val choicesSeen = mutableMapOf<TransferRecipient, Int>()
+        if (recipientsExpanded) recipients.forEach { choice ->
+            val occurrence = choicesSeen[choice.recipient] ?: 0
+            choicesSeen[choice.recipient] = occurrence + 1
+            scope = listOf("choice", choice.recipient, occurrence)
+            parent = section(composer, scope)
+            label("device", choice.deviceName.ifBlank { "Unnamed device" })
+            val accountName = choice.accountName.takeUnless {
+                it.isBlank() || it.replace("\u200B", "") == choice.recipient.accountId
             }
+            val accountLabel = accountName ?: "Account · ${choice.recipient.accountId.take(12)}"
+
+            label("account", accountLabel)
+            val shortIdentity = if (accountName == null) "Device ${choice.recipient.deviceId.take(12)}"
+                else "Device ${choice.recipient.deviceId.take(12)} · Account ${choice.recipient.accountId.take(12)}"
+
+            label("short", shortIdentity)
+            val key = Disclosure("choice", choice.recipient, occurrence = occurrence)
+            val recipientCard = parent
+            parent = wrap(recipientCard, scope + "actions")
+            disclosure("toggle", if (key in expanded) "Hide identity" else "Identity details", key)
+            action("choose", "Choose files", ready && snapshot.canStartTransfer) { manual = true; onSelectFile(choice.recipient) }
+            parent = recipientCard
+            if (key in expanded) label("details", "Account\n${choice.recipient.accountId}\nDevice\n${choice.recipient.deviceId}")
         }
-        },
-        history = {
-        if (snapshot.entries.isNotEmpty()) Text("Transfers", style = MaterialTheme.typography.titleMedium)
+        parent = history
+        scope = listOf("history")
+        if (displayEntries.isNotEmpty()) label("title", "Transfers")
+        val incomingAnchor = incomingReview?.takeIf { ready && it.owner == snapshot.owner }
+            ?.let { displayEntries.firstOrNull(it::includes) }
+        var incomingHeader: View? = null
+        var submittedHeader: View? = null
+        val submitted = submittedTransfer?.takeIf { it.matches(snapshot) }
+        val idCounts = mutableMapOf<String, Int>()
         displayEntries.forEach { entry ->
-            key(snapshot.owner, entry.id) {
-                val submitted = submittedTransfer?.takeIf { it.id == entry.id && it.matches(snapshot) }
-                val reveal = remember { BringIntoViewRequester() }
-                var headerPlaced by remember(submitted, windowFocused) { mutableStateOf(false) }
-                val submittedRow = if (submitted == null || !windowFocused) Modifier else Modifier
-                    .bringIntoViewRequester(reveal)
-                    .onGloballyPositioned { headerPlaced = it.isAttached }
-                    .reportVisibleTransferHeader {
-                        if (windowInfo.isWindowFocused) onSubmittedTransferShown(submitted)
-                    }
-                LaunchedEffect(submitted, requestedSubmittedTransfer, windowFocused, headerPlaced) {
-                    if (windowFocused && headerPlaced && submitted != null && submitted == requestedSubmittedTransfer) reveal.bringIntoView()
-                }
-                Card(Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val filename = entry.offer?.fileName ?: if (entry.phase == TransferPhase.Preparing)
-                            "Preparing selected file" else "Selected file"
-                        val compactReceipt = entry.phase in setOf(TransferPhase.Completed, TransferPhase.SavedToProvider) &&
-                            entry.error == null && !entry.sessionCleanupPending && !entry.canResolve &&
-                            entry.offer?.let { it.size >= 0 && entry.transferredBytes == it.size } == true
-                        val cleanSavedReceipt = compactReceipt && entry.historicalReceipt
-                        val cleanDeliveredReceipt = compactReceipt && !entry.incoming && entry.phase == TransferPhase.Completed &&
-                            entry.restoredVerifiedOutgoing && entry !== foregroundEntry && entry.timing == null
-                        val discloseFromTitle = cleanSavedReceipt || cleanDeliveredReceipt
-                        val reference = entry.offer?.let { offer ->
-                            val references = referencesByFile[Triple(entry.incoming, entry.recipient, offer.fileName)].orEmpty()
-                            if (references.size <= 1) null else {
-                                val prefix = offer.id.take(8)
-                                if (references.count { it.startsWith(prefix) } == 1) "$prefix…" else offer.id
-                            }
-                        }
-                        val compactPaused = !entry.incoming && entry.phase == TransferPhase.ReadyToResume &&
-                            entry.error == null && !entry.sessionCleanupPending && !entry.canResolve
-                        val pausedReference = reference.takeIf { compactPaused }
-                        var receiptDetailsOpen by remember(discloseFromTitle) { mutableStateOf(false) }
-                        Column(submittedRow, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (discloseFromTitle) {
-                                TransferReceiptTitle(filename, reference, receiptDetailsOpen,
-                                    identityOnly = cleanDeliveredReceipt) { receiptDetailsOpen = !receiptDetailsOpen }
-                            } else {
-                                Text(filename, style = MaterialTheme.typography.titleMedium,
-                                    modifier = if (entry === incomingAnchor) Modifier.bringIntoViewRequester(incomingBounds) else Modifier)
-                            }
-                            if (compactReceipt || pausedReference != null) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(phaseLabel(entry), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                                    if (compactReceipt) {
-                                        Text(formatTransferBytes(checkNotNull(entry.offer).size), style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.align(Alignment.CenterVertically))
-                                    } else {
-                                        Text("Transfer $pausedReference", style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.align(Alignment.CenterVertically))
-                                    }
-                                }
-                            } else {
-                                Text(phaseLabel(entry), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                            }
-                        }
-                        val progress = transferProgressPresentation(entry.phase, entry.transferredBytes, entry.offer?.size)
-                        val outgoingCheckpoint = !entry.incoming && entry.phase != TransferPhase.Completed &&
-                            entry.offer?.size?.let { it > 0 && entry.transferredBytes in 0..it } == true
-                        val byteLabel = when {
-                            outgoingCheckpoint && entry.transferredBytes == 0L ->
-                                "No file data confirmed in this attempt · ${formatTransferBytes(checkNotNull(entry.offer).size)} file"
-                            outgoingCheckpoint -> "Last confirmed: ${progress.byteLabel}"
-                            else -> progress.byteLabel
-                        }
-                        if (!compactReceipt && (entry.offer != null || progress.indeterminate)) {
-                            Text(byteLabel + (progress.percent?.let { " · $it%" } ?: ""),
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        progress.fraction?.let { fraction ->
-                            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                        }
-                        if (progress.indeterminate) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (progress.awaitingVerification) {
-                            Text(if (entry.incoming) "File bytes received; waiting to save and verify."
-                                else "File bytes transferred; waiting for the recipient to save and verify.",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (entry.historicalReceipt) {
-                            Text("Saved earlier · Current file not rechecked", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        val newIncomingOffer = entry.incoming && entry.phase == TransferPhase.AwaitingDestination &&
-                            entry.destinationUri == null && !entry.historicalReceipt
-                        val pausedOutgoing = !entry.incoming && entry.phase == TransferPhase.ReadyToResume
-                        val recipient = entry.recipient
-                        val name = if (ready && (compactReceipt || newIncomingOffer || pausedOutgoing)) {
-                            receiptPeers?.singleOrNull { it.recipient == recipient }?.receiptDeviceName()
-                        } else null
-                        if (compactReceipt || newIncomingOffer) {
-                            val peers = peersByDevicePrefix[recipient.deviceId.take(12)].orEmpty().asSequence()
-                            val device = distinguishingTransferIdentityPrefix(recipient.deviceId, peers.map { it.deviceId })
-                            val sameDeviceAccounts = peers.filter { it.deviceId == recipient.deviceId && it.accountId != recipient.accountId }
-                            val account = distinguishingTransferIdentityPrefix(recipient.accountId, sameDeviceAccounts.map { it.accountId })
-                            val peer = if (name == null) "device $device" else "$name · $device"
-                            val label = if (entry.incoming) "From $peer" else "To $peer"
-                            Text(if (!newIncomingOffer && sameDeviceAccounts.any()) "$label · Account $account" else label,
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (newIncomingOffer) {
-                                Text("Account $account", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                val device = recipient.deviceId.take(12)
-                                val peer = if (name == null) "device $device" else "$name · $device"
-                                Text(if (entry.incoming) "From $peer" else "To $peer", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Account ${entry.recipient.accountId.take(12)}", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        if (!discloseFromTitle && !compactPaused && reference != null) {
-                            Text("Transfer $reference", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        TransferHistoryDetails(entry,
-                            receiptTitleExpanded = receiptDetailsOpen.takeIf { discloseFromTitle },
-                            pausedReference = pausedReference,
-                            onResume = if (compactPaused) ({ onResume(entry.id) }) else null,
-                            resumeEnabled = ready && snapshot.canStartTransfer)
-                        entry.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        when {
-                            entry.incoming && entry.phase == TransferPhase.AwaitingDestination ->
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (entry.destinationUri == null) {
-                                        Button(onClick = { onChooseDestination(entry.id) }, enabled = ready && snapshot.canStartTransfer) { Text("Save to…") }
-                                    } else {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            if (entry.historicalReceipt) {
-                                                Text("Acknowledging this receipt does not write the document again; its current contents have not been rechecked.",
-                                                    style = MaterialTheme.typography.bodySmall)
-                                            }
-                                            Button(onClick = { onAcceptSavedDestination(entry.id) }, enabled = ready && snapshot.canStartTransfer) {
-                                                Text(if (entry.historicalReceipt) "Acknowledge previous receipt" else "Resume save")
-                                            }
-                                        }
-                                    }
-                                    TextButton(onClick = { onDecline(entry.id) }, enabled = ready) { Text("Decline") }
-                                }
-                            entry.phase == TransferPhase.OutcomeUnknown -> {
-                                if (entry.canResolve) {
-                                    Text("Check and close the earlier connection. Your saved file is kept; this does not send it again.", style = MaterialTheme.typography.bodySmall)
-                                    OutlinedButton(onClick = { onResolve(entry.id) }, enabled = ready,
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)) { Text("Finish previous attempt") }
-                                } else {
-                                    Text("The earlier connection could not be identified. Your saved file is kept and will not be sent again automatically.",
-                                        style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                            entry.sessionCleanupPending && entry.phase in setOf(TransferPhase.Interrupted,
-                                TransferPhase.Completed, TransferPhase.SavedToProvider, TransferPhase.Cancelled, TransferPhase.Declined) -> {
-                                OutlinedButton(onClick = { onCloseSession(entry.id) }, enabled = ready) { Text("Finish session cleanup") }
-                            }
-                            !compactPaused && !entry.incoming && entry.phase in setOf(TransferPhase.ReadyToResume, TransferPhase.Interrupted) -> {
-                                Text("Resuming checks the recipient's saved position.", style = MaterialTheme.typography.bodySmall)
-                                OutlinedButton(onClick = { onResume(entry.id) }, enabled = ready && snapshot.canStartTransfer,
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)) { Text("Resume") }
-                            }
-                            entry.phase in setOf(TransferPhase.Preparing, TransferPhase.AwaitingAcceptance, TransferPhase.Sending,
-                                TransferPhase.Receiving, TransferPhase.SavingToProvider) -> {
-                                OutlinedButton(onClick = { onCancel(entry.id) }, enabled = ready) { Text("Cancel") }
-                            }
-                        }
-                    }
+            val occurrence = idCounts[entry.id] ?: 0
+            idCounts[entry.id] = occurrence + 1
+            scope = listOf("entry", entry.id, entry.recipient, entry.incoming, occurrence)
+            val card = section(history, scope)
+            parent = section(card, scope + "header")
+            val filename = entry.offer?.fileName ?: if (entry.phase == TransferPhase.Preparing)
+                "Preparing selected file" else "Selected file"
+            val compactReceipt = entry.phase in setOf(TransferPhase.Completed, TransferPhase.SavedToProvider) &&
+                entry.error == null && !entry.sessionCleanupPending && !entry.canResolve &&
+                entry.offer?.let { it.size >= 0 && entry.transferredBytes == it.size } == true
+            val cleanSavedReceipt = compactReceipt && entry.historicalReceipt
+            val cleanDeliveredReceipt = compactReceipt && !entry.incoming && entry.phase == TransferPhase.Completed &&
+                entry.restoredVerifiedOutgoing && entry !== foregroundEntry && entry.timing == null
+            val discloseFromTitle = cleanSavedReceipt || cleanDeliveredReceipt
+            val reference = entry.offer?.let { offer ->
+                val references = referencesByFile[Triple(entry.incoming, entry.recipient, offer.fileName)].orEmpty()
+                if (references.size <= 1) null else {
+                    val prefix = offer.id.take(8)
+                    if (references.count { it.startsWith(prefix) } == 1) "$prefix…" else offer.id
                 }
             }
+            val compactPaused = !entry.incoming && entry.phase == TransferPhase.ReadyToResume &&
+                entry.error == null && !entry.sessionCleanupPending && !entry.canResolve
+            val pausedReference = reference.takeIf { compactPaused }
+
+            val titleKey = Disclosure("title", entry.recipient, entry.id, occurrence, entry.incoming)
+            val title = if (discloseFromTitle) disclosure("titleButton",
+                filename + (reference?.let { "\nTransfer $it" } ?: ""), titleKey)
+            else label("filename", filename)
+            if (entry === incomingAnchor) incomingHeader = title
+            if (submitted?.id == entry.id) submittedHeader = parent
+            if (compactReceipt || pausedReference != null) parent = wrap(parent, scope + "status")
+            label("phase", phaseLabel(entry), live = true)
+            if (compactReceipt) label("size", formatTransferBytes(checkNotNull(entry.offer).size))
+            else if (pausedReference != null) label("pausedRef", "Transfer $pausedReference")
+            parent = card
+            val progress = transferProgressPresentation(entry.phase, entry.transferredBytes, entry.offer?.size)
+            val outgoingCheckpoint = !entry.incoming && entry.phase != TransferPhase.Completed &&
+                entry.offer?.size?.let { it > 0 && entry.transferredBytes in 0..it } == true
+            val byteLabel = when {
+                outgoingCheckpoint && entry.transferredBytes == 0L ->
+                    "No file data confirmed in this attempt · ${formatTransferBytes(checkNotNull(entry.offer).size)} file"
+                outgoingCheckpoint -> "Last confirmed: ${progress.byteLabel}"
+                else -> progress.byteLabel
+            }
+
+            if (!compactReceipt && (entry.offer != null || progress.indeterminate))
+                label("bytes", byteLabel + (progress.percent?.let { " · $it%" } ?: ""))
+            progress.fraction?.let { progressBar("progress", it) }
+            if (progress.indeterminate) progressBar("waiting")
+            if (progress.awaitingVerification) label("verify", if (entry.incoming)
+                "File bytes received; waiting to save and verify." else "File bytes transferred; waiting for the recipient to save and verify.")
+            if (entry.historicalReceipt) label("earlier", "Saved earlier · Current file not rechecked")
+            val newIncomingOffer = entry.incoming && entry.phase == TransferPhase.AwaitingDestination &&
+                entry.destinationUri == null && !entry.historicalReceipt
+            val pausedOutgoing = !entry.incoming && entry.phase == TransferPhase.ReadyToResume
+            val recipient = entry.recipient
+            val name = if (ready && (compactReceipt || newIncomingOffer || pausedOutgoing)) {
+                receiptPeers?.singleOrNull { it.recipient == recipient }?.receiptDeviceName()
+            } else null
+            if (compactReceipt || newIncomingOffer) {
+                val peers = peersByDevicePrefix[recipient.deviceId.take(12)].orEmpty().asSequence()
+                val device = distinguishingTransferIdentityPrefix(recipient.deviceId, peers.map { it.deviceId })
+                val sameDeviceAccounts = peers.filter { it.deviceId == recipient.deviceId && it.accountId != recipient.accountId }
+                val account = distinguishingTransferIdentityPrefix(recipient.accountId, sameDeviceAccounts.map { it.accountId })
+                val peer = if (name == null) "device $device" else "$name · $device"
+                val direction = if (entry.incoming) "From $peer" else "To $peer"
+
+                label("peer", if (!newIncomingOffer && sameDeviceAccounts.any()) "$direction · Account $account" else direction)
+                if (newIncomingOffer) label("account", "Account $account")
+            } else {
+                val device = recipient.deviceId.take(12)
+                val peer = if (name == null) "device $device" else "$name · $device"
+                label("peer", if (entry.incoming) "From $peer" else "To $peer")
+                label("account", "Account ${recipient.accountId.take(12)}")
+            }
+            if (!discloseFromTitle && !compactPaused && reference != null) label("reference", "Transfer $reference")
+            val identityKey = Disclosure("identity", recipient, entry.id, occurrence, entry.incoming)
+            val receiptKey = Disclosure(if (entry.incoming) "incomingReceipt" else "outgoingReceipt", recipient, entry.id, occurrence, entry.historicalReceipt)
+            val senderTiming = entry.timing.takeIf { !entry.incoming && entry.phase == TransferPhase.Completed }
+            val hasReceipt = entry.historicalReceipt || entry.phase == TransferPhase.SavedToProvider || senderTiming != null
+            if (!discloseFromTitle) {
+                parent = wrap(card, scope + "actions")
+                val identity = if (identityKey in expanded) "Hide identity" else "Identity details"
+                disclosure("identityButton", identity, identityKey).contentDescription =
+                    pausedReference?.let { "$identity for transfer $it" }
+                if (hasReceipt) disclosure("receiptButton", if (receiptKey in expanded) "Hide receipt" else "Receipt details", receiptKey)
+                if (compactPaused) action("resume", "Resume", ready && snapshot.canStartTransfer) { onResume(entry.id) }
+                    .contentDescription = pausedReference?.let { "Resume transfer $it" }
+                parent = card
+            }
+            if (if (discloseFromTitle) titleKey in expanded else identityKey in expanded) {
+                entry.offer?.let { label("fullReference", "Transfer reference\n${it.id}") }
+                label("fullIdentity", "Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}")
+                if (compactPaused) label("resumeHint", "Resuming checks the recipient's saved position.")
+            }
+            if (hasReceipt && (if (discloseFromTitle) titleKey in expanded else receiptKey in expanded)) {
+                if (senderTiming != null) {
+                    val timing = transferTimingPresentation(senderTiming)
+                    label("payload", timing.payload)
+                    label("rate", timing.rate)
+                    label("confirmation", timing.confirmation)
+                    label("timingHint", "Confirmation wait includes waiting for the recipient to save and confirm.")
+                } else label("receiptDetails", if (entry.historicalReceipt)
+                    "Already received and verified earlier. Acknowledging this receipt does not write the document again; its current contents have not been rechecked."
+                    else "Saved and verified with your chosen document provider. Cloud upload may finish separately.")
+            }
+            entry.error?.let { label("error", it, error = true) }
+            when {
+                entry.incoming && entry.phase == TransferPhase.AwaitingDestination -> {
+                    if (entry.destinationUri == null) action("save", "Save to…", ready && snapshot.canStartTransfer) { onChooseDestination(entry.id) }
+                    else {
+                        if (entry.historicalReceipt) label("ackHint", "Acknowledging this receipt does not write the document again; its current contents have not been rechecked.")
+                        action("accept", if (entry.historicalReceipt) "Acknowledge previous receipt" else "Resume save",
+                            ready && snapshot.canStartTransfer) { onAcceptSavedDestination(entry.id) }
+                    }
+                    action("decline", "Decline", ready) { onDecline(entry.id) }
+                }
+                entry.phase == TransferPhase.OutcomeUnknown -> {
+                    if (entry.canResolve) {
+                        label("resolveHint", "Check and close the earlier connection. Your saved file is kept; this does not send it again.")
+                        action("resolve", "Finish previous attempt", ready) { onResolve(entry.id) }
+                    } else label("unknown", "The earlier connection could not be identified. Your saved file is kept and will not be sent again automatically.")
+                }
+                entry.sessionCleanupPending && entry.phase in setOf(TransferPhase.Interrupted, TransferPhase.Completed,
+                    TransferPhase.SavedToProvider, TransferPhase.Cancelled, TransferPhase.Declined) ->
+                    action("cleanup", "Finish session cleanup", ready) { onCloseSession(entry.id) }
+                !compactPaused && !entry.incoming && entry.phase in setOf(TransferPhase.ReadyToResume, TransferPhase.Interrupted) -> {
+                    label("resumeHint", "Resuming checks the recipient's saved position.")
+                    action("resume", "Resume", ready && snapshot.canStartTransfer) { onResume(entry.id) }
+                }
+                entry.phase in setOf(TransferPhase.Preparing, TransferPhase.AwaitingAcceptance, TransferPhase.Sending,
+                    TransferPhase.Receiving, TransferPhase.SavingToProvider) -> action("cancel", "Cancel", ready) { onCancel(entry.id) }
+            }
         }
-        },
-    )
+        retireUnused()
+        if (incomingReview == null) handledReview = null
+        if (submitted != requestedSubmittedTransfer || submitted != revealed) revealed = null
+        var reported = false
+        visibilityCheck = check@{
+            if (closed || currentBinding !== binding || !view.isAttachedToWindow || !view.isShown ||
+                view.windowVisibility != View.VISIBLE || !view.hasWindowFocus()) {
+                revealed = null
+                reported = false
+                return@check
+            }
+            if (ready && incomingReview != null && incomingReview.owner == owner && handledReview != (incomingReview to incomingAnchor?.id)) {
+                handledReview = incomingReview to incomingAnchor?.id
+                incomingHeader?.let { if (incomingReviewCurrent(incomingReview) && currentBinding === binding && it.isShown) reveal(it) }
+                if (currentBinding === binding && view.isShown && view.hasWindowFocus()) onIncomingReviewFinished(incomingReview)
+                return@check
+            }
+
+            val header = submittedHeader ?: return@check
+            if (submitted == null || !header.isShown || header.width <= 0 || header.height <= 0) return@check
+            if (submitted == requestedSubmittedTransfer && revealed != submitted) {
+                revealed = submitted
+                reveal(header)
+            }
+            val bounds = Rect()
+            if (header.getLocalVisibleRect(bounds) &&
+                bounds.contains(0, 0, header.width, header.height)) {
+                if (!reported && binding === currentBinding && header.hasWindowFocus()) {
+                    reported = true
+                    onSubmittedTransferShown(submitted)
+                }
+            } else reported = false
+        }
+        view.invalidate()
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        binding = Any()
+        visibilityCheck = null
+        update = null
+        paletteRegistration.close()
+        view.removeOnAttachStateChangeListener(attach)
+        if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnPreDrawListener(preDraw)
+        ui.release(view)
+        nodes.clear()
+        positions.clear()
+        used.clear()
+        pendingState = null
+        expanded.clear()
+    }
 }
 
-/** Keep the same composition and focus nodes while only their measured placement changes. */
-@Composable
-private fun AdaptiveTransferColumns(
-    composer: @Composable ColumnScope.(Boolean) -> Unit,
-    history: @Composable ColumnScope.() -> Unit,
-) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val wide = with(density) {
-            val textScale = fontScale.coerceAtLeast(1f)
-            constraints.hasBoundedWidth && constraints.maxWidth >=
-                (280.dp.toPx() * textScale).roundToInt() + 24.dp.roundToPx() +
-                (360.dp.toPx() * textScale).roundToInt()
+/** Place the same two columns from the current width spec before measuring their children. */
+private class TransferPanelColumns(
+    context: Context,
+    private val composer: View,
+    private val history: View,
+    private val onMeasured: (wide: Boolean, metricsChanged: Boolean) -> Unit,
+) : ViewGroup(context) {
+    private var wide = false
+    private var horizontalGap = 0
+    private var stackedGap = 0
+    private var previousMetrics: Pair<Float, Float>? = null
+
+    init {
+        addView(composer)
+        addView(history)
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val density = resources.displayMetrics.density
+        val fontScale = resources.configuration.fontScale
+        val scale = density * fontScale.coerceAtLeast(1f)
+        val unboundedHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        val boundedWidth = MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED
+        val width = if (boundedWidth) MeasureSpec.getSize(widthSpec) else {
+            composer.measure(widthSpec, unboundedHeight)
+            history.measure(widthSpec, unboundedHeight)
+            maxOf(composer.measuredWidth, history.measuredWidth)
         }
-        Layout(modifier = Modifier.fillMaxWidth(), content = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { composer(!wide) }
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = history)
-        }) { children, constraints ->
-        val textScale = fontScale.coerceAtLeast(1f)
-        val gap = 24.dp.roundToPx()
-        val historyMinimum = (360.dp.toPx() * textScale).roundToInt()
-        val composerWidth = if (wide) minOf((320.dp.toPx() * textScale).roundToInt(),
-            constraints.maxWidth - gap - historyMinimum) else constraints.maxWidth
-        val composerPlaceable = children[0].measure(constraints.copy(minWidth = 0, maxWidth = composerWidth, minHeight = 0))
-        val historyWidth = if (wide) constraints.maxWidth - composerWidth - gap else constraints.maxWidth
-        val historyPlaceable = children[1].measure(constraints.copy(minWidth = 0, maxWidth = historyWidth, minHeight = 0))
-        val stackedGap = if (historyPlaceable.height > 0) 12.dp.roundToPx() else 0
-        val contentHeight = if (wide) maxOf(composerPlaceable.height, historyPlaceable.height)
-            else composerPlaceable.height + stackedGap + historyPlaceable.height
-        layout(constraints.constrainWidth(if (wide) composerWidth + gap + historyPlaceable.width
-            else maxOf(composerPlaceable.width, historyPlaceable.width)), constraints.constrainHeight(contentHeight)) {
-            composerPlaceable.placeRelative(0, 0)
-            historyPlaceable.placeRelative(if (wide) composerWidth + gap else 0,
-                if (wide) 0 else composerPlaceable.height + stackedGap)
+        horizontalGap = (24 * density).roundToInt()
+        val historyMinimum = (360 * scale).roundToInt()
+        wide = boundedWidth && width >= (280 * scale).roundToInt() + horizontalGap + historyMinimum
+        val composerWidth = if (wide) minOf((320 * scale).roundToInt(),
+            width - horizontalGap - historyMinimum) else width
+        val historyWidth = if (wide) width - composerWidth - horizontalGap else width
+        composer.measure(MeasureSpec.makeMeasureSpec(composerWidth, MeasureSpec.EXACTLY), unboundedHeight)
+        history.measure(MeasureSpec.makeMeasureSpec(historyWidth, MeasureSpec.EXACTLY), unboundedHeight)
+        stackedGap = if (history.measuredHeight > 0) (12 * density).roundToInt() else 0
+        val height = if (wide) maxOf(composer.measuredHeight, history.measuredHeight)
+            else composer.measuredHeight + stackedGap + history.measuredHeight
+        setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(height, heightSpec))
+        if (width > 0) {
+            val metrics = density to fontScale
+            val metricsChanged = previousMetrics != metrics
+            previousMetrics = metrics
+            onMeasured(wide, metricsChanged)
         }
+    }
+
+    override fun onConfigurationChanged(next: Configuration) {
+        super.onConfigurationChanged(next)
+        requestLayout()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        fun place(child: View, start: Int, y: Int) {
+            val x = if (layoutDirection == LAYOUT_DIRECTION_RTL) width - start - child.measuredWidth else start
+            child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
         }
+        place(composer, 0, 0)
+        if (wide) place(history, composer.measuredWidth + horizontalGap, 0)
+        else place(history, 0, composer.measuredHeight + stackedGap)
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun TransferHistoryDetails(
-    entry: TransferView,
-    receiptTitleExpanded: Boolean?,
-    pausedReference: String?,
-    onResume: (() -> Unit)? = null,
-    resumeEnabled: Boolean = false,
-) {
-    var identityExpanded by remember(entry.id, entry.recipient) { mutableStateOf(false) }
-    val identityBounds = remember(entry.id, entry.recipient) { BringIntoViewRequester() }
-    var identityFocused by remember(entry.id, entry.recipient) { mutableStateOf(false) }
-    var identitySize by remember(entry.id, entry.recipient) { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(identityFocused, identityExpanded, identitySize) {
-        // Collapsing long details changes the scroll range while this same control keeps focus.
-        // Reveal its measured collapsed bounds; do not move focus or fight ordinary scrolling.
-        if (identityFocused && !identityExpanded && identitySize.width > 0 && identitySize.height > 0) {
-            identityBounds.bringIntoView()
-        }
+/** Flow the retained labels and controls without changing reading or keyboard order. */
+private class TransferWrapRow(context: Context) : LinearLayout(context) {
+    private class Line {
+        val children = mutableListOf<View>()
+        var width = 0
+        var height = 0
     }
-    var receiptExpanded by remember(entry.id, entry.historicalReceipt) { mutableStateOf(false) }
-    val senderTiming = entry.timing.takeIf { !entry.incoming && entry.phase == TransferPhase.Completed }
-    val hasReceipt = entry.historicalReceipt || entry.phase == TransferPhase.SavedToProvider || senderTiming != null
-    if (receiptTitleExpanded == null) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val identityLabel = if (identityExpanded) "Hide identity" else "Identity details"
-        TextButton(onClick = { identityExpanded = !identityExpanded }, modifier = Modifier
-            .bringIntoViewRequester(identityBounds)
-            .onSizeChanged { identitySize = it }
-            .onFocusChanged { identityFocused = it.isFocused }
-            .semantics {
-                stateDescription = if (identityExpanded) "Expanded" else "Collapsed"
-                if (pausedReference != null) contentDescription = "$identityLabel for transfer $pausedReference"
-            }) { Text(identityLabel) }
-        if (hasReceipt) {
-            TextButton(onClick = { receiptExpanded = !receiptExpanded }, modifier = Modifier.semantics {
-                stateDescription = if (receiptExpanded) "Expanded" else "Collapsed"
-            }) { Text(if (receiptExpanded) "Hide receipt" else "Receipt details") }
-        }
-        if (onResume != null) {
-            OutlinedButton(onClick = onResume, enabled = resumeEnabled,
-                modifier = if (pausedReference == null) Modifier else Modifier.semantics {
-                    contentDescription = "Resume transfer $pausedReference"
-                },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)) { Text("Resume") }
-        }
-    }
-    if (receiptTitleExpanded ?: identityExpanded) {
-        entry.offer?.let { Text("Transfer reference\n${it.id}", style = MaterialTheme.typography.bodySmall) }
-        Text("Account\n${entry.recipient.accountId}\nDevice\n${entry.recipient.deviceId}",
-            style = MaterialTheme.typography.bodySmall)
-        if (onResume != null) {
-            Text("Resuming checks the recipient's saved position.", style = MaterialTheme.typography.bodySmall)
-        }
-    }
-    val showReceipt = hasReceipt && (receiptTitleExpanded ?: receiptExpanded)
-    if (showReceipt && senderTiming != null) {
-        val timing = transferTimingPresentation(senderTiming)
-        Text(timing.payload, style = MaterialTheme.typography.bodySmall)
-        Text(timing.rate, style = MaterialTheme.typography.bodySmall)
-        Text(timing.confirmation, style = MaterialTheme.typography.bodySmall)
-        Text("Confirmation wait includes waiting for the recipient to save and confirm.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    } else if (showReceipt) {
-        Text(if (entry.historicalReceipt)
-            "Already received and verified earlier. Acknowledging this receipt does not write the document again; its current contents have not been rechecked."
-            else "Saved and verified with your chosen document provider. Cloud upload may finish separately.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
 
-@Composable
-private fun TransferReceiptTitle(
-    filename: String,
-    reference: String?,
-    expanded: Boolean,
-    identityOnly: Boolean,
-    onToggle: () -> Unit,
-) {
-    val bounds = remember { BringIntoViewRequester() }
-    var focused by remember { mutableStateOf(false) }
-    var size by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(focused, expanded, size) {
-        if (focused && !expanded && size.width > 0 && size.height > 0) bounds.bringIntoView()
-    }
-    val keyboardOutline = focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    val outline = if (keyboardOutline) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, MaterialTheme.shapes.small)
-        else Modifier
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        .bringIntoViewRequester(bounds)
-        .onSizeChanged { size = it }
-        .onFocusChanged { focused = it.isFocused }
-        .clickable(role = Role.Button, onClick = onToggle,
-            onClickLabel = if (!identityOnly) null else if (expanded) "Hide identity details" else "Show identity details")
-        .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
-        .then(outline)
-        .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(filename, style = MaterialTheme.typography.titleMedium)
-            if (reference != null) Text("Transfer $reference", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-            contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-    }
-}
+    private val lines = mutableListOf<Line>()
+    private var horizontalGap = 0
+    private var verticalGap = 0
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun TransferIdentityDetails(
-    recipient: TransferRecipient,
-    action: @Composable () -> Unit = {},
-) {
-    var expanded by remember(recipient) { mutableStateOf(false) }
-    FlowRow(Modifier.fillMaxWidth().testTag("transfer-recipient-actions"),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide identity" else "Identity details") }
-        action()
+    init { orientation = HORIZONTAL }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        lines.clear()
+        val density = resources.displayMetrics.density
+        horizontalGap = (8 * density).roundToInt()
+        verticalGap = (4 * density).roundToInt()
+        val bounded = MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED
+        val width = if (bounded) MeasureSpec.getSize(widthSpec) else Int.MAX_VALUE
+        val childWidthSpec = if (bounded) MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST) else widthSpec
+        val unboundedHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+
+        for (index in 0 until childCount) {
+            val child = getChildAt(index)
+            if (child.visibility == GONE) continue
+            child.measure(childWidthSpec, unboundedHeight)
+            if (child is NativeMaterialButtonView) {
+                val minimum = (child.minimumTouchTargetDp * density).roundToInt()
+                val touchWidth = maxOf(minimum, child.measuredWidth).coerceAtMost(width)
+                val touchHeight = maxOf(minimum, child.measuredHeight)
+                child.measure(MeasureSpec.makeMeasureSpec(touchWidth, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(touchHeight, MeasureSpec.EXACTLY))
+            }
+
+            val last = lines.lastOrNull()
+            val line = if (last == null || last.width + horizontalGap + child.measuredWidth > width) {
+                Line().also(lines::add)
+            } else last
+            if (line.children.isNotEmpty()) line.width += horizontalGap
+            line.children.add(child)
+            line.width += child.measuredWidth
+            line.height = maxOf(line.height, child.measuredHeight)
+        }
+        val measuredWidth = lines.maxOfOrNull { it.width } ?: 0
+        val measuredHeight = lines.sumOf { it.height } + (lines.size - 1).coerceAtLeast(0) * verticalGap
+        setMeasuredDimension(resolveSize(measuredWidth, widthSpec), resolveSize(measuredHeight, heightSpec))
     }
-    if (expanded) {
-        Text("Account\n${recipient.accountId}\nDevice\n${recipient.deviceId}",
-            style = MaterialTheme.typography.bodySmall)
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        var y = 0
+        for (line in lines) {
+            var start = 0
+            for (child in line.children) {
+                val x = if (layoutDirection == LAYOUT_DIRECTION_RTL) width - start - child.measuredWidth else start
+                val childTop = y + (line.height - child.measuredHeight) / 2
+                child.layout(x, childTop, x + child.measuredWidth, childTop + child.measuredHeight)
+                start += child.measuredWidth + horizontalGap
+            }
+            y += line.height + verticalGap
+        }
     }
 }
 

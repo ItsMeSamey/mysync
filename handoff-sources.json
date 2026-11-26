@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/SmallThingz/centeral",
-  "main_branch": "handoff-20261124-centeral",
+  "main_branch": "android-kotlin-ui-20261127-main",
   "main_base": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
   "snapshot_type": "source-only checkpoints rooted in parentless snapshots",
   "layout": "same-parent sibling directories",
@@ -14,9 +14,9 @@
     },
     {
       "directory": "centeralsync",
-      "branch": "handoff-20261124-centeralsync",
-      "commit": "09873e085860d6032eee4f36ed4cb6b44b090274",
-      "tree": "7e232453861b6d6d6dde3184d758c05948f24f44",
+      "branch": "android-kotlin-ui-20261127-sync",
+      "commit": "d1ee11a10876c5fc4c4c0aabdeedd3477063c461",
+      "tree": "3d99d34f87869f92e823b9c4ca99b189a7a00135",
       "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
     }
   ]

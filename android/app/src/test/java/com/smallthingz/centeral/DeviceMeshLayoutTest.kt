@@ -1,34 +1,28 @@
 package com.smallthingz.centeral
 
 import android.app.Application
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.BaseInputConnection
+import android.widget.EditText
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.test.platform.app.InstrumentationRegistry
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.network.VpnStatus
 import java.time.Duration
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,8 +35,13 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeToggleRow
+import smallthingz.ui.scroll.NativeVerticalViewport
+import smallthingz.ui.text.view.ParagraphView
 
-/** Actual Compose projections/callbacks only; no Provider, JNI, consent grant or VPN activation. */
+/** Native presentation fixtures with local callbacks; no Provider, JNI, consent grant or VPN activation. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE, qualifiers = "w360dp-h640dp-mdpi")
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -119,6 +118,111 @@ class DeviceMeshLayoutTest {
         assertTrue(installedDeviceAddresses(state, VpnStatus.Connecting).isEmpty())
     }
 
+    private fun descendants(root: View): List<View> = buildList {
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE) return
+            add(view)
+            if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
+        }
+        visit(root)
+    }
+
+    private fun displayedText(view: View): String? = when (view) {
+        is ParagraphView -> view.getText()
+        is EditText -> null // The query is editable input, not a result label.
+        is TextView -> view.text.toString()
+        else -> null
+    }
+
+    private fun boundsInDecor(view: View, rectangle: RectF = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())): RectF {
+        val matrix = Matrix()
+        view.transformMatrixToGlobal(matrix)
+        view.rootView.transformMatrixToLocal(matrix)
+        return RectF(rectangle).also { matrix.mapRect(it) }
+    }
+
+    private fun inside(bounds: RectF, outer: RectF) = !bounds.isEmpty &&
+        bounds.left >= outer.left - .5f && bounds.right <= outer.right + .5f &&
+        bounds.top >= outer.top - .5f && bounds.bottom <= outer.bottom + .5f
+
+    private fun visible(view: View, area: RectF = boundsInDecor(view)): Boolean {
+        if (!view.isShown || !view.isAttachedToWindow || !inside(area, boundsInDecor(view.rootView))) return false
+        val ancestors = generateSequence(view) { it.parent as? View }
+        for (ancestor in ancestors) {
+            if (ancestor.alpha <= 0f) return false
+            ancestor.clipBounds?.let { if (!inside(area, boundsInDecor(ancestor, RectF(it)))) return false }
+            if (ancestor === view || ancestor !is ViewGroup) continue
+            if ((ancestor.clipChildren || ancestor.clipToOutline) && !inside(area, boundsInDecor(ancestor))) return false
+            val padded = ancestor.paddingLeft != 0 || ancestor.paddingTop != 0 || ancestor.paddingRight != 0 || ancestor.paddingBottom != 0
+            if (padded && ancestor.clipToPadding && !inside(area, paddedBounds(ancestor))) return false
+        }
+        return true
+    }
+
+    private fun paddedBounds(view: View) = boundsInDecor(view, RectF(
+        view.paddingLeft.toFloat(), view.paddingTop.toFloat(),
+        (view.width - view.paddingRight).toFloat(), (view.height - view.paddingBottom).toFloat(),
+    ))
+
+    private fun scrollOwner(view: View) = generateSequence(view.parent as? View) { it.parent as? View }
+        .filterIsInstance<ScrollView>().first()
+
+    private fun maxScroll(scroll: ScrollView) =
+        (scroll.getChildAt(0).height - scroll.height + scroll.paddingTop + scroll.paddingBottom).coerceAtLeast(0)
+
+    private fun scrollBy(scroll: ScrollView, pixels: Float) = scroll.scrollBy(0, pixels.roundToInt())
+
+    private fun touchBounds(view: View): RectF {
+        val hit = Rect().also(view::getHitRect)
+        val parent = view.parent as View
+        hit.offset(-parent.scrollX, -parent.scrollY)
+        return boundsInDecor(parent, RectF(hit))
+    }
+
+    private data class TextLine(val left: Float, val top: Float, val right: Float, val bottom: Float,
+        val end: Int, val ellipsized: Boolean)
+
+    /** Use the layout that drew the glyphs, including the native widget's text origin. */
+    private fun checkedLines(view: View, value: String): List<TextLine> {
+        assertEquals(value, displayedText(view))
+        val lines = when (view) {
+            is ParagraphView -> {
+                val layout = requireNotNull(view.currentParagraph)
+                assertEquals(value, layout.paragraphIntrinsics.text)
+                assertFalse(layout.didExceedMaxLines)
+                assertTrue(layout.height <= view.height - view.paddingTop - view.paddingBottom + .5f)
+                List(layout.lineCount) { i -> TextLine(layout.getLineLeft(i), layout.getLineTop(i),
+                    layout.getLineRight(i), layout.getLineBottom(i), layout.getLineEnd(i), layout.isLineEllipsized(i)) }
+            }
+            is TextView -> {
+                val layout = requireNotNull(view.layout)
+                assertEquals(value, layout.text.toString())
+                assertTrue(layout.height <= view.height - view.totalPaddingTop - view.totalPaddingBottom)
+                List(layout.lineCount) { i -> TextLine(layout.getLineLeft(i), layout.getLineTop(i).toFloat(),
+                    layout.getLineRight(i), layout.getLineBottom(i).toFloat(), layout.getLineEnd(i), layout.getEllipsisCount(i) != 0) }
+            }
+            else -> error("Expected a laid-out label for $value")
+        }
+        val left = if (view is TextView) view.compoundPaddingLeft else view.paddingLeft
+        val right = if (view is TextView) view.compoundPaddingRight else view.paddingRight
+        val top = if (view is TextView) view.totalPaddingTop else view.paddingTop
+        val bottom = if (view is TextView) view.totalPaddingBottom else view.paddingBottom
+        assertTrue("Expected measured lines for $value", lines.isNotEmpty())
+        assertEquals(value.length, lines.last().end)
+        for (line in lines) {
+            assertFalse(line.ellipsized)
+            assertTrue("Horizontal text bounds for $value", line.left >= -.5f && line.right <= view.width - left - right + .5f)
+            assertTrue("Vertical text bounds for $value", line.top >= -.5f && line.bottom <= view.height - top - bottom + .5f)
+        }
+        return lines
+    }
+
+    private fun checked(row: NativeToggleRow): Boolean {
+        val info = requireNotNull(row.createAccessibilityNodeInfo())
+        assertTrue(info.isCheckable)
+        return info.isChecked
+    }
+
     private data class LayoutCase(val width: Int, val height: Int, val fontScale: Float, val mode: ThemeMode)
 
     @Test fun overviewInstalledAddressWrapsAndKeepsFocusedSearchAfterDisconnect() = inspectMesh(dnsOnly = true, overviewOnly = true)
@@ -158,61 +262,39 @@ class DeviceMeshLayoutTest {
             val controller = Robolectric.buildActivity(ComponentActivity::class.java)
             val paused = ShadowChoreographer.isPaused()
             val delay = ShadowChoreographer.getFrameDelay()
-            var host: ComposeView? = null
-            val recomposers = linkedSetOf<androidx.compose.runtime.Recomposer>()
+            var host: View? = null
+            var originalTouchMode: Boolean? = null
+            val owners = mutableListOf<AutoCloseable>()
+            lateinit var bindFixture: () -> Unit
             var primary: Throwable? = null
             var addressStartupFailure: AssertionError? = null
-            val review = mutableStateOf<MeshReviewUi?>(MeshReviewUi("fixture-review", listOf(MeshDeviceUi("2".repeat(64), "My other computer", "Linux"),
-                MeshDeviceUi("4".repeat(64), "My other computer", "Android")), listOf(MeshDeviceUi("3".repeat(64), "Earlier device", "Linux"))).takeUnless { dnsOnly })
-            val state = mutableStateOf(DeviceMeshUiState(hasOriginalOwner = true, devices = listOf(MeshDeviceUi("2".repeat(64), "My other computer"), MeshDeviceUi("4".repeat(64), "My phone")),
-                phase = "starting", consent = MeshConsent("fixture-consent", listOf("2".repeat(64), "4".repeat(64)), 1)))
-            val native = mutableStateOf<VpnStatus?>(null)
-            val selection = mutableStateOf<DeviceMeshUiState?>(null)
-            val selectionSnapshot = mutableStateOf(org.json.JSONObject())
-            val subnetReview = mutableStateOf<SubnetReviewUi?>(null)
-            val overviewSearch = mutableStateOf("")
-            val overviewLiveStatus = mutableStateOf(DeviceLiveStatusState())
+            var review: MeshReviewUi? = MeshReviewUi("fixture-review", listOf(MeshDeviceUi("2".repeat(64), "My other computer", "Linux"),
+                MeshDeviceUi("4".repeat(64), "My other computer", "Android")), listOf(MeshDeviceUi("3".repeat(64), "Earlier device", "Linux"))).takeUnless { dnsOnly }
+            var state = DeviceMeshUiState(hasOriginalOwner = true, devices = listOf(MeshDeviceUi("2".repeat(64), "My other computer"), MeshDeviceUi("4".repeat(64), "My phone")),
+                phase = "starting", consent = MeshConsent("fixture-consent", listOf("2".repeat(64), "4".repeat(64)), 1))
+            var native: VpnStatus? = null
+            var selection: DeviceMeshUiState? = null
+            var selectionSnapshot = org.json.JSONObject()
+            var subnetReview: SubnetReviewUi? = null
+            var overviewSearch = ""
+            var overviewLiveStatus = DeviceLiveStatusState()
             val actions = mutableListOf<String>()
-            fun roots(view: View): List<ViewRootForTest> = buildList {
-                fun visit(current: View) {
-                    if (current is ViewRootForTest) add(current)
-                    if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-                }
-                visit(view)
-            }
             fun views() = listOf(controller.get().window.decorView) + ShadowDialog.getShownDialogs()
                 .filter { it.isShowing }.mapNotNull { it.window?.decorView }
-            fun nodes() = buildList<SemanticsNode> {
-                fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
-                views().takeLast(1).flatMap(::roots).forEach { visit(it.semanticsOwner.rootSemanticsNode) }
-            }
-            fun hasText(node: SemanticsNode, value: String) = node.config.contains(SemanticsProperties.Text) &&
-                node.config[SemanticsProperties.Text].any { it.text == value }
+            fun nodes() = descendants(views().last())
+            fun hasText(node: View, value: String) = displayedText(node) == value
             fun text(value: String) = nodes().first { hasText(it, value) }
-            fun action(value: String) = nodes().single { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
-            fun contains(node: SemanticsNode, id: Int): Boolean = node.id == id || node.children.any { contains(it, id) }
-            fun ancestors(view: View, decor: View): List<View> = buildList {
-                var current: View? = view
-                while (current != null) {
-                    add(current)
-                    if (current === decor) break
-                    current = current.parent as? View
+            fun action(value: String) = nodes().filterIsInstance<NativeMaterialButtonView>().single { it.label.getText() == value }
+            fun field() = nodes().filterIsInstance<EditText>().single()
+            fun setQuery(query: String) {
+                val args = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query)
                 }
-                check(lastOrNull() === decor) { "Compose root must belong to its captured decor" }
+                assertTrue(field().performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
             }
-            fun owner(node: SemanticsNode): Pair<View, ViewRootForTest> = views().takeLast(1).flatMap { decor ->
-                roots(decor).filter { contains(it.semanticsOwner.rootSemanticsNode, node.id) }.map { decor to it }
-            }.single()
-            fun inDecor(view: View, decor: View, rectangle: android.graphics.RectF): android.graphics.RectF {
-                val matrix = android.graphics.Matrix()
-                view.transformMatrixToGlobal(matrix)
-                decor.transformMatrixToLocal(matrix)
-                return android.graphics.RectF(rectangle).also { matrix.mapRect(it) }
-            }
-            fun geometry() = views().flatMap { decor -> roots(decor).flatMap { root ->
-                ancestors(root.view, decor).map { view -> listOf<Any>(view, view.left, view.top,
-                    view.width, view.height, view.measuredWidth, view.measuredHeight, view.isLayoutRequested) } +
-                    listOf(listOf<Any>(root.view, root.semanticsOwner.rootSemanticsNode.size))
+            fun geometry() = views().flatMap { decor -> descendants(decor).map { view ->
+                listOf<Any>(view, view.left, view.top, view.width, view.height, view.scrollX, view.scrollY,
+                    view.translationX, view.translationY, view.scaleX, view.scaleY)
             } }
             var captureFailure: (() -> Unit)? = null
             fun frame(label: String, deadline: Long = System.nanoTime() + TimeUnit.SECONDS.toNanos(10),
@@ -221,145 +303,98 @@ class DeviceMeshLayoutTest {
                 var settled: Boolean
                 var sameGeometry: Boolean
                 do {
-                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    bindFixture()
                     shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                    views().forEach { view ->
-                        // Compose may resize a child after the previous parent layout.
-                        // Let the normal Android ancestor measurement place that child again.
-                        roots(view).forEach { root -> ancestors(root.view, view).forEach { it.forceLayout() } }
-                        view.forceLayout()
-                        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    views().forEach { decor ->
+                        decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-                        view.layout(0, 0, width, height)
-                        roots(view).forEach { root ->
-                            root.measureAndLayoutForTest()
-                            generateSequence(root.view) { it.parent as? View }.map {
-                                it.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                            }.filterIsInstance<androidx.compose.runtime.Recomposer>().firstOrNull()?.let(recomposers::add)
-                        }
+                        decor.layout(0, 0, width, height)
+                        decor.viewTreeObserver.dispatchOnPreDraw()
                     }
                     val currentGeometry = geometry()
-                    settled = views().all { decor -> roots(decor).isNotEmpty() && roots(decor).all { root ->
-                        ancestors(root.view, decor).all { view -> !view.isLayoutRequested && view.width > 0 &&
-                            view.height > 0 && view.width == view.measuredWidth && view.height == view.measuredHeight }
-                    } }
+                    settled = views().all { decor ->
+                        !decor.isLayoutRequested && decor.width == width && decor.width == decor.measuredWidth &&
+                            decor.height == height && decor.height == decor.measuredHeight
+                    }
                     sameGeometry = currentGeometry == previousGeometry
                     if (settled && sameGeometry && ready()) return
                     previousGeometry = currentGeometry
                     Thread.sleep(2)
                 } while (System.nanoTime() < deadline)
                 val failure = AssertionError("Device connections did not reach $label at ${width}x$height")
-                try { println("Owned mesh frame did not settle: viewport=${width}x$height geometry=${geometry()}") }
-                catch (evidenceFailure: Throwable) { failure.addSuppressed(evidenceFailure) }
-                try { onTimeout?.invoke(failure, settled, sameGeometry, previousGeometry) }
-                catch (evidenceFailure: Throwable) { failure.addSuppressed(evidenceFailure) }
+                try {
+                    println("Owned mesh frame did not settle: geometry=$previousGeometry")
+                    onTimeout?.invoke(failure, settled, sameGeometry, previousGeometry)
+                } catch (diagnostic: Throwable) { failure.addSuppressed(diagnostic) }
                 throw failure
             }
-            fun visible(node: SemanticsNode): Boolean {
-                val (decor, root) = owner(node)
-                val p = node.positionInRoot
-                val b = node.boundsInRoot
-                if (!p.x.isFinite() || !p.y.isFinite() || node.size.width <= 0 || node.size.height <= 0 ||
-                    b.width + .5f < node.size.width || b.height + .5f < node.size.height) return false
-                val full = inDecor(root.view, decor, android.graphics.RectF(p.x, p.y,
-                    p.x + node.size.width, p.y + node.size.height))
-                val clipped = inDecor(root.view, decor, android.graphics.RectF(b.left, b.top, b.right, b.bottom))
-                if (listOf(full.left, full.top, full.right, full.bottom, clipped.left, clipped.top,
-                        clipped.right, clipped.bottom).any { !it.isFinite() }) return false
-                if (!clipped.intersect(0f, 0f, decor.width.toFloat(), decor.height.toFloat())) return false
-                val chain = ancestors(root.view, decor)
-                for (view in chain) {
-                    view.clipBounds?.let { bounds ->
-                        if (!clipped.intersect(inDecor(view, decor, android.graphics.RectF(bounds)))) return false
-                    }
-                    if (view is ViewGroup) {
-                        if (view.clipChildren && !clipped.intersect(inDecor(view, decor,
-                                android.graphics.RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())))) return false
-                        // Padding clipping is independent of child-bound clipping.
-                        val hasPadding = view.paddingLeft != 0 || view.paddingTop != 0 || view.paddingRight != 0 || view.paddingBottom != 0
-                        if (view.clipToPadding && hasPadding && !clipped.intersect(inDecor(view, decor, android.graphics.RectF(
-                                view.paddingLeft.toFloat(), view.paddingTop.toFloat(),
-                                (view.width - view.paddingRight).toFloat(), (view.height - view.paddingBottom).toFloat())))) return false
-                    }
-                }
-                return full.width() > 0 && full.height() > 0 && clipped.left <= full.left + .5f &&
-                    clipped.top <= full.top + .5f && clipped.right >= full.right - .5f && clipped.bottom >= full.bottom - .5f
+            fun keyboardFocus(view: View) {
+                controller.windowFocusChanged(true)
+                frame("native window gains focus") { view.hasWindowFocus() }
+                if (originalTouchMode == null) originalTouchMode = view.isInTouchMode
+                InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+                frame("native window is in keyboard mode") { !view.isInTouchMode }
+                assertTrue(view.requestFocus())
+                frame("native control owns keyboard focus") { view.isFocused && view.rootView.findFocus() === view }
             }
-            fun reveal(value: String) {
+            fun revealView(value: String, find: () -> View) {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-                var selectedScroll: Int? = null
-                var expected: Float? = null
                 try {
-                    // Disclosure callbacks publish through Compose. Wait for the exact
-                    // target using this operation's same deadline before reading geometry.
                     frame("text $value", deadline) { nodes().any { hasText(it, value) } }
-                    repeat(8) {
-                        if (visible(text(value))) return
-                        val target = text(value)
-                        // Only an ancestor of this exact text may move it. The
-                        // background card and dialog have independent scrollers.
-                        val scrolling = nodes().lastOrNull { it.config.contains(SemanticsActions.ScrollBy) &&
-                            it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && contains(it, target.id) }
-                            ?: error("No owned vertical ancestor for $value")
-                        selectedScroll = scrolling.id
-                        val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
-                        val viewport = scrolling.boundsInRoot
-                        val top = target.positionInRoot.y
-                        val bottom = top + target.size.height
-                        // Bring the complete text into view, not its top to the center.
-                        val delta = when {
-                            top < viewport.top -> top - viewport.top
-                            bottom > viewport.bottom -> bottom - viewport.bottom
-                            else -> 0f
-                        }
-                        val destination = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
-                        expected = destination
-                        assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                        frame("scroll $value", deadline) {
-                            val current = nodes().single { it.id == scrolling.id }.config[SemanticsProperties.VerticalScrollAxisRange]
-                            visible(text(value)) || kotlin.math.abs(current.value() - destination) <= .5f
-                        }
+                    val target = find()
+                    if (visible(target)) return
+                    // The review body has its own Reverb viewport. Its pinned actions and the
+                    // Activity's ScrollView are outside that viewport.
+                    val viewport = generateSequence(target.parent as? View) { it.parent as? View }
+                        .filterIsInstance<NativeVerticalViewport>().firstOrNull()
+                    if (viewport == null) {
+                        target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)
+                    } else {
+                        val box = boundsInDecor(target)
+                        val area = paddedBounds(viewport)
+                        val delta = if (box.top < area.top) box.top - area.top else box.bottom - area.bottom
+                        viewport.state.scrollBy(delta)
                     }
-                    assertTrue("Complete text is reachable: $value", visible(text(value)))
+                    frame("complete $value inside its scrolling ancestors", deadline) { visible(find()) }
                 } catch (failure: Throwable) {
                     try {
-                        val target = text(value)
-                        val scrolling = nodes().firstOrNull { it.id == selectedScroll }
-                        val range = scrolling?.config?.get(SemanticsProperties.VerticalScrollAxisRange)
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        if (target.config.contains(SemanticsActions.GetTextLayoutResult))
-                            target.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
-                        println("Owned mesh reveal failure viewport=${width}x$height target=${target.id} " +
-                            "position=${target.positionInRoot} size=${target.size} bounds=${target.boundsInRoot} geometry=${geometry()} " +
-                            "scroll=${scrolling?.id} viewport=${scrolling?.boundsInRoot} range=${range?.value?.invoke()}/${range?.maxValue?.invoke()} expected=$expected " +
-                            "textLayouts=${layouts.map { layout -> "lines=${layout.lineCount},lastEnd=${if (layout.lineCount > 0) layout.getLineEnd(layout.lineCount - 1) else -1},overflow=${layout.didOverflowHeight},ellipsis=${(0 until layout.lineCount).any(layout::isLineEllipsized)}" }}")
+                        nodes().firstOrNull { hasText(it, value) }?.let { target ->
+                            println("Reveal $value bounds=${boundsInDecor(target)} decor=${boundsInDecor(target.rootView)}")
+                            for (ancestor in generateSequence(target.parent as? View) { it.parent as? View }) {
+                                when (ancestor) {
+                                    is ScrollView -> println("Activity viewport=${paddedBounds(ancestor)} scroll=${ancestor.scrollY}/${maxScroll(ancestor)}")
+                                    is NativeVerticalViewport -> println("Sheet viewport=${paddedBounds(ancestor)} scroll=${ancestor.state.value}/${ancestor.state.maxValue}")
+                                }
+                            }
+                        }
                         captureFailure?.invoke()
-                    } catch (evidenceFailure: Throwable) { failure.addSuppressed(evidenceFailure) }
+                    } catch (diagnostic: Throwable) { failure.addSuppressed(diagnostic) }
                     throw failure
                 }
             }
+            fun reveal(value: String) = revealView(value) { text(value) }
             fun click(value: String) {
-                reveal(value)
-                val node = action(value)
-                assertTrue(visible(node))
-                assertFalse(node.config.contains(SemanticsProperties.Disabled))
-                assertTrue(requireNotNull(node.config[SemanticsActions.OnClick].action).invoke())
+                revealView(value) { action(value) }
+                val button = action(value)
+                assertTrue(visible(button))
+                assertTrue(button.isEnabled)
+                assertTrue(button.performClick())
             }
             fun assertPeerRow(name: String, id: String, status: String) {
                 val label = "Show ID ${id.take(12)}"
-                reveal(label)
+                revealView(label) { action(label) }
                 assertEquals("Peer name appears once in the status card", 1, nodes().count { hasText(it, name) })
                 val nameNode = text(name)
                 val disclosure = action(label)
                 val statusNode = nodes().filter { hasText(it, status) }.single { node ->
-                    node.positionInRoot.y >= nameNode.positionInRoot.y + nameNode.size.height - .5f &&
-                        node.positionInRoot.y + node.size.height <= disclosure.positionInRoot.y + .5f
+                    boundsInDecor(node).top >= boundsInDecor(nameNode).top + nameNode.height - .5f &&
+                        boundsInDecor(node).top + node.height <= boundsInDecor(disclosure).top + .5f
                 }
                 assertTrue("Peer name is fully visible beside its status", visible(nameNode))
                 assertTrue("Peer status is fully visible beside its identity control", visible(statusNode))
                 assertTrue("Peer identity control is fully visible", visible(disclosure))
                 assertTrue("Identity disclosure retains its 48dp target",
-                    disclosure.size.height + .5f >= 48f * controller.get().resources.displayMetrics.density)
+                    disclosure.height + .5f >= 48f * controller.get().resources.displayMetrics.density)
                 assertFalse("The separate all-peer status list is not repeated", nodes().any {
                     hasText(it, "$name · ID ${id.take(12)} · $status")
                 })
@@ -369,11 +404,11 @@ class DeviceMeshLayoutTest {
                 if (dnsOnly) {
                     assertEquals("The captured window inherits the requested resource font scale",
                         fontScale, view.resources.configuration.fontScale, 0.001f)
-                    val capturedRoots = roots(view)
-                    assertTrue("The captured window has an actual Compose root", capturedRoots.isNotEmpty())
-                    capturedRoots.forEach { root ->
-                        assertEquals("The captured host or dialog root uses the requested font scale",
-                            fontScale, root.density.fontScale, 0.001f)
+                    val labels = descendants(view).filterIsInstance<ParagraphView>().filter { it.width > 0 && it.height > 0 }
+                    assertTrue("The captured window contains native paragraphs", labels.isNotEmpty())
+                    labels.forEach { label ->
+                        assertEquals("The measured paragraph uses the requested font scale", fontScale,
+                            requireNotNull(label.currentParagraph).paragraphIntrinsics.density.fontScale, 0.001f)
                     }
                 }
                 val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
@@ -413,21 +448,21 @@ class DeviceMeshLayoutTest {
                     val twin = "c".repeat(64)
                     fun device(id: String) = org.json.JSONObject().put("id", id).put("name", "Work laptop")
                         .put("platform", "linux").put("current", false).put("revoked", false)
-                    selectionSnapshot.value = org.json.JSONObject().put("local_public_key", binding.accountId)
+                    selectionSnapshot = org.json.JSONObject().put("local_public_key", binding.accountId)
                         .put("devices", org.json.JSONArray().put(device(peer)).put(device(twin)))
                     if (firstDevice) {
-                        selectionSnapshot.value.put("devices", org.json.JSONArray().put(
+                        selectionSnapshot.put("devices", org.json.JSONArray().put(
                             device(peer).put("name", "My phone").put("platform", "android").put("current", true)))
                         val model = checkNotNull(overviewModel)
                         model.bind(binding)
                         model.updateDevices(binding, emptyList())
-                        state.value = model.state.value
-                        assertEquals(DeviceMeshUiState(binding = binding), state.value)
+                        state = model.state.value
+                        assertEquals(DeviceMeshUiState(binding = binding), state)
                     } else if (mixedPeerOnly) {
                         val metricsGeneration = checkNotNull(binding.providerGeneration)
                         val local = "1".repeat(64)
                         val linked = "2".repeat(64)
-                        selectionSnapshot.value.put("devices", org.json.JSONArray()
+                        selectionSnapshot.put("devices", org.json.JSONArray()
                             .put(device(local).put("name", "My phone").put("platform", "android").put("current", true))
                             .put(device(peer).put("name", "Studio laptop"))
                             .put(device(twin).put("name", "Travel tablet").put("platform", "android"))
@@ -442,7 +477,7 @@ class DeviceMeshLayoutTest {
                                 .put(metric(twin, "relayed")))
                         val sample = decodeDeviceLiveSample(binding, metricsGeneration, response)
                         assertEquals(mapOf(peer to DeviceLiveRoute.DirectLocal, twin to DeviceLiveRoute.Relayed), sample.routes)
-                        overviewLiveStatus.value = DeviceLiveStatusState(binding, sample,
+                        overviewLiveStatus = DeviceLiveStatusState(binding, sample,
                             requestStartedMillis = android.os.SystemClock.elapsedRealtime())
                         val model = checkNotNull(overviewModel)
                         model.bind(binding)
@@ -452,64 +487,82 @@ class DeviceMeshLayoutTest {
                         model.publish(1) { current -> current.copy(hasOriginalOwner = true,
                             owner = com.smallthingz.centeral.network.VpnOwner(binding.accountId, binding.accountGeneration, metricsGeneration),
                             meshPresentationId = "installed", selectionLocked = true, phase = "starting") }
-                        state.value = model.state.value
+                        state = model.state.value
                         val installed = VpnStatus.MeshConnected("installed", mapOf(peer to "100.90.0.2"), 1280, deviceNames = true)
-                        native.value = installed
+                        native = installed
                         assertEquals(mapOf(peer to InstalledOverviewRoute("100.90.0.2",
                             "d-xo53xo53xo53xo53xo53xo53xo53xo53xo53xo53xo53xo53xo5q." +
                                 "a-vkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkva.centeral.internal")),
-                            installedOverviewRoutes(selectionSnapshot.value, binding, true, state.value, installed))
+                            installedOverviewRoutes(selectionSnapshot, binding, true, state, installed))
                     } else {
-                        state.value = DeviceMeshUiState(binding = binding, hasOriginalOwner = true,
+                        state = DeviceMeshUiState(binding = binding, hasOriginalOwner = true,
                             owner = com.smallthingz.centeral.network.VpnOwner(binding.accountId, binding.accountGeneration, "fixture"),
                             meshPresentationId = "installed", selected = listOf(peer), phase = "starting")
-                        native.value = VpnStatus.MeshConnected("installed", mapOf(peer to "100.90.0.2"), 1280, deviceNames = true)
+                        native = VpnStatus.MeshConnected("installed", mapOf(peer to "100.90.0.2"), 1280, deviceNames = true)
                     }
                 }
-                host = ComposeView(controller.get()).apply { setContent {
-                    CenteralTheme(themeMode) {
-                        Surface(Modifier.fillMaxSize()) {
-                            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                                val selectionState = selection.value
-                                if (overviewModel != null) {
-                                    OverviewPage(selectionSnapshot.value, overviewModel, checkNotNull(state.value.binding),
-                                        overviewLiveStatus.value, overviewSearch.value, { overviewSearch.value = it },
-                                        mutationsEnabled = firstDevice || mixedPeerOnly, responsesEnabled = mixedPeerOnly,
-                                        inventoryCurrent = true, renameDeviceId = null,
-                                        onNavigate = { actions += "navigate" }, onSendFiles = { actions += "send" },
-                                        onAddDevice = { actions += "add" }, onRenameDevice = { actions += "rename" },
-                                        onRevokeDevice = { actions += "revoke" }, onRespondDevicePairing = { _, _ -> actions += "pair" },
-                                        meshState = state.value, nativeMesh = native.value)
-                                } else if (selectionState == null) {
-                                    DeviceMeshStatusCard(state.value, native.value, onStop = { actions += "cleanup" }, onRefresh = { actions += "refresh" })
-                                } else {
-                                    DeviceMeshSelectionActions(selectionState, enabled = true,
-                                        noOtherDevices = meshSelectionKnownEmpty(selectionSnapshot.value, selectionState.binding),
-                                        canStart = true, onRemoveSelection = { actions += "remove-selection:$it" },
-                                        onReview = {
-                                            actions += "review-selection"
-                                            if (dnsOnly) review.value = MeshReviewUi("dns-review", selectionState.available, emptyList())
-                                        },
-                                        onDeviceNames = if (dnsOnly) ({ enabled ->
-                                            actions += "device-names:$enabled"
-                                            selection.value = selectionState.copy(deviceNames = enabled)
-                                        }) else null)
-                                }
-                                // Equal test-only slack makes the same card anchor reachable in both arms.
-                                // It is outside the measured cards and does not qualify native scroll extent.
-                                if (rowDensityOnly) Spacer(Modifier.height(height.dp))
-                            }
-                            review.value?.let { current -> DeviceMeshReviewDialog(current, false, !dnsOnly,
-                                onCancel = { actions += "cancel"; review.value = null },
-                                onConfirm = { actions += "unexpected-confirm" }, onStop = { actions += "disconnect-before-review" },
-                                deviceNames = dnsOnly && selection.value?.deviceNames == true) }
-                            subnetReview.value?.let { current -> SubnetReviewDialog(current, false,
-                                onCancel = { actions += "subnet-cancel"; subnetReview.value = null },
-                                onConfirm = { actions += "subnet-confirm"; subnetReview.value = null }) }
+                val activity = controller.get()
+                val ui = CenteralNativeUi(activity, themeMode == ThemeMode.Dark).also(owners::add)
+                val page = overviewModel?.let { MainRootDevices(activity, ui).also(owners::add) }
+                val card = DeviceMeshStatusCard(ui)
+                val choices = NetworkRows(ui)
+                val meshSheet = NetworkSheet(ui).also(owners::add)
+                val subnetSheet = NetworkSheet(ui).also(owners::add)
+                val body = ui.column()
+                val inset = ui.dp(16f)
+                body.setPadding(inset, inset, inset, inset)
+                val scrollHost = ui.scroll(body)
+                host = scrollHost
+                activity.setContentView(scrollHost)
+                ui.bindWindow(scrollHost)
+                if (rowDensityOnly) body.addView(View(activity), ViewGroup.LayoutParams(-1, height))
+                var lastInputs: List<Any?>? = null
+                bindFixture = {
+                    val inputs = listOf(selectionSnapshot, state, native, selection, review, subnetReview, overviewSearch, overviewLiveStatus)
+                    if (inputs != lastInputs) {
+                        lastInputs = inputs
+                        val selectionState = selection
+                        val content = page?.view ?: if (selectionState == null) card else choices.root
+                        if (content.parent !== body) {
+                            val previous = body.getChildAt(0)
+                            if (previous === card || previous === choices.root) body.removeView(previous)
+                            body.addView(content, 0, android.widget.LinearLayout.LayoutParams(-1, -2))
                         }
+                        if (page != null) {
+                            page.bind(selectionSnapshot, checkNotNull(overviewModel), checkNotNull(state.binding),
+                                overviewLiveStatus, overviewSearch, { overviewSearch = it },
+                                mutationsEnabled = firstDevice || mixedPeerOnly, responsesEnabled = mixedPeerOnly,
+                                inventoryCurrent = true, renameDeviceId = null,
+                                onNavigate = { actions += "navigate" }, onSendFiles = { actions += "send" },
+                                onAddDevice = { actions += "add" }, onRenameDevice = { actions += "rename" },
+                                onRevokeDevice = { actions += "revoke" }, onRespondDevicePairing = { _, _ -> actions += "pair" },
+                                meshState = state, nativeMesh = native)
+                        } else if (selectionState == null) {
+                            card.bind(state, native, onStop = { actions += "cleanup" }, onRefresh = { actions += "refresh" })
+                        } else choices.render {
+                            meshSelectionActions(selectionState, enabled = true,
+                                noOtherDevices = meshSelectionKnownEmpty(selectionSnapshot, selectionState.binding),
+                                canStart = true, onRemoveSelection = { actions += "remove-selection:$it" },
+                                onReview = {
+                                    actions += "review-selection"
+                                    if (dnsOnly) review = MeshReviewUi("dns-review", selectionState.available, emptyList())
+                                },
+                                onDeviceNames = if (dnsOnly) ({ enabled ->
+                                    actions += "device-names:$enabled"
+                                    selection = selectionState.copy(deviceNames = enabled)
+                                }) else null)
+                        }
+                        val currentReview = review
+                        if (currentReview == null) meshSheet.close() else bindMeshReviewDialog(meshSheet, currentReview,
+                            false, !dnsOnly, onCancel = { actions += "cancel"; review = null },
+                            onConfirm = { actions += "unexpected-confirm" }, onStop = { actions += "disconnect-before-review" },
+                            deviceNames = dnsOnly && selectionState?.deviceNames == true)
+                        val subnet = subnetReview
+                        if (subnet == null) subnetSheet.close() else bindSubnetReviewDialog(subnetSheet, subnet, false,
+                            onCancel = { actions += "subnet-cancel"; subnetReview = null },
+                            onConfirm = { actions += "subnet-confirm"; subnetReview = null })
                     }
-                } }
-                controller.get().setContentView(host)
+                }
                 if (mixedPeerOnly) {
                     val names = listOf("My phone", "Studio laptop", "Travel tablet", "Home desktop")
                     val labels = listOf("Android · This device", "Linux · Connected · Direct · local address",
@@ -517,28 +570,14 @@ class DeviceMeshLayoutTest {
                     val collapsedLabels = listOf(labels[0], "Connected · Direct · local address",
                         "Connected · Via relay", labels[3])
                     val peer = "b".repeat(64)
-                    val route = installedOverviewRoutes(selectionSnapshot.value,
-                        checkNotNull(state.value.binding), true, state.value, native.value).getValue(peer)
+                    val route = installedOverviewRoutes(selectionSnapshot,
+                        checkNotNull(state.binding), true, state, native).getValue(peer)
                     assertNotNull(route.hostname)
-                    fun detailsFor(name: String) = nodes().single { node ->
-                        node.config.contains(SemanticsActions.OnClick) && node.config.contains(SemanticsProperties.ContentDescription) &&
-                            node.config[SemanticsProperties.ContentDescription] == listOf("Details for $name")
-                    }
+                    fun detailsFor(name: String) = nodes().filterIsInstance<NativeMaterialButtonView>()
+                        .single { it.contentDescription == "Details for $name" }
                     fun details() = detailsFor(names[1])
-                    fun expectUnclipped(value: String) {
-                        val node = text(value)
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        val layout = layouts.single()
-                        assertEquals(value, layout.layoutInput.text.text)
-                        assertEquals(value.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = false))
-                        for (line in 0 until layout.lineCount) {
-                            assertFalse(layout.isLineEllipsized(line))
-                            assertTrue(layout.getLineLeft(line) >= -.5f && layout.getLineRight(line) <= node.size.width + .5f)
-                            assertTrue(layout.getLineTop(line) >= -.5f && layout.getLineBottom(line) <= node.size.height + .5f)
-                        }
-                    }
-                    fun focused() = details().config.contains(SemanticsProperties.Focused) && details().config[SemanticsProperties.Focused]
+                    fun expectUnclipped(value: String) { checkedLines(text(value), value) }
+                    fun focused() = details().isFocused
                     fun enter() {
                         val now = android.os.SystemClock.uptimeMillis()
                         for (direction in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
@@ -552,39 +591,34 @@ class DeviceMeshLayoutTest {
                             nodes().any { hasText(it, labels.first()) && visible(it) }
                     }
                     val first = text(names.first())
-                    val scroll = nodes().last { contains(it, first.id) && it.config.contains(SemanticsActions.ScrollBy) &&
-                        it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-                    val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                    fun cardLayout(node: SemanticsNode) = generateSequence(node.layoutInfo) { it.parentInfo }
-                        .first { it.parentInfo === scroll.layoutInfo }
-                    fun cardBounds(node: SemanticsNode): Rect {
-                        val layout = cardLayout(node)
-                        val coordinates = layout.coordinates
-                        check(coordinates.isAttached && coordinates.size.width == layout.width && coordinates.size.height == layout.height)
-                        val start = coordinates.localToRoot(Offset.Zero)
-                        return Rect(start.x, start.y, start.x + layout.width, start.y + layout.height)
+                    val scroll = scrollHost.viewport
+                    assertSame(scroll, scrollOwner(first))
+                    fun cardLayout(node: View) = generateSequence(node) { it.parent as? View }
+                        .filterIsInstance<NativeGroupLayout>().first { (it.tag as? String)?.startsWith("device:") == true }
+                    fun cardBounds(node: View): RectF {
+                        val cardView = cardLayout(node)
+                        assertTrue(cardView.isAttachedToWindow)
+                        assertEquals(cardView.measuredWidth, cardView.width)
+                        assertEquals(cardView.measuredHeight, cardView.height)
+                        return boundsInDecor(cardView)
                     }
-                    val anchorTop = if (rowDensityOnly) cardBounds(first).top else first.positionInRoot.y
-                    val delta = anchorTop - scroll.boundsInRoot.top - 20f
-                    val requested = range.value() + delta
-                    val target = requested.coerceIn(0f, range.maxValue())
+                    val anchorTop = if (rowDensityOnly) cardBounds(first).top else boundsInDecor(first).top
+                    val delta = anchorTop - paddedBounds(scroll).top - 20f
+                    val requested = scroll.scrollY + delta
+                    val target = requested.coerceIn(0f, maxScroll(scroll).toFloat())
                     if (rowDensityOnly) assertEquals("The matched anchor must be reachable without clamping", requested, target, 0f)
-                    assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                    scrollBy(scroll, delta)
                     frame("four complete mixed-peer rows at one list anchor") {
-                        val currentScroll = nodes().single { it.id == scroll.id }
-                        val current = currentScroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                        kotlin.math.abs(current.value() - target) <= 1f &&
-                            (!rowDensityOnly || kotlin.math.abs(cardBounds(text(names.first())).top - currentScroll.boundsInRoot.top - 20f) <= 1f) &&
+                        kotlin.math.abs(scroll.scrollY - target) <= 1f &&
+                            (!rowDensityOnly || kotlin.math.abs(cardBounds(text(names.first())).top - paddedBounds(scroll).top - 20f) <= 1f) &&
                             (names + collapsedLabels + route.ipv4).all { value -> nodes().any { hasText(it, value) &&
                                 (rowDensityOnly || visible(it)) } } && nodes().none { hasText(it, route.label) }
                     }
                     for (index in 1..2) {
-                        assertEquals(listOf(labels[index]), text(collapsedLabels[index]).config
-                            .getOrNull(SemanticsProperties.ContentDescription))
+                        assertEquals(labels[index], text(collapsedLabels[index]).contentDescription)
                     }
                     assertTrue("Unobserved peer is linked; metrics did not report it offline", nodes().none { node ->
-                        node.config.contains(SemanticsProperties.Text) &&
-                            node.config[SemanticsProperties.Text].any { it.text.contains("Offline", ignoreCase = true) }
+                        displayedText(node)?.contains("Offline", ignoreCase = true) == true
                     })
                     assertEquals("Only the selected LAN peer advertises an installed address",
                         1, nodes().count { hasText(it, route.ipv4) })
@@ -593,24 +627,17 @@ class DeviceMeshLayoutTest {
                     if (rowDensityOnly) {
                         val arm = requireNotNull(System.getenv("CENTERAL_DEVICE_ROWS_ARM"))
                         require(arm == "baseline" || arm == "candidate")
-                        val viewport = nodes().single { it.id == scroll.id }.boundsInRoot
-                        fun laidOut(node: SemanticsNode) = Rect(node.positionInRoot.x, node.positionInRoot.y,
-                            node.positionInRoot.x + node.size.width, node.positionInRoot.y + node.size.height)
-                        fun inside(bounds: Rect, outer: Rect) = bounds.width > 0f && bounds.height > 0f &&
-                            bounds.left >= outer.left - .5f && bounds.right <= outer.right + .5f &&
-                            bounds.top >= outer.top - .5f && bounds.bottom <= outer.bottom + .5f
-                        fun overlaps(a: Rect, b: Rect) = minOf(a.right, b.right) - maxOf(a.left, b.left) > .5f &&
+                        val viewport = paddedBounds(scroll)
+                        fun overlaps(a: RectF, b: RectF) = minOf(a.right, b.right) - maxOf(a.left, b.left) > .5f &&
                             minOf(a.bottom, b.bottom) - maxOf(a.top, b.top) > .5f
-                        fun checkboxFor(name: String) = nodes().singleOrNull { node ->
-                            node.config.contains(SemanticsProperties.ToggleableState) &&
-                                node.config.contains(SemanticsProperties.ContentDescription) &&
-                                node.config[SemanticsProperties.ContentDescription].singleOrNull()?.startsWith("Select $name, ID ") == true
+                        fun checkboxFor(name: String) = nodes().filterIsInstance<NativeToggleRow>().singleOrNull {
+                            it.contentDescription?.toString()?.startsWith("Select $name, ID ") == true
                         }
                         fun rowLabels(index: Int) = listOf(names[index], collapsedLabels[index]) +
                             (if (index == 1) listOf(route.ipv4) else emptyList())
-                        fun effectiveTarget(node: SemanticsNode, outer: Rect): Boolean {
-                            val bounds = node.touchBoundsInRoot
-                            return visible(node) && inside(bounds, outer) && bounds.width + .5f >= 48f && bounds.height + .5f >= 48f
+                        fun effectiveTarget(node: View, outer: RectF): Boolean {
+                            val bounds = touchBounds(node)
+                            return visible(node, bounds) && inside(bounds, outer) && bounds.width() + .5f >= ui.dp(48f) && bounds.height() + .5f >= ui.dp(48f)
                         }
                         val rows = org.json.JSONArray()
                         val cardLayouts = names.map { cardLayout(text(it)) }
@@ -624,26 +651,23 @@ class DeviceMeshLayoutTest {
                             val disclosure = detailsFor(name)
                             val checkbox = checkboxFor(name)
                             if (index == 0) assertNull(checkbox) else {
-                                val selection = requireNotNull(checkbox)
-                                assertEquals(if (index == 1) androidx.compose.ui.state.ToggleableState.On else androidx.compose.ui.state.ToggleableState.Off,
-                                    selection.config[SemanticsProperties.ToggleableState])
-                                assertTrue(selection.config.contains(SemanticsProperties.Disabled))
+                                assertFalse(requireNotNull(checkbox).isEnabled)
                             }
                             val texts = rowTexts.map(::text)
                             val controls = listOfNotNull(checkbox, disclosure)
                             val card = cards[index]
-                            val padded = Rect(card.left + 12f, card.top + 12f, card.right - 12f, card.bottom - 12f)
+                            val padded = RectF(card.left + 12f, card.top + 12f, card.right - 12f, card.bottom - 12f)
                             for (node in texts + controls) {
                                 assertSame("All content belongs to the same measured card", cardLayouts[index], cardLayout(node))
-                                assertTrue("Content stays inside the card's 12dp padding", inside(laidOut(node), padded))
+                                assertTrue("Content stays inside the card's 12dp padding", inside(boundsInDecor(node), padded))
                             }
-                            assertEquals("Collapsed", disclosure.config[SemanticsProperties.StateDescription])
+                            assertEquals("Collapsed", ViewCompat.getStateDescription(disclosure))
                             if (arm == "candidate") {
-                                assertTrue("Details stays beside $name", disclosure.positionInRoot.x >= title.positionInRoot.x + title.size.width - .5f &&
-                                    disclosure.positionInRoot.y < title.positionInRoot.y + title.size.height &&
-                                    disclosure.positionInRoot.y + disclosure.size.height > title.positionInRoot.y)
+                                assertTrue("Details stays beside $name", boundsInDecor(disclosure).left >= boundsInDecor(title).left + title.width - .5f &&
+                                    boundsInDecor(disclosure).top < boundsInDecor(title).top + title.height &&
+                                    boundsInDecor(disclosure).top + disclosure.height > boundsInDecor(title).top)
                             }
-                            val complete = inside(card, viewport) && texts.all(::visible) && controls.all { effectiveTarget(it, viewport) }
+                            val complete = inside(card, viewport) && texts.all { visible(it) } && controls.all { effectiveTarget(it, viewport) }
                             rows.put(org.json.JSONObject().put("name", name)
                                 .put("top", card.top.toDouble()).put("bottom", card.bottom.toDouble())
                                 .put("left", card.left.toDouble()).put("right", card.right.toDouble())
@@ -651,10 +675,10 @@ class DeviceMeshLayoutTest {
                                 .put("disclosure_visible_at_anchor", effectiveTarget(disclosure, viewport))
                                 .put("complete_at_anchor", complete))
                         }
-                        if (arm == "candidate") assertEquals(text(names[1]).positionInRoot.x, text(route.ipv4).positionInRoot.x, .5f)
+                        if (arm == "candidate") assertEquals(boundsInDecor(text(names[1])).left, boundsInDecor(text(route.ipv4)).left, .5f)
                         val snapshot = org.json.JSONObject().put("arm", arm).put("font_scale", fontScale.toDouble())
                             .put("theme", suffix).put("width", width).put("height", height)
-                            .put("viewport_height", viewport.height.toDouble())
+                            .put("viewport_height", viewport.height().toDouble())
                             .put("first_card_from_viewport_top", (cards.first().top - viewport.top).toDouble())
                             .put("card_span", (cards.last().bottom - cards.first().top).toDouble())
                             .put("rows", rows)
@@ -665,13 +689,13 @@ class DeviceMeshLayoutTest {
                         capture("$rowCapture-list")
                         // At large text each complete card must fit in the actual scrolling viewport independently.
                         for ((index, name) in names.withIndex()) {
-                            fun currentViewport() = nodes().single { it.id == scroll.id }.boundsInRoot
+                            fun currentViewport() = paddedBounds(scroll)
                             val card = cardBounds(text(name))
                             val window = currentViewport()
                             if (!inside(card, window)) {
                                 val pixels = if (card.top < window.top) kotlin.math.floor(card.top - window.top)
                                     else kotlin.math.ceil(card.bottom - window.bottom)
-                                assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, pixels))
+                                scrollBy(scroll, pixels)
                             }
                             frame("entire card for $name") { inside(cardBounds(text(name)), currentViewport()) }
                             val visibleCard = cardBounds(text(name))
@@ -679,41 +703,36 @@ class DeviceMeshLayoutTest {
                             val disclosure = detailsFor(name)
                             val checkbox = checkboxFor(name)
                             val controls = listOfNotNull(checkbox, disclosure)
-                            assertTrue("Every label is fully visible for $name", texts.all(::visible))
+                            assertTrue("Every label is fully visible for $name", texts.all { visible(it) })
                             assertTrue("Both effective control targets fit for $name", controls.all { effectiveTarget(it, visibleCard) })
-                            if (checkbox != null) assertFalse("Selection and Details targets do not overlap",
-                                overlaps(checkbox.touchBoundsInRoot, disclosure.touchBoundsInRoot))
+                            if (checkbox != null) {
+                                // Standalone controls expose their accessibility node while on screen.
+                                assertEquals(index == 1, checked(checkbox))
+                                assertFalse("Selection and Details targets do not overlap",
+                                    overlaps(touchBounds(checkbox), touchBounds(disclosure)))
+                            }
                             assertTrue("No control target overlaps row text", controls.none { control ->
-                                texts.any { overlaps(control.touchBoundsInRoot, laidOut(it)) }
+                                texts.any { overlaps(touchBounds(control), boundsInDecor(it)) }
                             })
                         }
                         reveal(names[1])
                         val disclosure = details()
-                        val viewportAtFocus = nodes().single { it.id == scroll.id }.boundsInRoot
+                        val viewportAtFocus = paddedBounds(scroll)
                         if (!visible(disclosure)) {
-                            val box = laidOut(disclosure)
+                            val box = boundsInDecor(disclosure)
                             val pixels = if (box.top < viewportAtFocus.top) kotlin.math.floor(box.top - viewportAtFocus.top)
                                 else kotlin.math.ceil(box.bottom - viewportAtFocus.bottom)
-                            assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, pixels))
+                            scrollBy(scroll, pixels)
                             frame("Details is fully visible before keyboard focus") { visible(details()) }
                         }
                     } else capture("devices-mixed-peers-$suffix-list")
-                    controller.windowFocusChanged(true)
-                    val root = owner(details()).second
-                    frame("mixed-peer Overview window gains focus") {
-                        root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                            .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
-                    }
-                    val input = org.robolectric.util.ReflectionHelpers
-                        .callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                    assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                    val disclosureId = details().id
-                    assertTrue(requireNotNull(details().config[SemanticsActions.RequestFocus].action).invoke())
+                    val disclosureControl = details()
+                    keyboardFocus(disclosureControl)
                     frame("Studio laptop details is keyboard focused") { focused() && visible(details()) }
                     enter()
                     frame("Enter expands Studio laptop and preserves disclosure focus") {
-                        details().id == disclosureId && focused() &&
-                            details().config[SemanticsProperties.StateDescription] == "Expanded" && nodes().any { hasText(it, peer) }
+                        details() === disclosureControl && focused() &&
+                            ViewCompat.getStateDescription(details()) == "Expanded" && nodes().any { hasText(it, peer) }
                     }
                     val expanded = listOf(names[1], labels[1], "IP address", route.ipv4, "Show hostname",
                         "Device ID", peer, "Rename device", "Send files", "Network access", "Remove device")
@@ -723,7 +742,7 @@ class DeviceMeshLayoutTest {
                         reveal("Remove device")
                         frame("default addresses and selected peer actions fit together") {
                             expanded.all { value -> nodes().any { hasText(it, value) && visible(it) } } &&
-                                details().id == disclosureId && focused() && visible(details())
+                                details() === disclosureControl && focused() && visible(details())
                         }
                     }
                     expectUnclipped(route.ipv4)
@@ -731,22 +750,23 @@ class DeviceMeshLayoutTest {
                     route.hostname?.let { hostname ->
                         assertTrue(nodes().none { hasText(it, hostname) })
                         reveal("Show hostname")
-                        assertTrue(requireNotNull(action("Show hostname").config[SemanticsActions.OnClick].action).invoke())
+                        assertTrue(action("Show hostname").performClick())
+                        reveal(hostname)
                         expectUnclipped(hostname)
                         reveal("Hide hostname")
-                        assertTrue(requireNotNull(action("Hide hostname").config[SemanticsActions.OnClick].action).invoke())
+                        assertTrue(action("Hide hostname").performClick())
                     }
                     reveal(names[1])
-                    assertTrue(details().id == disclosureId && focused() && visible(details()))
-                    assertFalse(action("Rename device").config.contains(SemanticsProperties.Disabled))
-                    assertFalse(action("Send files").config.contains(SemanticsProperties.Disabled))
-                    assertTrue("Network access editing remains locked during active routing",
-                        text("Network access").config.contains(SemanticsProperties.Disabled))
+                    assertTrue(details() === disclosureControl && focused() && visible(details()))
+                    assertTrue(action("Rename device").isEnabled)
+                    assertTrue(action("Send files").isEnabled)
+                    assertFalse("Network access editing remains locked during active routing",
+                        action("Network access").isEnabled)
                     capture(if (rowDensityOnly) "$rowCapture-details" else "devices-mixed-peers-$suffix-details")
                     enter()
                     frame("Enter closes details and leaves focus on the same visible row") {
-                        details().id == disclosureId && focused() && visible(details()) &&
-                            details().config[SemanticsProperties.StateDescription] == "Collapsed" &&
+                        details() === disclosureControl && focused() && visible(details()) &&
+                            ViewCompat.getStateDescription(details()) == "Collapsed" &&
                             nodes().any { hasText(it, route.ipv4) && visible(it) } &&
                             nodes().none { hasText(it, peer) || hasText(it, "IP address") || hasText(it, "Show hostname") }
                     }
@@ -758,78 +778,60 @@ class DeviceMeshLayoutTest {
                     val phone = "My phone"
                     val addGuidance = "Add another device to share files and app settings between your devices."
                     val emptyHint = "No matching devices. Try a different name, platform or device ID."
-                    fun field() = nodes().single { it.config.contains(SemanticsActions.SetText) }
                     fun has(value: String) = nodes().any { hasText(it, value) }
-                    fun above(earlier: SemanticsNode, later: SemanticsNode) =
-                        earlier.positionInRoot.y + earlier.size.height <= later.positionInRoot.y + .5f
+                    fun above(earlier: View, later: View) =
+                        boundsInDecor(earlier).top + earlier.height <= boundsInDecor(later).top + .5f
                     frame("first-device order and reachable idle refresh") {
                         has(phone) && has(addGuidance) && has(refreshLabel) && visible(action("Add device")) && visible(field()) &&
                             visible(text(phone)) && visible(action(refreshLabel)) && above(field(), text(phone)) &&
                             above(text(phone), action(refreshLabel))
                     }
                     if (clearFocusOnly) {
-                        controller.windowFocusChanged(true)
-                        val (decor, root) = owner(field())
-                        frame("Clear fixture window gains focus") {
-                            root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                                .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
+                        val decor = field().rootView
+                        keyboardFocus(field())
+                        setQuery("absent")
+                        fun clear() = nodes().filterIsInstance<NativeMaterialButtonView>().single {
+                            it.contentDescription == "Clear device search" && it.label.getText() == "Clear"
                         }
-                        val input = org.robolectric.util.ReflectionHelpers
-                            .callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                        assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                        assertTrue(requireNotNull(field().config[SemanticsActions.RequestFocus].action).invoke())
-                        assertTrue(requireNotNull(field().config[SemanticsActions.SetText].action)
-                            .invoke(androidx.compose.ui.text.AnnotatedString("absent")))
-                        fun clear() = nodes().single { node ->
-                            node.config.contains(SemanticsActions.OnClick) && (hasText(node, "Clear") ||
-                                (node.config.contains(SemanticsProperties.ContentDescription) &&
-                                    node.config[SemanticsProperties.ContentDescription] == listOf("Clear device search")))
-                        }
-                        fun bounds(node: SemanticsNode): android.graphics.Rect {
-                            val position = node.positionInRoot
-                            val size = node.size
-                            return android.graphics.Rect().also { snapped ->
-                                inDecor(root.view, decor, android.graphics.RectF(position.x, position.y,
-                                    position.x + size.width, position.y + size.height)).round(snapped)
-                            }
-                        }
+                        fun bounds(node: View) = Rect().also { boundsInDecor(node).round(it) }
                         fun draw(): android.graphics.Bitmap = android.graphics.Bitmap.createBitmap(
                             width, height, android.graphics.Bitmap.Config.ARGB_8888,
                         ).also { decor.draw(android.graphics.Canvas(it)) }
                         fun key(code: Int, modifiers: Int = 0) {
+                            val input = BaseInputConnection(decor, false)
                             val now = android.os.SystemClock.uptimeMillis()
-                            for (direction in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
-                                controller.get().dispatchKeyEvent(android.view.KeyEvent(now, now, direction, code, 0, modifiers))
-                            }
+                            fun event(direction: Int) = KeyEvent(now, now, direction, code, 0, modifiers,
+                                android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, android.view.InputDevice.SOURCE_KEYBOARD)
+                            try { input.sendKeyEvent(event(KeyEvent.ACTION_DOWN)) }
+                            finally { input.sendKeyEvent(event(KeyEvent.ACTION_UP)) }
                         }
                         frame("filtered search shows an unfocused Clear button") {
-                            has("0 of 1 device") && field().config[SemanticsProperties.Focused] &&
-                                visible(clear()) && !clear().config[SemanticsProperties.Focused]
+                            has("0 of 1 device") && field().isFocused &&
+                                visible(clear()) && !clear().isFocused
                         }
-                        val fieldId = field().id
-                        val clearId = clear().id
+                        val originalField = field()
+                        val originalClear = clear()
                         val area = bounds(clear())
                         val label = "devices-clear-${themeMode.name.lowercase()}-font-${fontScale.toInt()}"
-                        val touch = clear().touchBoundsInRoot
+                        val touch = touchBounds(clear())
                         val density = controller.get().resources.displayMetrics.density
                         println("Clear visual layout=$area touch=$touch density=$density")
                         assertTrue("Clear keeps its 48dp touch target",
-                            touch.width >= 48f * density && touch.height >= 48f * density)
+                            touch.width() >= 48f * density && touch.height() >= 48f * density)
                         capture("$label-unfocused")
                         val unfocused = draw()
                         try {
                             key(android.view.KeyEvent.KEYCODE_TAB)
                             frame("Tab focuses the same Clear button") {
-                                clear().id == clearId && clear().config[SemanticsProperties.Focused] &&
-                                    visible(clear()) && !field().config[SemanticsProperties.Focused]
+                                clear() === originalClear && clear().isFocused &&
+                                    visible(clear()) && !field().isFocused
                             }
                             frame("Clear outline and layout settle") { bounds(clear()) == area }
                             capture("$label-focused")
                             val focused = draw()
                             try {
                                 assertEquals(area, bounds(clear()))
-                                // Sample straight spans of the visual layout, away from the label and
-                                // TextField underline. The separate expanded touch region is not painted.
+                                // Sample all four painted edges away from the label and field underline.
                                 val midX = area.centerX()
                                 val midY = area.centerY()
                                 val tracks = listOf<(Int, Int) -> Pair<Int, Int>>(
@@ -853,14 +855,14 @@ class DeviceMeshLayoutTest {
                         } finally { unfocused.recycle() }
                         key(android.view.KeyEvent.KEYCODE_TAB, android.view.KeyEvent.META_SHIFT_ON)
                         frame("Shift+Tab returns to visible search") {
-                            field().id == fieldId && field().config[SemanticsProperties.Focused] && visible(field()) &&
-                                !clear().config[SemanticsProperties.Focused] && visible(clear())
+                            field() === originalField && field().isFocused && visible(field()) &&
+                                !clear().isFocused && visible(clear())
                         }
                         val beforeReturnTab = bounds(clear())
                         fun reportReturnedFocus() {
                             val target = clear()
-                            println("Clear after return Tab: expected id=$clearId actual id=${target.id} " +
-                                "focus=${target.config[SemanticsProperties.Focused]} visible=${visible(target)} " +
+                            println("Clear after return Tab: expected=$originalClear actual=$target " +
+                                "focus=${target.isFocused} visible=${visible(target)} " +
                                 "original=$area beforeTab=$beforeReturnTab current=${bounds(target)}")
                         }
                         key(android.view.KeyEvent.KEYCODE_TAB)
@@ -868,7 +870,7 @@ class DeviceMeshLayoutTest {
                             frame("Tab restores the same visible Clear focus") {
                                 val target = clear()
                                 val current = bounds(target)
-                                target.id == clearId && target.config[SemanticsProperties.Focused] && visible(target) &&
+                                target === originalClear && target.isFocused && visible(target) &&
                                     current.width() == area.width() && current.height() == area.height()
                             }
                         } catch (failure: AssertionError) {
@@ -879,37 +881,27 @@ class DeviceMeshLayoutTest {
                         reportReturnedFocus()
                         key(android.view.KeyEvent.KEYCODE_ENTER)
                         frame("Enter clears the query and gives focus back to search") {
-                            overviewSearch.value.isEmpty() && visible(field()) && field().id == fieldId &&
-                                field().config[SemanticsProperties.Focused] && nodes().none { hasText(it, "Clear") } && has(phone)
+                            overviewSearch.isEmpty() && visible(field()) && field() === originalField &&
+                                field().isFocused && nodes().none { hasText(it, "Clear") } && has(phone)
                         }
                         assertTrue(queuedRefresh.isEmpty())
                         continue
                     }
                     capture("overview-first-device-idle-font-${fontScale.toInt()}")
-                    val refreshId = action(refreshLabel).id
-                    val fieldId = field().id
-                    val top = field().positionInRoot.y
-                    controller.windowFocusChanged(true)
-                    val root = owner(field()).second
-                    frame("first-device window gains focus") {
-                        root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                            .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
-                    }
-                    val input = org.robolectric.util.ReflectionHelpers
-                        .callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                    assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                    assertTrue(requireNotNull(field().config[SemanticsActions.RequestFocus].action).invoke())
+                    val originalRefresh = action(refreshLabel)
+                    val originalField = field()
+                    val top = boundsInDecor(field()).top
+                    keyboardFocus(field())
                     for ((query, label) in listOf("My phone" to "1 of 1 device", "absent" to "0 of 1 device")) {
-                        assertTrue(requireNotNull(field().config[SemanticsActions.SetText].action)
-                            .invoke(androidx.compose.ui.text.AnnotatedString(query)))
+                        setQuery(query)
                         frame("stable first-device search for $label") {
                             val matches = query != "absent"
                             val result = if (matches) phone else emptyHint
                             has(addGuidance) == matches && has(label) && has(result) && has(refreshLabel) &&
-                                field().id == fieldId && field().config[SemanticsProperties.Focused] && visible(field()) &&
-                                (!matches || kotlin.math.abs(field().positionInRoot.y - top) <= .5f) && visible(text(label)) &&
+                                field() === originalField && field().isFocused && visible(field()) &&
+                                (!matches || kotlin.math.abs(boundsInDecor(field()).top - top) <= .5f) && visible(text(label)) &&
                                 visible(text(result)) && visible(action(refreshLabel)) &&
-                                above(text(result), action(refreshLabel)) && action(refreshLabel).id == refreshId
+                                above(text(result), action(refreshLabel)) && action(refreshLabel) === originalRefresh
                         }
                         assertEquals(query != "absent", has(phone))
                     }
@@ -917,13 +909,13 @@ class DeviceMeshLayoutTest {
                     click(refreshLabel)
                     assertEquals(1, queuedRefresh.size)
                     assertTrue(checkNotNull(overviewModel).state.value.busy)
-                    state.value = state.value.copy(error = "Owned recovery needs attention")
+                    state = state.copy(error = "Owned recovery needs attention")
                     frame("recover-owner error stays above search") {
                         has(refreshLabel) && has("Owned recovery needs attention") && visible(action(refreshLabel)) &&
                             above(action(refreshLabel), field()) && above(text("Owned recovery needs attention"), field()) &&
-                            action(refreshLabel).id == refreshId && field().id == fieldId
+                            action(refreshLabel) === originalRefresh && field() === originalField
                     }
-                    state.value = state.value.copy(hasOriginalOwner = true, cleanupRequired = true,
+                    state = state.copy(hasOriginalOwner = true, cleanupRequired = true,
                         disconnectRequested = true, phase = "cleanup_pending")
                     val retry = "Retry disconnecting all devices"
                     frame("retained owner cleanup remains prominent") {
@@ -935,14 +927,12 @@ class DeviceMeshLayoutTest {
                 }
                 if (overviewOnly) {
                     val address = "100.90.0.2"
-                    val route = checkNotNull(native.value as? VpnStatus.MeshConnected)
+                    val route = checkNotNull(native as? VpnStatus.MeshConnected)
                     val hostname = requireNotNull(com.smallthingz.centeral.network.endpointDeviceHostname(
-                        checkNotNull(state.value.owner).account, route.peerAddresses.keys.single()))
+                        checkNotNull(state.owner).account, route.peerAddresses.keys.single()))
                     val label = "$address · $hostname"
-                    fun field() = nodes().single { it.config.contains(SemanticsActions.SetText) }
-                    fun details() = nodes().filter { node -> node.config.contains(SemanticsActions.OnClick) &&
-                        node.config.contains(SemanticsProperties.ContentDescription) &&
-                        node.config[SemanticsProperties.ContentDescription] == listOf("Details for Work laptop") }
+                    fun details() = nodes().filterIsInstance<NativeMaterialButtonView>()
+                        .filter { it.contentDescription == "Details for Work laptop" }
                     fun has(value: String) = nodes().any { hasText(it, value) }
                     val startup = System.nanoTime()
                     val continuationDeadline = startup + TimeUnit.SECONDS.toNanos(30)
@@ -972,62 +962,44 @@ class DeviceMeshLayoutTest {
                         runCatching { reportAddressStartup("final observation") }
                             .onFailure { println("Overview address final observation failed: $it") }
                     }
-                    controller.windowFocusChanged(true)
-                    val root = owner(field()).second
-                    frame("owned Devices window gains focus") {
-                        root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                            .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
-                    }
-                    val input = org.robolectric.util.ReflectionHelpers
-                        .callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                    assertTrue(input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                    val fieldId = field().id
-                    assertTrue(requireNotNull(field().config[SemanticsActions.RequestFocus].action).invoke())
-                    frame("Devices search is focused") { field().config.contains(SemanticsProperties.Focused) && field().config[SemanticsProperties.Focused] }
-                    fun search(query: String) = assertTrue(requireNotNull(field().config[SemanticsActions.SetText].action)
-                        .invoke(androidx.compose.ui.text.AnnotatedString(query)))
-                    search(hostname.uppercase())
+                    val originalField = field()
+                    keyboardFocus(originalField)
+                    frame("Devices search is focused") { field().isFocused }
+                    setQuery(hostname.uppercase())
                     frame("exact hostname matches the installed peer without disclosing it") {
-                        details().size == 1 && has(address) && !has(label) && field().id == fieldId &&
-                            field().config[SemanticsProperties.Focused]
+                        details().size == 1 && has(address) && !has(hostname) && !has(label) && field() === originalField &&
+                            field().isFocused
                     }
-                    search(address)
+                    setQuery(address)
                     frame("IPv4 matches only the installed same-name peer") {
                         details().size == 1 && has(address) && !has(label)
                     }
-                    assertTrue(requireNotNull(details().single().config[SemanticsActions.OnClick].action).invoke())
-                    frame("explicit Details reveals the full installed hostname") {
-                        details().single().config[SemanticsProperties.StateDescription] == "Expanded" && has(label)
+                    assertTrue(details().single().performClick())
+                    frame("explicit Details exposes the installed address and hostname disclosure") {
+                        ViewCompat.getStateDescription(details().single()) == "Expanded" &&
+                            has(address) && has("Show hostname") && !has(hostname) && !has(label)
                     }
-                    reveal(label)
-                    val row = text(label)
+                    click("Show hostname")
+                    reveal(hostname)
+                    val row = text(hostname)
                     assertTrue(visible(row))
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(row.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    val layout = layouts.single()
-                    assertEquals(label, layout.layoutInput.text.text)
-                    assertTrue(layout.lineCount > 1)
-                    assertFalse(layout.didOverflowHeight)
-                    assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = false))
-                    for (line in 0 until layout.lineCount) {
-                        assertFalse(layout.isLineEllipsized(line))
-                        assertTrue(layout.getLineLeft(line) >= -.5f && layout.getLineRight(line) <= row.size.width + .5f)
-                    }
+                    assertTrue("The full hostname wraps at large text", checkedLines(row, hostname).size > 1)
+                    checkedLines(text(address), address)
                     capture("overview-address-search-font2")
-                    assertTrue(requireNotNull(details().single().config[SemanticsActions.OnClick].action).invoke())
+                    assertTrue(details().single().performClick())
                     frame("closing Details restores the compact address") {
-                        details().single().config[SemanticsProperties.StateDescription] == "Collapsed" && has(address) && !has(label)
+                        ViewCompat.getStateDescription(details().single()) == "Collapsed" && has(address) && !has(hostname) && !has(label)
                     }
                     frame("search still owns focus before disconnect") {
-                        field().id == fieldId && field().config[SemanticsProperties.Focused]
+                        field() === originalField && field().isFocused
                     }
-                    state.value = state.value.copy(disconnectRequested = true)
-                    native.value = VpnStatus.Stopped
+                    state = state.copy(disconnectRequested = true)
+                    native = VpnStatus.Stopped
                     val emptyResult = "No matching devices. Try a different name, platform or device ID."
                     frame("disconnect leaves the focused search and its empty result visible") {
-                        details().isEmpty() && !has(address) && !has(label) && field().id == fieldId &&
-                            field().config.contains(SemanticsProperties.Focused) && field().config[SemanticsProperties.Focused] &&
-                            field().config[SemanticsProperties.EditableText].text == address && visible(field()) &&
+                        details().isEmpty() && !has(address) && !has(hostname) && !has(label) && field() === originalField &&
+                            field().isFocused &&
+                            field().text.toString() == address && visible(field()) &&
                             nodes().any { hasText(it, "0 of 2 devices") && visible(it) } &&
                             nodes().any { hasText(it, emptyResult) && visible(it) }
                     }
@@ -1044,32 +1016,12 @@ class DeviceMeshLayoutTest {
                     val suffix = "dns-api$sdk-${themeMode.name.lowercase()}-font-${fontScale.toInt()}"
                     val binding = BuiltInTunnelBinding("a".repeat(64), 1)
                     val peer = MeshDeviceUi("2".repeat(64), "Research desktop with a long device name", "Linux")
-                    selectionSnapshot.value = org.json.JSONObject().put("local_public_key", binding.accountId)
+                    selectionSnapshot = org.json.JSONObject().put("local_public_key", binding.accountId)
                         .put("devices", org.json.JSONArray().put(org.json.JSONObject().put("id", peer.id).put("current", false)))
-                    selection.value = DeviceMeshUiState(binding = binding, available = listOf(peer), selected = listOf(peer.id))
+                    selection = DeviceMeshUiState(binding = binding, available = listOf(peer), selected = listOf(peer.id))
                     frame("optional device-name choice") { nodes().any { hasText(it, "Use device names") } }
-                    fun namesControl() = nodes().single { node ->
-                        node.config.contains(SemanticsProperties.ContentDescription) &&
-                            node.config[SemanticsProperties.ContentDescription] == listOf("Use device names") &&
-                            node.config.contains(SemanticsProperties.ToggleableState)
-                    }
-                    fun focus(node: SemanticsNode) {
-                        controller.windowFocusChanged(true)
-                        val root = owner(node).second
-                        frame("owned DNS fixture receives window focus") {
-                            root.view.hasWindowFocus() && org.robolectric.util.ReflectionHelpers
-                                .callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(root, "getWindowInfo").isWindowFocused
-                        }
-                        val manager = org.robolectric.util.ReflectionHelpers
-                            .callInstanceMethod<androidx.compose.ui.input.InputModeManager>(root, "getInputModeManager")
-                        assertTrue(manager.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard))
-                        frame("owned DNS fixture enters keyboard mode") { manager.inputMode == androidx.compose.ui.input.InputMode.Keyboard }
-                        assertTrue(requireNotNull(node.config[SemanticsActions.RequestFocus].action).invoke())
-                        frame("DNS control owns focus") {
-                            nodes().singleOrNull { it.id == node.id }?.let {
-                                it.config.contains(SemanticsProperties.Focused) && it.config[SemanticsProperties.Focused]
-                            } == true
-                        }
+                    fun namesControl() = nodes().filterIsInstance<NativeToggleRow>().single {
+                        it.createAccessibilityNodeInfo()?.contentDescription == "Use device names"
                     }
                     fun enter() {
                         var failure: Throwable? = null
@@ -1087,55 +1039,42 @@ class DeviceMeshLayoutTest {
                     fun longTextEdges(value: String) {
                         frame("DNS consent text") { nodes().any { hasText(it, value) } }
                         val target = text(value)
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(target.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        val layout = layouts.single()
-                        assertEquals(value, layout.layoutInput.text.text)
-                        assertFalse(layout.didOverflowHeight)
-                        for (line in 0 until layout.lineCount) {
-                            assertFalse(layout.isLineEllipsized(line))
-                            assertTrue(layout.getLineLeft(line) >= -.5f)
-                            assertTrue(layout.getLineRight(line) <= target.size.width + .5f)
-                        }
-                        for (line in listOf(0, layout.lineCount - 1)) {
-                            val scroll = nodes().last { it.config.contains(SemanticsActions.ScrollBy) &&
-                                it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && contains(it, target.id) }
-                            val desired = text(value).positionInRoot.y + layout.getLineTop(line) - scroll.boundsInRoot.top
-                            assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, desired))
-                            frame("DNS consent line $line") {
-                                val current = text(value)
-                                val viewport = nodes().single { it.id == scroll.id }.boundsInRoot
-                                val top = current.positionInRoot.y + layout.getLineTop(line)
-                                val bottom = current.positionInRoot.y + layout.getLineBottom(line)
-                                top >= viewport.top - .5f && bottom <= viewport.bottom + .5f
-                            }
+                        val lines = checkedLines(target, value)
+                        for (index in listOf(0, lines.lastIndex)) {
+                            val line = lines[index]
+                            val local = RectF(target.paddingLeft.toFloat(), target.paddingTop + line.top,
+                                (target.width - target.paddingRight).toFloat(), target.paddingTop + line.bottom)
+                            val scroll = generateSequence(target.parent as? View) { it.parent as? View }
+                                .filterIsInstance<NativeVerticalViewport>().first()
+                            val delta = boundsInDecor(target, local).top - paddedBounds(scroll).top
+                            scroll.state.scrollBy(delta)
+                            frame("DNS consent line $index") { visible(target, boundsInDecor(target, local)) }
                         }
                     }
                     reveal("Use device names")
                     assertTrue(visible(namesControl()))
-                    assertEquals(androidx.compose.ui.state.ToggleableState.Off,
-                        namesControl().config[SemanticsProperties.ToggleableState])
-                    assertEquals(sdk < 29, namesControl().config.contains(SemanticsProperties.Disabled))
+                    assertFalse(checked(namesControl()))
+                    assertEquals(sdk < 29, !namesControl().isEnabled)
                     val availability = if (sdk >= 29)
                         "Optional. Use stable names unless Android has a named Private DNS provider. Connecting using device addresses remains available."
                     else "Device names require Android 10 or later. Device connections remain available."
                     reveal(availability)
                     reveal("Review selected devices (1)")
-                    assertFalse(action("Review selected devices (1)").config.contains(SemanticsProperties.Disabled))
+                    assertTrue(action("Review selected devices (1)").isEnabled)
                     if (sdk >= 29) {
                         reveal("Use device names")
-                        focus(namesControl())
-                    } else focus(action("Review selected devices (1)"))
+                        keyboardFocus(namesControl())
+                    } else keyboardFocus(action("Review selected devices (1)"))
                     capture("$suffix-choice")
                     if (sdk >= 29) {
                         enter()
-                        frame("explicit optional device names enabled") { selection.value?.deviceNames == true &&
-                            namesControl().config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.On }
-                        selection.value = selection.value!!.copy(busy = true)
-                        frame("busy selection keeps checked disabled choice") { namesControl().config.contains(SemanticsProperties.Disabled) }
-                        assertEquals(androidx.compose.ui.state.ToggleableState.On, namesControl().config[SemanticsProperties.ToggleableState])
-                        selection.value = selection.value!!.copy(busy = false)
-                        frame("selection becomes editable again") { !namesControl().config.contains(SemanticsProperties.Disabled) }
+                        frame("explicit optional device names enabled") { selection?.deviceNames == true &&
+                            checked(namesControl()) }
+                        selection = selection!!.copy(busy = true)
+                        frame("busy selection keeps checked disabled choice") { !namesControl().isEnabled }
+                        assertTrue(checked(namesControl()))
+                        selection = selection!!.copy(busy = false)
+                        frame("selection becomes editable again") { namesControl().isEnabled }
                     } else assertFalse(actions.any { it.startsWith("device-names:") })
                     click("Review selected devices (1)")
                     frame("actual DNS review dialog") { ShadowDialog.getShownDialogs().any { it.isShowing } }
@@ -1153,22 +1092,12 @@ class DeviceMeshLayoutTest {
                     val cancel = action("Cancel")
                     assertTrue(visible(confirm))
                     assertTrue(visible(cancel))
-                    assertTrue("Dialog actions have separate vertical bounds: ${confirm.boundsInRoot} and ${cancel.boundsInRoot}",
-                        cancel.positionInRoot.y > confirm.positionInRoot.y + confirm.size.height + .5f)
+                    assertTrue("Dialog actions have separate vertical bounds: ${boundsInDecor(confirm)} and ${boundsInDecor(cancel)}",
+                        boundsInDecor(cancel).top > boundsInDecor(confirm).top + confirm.height + .5f)
                     for ((button, label) in listOf(confirm to "Connect selected devices", cancel to "Cancel")) {
-                        val labelNode = nodes().last { contains(button, it.id) && hasText(it, label) &&
-                            it.config.contains(SemanticsActions.GetTextLayoutResult) }
+                        val labelNode = button.label
                         assertTrue("Complete action label is visible: $label", visible(labelNode))
-                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                        assertTrue(requireNotNull(labelNode.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                        val layout = layouts.single()
-                        assertEquals(label, layout.layoutInput.text.text)
-                        assertFalse(layout.didOverflowHeight)
-                        for (line in 0 until layout.lineCount) {
-                            assertFalse(layout.isLineEllipsized(line))
-                            assertTrue(layout.getLineLeft(line) >= -.5f)
-                            assertTrue(layout.getLineRight(line) <= labelNode.size.width + .5f)
-                        }
+                        checkedLines(labelNode, label)
                     }
                     capture("$suffix-review")
                     click("Cancel")
@@ -1179,17 +1108,17 @@ class DeviceMeshLayoutTest {
                         // Exact public failure text from strict Private DNS admission. This
                         // checks presentation only; policy enforcement has separate backend tests.
                         val strict = "Device names are unavailable with a named Private DNS provider. Connect using device addresses instead."
-                        selection.value = null
-                        review.value = null
-                        state.value = DeviceMeshUiState(hasOriginalOwner = true, phase = "idle")
-                        native.value = VpnStatus.Failed(strict)
+                        selection = null
+                        review = null
+                        state = DeviceMeshUiState(hasOriginalOwner = true, phase = "idle")
+                        native = VpnStatus.Failed(strict)
                         frame("strict policy failure presentation") { nodes().any { hasText(it, "Device connection could not start") } }
                         click("Connection details")
                         reveal(strict)
                         assertTrue(visible(text(strict)))
                         capture("$suffix-strict-policy")
                         reveal("Disconnect all devices")
-                        focus(action("Disconnect all devices"))
+                        keyboardFocus(action("Disconnect all devices"))
                         enter()
                         assertEquals("cleanup", actions.last())
                         if (themeMode == ThemeMode.Light && fontScale == 1f) {
@@ -1204,8 +1133,8 @@ class DeviceMeshLayoutTest {
                             val routePolicy = "Only selected device routes are active. Internet routing and DNS are unchanged."
                             val namePolicy = "Selected device routes and device-name DNS are active. Other DNS uses Android's resolver and current Private DNS policy; Internet routing is unchanged."
                             val hostname = requireNotNull(com.smallthingz.centeral.network.endpointDeviceHostname(owner.account, id))
-                            state.value = active
-                            native.value = routes
+                            state = active
+                            native = routes
                             reveal(address)
                             assertTrue(visible(text(address)))
                             assertTrue(nodes().any { hasText(it, "1 selected device") })
@@ -1214,7 +1143,7 @@ class DeviceMeshLayoutTest {
                             assertFalse(nodes().any { hasText(it, "Show device names") })
                             capture("$suffix-installed-address")
 
-                            native.value = routes.copy(deviceNames = true)
+                            native = routes.copy(deviceNames = true)
                             fun showInstalledName() {
                                 click("Show device names")
                                 reveal(hostname)
@@ -1230,20 +1159,20 @@ class DeviceMeshLayoutTest {
                             }
                             showInstalledName()
                             // Keep the native outcome throughout; the model changes first.
-                            state.value = active.copy(busy = true, selectionLocked = true, cleanupRequired = true,
+                            state = active.copy(busy = true, selectionLocked = true, cleanupRequired = true,
                                 disconnectRequested = true, phase = "stopping")
                             assertWithdrawn("Disconnecting all devices")
-                            assertTrue(action("Retry disconnecting all devices").config.contains(SemanticsProperties.Disabled))
+                            assertFalse(action("Retry disconnecting all devices").isEnabled)
 
-                            state.value = active
+                            state = active
                             showInstalledName()
-                            state.value = active.copy(binding = BuiltInTunnelBinding(owner.account, 2), meshPresentationId = null,
+                            state = active.copy(binding = BuiltInTunnelBinding(owner.account, 2), meshPresentationId = null,
                                 selected = emptyList(), selectionLocked = true, cleanupRequired = true)
                             assertWithdrawn("Disconnect before changing devices")
-                            assertFalse(action("Disconnect all devices").config.contains(SemanticsProperties.Disabled))
+                            assertTrue(action("Disconnect all devices").isEnabled)
                         }
                     }
-                    assertTrue("Owned DNS fixture compositions are observed for cleanup", recomposers.isNotEmpty())
+                    assertTrue("The DNS fixture owns an attached native host", scrollHost.isAttachedToWindow)
                     continue
                 }
                 frame("review") { nodes().any { hasText(it, "Disconnect before reviewing") } }
@@ -1261,8 +1190,8 @@ class DeviceMeshLayoutTest {
                 click("Disconnect before reviewing")
                 assertEquals(listOf("disconnect-before-review"), actions)
                 click("Cancel")
-                val authorization = state.value
-                state.value = state.value.copy(consent = null, phase = "idle", cleanupRequired = true,
+                val authorization = state
+                state = state.copy(consent = null, phase = "idle", cleanupRequired = true,
                     selectionLocked = true, disconnectRequested = false)
                 frame("review cancelled with unchanged connections") { ShadowDialog.getShownDialogs().none { it.isShowing } &&
                     nodes().any { hasText(it, "Disconnect before changing devices") } }
@@ -1270,17 +1199,17 @@ class DeviceMeshLayoutTest {
                 reveal("Disconnect all devices")
                 assertFalse(nodes().any { hasText(it, "Retry disconnecting all devices") })
                 assertFalse(nodes().any { hasText(it, "Finish disconnecting your devices") })
-                assertFalse(action("Disconnect all devices").config.contains(SemanticsProperties.Disabled))
-                state.value = authorization
+                assertTrue(action("Disconnect all devices").isEnabled)
+                state = authorization
                 frame("authorization") { ShadowDialog.getShownDialogs().none { it.isShowing } && nodes().any { hasText(it, "Waiting for authorization or setup") } }
                 reveal("Waiting for authorization or setup")
-                assertTrue(action("Refresh").config.contains(SemanticsProperties.Disabled))
+                assertFalse(action("Refresh").isEnabled)
                 click("Disconnect all devices")
-                state.value = state.value.copy(consent = null, phase = "starting", cleanupRequired = false, error = null,
+                state = state.copy(consent = null, phase = "starting", cleanupRequired = false, error = null,
                     observations = listOf(MeshPeerUi("2".repeat(64), "waiting_session", null),
                         MeshPeerUi("4".repeat(64), "negotiated_no_native", null),
                         MeshPeerUi("4".repeat(64), "waiting_session", null)))
-                native.value = VpnStatus.CleanupPending("The original writer has not joined. Its cleanup owner is retained.")
+                native = VpnStatus.CleanupPending("The original writer has not joined. Its cleanup owner is retained.")
                 frame("cleanup") { nodes().any { hasText(it, "Retry disconnecting all devices") } }
                 reveal("Finish disconnecting your devices")
                 click("Connection details")
@@ -1291,20 +1220,22 @@ class DeviceMeshLayoutTest {
                 for (id in listOf("2".repeat(64), "4".repeat(64))) {
                     click("Show ID ${id.take(12)}")
                     reveal(id)
-                    assertTrue("Grouped peer retains its exact selectable identity", visible(text(id)))
+                    val identity = text(id)
+                    assertTrue("Grouped peer retains its exact selectable identity",
+                        identity is TextView && identity.isTextSelectable && visible(identity))
                     click("Hide ID ${id.take(12)}")
                 }
                 reveal("Finish disconnecting your devices")
                 capture("cleanup")
-                native.value = VpnStatus.Failed("The selected device route could not be established.")
+                native = VpnStatus.Failed("The selected device route could not be established.")
                 frame("native failure") { nodes().any { hasText(it, "Device connection could not start") } }
                 assertFalse(nodes().any { hasText(it, "Waiting for authorization or setup") })
                 reveal("The selected device route could not be established.")
                 assertFalse(nodes().any { hasText(it, "Retry disconnecting all devices") })
                 click("Disconnect all devices"); click("Refresh")
-                state.value = state.value.copy(phase = "closed", cleanupRequired = false,
+                state = state.copy(phase = "closed", cleanupRequired = false,
                     observations = listOf(MeshPeerUi("2".repeat(64), "negotiated_no_native", null)))
-                native.value = null
+                native = null
                 frame("closed status") { nodes().any { hasText(it, "All device connections disconnected") } }
                 assertFalse("Historical agreement is not current readiness after closure", nodes().any { hasText(it, "Session agreed") })
                 assertPeerRow("My other computer", "2".repeat(64), "Disconnected")
@@ -1316,8 +1247,8 @@ class DeviceMeshLayoutTest {
                         .put("id", "1".repeat(64)).put("current", true)))
                 val empty = DeviceMeshUiState(binding = binding)
                 val guidance = "Add another device to connect your devices."
-                selectionSnapshot.value = selfOnly
-                selection.value = empty
+                selectionSnapshot = selfOnly
+                selection = empty
                 frame("loaded self-only selection") { nodes().any { hasText(it, guidance) } }
                 reveal(guidance)
                 assertFalse(nodes().any { hasText(it, "Select up to 32 of your other devices to connect together.") })
@@ -1326,34 +1257,34 @@ class DeviceMeshLayoutTest {
                     org.json.JSONObject().put("local_public_key", binding.accountId),
                     org.json.JSONObject(selfOnly.toString()).put("local_public_key", "b".repeat(64)),
                 )) {
-                    selectionSnapshot.value = unknown
+                    selectionSnapshot = unknown
                     frame("unknown selection is not empty") { nodes().any { hasText(it, "Review selected devices (0)") } }
                     assertFalse(nodes().any { hasText(it, guidance) })
                 }
-                selectionSnapshot.value = selfOnly
+                selectionSnapshot = selfOnly
                 for (retained in listOf(empty.copy(phase = "pending"), empty.copy(error = "Refresh failed"),
                     empty.copy(hasOriginalOwner = true), empty.copy(localCleanupError = "Cleanup pending"))) {
-                    selection.value = retained
+                    selection = retained
                     frame("retained or unavailable selection is not empty") { nodes().any { hasText(it, "Review selected devices (0)") } }
                     assertFalse(nodes().any { hasText(it, guidance) })
                 }
                 val missing = "2".repeat(64)
-                selection.value = empty.copy(selected = listOf(missing))
+                selection = empty.copy(selected = listOf(missing))
                 frame("missing selection remains reviewable") { nodes().any { hasText(it, "Selected device unavailable: ${missing.take(12)}") } }
                 assertFalse(nodes().any { hasText(it, guidance) })
                 reveal(missing)
                 click("Remove unavailable selection ${missing.take(12)}")
                 assertEquals("remove-selection:$missing", actions.last())
-                selection.value = empty.copy(cleanupRequired = true, selectionLocked = true)
+                selection = empty.copy(cleanupRequired = true, selectionLocked = true)
                 val cleanupGuidance = "Disconnect all device connections before changing the selection."
                 frame("cleanup remains visible without peers") { nodes().any { hasText(it, cleanupGuidance) } }
                 reveal(cleanupGuidance)
                 assertFalse(nodes().any { hasText(it, guidance) })
                 val peer = MeshDeviceUi(missing, "My other computer", "Linux")
-                selectionSnapshot.value = org.json.JSONObject(selfOnly.toString()).apply {
+                selectionSnapshot = org.json.JSONObject(selfOnly.toString()).apply {
                     getJSONArray("devices").put(org.json.JSONObject().put("id", missing).put("current", false))
                 }
-                selection.value = empty.copy(available = listOf(peer), selected = listOf(missing))
+                selection = empty.copy(available = listOf(peer), selected = listOf(missing))
                 frame("eligible selection keeps review") { nodes().any { hasText(it, "Review selected devices (1)") } }
                 assertFalse(nodes().any { hasText(it, guidance) })
                 reveal("Select up to 32 of your other devices to connect together.")
@@ -1365,7 +1296,7 @@ class DeviceMeshLayoutTest {
                     .put("grant_revision", 2L).put("publication_revision", 3L).put("expires_at_ms", 2000000000000L)
                     .put("creates_packet_registration", false).put("native_ready", false)
                 val originalReview = SubnetReviewUi.parse(subnetValue, missing)
-                subnetReview.value = originalReview
+                subnetReview = originalReview
                 frame("explicit subnet review") { nodes().any { hasText(it, "Connect to this network") } }
                 reveal(missing)
                 assertTrue("Exact selected identity remains visible", visible(text(missing)))
@@ -1380,12 +1311,12 @@ class DeviceMeshLayoutTest {
                 frame("subnet review cancellation closes only disclosure") { ShadowDialog.getShownDialogs().none { it.isShowing } }
                 assertEquals("subnet-cancel", actions.last())
                 assertFalse(actions.contains("subnet-confirm"))
-                subnetReview.value = originalReview
+                subnetReview = originalReview
                 frame("same reviewed subnet is displayed again") { nodes().any { hasText(it, "Connect to this network") } }
                 click("Confirm")
                 assertEquals("subnet-confirm", actions.last())
                 frame("subnet review callback closes disclosure") { ShadowDialog.getShownDialogs().none { it.isShowing } }
-                assertTrue("Owned Compose roots are observed for cleanup", recomposers.isNotEmpty())
+                assertTrue("The review fixture owns an attached native host", scrollHost.isAttachedToWindow)
             } catch (failure: Throwable) {
                 addressStartupFailure?.takeUnless { it === failure }?.let(failure::addSuppressed)
                 primary = failure
@@ -1393,19 +1324,26 @@ class DeviceMeshLayoutTest {
             }
             finally {
                 var cleanupFailure: Throwable? = null
-                for (cleanup in listOf<() -> Unit>({ controller.close() }, { host?.disposeComposition() }, {
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                    while (recomposers.any { it.currentState.value != androidx.compose.runtime.Recomposer.State.ShutDown } && System.nanoTime() < deadline) {
-                        shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS); Thread.sleep(2)
-                    }
-                    assertTrue("All owned compositions close", recomposers.all { it.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown })
-                }, { ShadowChoreographer.setFrameDelay(delay) }, { ShadowChoreographer.setPaused(paused) }, {
-                    if (dnsOnly) {
-                        RuntimeEnvironment.setFontScale(originalFontScale)
-                        assertEquals("The fixture restores its original resource font scale",
-                            originalFontScale, RuntimeEnvironment.getFontScale(), 0.001f)
-                    }
-                })) {
+                val restoreInput: () -> Unit = {
+                    originalTouchMode?.let { InstrumentationRegistry.getInstrumentation().setInTouchMode(it) }
+                }
+                val cleanups = listOf(restoreInput) + owners.asReversed().map { owner -> { owner.close() } } + listOf<() -> Unit>(
+                    { controller.close() },
+                    {
+                        assertFalse("The owned native host detaches", host?.isAttachedToWindow == true)
+                        assertTrue("All owned review windows close", ShadowDialog.getShownDialogs().none { it.isShowing })
+                    },
+                    { ShadowChoreographer.setFrameDelay(delay) },
+                    { ShadowChoreographer.setPaused(paused) },
+                    {
+                        if (dnsOnly) {
+                            RuntimeEnvironment.setFontScale(originalFontScale)
+                            assertEquals("The fixture restores its original resource font scale",
+                                originalFontScale, RuntimeEnvironment.getFontScale(), 0.001f)
+                        }
+                    },
+                )
+                for (cleanup in cleanups) {
                     try { cleanup() } catch (failure: Throwable) {
                         val earlier = cleanupFailure
                         if (earlier == null) cleanupFailure = failure else earlier.addSuppressed(failure)

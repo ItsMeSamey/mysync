@@ -1,20 +1,7 @@
 package com.smallthingz.centeral.transfer
 
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import android.view.View
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
 
 internal data class IncomingOfferRef(val id: String, val offerId: String, val sender: TransferRecipient)
 
@@ -38,26 +25,23 @@ internal fun TransferRuntimeSnapshot.incomingFileReview(accountId: String, accou
     return offers.takeIf { it.isNotEmpty() }?.let { IncomingFileReview(owner, it) }
 }
 
-/** Observe the service-owned inbox while the Devices surface can show the action. */
-@Composable
-internal fun rememberIncomingFileReview(runtime: FileTransferRuntime, accountId: String, accountGeneration: Long,
-    active: Boolean): IncomingFileReview? {
-    var review by remember(runtime, accountId, accountGeneration, active) {
-        mutableStateOf(if (active) runtime.incomingReview(accountId, accountGeneration) else null)
+/** The Devices route owns this subscription only while it can present the action. */
+internal fun observeIncomingFileReview(
+    runtime: FileTransferRuntime, accountId: String, accountGeneration: Long,
+    changed: (IncomingFileReview?) -> Unit,
+): AutoCloseable {
+    var last = runtime.incomingReview(accountId, accountGeneration)
+    changed(last)
+    return runtime.subscribe {
+        val latest = runtime.incomingReview(accountId, accountGeneration)
+        if (latest != last) { last = latest; changed(latest) }
     }
-    DisposableEffect(runtime, accountId, accountGeneration, active) {
-        val subscription = if (active) runtime.subscribe { review = runtime.incomingReview(accountId, accountGeneration) } else null
-        onDispose { subscription?.close() }
-    }
-    return review
 }
 
-@Composable
-internal fun ReviewIncomingFilesButton(review: IncomingFileReview, current: () -> IncomingFileReview?,
-    onReview: (IncomingFileReview) -> Unit) {
-    OutlinedButton(onClick = { if (current() == review) onReview(review) },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-        Text(if (review.offers.size == 1) "Review incoming file" else "Review incoming files (${review.offers.size})",
-            Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    }
-}
+internal fun ReviewIncomingFilesButton(
+    ui: CenteralNativeUi, review: IncomingFileReview, current: () -> IncomingFileReview?,
+    onReview: (IncomingFileReview) -> Unit,
+): View = ui.button(if (review.offers.size == 1) "Review incoming file"
+        else "Review incoming files (${review.offers.size})") {
+    if (current() == review) onReview(review)
+}.apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }

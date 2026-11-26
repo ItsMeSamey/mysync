@@ -1,24 +1,42 @@
 package com.smallthingz.centeral
 
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.activity.BackEventCompat
+import smallthingz.ui.components.NativeChip
+import smallthingz.ui.components.NativeThemeMode
+import smallthingz.ui.components.NativeThemeSelector
+import smallthingz.ui.reverb.ReverbDesign
+import smallthingz.ui.reverb.ReverbSettingsTopBar
+import smallthingz.ui.reverb.ReverbToolbarActionView
 import android.app.Dialog
-import android.content.ContextWrapper
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.InputModeManager
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import com.smallthingz.centeral.transfer.FileTransferRuntime
-import com.smallthingz.centeral.livefolder.SafCopyProcessEnvironment
-import com.smallthingz.centeral.livefolder.SafCopyProcessOwner
-import com.smallthingz.centeral.livefolder.SafUploadProcessEnvironment
-import com.smallthingz.centeral.livefolder.SafUploadProcessOwner
-import com.smallthingz.centeral.livefolder.SafExportProcessOwner
-import com.smallthingz.centeral.livefolder.SafExportDraftProcessOwner
-import com.smallthingz.centeral.sharedfolders.SharedFoldersController
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.inputmethod.BaseInputConnection
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.transfer.SharedFileActivity
+import smallthingz.ui.common.NativeSurfaceInputAdmission
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeLabeledTextField
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeToggleRow
+import smallthingz.ui.geometry.Rect
+import smallthingz.ui.geometry.Offset
+import smallthingz.ui.scroll.NativeVerticalViewport
+import smallthingz.ui.text.Paragraph
+import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.unit.IntSize
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryGateway
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryOwner
@@ -57,34 +75,32 @@ import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.util.ReflectionHelpers
 
-/** Real Activity/Compose focus and callbacks with a local, synthetic JNI snapshot. */
+/** Real Activity/View focus and callbacks with a local, synthetic JNI snapshot. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w480dp-h800dp-mdpi", shadows = [DashboardRowIdentityTest.NoNativeLibrary::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DashboardRowIdentityTest {
     @Test
+    @Config(shadows = [NoNativeLibrary::class, MainRootEmptyRecipientsFixture::class])
     fun sendShortcutsKeepContentAndPrimarySelectionTogether() {
-        withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+        withEmptyRecipientsDashboard { controller, owner ->
             val activityShadow = shadowOf(controller.get())
             val startupIntent = activityShadow.peekNextStartedActivity()
             val startupPermission = activityShadow.lastRequestedPermission
-            fun navigation(label: String): SemanticsNode? = activityNodes(controller).singleOrNull {
-                it.config.contains(SemanticsActions.OnClick) &&
-                    it.config.contains(SemanticsProperties.Selected) &&
-                    it.config.contains(SemanticsProperties.ContentDescription) &&
-                    it.config[SemanticsProperties.ContentDescription] == listOf(label)
+            fun navigation(label: String): View? = activityNodes(controller).singleOrNull {
+                hasText(it, label) && it.isTab
             }
-            fun shortcut(label: String): SemanticsNode? = activityNodes(controller).singleOrNull {
-                hasText(it, label) && it.config.contains(SemanticsActions.OnClick) &&
-                    !it.config.contains(SemanticsProperties.Selected)
+            fun shortcut(label: String): View? = activityNodes(controller).singleOrNull {
+                hasText(it, label) && it.actionable &&
+                    !it.isTab
             }
             fun assertSelection(expected: String) {
                 val labels = mobileDestinations.filter { it.primary }.map { it.label }
                 for (label in labels) {
                     val item = requireNotNull(navigation(label)) { "Missing primary navigation: $label" }
                     assertEquals("Primary selection must agree with visible $expected content: $label",
-                        label == expected, item.config[SemanticsProperties.Selected])
+                        label == expected, item.isSelected)
                 }
             }
             fun assertNoMutation() {
@@ -165,8 +181,8 @@ class DashboardRowIdentityTest {
                 val originalPermission = activityShadow.lastRequestedPermission
                 val originalGeneration = owner.snapshot().accountGeneration
                 fun filesNavigation() = activityNodes(controller).singleOrNull {
-                    hasText(it, "Files") && it.config.contains(SemanticsActions.OnClick) &&
-                        it.config.contains(SemanticsProperties.Selected)
+                    hasText(it, "Files") && it.actionable &&
+                        it.isTab
                 }
                 awaitFrame(controller, "Files navigation for sync failure") { filesNavigation() != null }
                 click(requireNotNull(filesNavigation()))
@@ -176,8 +192,8 @@ class DashboardRowIdentityTest {
                     val refresh = button(nodes, "Refresh and sync")
                     val add = button(nodes, "Add folder")
                     return nodes.any { hasText(it, message) } && refresh != null && add != null &&
-                        !refresh.config.contains(SemanticsProperties.Disabled) &&
-                        add.config.contains(SemanticsProperties.Disabled)
+                        refresh.isEnabled &&
+                        !add.isEnabled
                 }
                 awaitFrame(controller, "safe built-in transport failure and recovery controls", ::feedbackReady)
                 assertTrue("The real built-in owner capture must reach the synthetic JNI failure",
@@ -185,17 +201,17 @@ class DashboardRowIdentityTest {
                 // Match the existing fixture's bounded Material draw settlement, not a new deadline.
                 repeat(32) { awaitFrame(controller, "settled sync failure frame", ::feedbackReady) }
                 val nodes = activityNodes(controller)
-                assertFalse(nodes.any { node -> node.config.contains(SemanticsProperties.Text) &&
-                    node.config[SemanticsProperties.Text].any { text ->
-                        text.text.contains("fixture-private") || text.text.contains("IPC protocol error") ||
-                            text.text.contains("parseBuiltinSyncOwner")
+                assertFalse(nodes.any { node -> viewLabels(node).isNotEmpty() &&
+                    viewLabels(node).any { text ->
+                        text.contains("fixture-private") || text.contains("IPC protocol error") ||
+                            text.contains("parseBuiltinSyncOwner")
                     }
                 })
                 val decor = controller.get().window.decorView
                 val feedback = nodes.single { hasText(it, message) }.boundsInRoot
                 assertTrue(feedback.width > 0f && feedback.height > 0f && feedback.left >= 0f &&
                     feedback.top >= 0f && feedback.right <= decor.width && feedback.bottom <= decor.height)
-                assertTrue(requireNotNull(filesNavigation()).config[SemanticsProperties.Selected])
+                assertTrue(requireNotNull(filesNavigation()).isSelected)
                 assertTrue("Failure presentation must not mutate provider state", NoNativeLibrary.requests.isEmpty())
                 assertNull(owner.snapshot().dashboard.operation)
                 assertEquals(originalGeneration, owner.snapshot().accountGeneration)
@@ -234,63 +250,59 @@ class DashboardRowIdentityTest {
             val initialBootstrap = NoNativeLibrary.bootstrapCalls.get()
             val labels = listOf("Folder sync", "Send files", "App folders")
             fun tabs() = labels.associateWith { label -> activityNodes(controller).single {
-                hasText(it, label) && it.config.contains(SemanticsActions.OnClick) &&
-                    it.config.contains(SemanticsProperties.Selected)
+                hasText(it, label) && it.actionable &&
+                    it.isTab
             } }
-            fun focused(node: SemanticsNode) = node.config.contains(SemanticsProperties.Focused) && node.config[SemanticsProperties.Focused]
+            fun focused(node: View) = node.isFocused
             // The expanded rail labels its selectable item with Text, unlike the compact bar's description.
             fun filesNavigation() = activityNodes(controller).singleOrNull {
-                hasText(it, "Files") && it.config.contains(SemanticsActions.OnClick) &&
-                    it.config.contains(SemanticsProperties.Selected)
+                hasText(it, "Files") && it.actionable &&
+                    it.isTab
             }
             awaitFrame(controller, "actual landscape Files navigation") { filesNavigation() != null }
             click(requireNotNull(filesNavigation()))
             awaitFrame(controller, "actual Files toolbar contributes all tabs and Sync actions") {
                 button(activityNodes(controller), "Refresh and sync") != null && button(activityNodes(controller), "Add folder") != null
             }
-            val originalIds = tabs().mapValues { it.value.id }
+            val originalTabs = tabs()
             val refresh = requireNotNull(button(activityNodes(controller), "Refresh and sync"))
             val controls = tabs().values.toList() + refresh + requireNotNull(button(activityNodes(controller), "Add folder"))
-            val viewport = roots(controller.get().window.decorView).single().semanticsOwner.rootSemanticsNode.boundsInRoot
+            val viewport = controller.get().window.decorView.boundsInRoot
             controls.forEach { control ->
                 assertTrue("Measured complete landscape controls share a row", kotlin.math.abs(control.boundsInRoot.center.y - refresh.boundsInRoot.center.y) < 1f)
                 val target = control.touchBoundsInRoot
                 assertTrue(target.width >= 48f && target.height >= 48f && target.left >= viewport.left &&
                     target.top >= viewport.top && target.right <= viewport.right && target.bottom <= viewport.bottom)
-                val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(control.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val text = layouts.single()
-                assertEquals(text.layoutInput.text.length, text.getLineEnd(text.lineCount - 1))
+                val text = textGeometry(control)
+                assertEquals(text.source.length, text.getLineEnd(text.lineCount - 1))
                 repeat(text.lineCount) { assertFalse(text.isLineEllipsized(it)) }
             }
             val toolbarDecor = controller.get().window.decorView
-            val toolbarRoot = roots(toolbarDecor).single()
+
             // Admit this actual Activity window once, as in the shared toolbar fixture.
             // This never selects a semantic target or restores focus after a route change.
             controller.windowFocusChanged(true)
             awaitFrame(controller, "actual Files toolbar window has focus") {
-                toolbarDecor.hasWindowFocus() && toolbarRoot.view.hasWindowFocus() &&
-                    ReflectionHelpers.callInstanceMethod<androidx.compose.ui.platform.WindowInfo>(
-                        toolbarRoot, "getWindowInfo").isWindowFocused
+                toolbarDecor.hasWindowFocus()
             }
             fun tabObservation(stage: String, expected: String) {
                 val all = activityNodes(controller)
                 val observed = labels.joinToString { label ->
-                    val matches = all.filter { hasText(it, label) && it.config.contains(SemanticsActions.OnClick) &&
-                        it.config.contains(SemanticsProperties.Selected) }
-                    "$label=" + matches.joinToString { "id=${it.id},selected=${it.config[SemanticsProperties.Selected]},focused=${focused(it)}" }
+                    val matches = all.filter { hasText(it, label) && it.actionable &&
+                        it.isTab }
+                    "$label=" + matches.joinToString { "id=${it},selected=${it.isSelected},focused=${focused(it)}" }
                 }
-                val target = all.singleOrNull { hasText(it, expected) && it.config.contains(SemanticsActions.OnClick) &&
-                    it.config.contains(SemanticsProperties.Selected) }
+                val target = all.singleOrNull { hasText(it, expected) && it.actionable &&
+                    it.isTab }
                 println("toolbar[$stage;expected=$expected;$observed;" +
-                    "selected=${target?.config?.get(SemanticsProperties.Selected)},focused=${target?.let(::focused)}," +
+                    "selected=${target?.isSelected},focused=${target?.let(::focused)}," +
                     "syncActions=${button(all, "Refresh and sync") != null}," +
-                    "peopleActions=${all.count { hasText(it, "People") && it.config.contains(SemanticsActions.OnClick) }}," +
-                    "windowFocus=${toolbarDecor.hasWindowFocus()}/${toolbarRoot.view.hasWindowFocus()}]")
+                    "peopleActions=${all.count { hasText(it, "People") && it.actionable }}," +
+                    "windowFocus=${toolbarDecor.hasWindowFocus()}]")
             }
             for (selected in listOf("Send files", "Folder sync", "App folders", "Folder sync")) {
                 val tab = tabs().getValue(selected)
-                assertTrue(requireNotNull(tab.config[SemanticsActions.RequestFocus].action).invoke())
+                focus(controller, tab)
                 awaitFrame(controller, "explicit $selected keyboard focus") { focused(tabs().getValue(selected)) }
                 tabObservation("before-enter", selected)
                 var keyFailure: Throwable? = null
@@ -305,7 +317,7 @@ class DashboardRowIdentityTest {
                     // Preserve the original one-deadline compound acceptance condition.
                     awaitFrame(controller, "actual $selected route keeps its selected focused tab") {
                         val current = tabs()
-                        current.getValue(selected).config[SemanticsProperties.Selected] && focused(current.getValue(selected)) &&
+                        current.getValue(selected).isSelected && focused(current.getValue(selected)) &&
                             (selected != "Folder sync" || button(activityNodes(controller), "Refresh and sync") != null)
                     }
                 } catch (failure: Throwable) {
@@ -326,8 +338,8 @@ class DashboardRowIdentityTest {
                 }
                 tabObservation("after-enter", selected)
                 val current = tabs()
-                assertEquals("The same three tabs move without duplicate composition", originalIds, current.mapValues { it.value.id })
-                labels.forEach { assertEquals(it == selected, current.getValue(it).config[SemanticsProperties.Selected]) }
+                assertEquals("The same three tabs move without duplicate composition", originalTabs, current)
+                labels.forEach { assertEquals(it == selected, current.getValue(it).isSelected) }
                 assertTrue(NoNativeLibrary.requests.isEmpty())
                 assertNull(owner.snapshot().dashboard.operation)
                 assertEquals(initialBootstrap, NoNativeLibrary.bootstrapCalls.get())
@@ -348,7 +360,7 @@ class DashboardRowIdentityTest {
             }
             fun activateSendBeforePlacement() {
                 val tab = tabs().getValue("Send files")
-                assertTrue(requireNotNull(tab.config[SemanticsActions.RequestFocus].action).invoke())
+                focus(controller, tab)
                 awaitFrame(controller, "Send tab focused before cancellation scenario") { focused(tabs().getValue("Send files")) }
                 var primary: Throwable? = null
                 try { assertTrue(controller.get().dispatchKeyEvent(android.view.KeyEvent(
@@ -363,33 +375,33 @@ class DashboardRowIdentityTest {
             fun restoreSyncWithoutFocusRepair() {
                 click(tabs().getValue("Folder sync"))
                 awaitFrame(controller, "Sync restored after cancellation scenario") {
-                    tabs().getValue("Folder sync").config[SemanticsProperties.Selected] &&
+                    tabs().getValue("Folder sync").isSelected &&
                         button(activityNodes(controller), "Refresh and sync") != null
                 }
-                assertEquals(originalIds, tabs().mapValues { it.value.id })
+                assertEquals(originalTabs, tabs())
             }
             // Input delivered after activation but before layout owns the next choice.
             // Do not request the expected tab's focus after either route change.
             activateSendBeforePlacement()
-            controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_TAB))
-            controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_TAB))
-            // Read the actual result of the complete Tab down/up before any fixture layout pump.
+            dispatchWindowTab(toolbarDecor)
+            // Deliver queued window input without advancing to the next layout frame.
+            shadowOf(Looper.getMainLooper()).idle()
             val newerFocusedTab = tabs().values.single(::focused)
             assertTrue("Tab must choose a newer control before the pending move",
-                newerFocusedTab.id != tabs().getValue("Send files").id)
-            println("toolbar[newer-key-choice;id=${newerFocusedTab.id};selectedSend=${tabs().getValue("Send files").config[SemanticsProperties.Selected]}]")
+                newerFocusedTab != tabs().getValue("Send files"))
+            println("toolbar[newer-key-choice;id=${newerFocusedTab};selectedSend=${tabs().getValue("Send files").isSelected}]")
             awaitFrame(controller, "Send route preserves the actual newer Tab focus choice") {
                 val current = tabs()
-                current.getValue("Send files").config[SemanticsProperties.Selected] &&
-                    current.values.singleOrNull { it.id == newerFocusedTab.id }?.let(::focused) == true
+                current.getValue("Send files").isSelected &&
+                    current.values.singleOrNull { it == newerFocusedTab }?.let(::focused) == true
             }
-            assertEquals("A newer keyboard choice must survive the same tab movement", originalIds, tabs().mapValues { it.value.id })
+            assertEquals("A newer keyboard choice must survive the same tab movement", originalTabs, tabs())
             assertFalse("An older tab move must not override later keyboard input", focused(tabs().getValue("Send files")))
             restoreSyncWithoutFocusRepair()
             activateSendBeforePlacement()
             controller.windowFocusChanged(false)
             awaitFrame(controller, "Send route while original window loses focus") {
-                !toolbarDecor.hasWindowFocus() && tabs().getValue("Send files").config[SemanticsProperties.Selected]
+                !toolbarDecor.hasWindowFocus() && tabs().getValue("Send files").isSelected
             }
             controller.windowFocusChanged(true)
             awaitFrame(controller, "Owned window returns without replaying old tab focus") { toolbarDecor.hasWindowFocus() }
@@ -412,6 +424,85 @@ class DashboardRowIdentityTest {
     fun deviceSearchKeepsInventorySelectionAndRecoveryAtLargeText() = inspectDeviceSearch(2f, "font-2")
 
     @Test
+    @Config(qualifiers = "w360dp-h480dp-mdpi")
+    fun renameEditorRestoresSelectionFocusAndBodyScrollInReplacementActivity() {
+        val id = publicId("a")
+        val initial = JSONObject(snapshot()).put("devices", JSONArray().put(JSONObject()
+            .put("id", id).put("name", "This phone").put("platform", "android")
+            .put("current", true).put("revoked", false))).toString()
+        // Keep the actual body scrollable without changing the window or inserting fixture views.
+        val rejection = (1..24).joinToString("\n") { "Name review detail $it." }
+        NoNativeLibrary.renameRejection.set(rejection)
+        try {
+            withDashboard(initial) { controller, owner ->
+                fun editor() = removeDialog("Rename device")?.second?.filterIsInstance<EditText>()?.singleOrNull()
+                fun bodyViewport(field: EditText) = ancestors(field).filterIsInstance<NativeVerticalViewport>().first()
+                fun details() = activityNodes(controller).singleOrNull { it.contentDescription == "Details for This phone" }
+                fun rename() = button(activityNodes(controller), "Rename device")
+                awaitFrame(controller, "linked device details") { details() != null }
+                click(requireNotNull(details()))
+                awaitFrame(controller, "rename action available") { rename()?.isEnabled == true }
+                click(requireNotNull(rename()))
+                awaitFrame(controller, "original rename sheet") { editor()?.text?.toString() == "This phone" }
+                val originalActivity = controller.get()
+                val originalDialog = requireNotNull(removeDialog("Rename device")).first
+                val original = requireNotNull(editor())
+                val draft = "  Conference phone  "
+                original.setText(draft)
+                val save = requireNotNull(button(requireNotNull(removeDialog("Rename device")).second, "Save"))
+                click(save)
+                awaitFrame(controller, "scrollable rename rejection") {
+                    val nodes = removeDialog("Rename device")?.second.orEmpty()
+                    owner.snapshot().dashboard.operation == null && nodes.any { hasText(it, rejection) } &&
+                        bodyViewport(original).state.let { it.viewportSize > 0 && it.maxValue > 24 }
+                }
+                val generation = owner.snapshot().accountGeneration
+                val session = owner.snapshot().sessionGeneration
+                focus(controller, original)
+                original.setSelection(12, 3)
+                val viewport = bodyViewport(original)
+                val offset = 24
+                viewport.state.scrollBy((offset - viewport.state.value).toFloat())
+                awaitFrame(controller, "active editor with reversed selection and scrolled body") {
+                    original.isFocused && original.selectionStart == 12 && original.selectionEnd == 3 &&
+                        viewport.saveScrollPosition() == offset
+                }
+                val submitted = NoNativeLibrary.requests.toList()
+                assertEquals("rename_device", JSONObject(submitted.single()).getString("operation"))
+
+                controller.recreate()
+                assertNotSame(originalActivity, controller.get())
+                awaitFrame(controller, "replacement sheet restores the active rename editor") {
+                    val field = editor() ?: return@awaitFrame false
+                    field !== original && field.isAttachedToWindow && field.rootView.findFocus() === field &&
+                        field.text.toString() == draft && field.selectionStart == 12 && field.selectionEnd == 3 &&
+                        bodyViewport(field).saveScrollPosition() == offset
+                }
+                val replacementDialog = requireNotNull(removeDialog("Rename device"))
+                assertNotSame(originalDialog, replacementDialog.first)
+                assertFalse(original.isAttachedToWindow)
+                assertTrue(replacementDialog.second.any { hasText(it, rejection) })
+                assertEquals(generation, owner.snapshot().accountGeneration)
+                assertEquals(session, owner.snapshot().sessionGeneration)
+                assertEquals(submitted, NoNativeLibrary.requests.toList())
+
+                // A later recreation must capture the live caret, not reuse the first saved range.
+                val replacement = requireNotNull(editor())
+                replacement.setSelection(5)
+                controller.recreate()
+                awaitFrame(controller, "next replacement restores the updated caret") {
+                    val field = editor() ?: return@awaitFrame false
+                    field !== replacement && field.isFocused && field.text.toString() == draft &&
+                        field.selectionStart == 5 && field.selectionEnd == 5
+                }
+                assertEquals(submitted, NoNativeLibrary.requests.toList())
+            }
+        } finally {
+            NoNativeLibrary.renameRejection.set(null)
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h640dp-mdpi")
     fun renameDeviceEditorValidatesCancelsAndKeepsARejectedDraftAtLargeText() {
         val priorScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
@@ -429,37 +520,33 @@ class DashboardRowIdentityTest {
                 fun rename() = button(activityNodes(controller), "Rename device")
                 fun dialog() = removeDialog("Rename device")
                 fun dialogButton(label: String) = button(dialog()?.second.orEmpty(), label)
-                fun field() = dialog()?.second.orEmpty().singleOrNull { it.config.contains(SemanticsActions.SetText) }
+                fun field() = dialog()?.second.orEmpty().filterIsInstance<EditText>().singleOrNull()
                 fun edit(value: String) {
-                    assertTrue(requireNotNull(requireNotNull(field()).config[SemanticsActions.SetText].action)
-                        .invoke(androidx.compose.ui.text.AnnotatedString(value)))
+                    requireNotNull(field()).setText(value)
                     awaitFrame(controller, "renaming draft updated") {
-                        field()?.config?.get(SemanticsProperties.EditableText)?.text == value
+                        field()?.text?.toString() == value
                     }
                 }
                 fun deviceDetails() = activityNodes(controller).singleOrNull {
-                    it.config.contains(SemanticsActions.OnClick) &&
-                        it.config.contains(SemanticsProperties.ContentDescription) &&
-                        it.config[SemanticsProperties.ContentDescription] == listOf("Details for $original")
+                    it.actionable &&
+                        it.contentDescription != null && it.contentDescription == "Details for $original"
                 }
                 awaitFrame(controller, "current device details") { deviceDetails() != null }
                 click(requireNotNull(deviceDetails()))
                 awaitFrame(controller, "eligible rename action") {
-                    rename()?.let { !it.config.contains(SemanticsProperties.Disabled) } == true
+                    rename()?.let { it.isEnabled } == true
                 }
                 val trigger = requireNotNull(rename())
                 focus(controller, trigger)
                 fun open() {
                     click(requireNotNull(rename()))
                     awaitFrame(controller, "rename editor with current name") {
-                        field()?.config?.get(SemanticsProperties.EditableText)?.text == original
+                        field()?.text?.toString() == original
                     }
                     val decor = requireNotNull(dialog()?.first?.window).decorView
                     assertEquals(360, decor.width)
                     assertEquals(640, decor.height)
-                    val input = ReflectionHelpers.callInstanceMethod<InputModeManager>(roots(decor).single(), "getInputModeManager")
-                    assertTrue(input.requestInputMode(InputMode.Keyboard))
-                    assertTrue(requireNotNull(requireNotNull(field()).config[SemanticsActions.RequestFocus].action).invoke())
+                    focus(controller, requireNotNull(field()))
                     awaitFrame(controller, "device name field focused") { field()?.let(::isFocused) == true }
                 }
                 fun cancel() {
@@ -467,14 +554,14 @@ class DashboardRowIdentityTest {
                     awaitFrame(controller, "rename dialog closed") { dialog() == null }
                     controller.windowFocusChanged(true)
                     awaitFrame(controller, "focus returns to the same rename action") {
-                        rename()?.let { it.id == trigger.id && isFocused(it) } == true
+                        rename()?.let { it == trigger && isFocused(it) } == true
                     }
                 }
                 open()
                 edit("  ")
                 awaitFrame(controller, "inline blank device name error") {
                     dialog()?.second.orEmpty().any { hasText(it, "Enter a device name.") } &&
-                        dialogButton("Save")?.config?.contains(SemanticsProperties.Disabled) == true
+                        dialogButton("Save")?.isEnabled == false
                 }
                 cancel()
                 assertTrue(NoNativeLibrary.requests.isEmpty())
@@ -483,12 +570,13 @@ class DashboardRowIdentityTest {
                 val draft = "  Work phone  "
                 edit(draft)
                 val save = requireNotNull(dialogButton("Save"))
+                val queuedSave = capturedClick(controller, save)
                 click(save)
-                requireNotNull(save.config[SemanticsActions.OnClick].action).invoke()
+                queuedSave()
                 awaitFrame(controller, "one rejection with the original draft") {
                     owner.snapshot().dashboard.operation == null && dialog()?.second.orEmpty().any { hasText(it, rejection) }
                 }
-                assertEquals(draft, requireNotNull(field()).config[SemanticsProperties.EditableText].text)
+                assertEquals(draft, requireNotNull(field()).text.toString())
                 val request = JSONObject(NoNativeLibrary.requests.single())
                 assertEquals("rename_device", request.getString("operation"))
                 assertEquals(deviceId, request.getString("device_id"))
@@ -533,42 +621,36 @@ class DashboardRowIdentityTest {
             withDashboard(initial) { controller, _ ->
                 val decor = controller.get().window.decorView
                 val label = "Linux · Connected · Direct · local address"
-                fun status(): SemanticsNode? {
-                    fun find(node: SemanticsNode): SemanticsNode? {
-                        if (hasText(node, label) && node.config.contains(SemanticsActions.GetTextLayoutResult)) return node
-                        return node.children.firstNotNullOfOrNull(::find)
-                    }
-                    return find(roots(decor).single().semanticsOwner.unmergedRootSemanticsNode)
+                fun status() = activityNodes(controller).filterIsInstance<ParagraphView>().singleOrNull {
+                    it.contentDescription == label || it.getText() == label
                 }
                 awaitFrame(controller, "generation-bound confirmed local address") { status() != null }
                 val node = requireNotNull(status())
-                fun scrollFor(item: SemanticsNode) = generateSequence(item.parent) { it.parent }.first {
-                    it.config.contains(SemanticsActions.ScrollBy) && it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
+                fun scrollFor(item: View) = ancestors(item).first {
+                    it.isScroll
                 }
                 val scroll = scrollFor(node)
-                val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                val delta = (node.positionInRoot.y - scroll.boundsInRoot.top)
-                    .coerceIn(-range.value(), range.maxValue() - range.value())
+                val range = scroll.scrollRange
+                val marker = activityNodes(controller).filterIsInstance<ParagraphView>().single { it.getText() == "Studio laptop" }
+                val delta = (marker.positionInRoot.y - scroll.boundsInRoot.top)
+                    .coerceIn(-range.offset, range.maximum - range.offset)
                 if (delta != 0f) {
-                    val destination = java.lang.Math.round(range.value() + delta).toFloat()
-                    assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                    val destination = java.lang.Math.round(range.offset + delta).toFloat()
+                    assertTrue(scroll.scrollByPixels(delta))
                     awaitFrame(controller, "ordinary scroll settles on local address") {
-                        status()?.let { scrollFor(it).config[SemanticsProperties.VerticalScrollAxisRange].value() == destination } == true
+                        status()?.let { scrollFor(it).scrollRange.offset == destination } == true
                     }
                 }
                 val shown = requireNotNull(status())
-                val layout = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(shown.config[SemanticsActions.GetTextLayoutResult].action).invoke(layout))
-                val text = layout.single()
+                val text = textGeometry(shown)
                 assertEquals(360, decor.width)
                 assertEquals(480, decor.height)
-                assertEquals(2f, text.layoutInput.density.fontScale, 0.001f)
+                assertEquals(2f, text.fontScale, 0.001f)
                 val bitmap = android.graphics.Bitmap.createBitmap(decor.width, decor.height, android.graphics.Bitmap.Config.ARGB_8888)
                 try {
                     decor.draw(android.graphics.Canvas(bitmap))
-                    val lineHeight = with(text.layoutInput.density) { text.layoutInput.style.lineHeight.toPx() }
-                    val x = shown.positionInRoot.x.toInt() - 4 // mdpi, LTR fixture
-                    val y = (shown.positionInRoot.y + lineHeight / 2).toInt()
+                    val x = marker.positionInRoot.x.toInt() + 3 // mdpi, LTR fixture
+                    val y = marker.positionInRoot.y.toInt() + 16
                     val ink = android.graphics.Color.luminance(bitmap.getPixel(x, y))
                     val surface = android.graphics.Color.luminance(bitmap.getPixel(x, y + 5))
                     assertTrue("Live mark contrasts against the subtitle gutter at 2×",
@@ -580,8 +662,8 @@ class DashboardRowIdentityTest {
                         }
                     }
                 } finally { bitmap.recycle() }
-                assertFalse("Full status must wrap within the row", text.hasVisualOverflow)
-                assertEquals(label.length, text.getLineEnd(text.lineCount - 1, visibleEnd = true))
+                assertFalse("Full status must wrap within the row", (text.didOverflowWidth || text.didOverflowHeight))
+                assertEquals(shown.getText().length, text.getLineEnd(text.lineCount - 1, visibleEnd = true))
                 val viewport = scrollFor(shown).boundsInRoot
                 for (line in 0 until text.lineCount) {
                     assertFalse("Status line $line must not be ellipsized", text.isLineEllipsized(line))
@@ -625,18 +707,15 @@ class DashboardRowIdentityTest {
                 val activityShadow = shadowOf(controller.get())
                 val startupIntent = activityShadow.peekNextStartedActivity()
                 val startupPermission = activityShadow.lastRequestedPermission
-                fun field() = activityNodes(controller).single { it.config.contains(SemanticsActions.SetText) }
+                fun field() = activityNodes(controller).filterIsInstance<EditText>().single()
                 fun details() = activityNodes(controller).filter { node ->
-                    node.config.contains(SemanticsActions.OnClick) && node.config.contains(SemanticsProperties.ContentDescription) &&
-                        node.config[SemanticsProperties.ContentDescription].any { it.startsWith("Details for ") }
+                    node.actionable && node.contentDescription != null && node.contentDescription.toString().startsWith("Details for ")
                 }
                 fun clearActions() = activityNodes(controller).filter { node ->
-                    node.config.contains(SemanticsActions.OnClick) && node.config.contains(SemanticsProperties.ContentDescription) &&
-                        node.config[SemanticsProperties.ContentDescription] == listOf("Clear device search")
+                    node.actionable && node.contentDescription != null && node.contentDescription == "Clear device search"
                 }
                 fun selection(id: String) = activityNodes(controller).single { node ->
-                    node.config.contains(SemanticsProperties.ToggleableState) && node.config.contains(SemanticsProperties.ContentDescription) &&
-                        node.config[SemanticsProperties.ContentDescription] == listOf("Select Work laptop, ID ${id.repeat(12)}")
+                    node.checkable && node.contentDescription == "Select Work laptop, ID ${id.repeat(12)}"
                 }
                 fun assertNoSideEffects() {
                     assertTrue("Search and selection must not invoke a native mutation", NoNativeLibrary.requests.isEmpty())
@@ -647,54 +726,74 @@ class DashboardRowIdentityTest {
                 }
                 val nextStep = "Add another device to share files and app settings between your devices."
                 awaitFrame(controller, "all eleven active device rows") { details().size == 11 }
-                val fieldId = field().id
+                val fieldId = field()
                 fun query(value: String, count: Int) {
                     focus(controller, field())
-                    assertTrue(requireNotNull(field().config[SemanticsActions.SetText].action)
-                        .invoke(androidx.compose.ui.text.AnnotatedString(value)))
+                    field().setText(value)
                     awaitFrame(controller, "filtered device rows for $value") {
-                        details().size == count && field().config[SemanticsProperties.EditableText].text == value
+                        details().size == count && field().text.toString() == value
                     }
-                    assertEquals("Filtering must retain the input node", fieldId, field().id)
+                    assertEquals("Filtering must retain the input node", fieldId, field())
                     assertTrue("Filtering must retain keyboard focus", isFocused(field()))
                     assertNoSideEffects()
                 }
-                fun unmergedText(label: String): SemanticsNode {
-                    val all = mutableListOf<SemanticsNode>()
-                    fun visit(node: SemanticsNode) { all += node; node.children.forEach(::visit) }
-                    roots(controller.get().window.decorView).forEach { visit(it.semanticsOwner.unmergedRootSemanticsNode) }
-                    return all.single { hasText(it, label) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
+                fun unmergedText(label: String): View = activityNodes(controller).single {
+                    hasText(it, label) && hasTextLayout(it)
                 }
-                fun fullBounds(node: SemanticsNode) = androidx.compose.ui.geometry.Rect(
+                fun fullBounds(node: View) = Rect(
                     node.positionInRoot.x, node.positionInRoot.y,
                     node.positionInRoot.x + node.size.width, node.positionInRoot.y + node.size.height,
                 )
-                fun scrollingAncestor(node: SemanticsNode) = generateSequence(node.parent) { it.parent }.first {
-                    it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && it.config.contains(SemanticsActions.ScrollBy)
+                fun scrollingAncestor(node: View) = ancestors(node).first {
+                    it.isScroll
                 }
-                fun assertInside(label: String, bounds: androidx.compose.ui.geometry.Rect,
-                    viewport: androidx.compose.ui.geometry.Rect) {
+                fun assertVisibleSelection(id: String, expected: Boolean) {
+                    val toggle = selection(id)
+                    awaitFrame(controller, "selection row laid out before checking its state") {
+                        toggle.isAttachedToWindow && toggle.width > 0 && toggle.height > 0
+                    }
+                    val page = scrollingAncestor(toggle)
+                    val originalOffset = page.scrollRange.offset
+                    try {
+                        if (toggle.boundsInRoot.height == 0f) {
+                            val delta = toggle.positionInRoot.y - page.boundsInRoot.top
+                            assertTrue(page.scrollByPixels(delta))
+                        }
+                        var checked: Boolean? = null
+                        awaitFrame(controller, "visible checkable selection for device $id") {
+                            val info = toggle.createAccessibilityNodeInfo() ?: return@awaitFrame false
+                            checked = info.isChecked
+                            info.isCheckable && toggle.boundsInRoot.height > 0f
+                        }
+                        assertEquals(expected, requireNotNull(checked))
+                    } finally {
+                        assertTrue(page.scrollByPixels(originalOffset - page.scrollRange.offset))
+                        awaitFrame(controller, "restore page after reading selection") {
+                            page.scrollRange.offset == originalOffset
+                        }
+                    }
+                }
+                fun assertInside(label: String, bounds: Rect,
+                    viewport: Rect) {
                     assertTrue("$label full geometry $bounds must be inside $viewport", bounds.width > 0f && bounds.height > 0f &&
                         bounds.left >= viewport.left - 0.5f && bounds.right <= viewport.right + 0.5f &&
                         bounds.top >= viewport.top - 0.5f && bounds.bottom <= viewport.bottom + 0.5f)
                 }
-                fun assertTextVisible(label: String, viewport: androidx.compose.ui.geometry.Rect) {
+                fun assertTextVisible(label: String, viewport: Rect) {
                     val node = unmergedText(label)
                     assertInside(label, fullBounds(node), viewport)
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    val layout = layouts.single()
-                    assertEquals(label, layout.layoutInput.text.text)
+                    val layout = textGeometry(node)
+                    assertEquals(label, layout.source)
                     // Paragraph allocation can exceed a wrap-content node even when every line fits.
                     assertFalse("$label must not overflow vertically", layout.didOverflowHeight)
-                    assertFalse("$label must not omit lines", layout.multiParagraph.didExceedMaxLines)
+                    assertFalse("$label must not omit lines", layout.didExceedMaxLines)
                     assertTrue(layout.lineCount > 0)
                     assertEquals(0, layout.getLineStart(0))
                     assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = false))
                     assertEquals(label.trimEnd().length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
                     for (line in 0 until layout.lineCount) {
                         assertFalse("$label must not be ellipsized", layout.isLineEllipsized(line))
-                        val glyphs = androidx.compose.ui.geometry.Rect(
+                        val glyphs = Rect(
                             node.positionInRoot.x + layout.getLineLeft(line), node.positionInRoot.y + layout.getLineTop(line),
                             node.positionInRoot.x + layout.getLineRight(line), node.positionInRoot.y + layout.getLineBottom(line),
                         )
@@ -711,7 +810,7 @@ class DashboardRowIdentityTest {
                         val page = scrollingAncestor(input)
                         val geometry = listOf(fullBounds(input), fullBounds(label), page.boundsInRoot)
                             .flatMap { listOf(it.left, it.top, it.right, it.bottom) } +
-                            page.config[SemanticsProperties.VerticalScrollAxisRange].value()
+                            page.scrollRange.offset
                         stable = if (geometry == previous) stable + 1 else 0
                         previous = geometry
                         stable >= 3 && isFocused(input)
@@ -725,19 +824,19 @@ class DashboardRowIdentityTest {
                         val scrolling = scrollingAncestor(current)
                         val geometry = listOf(fullBounds(current), scrolling.boundsInRoot)
                             .flatMap { listOf(it.left, it.top, it.right, it.bottom) } +
-                            scrolling.config[SemanticsProperties.VerticalScrollAxisRange].value()
+                            scrolling.scrollRange.offset
                         stable = if (geometry == previous) stable + 1 else 0
                         previous = geometry
                         stable >= 3
                     }
                     val errorNode = unmergedText(label)
                     val scrolling = scrollingAncestor(errorNode)
-                    val range = scrolling.config[SemanticsProperties.VerticalScrollAxisRange]
+                    val range = scrolling.scrollRange
                     val delta = errorNode.positionInRoot.y - scrolling.boundsInRoot.top
-                    val destination = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
-                    assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
+                    val destination = java.lang.Math.round((range.offset + delta).coerceIn(0f, range.maximum)).toFloat()
+                    assertTrue(scrolling.scrollByPixels(delta))
                     awaitFrame(controller, "text scroll destination") {
-                        scrollingAncestor(unmergedText(label)).config[SemanticsProperties.VerticalScrollAxisRange].value() == destination
+                        scrollingAncestor(unmergedText(label)).scrollRange.offset == destination
                     }
                     assertTextVisible(label, scrollingAncestor(unmergedText(label)).boundsInRoot)
                     assertTrue("Revealing feedback must retain search focus", isFocused(field()))
@@ -765,11 +864,11 @@ class DashboardRowIdentityTest {
                     try {
                         assertInside("Focused search", fullBounds(input), viewport)
                         assertTextVisible("Search devices", viewport)
-                        if (input.config[SemanticsProperties.EditableText].text.isEmpty()) {
+                        if (input.text.toString().isEmpty()) {
                             assertTrue("Empty search has no Clear control", clearActions().isEmpty())
                         } else {
                             val clear = clearActions().single()
-                            assertFalse(clear.config.contains(SemanticsProperties.Disabled))
+                            assertTrue(clear.isEnabled)
                             assertInside("Clear layout", fullBounds(clear), viewport)
                             assertInside("Clear touch target", clear.touchBoundsInRoot, viewport)
                             val density = controller.get().resources.displayMetrics.density
@@ -780,7 +879,7 @@ class DashboardRowIdentityTest {
                         // The affected guidance frame shows its own full text;
                         // the whole search/header need not remain onscreen.
                         visibleGuidance?.let {
-                            assertTrue("Add device guidance precedes search", fullBounds(unmergedText(it)).bottom <= fullBounds(input).top)
+                            assertTrue("Guidance follows the search field", fullBounds(unmergedText(it)).top >= fullBounds(input).bottom)
                             if (fontScale == 2f) {
                                 assertTrue("Focused search capture retains keyboard focus", isFocused(input))
                                 writeSearchCapture(decor, "$state-focused-search")
@@ -790,29 +889,11 @@ class DashboardRowIdentityTest {
                     } catch (failure: Throwable) {
                         runCatching {
                             val page = scrollingAncestor(input)
-                            val range = page.config[SemanticsProperties.VerticalScrollAxisRange]
+                            val range = page.scrollRange
                             val label = unmergedText("Search devices")
-                            val labelLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                            val labelLayoutRead = requireNotNull(label.config[SemanticsActions.GetTextLayoutResult].action).invoke(labelLayouts)
-                            println(buildString {
-                                append("Search layout failure: state=$state fontScale=$fontScale; ")
-                                append("decor=${decor.width}x${decor.height} layoutRequested=${decor.isLayoutRequested}; ")
-                                append("inputId=${input.id} focused=${isFocused(input)} full=${fullBounds(input)} clipped=${input.boundsInRoot}; ")
-                                append("pageFull=${fullBounds(page)} pageClipped=${page.boundsInRoot} scroll=${range.value()} max=${range.maxValue()}; ")
-                                append("labelFull=${fullBounds(label)} labelClipped=${label.boundsInRoot} layoutRead=$labelLayoutRead; ")
-                                if (input.config.contains(SemanticsProperties.TextSelectionRange))
-                                    append("selection=${input.config[SemanticsProperties.TextSelectionRange]}; ")
-                                labelLayouts.forEach { layout ->
-                                    append("labelLayout[size=${layout.size} constraints=${layout.layoutInput.constraints} ")
-                                    append("text=${layout.layoutInput.text.text} density=${layout.layoutInput.density} ")
-                                    append("overflowWidth=${layout.didOverflowWidth} overflowHeight=${layout.didOverflowHeight}]; ")
-                                    for (line in 0 until layout.lineCount)
-                                        append("line$line[left=${layout.getLineLeft(line)} right=${layout.getLineRight(line)} ")
-                                            .append("top=${layout.getLineTop(line)} bottom=${layout.getLineBottom(line)} ")
-                                            .append("start=${layout.getLineStart(line)} end=${layout.getLineEnd(line)} ")
-                                            .append("visibleEnd=${layout.getLineEnd(line, visibleEnd = true)} ellipsis=${layout.isLineEllipsized(line)}]; ")
-                                }
-                            })
+                            println("Search $state at $fontScale; input=${fullBounds(input)}; " +
+                                "page=${page.boundsInRoot}; scroll=${range.offset}/${range.maximum}; " +
+                                "label=${fullBounds(label)}; focused=${input.isFocused}")
                         }.exceptionOrNull()?.let { failure.addSuppressed(it) }
                         // Keep the image attempt independent of semantic diagnostics.
                         runCatching {
@@ -833,35 +914,35 @@ class DashboardRowIdentityTest {
                     writeSearchCapture(decor, state)
                 }
                 query("  work LAPTOP  ", 2)
-                assertTrue(details().all { it.config[SemanticsProperties.ContentDescription] == listOf("Details for Work laptop") })
+                assertTrue(details().all { it.contentDescription == "Details for Work laptop" })
                 query("B".repeat(64), 1)
                 assertFalse(activityNodes(controller).any { hasText(it, nextStep) })
                 query("a".repeat(64), 1)
                 assertFalse("A single local match must not hide the rest of the inventory",
                     activityNodes(controller).any { hasText(it, nextStep) })
                 query("B".repeat(64), 1)
-                assertTrue(activityNodes(controller).any { node -> node.config.contains(SemanticsProperties.Text) &&
-                    node.config[SemanticsProperties.Text].any { it.text.contains("ID " + "b".repeat(12)) } })
-                awaitFrame(controller, "ordinary selection admission") { !selection("b").config.contains(SemanticsProperties.Disabled) }
+                assertTrue(activityNodes(controller).any { node -> viewLabels(node).isNotEmpty() &&
+                    viewLabels(node).any { it.contains("ID " + "b".repeat(12)) } })
+                awaitFrame(controller, "ordinary selection admission") { selection("b").isEnabled }
                 focus(controller, selection("b"))
                 controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_SPACE))
                 controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_SPACE))
                 awaitFrame(controller, "selected matching device") {
-                    selection("b").config[SemanticsProperties.ToggleableState] == androidx.compose.ui.state.ToggleableState.On
+                    selection("b").checked
                 }
                 query(" linux ", 5)
-                assertTrue(details().any { it.config[SemanticsProperties.ContentDescription] == listOf("Details for Studio 6") })
+                assertTrue(details().any { it.contentDescription == "Details for Studio 6" })
                 query("c".repeat(64), 1)
-                assertEquals(androidx.compose.ui.state.ToggleableState.Off, selection("c").config[SemanticsProperties.ToggleableState])
+                assertEquals(false, selection("c").checked)
                 assertNotNull(button(activityNodes(controller), "Review selected devices (1)"))
                 query("  work LAPTOP  ", 2)
-                assertEquals(androidx.compose.ui.state.ToggleableState.On, selection("b").config[SemanticsProperties.ToggleableState])
+                assertEquals(true, selection("b").checked)
                 capture("duplicate-results")
                 query("not-a-device", 0)
                 assertTrue(activityNodes(controller).any { hasText(it, "No matching devices. Try a different name, platform or device ID.") })
                 assertFalse(activityNodes(controller).any { hasText(it, "No linked devices") })
-                assertFalse(activityNodes(controller).any { node -> node.config.contains(SemanticsProperties.Text) &&
-                    node.config[SemanticsProperties.Text].any { it.text.startsWith("Selected device unavailable") } })
+                assertFalse(activityNodes(controller).any { node -> viewLabels(node).isNotEmpty() &&
+                    viewLabels(node).any { it.startsWith("Selected device unavailable") } })
                 assertNotNull(button(activityNodes(controller), "Review selected devices (1)"))
                 capture("no-results")
                 // Fail only the owned synthetic snapshot read. Existing feedback
@@ -873,8 +954,8 @@ class DashboardRowIdentityTest {
                     }
                     assertTrue(activityNodes(controller).any { hasText(it,
                         "No matching devices. Try a different name, platform or device ID.") })
-                    assertEquals("not-a-device", field().config[SemanticsProperties.EditableText].text)
-                    assertEquals(fieldId, field().id)
+                    assertEquals("not-a-device", field().text.toString())
+                    assertEquals(fieldId, field())
                     assertTrue(isFocused(field()))
                     assertEquals(0, details().size)
                     revealText("Snapshot fixture is not installed")
@@ -883,37 +964,37 @@ class DashboardRowIdentityTest {
                 } finally { NoNativeLibrary.snapshot.set(initial) }
                 awaitFrame(controller, "provider read recovery preserves filter") {
                     activityNodes(controller).none { hasText(it, "Snapshot fixture is not installed") } &&
-                        field().config[SemanticsProperties.EditableText].text == "not-a-device"
+                        field().text.toString() == "not-a-device"
                 }
-                assertEquals(fieldId, field().id)
+                assertEquals(fieldId, field())
                 assertEquals(0, details().size)
                 assertTrue(isFocused(field()))
                 val clear = clearActions().single()
                 focus(controller, clear)
                 controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))
                 controller.get().dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))
-                awaitFrame(controller, "clear restores all rows") { details().size == 11 && field().config[SemanticsProperties.EditableText].text.isEmpty() }
-                assertEquals(fieldId, field().id)
+                awaitFrame(controller, "clear restores all rows") { details().size == 11 && field().text.toString().isEmpty() }
+                assertEquals(fieldId, field())
                 assertTrue("Clear restores input focus", isFocused(field()))
                 assertTrue("Keyboard clearing removes the Clear control", clearActions().isEmpty())
-                assertEquals(androidx.compose.ui.state.ToggleableState.On, selection("b").config[SemanticsProperties.ToggleableState])
+                assertVisibleSelection("b", true)
                 assertNoSideEffects()
                 val currentOnly = JSONObject(initial).apply {
                     put("devices", JSONArray().put(getJSONArray("devices").getJSONObject(0)))
                 }.toString()
                 assertTrue("Search is already focused before the inventory changes", isFocused(field()))
-                assertTrue(field().config[SemanticsProperties.EditableText].text.isEmpty())
+                assertTrue(field().text.toString().isEmpty())
                 NoNativeLibrary.snapshot.set(currentOnly)
                 awaitFrame(controller, "accepted current-only inventory offers the existing Add device next step") {
                     details().size == 1 && activityNodes(controller).any { hasText(it, nextStep) }
                 }
-                assertEquals("Inventory guidance retains the original search node", fieldId, field().id)
+                assertEquals("Inventory guidance retains the original search node", fieldId, field())
                 assertTrue("Inventory guidance retains search focus", isFocused(field()))
-                assertTrue("Inventory guidance retains the empty query", field().config[SemanticsProperties.EditableText].text.isEmpty())
+                assertTrue("Inventory guidance retains the empty query", field().text.toString().isEmpty())
                 assertFalse(activityNodes(controller).any { hasText(it, "Add another device to connect your devices.") })
                 capture("current-only", visibleGuidance = nextStep)
                 assertEquals(1, activityNodes(controller).count { hasText(it, "Add device") &&
-                    it.config.contains(SemanticsActions.OnClick) })
+                    it.actionable })
                 assertNoSideEffects()
                 val recovery = (controller.get().application as CenteralApplication).managedRemovalRecovery
                 awaitFrame(controller, "saved recovery failure settled before presentation") {
@@ -923,15 +1004,15 @@ class DashboardRowIdentityTest {
                 val recoveryError = requireNotNull(retainedRecovery.error)
                 assertEquals(recoveryScanFailure, recoveryError)
                 val review = requireNotNull(button(activityNodes(controller), "Review cleanup"))
-                val screen = androidx.compose.ui.geometry.Rect(0f, 0f, 360f, 480f)
-                assertEquals("Cleanup needs review", review.config[SemanticsProperties.StateDescription])
+                val screen = Rect(0f, 0f, 360f, 480f)
+                assertEquals("Cleanup needs review", review.nativeStateDescription)
                 assertTextVisible("Review cleanup", screen)
                 assertInside("Review cleanup", fullBounds(review), screen)
                 assertInside("Review cleanup target", review.touchBoundsInRoot, screen)
                 assertTrue(review.touchBoundsInRoot.height >= 48f)
                 assertTrue("Review is outside both independent scroll regions",
-                    generateSequence(review.parent) { it.parent }.none {
-                        it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
+                    ancestors(review).none {
+                        it.isScroll
                     })
                 focus(controller, review)
                 click(review)
@@ -940,14 +1021,12 @@ class DashboardRowIdentityTest {
                 }
                 fun recoveryDialog() = requireNotNull(removeDialog("Integration cleanup"))
                 fun recoveryScroll() = recoveryDialog().second.single {
-                    it.config.contains(SemanticsProperties.VerticalScrollAxisRange) &&
-                        it.config.contains(SemanticsActions.ScrollBy)
+                    it.isScroll
                 }
-                fun recoveryErrorLayout(): androidx.compose.ui.text.TextLayoutResult {
+                fun recoveryErrorLayout(): TextGeometry {
                     val node = recoveryDialog().second.single { hasText(it, recoveryError) }
-                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                    assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                    return layouts.single()
+                    val measured = textGeometry(node)
+                    return measured
                 }
                 fun captureRecovery(state: String) {
                     System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
@@ -966,15 +1045,15 @@ class DashboardRowIdentityTest {
                 fun assertRecoveryFooter() {
                     val scroll = recoveryScroll()
                     val decor = requireNotNull(recoveryDialog().first.window).decorView
-                    val viewport = roots(decor).single().semanticsOwner.rootSemanticsNode.boundsInRoot
+                    val viewport = decor.boundsInRoot
                     for (label in listOf("Check again", "Close")) {
                         val control = requireNotNull(button(recoveryDialog().second, label))
-                        assertFalse(control.config.contains(SemanticsProperties.Disabled))
+                        assertTrue(control.isEnabled)
                         assertInside(label, fullBounds(control), viewport)
                         assertInside("$label target", control.touchBoundsInRoot, viewport)
                         assertTrue(control.touchBoundsInRoot.height >= 48f)
                         assertTrue("$label remains outside the scrolling details",
-                            generateSequence(control.parent) { it.parent }.none { it.id == scroll.id })
+                            ancestors(control).none { it == scroll })
                     }
                 }
                 var previousRecoveryGeometry: List<Float>? = null
@@ -983,17 +1062,17 @@ class DashboardRowIdentityTest {
                     awaitFrame(controller, "settled owned recovery dialog measurement") {
                         val decor = requireNotNull(recoveryDialog().first.window).decorView
                         val scroll = recoveryScroll()
-                        val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+                        val range = scroll.scrollRange
                         val layout = recoveryErrorLayout()
                         val geometry = listOf(
-                            roots(decor).single().semanticsOwner.rootSemanticsNode.boundsInRoot,
+                            decor.boundsInRoot,
                             scroll.boundsInRoot,
                             fullBounds(recoveryDialog().second.single { hasText(it, recoveryError) }),
                             fullBounds(requireNotNull(button(recoveryDialog().second, "Check again"))),
                             fullBounds(requireNotNull(button(recoveryDialog().second, "Close"))),
                         ).flatMap { listOf(it.left, it.top, it.right, it.bottom) } + listOf(
-                            decor.width.toFloat(), decor.height.toFloat(), range.value(), range.maxValue(),
-                            layout.layoutInput.density.density, layout.layoutInput.density.fontScale, layout.size.height.toFloat(),
+                            decor.width.toFloat(), decor.height.toFloat(), range.offset, range.maximum,
+                            layout.density, layout.fontScale, layout.size.height.toFloat(),
                         )
                         stableRecoveryFrames = if (geometry == previousRecoveryGeometry) stableRecoveryFrames + 1 else 0
                         previousRecoveryGeometry = geometry
@@ -1001,43 +1080,41 @@ class DashboardRowIdentityTest {
                             scroll.boundsInRoot.width > 0f && scroll.boundsInRoot.height > 0f
                     }
                     assertEquals("Recovery dialog effective text font scale", fontScale,
-                        recoveryErrorLayout().layoutInput.density.fontScale, .001f)
+                        recoveryErrorLayout().fontScale, .001f)
                     assertRecoveryFooter()
-                    val measured = recoveryScroll().config[SemanticsProperties.VerticalScrollAxisRange]
-                    if (fontScale == 2f) assertTrue("Large-text details must exercise actual scrolling", measured.maxValue() > 0f)
+                    val measured = recoveryScroll().scrollRange
+                    if (fontScale == 2f) assertTrue("Large-text details must exercise actual scrolling", measured.maximum > 0f)
                 } catch (failure: Throwable) {
                     runCatching {
                         val decor = requireNotNull(recoveryDialog().first.window).decorView
                         val scroll = recoveryScroll()
-                        val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+                        val range = scroll.scrollRange
                         val layout = recoveryErrorLayout()
                         println("Recovery dialog layout failure: expectedFontScale=$fontScale; " +
                             "resourceFontScale=${decor.resources.configuration.fontScale}; " +
-                            "textFontScale=${layout.layoutInput.density.fontScale}; density=${layout.layoutInput.density.density}; " +
+                            "textFontScale=${layout.fontScale}; density=${layout.density}; " +
                             "decor=${decor.width}x${decor.height}; scrollBounds=${scroll.boundsInRoot}; " +
-                            "scroll=${range.value()}; max=${range.maxValue()}; textSize=${layout.size}; " +
+                            "scroll=${range.offset}; max=${range.maximum}; textSize=${layout.size}; " +
                             "lines=${layout.lineCount}; error=$recoveryError; geometry=$previousRecoveryGeometry")
                     }.exceptionOrNull()?.let { failure.addSuppressed(it) }
                     runCatching { captureRecovery("recovery-details-layout-failure") }
                         .exceptionOrNull()?.let { failure.addSuppressed(it) }
                     throw failure
                 }
-                val range = recoveryScroll().config[SemanticsProperties.VerticalScrollAxisRange]
-                if (range.maxValue() > range.value()) {
-                    assertTrue(requireNotNull(recoveryScroll().config[SemanticsActions.ScrollBy].action)
-                        .invoke(0f, range.maxValue() - range.value()))
+                val range = recoveryScroll().scrollRange
+                if (range.maximum > range.offset) {
+                    assertTrue(recoveryScroll().scrollByPixels(range.maximum - range.offset))
                     awaitFrame(controller, "end of original recovery failure") {
-                        val current = recoveryScroll().config[SemanticsProperties.VerticalScrollAxisRange]
-                        current.maxValue() - current.value() <= .5f
+                        val current = recoveryScroll().scrollRange
+                        current.maximum - current.offset <= .5f
                     }
                 }
                 val visibleFailure = recoveryDialog().second.single { hasText(it, recoveryError) }
-                val errorLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(visibleFailure.config[SemanticsActions.GetTextLayoutResult].action).invoke(errorLayouts))
-                assertEquals(recoveryError, errorLayouts.single().layoutInput.text.text)
-                assertFalse(errorLayouts.single().didOverflowHeight)
-                assertFalse(errorLayouts.single().multiParagraph.didExceedMaxLines)
-                assertTrue((0 until errorLayouts.single().lineCount).none(errorLayouts.single()::isLineEllipsized))
+                val measured = textGeometry(visibleFailure)
+                assertEquals(recoveryError, measured.source)
+                assertFalse(measured.didOverflowHeight)
+                assertFalse(measured.didExceedMaxLines)
+                assertTrue((0 until measured.lineCount).none(measured::isLineEllipsized))
                 assertTrue("The final error line can be reached by scrolling",
                     fullBounds(visibleFailure).bottom <= recoveryScroll().boundsInRoot.bottom + .5f)
                 assertRecoveryFooter()
@@ -1046,10 +1123,7 @@ class DashboardRowIdentityTest {
                 assertEquals("Owned fixture dialog capture height", 480, recoveryDecor.height)
                 captureRecovery("recovery-details")
                 val close = requireNotNull(button(recoveryDialog().second, "Close"))
-                val dialogRoot = roots(requireNotNull(recoveryDialog().first.window).decorView).single()
-                val inputMode = ReflectionHelpers.callInstanceMethod<InputModeManager>(dialogRoot, "getInputModeManager")
-                assertTrue(inputMode.requestInputMode(InputMode.Keyboard))
-                assertTrue(requireNotNull(close.config[SemanticsActions.RequestFocus].action).invoke())
+                focus(controller, close)
                 awaitFrame(controller, "keyboard-focusable normal Close") {
                     button(recoveryDialog().second, "Close")?.let(::isFocused) == true
                 }
@@ -1057,7 +1131,7 @@ class DashboardRowIdentityTest {
                 awaitFrame(controller, "ordinary recovery dialog close") { removeDialog("Integration cleanup") == null }
                 controller.windowFocusChanged(true)
                 awaitFrame(controller, "same Review control retains focus") {
-                    button(activityNodes(controller), "Review cleanup")?.let { it.id == review.id && isFocused(it) } == true
+                    button(activityNodes(controller), "Review cleanup")?.let { it == review && isFocused(it) } == true
                 }
                 assertEquals("Disclosure/Close must not retry or clear recovery", retainedRecovery, recovery.state.value)
                 assertNoSideEffects()
@@ -1095,12 +1169,12 @@ class DashboardRowIdentityTest {
                 assertTrue(owner.submit(AccountOperation.Bootstrap) { Identity(true, "e".repeat(64)) })
                 awaitFrame(controller, "replacement account has a fresh query") {
                     owner.snapshot().operation == null && owner.snapshot().sessionGeneration > oldSession &&
-                        activityNodes(controller).any { it.config.contains(SemanticsActions.SetText) } &&
-                        field().config[SemanticsProperties.EditableText].text.isEmpty() && details().size == 11
+                        activityNodes(controller).any { it is EditText } &&
+                        field().text.toString().isEmpty() && details().size == 11
                 }
-                assertEquals("e".repeat(64), (owner.snapshot().identity as Identity).publicId)
+                assertEquals("e".repeat(64), requireNotNull(owner.snapshot().identity).publicId)
                 assertNull("Recovery disclosure cannot cross account/session replacement", removeDialog("Integration cleanup"))
-                assertEquals(androidx.compose.ui.state.ToggleableState.Off, selection("b").config[SemanticsProperties.ToggleableState])
+                assertVisibleSelection("b", false)
                 assertNoSideEffects()
             }
         } finally { org.robolectric.RuntimeEnvironment.setFontScale(priorScale) }
@@ -1114,9 +1188,8 @@ class DashboardRowIdentityTest {
             put(JSONObject().put("id", "b".repeat(64)).put("name", "Other phone")
                 .put("platform", "android").put("current", false).put("revoked", false))
         }).toString()
-        fun details(nodes: List<SemanticsNode>, title: String) = nodes.singleOrNull {
-            it.config.contains(SemanticsActions.OnClick) && it.config.contains(SemanticsProperties.ContentDescription) &&
-                it.config[SemanticsProperties.ContentDescription] == listOf("Details for $title")
+        fun details(nodes: List<View>, title: String) = nodes.singleOrNull {
+            it.actionable && it.contentDescription != null && it.contentDescription == "Details for $title"
         }
         withDashboard(initial) { controller, _ ->
             // Fresh Activity startup requests notifications before any device action. Observe, do not consume or grant it.
@@ -1140,30 +1213,30 @@ class DashboardRowIdentityTest {
             awaitFrame(controller, "device disclosures") { details(activityNodes(controller), "This phone") != null }
             click(requireNotNull(details(activityNodes(controller), "This phone")))
             awaitFrame(controller, "current device details expanded") {
-                details(activityNodes(controller), "This phone")?.config?.get(SemanticsProperties.StateDescription) == "Expanded"
+                details(activityNodes(controller), "This phone")?.nativeStateDescription == "Expanded"
             }
             assertNull(button(activityNodes(controller), "Send files"))
             assertNoNewActivity("Opening current device details")
             click(requireNotNull(details(activityNodes(controller), "This phone")))
             awaitFrame(controller, "current device details collapsed") {
-                details(activityNodes(controller), "This phone")?.config?.get(SemanticsProperties.StateDescription) == "Collapsed"
+                details(activityNodes(controller), "This phone")?.nativeStateDescription == "Collapsed"
             }
             click(requireNotNull(details(activityNodes(controller), "Other phone")))
             awaitFrame(controller, "other device contextual Send action") { button(activityNodes(controller), "Send files") != null }
             val send = requireNotNull(button(activityNodes(controller), "Send files"))
             val density = controller.get().resources.displayMetrics.density
-            val viewport = generateSequence(send.parent) { it.parent }.firstOrNull {
-                it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
+            val viewport = ancestors(send).firstOrNull {
+                it.isScroll
             }?.boundsInRoot
-            fun finite(bounds: androidx.compose.ui.geometry.Rect): Boolean =
+            fun finite(bounds: Rect): Boolean =
                 listOf(bounds.left, bounds.top, bounds.right, bounds.bottom).all { it.isFinite() }
-            fun inside(bounds: androidx.compose.ui.geometry.Rect): Boolean = viewport?.let {
+            fun inside(bounds: Rect): Boolean = viewport?.let {
                 finite(it) && finite(bounds) && bounds.width > 0f && bounds.height > 0f &&
                     bounds.left >= it.left && bounds.top >= it.top &&
                     bounds.right <= it.right && bounds.bottom <= it.bottom
             } == true
             // Material may draw a 40dp container while retaining the required 48dp touch target.
-            val visualLayout = androidx.compose.ui.geometry.Rect(send.positionInRoot.x, send.positionInRoot.y,
+            val visualLayout = Rect(send.positionInRoot.x, send.positionInRoot.y,
                 send.positionInRoot.x + send.size.width, send.positionInRoot.y + send.size.height)
             val targetValid = density.isFinite() && density > 0f &&
                 send.touchBoundsInRoot.width >= 48f * density && send.touchBoundsInRoot.height >= 48f * density &&
@@ -1174,10 +1247,10 @@ class DashboardRowIdentityTest {
                 try {
                     val decor = controller.get().window.decorView
                     val scrolling = activityNodes(controller).filter {
-                        it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
+                        it.isScroll
                     }.take(4).joinToString("; ") {
-                        val range = it.config[SemanticsProperties.VerticalScrollAxisRange]
-                        "viewport=${it.boundsInRoot},offset=${range.value()},max=${range.maxValue()}"
+                        val range = it.scrollRange
+                        "viewport=${it.boundsInRoot},offset=${range.offset},max=${range.maximum}"
                     }
                     targetDiagnostic = "bounds=${send.boundsInRoot},window=${send.boundsInWindow}," +
                         "touch=${send.touchBoundsInRoot},position=${send.positionInRoot},size=${send.size}," +
@@ -1206,7 +1279,7 @@ class DashboardRowIdentityTest {
             catch (failure: Throwable) { targetEvidenceFailure?.let(failure::addSuppressed); throw failure }
             awaitFrame(controller, "current snapshot enables device Send before keyboard activation") {
                 button(activityNodes(controller), "Send files")?.let {
-                    !it.config.contains(SemanticsProperties.Disabled)
+                    it.isEnabled
                 } == true
             }
             focus(controller, requireNotNull(button(activityNodes(controller), "Send files")))
@@ -1239,15 +1312,24 @@ class DashboardRowIdentityTest {
 
             NoNativeLibrary.snapshot.set(snapshot(people = listOf("a", "b", "c"), peopleStatuses = mapOf("a" to "pending_incoming", "b" to "connected", "c" to "blocked")))
             awaitRows(controller, "Details", listOf("Connection a", "Connection b", "Connection c"))
-            assertFocusedRow(controller, "Details", 1, original.id)
+            assertFocusedRow(controller, "Details", 1, original)
             assertTrue(activityNodes(controller).any { hasText(it, "Connection request received") })
             assertTrue(activityNodes(controller).any { hasText(it, "Connection blocked") })
 
             NoNativeLibrary.snapshot.set(snapshot(people = listOf("b", "c"), peopleStatuses = mapOf("b" to "connected", "c" to "future_state")))
             awaitRows(controller, "Details", listOf("Connection b", "Connection c"))
             assertFalse(activityNodes(controller).any { hasText(it, "Connection a") })
-            assertFocusedRow(controller, "Details", 0, original.id)
+            assertFocusedRow(controller, "Details", 0, original)
             assertTrue(activityNodes(controller).any { hasText(it, "Connection status unavailable") })
+
+            assertStaysAttached(original) {
+                for (order in listOf(listOf("c", "b"), listOf("b", "c"))) {
+                    NoNativeLibrary.snapshot.set(snapshot(people = order,
+                        peopleStatuses = mapOf("b" to "connected", "c" to "future_state")))
+                    awaitRows(controller, "Details", order.map { "Connection $it" })
+                    assertFocusedRow(controller, "Details", order.indexOf("b"), original)
+                }
+            }
 
             click(requireNotNull(rowButtons(controller, "Details").singleOrNull(::isFocused)))
             awaitFrame(controller, "selected person detail surface") {
@@ -1270,15 +1352,21 @@ class DashboardRowIdentityTest {
             assertFalse(confirmation.second.any { hasText(it, "Account ID\n" + publicId("a")) })
             assertTrue(NoNativeLibrary.requests.isEmpty())
             click(requireNotNull(button(confirmation.second, "Cancel")))
-            awaitFrame(controller, "normal confirmation dismissal returns the same person") {
-                removeDialog() == null && removeDialog("Configured sharing")?.second?.any {
-                    hasText(it, "Connection b")
-                } == true
+            var returnedClose: View? = null
+            awaitFrame(controller, "returned person b sheet accepts its visible Close action") {
+                val (dialog, rows) = removeDialog("Configured sharing") ?: return@awaitFrame false
+                val close = button(rows, "Close") ?: return@awaitFrame false
+                val ready = removeDialog() == null && rows.any { hasText(it, "Connection b") } &&
+                    close.rootView === dialog.window?.decorView && close.isAttachedToWindow && close.isShown &&
+                    close.isEnabled && close.hasOnClickListeners() && close.boundsInRoot.height > 0f &&
+                    ancestors(close).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(close) }
+                if (ready) returnedClose = close
+                ready
             }
-            click(requireNotNull(button(requireNotNull(removeDialog("Configured sharing")).second, "Close")))
+            click(requireNotNull(returnedClose))
             awaitFrame(controller, "detail dismissal restores the original person focus") {
                 removeDialog("Configured sharing") == null && rowButtons(controller, "Details").any {
-                    it.id == original.id && isFocused(it)
+                    it == original && isFocused(it)
                 }
             }
 
@@ -1290,7 +1378,7 @@ class DashboardRowIdentityTest {
             assertFalse("Removing the focused entity must not focus its replacement",
                 rowButtons(controller, "Details").any(::isFocused))
             assertFalse("Removed entity's semantic node must be retired",
-                rowButtons(controller, "Details").any { it.id == restored.id })
+                rowButtons(controller, "Details").any { it == restored })
             assertTrue(NoNativeLibrary.requests.isEmpty())
             assertNull(owner.snapshot().dashboard.operation)
         }
@@ -1304,72 +1392,87 @@ class DashboardRowIdentityTest {
             awaitFrame(controller, "person details") { removeDialog("Configured sharing") != null }
             fun shown() = requireNotNull(removeDialog("Configured sharing"))
             fun identity() = shown().second.single { hasText(it, publicId("b")) }
-            fun dispatchTab(shift: Boolean = false) {
-                val downTime = android.os.SystemClock.uptimeMillis()
-                val modifiers = if (shift) android.view.KeyEvent.META_SHIFT_ON or
-                    android.view.KeyEvent.META_SHIFT_LEFT_ON else 0
-                fun event(action: Int) = android.view.KeyEvent(
-                    downTime, android.os.SystemClock.uptimeMillis(), action, android.view.KeyEvent.KEYCODE_TAB,
-                    0, modifiers, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
-                    android.view.InputDevice.SOURCE_KEYBOARD,
-                )
-                try { shown().first.dispatchKeyEvent(event(android.view.KeyEvent.ACTION_DOWN)) }
-                finally { shown().first.dispatchKeyEvent(event(android.view.KeyEvent.ACTION_UP)) }
+            fun dispatchTab(shift: Boolean = false) =
+                dispatchWindowTab(requireNotNull(shown().first.window).decorView, shift)
+            fun visibleIdentityBounds(): Rect? {
+                val node = identity()
+                val bounds = node.boundsInWindow
+                val window = requireNotNull(shown().first.window).decorView.boundsInWindow
+                return bounds.takeIf {
+                    node.isAttachedToWindow && it.width > 0f && it.height > 0f && it == node.boundsInRoot &&
+                        it.left >= window.left && it.top >= window.top && it.right <= window.right && it.bottom <= window.bottom
+                }
             }
-            fun outlinePixels(): List<Int> {
+            fun outlinePixels(): List<Int>? {
                 val decor = requireNotNull(shown().first.window).decorView
-                val bounds = identity().boundsInWindow
+                val bounds = visibleIdentityBounds() ?: return null
+                val origin = decor.positionInRoot
                 val density = controller.get().resources.displayMetrics.density
                 // Sample the straight left border, outside the selectable text's fixed padding.
-                val x = (bounds.left - 5 * density).toInt()
+                val x = (bounds.left - origin.x + density).toInt()
                 val image = android.graphics.Bitmap.createBitmap(decor.width, decor.height,
                     android.graphics.Bitmap.Config.ARGB_8888)
                 return try {
                     decor.draw(android.graphics.Canvas(image))
                     listOf(0.25f, 0.5f, 0.75f).map { fraction ->
-                        image.getPixel(x, (bounds.top + bounds.height * fraction).toInt())
+                        image.getPixel(x, (bounds.top - origin.y + bounds.height * fraction).toInt())
                     }
                 } finally { image.recycle() }
             }
-            fun hasOutline(): Boolean = outlinePixels().all {
-                it == 0xFF087E82.toInt() || it == 0xFF76D3CC.toInt()
-            }
+            val focusColor = ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui").environment.palette.primary
+            fun showsOutline(expected: Boolean) = outlinePixels()?.let { pixels -> pixels.all { it == focusColor } == expected } == true
             click(requireNotNull(button(shown().second, "Identity details")))
             awaitFrame(controller, "full selectable identity") {
                 shown().second.any { hasText(it, publicId("b")) }
             }
-            val decor = requireNotNull(shown().first.window).decorView
-            val inputMode = ReflectionHelpers.callInstanceMethod<InputModeManager>(roots(decor).single(), "getInputModeManager")
-            assertTrue(inputMode.requestInputMode(InputMode.Keyboard))
             val toggle = requireNotNull(button(shown().second, "Hide identity"))
-            assertTrue(requireNotNull(toggle.config[SemanticsActions.RequestFocus].action).invoke())
-            awaitFrame(controller, "identity toggle focused before Tab") {
-                button(shown().second, "Hide identity")?.let(::isFocused) == true
+            val dialogDecor = requireNotNull(shown().first.window).decorView
+            awaitFrame(controller, "attached person detail input window") {
+                dialogDecor.isAttachedToWindow && dialogDecor.isLaidOut && dialogDecor.windowToken != null
+            }
+            if (!dialogDecor.hasWindowFocus()) {
+                val root = requireNotNull(dialogDecor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+            }
+            awaitFrame(controller, "person detail window receives keyboard events") {
+                dialogDecor.hasWindowFocus() && toggle.hasWindowFocus()
+            }
+            focus(controller, toggle)
+            var previous: Rect? = null
+            var stableFrames = 0
+            awaitFrame(controller, "identity and footer visible in the settled person sheet") {
+                val bounds = visibleIdentityBounds()
+                val close = requireNotNull(button(shown().second, "Close"))
+                stableFrames = if (bounds != null && bounds == previous && close.height > 0 &&
+                    close.boundsInRoot == close.boundsInWindow) stableFrames + 1 else 0
+                previous = bounds
+                stableFrames >= 3 && toggle.isFocused
             }
             val beforeBounds = identity().boundsInWindow
-            assertFalse(hasOutline())
-            assertFalse(identity().config.contains(SemanticsActions.OnClick))
-            assertFalse(identity().config.contains(SemanticsProperties.Role))
+            assertTrue(showsOutline(false))
+            assertFalse(identity().hasOnClickListeners())
+            assertTrue(identity() is TextView && (identity() as TextView).isTextSelectable)
             dispatchTab()
-            awaitFrame(controller, "visible account ID keyboard focus") { hasOutline() }
+            awaitFrame(controller, "visible account ID keyboard focus") { identity().isFocused && showsOutline(true) }
             assertEquals("Focus indication must not shift or rewrap identity text", beforeBounds, identity().boundsInWindow)
             assertFalse(requireNotNull(button(shown().second, "Hide identity")).let(::isFocused))
             assertFalse(requireNotNull(button(shown().second, "Remove connection…")).let(::isFocused))
             dispatchTab()
             awaitFrame(controller, "next Tab reaches existing removal action once") {
-                button(shown().second, "Remove connection…")?.let(::isFocused) == true && !hasOutline()
+                button(shown().second, "Remove connection…")?.let(::isFocused) == true && showsOutline(false)
             }
             dispatchTab(shift = true)
-            awaitFrame(controller, "Shift-Tab returns to visible identity focus") { hasOutline() }
+            awaitFrame(controller, "Shift-Tab returns to visible identity focus") { identity().isFocused && showsOutline(true) }
             dispatchTab(shift = true)
             awaitFrame(controller, "previous Tab reaches existing identity toggle once") {
-                button(shown().second, "Hide identity")?.let(::isFocused) == true && !hasOutline()
+                button(shown().second, "Hide identity")?.let(::isFocused) == true && showsOutline(false)
             }
             click(requireNotNull(button(shown().second, "Hide identity")))
             awaitFrame(controller, "identity collapsed") { shown().second.none { hasText(it, publicId("b")) } }
             click(requireNotNull(button(shown().second, "Identity details")))
             awaitFrame(controller, "identity reopens without stale focus") {
-                shown().second.any { hasText(it, publicId("b")) } && !hasOutline()
+                shown().second.any { hasText(it, publicId("b")) } && showsOutline(false)
             }
             assertTrue(NoNativeLibrary.requests.isEmpty())
             assertNull(owner.snapshot().dashboard.operation)
@@ -1387,15 +1490,23 @@ class DashboardRowIdentityTest {
 
             NoNativeLibrary.snapshot.set(snapshot(requests = listOf("a", "b", "c")))
             awaitRows(controller, "Accept", listOf("Request a", "Request b", "Request c"))
-            assertFocusedRow(controller, "Accept", 1, original.id)
+            assertFocusedRow(controller, "Accept", 1, original)
 
             NoNativeLibrary.snapshot.set(snapshot(requests = listOf("b", "c")))
             awaitRows(controller, "Accept", listOf("Request b", "Request c"))
             assertFalse(activityNodes(controller).any { hasText(it, "Request a") })
-            assertFocusedRow(controller, "Accept", 0, original.id)
+            assertFocusedRow(controller, "Accept", 0, original)
+
+            assertStaysAttached(original) {
+                for (order in listOf(listOf("c", "b"), listOf("b", "c"))) {
+                    NoNativeLibrary.snapshot.set(snapshot(requests = order))
+                    awaitRows(controller, "Accept", order.map { "Request $it" })
+                    assertFocusedRow(controller, "Accept", order.indexOf("b"), original)
+                }
+            }
 
             val focused = rowButtons(controller, "Accept").single(::isFocused)
-            assertFalse(focused.config.contains(SemanticsProperties.Disabled))
+            assertTrue(focused.isEnabled)
             click(focused)
             awaitFrame(controller, "same request dispatched and completed") {
                 NoNativeLibrary.requests.size == 1 && owner.snapshot().dashboard.operation == null
@@ -1422,11 +1533,11 @@ class DashboardRowIdentityTest {
                 owner.snapshot().dashboard.operation == null &&
                     activityNodes(controller).any { hasText(it, "Earlier request failed") } &&
                     rowButtons(controller, "Accept").singleOrNull()?.let {
-                        !it.config.contains(SemanticsProperties.Disabled)
+                        it.isEnabled
                     } == true
             }
             val original = rowButtons(controller, "Accept").single()
-            val staleClick = requireNotNull(original.config[SemanticsActions.OnClick].action)
+            val staleClick = capturedClick(controller, original)
             val rendered = ReflectionHelpers.getField<Map<Any, DashboardSnapshot<*>>>(owner, "dashboardSnapshots").getValue(ui)
             assertTrue(owner.requestResponsesReady(identity, ui, rendered))
             val preservedFeedback = owner.snapshot().dashboard
@@ -1457,7 +1568,7 @@ class DashboardRowIdentityTest {
             }
             assertNotSame(rendered, replacement)
             assertFalse(owner.requestResponsesReady(identity, ui, rendered))
-            assertTrue(staleClick())
+            staleClick()
             assertTrue("Rejected callback must not invoke JNI", NoNativeLibrary.requests.isEmpty())
             assertEquals("Admission feedback must not replace an earlier operation failure",
                 preservedFeedback, owner.snapshot().dashboard)
@@ -1469,7 +1580,7 @@ class DashboardRowIdentityTest {
             assertTrue("Refreshing must not retry the rejected action", NoNativeLibrary.requests.isEmpty())
             awaitFrame(controller, "fresh request ready for an explicit retry") {
                 rowButtons(controller, "Accept").singleOrNull()?.let {
-                    !it.config.contains(SemanticsProperties.Disabled)
+                    it.isEnabled
                 } == true
             }
             click(rowButtons(controller, "Accept").single())
@@ -1489,7 +1600,7 @@ class DashboardRowIdentityTest {
             openPeople(controller)
             awaitFrame(controller, "pending row has an enabled Cancel request") {
                 rowButtons(controller, "Cancel request").singleOrNull()?.let {
-                    !it.config.contains(SemanticsProperties.Disabled)
+                    it.isEnabled
                 } == true
             }
             click(rowButtons(controller, "Cancel request").single())
@@ -1513,9 +1624,9 @@ class DashboardRowIdentityTest {
                 removeDialog("Cancel connection request?") != null
             }
             val confirm = requireNotNull(button(requireNotNull(removeDialog("Cancel connection request?")).second, "Cancel request"))
+            val retained = capturedClick(controller, confirm)
             click(confirm)
-            // A retained callback from the same confirmation cannot dispatch twice.
-            requireNotNull(confirm.config[SemanticsActions.OnClick].action).invoke()
+            retained()
             awaitFrame(controller, "one normal disconnect completed") {
                 NoNativeLibrary.requests.size == 1 && owner.snapshot().dashboard.operation == null
             }
@@ -1528,28 +1639,118 @@ class DashboardRowIdentityTest {
 
     @Test
     fun outgoingCancellationDialogRejectsReplacedPendingOrNowConnectedTarget() {
-        for (replacement in listOf(
-            snapshot(outgoing = listOf("replacement-b" to "b")),
-            snapshot(people = listOf("b")),
-        )) withDashboard(snapshot(outgoing = listOf("pending-b" to "b"))) { controller, owner ->
+        val original = snapshot(outgoing = listOf("pending-b" to "b"))
+        withDashboard(original) { controller, owner ->
             openPeople(controller)
-            awaitFrame(controller, "original outgoing cancellation control") {
-                rowButtons(controller, "Cancel request").size == 1
+            val replacements = listOf(snapshot(outgoing = listOf("replacement-b" to "b")), snapshot(people = listOf("b")))
+            for ((index, replacement) in replacements.withIndex()) {
+                if (index > 0) {
+                    val review = requireNotNull(removeDialog("Cancel connection request?"))
+                    click(requireNotNull(button(review.second, "Keep request")))
+                    NoNativeLibrary.snapshot.set(snapshot())
+                    awaitFrame(controller, "previous review and outgoing row have retired") {
+                        removeDialog("Cancel connection request?") == null && rowButtons(controller, "Cancel request").isEmpty()
+                    }
+                    NoNativeLibrary.snapshot.set(original)
+                }
+                awaitFrame(controller, "original outgoing cancellation control") {
+                    rowButtons(controller, "Cancel request").size == 1
+                }
+                click(rowButtons(controller, "Cancel request").single())
+                awaitFrame(controller, "original request consent") {
+                    removeDialog("Cancel connection request?") != null
+                }
+                val oldConfirm = requireNotNull(button(requireNotNull(removeDialog("Cancel connection request?")).second, "Cancel request"))
+                val queued = capturedClick(controller, oldConfirm)
+                NoNativeLibrary.snapshot.set(replacement)
+                awaitFrame(controller, "stale pending consent disabled after fresh snapshot") {
+                    removeDialog("Cancel connection request?")?.second?.let { all ->
+                        button(all, "Cancel request")?.isEnabled == false &&
+                            all.any { hasText(it, "This request is no longer pending. Close this dialog and refresh.") }
+                    } == true
+                }
+                // Even an already queued click from the formerly enabled button revalidates.
+                queued()
+                assertNull(owner.snapshot().dashboard.operation)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
             }
-            click(rowButtons(controller, "Cancel request").single())
-            awaitFrame(controller, "original request consent") {
-                removeDialog("Cancel connection request?") != null
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h480dp-mdpi")
+    fun personMembershipScrollSurvivesActivityRecreation() = verifyPeopleDetailScroll(person = true)
+
+    @Test
+    @Config(qualifiers = "w360dp-h480dp-mdpi")
+    fun groupResourceScrollSurvivesActivityRecreation() = verifyPeopleDetailScroll(person = false)
+
+    private fun verifyPeopleDetailScroll(person: Boolean) {
+        val groups = JSONArray()
+        for (index in 0 until 10) {
+            val resources = JSONArray()
+            if (index == 0) repeat(10) { resource ->
+                resources.put(JSONObject().put("app_id", "com.example.folder").put("resource_id", "Folder $resource"))
             }
-            val oldConfirm = requireNotNull(button(requireNotNull(removeDialog("Cancel connection request?")).second, "Cancel request"))
-            NoNativeLibrary.snapshot.set(replacement)
-            awaitFrame(controller, "stale pending consent disabled after fresh snapshot") {
-                removeDialog("Cancel connection request?")?.second?.let { all ->
-                    button(all, "Cancel request")?.config?.contains(SemanticsProperties.Disabled) == true &&
-                        all.any { hasText(it, "This request is no longer pending. Close this dialog and refresh.") }
-                } == true
+            groups.put(JSONObject().put("id", index.toString(16).padStart(64, '0')).put("name", "Team $index")
+                .put("members", JSONArray().put(JSONObject().put("public_key", publicId("b")).put("role", "member")))
+                .put("resources", resources))
+        }
+        val initial = JSONObject(snapshot(people = listOf("b"))).put("groups", groups)
+        withDashboard(initial.toString()) { controller, owner ->
+            val title = if (person) "Connection details" else "Group details"
+            val marker = if (person) "Configured sharing" else "Shared resources"
+            val description = if (person) "View Connection b" else "View details for Team 0"
+            fun viewport(): NativeVerticalViewport? = removeDialog(title)?.second
+                ?.filterIsInstance<ParagraphView>()?.singleOrNull { it.getText() == marker }
+                ?.let { ancestors(it).filterIsInstance<NativeVerticalViewport>().firstOrNull() }
+
+            openPeople(controller)
+            awaitFrame(controller, "requested People Details row") {
+                rowButtons(controller, "Details").any { it.contentDescription == description }
             }
-            // Even an already queued click from the formerly enabled button revalidates.
-            requireNotNull(oldConfirm.config[SemanticsActions.OnClick].action).invoke()
+            click(rowButtons(controller, "Details").single { it.contentDescription == description })
+            awaitFrame(controller, "measured scrollable $title") {
+                viewport()?.state?.let { it.viewportSize > 0 && it.maxValue >= 240 } == true
+            }
+            val oldViewport = requireNotNull(viewport())
+            val savedY = 137
+            oldViewport.state.scrollBy((savedY - oldViewport.state.value).toFloat())
+            awaitFrame(controller, "scroll $title before recreation") { oldViewport.state.value == savedY }
+
+            val oldActivity = controller.get()
+            val oldDecor = oldActivity.window.decorView
+            val oldDialog = requireNotNull(removeDialog(title)).first
+            val oldUi = ReflectionHelpers.getField<CenteralNativeUi>(oldActivity, "ui")
+            try {
+                controller.recreate()
+            } finally {
+                if (oldActivity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED &&
+                    oldDecor.isAttachedToWindow) {
+                    check(oldActivity.window.peekDecorView() === oldDecor)
+                    oldActivity.windowManager.removeViewImmediate(oldDecor)
+                }
+            }
+            assertNotSame(oldActivity, controller.get())
+            assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, oldActivity.lifecycle.currentState)
+            assertFalse(oldDecor.isAttachedToWindow)
+            assertFalse(oldDialog.isShowing)
+            assertFalse(oldViewport.isAttachedToWindow)
+            awaitFrame(controller, "retired window and restored $title at its saved position") {
+                val oldJob = oldUi.scope.coroutineContext.job
+                val current = viewport()
+                oldJob.isCancelled && oldJob.isCompleted && current != null && current !== oldViewport &&
+                    current.isAttachedToWindow && current.state.viewportSize > 0 && current.state.value == savedY
+            }
+            val restored = requireNotNull(viewport())
+            restored.state.scrollBy(37f)
+            groups.getJSONObject(0).put("name", "Renamed team")
+            NoNativeLibrary.snapshot.set(initial.toString())
+            awaitFrame(controller, "same detail after a fresh snapshot") {
+                removeDialog(title)?.second?.any { hasText(it, "Renamed team") } == true
+            }
+            assertSame(restored, viewport())
+            assertEquals("A later bind must preserve the reader's new position", savedY + 37, restored.state.value)
             assertNull(owner.snapshot().dashboard.operation)
             assertTrue(NoNativeLibrary.requests.isEmpty())
         }
@@ -1576,7 +1777,7 @@ class DashboardRowIdentityTest {
                 rowButtons(controller, "Details").size == 1
             }
             val action = rowButtons(controller, "Details").single()
-            assertEquals(listOf("View details for Shared project"), action.config[SemanticsProperties.ContentDescription])
+            assertEquals("View details for Shared project", action.contentDescription)
             click(action)
             awaitFrame(controller, "current group details") { removeDialog("Group details") != null }
             val detail = requireNotNull(removeDialog("Group details")).second
@@ -1585,11 +1786,9 @@ class DashboardRowIdentityTest {
                 assertTrue("Complete public field remains visible in semantics: $text", detail.any { hasText(it, text) })
             }
             for (text in listOf(groupId, memberId, resourceText)) {
-                val node = detail.first { hasText(it, text) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
-                val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-                val layout = layouts.single()
-                assertEquals("Selectable text retains the exact raw public value", text, layout.layoutInput.text.text)
+                val node = detail.first { hasText(it, text) && hasTextLayout(it) }
+                val layout = textGeometry(node)
+                assertEquals("Selectable text retains the exact raw public value", text, layout.source)
                 assertFalse("Long public identifiers must not overflow horizontally", layout.didOverflowWidth)
                 assertTrue("Long public identifiers must wrap", layout.lineCount > 1)
             }
@@ -1638,20 +1837,18 @@ class DashboardRowIdentityTest {
                 put(resource(beta, betaId, "Beta data"))
             })
         }.toString()
-        fun detailsAction(nodes: List<SemanticsNode>, title: String): SemanticsNode? = nodes.singleOrNull {
-            it.config.contains(SemanticsActions.OnClick) && it.config.contains(SemanticsProperties.ContentDescription) &&
-                it.config[SemanticsProperties.ContentDescription] == listOf("Details for $title")
+        fun detailsAction(nodes: List<View>, title: String): View? = nodes.singleOrNull {
+            it.actionable && it.contentDescription != null && it.contentDescription == "Details for $title"
         }
         withDashboard(appSnapshot()) { controller, owner ->
-            awaitFrame(controller, "Apps navigation available") { button(activityNodes(controller), "Apps") != null }
-            click(requireNotNull(button(activityNodes(controller), "Apps")))
+            openPrimary(controller, "Apps")
             awaitFrame(controller, "saved integrations with collapsed resource disclosures") {
                 detailsAction(activityNodes(controller), "Alpha integration") != null &&
                     detailsAction(activityNodes(controller), "Beta integration") != null
             }
             assertFalse(activityNodes(controller).any { hasText(it, "Alpha files") || hasText(it, "Beta data") })
             val toggle = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
-            assertEquals("Collapsed", toggle.config[SemanticsProperties.StateDescription])
+            assertEquals("Collapsed", toggle.nativeStateDescription)
             assertTrue("Details retains a 48dp visible target in the mdpi fixture", toggle.boundsInRoot.height >= 48f)
             assertTrue(activityNodes(controller).any { hasText(it, "1 resource") })
             assertFalse(activityNodes(controller).any { hasText(it, "Remove saved integration data…") })
@@ -1662,18 +1859,17 @@ class DashboardRowIdentityTest {
                     activityNodes(controller).any { hasText(it, firstId) }
             }
             val expanded = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
-            assertEquals(toggle.id, expanded.id)
+            assertEquals(toggle, expanded)
             assertTrue(isFocused(expanded))
-            assertEquals("Expanded", expanded.config[SemanticsProperties.StateDescription])
+            assertEquals("Expanded", expanded.nativeStateDescription)
             assertTrue(activityNodes(controller).any { hasText(it, secondId) })
             assertTrue(activityNodes(controller).any { hasText(it, alpha) })
             assertNotNull(button(activityNodes(controller), "Remove saved integration data…"))
             assertFalse(activityNodes(controller).any { hasText(it, betaId) || hasText(it, "Beta data") })
-            val identity = activityNodes(controller).first { hasText(it, firstId) && it.config.contains(SemanticsActions.GetTextLayoutResult) }
-            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-            assertTrue(requireNotNull(identity.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
-            assertEquals(firstId, layouts.single().layoutInput.text.text)
-            assertFalse(layouts.single().didOverflowWidth)
+            val identity = activityNodes(controller).first { hasText(it, firstId) && hasTextLayout(it) }
+            val measured = textGeometry(identity)
+            assertEquals(firstId, measured.source)
+            assertFalse(measured.didOverflowWidth)
             click(expanded)
             awaitFrame(controller, "resource details collapse without changing saved data") {
                 detailsAction(activityNodes(controller), "Alpha integration") != null &&
@@ -1692,28 +1888,147 @@ class DashboardRowIdentityTest {
         }
     }
 
-    private fun openPeople(controller: ActivityController<MainActivity>) {
-        awaitFrame(controller, "idle compact dashboard navigation") {
-            button(activityNodes(controller), "People")?.let {
-                !it.config.contains(SemanticsProperties.Disabled)
-            } == true
+    @Test
+    @Config(qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    @android.annotation.SuppressLint("RestrictedApi")
+    fun appearancePreviewUndoApplyAndRelaunchThroughLauncherSettings() {
+        fun option(controller: ActivityController<MainActivity>, mode: NativeThemeMode): NativeChip? {
+            val selector = activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull() ?: return null
+            val label = controller.get().getString(mode.labelRes)
+            return nodes(selector).filterIsInstance<NativeChip>().singleOrNull { it.text.toString() == label }
         }
-        click(requireNotNull(button(activityNodes(controller), "People")))
-        awaitFrame(controller, "People destination from primary navigation") {
-            ownedPopupViews(controller).isEmpty() &&
-                button(activityNodes(controller), "Connect another account") != null
+
+        fun settingsAction(controller: ActivityController<MainActivity>, label: String) =
+            activityNodes(controller).filterIsInstance<ReverbSettingsTopBar>().singleOrNull()?.let { bar ->
+                nodes(bar).filterIsInstance<ReverbToolbarActionView>()
+                    .singleOrNull { it.accessibilityAction.tooltipText == label }?.accessibilityAction
+            }
+
+        fun palette(controller: ActivityController<MainActivity>) =
+            ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui").environment.palette
+
+        val system = NativeThemeMode.SYSTEM
+        val dark = NativeThemeMode.DARK
+        val light = NativeThemeMode.LIGHT
+        val preference = "appearance_theme"
+        var originalPreferences: SharedPreferences? = null
+        var originalMode: String? = null
+        try {
+            withDashboard(snapshot()) { controller, _ ->
+                val activity = controller.get()
+                val preferences = activity.getPreferences(Context.MODE_PRIVATE)
+                originalPreferences = preferences
+                originalMode = preferences.getString(preference, null)
+                openPrimary(controller, "Settings")
+                awaitFrame(controller, "system theme is selected in launcher Settings") {
+                    option(controller, system)?.isChecked == true
+                }
+                val originalPalette = palette(controller)
+                val settings = activityNodes(controller).filterIsInstance<WorkspaceChrome>().single().page
+                val darkOption = checkNotNull(option(controller, dark))
+                click(darkOption)
+                awaitFrame(controller, "dark preview repaints the same theme choices") {
+                    option(controller, dark)?.isChecked == true && palette(controller) != originalPalette
+                }
+                assertSame(darkOption, option(controller, dark))
+                assertEquals(originalMode, preferences.getString(preference, null))
+
+                val search = nodes(settings).filterIsInstance<EditText>().single()
+                focus(controller, search)
+                val dispatcher = activity.onBackPressedDispatcher
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.65f, BackEventCompat.EDGE_LEFT))
+                assertTrue(settings.translationX > 0f)
+                dispatcher.dispatchOnBackCancelled()
+                awaitFrame(controller, "gesture cancellation restores the dark draft in place") {
+                    settings.translationX == 0f && option(controller, dark) === darkOption && darkOption.isChecked
+                }
+                assertSame(search, settings.findFocus())
+                assertFalse(activityNodes(controller).any { hasText(it, "Press Back again to discard appearance changes.") })
+                assertEquals(originalMode, preferences.getString(preference, null))
+
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_RIGHT))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.7f, BackEventCompat.EDGE_RIGHT))
+                assertTrue(settings.translationX < 0f)
+                dispatcher.onBackPressed()
+                awaitFrame(controller, "committed dirty Back warns and returns the preview to Settings") {
+                    settings.translationX == 0f && option(controller, dark) === darkOption &&
+                        activityNodes(controller).any { hasText(it, "Press Back again to discard appearance changes.") }
+                }
+                assertEquals(originalMode, preferences.getString(preference, null))
+
+                assertTrue(checkNotNull(settingsAction(controller, "Undo")).performClick())
+                awaitFrame(controller, "Undo restores System and the original palette without leaving Settings") {
+                    option(controller, system)?.isChecked == true && palette(controller) == originalPalette &&
+                        settingsAction(controller, "Apply")?.isEnabled == false
+                }
+                assertEquals(originalMode, preferences.getString(preference, null))
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.4f, BackEventCompat.EDGE_LEFT))
+                dispatcher.onBackPressed()
+                awaitFrame(controller, "committed clean Back takes the existing route with its original pose") {
+                    settings.translationX == 0f && option(controller, system) == null &&
+                        activityNodes(controller).any { hasText(it, "Your devices") }
+                }
+                openPrimary(controller, "Settings")
+                awaitFrame(controller, "System choice returns when Settings is reopened") {
+                    option(controller, system)?.isChecked == true
+                }
+                click(checkNotNull(option(controller, light)))
+                awaitFrame(controller, "explicit Light is selected even with the same resolved palette") {
+                    option(controller, light)?.isChecked == true && settingsAction(controller, "Apply")?.isEnabled == true
+                }
+                click(checkNotNull(option(controller, dark)))
+                awaitFrame(controller, "dark is the final apply draft") { option(controller, dark)?.isChecked == true }
+                assertTrue(checkNotNull(settingsAction(controller, "Apply")).performClick())
+                awaitFrame(controller, "durable dark apply returns to Devices") {
+                    preferences.getString(preference, null) == ThemeMode.Dark.name &&
+                        option(controller, dark) == null && activityNodes(controller).any { hasText(it, "Your devices") }
+                }
+            }
+
+            // A fresh launcher instance goes through the real preference read and owner setup.
+            withDashboard(snapshot()) { controller, _ ->
+                val activity = controller.get()
+                assertEquals(ThemeMode.Dark.name,
+                    activity.getPreferences(Context.MODE_PRIVATE).getString(preference, null))
+                val expected = ReverbDesign.appearance.resolveColorScheme(activity, darkTheme = true)
+                assertEquals(expected.background, palette(controller).background)
+                assertEquals(expected.onSurface, palette(controller).onSurface)
+                openPrimary(controller, "Settings")
+                awaitFrame(controller, "relaunched Settings selects the committed theme without a dirty draft") {
+                    option(controller, dark)?.isChecked == true &&
+                        settingsAction(controller, "Apply")?.isEnabled == false
+                }
+            }
+        } finally {
+            originalPreferences?.edit()?.let { editor ->
+                if (originalMode == null) editor.remove(preference) else editor.putString(preference, originalMode)
+                assertTrue(editor.commit())
+            }
         }
     }
 
-    /** Only Compose popup roots belonging to this fixture's Activity. */
-    private fun ownedPopupViews(controller: ActivityController<MainActivity>): List<View> {
-        val owner = controller.get()
-        val global = ReflectionHelpers.callStaticMethod<Any>(
-            Class.forName("android.view.WindowManagerGlobal"), "getInstance")
-        return ReflectionHelpers.getField<List<View>>(global, "mViews").filter { root ->
-            var context = root.context
-            while (context is ContextWrapper && context !== owner) context = context.baseContext
-            context === owner && root.javaClass.name == "androidx.compose.ui.window.PopupLayout"
+    private fun openPrimary(controller: ActivityController<MainActivity>, label: String) {
+        fun primary() = activityNodes(controller).singleOrNull { hasText(it, label) && it.isTab }
+        fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
+            .singleOrNull { it.label.getText().endsWith(" · Choose section") }
+        awaitFrame(controller, "available navigation to $label") { primary() != null || chooser() != null }
+        val tab = primary()
+        if (tab != null) {
+            click(tab)
+        } else {
+            click(requireNotNull(chooser()))
+            awaitFrame(controller, "section chooser") { removeDialog("Choose section") != null }
+            click(requireNotNull(button(requireNotNull(removeDialog("Choose section")).second, label)))
+        }
+    }
+
+    private fun openPeople(controller: ActivityController<MainActivity>) {
+        openPrimary(controller, "People")
+        awaitFrame(controller, "People destination from primary navigation") {
+            ShadowDialog.getShownDialogs().none { it.isShowing } &&
+                button(activityNodes(controller), "Connect another account") != null
         }
     }
 
@@ -1721,54 +2036,72 @@ class DashboardRowIdentityTest {
         // Do not wait for the expected focus: the unkeyed baseline must reach a focus assertion.
         awaitFrame(controller, "delivered snapshot rows " + labels.joinToString()) {
             val all = activityNodes(controller)
-            labels.all { label -> all.any { hasText(it, label) } } &&
+            all.filterIsInstance<ParagraphView>().map { it.getText() }.filter { it in labels } == labels &&
                 rowButtons(controller, action).size == labels.size
         }
     }
 
-    private fun focus(controller: ActivityController<MainActivity>, node: SemanticsNode) {
-        assertFalse(node.config.contains(SemanticsProperties.Disabled))
-        val decor = controller.get().window.decorView
-        val before = "targetCurrentInRoot=${activityNodes(controller).any { it.id == node.id }}," +
-            "targetEnabled=${!node.config.contains(SemanticsProperties.Disabled)}," +
-            "requestFocusAction=${node.config.contains(SemanticsActions.RequestFocus)}," +
-            "focusSemantics=${node.config.contains(SemanticsProperties.Focused)},focused=${isFocused(node)}," +
-            "decorAttached=${decor.isAttachedToWindow},windowFocus=${decor.hasWindowFocus()}," +
-            "rootAttached=${roots(decor).map { (it as? View)?.isAttachedToWindow }}," +
-            "rootHasFocus=${roots(decor).map { (it as? View)?.hasFocus() }}"
-        val accepted = requireNotNull(node.config[SemanticsActions.RequestFocus].action).invoke()
-        assertTrue(
-            if (accepted) "Initial RequestFocus accepted"
-            else "Initial RequestFocus returned false; before[$before]; " + failureDiagnostics(controller, node),
-            accepted,
-        )
-        awaitFrame(controller, "actual row focus") {
-            activityNodes(controller).any { it.id == node.id && isFocused(it) }
+    private fun assertStaysAttached(node: View, block: () -> Unit) {
+        assertTrue(node.isAttachedToWindow)
+        var detaches = 0
+        val listener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+            override fun onViewDetachedFromWindow(view: View) { detaches++ }
+        }
+        node.addOnAttachStateChangeListener(listener)
+        try {
+            block()
+            assertEquals("Reordering a surviving row must preserve its window attachment", 0, detaches)
+            assertTrue(node.isAttachedToWindow)
+        } finally {
+            node.removeOnAttachStateChangeListener(listener)
+        }
+    }
+
+    private fun focus(controller: ActivityController<MainActivity>, node: View) {
+        assertTrue(node.isEnabled)
+        assertTrue("Keyboard target must belong to an attached window", node.isAttachedToWindow)
+        assertTrue("Enter keyboard mode on the target", node.requestFocusFromTouch())
+        awaitFrame(controller, "keyboard focus on the requested control") {
+            node.isAttachedToWindow && !node.isInTouchMode && node.rootView.findFocus() === node
         }
     }
 
     private fun assertFocusedRow(
-        controller: ActivityController<MainActivity>, action: String, index: Int, expectedId: Int,
+        controller: ActivityController<MainActivity>, action: String, index: Int, expected: View,
     ) {
         val rows = rowButtons(controller, action)
-        assertEquals("Surviving row must keep its semantic identity", expectedId, rows[index].id)
+        assertEquals("Surviving row must keep its semantic identity", expected, rows[index])
         assertTrue("Focus must follow the surviving entity, not its old position", isFocused(rows[index]))
         assertEquals("Only the same entity's action remains focused",
-            listOf(expectedId), rows.filter(::isFocused).map { it.id })
+            listOf(expected), rows.filter(::isFocused))
     }
 
-    private fun isFocused(node: SemanticsNode): Boolean =
-        node.config.contains(SemanticsProperties.Focused) && node.config[SemanticsProperties.Focused]
+    private fun isFocused(node: View) = node.isFocused
 
-    private fun click(node: SemanticsNode) {
-        assertFalse(node.config.contains(SemanticsProperties.Disabled))
-        assertTrue(requireNotNull(node.config[SemanticsActions.OnClick].action).invoke())
+    private fun dispatchWindowTab(decor: View, shift: Boolean = false) {
+        check(decor.isAttachedToWindow)
+        val input = BaseInputConnection(decor, false)
+        val down = android.os.SystemClock.uptimeMillis()
+        val modifiers = if (shift) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        fun event(action: Int) = KeyEvent(down, android.os.SystemClock.uptimeMillis(), action,
+            KeyEvent.KEYCODE_TAB, 0, modifiers, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        try {
+            input.sendKeyEvent(event(KeyEvent.ACTION_DOWN))
+        } finally {
+            input.sendKeyEvent(event(KeyEvent.ACTION_UP))
+        }
     }
 
-    private fun rowButtons(controller: ActivityController<MainActivity>, label: String): List<SemanticsNode> =
-        activityNodes(controller).filter { hasText(it, label) && it.config.contains(SemanticsActions.OnClick) }
+    private fun click(node: View) {
+        assertTrue(node.isEnabled)
+        assertTrue(node.performClick())
+    }
 
-    private fun removeDialog(title: String = "Remove connection?"): Pair<Dialog, List<SemanticsNode>>? = ShadowDialog.getShownDialogs()
+    private fun rowButtons(controller: ActivityController<MainActivity>, label: String): List<View> =
+        activityNodes(controller).filter { it.actionable && hasText(it, label) }
+
+    private fun removeDialog(title: String = "Remove connection?"): Pair<Dialog, List<View>>? = ShadowDialog.getShownDialogs()
         .filter { it.isShowing }.mapNotNull { dialog ->
             val all = dialog.window?.decorView?.let(::nodes).orEmpty()
             if (all.none { hasText(it, title) }) null else dialog to all
@@ -1776,27 +2109,141 @@ class DashboardRowIdentityTest {
 
     private fun activityNodes(controller: ActivityController<MainActivity>) = nodes(controller.get().window.decorView)
 
-    private fun hasText(node: SemanticsNode, text: String): Boolean =
-        node.config.contains(SemanticsProperties.Text) && node.config[SemanticsProperties.Text].any { it.text == text }
+    private val View.actionable get() = isClickable && this !is EditText &&
+        !(this is TextView && isTextSelectable && !hasOnClickListeners())
 
-    private fun button(nodes: List<SemanticsNode>, text: String): SemanticsNode? =
-        nodes.singleOrNull { hasText(it, text) && it.config.contains(SemanticsActions.OnClick) }
-
-    private fun roots(view: View): List<ViewRootForTest> = buildList {
-        fun visit(current: View) {
-            if (current is ViewRootForTest) add(current)
-            if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-        }
-        visit(view)
+    private val View.isTab: Boolean get() {
+        if (!actionable) return false
+        val info = createAccessibilityNodeInfo() ?: return false
+        return info.className == "android.app.ActionBar\$Tab" ||
+            AccessibilityNodeInfoCompat.wrap(info).roleDescription?.toString().equals("tab", ignoreCase = true)
     }
 
-    private fun nodes(view: View): List<SemanticsNode> = buildList {
-        fun visit(node: SemanticsNode) {
-            add(node)
-            node.children.forEach(::visit)
-        }
-        roots(view).forEach { visit(it.semanticsOwner.rootSemanticsNode) }
+    private val View.checkable get() = this is CheckBox || this is NativeToggleRow
+    private val View.checked get() = when (this) {
+        is CheckBox -> isChecked
+        is NativeToggleRow -> requireNotNull(createAccessibilityNodeInfo()).isChecked
+        else -> error("Expected a checkable device selection")
     }
+
+    private val View.nativeStateDescription get() = ViewCompat.getStateDescription(this)?.toString()
+    private fun ancestors(view: View) = generateSequence(view.parent as? View) { it.parent as? View }
+    private fun nodes(root: View): List<View> = buildList {
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE) return
+            add(view)
+            if (view is ViewGroup && view !is NativeMaterialButtonView && view !is NativeToggleRow) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+        }
+        visit(root)
+    }
+
+    private fun viewLabels(view: View): List<String> = when (view) {
+        is NativeMaterialButtonView -> listOf(view.label.getText())
+        is ParagraphView -> listOf(view.getText())
+        is TextView -> listOf(view.text.toString())
+        is NativeLabeledTextField -> listOf(ReflectionHelpers.getField<String>(view, "fieldLabel"))
+        is NativeGroupLayout -> if (view.isClickable) nodes(view).filterIsInstance<ParagraphView>()
+            .map { it.getText() } else emptyList()
+        else -> emptyList()
+    }
+
+    private fun hasText(view: View, text: String) = text in viewLabels(view)
+    private fun button(nodes: List<View>, text: String) = nodes.singleOrNull { it.actionable && hasText(it, text) }
+
+    /** Hold the callback bound to the accepted snapshot, before the real route binds a newer ticket. */
+    private fun capturedClick(controller: ActivityController<MainActivity>, button: View): () -> Unit {
+        val ui = ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui")
+        val controls = ReflectionHelpers.getField<Map<View, Any>>(ui, "controls")
+        return ReflectionHelpers.getField(controls.getValue(button), "onClick")
+    }
+
+    private val View.size get() = IntSize(width, height)
+    private val View.positionInRoot: Offset get() {
+        val origin = IntArray(2)
+        getLocationInWindow(origin)
+        return Offset(origin[0].toFloat(), origin[1].toFloat())
+    }
+
+    private val View.boundsInWindow: Rect get() {
+        val origin = positionInRoot
+        return Rect(origin.x, origin.y, origin.x + width, origin.y + height)
+    }
+
+    private val View.boundsInRoot: Rect get() {
+        val visible = android.graphics.Rect()
+        if (!getLocalVisibleRect(visible)) return Rect.Zero
+        // View reports this rectangle in its own scrolled content coordinates.
+        visible.offset(-scrollX, -scrollY)
+        val origin = positionInRoot
+        return Rect(origin.x + visible.left, origin.y + visible.top, origin.x + visible.right, origin.y + visible.bottom)
+    }
+
+    private val View.touchBoundsInRoot get() = boundsInWindow
+    private val View.isScroll get() = this is ScrollView || this is NativeVerticalViewport
+    private data class ScrollRange(val offset: Float, val maximum: Float)
+
+    private val View.scrollRange: ScrollRange get() = when (this) {
+        is NativeVerticalViewport -> ScrollRange(state.value.toFloat(), state.maxValue.toFloat())
+        is ScrollView -> ScrollRange(scrollY.toFloat(), ((getChildAt(0)?.height ?: 0) - height + paddingTop + paddingBottom)
+            .coerceAtLeast(0).toFloat())
+        else -> error("Expected a scrolling viewport")
+    }
+    private fun View.scrollByPixels(delta: Float): Boolean {
+        when (this) {
+            is NativeVerticalViewport -> state.scrollBy(delta)
+            is ScrollView -> scrollBy(0, Math.round(delta))
+            else -> return false
+        }
+        return true
+    }
+
+    // Read the actual Paragraph or TextView Layout used for painting, including wrapped public IDs.
+    private class TextGeometry(
+        private val view: View,
+        val source: String,
+        private val paragraph: Paragraph? = null,
+        private val layout: android.text.Layout? = null,
+        private val contentLeft: Float = view.paddingLeft.toFloat(),
+        private val contentTop: Float = view.paddingTop.toFloat(),
+    ) {
+        val fontScale = if (view is ParagraphView) ReflectionHelpers.getField<smallthingz.ui.unit.Density>(view, "density").fontScale
+            else view.resources.configuration.fontScale
+        val density = view.resources.displayMetrics.density
+        val size get() = IntSize(view.width, view.height)
+        val lineCount get() = paragraph?.lineCount ?: requireNotNull(layout).lineCount
+        val didExceedMaxLines get() = paragraph?.didExceedMaxLines == true ||
+            (0 until lineCount).any(::isLineEllipsized)
+        val didOverflowHeight get() = getLineBottom(lineCount - 1) > view.height + 0.5f
+        val didOverflowWidth get() = (0 until lineCount).any { getLineLeft(it) < -0.5f || getLineRight(it) > view.width + 0.5f }
+        fun isLineEllipsized(line: Int) = paragraph?.isLineEllipsized(line) ?: (requireNotNull(layout).getEllipsisCount(line) > 0)
+        fun getLineStart(line: Int) = paragraph?.getLineStart(line) ?: requireNotNull(layout).getLineStart(line)
+        fun getLineEnd(line: Int, visibleEnd: Boolean = false) = paragraph?.getLineEnd(line, visibleEnd) ?:
+            if (visibleEnd) requireNotNull(layout).getLineVisibleEnd(line) else requireNotNull(layout).getLineEnd(line)
+        fun getLineLeft(line: Int) = contentLeft + (paragraph?.getLineLeft(line) ?: requireNotNull(layout).getLineLeft(line))
+        fun getLineRight(line: Int) = contentLeft + (paragraph?.getLineRight(line) ?: requireNotNull(layout).getLineRight(line))
+        fun getLineTop(line: Int) = contentTop + (paragraph?.getLineTop(line) ?: requireNotNull(layout).getLineTop(line).toFloat())
+        fun getLineBottom(line: Int) = contentTop + (paragraph?.getLineBottom(line) ?: requireNotNull(layout).getLineBottom(line).toFloat())
+    }
+
+    private fun hasTextLayout(view: View) = view is NativeMaterialButtonView || view is NativeLabeledTextField ||
+        view is ParagraphView || view is TextView
+    private fun textGeometry(view: View): TextGeometry = when (view) {
+        is ParagraphView -> TextGeometry(view, view.getText(), requireNotNull(view.currentParagraph))
+        is TextView -> TextGeometry(view, view.text.toString(), layout = requireNotNull(view.layout))
+        is NativeMaterialButtonView -> textGeometry(view.label)
+        is NativeLabeledTextField -> {
+            val label = ReflectionHelpers.getField<String>(view, "fieldLabel")
+            val paragraph = ReflectionHelpers.getField<Paragraph>(view, "floatingParagraph")
+            val bounds = ReflectionHelpers.getField<android.graphics.Rect>(view, "fieldBounds")
+            val start = ReflectionHelpers.callInstanceMethod<Int>(view, "baseStartPadding")
+            TextGeometry(view, label, paragraph, contentLeft = (bounds.left + start).toFloat(),
+                contentTop = bounds.top - paragraph.height / 2f)
+        }
+        else -> error("Expected a measured native label, got ${view.javaClass.name}")
+    }
+
 
     private fun awaitFrame(controller: ActivityController<MainActivity>, description: String, ready: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -1824,13 +2271,7 @@ class DashboardRowIdentityTest {
                 view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                 view.layout(0, 0, width, height)
-                roots(view).forEach { it.measureAndLayoutForTest() }
-            }
-            ownedPopupViews(controller).forEach { view ->
-                view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST))
-                view.layout(0, 0, view.measuredWidth, view.measuredHeight)
-                roots(view).forEach { it.measureAndLayoutForTest() }
+                view.viewTreeObserver.dispatchOnPreDraw()
             }
             val layoutDuration = System.nanoTime() - layoutStart
             layoutNanos += layoutDuration
@@ -1875,110 +2316,11 @@ class DashboardRowIdentityTest {
         return "$clocks;$existing"
     }
 
-    /** Failure-only observations; never pumps frames, changes input mode or requests focus. */
-    private fun failureDiagnostics(
-        controller: ActivityController<MainActivity>, target: SemanticsNode? = null,
-    ): String = runCatching {
-        val activity = controller.get()
-        val decor = activity.window.decorView
-        val composeRoots = roots(decor)
-        val all = activityNodes(controller)
+    private fun failureDiagnostics(controller: ActivityController<MainActivity>): String {
+        val decor = controller.get().window.decorView
         val owner = processAccountOwner().snapshot()
-        val authenticated = owner.identity?.let { ReflectionHelpers.getField<Boolean>(it, "authenticated") }
-        fun viewState(view: View): String =
-            "attached=${view.isAttachedToWindow},shown=${view.isShown},visibility=${view.visibility}," +
-                "windowFocus=${view.hasWindowFocus()},hasFocus=${view.hasFocus()},focused=${view.isFocused}," +
-                "focusable=${view.isFocusable},focusableInTouch=${view.isFocusableInTouchMode}," +
-                "touchMode=${view.isInTouchMode},size=${view.width}x${view.height}"
-        val rootStates = composeRoots.take(4).mapIndexed { index, root ->
-            val inputMode = runCatching {
-                ReflectionHelpers.callInstanceMethod<InputModeManager>(root, "getInputModeManager").inputMode.toString()
-            }.getOrElse { "unavailable:${it.javaClass.simpleName}" }
-            "root$index[${(root as? View)?.let(::viewState) ?: "notAView"},composeInputMode=$inputMode]"
-        }
-        val targetState = target?.let {
-            "id=${it.id},currentInRoot=${all.any { current -> current.id == it.id }}," +
-                "enabled=${!it.config.contains(SemanticsProperties.Disabled)}," +
-                "requestFocusAction=${it.config.contains(SemanticsActions.RequestFocus)}," +
-                "focusSemantics=${it.config.contains(SemanticsProperties.Focused)},focused=${isFocused(it)}"
-        } ?: "none"
-        val render = runCatching { renderDiagnostic(decor, all) }
-            .getOrElse { "renderDiagnosticError=${it.javaClass.simpleName}" }
-        "mainLooper=${Looper.myLooper() === Looper.getMainLooper()},lifecycle=${activity.lifecycle.currentState}," +
-            "ownerOperation=${owner.operation},identityPresent=${owner.identity != null},authenticated=$authenticated," +
-            "ownerRevision=${owner.revision},ownerErrorPresent=${owner.error != null}," +
-            "dashboardOperation=${owner.dashboard.operation},bootstrapCalls=${NoNativeLibrary.bootstrapCalls.get()}," +
-            "roots=${composeRoots.size},nodes=${all.size}," +
-            "devicesLabels=${all.count { hasText(it, "Devices") }}," +
-            "peopleActions=${all.count { hasText(it, "People") && it.config.contains(SemanticsActions.OnClick) }}," +
-            "checkingAccountLabels=${all.count { hasText(it, "Checking account…") }}," +
-            "decor[${viewState(decor)}],${rootStates.joinToString(";")},target[$targetState],render[$render]"
-    }.getOrElse { "diagnosticUnavailable:${it.javaClass.simpleName}" }
-
-    private fun renderDiagnostic(decor: View, all: List<SemanticsNode>): String {
-        val contexts = roots(decor).take(4).map { root ->
-            var current = root as? View
-            var context: Any? = null
-            var hops = 0
-            while (current != null && hops < 16) {
-                context = current.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                if (context != null || current === decor) break
-                current = current.parent as? View
-                hops++
-            }
-            when (val existing = context) {
-                null -> "tag=absent,hops=$hops"
-                is androidx.compose.runtime.Recomposer ->
-                    "state=${existing.currentState.value},changes=${existing.changeCount},pending=${existing.hasPendingWork}"
-                else -> "tagType=${existing.javaClass.simpleName}"
-            }
-        }
-        val semantics = all.take(8).map { node ->
-            val config = node.config
-            val role = if (config.contains(SemanticsProperties.Role)) config[SemanticsProperties.Role].toString() else "none"
-            "id=${node.id},role=$role,text=${config.contains(SemanticsProperties.Text)}," +
-                "progress=${config.contains(SemanticsProperties.ProgressBarRangeInfo)}," +
-                "click=${config.contains(SemanticsActions.OnClick)},disabled=${config.contains(SemanticsProperties.Disabled)}," +
-                "focused=${config.contains(SemanticsProperties.Focused) && config[SemanticsProperties.Focused]}"
-        }
-        return "rootContexts=$contexts; semanticsSample=$semantics"
-    }
-
-    private fun captureFixtureRecomposers(decor: View): List<androidx.compose.runtime.Recomposer> {
-        val composeRoots = roots(decor)
-        check(composeRoots.isNotEmpty()) { "Fixture Compose roots unavailable before Activity close" }
-        return composeRoots.map { root ->
-            var current = root as? View
-            var context: Any? = null
-            var hops = 0
-            while (current != null && hops < 16) {
-                context = current.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                if (context != null || current === decor) break
-                current = current.parent as? View
-                hops++
-            }
-            check(context is androidx.compose.runtime.Recomposer) {
-                "Fixture-owned recomposer unavailable before Activity close (hops=$hops)"
-            }
-            context
-        }.distinct()
-    }
-
-    private fun awaitFixtureCompositionShutdown(
-        recomposers: List<androidx.compose.runtime.Recomposer>,
-        deadline: Long,
-    ) {
-        if (recomposers.isEmpty()) return // Capture failure is retained by the cleanup aggregator.
-        check(System.nanoTime() < deadline) { "Cleanup deadline elapsed before Compose shutdown" }
-        do {
-            // Run normal queued cancellation/frame callbacks even if shutdown was synchronous.
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
-            if (recomposers.all {
-                    it.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown
-                }) return
-            Thread.sleep(2)
-        } while (System.nanoTime() < deadline)
-        fail("Fixture-owned recomposers did not shut down: ${recomposers.map { it.currentState.value }}")
+        return "windowFocus=${decor.hasWindowFocus()}, focus=${decor.findFocus()}, " +
+            "ownerRevision=${owner.revision}, actions=${nodes(decor).filter { it.actionable }.map(::viewLabels)}"
     }
 
     private fun installFixtureRustBridge(): AutoCloseable {
@@ -2001,34 +2343,46 @@ class DashboardRowIdentityTest {
         }
     }
 
+    private fun withEmptyRecipientsDashboard(block: (ActivityController<MainActivity>, AccountOperationOwner<Identity>) -> Unit) {
+        withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+            val state = owner.snapshot()
+            val accountId = requireNotNull(state.identity).publicId
+            val runtime = com.smallthingz.centeral.transfer.FileTransferRuntime.get(controller.get())
+            Shadow.extract<MainRootEmptyRecipientsFixture>(runtime).withEmptyRecipients(accountId, state.accountGeneration) {
+                block(controller, owner)
+            }
+        }
+    }
+
     private fun withDashboard(
         initial: String,
         initializeSyncScheduler: Boolean = false,
         recoveryScanFailure: String? = null,
-        block: (ActivityController<MainActivity>, AccountOperationOwner<Any>) -> Unit,
+        block: (ActivityController<MainActivity>, AccountOperationOwner<Identity>) -> Unit,
     ) {
-        requireNoFixtureTransferRuntime()
-        requireNoFixtureSharedFolders()
-        resetProcessAccountOwner()
-        clearPendingProviderReady()
-        NoNativeLibrary.bootstrapCalls.set(0)
-        NoNativeLibrary.snapshot.set(initial)
-        NoNativeLibrary.requests.clear()
         val fixtureApplication = org.robolectric.RuntimeEnvironment.getApplication() as CenteralApplication
+        val fixtureOwners = MainRootFixtureOwners(fixtureApplication)
         val controller = Robolectric.buildActivity(MainActivity::class.java)
         val choreographerWasPaused = ShadowChoreographer.isPaused()
         val choreographerFrameDelay = ShadowChoreographer.getFrameDelay()
+        val pendingReady = ReflectionHelpers.getStaticField<AtomicReference<String?>>(
+            CenteralBackgroundService::class.java, "pendingProviderReady")
+        check(pendingReady.get() == null) { "Previous fixture still owns a provider-ready notification" }
+        check(NoNativeLibrary.requests.isEmpty() && NoNativeLibrary.snapshot.compareAndSet(null, initial)) {
+            "Previous dashboard fixture still owns the JNI response"
+        }
+        NoNativeLibrary.bootstrapCalls.set(0)
+        var originalTouchMode: Boolean? = null
         var nativeBridgeFixture: AutoCloseable? = null
-        var fixtureTransferRuntime: FileTransferRuntime? = null
-        var fixtureCopies: SafCopyProcessOwner? = null
-        var fixtureUploads: SafUploadProcessOwner? = null
-        var fixtureExports: SafExportProcessOwner? = null
-        var fixtureDrafts: SafExportDraftProcessOwner? = null
-        var fixtureSharedFolders: SharedFoldersController? = null
+        var fixtureAccount: AccountOperationOwner<Identity>? = null
+        var recoveryModel: ManagedRemovalRecoveryModel? = null
+        var acquiringOwners = false
+        var startingActivity = false
+        var created = false
         var syncWorkManager: androidx.work.WorkManager? = null
         var primaryFailure: Throwable? = null
         try {
-            // Popup position polling requests infinite animation frames; give each a bounded tick.
+            // Advance native window animations one fixture frame at a time.
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             nativeBridgeFixture = installFixtureRustBridge()
@@ -2037,124 +2391,165 @@ class DashboardRowIdentityTest {
                 syncWorkManager = androidx.startup.AppInitializer.getInstance(fixtureApplication)
                     .initializeComponent(androidx.work.WorkManagerInitializer::class.java)
             }
-            // Capture this fixture's process owner before Activity setup can fail.
-            fixtureTransferRuntime = synchronized(FileTransferRuntime.Companion) {
-                requireNoFixtureTransferRuntime()
-                FileTransferRuntime.get(fixtureApplication)
-            }
-            fixtureCopies = synchronized(SafCopyProcessOwner.Companion) {
-                requireEmptyFixtureSingleton(SafCopyProcessOwner::class.java, "process", "filesPath")
-                SafCopyProcessOwner.get(fixtureApplication)
-            }
-            fixtureUploads = synchronized(SafUploadProcessOwner.Companion) {
-                requireEmptyFixtureSingleton(SafUploadProcessOwner::class.java, "process", "path")
-                SafUploadProcessOwner.get(fixtureApplication)
-            }
-            fixtureExports = fixtureApplication.liveFolders
-            fixtureDrafts = fixtureApplication.liveFolderDrafts
-            fixtureSharedFolders = synchronized(SharedFoldersController.Companion) {
-                requireEmptyFixtureSingleton(SharedFoldersController::class.java, "instance", "filesPath")
-                SharedFoldersController.get(fixtureApplication)
-            }
-            if (recoveryScanFailure != null) synchronized(ManagedRemovalRecoveryModel.Companion) {
-                check(ReflectionHelpers.getStaticField<Any?>(ManagedRemovalRecoveryModel::class.java, "instance") == null &&
-                    ReflectionHelpers.getStaticField<Any?>(ManagedRemovalRecoveryModel::class.java, "application") == null) {
-                    "Previous removal recovery fixture must close before installing a scan failure"
+            fixtureAccount = synchronized(ProcessAccountOperations) {
+                val singleton = ProcessAccountOperations::class.java
+                check(ReflectionHelpers.getStaticField<Any?>(singleton, "owner") == null &&
+                    ReflectionHelpers.getStaticField<String?>(singleton, "filesPath") == null) {
+                    "Previous dashboard account fixture has not retired"
                 }
-                val model = ManagedRemovalRecoveryModel(object : ManagedRemovalRecoveryGateway {
-                    override suspend fun discover(owner: ManagedRemovalRecoveryOwner): List<ManagedRemovalRecoveryRow> {
-                        val current = processAccountOwner().snapshot()
-                        check((current.identity as? Identity)?.publicId == owner.accountId &&
-                            current.accountGeneration == owner.accountGeneration) { "Recovery fixture owner changed" }
-                        throw IllegalStateException(recoveryScanFailure)
-                    }
-                    override fun recover(owner: ManagedRemovalRecoveryOwner, uiToken: Any,
-                        row: ManagedRemovalRecoveryRow): ManagedRemovalRecoverySubmission? =
-                        error("Recovery fixture must not submit a removal")
-                })
-                ReflectionHelpers.setStaticField(ManagedRemovalRecoveryModel::class.java, "application", fixtureApplication)
-                ReflectionHelpers.setStaticField(ManagedRemovalRecoveryModel::class.java, "instance", model)
+                ProcessAccountOperations.get(fixtureApplication)
             }
-            controller.setup().visible()
+            acquiringOwners = true
+            fixtureOwners.acquire()
+            recoveryModel = synchronized(ManagedRemovalRecoveryModel.Companion) {
+                val singleton = ManagedRemovalRecoveryModel::class.java
+                check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") == null &&
+                    ReflectionHelpers.getStaticField<Any?>(singleton, "application") == null) {
+                    "Previous removal recovery fixture has not retired"
+                }
+                if (recoveryScanFailure != null) {
+                    val model = ManagedRemovalRecoveryModel(object : ManagedRemovalRecoveryGateway {
+                        override suspend fun discover(owner: ManagedRemovalRecoveryOwner): List<ManagedRemovalRecoveryRow> {
+                            val current = processAccountOwner().snapshot()
+                            check(current.identity?.publicId == owner.accountId &&
+                                current.accountGeneration == owner.accountGeneration) { "Recovery fixture owner changed" }
+                            throw IllegalStateException(recoveryScanFailure)
+                        }
+                        override fun recover(owner: ManagedRemovalRecoveryOwner, uiToken: Any,
+                            row: ManagedRemovalRecoveryRow): ManagedRemovalRecoverySubmission? =
+                            error("Recovery fixture must not submit a removal")
+                    })
+                    ReflectionHelpers.setStaticField(singleton, "application", fixtureApplication)
+                    ReflectionHelpers.setStaticField(singleton, "instance", model)
+                    model
+                } else ManagedRemovalRecoveryModel.get(fixtureApplication)
+            }
+            startingActivity = true
+            controller.create()
+            created = true
+            controller.start().postCreate(null).resume().visible().topActivityResumed(true)
             val owner = processAccountOwner()
+            check(owner === fixtureAccount) { "Bootstrap must belong to this fixture account" }
             awaitFrame(controller, "authenticated Bootstrap completion") {
-                owner.snapshot().operation == null && owner.snapshot().identity?.let {
-                    ReflectionHelpers.getField<Boolean>(it, "authenticated")
-                } == true && activityNodes(controller).any { hasText(it, "Devices") }
+                val decor = controller.get().window.decorView
+                decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null &&
+                    owner.snapshot().let { it.operation == null && it.identity?.authenticated == true } &&
+                    activityNodes(controller).any { hasText(it, "Your devices") }
             }
-            // This fixture exercises keyboard focus; ordinary clickables reject Touch mode.
-            val composeRoot = roots(controller.get().window.decorView).single()
-            val inputModeManager = ReflectionHelpers.callInstanceMethod<InputModeManager>(composeRoot, "getInputModeManager")
-            val keyboardAccepted = inputModeManager.requestInputMode(InputMode.Keyboard)
-            assertTrue(
-                if (keyboardAccepted) "Keyboard input mode accepted"
-                else "Keyboard input mode refused; " + failureDiagnostics(controller),
-                keyboardAccepted,
-            )
-            val observedInputMode = inputModeManager.inputMode
-            assertEquals(
-                if (observedInputMode == InputMode.Keyboard) "Keyboard input mode observed"
-                else "Keyboard input mode was not observed; " + failureDiagnostics(controller),
-                InputMode.Keyboard,
-                observedInputMode,
-            )
+            controller.windowFocusChanged(true)
+            originalTouchMode = controller.get().window.decorView.isInTouchMode
+            InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
             block(controller, owner)
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
         } finally {
-            val compositionCleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            var fixtureRecomposers = emptyList<androidx.compose.runtime.Recomposer>()
             var cleanupFailure: Throwable? = null
-            var recoveryOwnerJoined = false
-            for (cleanup in listOf<() -> Unit>(
-                { fixtureRecomposers = captureFixtureRecomposers(controller.get().window.decorView) },
-                { controller.close() },
-                { awaitFixtureCompositionShutdown(fixtureRecomposers, compositionCleanupDeadline) },
-                {
-                    syncWorkManager?.let { manager ->
-                        // Await this fixture's scheduling cancellation before account/bridge reset.
-                        // Operation completion and terminal WorkInfo are not a worker-thread join.
-                        manager.cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
-                        assertTrue("Fixture sync scheduling must be terminal",
-                            manager.getWorkInfosForUniqueWork("centeralsync")
-                                .get(5, TimeUnit.SECONDS).all { it.state.isFinished })
-                    }
-                },
-                {
-                    check(cleanupFailure == null) { "Activity and Compose must close before transfer fixture cleanup" }
-                    fixtureTransferRuntime?.let { closeFixtureTransferRuntime(fixtureApplication, it) }
-                },
-                {
-                    check(cleanupFailure == null) { "Activity and Compose must close before shared-folder fixture cleanup" }
-                    closeFixtureSharedFolders(fixtureApplication, checkNotNull(fixtureSharedFolders),
-                        checkNotNull(fixtureCopies), checkNotNull(fixtureUploads),
-                        checkNotNull(fixtureExports), checkNotNull(fixtureDrafts))
-                },
-                {
-                    check(cleanupFailure == null) { "Activity and Compose must close before recovery fixture cleanup" }
-                    resetFixtureRemovalRecovery(fixtureApplication)
-                    recoveryOwnerJoined = true
-                },
-                {
-                    check(recoveryOwnerJoined) { "Recovery worker must join before account owner reset" }
-                    resetProcessAccountOwner()
-                },
-                { clearPendingProviderReady() },
-                { nativeBridgeFixture?.let {
-                    check(cleanupFailure == null) { "Fixture RustBridge restoration owed: prior owned cleanup failed" }
-                    it.close()
-                } },
-                { ShadowChoreographer.setFrameDelay(choreographerFrameDelay) },
-                { ShadowChoreographer.setPaused(choreographerWasPaused) },
-            )) {
-                try { cleanup() } catch (failure: Throwable) {
+            fun attempt(label: String, action: () -> Unit): Boolean {
+                return try {
+                    action()
+                    true
+                } catch (failure: Throwable) {
+                    val detail = AssertionError(label, failure)
                     val previous = cleanupFailure
-                    if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
+                    if (previous == null) cleanupFailure = detail else previous.addSuppressed(detail)
+                    false
                 }
             }
-            NoNativeLibrary.snapshot.set(null)
-            NoNativeLibrary.requests.clear()
+
+            var activityRetired = !startingActivity
+            if (startingActivity) {
+                val activity = controller.get()
+                var decor: View? = null
+                var windowUi: CenteralNativeUi? = null
+                val captured = attempt("Capture the fixture window owner") {
+                    decor = activity.window?.peekDecorView()
+                    windowUi = ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui")
+                }
+                attempt("Detach the fixture content before pending traversal callbacks run") {
+                    val host = ReflectionHelpers.getField<MainRootHost?>(activity, "host")
+                    if (host != null && host.view.parent != null) {
+                        val content = decor?.findViewById<ViewGroup>(android.R.id.content)
+                        check(content != null && host.view.parent === content)
+                        content.removeView(host.view)
+                    }
+                }
+                attempt("Finish the dashboard activity") { activity.finish() }
+                attempt("Destroy the dashboard activity") { controller.close() }
+                // A failed create() has no Robolectric lifecycle transition to onDestroy.
+                val partialSetupKnown = created || attempt("Identify an interrupted dashboard creation") {
+                    check(ReflectionHelpers.getField<Any?>(activity, "host") == null &&
+                        ReflectionHelpers.getField<Any?>(activity, "folders") == null)
+                }
+                val partialShareClosed = created || (partialSetupKnown && attempt("Retire an interrupted shared-file attachment") {
+                    ReflectionHelpers.getField<SharedFileActivity?>(activity, "shared")?.let { share ->
+                        try {
+                            share.finish()
+                        } finally {
+                            share.destroy()
+                        }
+                    }
+                })
+                if (!created && partialSetupKnown && captured) {
+                    attempt("Close the interrupted fixture window scope") { windowUi?.close() }
+                }
+                attempt("Detach any remaining fixture window") {
+                    decor?.takeIf { it.isAttachedToWindow }?.let { attached ->
+                        check(activity.window.peekDecorView() === attached)
+                        activity.windowManager.removeViewImmediate(attached)
+                    }
+                }
+                activityRetired = attempt("Verify the dashboard lifecycle and window have stopped") {
+                    check(captured && partialShareClosed)
+                    if (created) check(activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED)
+                    check(decor?.isAttachedToWindow != true)
+                    check(ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui") === windowUi)
+                    windowUi?.let { ui ->
+                        val job = ui.scope.coroutineContext.job
+                        check(job.isCancelled) { "Dashboard activity did not cancel its window scope" }
+                        check(ReflectionHelpers.getField<Collection<*>>(ui, "dialogs").isEmpty())
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                        while (!job.isCompleted && System.nanoTime() < deadline) {
+                            drainMainRootFixtureCallbacks()
+                            if (!job.isCompleted) Thread.sleep(2)
+                        }
+                        check(job.isCompleted) { "Dashboard window scope still has live children" }
+                    }
+                }
+            }
+            attempt("Restore keyboard input mode") {
+                originalTouchMode?.let { InstrumentationRegistry.getInstrumentation().setInTouchMode(it) }
+            }
+            val syncStopped = attempt("Finish cancellation of the fixture's Sync schedule") {
+                syncWorkManager?.let { manager ->
+                    manager.cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
+                    assertTrue("Fixture sync scheduling must be terminal",
+                        manager.getWorkInfosForUniqueWork("centeralsync").get(5, TimeUnit.SECONDS).all { it.state.isFinished })
+                }
+            }
+            val ownersRetired = !acquiringOwners || (activityRetired && attempt("Retire the fixture's file owners") {
+                fixtureOwners.close()
+            })
+            val recoveryRetired = recoveryModel == null || (activityRetired && attempt("Join the fixture's removal recovery") {
+                closeFixtureRemovalRecovery(fixtureApplication, checkNotNull(recoveryModel))
+            })
+            val producersStopped = activityRetired && syncStopped && ownersRetired && recoveryRetired
+            val accountRetired = fixtureAccount == null || (producersStopped && attempt("Join the fixture's account workers") {
+                closeFixtureAccount(fixtureApplication, checkNotNull(fixtureAccount))
+            })
+            if (producersStopped && accountRetired) {
+                attempt("Release the joined account's provider-ready notification") {
+                    val request = pendingReady.get()
+                    check(pendingReady.compareAndSet(request, null)) { "Provider-ready ownership changed during teardown" }
+                }
+                attempt("Restore the fixture JNI bridge") {
+                    nativeBridgeFixture?.close()
+                    NoNativeLibrary.snapshot.set(null)
+                    NoNativeLibrary.requests.clear()
+                }
+            }
+            attempt("Restore frame delay") { ShadowChoreographer.setFrameDelay(choreographerFrameDelay) }
+            attempt("Restore frame scheduling") { ShadowChoreographer.setPaused(choreographerWasPaused) }
             cleanupFailure?.let { failure ->
                 val primary = primaryFailure
                 if (primary == null) throw failure else primary.addSuppressed(failure)
@@ -2162,199 +2557,48 @@ class DashboardRowIdentityTest {
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun processAccountOwner(): AccountOperationOwner<Any> = requireNotNull(
-        ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(
-            Class.forName("com.smallthingz.centeral.ProcessAccountOperations"), "owner")) as AccountOperationOwner<Any>
+    private fun processAccountOwner(): AccountOperationOwner<Identity> = requireNotNull(
+        ReflectionHelpers.getStaticField<AccountOperationOwner<Identity>?>(ProcessAccountOperations::class.java, "owner"))
 
-    private fun resetProcessAccountOwner() {
-        val singleton = Class.forName("com.smallthingz.centeral.ProcessAccountOperations")
-        ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(singleton, "owner")?.let {
-            it.close()
-            val worker = ReflectionHelpers.getField<ExecutorService>(it, "worker")
-            assertTrue("Account worker must be joined", worker.awaitTermination(3, TimeUnit.SECONDS))
-        }
-        ReflectionHelpers.setStaticField(singleton, "owner", null)
-        ReflectionHelpers.setStaticField(singleton, "filesPath", null)
-    }
-
-    private fun requireNoFixtureTransferRuntime() = synchronized(FileTransferRuntime.Companion) {
-        check(ReflectionHelpers.getStaticField<Any?>(FileTransferRuntime::class.java, "instance") == null &&
-            ReflectionHelpers.getStaticField<String?>(FileTransferRuntime::class.java, "path") == null) {
-            "Previous transfer fixture owner must close before a new app profile"
-        }
-    }
-
-    private fun closeFixtureTransferRuntime(
-        fixtureApplication: android.app.Application,
-        runtime: FileTransferRuntime,
-    ) {
-        val singleton = FileTransferRuntime::class.java
-        fun checkOwner() {
-            check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") === runtime &&
-                ReflectionHelpers.getStaticField<String?>(singleton, "path") == fixtureApplication.filesDir.absolutePath &&
-                ReflectionHelpers.getField<Any?>(runtime, "app") === fixtureApplication.applicationContext) {
-                "Transfer fixture Application ownership changed"
+    private fun closeFixtureAccount(application: CenteralApplication, account: AccountOperationOwner<Identity>) {
+        val singleton = ProcessAccountOperations::class.java
+        fun verifyOwner() {
+            check(ReflectionHelpers.getStaticField<Any?>(singleton, "owner") === account &&
+                ReflectionHelpers.getStaticField<String?>(singleton, "filesPath") == application.filesDir.absolutePath) {
+                "Dashboard fixture account ownership changed"
             }
         }
-        synchronized(FileTransferRuntime.Companion) { checkOwner() }
-        check(ReflectionHelpers.getField<Any?>(runtime, "foreground") == null) {
-            "Transfer fixture still has a foreground owner"
-        }
-        val retirement = runtime.retire()
-        val outcome = retirement.get(3, TimeUnit.SECONDS)
-        check(outcome.safeForAccountShutdown && outcome.errors.isEmpty()) {
-            "Transfer fixture retirement remains unresolved: ${outcome.errors}"
-        }
-        val coordinator = ReflectionHelpers.getField<ExecutorService>(runtime, "coordinator")
-        coordinator.shutdown()
-        check(coordinator.awaitTermination(3, TimeUnit.SECONDS)) { "Transfer coordinator must be joined" }
-        synchronized(FileTransferRuntime.Companion) {
-            checkOwner()
-            check(runtime.snapshot().transfer == null && !runtime.snapshot().attaching &&
-                !runtime.snapshot().retiring &&
-                ReflectionHelpers.getField<Any?>(runtime, "foreground") == null &&
-                ReflectionHelpers.getField<Collection<*>>(runtime, "listeners").isEmpty()) {
-                "Transfer fixture still has active state or observers"
-            }
-            ReflectionHelpers.setStaticField(singleton, "instance", null)
-            ReflectionHelpers.setStaticField(singleton, "path", null)
+        synchronized(ProcessAccountOperations) { verifyOwner() }
+        account.close()
+        val worker = ReflectionHelpers.getField<ExecutorService>(account, "worker")
+        val preparation = ReflectionHelpers.getField<ExecutorService>(account, "preparationWorker")
+        val workerClosed = worker.awaitTermination(3, TimeUnit.SECONDS)
+        val preparationClosed = preparation.awaitTermination(3, TimeUnit.SECONDS)
+        check(workerClosed && preparationClosed) { "Dashboard account workers have not both terminated" }
+        synchronized(ProcessAccountOperations) {
+            verifyOwner()
+            ReflectionHelpers.setStaticField(singleton, "owner", null)
+            ReflectionHelpers.setStaticField(singleton, "filesPath", null)
         }
     }
 
-    private fun requireEmptyFixtureSingleton(type: Class<*>, owner: String, path: String) {
-        check(ReflectionHelpers.getStaticField<Any?>(type, owner) == null &&
-            ReflectionHelpers.getStaticField<String?>(type, path) == null) {
-            "Previous ${type.simpleName} fixture owner must close before a new app profile"
-        }
-    }
-
-    private fun requireNoFixtureSharedFolders() {
-        synchronized(SharedFoldersController.Companion) {
-            requireEmptyFixtureSingleton(SharedFoldersController::class.java, "instance", "filesPath")
-        }
-        synchronized(SafCopyProcessOwner.Companion) {
-            requireEmptyFixtureSingleton(SafCopyProcessOwner::class.java, "process", "filesPath")
-        }
-        synchronized(SafUploadProcessOwner.Companion) {
-            requireEmptyFixtureSingleton(SafUploadProcessOwner::class.java, "process", "path")
-        }
-    }
-
-    private fun closeFixtureSharedFolders(
-        application: CenteralApplication,
-        controller: SharedFoldersController,
-        copies: SafCopyProcessOwner,
-        uploads: SafUploadProcessOwner,
-        exports: SafExportProcessOwner,
-        drafts: SafExportDraftProcessOwner,
-    ) {
-        fun checkOwners() {
-            check(ReflectionHelpers.getStaticField<Any?>(SharedFoldersController::class.java, "instance") === controller &&
-                ReflectionHelpers.getStaticField<String?>(SharedFoldersController::class.java, "filesPath") == application.filesDir.absolutePath &&
-                ReflectionHelpers.getField<Any?>(controller, "application") === application)
-            check(ReflectionHelpers.getStaticField<Any?>(SafCopyProcessOwner::class.java, "process") === copies &&
-                ReflectionHelpers.getStaticField<String?>(SafCopyProcessOwner::class.java, "filesPath") == application.filesDir.absolutePath &&
-                ReflectionHelpers.getField<SafCopyProcessEnvironment>(copies, "environment").context === application)
-            check(ReflectionHelpers.getStaticField<Any?>(SafUploadProcessOwner::class.java, "process") === uploads &&
-                ReflectionHelpers.getStaticField<String?>(SafUploadProcessOwner::class.java, "path") == application.filesDir.absolutePath &&
-                ReflectionHelpers.getField<SafUploadProcessEnvironment>(uploads, "environment").context === application)
-            check(ReflectionHelpers.getField<Any?>(controller, "process") === copies &&
-                ReflectionHelpers.getField<Any?>(controller, "uploads") === uploads &&
-                ReflectionHelpers.getField<Any?>(controller, "exports") === exports &&
-                ReflectionHelpers.getField<Any?>(controller, "drafts") === drafts &&
-                ReflectionHelpers.getField<Any?>(exports, "application") === application &&
-                ReflectionHelpers.getField<Any?>(drafts, "application") === application &&
-                ReflectionHelpers.getField<Any?>(controller, "account") === processAccountOwner())
-        }
-        fun checkIdle() {
-            check(ReflectionHelpers.getField<Int>(controller, "visibleHosts") == 0 &&
-                !ReflectionHelpers.getField<Boolean>(controller, "capturing") &&
-                !ReflectionHelpers.getField<Boolean>(controller, "preparingFolder"))
-            val pickers = ReflectionHelpers.getField<Any>(controller, "pickerAttachments")
-            for (field in listOf("active", "retained")) {
-                check(ReflectionHelpers.getField<Collection<*>>(pickers, field).isEmpty())
+    private fun closeFixtureRemovalRecovery(application: CenteralApplication, model: ManagedRemovalRecoveryModel) {
+        val singleton = ManagedRemovalRecoveryModel::class.java
+        fun verifyOwner() {
+            check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") === model &&
+                ReflectionHelpers.getStaticField<Any?>(singleton, "application") === application) {
+                "Removal recovery fixture ownership changed"
             }
-            for (field in listOf("draftBusy", "draftCleanupRequested", "draftCleanupBusy", "policyBusy", "stoppingExports")) {
-                check(ReflectionHelpers.getField<Collection<*>>(controller, field).isEmpty())
-            }
-            check(copies.snapshot().operations.isEmpty() && uploads.snapshot().operations.isEmpty() &&
-                drafts.currentView().drafts.isEmpty() && !drafts.currentView().capturePending)
-            check(ReflectionHelpers.getField<Map<*, *>>(exports, "owners").isEmpty() &&
-                ReflectionHelpers.getField<Any?>(exports, "retirement") == null)
-            for (original in listOf(copies, uploads, exports, drafts)) {
-                check(ReflectionHelpers.getField<Any?>(original, "foreground") == null)
-            }
+            check(model.state.value.active == null) { "Accepted removal recovery must finish before fixture cleanup" }
         }
-        checkOwners()
-        checkIdle()
-        for (field in listOf("processSubscription", "accountSubscription", "exportSubscription", "draftSubscription", "uploadSubscription")) {
-            ReflectionHelpers.getField<AutoCloseable>(controller, field).close()
-        }
-        val copyRetirement = copies.settleAll(3_000)
-        val uploadRetirement = uploads.settleAll(3_000)
-        val draftRetirement = drafts.settleAll()
-        val copyClosure = copyRetirement.get(3, TimeUnit.SECONDS)
-        val uploadClosure = uploadRetirement.get(3, TimeUnit.SECONDS)
-        val draftClosure = draftRetirement.get(3, TimeUnit.SECONDS)
-        check(copyClosure.settled && copyClosure.snapshot.captureTasksCompleted && copyClosure.snapshot.operations.isEmpty())
-        check(uploadClosure.settled && uploadClosure.snapshot.operations.isEmpty())
-        check(draftClosure.settled && draftClosure.jobsJoined && draftClosure.view.inventoryObserved &&
-            draftClosure.view.inventoryIssue == null && draftClosure.view.coldDebt.isEmpty() && draftClosure.view.drafts.isEmpty())
-        // No export was admitted. Dispose only its observer scope: uninitialized roots do not authorize cleanup.
-        val scopes = listOf(copies, uploads, exports, drafts).map {
-            ReflectionHelpers.getField<CoroutineScope>(it, "scope")
-        }
-        runBlocking { withTimeout(3_000) { scopes.forEach { it.coroutineContext.job.cancelAndJoin() } } }
-        // Producer joins fence new posts; finish already queued controller callbacks before owner reset.
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
-        check(scopes.all { it.coroutineContext.job.isCompleted })
-        checkOwners()
-        checkIdle()
-        check(ReflectionHelpers.getField<Collection<*>>(copies, "listeners").isEmpty() &&
-            ReflectionHelpers.getField<Collection<*>>(uploads, "listeners").isEmpty() &&
-            ReflectionHelpers.getField<Collection<*>>(exports, "observers").isEmpty() &&
-            ReflectionHelpers.getField<Collection<*>>(drafts, "listeners").isEmpty())
-        synchronized(SharedFoldersController.Companion) {
-            synchronized(SafCopyProcessOwner.Companion) {
-                synchronized(SafUploadProcessOwner.Companion) {
-                    checkOwners()
-                    checkIdle()
-                    ReflectionHelpers.setStaticField(SharedFoldersController::class.java, "instance", null)
-                    ReflectionHelpers.setStaticField(SharedFoldersController::class.java, "filesPath", null)
-                    ReflectionHelpers.setStaticField(SafCopyProcessOwner::class.java, "process", null)
-                    ReflectionHelpers.setStaticField(SafCopyProcessOwner::class.java, "filesPath", null)
-                    ReflectionHelpers.setStaticField(SafUploadProcessOwner::class.java, "process", null)
-                    ReflectionHelpers.setStaticField(SafUploadProcessOwner::class.java, "path", null)
-                }
-            }
-        }
-    }
-
-    private fun resetFixtureRemovalRecovery(fixtureApplication: android.app.Application) {
-        val singleton = com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel::class.java
-        val model = ReflectionHelpers.getStaticField<com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel?>(
-            singleton, "instance")
-        val application = ReflectionHelpers.getStaticField<CenteralApplication?>(singleton, "application")
-        if (model == null) {
-            check(application == null) { "Recovery Application exists without its owner" }
-            return
-        }
-        check(application === fixtureApplication) { "Recovery fixture Application ownership changed" }
-        check(model.state.value.active == null) { "Accepted removal recovery must finish before fixture cleanup" }
+        synchronized(ManagedRemovalRecoveryModel.Companion) { verifyOwner() }
         val scope = ReflectionHelpers.getField<CoroutineScope>(model, "scope")
         runBlocking { withTimeout(3_000) { scope.coroutineContext.job.cancelAndJoin() } }
-        check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") === model &&
-            ReflectionHelpers.getStaticField<Any?>(singleton, "application") === application) {
-            "Recovery singleton ownership changed before fixture reset"
+        synchronized(ManagedRemovalRecoveryModel.Companion) {
+            verifyOwner()
+            ReflectionHelpers.setStaticField(singleton, "instance", null)
+            ReflectionHelpers.setStaticField(singleton, "application", null)
         }
-        ReflectionHelpers.setStaticField(singleton, "instance", null)
-        ReflectionHelpers.setStaticField(singleton, "application", null)
-    }
-
-    private fun clearPendingProviderReady() {
-        ReflectionHelpers.getStaticField<AtomicReference<String?>>(
-            CenteralBackgroundService::class.java, "pendingProviderReady").set(null)
     }
 
     private fun publicId(letter: String): String = letter.repeat(64)

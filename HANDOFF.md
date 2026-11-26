@@ -2,23 +2,28 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
-The current goal is **not complete**. Android Main and Sync are migrating from
-Compose to Kotlin-UI native Views with Reverb appearance and interaction
-patterns. The user approved Android 9+ (API 28). Work continues on the
-`android-kotlin-ui-20261127-main` and `android-kotlin-ui-20261127-sync` branches;
-the ordinary checks below describe the earlier baseline, not the new UI.
+Production readiness is open. Main and standalone/embedded Sync use the
+Android 9+ (API 28) Kotlin-UI port. Main's published library foundation is
+`cab6038a2542a3c3da56beeeae586791778218ac`. Sync's Android port is published at
+`d1ee11a10876c5fc4c4c0aabdeedd3477063c461`; its Linux notice packager is included.
+This Main revision publishes the application port and subsequent fixes.
 
-Read [the migration status](docs/kotlin-ui-migration.md) before continuing.
-Production readiness requires verification of the final applications on every
-requested platform. Native Windows execution and macOS builds/execution remain
-unverified. Do not close the goal by narrowing it to a subset of checks.
+Main9 compiled production and test sources, then completed 169 ordinary cases:
+158 passed, 11 failed, none skipped (exit 1; source unchanged). Remaining
+failures cover recreation fixtures, focus/teardown, accessible button setup,
+and managed-folder/transfer layout checks. The appearance model and Settings
+Back regressions passed; follow-up repairs remain in progress. All 55
+selected Sync cases have passing evidence on identical production code across
+Sync4 and Sync5. Sync Debug and Release APKs assembled and passed package,
+API, ZIP alignment, first-party and Kotlin-UI notice checks. Complete external
+runtime attribution, Main APKs and physical checks remain open. See
+[migration status](docs/kotlin-ui-migration.md). Earlier results below apply
+to their baseline sources. Linux is the only available desktop host; Windows
+native execution and macOS build/runtime remain unverified.
 
-This source-only handoff records the completed ordinary application checks
-and their limits. The next thread can resume from these Git branches without
-access to the previous PC. No build outputs, APKs, fonts, wrapper JARs, dependency
-caches, credentials, saved accounts, generated test data, logs or recordings are
-included. Required project source, locally modified library source, lockfiles,
-licenses and small regression-test source are retained.
+This is a source-only handoff. It preserves the needed source, lockfiles,
+licenses and regression tests. Build outputs, credentials, generated files,
+fonts and dependency caches stay outside Git.
 
 ## Obtain the matching sources
 
@@ -26,16 +31,15 @@ All three snapshots are branches of https://github.com/SmallThingz/centeral.
 Clone them into sibling directories with these exact names:
 
 ```sh
-git clone --single-branch --branch handoff-20261124-centeral https://github.com/SmallThingz/centeral.git centeral
+git clone --single-branch --branch android-kotlin-ui-20261127-main https://github.com/SmallThingz/centeral.git centeral
 git clone --single-branch --branch handoff-20261124-centeralssh https://github.com/SmallThingz/centeral.git centeralssh
-git clone --single-branch --branch handoff-20261124-centeralsync https://github.com/SmallThingz/centeral.git centeralsync
+git clone --single-branch --branch android-kotlin-ui-20261127-sync https://github.com/SmallThingz/centeral.git centeralsync
 ```
 
-`handoff-sources.json` pins the companion commits. The main checkout's HEAD is
-its source revision. These branches began as parentless snapshots; subsequent
-source checkpoints retain that history without importing obsolete binaries.
-The original local main branches were preserved; their base revisions are
-recorded in the manifest.
+`handoff-sources.json` pins each companion commit and tree. Check out those
+exact commits after cloning, even if the companion branches have advanced.
+The Main checkout's HEAD identifies its revision. The manifest preserves
+the original snapshot ancestry.
 
 Main Cargo uses sibling Sync and SSH paths. Main Android includes Sync's
 `android/feature` and test support. Keep the sibling layout even when building
@@ -71,10 +75,9 @@ regularly to these handoff branches; generated artifacts remain local.
 
 ### Prior ordinary-goal completion status
 
-The agreed ordinary application goal is complete. The current committed sources
-include the folder-setup guidance fix and GPL packaging changes. Later entries
-below retain the sequence of prior successes, failures and corrections; they
-are historical evidence, not instructions to repeat completed checks.
+The earlier ordinary application goal passed on its recorded baseline. That
+baseline includes the folder-setup guidance fix and GPL packaging changes.
+The following entries preserve the scope and outcomes of those checks.
 
 | Area | Completed checks |
 | --- | --- |

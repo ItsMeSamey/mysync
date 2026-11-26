@@ -1,16 +1,30 @@
 package com.smallthingz.centeral
 
+import android.app.Activity
 import android.app.Dialog
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.BaseInputConnection
+import android.widget.EditText
+import android.widget.TextView
 import androidx.activity.OnBackPressedDispatcherOwner
-import androidx.compose.ui.platform.ViewRootForTest
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.text.AnnotatedString
+import androidx.lifecycle.Lifecycle
+import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel
+import com.smallthingz.centeral.transfer.SharedFileActivity
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.text.view.ParagraphView
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
@@ -34,10 +48,13 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.shadows.ShadowWindowManagerGlobal
 import org.robolectric.util.ReflectionHelpers
 
-/** Actual host Compose semantics; JNI is shadowed and no device input is sent. */
+/** Exercises the native activity and sheet windows, with JNI shadowed and fixture-only input. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w320dp-h480dp-mdpi", shadows = [RecoveryDialogBootstrapTest.NoNativeLibrary::class])
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -45,209 +62,100 @@ import org.robolectric.util.ReflectionHelpers
 class RecoveryDialogBootstrapTest {
     @Test
     fun unsentRestoreDraftKeepsDraftControlsDuringBootstrap() = withActivity { controller, owner ->
-        val initialSecure = controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE
-        // Settle and reopen normally before checking the other dismissal path.
+        val activity = controller.get()
+        val initialSecure = secureFlag(activity.window.attributes.flags)
+        val drafts = onboardingDrafts(activity)
         for (useBack in listOf(false, true)) {
-            awaitFrame(controller, "idle signed-out Restore opener") {
-                owner.snapshot().operation == null &&
-                    button(activityNodes(controller), "Restore with recovery key")?.let {
-                        !it.config.contains(SemanticsProperties.Disabled)
-                    } == true
-            }
-            val opener = requireNotNull(button(activityNodes(controller), "Restore with recovery key"))
-            assertFalse(opener.config.contains(SemanticsProperties.Disabled))
-            assertTrue(requireNotNull(opener.config[SemanticsActions.OnClick].action).invoke())
-            awaitFrame(controller, "actual Restore dialog") { recoveryDialog() != null }
-            val draft = onboardingDrafts(controller.get())
-            val initialDraft = if (useBack) "3".repeat(64) else "1".repeat(64)
-            val editedDraft = if (useBack) "4".repeat(64) else "2".repeat(64)
-            val initialField = requireNotNull(recoveryDialog()).field
-            assertTrue(requireNotNull(initialField.config[SemanticsActions.SetText].action)
-                .invoke(AnnotatedString(initialDraft)))
-            awaitFrame(controller, "synthetic unsent draft") { draft.recoveryKey == initialDraft }
-            val identity = owner.snapshot().identity
-            val generation = owner.snapshot().accountGeneration
-            val gate = BootstrapGate()
-            NoNativeLibrary.gate.set(gate)
-            try {
-                assertTrue(owner.reconcile())
-                // Bind assertions to delivered Bootstrap composition, not stale idle controls.
-                awaitFrame(controller, "delivered Bootstrap with retained Restore dialog") {
-                    gate.entered.count == 0L && owner.snapshot().operation == AccountOperation.Bootstrap &&
-                        activityNodes(controller).any { hasText(it, "Checking account…") } &&
-                        recoveryDialog()?.nodes?.any {
-                            (hasText(it, "Restore") || hasText(it, "Restoring…")) &&
-                                it.config.contains(SemanticsActions.OnClick) &&
-                                it.config.contains(SemanticsProperties.Disabled)
-                        } == true
+            val shown = openSheet(controller, owner, "Restore with recovery key", "Restore account")
+            val initial = if (useBack) "3".repeat(64) else "1".repeat(64)
+            val edited = if (useBack) "4".repeat(64) else "2".repeat(64)
+            edit(shown.field(), initial)
+            awaitFrame(controller, "unsent restore draft") { drafts.recoveryKey == initial }
+
+            duringBootstrap(controller, owner, shown, "Restore") {
+                assertEquals(initial, drafts.recoveryKey)
+                assertFalse(shown.hasLabel("Restoring…"))
+                assertFalse("Bootstrap must block Restore", shown.button("Restore").isEnabled)
+                assertTrue("Bootstrap does not own the draft", shown.field().isEnabled)
+                assertTrue("Cancel and Back must admit the same draft", shown.button("Cancel").isEnabled)
+                assertMaskedAndSecure(activity, shown)
+                edit(shown.field(), edited)
+                awaitFrame(controller, "edited draft during Bootstrap") { drafts.recoveryKey == edited }
+                dismiss(shown, useBack)
+                awaitFrame(controller, "dismissed restore draft while Bootstrap continues") {
+                    !shown.dialog.isShowing && sheet("Restore account") == null && !drafts.restoreOpen &&
+                        secureFlag(activity.window.attributes.flags) == initialSecure
                 }
-                assertEquals(identity, owner.snapshot().identity)
-                assertEquals(generation, owner.snapshot().accountGeneration)
-                assertEquals(initialDraft, draft.recoveryKey)
-                val shown = requireNotNull(recoveryDialog())
-                assertFalse("An unsent draft must not report an actual Restore",
-                    shown.nodes.any { hasText(it, "Restoring…") })
-                val submit = requireNotNull(button(shown.nodes, "Restore"))
-                val cancel = requireNotNull(button(shown.nodes, "Cancel"))
-                assertTrue("Bootstrap must still block Restore submission",
-                    submit.config.contains(SemanticsProperties.Disabled))
-                assertFalse("Bootstrap does not own the draft",
-                    shown.field.config.contains(SemanticsProperties.Disabled))
-                assertFalse("Cancel must agree with the existing Back admission",
-                    cancel.config.contains(SemanticsProperties.Disabled))
-                assertTrue(shown.field.config.contains(SemanticsProperties.Password))
-                assertTrue(controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                assertTrue(requireNotNull(shown.field.config[SemanticsActions.SetText].action)
-                    .invoke(AnnotatedString(editedDraft)))
-                awaitFrame(controller, "edited draft during Bootstrap") { draft.recoveryKey == editedDraft }
-                if (useBack) {
-                    (shown.dialog as OnBackPressedDispatcherOwner).onBackPressedDispatcher.onBackPressed()
-                } else {
-                    assertTrue(requireNotNull(cancel.config[SemanticsActions.OnClick].action).invoke())
-                }
-                awaitFrame(controller, "dismissed draft while Bootstrap continues") {
-                    !shown.dialog.isShowing && !draft.restoreOpen &&
-                        controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == initialSecure
-                }
-                assertEquals("", draft.recoveryKey)
+                assertEquals("", drafts.recoveryKey)
                 assertEquals(AccountOperation.Bootstrap, owner.snapshot().operation)
                 assertEquals(0, NoNativeLibrary.restoreCalls.get())
-                assertEquals(initialSecure,
-                    controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
-            } finally {
-                gate.release.countDown()
-                NoNativeLibrary.gate.compareAndSet(gate, null)
-            }
-            awaitFrame(controller, "Bootstrap completion before normal dialog reopening") {
-                owner.snapshot().operation == null && recoveryDialog() == null
+                assertEquals(initialSecure, secureFlag(activity.window.attributes.flags))
             }
         }
     }
 
     @Test
-    fun restoreDraftTabAndShiftTabMoveFocusWithoutEditing() = withKeyboardActivity { controller, owner ->
-        val initialSecure = controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE
-        awaitFrame(controller, "idle signed-out Restore opener for key navigation") {
-            owner.snapshot().operation == null &&
-                button(activityNodes(controller), "Restore with recovery key")?.let {
-                    !it.config.contains(SemanticsProperties.Disabled)
-                } == true
-        }
-        assertTrue(requireNotNull(requireNotNull(button(activityNodes(controller), "Restore with recovery key"))
-            .config[SemanticsActions.OnClick].action).invoke())
-        awaitFrame(controller, "actual Restore dialog for key navigation") { recoveryDialog() != null }
-        val drafts = onboardingDrafts(controller.get())
-        val syntheticDraft = "1".repeat(64)
+    fun restoreDraftTabAndShiftTabMoveFocusWithoutEditing() = withActivity(keyboard = true) { controller, owner ->
+        val activity = controller.get()
+        val initialSecure = secureFlag(activity.window.attributes.flags)
+        val shown = openSheet(controller, owner, "Restore with recovery key", "Restore account")
+        val drafts = onboardingDrafts(activity)
+        val synthetic = "1".repeat(64)
         val identity = owner.snapshot().identity
         val generation = owner.snapshot().accountGeneration
-        val initialField = requireNotNull(recoveryDialog()).field
-        assertTrue(requireNotNull(initialField.config[SemanticsActions.SetText].action)
-            .invoke(AnnotatedString(syntheticDraft)))
-        awaitFrame(controller, "synthetic Restore draft and keyboard-mode windows before key navigation") {
-            val activityDecor = controller.get().window.decorView
-            val dialogDecor = recoveryDialog()?.dialog?.window?.decorView ?: return@awaitFrame false
-            val activityRoots = roots(activityDecor)
-            val dialogRoots = roots(dialogDecor)
-            drafts.recoveryKey == syntheticDraft &&
-                !activityDecor.isInTouchMode && !dialogDecor.isInTouchMode &&
-                activityRoots.isNotEmpty() && dialogRoots.isNotEmpty() &&
-                (activityRoots + dialogRoots).all { (it as? View)?.isInTouchMode == false }
+        val field = shown.field()
+        edit(field, synthetic)
+        awaitFrame(controller, "restore draft and keyboard-mode activity and dialog windows") {
+            drafts.recoveryKey == synthetic && !activity.window.decorView.isInTouchMode &&
+                !shown.decor.isInTouchMode && !field.isInTouchMode &&
+                shown.actions().all { !it.isInTouchMode }
         }
-        fun focused(node: SemanticsNode): Boolean =
-            node.config.contains(SemanticsProperties.Focused) && node.config[SemanticsProperties.Focused]
-        fun focusedActions(shown: RecoveryDialogView) = listOfNotNull(
-            button(shown.nodes, "Cancel"), button(shown.nodes, "Restore"),
-        ).filter(::focused)
-        fun assertDraftOwnership() {
-            assertEquals(syntheticDraft, drafts.recoveryKey)
+
+        fun assertOwnership() {
+            assertTrue(shown.dialog.isShowing)
+            assertEquals(synthetic, field.text.toString())
+            assertEquals(synthetic, drafts.recoveryKey)
             assertEquals(identity, owner.snapshot().identity)
             assertEquals(generation, owner.snapshot().accountGeneration)
             assertNull(owner.snapshot().operation)
             assertEquals(0, NoNativeLibrary.restoreCalls.get())
             assertEquals(0, NoNativeLibrary.joinCalls.get())
-            assertTrue(requireNotNull(recoveryDialog()).field.config.contains(SemanticsProperties.Password))
-            assertTrue(controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertMaskedAndSecure(activity, shown)
         }
-        val dispatchReturns = mutableListOf<String>()
-        fun navigationDiagnostic(): String {
-            val shown = ShadowDialog.getShownDialogs().asSequence().filter { it.isShowing }.take(4)
-                .mapNotNull { dialog ->
-                    val decor = dialog.window?.decorView ?: return@mapNotNull null
-                    val all = nodes(decor)
-                    if (all.none { hasText(it, "Restore account") }) null else Triple(dialog, decor, all)
-                }.firstOrNull()
-                ?: return "dispatchReturns=$dispatchReturns; matchingRestoreDialog=absent"
-            val (_, decor, all) = shown
-            fun viewState(view: View) = "focused=${view.isFocused},hasFocus=${view.hasFocus()}," +
-                "windowFocus=${view.hasWindowFocus()},touch=${view.isInTouchMode},attached=${view.isAttachedToWindow}"
-            val rootStates = roots(decor).take(4).map { root ->
-                (root as? View)?.let { "${it.javaClass.simpleName}:${viewState(it)}" } ?: "nonViewRoot"
-            }
-            val semanticStates = all.take(32).map { node ->
-                val config = node.config
-                "id=${node.id},children=${node.children.take(8).map { it.id }}," +
-                    "cancel=${hasText(node, "Cancel")},restore=${hasText(node, "Restore")}," +
-                    "editable=${config.contains(SemanticsProperties.EditableText)}," +
-                    "click=${config.contains(SemanticsActions.OnClick)}," +
-                    "hasFocused=${config.contains(SemanticsProperties.Focused)},focused=${focused(node)}," +
-                    "disabled=${config.contains(SemanticsProperties.Disabled)}," +
-                    "merge=${config.isMergingSemanticsOfDescendants}"
-            }
-            return "dispatchReturns=$dispatchReturns; decor=${viewState(decor)}; " +
-                "androidFocusClass=${decor.findFocus()?.javaClass?.simpleName ?: "none"}; " +
-                "roots=$rootStates; nodeCount=${all.size}; nodes=$semanticStates"
-        }
-        fun dispatchTab(shift: Boolean) {
-            val dialog = requireNotNull(recoveryDialog()).dialog
-            val downTime = android.os.SystemClock.uptimeMillis()
-            val modifiers = if (shift) android.view.KeyEvent.META_SHIFT_ON or
-                android.view.KeyEvent.META_SHIFT_LEFT_ON else 0
-            fun event(action: Int) = android.view.KeyEvent(
-                downTime, android.os.SystemClock.uptimeMillis(), action, android.view.KeyEvent.KEYCODE_TAB,
-                0, modifiers, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
-                android.view.InputDevice.SOURCE_KEYBOARD,
-            )
-            try {
-                val handled = dialog.dispatchKeyEvent(event(android.view.KeyEvent.ACTION_DOWN))
-                dispatchReturns += "down:shift=$shift,handled=$handled"
-            } finally {
-                val handled = dialog.dispatchKeyEvent(event(android.view.KeyEvent.ACTION_UP))
-                dispatchReturns += "up:shift=$shift,handled=$handled"
-            }
-        }
-        val field = requireNotNull(recoveryDialog()).field
-        assertTrue(requireNotNull(field.config[SemanticsActions.RequestFocus].action).invoke())
-        awaitFrame(controller, "actual Restore field focus before Tab") {
-            recoveryDialog()?.field?.let(::focused) == true
-        }
-        assertDraftOwnership()
 
-        dispatchTab(shift = false)
-        assertDraftOwnership()
-        awaitFrame(controller, "Tab moves from Restore field to an own-dialog action", diagnostics = ::navigationDiagnostic) {
-            recoveryDialog()?.let { shown ->
-                !focused(shown.field) && focusedActions(shown).size == 1
-            } == true
+        val decor = shown.decor
+        awaitFrame(controller, "attached Restore dialog input window") {
+            shown.dialog.isShowing && decor.isAttachedToWindow && decor.isLaidOut && decor.windowToken != null
         }
-        val action = focusedActions(requireNotNull(recoveryDialog())).single()
-        assertFalse(action.config.contains(SemanticsProperties.Disabled))
-        assertDraftOwnership()
-
-        dispatchTab(shift = true)
-        assertDraftOwnership()
-        awaitFrame(controller, "Shift+Tab returns from the action to the Restore field", diagnostics = ::navigationDiagnostic) {
-            recoveryDialog()?.let { shown ->
-                focused(shown.field) && focusedActions(shown).isEmpty()
-            } == true
+        // Robolectric's Dialog.show() attaches the window without granting WindowManager focus.
+        if (!decor.hasWindowFocus()) {
+            val root = requireNotNull(decor.parent)
+            check(root.javaClass.name == "android.view.ViewRootImpl")
+            Shadow.extract<ShadowViewRootImpl>(root).callWindowFocusChanged(true)
         }
-        assertDraftOwnership()
-        val shown = requireNotNull(recoveryDialog())
-        assertTrue(requireNotNull(requireNotNull(button(shown.nodes, "Cancel"))
-            .config[SemanticsActions.OnClick].action).invoke())
-        awaitFrame(controller, "Restore key-navigation draft cancelled normally") {
-            !shown.dialog.isShowing && recoveryDialog() == null && !drafts.restoreOpen &&
-                drafts.recoveryKey.isEmpty() &&
-                controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == initialSecure
+        awaitFrame(controller, "Restore dialog owns keyboard input") {
+            decor.hasWindowFocus() && field.hasWindowFocus() && !field.isInTouchMode
+        }
+        assertTrue(field.requestFocus())
+        awaitFrame(controller, "focused Restore editor") { field.isFocused }
+        assertOwnership()
+        dispatchTab(shown, shift = false)
+        assertOwnership()
+        awaitFrame(controller, "Tab moves to a recovery-sheet action") {
+            !field.isFocused && shown.actions().count { it.isFocused } == 1
+        }
+        assertTrue(shown.actions().single { it.isFocused }.isEnabled)
+        assertOwnership()
+        dispatchTab(shown, shift = true)
+        assertOwnership()
+        awaitFrame(controller, "Shift+Tab returns from the action to the editor") {
+            field.isFocused && shown.actions().none { it.isFocused }
+        }
+        assertOwnership()
+        dismiss(shown, useBack = false)
+        awaitFrame(controller, "key-navigation draft cancelled normally") {
+            !shown.dialog.isShowing && sheet("Restore account") == null && !drafts.restoreOpen &&
+                drafts.recoveryKey.isEmpty() && secureFlag(activity.window.attributes.flags) == initialSecure
         }
         assertEquals(0, NoNativeLibrary.restoreCalls.get())
         assertEquals(0, NoNativeLibrary.joinCalls.get())
@@ -255,284 +163,211 @@ class RecoveryDialogBootstrapTest {
 
     @Test
     fun unsentJoinDraftKeepsDraftControlsDuringBootstrap() = withActivity { controller, owner ->
-        // The scanner itself is not launched: the third case starts from a retained scanned draft.
+        val activity = controller.get()
+        val drafts = onboardingDrafts(activity)
         for ((scanned, useBack) in listOf(false to false, false to true, true to false)) {
-            awaitFrame(controller, "idle signed-out Join opener", diagnostics = {
-                val state = owner.snapshot()
-                val activity = controller.get()
-                val decor = activity.window.decorView
-                val all = activityNodes(controller)
-                val labelled = all.filter { hasText(it, "Connect to a device") }
-                val clickable = labelled.filter { it.config.contains(SemanticsActions.OnClick) }
-                val authenticated = state.identity?.let {
-                    ReflectionHelpers.getField<Boolean>(it, "authenticated")
-                }
-                "Join opener fixture (scanned=$scanned, useBack=$useBack): operation=${state.operation}, authenticated=$authenticated, " +
-                    "generation=${state.accountGeneration}, lifecycle=${activity.lifecycle.currentState}, " +
-                    "windowFocus=${decor.hasWindowFocus()}, attached=${decor.isAttachedToWindow}, " +
-                    "roots=${roots(decor).size}, nodes=${all.size}, labelled=${labelled.size}, " +
-                    "clickable=${clickable.size}, enabled=${clickable.count { !it.config.contains(SemanticsProperties.Disabled) }}, " +
-                    "checkingLabels=${all.count { hasText(it, "Checking account…") }}, " +
-                    "createLabels=${all.count { hasText(it, "Create account") }}, " +
-                    "restoreLabels=${all.count { hasText(it, "Restore with recovery key") }}; " +
-                    runCatching { renderDiagnostic(decor, all) }.getOrElse {
-                        "renderDiagnosticError=${it.javaClass.simpleName}"
-                    }
-            }) {
-                owner.snapshot().operation == null &&
-                    button(activityNodes(controller), "Connect to a device")?.let {
-                        !it.config.contains(SemanticsProperties.Disabled)
-                    } == true
-            }
-            val opener = requireNotNull(button(activityNodes(controller), "Connect to a device"))
-            assertTrue(requireNotNull(opener.config[SemanticsActions.OnClick].action).invoke())
-            awaitFrame(controller, "actual Connect device dialog") { joinDialog() != null }
-            val drafts = onboardingDrafts(controller.get())
-            val initialDraft = "fixture unsent pairing draft"
+            val shown = openSheet(controller, owner, "Connect to a device", "Connect device")
+            val initial = "fixture unsent pairing draft"
             if (scanned) {
-                drafts.editInvite(initialDraft, fromScanner = true)
-                awaitFrame(controller, "retained scanned draft") {
-                    joinDialog()?.nodes?.any { hasText(it, "Pairing details ready") } == true
+                // Robolectric records the intent. Deliver its result to the real activity registration.
+                click(shown.button("Scan QR code"))
+                val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+                assertEquals(QrScannerActivity::class.java.name, request.intent.component?.className)
+                assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK,
+                    Intent().putExtra(QrScannerActivity.EXTRA_RESULT, initial)))
+                awaitFrame(controller, "retained scanned details") {
+                    drafts.scanned && drafts.invite == initial && shown.hasLabel("Pairing details ready")
                 }
             } else {
-                val field = requireNotNull(joinDialog()).field()
-                assertTrue(requireNotNull(field.config[SemanticsActions.SetText].action)
-                    .invoke(AnnotatedString(initialDraft)))
-                awaitFrame(controller, "unsent pairing draft") { drafts.invite == initialDraft }
+                edit(shown.field(), initial)
+                awaitFrame(controller, "unsent pairing draft") { drafts.invite == initial }
             }
-            val identity = owner.snapshot().identity
-            val generation = owner.snapshot().accountGeneration
-            val gate = BootstrapGate()
-            NoNativeLibrary.gate.set(gate)
-            try {
-                assertTrue(owner.reconcile())
-                awaitFrame(controller, "delivered Bootstrap with retained Join dialog", diagnostics = {
-                    val state = owner.snapshot()
-                    val activityDecor = controller.get().window.decorView
-                    val activityAll = activityNodes(controller)
-                    val joinWindows = ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { dialog ->
-                        val decor = dialog.window?.decorView ?: return@mapNotNull null
-                        val all = nodes(decor)
-                        if (all.none { hasText(it, "Connect device") }) null else decor to all
-                    }
-                    val dialogStates = joinWindows.take(4).mapIndexed { index, (decor, all) ->
-                        val labelled = all.filter { hasText(it, "Checking…") }
-                        val clickable = labelled.filter { it.config.contains(SemanticsActions.OnClick) }
-                        val render = runCatching { renderDiagnostic(decor, all) }.getOrElse {
-                            "renderDiagnosticError=${it.javaClass.simpleName}"
-                        }
-                        "dialog$index[checkingLabels=${labelled.size}, checkingClickables=${clickable.size}, " +
-                            "disabledCheckingClickables=${clickable.count { it.config.contains(SemanticsProperties.Disabled) }}; $render]"
-                    }
-                    val activityRender = runCatching { renderDiagnostic(activityDecor, activityAll) }.getOrElse {
-                        "renderDiagnosticError=${it.javaClass.simpleName}"
-                    }
-                    "Join Bootstrap fixture (scanned=$scanned, useBack=$useBack): " +
-                        "gateEntered=${gate.entered.count}, gateRelease=${gate.release.count}, " +
-                        "operation=${state.operation}, generation=${state.accountGeneration}, " +
-                        "activityCheckingLabels=${activityAll.count { hasText(it, "Checking account…") }}, " +
-                        "liveJoinDialogs=${joinWindows.size}; activityRender[$activityRender]; dialogs=$dialogStates"
-                }) {
-                    gate.entered.count == 0L && owner.snapshot().operation == AccountOperation.Bootstrap &&
-                        activityNodes(controller).any { hasText(it, "Checking account…") } &&
-                        joinDialog()?.nodes?.let { button(it, "Checking…") }?.let {
-                            it.config.contains(SemanticsProperties.Disabled)
-                        } == true
-                }
-                assertEquals(identity, owner.snapshot().identity)
-                assertEquals(generation, owner.snapshot().accountGeneration)
-                assertEquals(initialDraft, drafts.invite)
-                var shown = requireNotNull(joinDialog())
-                assertFalse("An unsent draft must not report a submitted Join",
-                    shown.nodes.any { hasText(it, "Waiting for approval on an existing device") })
-                assertTrue("Bootstrap must still block Join submission",
-                    requireNotNull(button(shown.nodes, "Checking…")).config.contains(SemanticsProperties.Disabled))
-                assertTrue("Scanner launch must remain disabled during Bootstrap",
-                    requireNotNull(button(shown.nodes, if (scanned) "Scan another QR code" else "Scan QR code"))
-                        .config.contains(SemanticsProperties.Disabled))
-                assertFalse("Visible Cancel must agree with the existing Back admission",
-                    requireNotNull(button(shown.nodes, "Cancel")).config.contains(SemanticsProperties.Disabled))
+
+            duringBootstrap(controller, owner, shown, "Checking…") {
+                assertEquals(initial, drafts.invite)
+                assertFalse(shown.hasLabel("Waiting for approval on an existing device"))
+                assertFalse("Bootstrap must block Join", shown.button("Checking…").isEnabled)
+                val scan = shown.button(if (scanned) "Scan another QR code" else "Scan QR code")
+                assertFalse("Bootstrap must block scanner launch", scan.isEnabled)
+                assertTrue("Visible Cancel must agree with Back", shown.button("Cancel").isEnabled)
                 if (scanned) {
-                    val manual = requireNotNull(button(shown.nodes, "Enter a code instead"))
-                    assertFalse("Bootstrap does not own the draft mode",
-                        manual.config.contains(SemanticsProperties.Disabled))
-                    assertTrue(requireNotNull(manual.config[SemanticsActions.OnClick].action).invoke())
-                    awaitFrame(controller, "focused manual pairing entry during Bootstrap") {
-                        joinDialog()?.nodes?.any {
-                            it.config.contains(SemanticsProperties.EditableText) &&
-                                it.config.contains(SemanticsProperties.Focused) &&
-                                it.config[SemanticsProperties.Focused]
-                        } == true && drafts.invite.isEmpty() && !drafts.scanned
+                    val manual = shown.button("Enter a code instead")
+                    assertTrue("Bootstrap does not own draft mode", manual.isEnabled)
+                    click(manual)
+                    awaitFrame(controller, "focused manual pairing editor") {
+                        shown.field().isFocused && drafts.invite.isEmpty() && !drafts.scanned
                     }
-                    shown = requireNotNull(joinDialog())
                 }
-                val field = shown.field()
-                assertFalse("Bootstrap does not own the pairing draft",
-                    field.config.contains(SemanticsProperties.Disabled))
-                val editedDraft = "fixture edited pairing draft"
-                assertTrue(requireNotNull(field.config[SemanticsActions.SetText].action)
-                    .invoke(AnnotatedString(editedDraft)))
-                awaitFrame(controller, "edited pairing draft during Bootstrap") { drafts.invite == editedDraft }
-                shown = requireNotNull(joinDialog())
-                if (useBack) {
-                    (shown.dialog as OnBackPressedDispatcherOwner).onBackPressedDispatcher.onBackPressed()
-                } else {
-                    val cancel = requireNotNull(button(shown.nodes, "Cancel"))
-                    assertTrue(requireNotNull(cancel.config[SemanticsActions.OnClick].action).invoke())
-                }
+                assertTrue("Bootstrap does not own the pairing draft", shown.field().isEnabled)
+                val edited = "fixture edited pairing draft"
+                edit(shown.field(), edited)
+                awaitFrame(controller, "edited pairing draft during Bootstrap") { drafts.invite == edited }
+                dismiss(shown, useBack)
                 awaitFrame(controller, "dismissed Join draft while Bootstrap continues") {
-                    !shown.dialog.isShowing && joinDialog() == null && drafts.invite.isEmpty()
+                    !shown.dialog.isShowing && sheet("Connect device") == null && drafts.invite.isEmpty()
                 }
                 assertEquals(AccountOperation.Bootstrap, owner.snapshot().operation)
                 assertEquals(0, NoNativeLibrary.joinCalls.get())
                 assertEquals(0, NoNativeLibrary.restoreCalls.get())
-            } finally {
-                gate.release.countDown()
-                NoNativeLibrary.gate.compareAndSet(gate, null)
-            }
-            awaitFrame(controller, "Bootstrap completion before normal Join reopening") {
-                owner.snapshot().operation == null && joinDialog() == null
             }
         }
     }
 
-    private data class JoinDialogView(val dialog: Dialog, val nodes: List<SemanticsNode>) {
-        fun field(): SemanticsNode = nodes.single { it.config.contains(SemanticsProperties.EditableText) }
+    private fun secureFlag(flags: Int) = flags and WindowManager.LayoutParams.FLAG_SECURE
+
+    private fun assertMaskedAndSecure(activity: MainActivity, shown: Sheet) {
+        assertTrue(shown.field().createAccessibilityNodeInfo()?.isPassword == true)
+        assertTrue(secureFlag(activity.window.attributes.flags) != 0)
+        assertTrue(secureFlag(requireNotNull(shown.dialog.window).attributes.flags) != 0)
     }
 
-    private fun joinDialog(): JoinDialogView? = ShadowDialog.getShownDialogs()
-        .filter { it.isShowing }.mapNotNull { dialog ->
-            val nodes = dialog.window?.decorView?.let(::nodes).orEmpty()
-            if (nodes.none { hasText(it, "Connect device") }) null else JoinDialogView(dialog, nodes)
-        }.singleOrNull()
-
-    private data class RecoveryDialogView(val dialog: Dialog, val nodes: List<SemanticsNode>, val field: SemanticsNode)
-
-    private fun recoveryDialog(): RecoveryDialogView? = ShadowDialog.getShownDialogs()
-        .filter { it.isShowing }.mapNotNull { dialog ->
-            val nodes = dialog.window?.decorView?.let(::nodes).orEmpty()
-            if (nodes.none { hasText(it, "Restore account") }) return@mapNotNull null
-            val field = nodes.singleOrNull {
-                it.config.contains(SemanticsProperties.EditableText) &&
-                    it.config.contains(SemanticsProperties.Password)
-            } ?: return@mapNotNull null
-            RecoveryDialogView(dialog, nodes, field)
-        }.singleOrNull()
-
-    private fun activityNodes(controller: ActivityController<MainActivity>) = nodes(controller.get().window.decorView)
-
-    private fun hasText(node: SemanticsNode, text: String): Boolean =
-        node.config.contains(SemanticsProperties.Text) && node.config[SemanticsProperties.Text].any { it.text == text }
-
-    // Keep disabled nodes: a failing baseline must reach assertions, not a lookup timeout.
-    private fun button(nodes: List<SemanticsNode>, text: String): SemanticsNode? =
-        nodes.singleOrNull { hasText(it, text) && it.config.contains(SemanticsActions.OnClick) }
-
-    private fun roots(view: View): List<ViewRootForTest> = buildList {
-        fun visit(current: View) {
-            if (current is ViewRootForTest) add(current)
-            if (current is ViewGroup) repeat(current.childCount) { visit(current.getChildAt(it)) }
-        }
-        visit(view)
-    }
-
-    private fun nodes(view: View): List<SemanticsNode> = buildList {
-        fun visit(node: SemanticsNode) {
-            add(node)
-            node.children.forEach(::visit)
-        }
-        roots(view).forEach { visit(it.semanticsOwner.rootSemanticsNode) }
-    }
-
-    private fun renderDiagnostic(decor: View, all: List<SemanticsNode>): String {
-        val contexts = roots(decor).take(4).map { root ->
-            var current = root as? View
-            var context: Any? = null
-            var hops = 0
-            while (current != null && hops < 16) {
-                context = current.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                if (context != null || current === decor) break
-                current = current.parent as? View
-                hops++
+    private fun duringBootstrap(
+        controller: ActivityController<MainActivity>,
+        owner: AccountOperationOwner<Identity>,
+        shown: Sheet,
+        submitLabel: String,
+        assertions: () -> Unit,
+    ) {
+        val identity = owner.snapshot().identity
+        val generation = owner.snapshot().accountGeneration
+        val gate = BootstrapGate()
+        NoNativeLibrary.gate.set(gate)
+        try {
+            assertTrue(owner.reconcile())
+            awaitFrame(controller, "delivered Bootstrap with retained ${shown.title} sheet") {
+                gate.entered.count == 0L && owner.snapshot().operation == AccountOperation.Bootstrap &&
+                    hasLabel(controller.get().window.decorView, "Checking account…") &&
+                    sheet(shown.title)?.dialog === shown.dialog &&
+                    button(shown.decor, submitLabel)?.isEnabled == false
             }
-            when (val existing = context) {
-                null -> "tag=absent,hops=$hops"
-                is androidx.compose.runtime.Recomposer ->
-                    "state=${existing.currentState.value},changes=${existing.changeCount},pending=${existing.hasPendingWork}"
-                else -> "tagType=${existing.javaClass.simpleName}"
-            }
+            assertEquals(identity, owner.snapshot().identity)
+            assertEquals(generation, owner.snapshot().accountGeneration)
+            assertions()
+        } finally {
+            gate.release.countDown()
+            NoNativeLibrary.gate.compareAndSet(gate, null)
         }
-        val semantics = all.take(8).map { node ->
-            val config = node.config
-            val role = if (config.contains(SemanticsProperties.Role)) config[SemanticsProperties.Role].toString() else "none"
-            "id=${node.id},role=$role,text=${config.contains(SemanticsProperties.Text)}," +
-                "progress=${config.contains(SemanticsProperties.ProgressBarRangeInfo)}," +
-                "click=${config.contains(SemanticsActions.OnClick)},disabled=${config.contains(SemanticsProperties.Disabled)}," +
-                "focused=${config.contains(SemanticsProperties.Focused) && config[SemanticsProperties.Focused]}"
+        awaitFrame(controller, "Bootstrap completion before normal reopening") {
+            owner.snapshot().operation == null && sheet(shown.title) == null
         }
-        return "rootContexts=$contexts; semanticsSample=$semantics"
+    }
+
+    private inner class Sheet(val title: String, val dialog: Dialog) {
+        val decor get() = requireNotNull(dialog.window).decorView
+        fun hasLabel(label: String) = this@RecoveryDialogBootstrapTest.hasLabel(decor, label)
+        fun button(label: String) = requireNotNull(this@RecoveryDialogBootstrapTest.button(decor, label)) { "Missing $label on $title" }
+        fun field() = views(decor).filterIsInstance<EditText>().single()
+        fun actions() = listOf(button("Restore"), button("Cancel"))
+    }
+
+    private fun openSheet(
+        controller: ActivityController<MainActivity>,
+        owner: AccountOperationOwner<Identity>,
+        opener: String,
+        title: String,
+    ): Sheet {
+        val decor = controller.get().window.decorView
+        awaitFrame(controller, "enabled $opener") {
+            owner.snapshot().operation == null && button(decor, opener)?.isEnabled == true
+        }
+        val action = requireNotNull(button(decor, opener))
+        assertTrue(action.isEnabled)
+        click(action)
+        awaitFrame(controller, "$title sheet") { sheet(title) != null }
+        return requireNotNull(sheet(title))
+    }
+
+    private fun sheet(title: String) = ShadowDialog.getShownDialogs()
+        .filter { it.isShowing && it.window?.decorView?.let { root -> hasLabel(root, title) } == true }
+        .singleOrNull()?.let { Sheet(title, it) }
+
+    private fun views(root: View): List<View> = buildList {
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE) return
+            add(view)
+            if (view is ViewGroup) repeat(view.childCount) { visit(view.getChildAt(it)) }
+        }
+        visit(root)
+    }
+
+    private fun hasLabel(root: View, label: String) = views(root).any {
+        when (it) {
+            is ParagraphView -> it.getText() == label
+            is TextView -> it.text.toString() == label
+            else -> false
+        }
+    }
+
+    // Find disabled controls too. Their admission is an assertion, not a lookup filter.
+    private fun button(root: View, label: String) = views(root).filterIsInstance<NativeMaterialButtonView>()
+        .singleOrNull { hasLabel(it, label) }
+
+    private fun click(button: NativeMaterialButtonView) {
+        button.requestRectangleOnScreen(Rect(0, 0, button.width, button.height), true)
+        awaitFrame(button.rootView, "enabled accessible button") {
+            button.createAccessibilityNodeInfo()?.let { node ->
+                node.isEnabled && node.isClickable && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            } == true
+        }
+        assertTrue(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+    }
+
+    private fun edit(field: EditText, value: String) {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+    }
+
+    private fun dismiss(shown: Sheet, useBack: Boolean) {
+        if (useBack) (shown.dialog as OnBackPressedDispatcherOwner).onBackPressedDispatcher.onBackPressed()
+        else click(shown.button("Cancel"))
+    }
+
+    private fun dispatchTab(shown: Sheet, shift: Boolean) {
+        // The window input path includes Android's default focus traversal after child dispatch.
+        val input = BaseInputConnection(shown.decor, false)
+        val down = SystemClock.uptimeMillis()
+        val modifiers = if (shift) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        fun event(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_TAB,
+            0, modifiers, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        try {
+            input.sendKeyEvent(event(KeyEvent.ACTION_DOWN))
+        } finally {
+            input.sendKeyEvent(event(KeyEvent.ACTION_UP))
+        }
     }
 
     private fun awaitFrame(
         controller: ActivityController<MainActivity>,
         description: String,
-        diagnostics: () -> String = { "" },
         ready: () -> Boolean,
-    ) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+    ) = awaitFrame(controller.get().window.decorView, description, ready = ready)
+
+    private fun awaitFrame(root: View, description: String, timeoutSeconds: Long = 10, ready: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         do {
             shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-            val views = listOf(controller.get().window.decorView) +
+            val windows = listOf(root) +
                 ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView }
-            views.forEach { view ->
+            for (view in windows.distinct().filter { it.isAttachedToWindow }) {
                 view.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY))
                 view.layout(0, 0, 320, 480)
-                roots(view).forEach { it.measureAndLayoutForTest() }
+                view.viewTreeObserver.dispatchOnPreDraw()
             }
             if (ready()) return
             Thread.sleep(2)
         } while (System.nanoTime() < deadline)
-        val detail = runCatching(diagnostics).getOrElse { "Fixture diagnostic failed: ${it.javaClass.simpleName}" }
-        fail("Timed out waiting for $description; no dialog semantics result established" +
-            if (detail.isEmpty()) "" else "; $detail")
-    }
-
-    private fun captureFixtureRecomposers(decor: View): List<androidx.compose.runtime.Recomposer> {
-        val composeRoots = roots(decor)
-        check(composeRoots.isNotEmpty()) { "Fixture Compose roots unavailable before Activity close" }
-        return composeRoots.map { root ->
-            var current = root as? View
-            var context: Any? = null
-            var hops = 0
-            while (current != null && hops < 16) {
-                context = current.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                if (context != null || current === decor) break
-                current = current.parent as? View
-                hops++
-            }
-            check(context is androidx.compose.runtime.Recomposer) {
-                "Fixture-owned recomposer unavailable before Activity close (hops=$hops)"
-            }
-            context
-        }.distinct()
-    }
-
-    private fun awaitFixtureCompositionShutdown(
-        recomposers: List<androidx.compose.runtime.Recomposer>,
-        deadline: Long,
-    ) {
-        if (recomposers.isEmpty()) return // Capture failure is retained by the cleanup aggregator.
-        check(System.nanoTime() < deadline) { "Cleanup deadline elapsed before Compose shutdown" }
-        do {
-            // Run normal queued cancellation/frame callbacks even if shutdown was synchronous.
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
-            if (recomposers.all {
-                    it.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown
-                }) return
-            Thread.sleep(2)
-        } while (System.nanoTime() < deadline)
-        fail("Fixture-owned recomposers did not shut down: ${recomposers.map { it.currentState.value }}")
+        val dialogs = ShadowDialog.getShownDialogs().filter { it.isShowing }
+        val focus = dialogs.map { dialog ->
+            val decor = dialog.window?.decorView
+            val current = decor?.findFocus()
+            val next = current?.focusSearch(View.FOCUS_FORWARD)
+            "windowFocus=${decor?.hasWindowFocus()}, current=${current?.javaClass?.simpleName}, " +
+                "next=${next?.javaClass?.simpleName}, nextEnabled=${next?.isEnabled}, nextFocusable=${next?.isFocusable}"
+        }
+        fail("Timed out waiting for $description (showing dialogs=${dialogs.size}, dialog focus=$focus)")
     }
 
     private fun installFixtureRustBridge(): AutoCloseable {
@@ -555,131 +390,209 @@ class RecoveryDialogBootstrapTest {
         }
     }
 
-    private fun withKeyboardActivity(block: (ActivityController<MainActivity>, AccountOperationOwner<Any>) -> Unit) {
-        val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
-        val previousTouchMode = org.robolectric.shadows.ShadowWindowManagerGlobal.getInTouchMode()
-        var primaryFailure: Throwable? = null
+    private fun withActivity(
+        keyboard: Boolean = false,
+        block: (ActivityController<MainActivity>, AccountOperationOwner<Identity>) -> Unit,
+    ) {
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        val previousTouchMode = if (keyboard) ShadowWindowManagerGlobal.getInTouchMode() else null
+        var primary: Throwable? = null
         try {
-            // Direct Dialog key dispatch bypasses Android's upstream input-mode transition.
-            // Establish keyboard mode before the fixture creates any window or Compose root.
-            instrumentation.setInTouchMode(false)
-            check(!org.robolectric.shadows.ShadowWindowManagerGlobal.getInTouchMode()) {
-                "Keyboard fixture touch-mode admission failed"
+            // In auto-vsync mode a reposted color frame can keep a single idleFor call dispatching.
+            // Schedule the next frame in virtual time so awaitFrame regains control on every tick.
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            if (keyboard) {
+                androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+                check(!ShadowWindowManagerGlobal.getInTouchMode()) { "Keyboard fixture touch-mode admission failed" }
             }
-            withActivity(block)
+            runFixture(block)
         } catch (failure: Throwable) {
-            primaryFailure = failure
+            primary = failure
             throw failure
         } finally {
-            try {
-                instrumentation.setInTouchMode(previousTouchMode)
-                check(org.robolectric.shadows.ShadowWindowManagerGlobal.getInTouchMode() == previousTouchMode) {
+            var cleanupFailure: Throwable? = null
+            fun restore(action: () -> Unit) {
+                try {
+                    action()
+                } catch (failure: Throwable) {
+                    val first = cleanupFailure
+                    if (first == null) cleanupFailure = failure else first.addSuppressed(failure)
+                }
+            }
+            if (previousTouchMode != null) restore {
+                androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(previousTouchMode)
+                check(ShadowWindowManagerGlobal.getInTouchMode() == previousTouchMode) {
                     "Keyboard fixture touch-mode restoration failed"
                 }
-            } catch (cleanupFailure: Throwable) {
-                val primary = primaryFailure
-                if (primary == null) throw cleanupFailure else primary.addSuppressed(cleanupFailure)
+            }
+            // runFixture has dismantled the windows and stopped their producers. Consume ready
+            // callbacks while the next vsync is still gated, even when a test assertion failed.
+            restore { drainMainRootFixtureCallbacks() }
+            restore { ShadowChoreographer.setFrameDelay(previousDelay) }
+            restore { ShadowChoreographer.setPaused(previousPause) }
+            cleanupFailure?.let { failure ->
+                val original = primary
+                if (original == null) throw failure else original.addSuppressed(failure)
             }
         }
     }
 
-    private fun withActivity(block: (ActivityController<MainActivity>, AccountOperationOwner<Any>) -> Unit) {
-        resetProcessAccountOwner()
-        clearPendingProviderReady()
-        NoNativeLibrary.gate.set(null)
-        NoNativeLibrary.restoreCalls.set(0)
-        NoNativeLibrary.joinCalls.set(0)
-        val fixtureApplication = org.robolectric.RuntimeEnvironment.getApplication()
-        val controller = Robolectric.buildActivity(MainActivity::class.java)
-        var nativeBridgeFixture: AutoCloseable? = null
-        var primaryFailure: Throwable? = null
+    private fun runFixture(block: (ActivityController<MainActivity>, AccountOperationOwner<Identity>) -> Unit) {
+        val application = org.robolectric.RuntimeEnvironment.getApplication() as CenteralApplication
+        val owners = MainRootFixtureOwners(application)
+        var account: AccountOperationOwner<Identity>? = null
+        var recovery: ManagedRemovalRecoveryModel? = null
+        var controller: ActivityController<MainActivity>? = null
+        var created = false
+        var bridge: AutoCloseable? = null
+        var primary: Throwable? = null
         try {
-            nativeBridgeFixture = installFixtureRustBridge()
-            controller.setup().visible()
-            val owner = processAccountOwner()
-            awaitFrame(controller, "initial signed-out Bootstrap completion") {
-                owner.snapshot().operation == null && owner.snapshot().identity?.let {
-                    !ReflectionHelpers.getField<Boolean>(it, "authenticated")
-                } == true
+            account = synchronized(ProcessAccountOperations) {
+                check(ReflectionHelpers.getStaticField<Any?>(ProcessAccountOperations::class.java, "owner") == null &&
+                    ReflectionHelpers.getStaticField<String?>(ProcessAccountOperations::class.java, "filesPath") == null) {
+                    "A previous fixture still owns the process account"
+                }
+                ProcessAccountOperations.get(application)
             }
-            block(controller, owner)
+            recovery = synchronized(ManagedRemovalRecoveryModel.Companion) {
+                check(ReflectionHelpers.getStaticField<Any?>(ManagedRemovalRecoveryModel::class.java, "instance") == null &&
+                    ReflectionHelpers.getStaticField<Any?>(ManagedRemovalRecoveryModel::class.java, "application") == null)
+                application.managedRemovalRecovery
+            }
+            bridge = installFixtureRustBridge()
+            clearPendingProviderReady()
+            NoNativeLibrary.gate.set(null)
+            NoNativeLibrary.restoreCalls.set(0)
+            NoNativeLibrary.joinCalls.set(0)
+            owners.acquire()
+            val fixture = Robolectric.buildActivity(MainActivity::class.java)
+            controller = fixture
+            fixture.create()
+            created = true
+            fixture.start().postCreate(null).resume().visible().topActivityResumed(true)
+            val owner = checkNotNull(account)
+            awaitFrame(fixture, "initial signed-out Bootstrap completion") {
+                val state = owner.snapshot()
+                state.operation == null && state.identity?.authenticated == false
+            }
+            block(fixture, owner)
         } catch (failure: Throwable) {
-            primaryFailure = failure
+            primary = failure
             throw failure
         } finally {
-            NoNativeLibrary.gate.getAndSet(null)?.release?.countDown()
-            val compositionCleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            var fixtureRecomposers = emptyList<androidx.compose.runtime.Recomposer>()
+            if (bridge != null) NoNativeLibrary.gate.getAndSet(null)?.release?.countDown()
             var cleanupFailure: Throwable? = null
-            var recoveryOwnerJoined = false
-            for (cleanup in listOf<() -> Unit>(
-                { fixtureRecomposers = captureFixtureRecomposers(controller.get().window.decorView) },
-                { controller.close() },
-                { awaitFixtureCompositionShutdown(fixtureRecomposers, compositionCleanupDeadline) },
-                {
-                    check(cleanupFailure == null) { "Activity and Compose must close before recovery fixture cleanup" }
-                    resetFixtureRemovalRecovery(fixtureApplication)
-                    recoveryOwnerJoined = true
-                },
-                {
-                    check(recoveryOwnerJoined) { "Recovery worker must join before account owner reset" }
-                    resetProcessAccountOwner()
-                },
-                { clearPendingProviderReady() },
-                {
-                    nativeBridgeFixture?.let {
-                        check(cleanupFailure == null) { "Fixture RustBridge restoration owed: earlier cleanup failed" }
-                        it.close()
+            fun cleanup(action: () -> Unit): Boolean = try {
+                action()
+                true
+            } catch (failure: Throwable) {
+                val first = cleanupFailure
+                if (first == null) cleanupFailure = failure else first.addSuppressed(failure)
+                false
+            }
+
+            val windowClosed = cleanup { controller?.let { closeFixtureActivity(it, created) } }
+            if (windowClosed) {
+                val ownersClosed = cleanup { owners.close() }
+                val recoveryClosed = cleanup { recovery?.let { closeFixtureRecovery(application, it) } }
+                if (ownersClosed && recoveryClosed) {
+                    val accountClosed = cleanup { account?.let { closeFixtureAccount(application, it) } }
+                    if (accountClosed) bridge?.let { installed ->
+                        cleanup { clearPendingProviderReady() }
+                        cleanup { installed.close() }
                     }
-                },
-            )) {
-                try { cleanup() } catch (failure: Throwable) {
-                    val previous = cleanupFailure
-                    if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
                 }
             }
             cleanupFailure?.let { failure ->
-                val primary = primaryFailure
-                if (primary == null) throw failure else primary.addSuppressed(failure)
+                val original = primary
+                if (original == null) throw failure else original.addSuppressed(failure)
             }
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun processAccountOwner(): AccountOperationOwner<Any> = requireNotNull(
-        ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(
-            Class.forName("com.smallthingz.centeral.ProcessAccountOperations"), "owner")) as AccountOperationOwner<Any>
-
-    private fun resetProcessAccountOwner() {
-        val singleton = Class.forName("com.smallthingz.centeral.ProcessAccountOperations")
-        ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(singleton, "owner")?.let {
-            it.close()
-            val worker = ReflectionHelpers.getField<ExecutorService>(it, "worker")
-            assertTrue("Account worker must be joined", worker.awaitTermination(3, TimeUnit.SECONDS))
+    private fun closeFixtureActivity(controller: ActivityController<MainActivity>, created: Boolean) {
+        val activity = controller.get()
+        val decor = activity.window.peekDecorView()
+        val ui = ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui")
+        val host = ReflectionHelpers.getField<MainRootHost?>(activity, "host")
+        val content = decor?.findViewById<ViewGroup>(android.R.id.content)
+        if (host != null && host.view.parent != null) {
+            check(content != null && host.view.parent === content)
+            content.removeView(host.view)
         }
-        ReflectionHelpers.setStaticField(singleton, "owner", null)
-        ReflectionHelpers.setStaticField(singleton, "filesPath", null)
+        activity.finish()
+        controller.close()
+        if (created) {
+            check(activity.lifecycle.currentState == Lifecycle.State.DESTROYED) { "Fixture activity still active" }
+        } else {
+            // Robolectric cannot dispatch onDestroy when the first create() never returned.
+            // The two observed failures occurred while attaching the shared-file and folder owners.
+            check(host == null && ReflectionHelpers.getField<Any?>(activity, "folders") == null) {
+                "Unexpected partial activity setup still owns features"
+            }
+            ReflectionHelpers.getField<SharedFileActivity?>(activity, "shared")?.let {
+                it.finish()
+                it.destroy()
+            }
+            ui?.close()
+        }
+        if (decor?.isAttachedToWindow == true) {
+            check(activity.window.peekDecorView() === decor)
+            activity.windowManager.removeViewImmediate(decor)
+        }
+        check(decor?.isAttachedToWindow != true)
+        ui?.let {
+            val job = it.scope.coroutineContext.job
+            check(job.isCancelled && ReflectionHelpers.getField<Collection<*>>(it, "dialogs").isEmpty()) {
+                "Fixture window still owns UI work or sheets"
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (!job.isCompleted && System.nanoTime() < deadline) {
+                drainMainRootFixtureCallbacks()
+                if (!job.isCompleted) Thread.sleep(2)
+            }
+            check(job.isCompleted) { "Fixture UI jobs must complete before process owners retire" }
+        }
     }
 
-    private fun resetFixtureRemovalRecovery(fixtureApplication: android.app.Application) {
-        val singleton = com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel::class.java
-        val model = ReflectionHelpers.getStaticField<com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel?>(
-            singleton, "instance")
-        val application = ReflectionHelpers.getStaticField<CenteralApplication?>(singleton, "application")
-        if (model == null) {
-            check(application == null) { "Recovery Application exists without its owner" }
-            return
+    private fun closeFixtureAccount(application: CenteralApplication, owner: AccountOperationOwner<Identity>) {
+        val type = ProcessAccountOperations::class.java
+        fun checkOwner() {
+            check(ReflectionHelpers.getStaticField<Any?>(type, "owner") === owner &&
+                ReflectionHelpers.getStaticField<String?>(type, "filesPath") == application.filesDir.absolutePath)
         }
-        check(application === fixtureApplication) { "Recovery fixture Application ownership changed" }
-        check(model.state.value.active == null) { "Accepted removal recovery must finish before fixture cleanup" }
+        synchronized(ProcessAccountOperations) {
+            checkOwner()
+            owner.close()
+        }
+        for (name in listOf("worker", "preparationWorker")) {
+            val executor = ReflectionHelpers.getField<ExecutorService>(owner, name)
+            check(executor.awaitTermination(3, TimeUnit.SECONDS)) { "Fixture account $name must join" }
+        }
+        synchronized(ProcessAccountOperations) {
+            checkOwner()
+            ReflectionHelpers.setStaticField(type, "owner", null)
+            ReflectionHelpers.setStaticField(type, "filesPath", null)
+        }
+    }
+
+    private fun closeFixtureRecovery(application: CenteralApplication, model: ManagedRemovalRecoveryModel) {
+        val type = ManagedRemovalRecoveryModel::class.java
+        fun checkOwner() {
+            check(ReflectionHelpers.getStaticField<Any?>(type, "instance") === model &&
+                ReflectionHelpers.getStaticField<Any?>(type, "application") === application)
+            check(model.state.value.active == null) { "Accepted recovery must finish before fixture cleanup" }
+        }
+        synchronized(ManagedRemovalRecoveryModel.Companion) { checkOwner() }
         val scope = ReflectionHelpers.getField<CoroutineScope>(model, "scope")
         runBlocking { withTimeout(3_000) { scope.coroutineContext.job.cancelAndJoin() } }
-        check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") === model &&
-            ReflectionHelpers.getStaticField<Any?>(singleton, "application") === application) {
-            "Recovery singleton ownership changed before fixture reset"
+        synchronized(ManagedRemovalRecoveryModel.Companion) {
+            checkOwner()
+            ReflectionHelpers.setStaticField(type, "instance", null)
+            ReflectionHelpers.setStaticField(type, "application", null)
         }
-        ReflectionHelpers.setStaticField(singleton, "instance", null)
-        ReflectionHelpers.setStaticField(singleton, "application", null)
     }
 
     private fun clearPendingProviderReady() {

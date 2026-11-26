@@ -1,18 +1,7 @@
 package com.smallthingz.centeral.sharedfolders
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import com.smallthingz.centeral.nativeui.CenteralButtonTier
+import smallthingz.ui.text.NativeTypographyRole
 
 /** Display evidence from one checked native preview, never an approval or replacement policy. */
 internal data class SharedFolderPolicyAccountUi(
@@ -59,32 +48,27 @@ internal fun sharedPolicyEffectiveLabel(row: SharedFolderPolicyAccountUi): Strin
     if (row.effectiveRead) "Effective access: Read-only" else "Effective access: No access"
 
 /** Lives inside the existing review scroll; confirmation/cancellation remain in the fixed strip. */
-@Composable
-internal fun SharedFolderPolicyAudience(preview: SharedFolderPolicyPreviewUi) {
-    var details by remember(preview.previewId) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(when (preview.kind) {
-            SharedFolderPolicyPreviewKind.Current -> "Current folder access"
-            SharedFolderPolicyPreviewKind.BeforeStart -> "Access after Start"
-            SharedFolderPolicyPreviewKind.BeforeApply -> "Access after Apply"
-        }, style = MaterialTheme.typography.titleSmall)
-        if (!preview.current) Text("Access changed. Review it again before continuing.", color = MaterialTheme.colorScheme.error)
-        if (preview.accounts.isEmpty()) Text("No accounts were listed in this preview.")
-        preview.accounts.forEach { row ->
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(row.name?.takeIf { it.isNotBlank() } ?: "Account ${row.accountId.take(12)}", style = MaterialTheme.typography.titleSmall)
-                Text(sharedPolicyRequestedLabel(row))
-                Text(sharedPolicyEffectiveLabel(row))
-                if (row.requestedWrite) Text("Writing is unavailable for this folder.")
-                if (details) {
-                    Text("Account: ${row.accountId}", style = MaterialTheme.typography.bodySmall)
-                    row.sources.forEach { Text("Access source: $it", style = MaterialTheme.typography.bodySmall) }
-                }
-            }
+internal fun SharedFoldersWorkspaceView.SharedFolderPolicyAudience(preview: SharedFolderPolicyPreviewUi) {
+    val details = previewDetails == preview.previewId
+    label(when (preview.kind) {
+        SharedFolderPolicyPreviewKind.Current -> "Current folder access"
+        SharedFolderPolicyPreviewKind.BeforeStart -> "Access after Start"
+        SharedFolderPolicyPreviewKind.BeforeApply -> "Access after Apply"
+    }, NativeTypographyRole.TITLE_SMALL)
+    if (!preview.current) label("Access changed. Review it again before continuing.", error = true)
+    if (preview.accounts.isEmpty()) label("No accounts were listed in this preview.")
+    preview.accounts.forEach { row ->
+        label(row.name?.takeIf { it.isNotBlank() } ?: "Account ${row.accountId.take(12)}", NativeTypographyRole.TITLE_SMALL)
+        label(sharedPolicyRequestedLabel(row))
+        label(sharedPolicyEffectiveLabel(row))
+        if (row.requestedWrite) label("Writing is unavailable for this folder.")
+        if (details) {
+            label("Account: ${row.accountId}", NativeTypographyRole.BODY_SMALL)
+            row.sources.forEach { label("Access source: $it", NativeTypographyRole.BODY_SMALL) }
         }
-        if (!preview.remoteDeviceInventoryComplete)
-            Text("This preview does not list every remote device. Offline devices may connect later.")
-        Text("Group membership alone does not grant access beyond this folder's effective permissions.")
-        TextButton(onClick = { details = !details }) { Text(if (details) "Hide access details" else "Access details") }
     }
+    if (!preview.remoteDeviceInventoryComplete)
+        label("This preview does not list every remote device. Offline devices may connect later.")
+    label("Group membership alone does not grant access beyond this folder's effective permissions.")
+    button(if (details) "Hide access details" else "Access details", id = "shared:policy-preview-details", tier = CenteralButtonTier.TEXT, click = { previewDetails = if (details) null else preview.previewId; redraw() })
 }

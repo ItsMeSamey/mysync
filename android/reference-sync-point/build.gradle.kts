@@ -6,7 +6,7 @@ android {
     buildToolsVersion = "37.0.0"
     defaultConfig {
         applicationId = "org.example.centeral.syncpointreference.qa"
-        minSdk = 26
+        minSdk = 28
         targetSdk = 37
         versionCode = 1
         versionName = "0.1-fixture"

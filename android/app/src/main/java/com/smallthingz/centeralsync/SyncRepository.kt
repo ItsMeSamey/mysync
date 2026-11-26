@@ -1416,32 +1416,32 @@ class SyncRepository internal constructor(
         }
         if (activity != null) activeFolderSync.value = activity
         val observedCompletion = completion ?: ManagedCompletion()
-        activeNativeAccountGeneration = accountOperation().admission?.accountGeneration
-        if (!client.existingOnly && client.appId == CenteralClient.APP_ID) {
-            // WorkManager and other native repositories invalidate a prior foreground view.
-            // They do not borrow that retained backend or manufacture an idle worker owner.
-            retireOtherNativeBackends(this)
-            synchronized(this) {
-                nativeCompleted.remove(set.id)
-                nativeOwners[set.id]?.let { previous ->
-                    if (previous.identity == NativeAttachmentIdentity.of(set) &&
-                        previous.providerGeneration == client.providerGeneration &&
-                        previous.accountGeneration == activeNativeAccountGeneration) {
-                        val run = try { previous.execution?.begin() } catch (failure: Exception) {
+        try {
+            activeNativeAccountGeneration = accountOperation().admission?.accountGeneration
+            if (!client.existingOnly && client.appId == CenteralClient.APP_ID) {
+                // WorkManager and other native repositories invalidate a prior foreground view.
+                // They do not borrow that retained backend or manufacture an idle worker owner.
+                retireOtherNativeBackends(this)
+                synchronized(this) {
+                    nativeCompleted.remove(set.id)
+                    nativeOwners[set.id]?.let { previous ->
+                        if (previous.identity == NativeAttachmentIdentity.of(set) &&
+                            previous.providerGeneration == client.providerGeneration &&
+                            previous.accountGeneration == activeNativeAccountGeneration) {
+                            val run = try { previous.execution?.begin() } catch (failure: Exception) {
+                                try { previous.execution?.close() } catch (_: Exception) { }
+                                nativeOwners.remove(set.id)
+                                throw failure
+                            }
+                            nativePending += PendingNativeRun(set, previous, observedCompletion, run)
+                            client.nativeRun = run
+                        } else {
                             try { previous.execution?.close() } catch (_: Exception) { }
                             nativeOwners.remove(set.id)
-                            throw failure
                         }
-                        nativePending += PendingNativeRun(set, previous, observedCompletion, run)
-                        client.nativeRun = run
-                    } else {
-                        try { previous.execution?.close() } catch (_: Exception) { }
-                        nativeOwners.remove(set.id)
                     }
                 }
             }
-        }
-        try {
             syncAdmitted(set, observedCompletion) { progress ->
                 if (activity != null) updateFolderActivity(activity, progress)
                 onProgress?.invoke(progress)

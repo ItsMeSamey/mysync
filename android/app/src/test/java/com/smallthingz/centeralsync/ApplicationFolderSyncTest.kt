@@ -256,6 +256,83 @@ class ApplicationFolderSyncTest {
         assertEquals(nativeBefore, nativePrefs.all)
     }
 
+    @Test fun localFolderActivityClearsWhenSyncSetupThrows() = runBlocking {
+        val tree = retainTree("local-activity-setup")
+        val row = JSONObject().put("id", SPACE).put("name", "Local activity")
+            .put("tree_uri", tree.toString()).put("account_id", ACCOUNT)
+            .put("mode", "send_receive").put("enabled", true)
+        nativePrefs.edit().putString("sets", JSONArray().put(row).toString()).commit()
+        val resources = syncFixtureResources(app)
+        // Fixed in-process responses for an empty folder's warm-up sync.
+        val transport = object : SyncProviderTransport {
+            override val providerGeneration = OWNER_ONE
+            override fun request(requestJson: String, expectedAccount: String?): String {
+                val request = JSONObject(requestJson)
+                val operation = request.getString("operation")
+                val data: Any = when (operation) {
+                    "get_identity" -> JSONObject().put("public_key", ACCOUNT)
+                    "register_app" -> JSONObject.NULL
+                    "list_resources" -> resources
+                    "get_resource_access" -> {
+                        val resource = resources.objects().single {
+                            it.getJSONObject("key").getString("resource_id") == request.getString("resource_id")
+                        }
+                        JSONObject().put("key", resource.getJSONObject("key"))
+                            .put("public_key", resource.getString("public_key"))
+                            .put("can_read", true).put("can_write", true).put("grants", JSONArray())
+                    }
+                    "kv_get_snapshot_range" -> JSONObject().put("value", JSONObject.NULL)
+                        .put("content_hash", JSONObject.NULL).put("total_size", 0)
+                    "log_read" -> JSONArray()
+                    else -> error("Unexpected empty-folder fixture operation $operation")
+                }
+                return JSONObject().put("result", syncFixtureResult(operation)).put("data", data).toString()
+            }
+        }
+        var beforeBegin: () -> Unit = {}
+        val localContext = object : ContextWrapper(app), SyncFeatureHost {
+            override fun getApplicationContext(): Context = this
+            override val syncProviderTransport = transport
+            override val nativeFolderExecutions = object : NativeFolderExecutionFactory {
+                override fun open(binding: NativeFolderExecutionBinding) = object : NativeFolderExecution {
+                    override fun begin(): NativeFolderRun {
+                        beforeBegin()
+                        return object : NativeFolderRun {
+                            override fun request(requestJson: String) = transport.request(requestJson, ACCOUNT)
+                            override fun finish(completed: ManagedFolderRunCompletion?) = true
+                            override fun cancel() {}
+                        }
+                    }
+                    override fun close() {}
+                }
+            }
+        }
+        val repository = SyncRepository(localContext, nativeCompletedOwner = true)
+        try {
+            // Retain a backend through the normal entry point so the next begin is in setup.
+            repository.sync(repository.sets().single())
+            val selected = repository.sets().single()
+            assertNull(repository.folderActivity(listOf(selected), ACCOUNT, OWNER_ONE))
+            val setupFailure = IllegalStateException("Injected local setup failure")
+            var activityDuringSetup: SyncFolderActivity? = null
+            beforeBegin = {
+                activityDuringSetup = repository.folderActivity(listOf(selected), ACCOUNT, OWNER_ONE)
+                throw setupFailure
+            }
+
+            val failure = runCatching { repository.sync(selected) }.exceptionOrNull()
+
+            assertEquals(setupFailure.javaClass, failure?.javaClass)
+            assertEquals(setupFailure.message, failure?.message)
+            assertEquals(selected, activityDuringSetup?.set)
+            assertNull("Local running activity must clear after setup fails",
+                repository.folderActivity(listOf(selected), ACCOUNT, OWNER_ONE))
+        } finally {
+            repository.retireNativeCompletedViews(close = true)
+            nativePrefs.edit().clear().putString("sets", "[]").putString("native_sentinel", "keep").commit()
+        }
+    }
+
     @Test fun ordinaryNativeRunPublishesOnlyAfterOwnedCloseAndRetiresOnReplacementOrBackgroundWork() = runBlocking {
         endpoint.expectedAppId = CenteralClient.APP_ID
         val tree = retainTree("native-completed")

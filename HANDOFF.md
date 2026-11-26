@@ -407,8 +407,12 @@ remains the retained combined-source qualification.
   passed the committed-source, default-feature, release-profile and AMD64 PE32+
   checks. Regular and delay imports were inspected; the delay tables were empty
   and no import remained unclassified. This local build stayed within the
-  existing 8 GiB environment with no new OOM event. Sync's Windows release build
-  remains in progress.
+  existing 8 GiB environment with no new OOM event. Sync's normal Windows release
+  command subsequently exited 0 and passed the same source, profile, PE and
+  import checks. The complete runner exited 0; all 17 original subprocesses
+  completed successfully, and all three retained executable hashes and file
+  identities matched during the final review. These are build and static
+  artifact results, not Windows execution or distribution packages.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

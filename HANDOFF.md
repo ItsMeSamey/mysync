@@ -453,15 +453,37 @@ empty. Normal folder confirmation saved `Sync 6c02ee`, and returning from the
 launcher retained that same row. Normal Read contents review saved three
 read resources for that folder.
 The subsequent refresh and one explicit Sync now each reported “The original
-folder execution admission ended.” The first sync is not qualified; the saved
-row and failure are preserved for ordinary lifecycle diagnosis. The incoming
+folder execution admission ended.” That read-only setup attempt did not sync;
+the failure was preserved for ordinary setup diagnosis. The incoming
 launcher was restored; no synthetic app records were used.
+
+A subsequent normal review enabled Change or delete contents for that same
+empty folder, retaining Read contents and leaving Share with groups off.
+Refresh then recorded a successful local sync with No changes. An owned-app
+force-stop and explicit cold launch retained the same saved folder and again
+showed a successful local sync. This confirms the default Send and receive
+setup requires the folder's read and write grants. Sync commit `09873e0` adds
+a mode-specific setup message for this failure and documents the normal setup.
+Its three focused JVM tests passed with zero failures, errors or skips and an
+actual Gradle exit of zero; unrelated errors retain their prior messages.
+No cross-device synchronization or excluded networking feature is qualified
+by this local empty-folder check.
+
+Main's Files page also discovered that same account-owned sync space. Normal
+setup selected the separate empty `000CenteralCheck-Main17668818` fixture and
+recorded No changes. After an owned-app force-stop and cold launch, the account
+and saved folder remained, and Files again recorded No changes. The system
+notification prompt was declined, and the incoming launcher was restored.
+This covers Main's embedded folder setup and cold reopen on fresh app state.
 
 Full production readiness remains incomplete. Actual Linux and Windows Sync
 notice ZIPs passed byte checks with the previously qualified executables;
 this is not a new native build or complete third-party redistribution check.
-The Windows notice layout fixture also passed. Final APK notice verification
-remains pending for Main and standalone Sync.
+The Windows notice layout fixture also passed. A Main Release APK from
+`d9c6703` with Sync `2c9618d` built with actual exit zero and passed exact notice
+bytes, package identity, JNI provenance and 16 KiB alignment checks. That
+packaging build reused the verified native libraries. Final Debug and Release
+packages incorporating the setup-message fix remain pending for both apps.
 
 ## Prior qualification and remaining work
 

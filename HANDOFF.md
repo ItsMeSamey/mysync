@@ -308,9 +308,15 @@ remains the retained combined-source qualification.
   with zero ordinary errors; this remains a scoped result, not a full lint pass.
   Both APKs passed identity, normal Sync visibility, native-producer and 16 KiB
   alignment checks. The private device-test release copy passed signer and
-  payload-preservation checks. Its preserving physical update and Main/Sync
-  reopen checks remain pending. Two earlier native attempts stopped at the memory
-  guard with actual child exit 143 and no OOM event; neither is credited as a pass.
+  payload-preservation checks. The preserving physical Main update and Main
+  cold folder reopen passed with existing data and caller state preserved. The
+  subsequent cold Sync reopen retained its saved folder but failed normal setup:
+  “Centeral has not been bootstrapped” appeared and Sync now/Pause were disabled.
+  The original test completed and returned the caller; that does not count as a
+  functional pass. Startup ordering is under investigation in the connected
+  environment; the earlier passing Sync test used a different Main native build.
+  Two earlier native attempts stopped at the memory guard with actual child exit
+  143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct
   from this published-source qualification. Fresh Linux and Windows builds from
   the committed native inputs remain pending; their earlier results used

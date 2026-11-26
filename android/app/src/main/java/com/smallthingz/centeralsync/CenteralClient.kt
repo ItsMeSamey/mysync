@@ -16,6 +16,9 @@ internal class CenteralRequestRejected(
     val resourceId: String?,
 ) : IllegalStateException(message)
 
+internal class CenteralResourceReviewRequired(message: String, cause: SecurityException) :
+    SecurityException(message, cause)
+
 internal fun checkedAccountId(value: String?): String {
     check(value != null && Regex("[0-9a-fA-F]{64}").matches(value)) {
         "Centeral did not provide a valid account identity. Open ${BuildConfig.CENTERAL_PROVIDER_NAME} and retry."
@@ -305,13 +308,16 @@ class CenteralClient private constructor(
                             if (appId != APP_ID || denied.message != "This operation is outside the app's approved permissions.") {
                                 throw denied
                             }
-                            val action = when (JSONObject(requestJson).getString("operation")) {
+                            val operation = JSONObject(requestJson).getString("operation")
+                            val action = when (operation) {
                                 "register_resource" -> "Review permission to create this app's resources."
                                 "get_resource_access" -> "Under Resource access, review Read contents for this sync folder."
                                 else -> throw denied
                             }
-                            throw SecurityException("In ${BuildConfig.CENTERAL_PROVIDER_NAME}, open Apps and choose Review permissions " +
-                                "for ${BuildConfig.APP_DISPLAY_NAME}. $action Then return here and refresh.", denied)
+                            val guidance = "In ${BuildConfig.CENTERAL_PROVIDER_NAME}, open Apps and choose Review permissions " +
+                                "for ${BuildConfig.APP_DISPLAY_NAME}. $action Then return here and refresh."
+                            if (operation == "get_resource_access") throw CenteralResourceReviewRequired(guidance, denied)
+                            throw SecurityException(guidance, denied)
                         } catch (unsupported: IllegalArgumentException) {
                             throw IllegalStateException(ownerUpdateMessage(), unsupported)
                         } catch (unsupported: UnsupportedOperationException) {

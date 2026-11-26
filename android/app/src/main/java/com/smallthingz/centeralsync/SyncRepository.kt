@@ -833,9 +833,14 @@ class SyncRepository internal constructor(
                 currentCoroutineContext().ensureActive()
                 val identities = syncBundleIdentities(candidate.id, resources, client.appId)
                 if (identities.size != syncResourceKinds(candidate.id).size) return@mapNotNull null
-                val access = identities.values.map { identity ->
+                val access = try {
+                    identities.values.map { identity ->
+                        currentCoroutineContext().ensureActive()
+                        gateway.access(identity).also { check(it.identity == identity) { "The sync resource identity changed" } }
+                    }
+                } catch (_: CenteralResourceReviewRequired) {
                     currentCoroutineContext().ensureActive()
-                    gateway.access(identity).also { check(it.identity == identity) { "The sync resource identity changed" } }
+                    return@mapNotNull null
                 }
                 if (access.any { !it.canRead }) null else candidate.copy(canWrite = access.all { it.canWrite })
             }

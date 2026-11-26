@@ -87,6 +87,13 @@ changed through an editor handle after they were renamed.
 
 Use Rust 1.91 or newer for the shared Centeral SDK.
 
+On Linux, folder selection uses the desktop session's XDG Desktop Portal.
+Install a portal backend that provides file selection, such as the GTK, GNOME
+or KDE backend. The locked file-dialog implementation tries `zenity` from
+`PATH` if it cannot start the portal request. Desktop packages must provide a
+working chooser; copying the executable alone does not install one. Run the
+app in a graphical desktop session with its session bus available.
+
 ```bash
 cargo run --bin centeralsync
 ```

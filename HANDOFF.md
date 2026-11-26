@@ -381,11 +381,21 @@ remains the retained combined-source qualification.
   build runner completed with actual exit 0 after all nine Cargo invocations;
   the two test-listing calls earn no regression credit. The new TUI executable
   then displayed Welcome at 80×24 and exited 0 after one `q`, with terminal
-  modes restored and no forced cleanup. The new GUI save/reopen check remains
-  in progress. Its first usable run stopped when a native picker opened during
+  modes restored and no forced cleanup. The new GUI save/reopen check also
+  completed with actual runner exit 0. At 520×480 Main created an account and
+  reached Ready for local apps; at 560×480 Sync discovered that account,
+  canceled a draft and a native picker, saved one empty local folder, and
+  reopened with the exact same name, full path, Space ID and account. Its
+  LAST SYNC label showed Just now before and after reopening; the saved view
+  also reported No changes needed on this device. Main remained alive between
+  both Sync launches. All three app exits were normal exit 0, and the fixture
+  remained empty. Picker navigation used visible mouse controls after the
+  helper's keyboard commands produced no visible change; keyboard navigation
+  is not qualified by this check. The first usable run stopped when a picker opened during
   screenshot capture; no folder was saved, and its failed result is retained.
   The helper now discards that observation and requires a fresh inspection;
-  three isolated helper regressions passed. Windows target dependencies were fetched with
+  three isolated helper regressions passed, and the fresh run completed after
+  that correction. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”

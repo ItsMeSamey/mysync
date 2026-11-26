@@ -325,9 +325,18 @@ remains the retained combined-source qualification.
   stopped at the 7168 MiB working-memory guard with actual exit 143; the outer
   runner exited 2, and this attempt is not a pass. Its remaining children exited
   and the owned source/partial target were preserved. A separate release-only
-  continuation now uses a 768 MiB Gradle heap for native compilation, retaining
-  the 1536 MiB package-build heap and unchanged Rust profile/options. Release
-  completion, independent APK checks and physical qualification remain pending.
+  continuation used a 768 MiB Gradle heap for native compilation, retaining
+  the 1536 MiB package-build heap and unchanged Rust profile/options. Both
+  release processes passed with recorded actual waits and exit 0; source
+  inventories matched and the owned build root was retired. The final outer
+  tool response was truncated, so its exit is unavailable and is not asserted.
+  Independent debug/release APK checks passed, including native payloads,
+  normal Sync discovery metadata and 16 KiB alignment. The private release
+  test copy is SHA-256 `968d4ae3b99cd337ebf994237dd13b5ab4323281efd3b13e5e8df2ba78eef0df`.
+  Assembly ran its standard release lintVital tasks; no fresh full-lint or JVM
+  invocation is claimed. The unchanged Android source retains the earlier
+  21 JVM passes and seven excluded full-lint findings. Physical qualification
+  of this runtime fix remains pending.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct

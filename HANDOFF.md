@@ -175,7 +175,21 @@ remains the retained combined-source qualification.
   checks refused entry before any device command; no UI actions were replayed.
   A subsequent cold Sync launch reached the normal empty view with Add a folder
   enabled. The check completed with the exact incoming launcher, app data and
-  QA packages preserved. Local folder save/reopen remains pending.
+  QA packages preserved. Standalone Sync subsequently saved a new empty local
+  Documents folder through the normal picker and confirmation. A cold restart
+  retained the same name and full local path, with no second save. The settled
+  view also displayed “This operation is outside the app's approved permissions”
+  and “No sync recorded”; persistence passed, while the complete setup flow
+  remains unresolved. The first post-save PNG caught the updating draft before
+  its later XML showed the saved row; the cold-restart PNG independently shows
+  the persisted row and error. Neither observation is a successful sync claim.
+  Main then discovered that Sync folder under Available folders, marked
+  “Not set up here”. An older empty-list check stopped before creating a draft
+  or folder. A fresh check accepted that known available entry, saved a separate
+  empty Main Documents folder, and observed its local row across two settled
+  observations. The row reported “Last local sync … No changes”. Main's cold
+  restart check remains pending. All these turns restored the exact incoming
+  launcher and preserved app and QA data; both empty test folders remain saved.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.
@@ -183,9 +197,9 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Save and reopen a local folder in Main and standalone
-  Sync on Android. Native Windows and
-  macOS runtime checks remain unverified.
+- **Pending checks.** Cold-reopen the saved Main Android folder and complete
+  standalone Sync's normal setup after the observed permission-review error.
+  Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing
   issue: “A saved record was missing during the check.” The initialization defect

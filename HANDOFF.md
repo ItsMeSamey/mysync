@@ -206,8 +206,21 @@ remains the retained combined-source qualification.
   that failed. An isolated test from the committed Sync sources plus this patch
   passed: guidance survives reopening, the saved folder remains, and retry after
   normal review does not register duplicate resources. Its Gradle process exited
-  0. New APK assembly/lint and the phone's corresponding setup completion are
-  still pending; the test does not approve permissions or qualify remote sync.
+  0. A second isolated run retained the previously qualified Android runtime
+  inputs and added the two published guidance files. Its selected regression,
+  debug assembly/lint and release assembly/lint all exited 0. Both variants had
+  zero lint errors; APK identity, unchanged native payloads and 16 KiB alignment
+  passed. The debug signer matched the installed test copy. An earlier debug
+  attempt stopped at the local memory guard and is not counted as a pass.
+  Normal phone review then saved Read and Change contents for the exact empty
+  Sync test folder and its two records. The other folder and sharing choices
+  were unchanged. A subsequent cold launch retained the saved folder and its
+  final XML reported a completed local sync with no changes. The general error
+  banner and unverified-access label remained, so full setup is still open.
+  That PNG preceded the final XML and captured the updating view. The newly
+  qualified guidance APK then updated Sync in place, preserving app data, QA
+  apps and the exact launcher. Its next runtime observation remains pending.
+  These checks do not qualify remote sync.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.

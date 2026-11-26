@@ -6,12 +6,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.content.res.Configuration
+import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -57,7 +59,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         WorkManager.getInstance(app).cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
     }
 
-    private fun standalone(configure: (AccountTestProvider) -> Unit = {}): ActivityController<MainActivity> {
+    private fun standalone(intent: Intent? = null, configure: (AccountTestProvider) -> Unit = {}): ActivityController<MainActivity> {
         configure(installAccountTestProvider(app))
         shadowOf(app.packageManager).addOrUpdateProvider(ProviderInfo().apply {
             authority = ProviderAccess.AUTHORITY
@@ -68,7 +70,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         })
         shadowOf(app).grantPermissions(ProviderAccess.PERMISSION)
         AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
-        return Robolectric.buildActivity(MainActivity::class.java).also {
+        return Robolectric.buildActivity(MainActivity::class.java, intent).also {
             controller = it
             it.create().start().postCreate(null).resume().visible()
             it.focusAttachedWindow()
@@ -178,6 +180,43 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         retired.setText("Late write from the dismissed dialog")
         rotate(host)
         assertEquals("New draft", editor(dialog()).text.toString())
+    }
+
+    @Test @Config(sdk = [28])
+    fun launcherOpensAndDismissesFolderDialogWithShortEdgeCutouts() {
+        val launch = requireNotNull(app.packageManager.getLaunchIntentForPackage(app.packageName))
+        assertEquals(Intent.ACTION_MAIN, launch.action)
+        assertTrue(launch.hasCategory(Intent.CATEGORY_LAUNCHER))
+        assertEquals(MainActivity::class.java.name, launch.component?.className)
+        val activity = standalone(intent = launch).get()
+        val page = activity.window.decorView
+        click(page, "Add folder")
+        val panel = dialog() as smallthingz.ui.components.NativeFloatingDialog
+        assertEquals(android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES,
+            requireNotNull(panel.window).attributes.layoutInDisplayCutoutMode)
+        panel.awaitSettledPanel()
+
+        fun assertVisible(view: View) {
+            val bounds = Rect()
+            assertTrue("${view.javaClass.simpleName} must be fully visible in New sync space",
+                view.isShown && view.getGlobalVisibleRect(bounds) &&
+                    bounds.width() == view.width && bounds.height() == view.height)
+        }
+        assertVisible(requireNotNull(text(panel.decor, "New sync space")))
+        val name = editor(panel)
+        assertVisible(name)
+        assertTrue(name.isEnabled)
+        name.setText("Offline folder")
+        val choice = mode(panel, SyncMode.SendReceive)
+        assertVisible(choice)
+        assertTrue(choice.isChecked)
+        assertVisible(requireNotNull(button(panel.decor, "Cancel")))
+
+        panel.onBackPressedDispatcher.onBackPressed()
+        await("Back did not return to the standalone folder page") {
+            !panel.isShowing && !activity.isFinishing && button(page, "Add folder") != null
+        }
+        assertFalse(PendingFolderPicker(prefs).hasPending())
     }
 
     @Test fun availableReadOnlyFolderKeepsPublishingModesDisabledThroughRecreation() {
@@ -384,6 +423,45 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
         assertNull(button(root, "Resume"))
         assertNull(button(root, "Sync now"))
+    }
+
+    @Test fun standaloneHeaderKeepsItsGutterAcrossWindowInsets() {
+        val activity = standalone().get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+        await("Standalone workspace did not lay out") {
+            text(root, BuildConfig.APP_DISPLAY_NAME)?.isLaidOut == true && text(root, "Theme")?.isLaidOut == true
+        }
+        val title = requireNotNull(text(root, BuildConfig.APP_DISPLAY_NAME))
+        val section = requireNotNull(text(root, "Theme"))
+        val gutter = activity.dp(12)
+        fun bounds(view: View) = Rect(0, 0, view.width, view.height).also {
+            root.offsetDescendantRectToMyCoords(view, it)
+        }
+
+        fun verify(cutoutLeft: Int, navRight: Int, imeBottom: Int) {
+            val insets = WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 24, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, navRight, 20))
+                .setInsets(WindowInsets.Type.displayCutout(), Insets.of(cutoutLeft, 0, 0, 0))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imeBottom))
+                .setVisible(WindowInsets.Type.ime(), imeBottom > 0)
+                .build()
+            repeat(2) { root.dispatchApplyWindowInsets(insets) }
+            await("Standalone inset layout did not settle") { !root.isLayoutRequested && !title.isLayoutRequested }
+            assertEquals(cutoutLeft, root.paddingLeft)
+            assertEquals(24, root.paddingTop)
+            assertEquals(navRight, root.paddingRight)
+            assertEquals(maxOf(20, imeBottom), root.paddingBottom)
+            val header = bounds(title)
+            assertEquals(cutoutLeft + gutter, header.left)
+            assertEquals(root.width - navRight - gutter, header.right)
+            assertTrue(header.top >= root.paddingTop)
+            assertEquals(bounds(section).left, header.left)
+        }
+
+        verify(cutoutLeft = 0, navRight = 0, imeBottom = 0)
+        verify(cutoutLeft = 31, navRight = 17, imeBottom = 160)
+        verify(cutoutLeft = 0, navRight = 0, imeBottom = 0)
     }
 
     @Test fun standaloneThemeRebindsSelectorAndSurvivesRecreation() {

@@ -3,6 +3,7 @@ plugins {
 }
 
 apply(from = "../sync-notices.gradle")
+apply(from = rootProject.file("../../centeral/android/runtime-notices.gradle"))
 
 // Match Reverb's native classpath: NavigationEvent's annotations are binary-only.
 configurations.configureEach {

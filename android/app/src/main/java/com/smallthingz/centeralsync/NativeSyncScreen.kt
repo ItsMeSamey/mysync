@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val WORKSPACE_INSET_DP = 12
+
 internal class NativeSyncScreen(
     private val activity: ComponentActivity, val owner: SyncForegroundOwner, saved: Bundle?, val embedded: Boolean,
     private val appearance: SyncAppearancePreference? = null,
@@ -134,8 +136,13 @@ internal class NativeSyncScreen(
 
     private val backdrop = theme.appearance.backdrops.attachPage(view, theme.colors)
     internal val embeddedActions = if (embedded) SyncActionPair(theme, toolbar = true) else null
-    private val toolbar = SyncRows(theme)
-    private val list = SyncRows(theme, 12)
+    private val toolbar = SyncRows(theme).apply {
+        if (!embedded) {
+            val gutter = context.dp(WORKSPACE_INSET_DP)
+            setPadding(gutter, 0, gutter, 0)
+        }
+    }
+    private val list = SyncRows(theme, WORKSPACE_INSET_DP)
     private val feedback = SyncRows(theme, 8)
     private val feedbackScroll = SyncScroll(theme, feedback, limitToThird = true)
     private val scroll = SyncScroll(theme, list)

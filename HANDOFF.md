@@ -346,9 +346,16 @@ remains the retained combined-source qualification.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct
-  from this published-source qualification. Fresh Linux and Windows builds from
-  the committed native inputs remain pending; their earlier results used
-  working-source inventories.
+  from this published-source qualification. Fresh Linux and Windows release
+  qualification from the committed native inputs remains pending; their earlier
+  results used working-source inventories. Linux's test compilation completed
+  within the existing 8 GiB environment after removing the runner's early 7 GiB
+  cutoff and setting only Main's test package to eight codegen units. That
+  invocation selected the library target for a desktop-only method, so it ran
+  zero tests and is not a regression pass. Desktop UI tests require
+  `--bin centeral`; the TUI regression belongs to `--lib`. Corrected tests and
+  release builds remain pending. Windows target dependencies were fetched with
+  both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

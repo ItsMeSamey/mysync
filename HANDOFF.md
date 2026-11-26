@@ -227,8 +227,12 @@ remains the retained combined-source qualification.
   new Read-contents review guidance, the same saved folder and its earlier local
   no-change result. Discovery still left the folder-access label unverified and
   normal row controls unavailable. A separate Main-created folder remains
-  unreviewed by standalone Sync; ordinary discovery handling of that mixed
-  catalog is the next defect under investigation.
+  unreviewed by standalone Sync. The subsequent source fix omits only an
+  unattached folder with that specific review response and continues discovery
+  for other readable folders. It retains their returned read/write flags and
+  keeps unexpected failures visible. Six focused discovery tests and the
+  existing setup-guidance regression passed in one local Gradle run. Updated
+  APK build/lint and physical validation remain pending at this checkpoint.
   These checks do not qualify remote sync.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
@@ -237,8 +241,8 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Complete standalone Sync's normal setup after the
-  observed permission-review error and validate the new guidance in both apps.
+- **Pending checks.** Validate standalone Sync's mixed-folder discovery fix on
+  the phone and refresh both apps' Android artifacts after the shared change.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

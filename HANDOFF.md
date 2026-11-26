@@ -301,8 +301,9 @@ remains the retained combined-source qualification.
   dispatch override removed three ordinary UI lint findings. Full debug lint
   still exits 1 with seven errors in the excluded network/VPN code: six API-level
   findings and one foreground-service manifest finding. Those sources remain
-  unchanged; this is not a full lint pass. The selected JVM regressions and
-  fresh release native/APK qualification remain pending. Earlier passing APKs
+  unchanged; this is not a full lint pass. All 21 selected JVM regressions then
+  passed with zero failures, errors or skips and actual Gradle exit 0. Fresh
+  release native/APK qualification remains pending. Earlier passing APKs
   used additional uncommitted runtime changes and do not certify these published
   inputs. Fresh Linux and Windows builds from the committed native inputs also
   remain pending; their earlier results used working-source inventories.

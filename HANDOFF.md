@@ -37,8 +37,12 @@ evidence. The separate physical-layout fixture also built and passed its package
 checks. Its synthetic paused-transfer case passed on the phone in a 360×640 dp
 viewport with double text size and the dark palette: native scrolling, complete
 references, retained disclosure/Tab focus and exactly one accessible Resume
-callback. The fixture closed and the original launcher returned. Sync release
-folder save/reopen and broader navigation checks remain pending.
+callback. The fixture closed and the original launcher returned. Main Release
+also passed Devices → Files (Folder sync) → Apps → People → Devices navigation;
+each selected tab and settled heading matched, and the original launcher
+returned. Reviewed captures show readable content and controls. Final Sync
+Release installed in place while preserving the package set and QA app; its
+folder save/reopen check remains pending.
 See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime

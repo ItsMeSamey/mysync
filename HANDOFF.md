@@ -18,15 +18,21 @@ large text, receipt disclosure/keyboard focus and retained Recipient focus when
 its model owner refreshes. Compact defaults now wait for current text metrics.
 Sync6 passed all 57 selected cases in one fresh run, including its Android 9
 folder dialog and standalone header insets. Earlier failed runs remain diagnostic
-evidence; these passing suites do not establish final APK or phone qualification.
+evidence; these passing suites do not establish physical phone qualification.
 
 The preliminary Main Debug APK launched on the physical phone. Its Settings
 Light preview, dirty-Back warning, Undo and clean Back passed without persisting
-an appearance change. Final Main and Sync APKs and broader physical checks are
-still pending. The combined Main APK3 build reached release optimization and
-vital lint before a memory-limit termination; it is not a successful release
-build. Runtime notice collection now covers Maven and Rust inputs, with exact
-APK verification still pending. See [migration status](docs/kotlin-ui-migration.md).
+an appearance change. Final Debug and Release builds now passed for Main
+`15d5beb3b609d74cc1c94539f4a94e914ea71b59` and the pinned Sync companion, with
+actual exit 0 and unchanged sources. All four APKs passed identity, API 28/37,
+ZIP alignment and exact attribution checks. Main includes 86 Maven artifacts,
+164 Rust build-input packages and all 34 Kotlin-UI notice/provenance files;
+its five packaged native libraries match their AGP inputs and meet 16 KiB
+alignment. Sync includes 49 Maven artifacts and all 34 Kotlin-UI files, with
+no native libraries. Main Release completed R8 and both releases completed
+vital lint. The earlier memory-limit termination remains historical diagnostic
+evidence. Final-release phone checks and the separate physical-layout fixture
+remain pending. See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime
 remain unverified.

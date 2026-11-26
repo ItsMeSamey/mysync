@@ -301,6 +301,17 @@ class CenteralClient private constructor(
                                 // original unreported pre-Begin path. No session failure retries it.
                                 sessionSupported = reply.getInt("native_folder_session_version", 0) == 1
                             }
+                        } catch (denied: SecurityException) {
+                            if (appId != APP_ID || denied.message != "This operation is outside the app's approved permissions.") {
+                                throw denied
+                            }
+                            val action = when (JSONObject(requestJson).getString("operation")) {
+                                "register_resource" -> "Review permission to create this app's resources."
+                                "get_resource_access" -> "Under Resource access, review Read contents for this sync folder."
+                                else -> throw denied
+                            }
+                            throw SecurityException("In ${BuildConfig.CENTERAL_PROVIDER_NAME}, open Apps and choose Review permissions " +
+                                "for ${BuildConfig.APP_DISPLAY_NAME}. $action Then return here and refresh.", denied)
                         } catch (unsupported: IllegalArgumentException) {
                             throw IllegalStateException(ownerUpdateMessage(), unsupported)
                         } catch (unsupported: UnsupportedOperationException) {

@@ -83,6 +83,43 @@ class StandaloneSyncGenerationTest {
         assertTrue(application.contentResolver.persistedUriPermissions.isEmpty())
     }
 
+    @Test fun savedNewFolderShowsTheDeniedSetupStepAndRetriesAfterReview() {
+        saveFolder(creationPending = true)
+        val resources = JSONArray()
+        endpoint.newFolderResources = resources
+        fun refresh() = runBlocking {
+            RepositorySyncForegroundBackend(application).execute(SyncForegroundAction.RefreshAndSync)
+        }
+        fun expectReview(operation: String, guidance: String) {
+            endpoint.deniedOperation = operation
+            val failure = assertThrows(SecurityException::class.java) { refresh() }
+            val message = failure.message.orEmpty()
+            assertTrue(message, message.contains("Review permissions for ${BuildConfig.APP_DISPLAY_NAME}"))
+            assertTrue(message, message.contains(guidance))
+            assertEquals(operation, endpoint.requests.last().operation)
+            val reopened = SyncRepository(application)
+            assertEquals(message, reopened.lastError())
+            val saved = reopened.sets().single()
+            assertEquals(SET_ID, saved.id)
+            assertEquals(0L, saved.lastSyncMs)
+            assertTrue(saved.resourceCreationPending)
+            assertEquals(0, documents.queries)
+        }
+
+        expectReview("register_resource", "create this app's resources")
+        assertEquals(0, resources.length())
+        expectReview("get_resource_access", "Read contents for this sync folder")
+        assertEquals(3, resources.length())
+        val beforeRetry = endpoint.requests.size
+        endpoint.deniedOperation = null
+        refresh()
+
+        val reopened = SyncRepository(application)
+        assertTrue(reopened.sets().single().lastSyncMs > 0)
+        assertNull(reopened.lastError())
+        assertFalse(endpoint.requests.drop(beforeRetry).any { it.operation == "register_resource" })
+    }
+
     @Test fun discoveredOpaqueOwnerTravelsThroughSnapshotAndSubmitWithoutRecapture() {
         saveFolder()
         val backend = RecordingBackend(RepositorySyncForegroundBackend(application))
@@ -472,9 +509,10 @@ class StandaloneSyncGenerationTest {
         fail("Owned standalone foreground action did not settle before its deadline")
     }
 
-    private fun saveFolder(): String {
+    private fun saveFolder(creationPending: Boolean = false): String {
         val raw = JSONArray().put(JSONObject()
             .put("id", SET_ID).put("name", "Owned empty folder")
+            .apply { if (creationPending) put("resource_creation_pending", true) }
             .put("tree_uri", DocumentsContract.buildTreeDocumentUri(DOCUMENT_AUTHORITY, "root").toString())
             .put("group_ids", JSONArray()).put("last_sync_ms", 0).put("account_id", ACCOUNT)).toString()
         assertTrue(preferences.edit().putString("sets", raw).commit())
@@ -510,6 +548,8 @@ class StandaloneSyncGenerationTest {
     private class OwnerEndpoint : ContentProvider() {
         @Volatile var generation = OWNER_ONE
         @Volatile var afterAccepted: ((Request) -> Unit)? = null
+        var newFolderResources: JSONArray? = null
+        var deniedOperation: String? = null
         val captures = AtomicInteger()
         // Traversal is after joins or while the active writer is held by a test gate.
         val requests = Collections.synchronizedList(mutableListOf<Request>())
@@ -538,23 +578,32 @@ class StandaloneSyncGenerationTest {
                 else -> error("Unexpected Provider method: $method")
             }
             val admitted = method != "request_for_owner" || token == current
-            val observed = Request(method, operation, token, admitted)
+            val observed = Request(method, operation, token, admitted && operation != deniedOperation)
             requests += observed
             if (!admitted) {
                 return response(JSONObject().put("result", "error").put("data", JSONObject()
                     .put("code", "provider_changed")
                     .put("message", "The Provider session changed; refresh Files and retry.")))
             }
+            if (operation == deniedOperation) throw SecurityException("This operation is outside the app's approved permissions.")
             accepted += observed
             if (method == "request_for_account") captures.incrementAndGet()
             val data: Any = when (operation) {
                 "get_identity" -> JSONObject().put("public_key", ACCOUNT)
-                "register_app", "register_resource" -> JSONObject.NULL
+                "register_app" -> JSONObject.NULL
+                "register_resource" -> {
+                    val id = request.getString("id")
+                    newFolderResources?.put(JSONObject()
+                        .put("key", JSONObject().put("app_id", CenteralClient.APP_ID).put("resource_id", id))
+                        .put("kind", request.getString("kind")).put("metadata", request.getJSONObject("metadata"))
+                        .put("public_key", sha256(id.toByteArray())))
+                    JSONObject.NULL
+                }
                 "list_groups" -> JSONArray().put(JSONObject().put("id", "owned-group").put("name", "Owned group")
                     .put("members", JSONArray()).put("resources", JSONArray()))
-                "list_resources" -> syncFixtureResources(context!!, mapOf(AVAILABLE_ID to "Available owned space"))
+                "list_resources" -> newFolderResources ?: syncFixtureResources(context!!, mapOf(AVAILABLE_ID to "Available owned space"))
                 "get_resource_access" -> syncFixtureAccess(request,
-                    syncFixtureResources(context!!, mapOf(AVAILABLE_ID to "Available owned space")))
+                    newFolderResources ?: syncFixtureResources(context!!, mapOf(AVAILABLE_ID to "Available owned space")))
                 "log_read" -> JSONArray()
                 "kv_get_snapshot_range" -> JSONObject().put("value", JSONObject.NULL)
                     .put("content_hash", JSONObject.NULL).put("total_size", 0)

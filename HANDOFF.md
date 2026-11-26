@@ -139,7 +139,9 @@ passing results. Remaining working changes must be reviewed separately.
   the settled Apps page displayed them under Saved capabilities. Cleanup returned
   to the incoming launcher and preserved the QA apps. Two earlier host preflight
   checks refused entry before any device command; no UI actions were replayed.
-  Sync's subsequent ready state and local folder save/reopen remain pending.
+  A subsequent cold Sync launch reached the normal empty view with Add a folder
+  enabled. The check completed with the exact incoming launcher, app data and
+  QA packages preserved. Local folder save/reopen remains pending.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.
@@ -147,8 +149,8 @@ passing results. Remaining working changes must be reviewed separately.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Verify Sync's ready state after setup, then save and reopen
-  a local folder in Main and standalone Sync on Android. Native Windows and
+- **Pending checks.** Save and reopen a local folder in Main and standalone
+  Sync on Android. Native Windows and
   macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

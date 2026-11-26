@@ -320,7 +320,14 @@ remains the retained combined-source qualification.
   remains valid: startup is intermittent. The request-context acquisition fix
   now waits for an active lifecycle lease to restore the runtime. Its four local
   lock regressions pass; the old acquisition behavior fails the waiting case.
-  Fresh native builds and Android qualification of this fix remain pending.
+  From published source `4c9b6cc`, the fresh arm64 debug native build and debug
+  APK assembly subsequently passed with actual exit 0. The release native build
+  stopped at the 7168 MiB working-memory guard with actual exit 143; the outer
+  runner exited 2, and this attempt is not a pass. Its remaining children exited
+  and the owned source/partial target were preserved. A separate release-only
+  continuation now uses a 768 MiB Gradle heap for native compilation, retaining
+  the 1536 MiB package-build heap and unchanged Rust profile/options. Release
+  completion, independent APK checks and physical qualification remain pending.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct

@@ -923,6 +923,27 @@ fn moving_control_between_semantic_scopes_revokes_queued_admission() {
 }
 
 #[test]
+fn semantic_text_roles_expose_names_while_labels_use_their_text_value() {
+    let mut description = description();
+    description.label = "App integrations".into();
+    for (role, expected_role, expected_name) in [
+        (TextRole::Heading, Role::Heading, Some("App integrations")),
+        (TextRole::Paragraph, Role::Paragraph, Some("App integrations")),
+        (TextRole::Status, Role::Status, Some("App integrations")),
+        (TextRole::Label, Role::Label, None),
+    ] {
+        description.kind = SemanticKind::Text {
+            role,
+            announce: false,
+        };
+        let (node, _) = semantic_nodes(&description, NodeId(4));
+        assert_eq!(node.role(), expected_role);
+        assert_eq!(node.label(), expected_name);
+        assert_eq!(node.value(), Some("App integrations"));
+    }
+}
+
+#[test]
 fn explicit_normal_status_has_text_and_no_actions_or_implicit_descendant_harvest() {
     let mut walk = Walk::new(viewport());
     let mut plain = "unannotated text must not be harvested".to_owned();
@@ -943,6 +964,7 @@ fn explicit_normal_status_has_text_and_no_actions_or_implicit_descendant_harvest
     let (node, child) = semantic_nodes(description, NodeId(4));
     assert_eq!(node.role(), Role::Status);
     assert_eq!(node.value(), Some("Transfer paused"));
+    assert_eq!(node.label(), Some("Transfer paused"));
     assert_eq!(node.live(), Some(accesskit::Live::Polite));
     assert!(!node.supports_action(Action::Click) && !node.supports_action(Action::SetValue));
     assert!(child.is_none());

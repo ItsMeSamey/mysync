@@ -75,6 +75,16 @@ mutation diagnostics. Their exact file hashes match the retained 488-test JVM
 pass. Earlier intermittent extra fixture mutations have no established cause;
 the diagnostics are not a claim that their cause was fixed.
 
+Further source checkpoints preserve local database format handling and desktop
+accessibility names. A build without Corestore now rejects a Corestore directory
+before creating legacy storage beside it; existing legacy values still reopen.
+The eight published files match the retained three storage regression passes
+and twenty Corestore interoperability passes. Desktop headings, paragraphs and
+status text now expose explicit accessible names. The two corresponding files
+match the retained 62-test pass and strict Clippy result. These historical checks
+used the combined working-source dependencies; the partial Git checkpoints are
+not independent release qualifications.
+
 - **Linux Main Desktop and TUI.** Both release builds passed. At 520×480,
   Desktop UI checks covered account creation, Devices, Files, cancelling Add
   folder, People, Apps and a return to Devices. Desktop closed with exit 0.

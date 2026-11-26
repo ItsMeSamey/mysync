@@ -1,0 +1,69 @@
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.work.DisableCachingByDefault
+
+@DisableCachingByDefault(because = "Resolves notices from the local locked Cargo cache")
+abstract class StageRustJniNotices extends Exec {
+    @OutputDirectory
+    abstract DirectoryProperty getAssetsDirectory()
+}
+
+def root = layout.projectDirectory.dir("../..")
+def collector = root.file("scripts/android_rust_jni_notices.py").asFile
+def abi = providers.gradleProperty("centeralAndroidAbi").orElse("arm64-v8a")
+def rustVariants = [debug: "Debug", release: "Release", qa: "Qa"]
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def suffix = rustVariants[variant.name]
+    if (suffix == null) {
+        return // The layout fixture does not ship the Rust bridge.
+    }
+
+    def reuse = providers.gradleProperty("centeralRustJni${suffix}ReuseReceipt")
+    def variantName = variant.name
+    def sourceBefore = layout.buildDirectory.file("generated/rustJniProvenance/${variantName}/source-before.json")
+    def buildJni = tasks.named("buildRust${suffix}")
+    buildJni.configure {
+        onlyIf("a qualified JNI receipt was not supplied") { !reuse.isPresent() }
+        doFirst {
+            def before = providers.exec {
+                workingDir(root.asFile)
+                commandLine("python3", "-B", collector.absolutePath, "source-fingerprint")
+            }.standardOutput.asText.get()
+            def output = sourceBefore.get().asFile
+            output.parentFile.mkdirs()
+            output.setText(before, "UTF-8")
+        }
+    }
+
+    def jni = layout.buildDirectory.file(
+        "generated/rustJni/${variantName}/${abi.get()}/libcenteral_android_bridge.so")
+    def stage = tasks.register("stage${suffix}RustJniNotices", StageRustJniNotices) {
+        dependsOn(buildJni)
+        assetsDirectory.set(layout.buildDirectory.dir("generated/rustJniNotices/${variantName}"))
+        outputs.upToDateWhen { false }
+        workingDir(root.asFile)
+        doFirst {
+            def command = ["python3", "-B", collector.absolutePath, "collect",
+                "--variant", variantName, "--abi", abi.get(),
+                "--jni", jni.get().asFile.absolutePath,
+                "--assets", assetsDirectory.get().asFile.absolutePath]
+            if (reuse.isPresent()) {
+                def receipt = new File(reuse.get())
+                if (!receipt.isAbsolute()) {
+                    receipt = new File(root.asFile, reuse.get())
+                }
+                command += ["--reuse-receipt", receipt.absolutePath]
+            } else {
+                if (!buildJni.get().didWork) {
+                    throw new GradleException("Provide a qualified JNI receipt when skipping buildRust${suffix}")
+                }
+                command += ["--fresh-source", sourceBefore.get().asFile.absolutePath]
+            }
+            commandLine(command)
+        }
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(stage) { it.assetsDirectory }
+}

@@ -1,0 +1,1022 @@
+{
+  "artifacts": {
+    "androidx.annotation:annotation-experimental:1.4.1": {
+      "annotation-experimental-1.4.1.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.annotation:annotation-experimental:1.4.1",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "fe57b228417f4d7c677903dc61fb4a7cf993d603499de26d8d8113e477cc4f1b",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation-experimental/1.4.1/annotation-experimental-1.4.1.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "6bd4c7c7476f8260cd3bdbb81183583e93fc9f790c27dea7dc314181cbf87aa0"
+      }
+    },
+    "androidx.appcompat:appcompat-resources:1.1.0": {
+      "appcompat-resources-1.1.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.appcompat:appcompat-resources:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "046011e16cb01b6f14842565661551110ef1b6427483f5d9068493f4c49690f2",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/appcompat/appcompat-resources/1.1.0/appcompat-resources-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "19944d32b46551a17c347e21894b95837fbd7baaafc9e2082794344f222f7361"
+      }
+    },
+    "androidx.appcompat:appcompat:1.1.0": {
+      "appcompat-1.1.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.appcompat:appcompat:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "340d617121f8ef8e02a6680c8f357aa3e542276d0c8a1cdcb6fd98984b2cb7b9",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/appcompat/appcompat/1.1.0/appcompat-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "8d7299bca44cb3bdf17f5595766acbf459fc81fee223e8686cc6acd3a42ab5c0"
+      }
+    },
+    "androidx.arch.core:core-common:2.2.0": {
+      "core-common-2.2.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.arch.core:core-common:2.2.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "1e17d4af8d6425be2a69f8af4d654a87e0456259a9eef1542869bcb023547e28",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/arch/core/core-common/2.2.0/core-common-2.2.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "65308a06b1c00ee186cb9e19321383f043b993813f1522c47f4a3e3303bdba41"
+      }
+    },
+    "androidx.arch.core:core-runtime:2.2.0": {
+      "core-runtime-2.2.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.arch.core:core-runtime:2.2.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "0f953706598140d9d8735cdd5aeb1fa35933f4e2f31c0bf3eb81a053a4c8c1a5",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/arch/core/core-runtime/2.2.0/core-runtime-2.2.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "a1be5e0caa2b07623862af6ae21b3ab0718123245184d0e30dea81b53f990a47"
+      }
+    },
+    "androidx.camera:camera-core:1.6.2": {
+      "camera-core-1.6.2.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.camera:camera-core:1.6.2",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0",
+              "BSD-3-Clause"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "cddb5bb0653654d8b7c2833484f4684d881dc7509411132e73a5fb4b167fd13c",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/camera/camera-core/1.6.2/camera-core-1.6.2.pom"
+          },
+          {
+            "kind": "camera-core at the 1.6.2 release revision",
+            "sha256": "577840089c0c77c712bd693ab381f838b6516e852e14381619d1408831cb5c04",
+            "url": "https://android.googlesource.com/platform/frameworks/support/+/9046f07948c1e7a89aaec581463730f4d666611b/camera/camera-core/build.gradle?format=TEXT"
+          },
+          {
+            "kind": "camera-core links libyuv",
+            "sha256": "6506d3c4353821f4596648008801a81312e2214725297286e067351f8667b286",
+            "url": "https://android.googlesource.com/platform/frameworks/support/+/9046f07948c1e7a89aaec581463730f4d666611b/camera/camera-core/src/main/cpp/CMakeLists.txt?format=TEXT"
+          }
+        ],
+        "files": [
+          "libyuv-LICENSE.txt",
+          "libyuv-PATENTS.txt"
+        ],
+        "sha256": "ebd66f090414f4c12f23a55b5023aeee1b096da8a06c02a0b6fb3520c4ddadf6"
+      }
+    },
+    "androidx.concurrent:concurrent-futures-ktx:1.1.0": {
+      "concurrent-futures-ktx-1.1.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.concurrent:concurrent-futures-ktx:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "c903f8f51e3f4ea5e7e1f0a6fe3be873c357221227d103d08d7fd042f4b7570c",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/concurrent/concurrent-futures-ktx/1.1.0/concurrent-futures-ktx-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "1968bf52039e38636aa6f114cd17d7256919d1e8997417716fef9d1da1f24d85"
+      }
+    },
+    "androidx.concurrent:concurrent-futures:1.1.0": {
+      "concurrent-futures-1.1.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.concurrent:concurrent-futures:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "748a34eb5d13d19d187adecaea82667fded5f1b0b98a655e13ed2e4a8b3d8ae6",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "0ce067c514a0d1049d1bebdf709e344ed3266fe9744275682937cdcb13334e9e"
+      }
+    },
+    "androidx.cursoradapter:cursoradapter:1.0.0": {
+      "cursoradapter-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.cursoradapter:cursoradapter:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "62d95c89850af21030b19f14d5f7ecd6d8bcc9a3014c59002ec99624caac8100",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/cursoradapter/cursoradapter/1.0.0/cursoradapter-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "a81c8fe78815fa47df5b749deb52727ad11f9397da58b16017f4eb2c11e28564"
+      }
+    },
+    "androidx.customview:customview-poolingcontainer:1.0.0": {
+      "customview-poolingcontainer-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.customview:customview-poolingcontainer:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "9fa62196c4c4e79b6a58dbb38a8c022bef8db21989d7dae2da0f6f5b66289a9c",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/customview/customview-poolingcontainer/1.0.0/customview-poolingcontainer-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "3584102fc49bf399c56e3b7be4bfe12000c46112320cd8cf85cc0a8f93f3e752"
+      }
+    },
+    "androidx.customview:customview:1.0.0": {
+      "customview-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.customview:customview:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "ce9e47b87184f5bd5e139e9becd5b26476d42d78c31bf2fdedc37acb41b9ad49",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/customview/customview/1.0.0/customview-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "20e5b8f6526a34595a604f56718da81167c0b40a7a94a57daa355663f2594df2"
+      }
+    },
+    "androidx.drawerlayout:drawerlayout:1.0.0": {
+      "drawerlayout-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.drawerlayout:drawerlayout:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "da6733425a83f5ce850878fa7201082345fed7c668dd58550fdd19c0396c6fa4",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/drawerlayout/drawerlayout/1.0.0/drawerlayout-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "9402442cdc5a43cf62fb14f8cf98c63342d4d9d9b805c8033c6cf7e802749ac1"
+      }
+    },
+    "androidx.emoji2:emoji2:1.4.0": {
+      "emoji2-1.4.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.emoji2:emoji2:1.4.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "1f67221484f7d1260eb6e2b490cd4e7046bf5cb536276d79f972ad3f198b474d",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/emoji2/emoji2/1.4.0/emoji2-1.4.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "433febd3434a45667176c76a64f3f205ca6335a6b544c5b5d57f25a38a375242"
+      }
+    },
+    "androidx.fragment:fragment:1.1.0": {
+      "fragment-1.1.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.fragment:fragment:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "ef78eb27ac02ddf3545d5f8a3857c73a2837a01853f8d5fcf77251011db52544",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/fragment/fragment/1.1.0/fragment-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "a14c8b8f2153f128e800fbd266a6beab1c283982a29ec570d2cc05d307d81496"
+      }
+    },
+    "androidx.interpolator:interpolator:1.0.0": {
+      "interpolator-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.interpolator:interpolator:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "0ddc07cc39699f48ecd9ec894b5830c0f09e22e82959294edf37217224c88b7b",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "33193135a64fe21fa2c35eec6688f1a76e512606c0fc83dc1b689e37add7732a"
+      }
+    },
+    "androidx.loader:loader:1.0.0": {
+      "loader-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.loader:loader:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "c978d550808b47434aa49a63164110a50b55b0bcc6160a93a2e37d5110df8c5e",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/loader/loader/1.0.0/loader-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "11f735cb3b55c458d470bed9e25254375b518b4b1bad6926783a7026db0f5025"
+      }
+    },
+    "androidx.media3:media3-common:1.9.0": {
+      "media3-common-1.9.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.media3:media3-common:1.9.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "aed17d81e85da98ea766f9232f2a09fa9f1ab1433fbb824a8a4892d0e82ac0fc",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-common/1.9.0/media3-common-1.9.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "714114bf8a56fe44f0f78b499ae7ea3bed52391313794c8abdc1b687700d42aa"
+      }
+    },
+    "androidx.media3:media3-container:1.9.0": {
+      "media3-container-1.9.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.media3:media3-container:1.9.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "0120edcd6ce534b59d9ad4f1c5d8e6683fac283fe1a99359616d21664d5a4fbe",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-container/1.9.0/media3-container-1.9.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "f73cea4fe8a2bf9eb6462bfb7a547d1aaf55395d0007eed6fadb129b56927c0d"
+      }
+    },
+    "androidx.media3:media3-muxer:1.9.0": {
+      "media3-muxer-1.9.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.media3:media3-muxer:1.9.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "47ca0d154bf41be19dff266aef5ca76cc327460233e5db6a09cebfb81dd3b6e6",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-muxer/1.9.0/media3-muxer-1.9.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "452b182d84cfe20d1154d999107b9aac7c218ad8ee208d35d067916a92a02031"
+      }
+    },
+    "androidx.startup:startup-runtime:1.1.1": {
+      "startup-runtime-1.1.1.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.startup:startup-runtime:1.1.1",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "f4114b5c6859bb1bc3caf281cb6d6f25998fa7f7292c64ceaea74a93210e746b",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/startup/startup-runtime/1.1.1/startup-runtime-1.1.1.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "e0a6329a371262fe4c450372b70fdaf33b769ef6917094723787cfce896b1dd3"
+      }
+    },
+    "androidx.tracing:tracing-ktx:1.2.0": {
+      "tracing-ktx-1.2.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.tracing:tracing-ktx:1.2.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "8958b5a0153c1a82cb133703d3d11155898738280a354e92ca1817d7ca6f4cb7",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/tracing/tracing-ktx/1.2.0/tracing-ktx-1.2.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "c33f9cbd931e6190ca38aa09bf8a7a8a19391d4b0fb7a7605a6b59f2d42580d1"
+      }
+    },
+    "androidx.tracing:tracing:1.2.0": {
+      "tracing-1.2.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.tracing:tracing:1.2.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "f34bec4eb58871d31002901377108aaa1ebfe77fa6d882b8b86200b158e26ea1",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/tracing/tracing/1.2.0/tracing-1.2.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "6faa90390d1fdbf0adb9a99bf99de67b94c6c6f35aea9510593a9d17973736a2"
+      }
+    },
+    "androidx.vectordrawable:vectordrawable-animated:1.1.0": {
+      "vectordrawable-animated-1.1.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.vectordrawable:vectordrawable-animated:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "276a20116b705fb75b9003ee9496c56f6fd3b32375fb232472811eba60a040bd",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable-animated/1.1.0/vectordrawable-animated-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "76da2c502371d9c38054df5e2b248d00da87809ed058f3363eae87ce5e2403f8"
+      }
+    },
+    "androidx.vectordrawable:vectordrawable:1.1.0": {
+      "vectordrawable-1.1.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.vectordrawable:vectordrawable:1.1.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "5b0e2d5b2179e54804785cbc21ce5f473b5e1ddd55a57da482e94dcd39492bb2",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable/1.1.0/vectordrawable-1.1.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "46fd633ac01b49b7fcabc263bf098c5a8b9e9a69774d234edcca04fb02df8e26"
+      }
+    },
+    "androidx.versionedparcelable:versionedparcelable:1.1.1": {
+      "versionedparcelable-1.1.1.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.versionedparcelable:versionedparcelable:1.1.1",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "5f51e65873ca612de3838fa90d2ee95b8d040efd31b9c390a19bf94d615cdb2f",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "57e8d93260d18d5b9007c9eed3c64ad159de90c8609ebfc74a347cbd514535a4"
+      }
+    },
+    "androidx.viewpager:viewpager:1.0.0": {
+      "viewpager-1.0.0.aar": {
+        "evidence": [
+          {
+            "coordinate": "androidx.viewpager:viewpager:1.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "1f72f836339d03c6eb013f65075e76ca87075a577578eb4f95f74a3a5d253128",
+            "url": "https://dl.google.com/dl/android/maven2/androidx/viewpager/viewpager/1.0.0/viewpager-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682"
+      }
+    },
+    "com.github.markusfisch:zxing-cpp:v3.1.1.3": {
+      "zxing-cpp-v3.1.1.3.aar": {
+        "evidence": [
+          {
+            "coordinate": "com.github.markusfisch:zxing-cpp:v3.1.1.3",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "7c3106a1d68163842799a84f1966b86cc27a4d0f5af309dedb24f3aa12f4c028",
+            "url": "https://jitpack.io/com/github/markusfisch/zxing-cpp/v3.1.1.3/zxing-cpp-v3.1.1.3.pom"
+          },
+          {
+            "kind": "JitPack AAR wrapper enables writers and links ZXing",
+            "sha256": "06e9e92d4a403e5c55090e7592b9183ceb373912f742c30250f8c02376352075",
+            "url": "https://raw.githubusercontent.com/markusfisch/zxing-cpp/1c3a19a1533083fbf586d19eb2566789007d50ac/wrappers/aar/zxingcpp/src/main/cpp/CMakeLists.txt"
+          },
+          {
+            "kind": "native writer sources include libzint",
+            "sha256": "adf6c4047455207c757e626bdf37a1eb6f89e55f626a22391279d947b25347e2",
+            "url": "https://raw.githubusercontent.com/markusfisch/zxing-cpp/1c3a19a1533083fbf586d19eb2566789007d50ac/core/CMakeLists.txt"
+          }
+        ],
+        "files": [
+          "zxing-cpp-LICENSE.txt",
+          "zint-LICENSE.txt"
+        ],
+        "sha256": "1b158a62deefc2a328f768a698e2e08113a42c53bc91e8355657bbfa40337835"
+      }
+    },
+    "com.google.auto.value:auto-value-annotations:1.6.3": {
+      "auto-value-annotations-1.6.3.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.auto.value:auto-value-annotations:1.6.3",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "e1fc780f7ee025e662b3da72723dbe2ac8dac0a2f8920f265315c4e1be3d765c",
+            "url": "https://repo.maven.apache.org/maven2/com/google/auto/value/auto-value-annotations/1.6.3/auto-value-annotations-1.6.3.pom"
+          },
+          {
+            "coordinate": "com.google.auto.value:auto-value-parent:1.6.3",
+            "declared_licenses": [],
+            "kind": "published parent POM",
+            "sha256": "e59df5732b4cb34d5727181446f9ded9ce4425131a0a1062519eea196de4d8a1",
+            "url": "https://repo.maven.apache.org/maven2/com/google/auto/value/auto-value-parent/1.6.3/auto-value-parent-1.6.3.pom"
+          },
+          {
+            "coordinate": "com.google.auto:auto-parent:7",
+            "declared_licenses": [
+              "Apache 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "a46426fccb5d32705ad9cbbc996f786bd048cc8cbdd21db046500169f15a4356",
+            "url": "https://repo.maven.apache.org/maven2/com/google/auto/auto-parent/7/auto-parent-7.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "0e951fee8c31f60270bc46553a8586001b7b93dbb12aec06373aa99a150392c0"
+      }
+    },
+    "com.google.code.findbugs:jsr305:3.0.2": {
+      "jsr305-3.0.2.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.code.findbugs:jsr305:3.0.2",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "19889dbdf1b254b2601a5ee645b8147a974644882297684c798afe5d63d78dfe",
+            "url": "https://repo.maven.apache.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7"
+      }
+    },
+    "com.google.dagger:dagger:2.59": {
+      "dagger-2.59.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.dagger:dagger:2.59",
+            "declared_licenses": [
+              "Apache 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "0e47846618c7a1b7a8124fd20623a667643d73cbe0a561bb87056151aa967538",
+            "url": "https://repo.maven.apache.org/maven2/com/google/dagger/dagger/2.59/dagger-2.59.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "94d5b23812cc12fa903c9ac4a42978e7e7b2622e6b51c17f8b12037ceece43cd"
+      }
+    },
+    "com.google.errorprone:error_prone_annotations:2.28.0": {
+      "error_prone_annotations-2.28.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.errorprone:error_prone_annotations:2.28.0",
+            "declared_licenses": [
+              "Apache 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "0ce909f13a568148476e5ee200f380f98c75ba08971aaf15db295eb77598ef3a",
+            "url": "https://repo.maven.apache.org/maven2/com/google/errorprone/error_prone_annotations/2.28.0/error_prone_annotations-2.28.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "f3fc8a3a0a4020706a373b00e7f57c2512dd26d1f83d28c7d38768f8682b231e"
+      }
+    },
+    "com.google.guava:failureaccess:1.0.2": {
+      "failureaccess-1.0.2.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.guava:failureaccess:1.0.2",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "19ebc6f4bdb4edbb3d07b6ee994f846b54ef295582a9b5634719ffa9f31d03b2",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.pom"
+          },
+          {
+            "coordinate": "com.google.guava:guava-parent:26.0-android",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "f8698ab46ca996ce889c1afc8ca4f25eb8ac6b034dc898d4583742360016cc04",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064"
+      }
+    },
+    "com.google.guava:guava:33.3.1-android": {
+      "guava-33.3.1-android.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.guava:guava:33.3.1-android",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "c728db6f2705ca3ea6a3cf2cf1260dbeff3a4524249a1b1b900edcfe9d72142f",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.3.1-android/guava-33.3.1-android.pom"
+          },
+          {
+            "coordinate": "com.google.guava:guava-parent:33.3.1-android",
+            "declared_licenses": [
+              "Apache License, Version 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "6e11986ea7250b51f847157e2dc937f32a306804dfce0007a5e81ddb9b95c579",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/33.3.1-android/guava-parent-33.3.1-android.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "2c3e41d1b380f2044d257947a3aa82dabf3ae4b978622745254aa18b6cf89ab0"
+      }
+    },
+    "com.google.guava:listenablefuture:1.0": {
+      "listenablefuture-1.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.guava:listenablefuture:1.0",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "53873caf26bc1ed8a567ea6c939ab2aaa3f47a5e32d5cade95ddf5080d23238a",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/listenablefuture/1.0/listenablefuture-1.0.pom"
+          },
+          {
+            "coordinate": "com.google.guava:guava-parent:26.0-android",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "f8698ab46ca996ce889c1afc8ca4f25eb8ac6b034dc898d4583742360016cc04",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069"
+      }
+    },
+    "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava": {
+      "listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "18d4b1db26153d4e55079ce1f76bb1fe05cdb862ef9954a88cbcc4ff38b8679b",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.pom"
+          },
+          {
+            "coordinate": "com.google.guava:guava-parent:26.0-android",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "f8698ab46ca996ce889c1afc8ca4f25eb8ac6b034dc898d4583742360016cc04",
+            "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "b372a037d4230aa57fbeffdef30fd6123f9c0c2db85d0aced00c91b974f33f99"
+      }
+    },
+    "com.google.j2objc:j2objc-annotations:3.0.0": {
+      "j2objc-annotations-3.0.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.j2objc:j2objc-annotations:3.0.0",
+            "declared_licenses": [
+              "Apache License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "23b3d039e168ad89dd114698e6dd7be383f4a2c577b8877d82c73a6515e74a17",
+            "url": "https://repo.maven.apache.org/maven2/com/google/j2objc/j2objc-annotations/3.0.0/j2objc-annotations-3.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "88241573467ddca44ffd4d74aa04c2bbfd11bf7c17e0c342c94c9de7a70a7c64"
+      }
+    },
+    "com.google.zxing:core:3.5.4": {
+      "core-3.5.4.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.google.zxing:core:3.5.4",
+            "declared_licenses": [],
+            "kind": "published dependency POM",
+            "sha256": "502c7368ae869f15428c020a2432eec9dde7436454f3edd1816e0d4b3d0609bf",
+            "url": "https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.pom"
+          },
+          {
+            "coordinate": "com.google.zxing:zxing-parent:3.5.4",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published parent POM",
+            "sha256": "9133f322d86101c5c478c08ea3d6734dc376423937ddab1aa2a06aae24fc85c9",
+            "url": "https://repo.maven.apache.org/maven2/com/google/zxing/zxing-parent/3.5.4/zxing-parent-3.5.4.pom"
+          }
+        ],
+        "files": [
+          "zxing-java-LICENSE.txt",
+          "zxing-java-NOTICE.txt"
+        ],
+        "sha256": "71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13"
+      }
+    },
+    "javax.inject:javax.inject:1": {
+      "javax.inject-1.jar": {
+        "evidence": [
+          {
+            "coordinate": "javax.inject:javax.inject:1",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "943e12b100627804638fa285805a0ab788a680266531e650921ebfe4621a8bfa",
+            "url": "https://repo.maven.apache.org/maven2/javax/inject/javax.inject/1/javax.inject-1.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "91c77044a50c481636c32d916fd89c9118a72195390452c81065080f957de7ff"
+      }
+    },
+    "org.jetbrains.kotlin:kotlin-stdlib:2.4.10": {
+      "kotlin-stdlib-2.4.10.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains.kotlin:kotlin-stdlib:2.4.10",
+            "declared_licenses": [
+              "Apache-2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "9f81f25e96b919153392ded53bd33216e76624909cfd080a3edb278d44fc34f0",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.4.10/kotlin-stdlib-2.4.10.pom"
+          }
+        ],
+        "files": [
+          "kotlin-stdlib-LICENSE.txt",
+          "kotlin-stdlib-COPYRIGHT.txt"
+        ],
+        "sha256": "4ec0293bc3751423b203f1d8493251c57c42e73eb6377a6b8560d0974ff0a6df"
+      }
+    },
+    "org.jetbrains.kotlinx:atomicfu-jvm:0.28.0": {
+      "atomicfu-jvm-0.28.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains.kotlinx:atomicfu-jvm:0.28.0",
+            "declared_licenses": [
+              "Apache-2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "dd7fad5d5d4b21ca9db0788750b0997ba1db6882ded86e5212f5c83fc51facec",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/atomicfu-jvm/0.28.0/atomicfu-jvm-0.28.0.pom"
+          }
+        ],
+        "files": [
+          "kotlin-atomicfu-LICENSE.txt",
+          "kotlin-atomicfu-NOTICE.txt"
+        ],
+        "sha256": "39576ec46b83412ff7a2909d24cccbba90400e91f9aa67b250309bc0872ecf52"
+      }
+    },
+    "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0": {
+      "kotlinx-coroutines-android-1.11.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0",
+            "declared_licenses": [
+              "Apache-2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "224567420d3e0ed5fef40f789fded45dfd51b162319e28d77d3c9a8dec4821b8",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-android/1.11.0/kotlinx-coroutines-android-1.11.0.pom"
+          }
+        ],
+        "files": [
+          "kotlin-coroutines-LICENSE.txt",
+          "kotlin-coroutines-NOTICE.txt"
+        ],
+        "sha256": "c2cb206d27017c7d1bf5ff179787397543d13748dbabb0d7237e1585e0b29044"
+      }
+    },
+    "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0": {
+      "kotlinx-coroutines-core-jvm-1.11.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0",
+            "declared_licenses": [
+              "Apache-2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "dd54b97aa3fab91fc24f5df2916c22be9429a339d2f45b7ff092332f6c19dc39",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.11.0/kotlinx-coroutines-core-jvm-1.11.0.pom"
+          }
+        ],
+        "files": [
+          "kotlin-coroutines-LICENSE.txt",
+          "kotlin-coroutines-NOTICE.txt"
+        ],
+        "sha256": "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa"
+      }
+    },
+    "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.7.3": {
+      "kotlinx-serialization-core-jvm-1.7.3.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.7.3",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "734f5f749208dd0bef3d98caa594cf9222afdf0fee5b6843347a8fe64e240427",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/1.7.3/kotlinx-serialization-core-jvm-1.7.3.pom"
+          }
+        ],
+        "files": [
+          "kotlin-serialization-LICENSE.txt",
+          "kotlin-serialization-NOTICE.txt"
+        ],
+        "sha256": "f0adde45864144475385cf4aa7e0b7feb27f61fcf9472665ed98cc971b06b1eb"
+      }
+    },
+    "org.jetbrains:annotations:23.0.0": {
+      "annotations-23.0.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jetbrains:annotations:23.0.0",
+            "declared_licenses": [
+              "The Apache Software License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "c9490f655132328df2cfbcfdf743f53fc3916d6c1d10437175a6ca6e3a67771c",
+            "url": "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/23.0.0/annotations-23.0.0.pom"
+          }
+        ],
+        "files": [
+          "jetbrains-annotations-LICENSE.txt"
+        ],
+        "sha256": "7b0f19724082cbfcbc66e5abea2b9bc92cf08a1ea11e191933ed43801eb3cd05"
+      }
+    },
+    "org.jspecify:jspecify:1.0.0": {
+      "jspecify-1.0.0.jar": {
+        "evidence": [
+          {
+            "coordinate": "org.jspecify:jspecify:1.0.0",
+            "declared_licenses": [
+              "The Apache License, Version 2.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "cdab929a3b95211f43d2090c5e2d0dfe8465960e378bc32b35841dab324433a6",
+            "url": "https://repo.maven.apache.org/maven2/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.pom"
+          }
+        ],
+        "files": [
+          "apache-2.0.txt"
+        ],
+        "sha256": "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab"
+      }
+    }
+  },
+  "format": 1,
+  "requires_version_catalog": [
+    "androidx.camera:camera-core",
+    "com.github.markusfisch:zxing-cpp"
+  ],
+  "texts": {
+    "apache-2.0.txt": {
+      "path": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    },
+    "jetbrains-annotations-LICENSE.txt": {
+      "path": "texts/jetbrains-annotations-LICENSE.txt",
+      "sha256": "8c1e966c7855fb54027bcaf6ebe7a43abe4785791e8cf9148c363761d493d097",
+      "url": "https://raw.githubusercontent.com/JetBrains/java-annotations/23.0.0/LICENSE.txt"
+    },
+    "kotlin-atomicfu-LICENSE.txt": {
+      "path": "texts/kotlin-atomicfu-LICENSE.txt",
+      "sha256": "f4def61b03500df363b99b1781d37b345d335129d33e28d7193de2e6bdb33e96",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx-atomicfu/0.28.0/LICENSE.txt"
+    },
+    "kotlin-atomicfu-NOTICE.txt": {
+      "path": "texts/kotlin-atomicfu-NOTICE.txt",
+      "sha256": "2b1db3aa8302414ea2bb1be5391110268b4611a11c9c3d28e34bf3acfddc9ef4",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx-atomicfu/0.28.0/license/NOTICE.txt"
+    },
+    "kotlin-coroutines-LICENSE.txt": {
+      "path": "texts/kotlin-coroutines-LICENSE.txt",
+      "sha256": "b1febe6399dffb10d19d35e7663ab16300c93cb0476a94115df1cc0097a8ffd8",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx.coroutines/1.11.0/LICENSE.txt"
+    },
+    "kotlin-coroutines-NOTICE.txt": {
+      "path": "texts/kotlin-coroutines-NOTICE.txt",
+      "sha256": "1ab6de67ef738bffae63f9aa6a8798a35e87341c83ea28d09c8dc8ca6993232a",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx.coroutines/1.11.0/license/NOTICE.txt"
+    },
+    "kotlin-serialization-LICENSE.txt": {
+      "path": "texts/kotlin-serialization-LICENSE.txt",
+      "sha256": "c5accbbd8546e94c34aed24afe689a617627d18eed5a6c48277e48db57c23851",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx.serialization/v1.7.3/LICENSE.txt"
+    },
+    "kotlin-serialization-NOTICE.txt": {
+      "path": "texts/kotlin-serialization-NOTICE.txt",
+      "sha256": "ec77bba5c852830abfdefcdefbf4a22577ff4df79ec323a898d5100ca1d6f8d6",
+      "url": "https://raw.githubusercontent.com/Kotlin/kotlinx.serialization/v1.7.3/license/NOTICE.txt"
+    },
+    "kotlin-stdlib-COPYRIGHT.txt": {
+      "path": "texts/kotlin-stdlib-COPYRIGHT.txt",
+      "sha256": "8f1a1700adb5490604c6094fb137bf73f6c28d3ee554b58f3ff8ef975a79672d",
+      "url": "https://raw.githubusercontent.com/JetBrains/kotlin/v2.4.10/license/COPYRIGHT.txt"
+    },
+    "kotlin-stdlib-LICENSE.txt": {
+      "path": "texts/apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://raw.githubusercontent.com/JetBrains/kotlin/v2.4.10/license/LICENSE.txt"
+    },
+    "libyuv-LICENSE.txt": {
+      "path": "texts/libyuv-LICENSE.txt",
+      "sha256": "2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f",
+      "url": "https://android.googlesource.com/platform/external/libyuv/+/90d76844684cef40ef378f328a328b13b8893a1a/LICENSE?format=TEXT"
+    },
+    "libyuv-PATENTS.txt": {
+      "path": "texts/libyuv-PATENTS.txt",
+      "sha256": "4da84211f947c6f9f7dd8fbce513e1522e01833407ae732b8c9a2bbb75fed495",
+      "url": "https://android.googlesource.com/platform/external/libyuv/+/90d76844684cef40ef378f328a328b13b8893a1a/PATENTS?format=TEXT"
+    },
+    "zint-LICENSE.txt": {
+      "path": "texts/zint-LICENSE.txt",
+      "sha256": "d69af7f2442fcde1c3372cbbb43907fa1f4b3a91ef3899be69dd3a726dc255a4",
+      "url": "https://raw.githubusercontent.com/zint/zint/55541e139e62b9209b71cd9b0ba9010cec28b1d9/LICENSE"
+    },
+    "zxing-cpp-LICENSE.txt": {
+      "path": "texts/zxing-cpp-LICENSE.txt",
+      "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+      "url": "https://raw.githubusercontent.com/markusfisch/zxing-cpp/1c3a19a1533083fbf586d19eb2566789007d50ac/LICENSE"
+    },
+    "zxing-java-LICENSE.txt": {
+      "path": "texts/zxing-java-LICENSE.txt",
+      "sha256": "3f62881f0566227a24b12e5a754cc79f39aaa94883038e95c94812e1f50af42f",
+      "url": "https://raw.githubusercontent.com/zxing/zxing/zxing-3.5.4/LICENSE"
+    },
+    "zxing-java-NOTICE.txt": {
+      "path": "texts/zxing-java-NOTICE.txt",
+      "sha256": "4db4b60aace29ec6c5c4f13ca9cac1930d3c0c54bcc67dceead0c10771120e66",
+      "url": "https://raw.githubusercontent.com/zxing/zxing/zxing-3.5.4/NOTICE"
+    }
+  }
+}

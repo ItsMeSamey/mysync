@@ -1056,6 +1056,97 @@
     "upstream": "iced-rs/iced",
     "version": "0.14.2"
   },
+  "jni-macros@0.22.4": {
+    "authors_declared": [],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/a60eea8175145316/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/33045a124105c939d1e2cbdcb5a39e5d868ffa03/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/fea1d5bf3dd71605/LICENSE-MIT",
+        "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/33045a124105c939d1e2cbdcb5a39e5d868ffa03/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "name": "jni-macros",
+    "published_notices": {},
+    "registry_checksum": "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3",
+    "repository_declared": "https://github.com/jni-rs/jni-rs",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "5b271175fb5d736bf6e71f696a8829f37c6c00391065111526d7e43fdeb537e1",
+      "Cargo.toml": "c473e169667d41adddd70480939538b814cbd45006f942ba33e2c83558402719",
+      "Cargo.toml.orig": "cfa3ca54bc23baa582a42df863f397debe8c4312a80ead221e8e049b834f93b5",
+      "README.md": "63f0514a834dc4edb120465921d35191377db10f1351c2ccba9285582ae25618"
+    },
+    "upstream_commit": "33045a124105c939d1e2cbdcb5a39e5d868ffa03",
+    "version": "0.22.4"
+  },
+  "jni-sys-macros@0.4.1": {
+    "authors_declared": [
+      "Robert Bragg <robert@sixbynine.org>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/c6596eb7be8581c1/LICENSE-APACHE",
+        "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/1d85bd754b04ceec/LICENSE-MIT",
+        "sha256": "1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "name": "jni-sys-macros",
+    "published_notices": {},
+    "registry_checksum": "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264",
+    "repository_declared": "https://github.com/jni-rs/jni-sys",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "1824b83bc25a1e245bcb97a6503105bfe07078a47cddc924c6b7db91e8852f45",
+      "Cargo.toml": "b5a9f66e6501e17d0e790fecffa657df060b1bc41ac4d5f8cb5d7388098326a4",
+      "Cargo.toml.orig": "6501ef93eff9b37ab65ec846bd06992d79cc28d8ef1f02f13b0488ff441ed90a",
+      "README.md": "ef1675faf00be6648252c7af3ec1c5cc18a93e20dadd62a90bf32a074e6cdf18"
+    },
+    "upstream_commit": "64d77b7a5f119d7b55b4e2c169a4668067ff59e6",
+    "version": "0.4.1"
+  },
+  "jni@0.22.4": {
+    "authors_declared": [
+      "jni team"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/a60eea8175145316/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/fea1d5bf3dd71605/LICENSE-MIT",
+        "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "name": "jni",
+    "published_notices": {},
+    "registry_checksum": "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498",
+    "repository_declared": "https://github.com/jni-rs/jni-rs",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "0619bb2725fac7b26a1935d1379d5eea7427eb987731a982500389de5efd5b8b",
+      "Cargo.toml": "c49920826559d3b55b635c743ca9b2a463db421541782c6896aad28d43599640",
+      "Cargo.toml.orig": "420d0c6c04c3579946386ceea541bf5dd5f564b6b190e76568cce83bad0b9db3",
+      "README.md": "1bca3c013019e523686966a36fe6f74d7436331547d202a8f042c5fa4c39226c"
+    },
+    "upstream_commit": "5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7",
+    "version": "0.22.4"
+  },
   "khronos_api@3.1.0": {
     "authors_declared": [
       "Brendan Zabarauskas <bjzaba@yahoo.com.au>",

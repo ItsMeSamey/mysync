@@ -142,15 +142,21 @@ def copy_desktop_notices(artifact: Path) -> Path:
     return _copy_notices(artifact, _DESKTOP_NOTICES)
 
 
-def copy_resolved_desktop_notices(artifact: Path, metadata: dict) -> Path:
-    """Supplement fixed notices with actual licenses for this target/feature graph."""
-    artifact = _regular_file(artifact)
+def dependency_notice_collector():
+    """Load the shared Rust notice collector without running its Linux entry point."""
     spec = importlib.util.spec_from_file_location(
         "centeral_dependency_notices", ROOT / "scripts/package-linux.py")
     if spec is None or spec.loader is None:
         raise ValueError("Dependency notice collector is unavailable")
     collector = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(collector)
+    return collector
+
+
+def copy_resolved_desktop_notices(artifact: Path, metadata: dict) -> Path:
+    """Supplement fixed notices with actual licenses for this target/feature graph."""
+    artifact = _regular_file(artifact)
+    collector = dependency_notice_collector()
     # Resolve every required license before changing a previously packaged sidecar.
     # This reuses the collector only, never its Linux build or install entry point.
     with tempfile.TemporaryDirectory(prefix=".dependency-notices-", dir=artifact.parent) as temporary:

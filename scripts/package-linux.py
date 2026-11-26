@@ -156,7 +156,7 @@ def locked_registry_notices(package: dict, directory: Path) -> tuple[set[Path], 
     name, version = package["name"], package["version"]
     if package.get("source") != source or package["id"] != f"{source}#{name}@{version}":
         return set(), {}
-    if digest(NOTICE_CATALOG) != "10d690bf3f7c419f5d1e0dd7e4f12dd38f7c78540230ab5dbd3ffea0b39fdee4":
+    if digest(NOTICE_CATALOG) != "a7d29f74988501faef7328e231038a279da0835e621e7ff63b2d6a73060a75d3":
         raise ValueError("Registry notice catalog digest mismatch")
     note = json.loads(NOTICE_CATALOG.read_text()).get(f"{name}@{version}")
     if note is None:
@@ -246,9 +246,14 @@ def package_dependency_notices(metadata: dict, output: Path, *,
         selected.add(key)
         pending.extend(dep["pkg"] for dep in nodes[key]["deps"]
                        if dependency_enabled(packages[key], nodes[key], dep, packages[dep["pkg"]]))
+    package_selected_dependency_notices([packages[key] for key in sorted(selected)], output)
+
+
+def package_selected_dependency_notices(packages: list[dict], output: Path) -> None:
+    """Write notices for an already selected set of Cargo package identities."""
     index = []
-    for key in sorted(selected):
-        package = packages[key]
+    for package in sorted(packages, key=lambda item: item["id"]):
+        key = package["id"]
         directory = Path(package["manifest_path"]).parent
         licenses: set[Path] = set()
         declared = package.get("license_file")

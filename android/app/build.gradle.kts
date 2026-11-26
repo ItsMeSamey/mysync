@@ -5,6 +5,7 @@ plugins {
 }
 
 apply(from = "../first-party-notices.gradle")
+apply(from = "../runtime-notices.gradle")
 
 // NavigationEvent DTO annotations are binary-only; native Views need no Compose runtime.
 configurations.configureEach {
@@ -131,6 +132,8 @@ val buildRustQa = registerRustBuildTask("buildRustQa", "qa", listOf("--profile",
 tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(buildRustDebug) }
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(buildRustRelease) }
 tasks.matching { it.name == "preQaBuild" }.configureEach { dependsOn(buildRustQa) }
+
+apply(from = "../rust-jni-notices.gradle")
 
 dependencies {
     implementation(project(":native-ui"))

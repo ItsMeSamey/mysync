@@ -311,6 +311,171 @@
     "upstream": "AccessKit/accesskit",
     "version": "0.24.0"
   },
+  "accesskit_windows@0.35.1": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      },
+      {
+        "excerpts": [
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/adapter.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "f4342311058a86cb67aa7526bce5f874dddf11c9295c160591b46781387a6376"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/context.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "c03df25bdec7f70c0b2fd90ea5308d9dc27032bec73005ac57712d33f12e6a73"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/filters.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "744374b547065b153123c80028f129f5c6bb53052660205e1a2f231c3e169f64"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/lib.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "8a6f20ed5354c9834d88a59091c764f65aa31359f81c57386fe06e9d806e9396"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/node.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "160ff7058edfcb84b8651d4f0111e8839cd1e63c2f08bb309ef65c9e028efb67"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/node.rs",
+            "lines": [
+              6,
+              9
+            ],
+            "source_sha256": "160ff7058edfcb84b8651d4f0111e8839cd1e63c2f08bb309ef65c9e028efb67"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/subclass.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "69bb742d5451f2cff1c2110e77782948cb751aaad3302c5b1453ebf8b3d20a9e"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/tests/mod.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "de33703d001a741529e6248c5165a5f3effa1115d1ef2db6f115adcc45ca5d04"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/tests/simple.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "828c3c036bebb9113cb289dd033d6163345c8e746015f4b15fc80fdfc2b5479f"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/tests/subclassed.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "065da83e1db3e53ccbade3eff8bbbb4891d23085a3a4ac308c513de24d8df80d"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/text.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "7f2493b559f0b04884e201d897981a3cce47b2c571863d37ffddb1bb695e5c55"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/util.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "9a8eda748e568ea480d7bc5d406d868f4ca0fd245ed18557707d219d43ddcd9a"
+          },
+          {
+            "archive_member": "accesskit_windows-0.35.1/src/window_handle.rs",
+            "lines": [
+              1,
+              4
+            ],
+            "source_sha256": "dec1d78c81784a18c50f066e89d57d0fe02a7c9199a11e47a0833f8b9113d8c2"
+          }
+        ],
+        "path": "texts/37c5afa3185a9dad/SOURCE-NOTICES.txt",
+        "sha256": "37c5afa3185a9dad092560a52330f7918a464895edfb5626c36797472fba715d",
+        "url": "https://static.crates.io/crates/accesskit_windows/accesskit_windows-0.35.1.crate"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "adapters/windows",
+    "name": "accesskit_windows",
+    "published_archive_url": "https://static.crates.io/crates/accesskit_windows/accesskit_windows-0.35.1.crate",
+    "published_notices": {},
+    "registry_checksum": "ce63f35d6bdcf59f26b76b3379063f738e6412cef46999cc772d46aa3de35adb",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "907209c630130bd8cc6225facfac28e5e95f2a4ca8e36b933922c5e060eecd96",
+      "Cargo.toml.orig": "4db3a53d14e8c55d858ef911e5952f4be053024c719599b735967e4c8e40a381",
+      "src/adapter.rs": "f4342311058a86cb67aa7526bce5f874dddf11c9295c160591b46781387a6376",
+      "src/context.rs": "c03df25bdec7f70c0b2fd90ea5308d9dc27032bec73005ac57712d33f12e6a73",
+      "src/filters.rs": "744374b547065b153123c80028f129f5c6bb53052660205e1a2f231c3e169f64",
+      "src/lib.rs": "8a6f20ed5354c9834d88a59091c764f65aa31359f81c57386fe06e9d806e9396",
+      "src/node.rs": "160ff7058edfcb84b8651d4f0111e8839cd1e63c2f08bb309ef65c9e028efb67",
+      "src/subclass.rs": "69bb742d5451f2cff1c2110e77782948cb751aaad3302c5b1453ebf8b3d20a9e",
+      "src/tests/mod.rs": "de33703d001a741529e6248c5165a5f3effa1115d1ef2db6f115adcc45ca5d04",
+      "src/tests/simple.rs": "828c3c036bebb9113cb289dd033d6163345c8e746015f4b15fc80fdfc2b5479f",
+      "src/tests/subclassed.rs": "065da83e1db3e53ccbade3eff8bbbb4891d23085a3a4ac308c513de24d8df80d",
+      "src/text.rs": "7f2493b559f0b04884e201d897981a3cce47b2c571863d37ffddb1bb695e5c55",
+      "src/util.rs": "9a8eda748e568ea480d7bc5d406d868f4ca0fd245ed18557707d219d43ddcd9a",
+      "src/window_handle.rs": "dec1d78c81784a18c50f066e89d57d0fe02a7c9199a11e47a0833f8b9113d8c2"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.35.1"
+  },
   "accesskit_winit@0.34.1": {
     "authors_declared": [
       "The AccessKit contributors"
@@ -351,6 +516,150 @@
     },
     "upstream": "AccessKit/accesskit",
     "version": "0.34.1"
+  },
+  "clipboard-win@5.4.1": {
+    "authors_declared": [
+      "Douman <douman@gmx.se>"
+    ],
+    "declared_license": "BSL-1.0",
+    "files": [
+      {
+        "path": "texts/c9bff75738922193/LICENSE",
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "url": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/3b27cf2bfd1adcfa6e0264eb51c1025ddaf0f342/LICENSE"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "",
+    "name": "clipboard-win",
+    "published_archive_url": "https://static.crates.io/crates/clipboard-win/clipboard-win-5.4.1.crate",
+    "published_notices": {},
+    "registry_checksum": "bde03770d3df201d4fb868f2c9c59e66a3e4e2bd06692a0fe701e7103c7e84d4",
+    "repository_declared": "https://github.com/DoumanAsh/clipboard-win",
+    "revision": "3b27cf2bfd1adcfa6e0264eb51c1025ddaf0f342",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "9ac15b717bdd816895d817d4f08b3acc55a0d2cf8fad4e4b30027f6ceec880bb",
+      "Cargo.toml.orig": "039fe75560600788fffd9b1b9a771e9e1ef8a9b651b629de11cbfae56f38f7ba"
+    },
+    "upstream": "DoumanAsh/clipboard-win",
+    "version": "5.4.1"
+  },
+  "gl_generator@0.14.0": {
+    "authors_declared": [
+      "Brendan Zabarauskas <bjzaba@yahoo.com.au>",
+      "Corey Richardson",
+      "Arseny Kapoulkine"
+    ],
+    "declared_license": "Apache-2.0",
+    "files": [
+      {
+        "path": "texts/cfc7749b96f63bd3/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE"
+      },
+      {
+        "excerpts": [
+          {
+            "archive_member": "gl_generator-0.14.0/generators/debug_struct_gen.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "6fecccf8e57d4be93ea2657328d6e111ca44bc69542a5522cd7360d80ca64630"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/generators/global_gen.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "1696013af16bb92a3fa7cf3802a57ec6f7ba460322ede33aa2af30fc9911bd98"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/generators/mod.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "100a1da965bf11eaa9fad48a06c7856b60f48363a4a707e34ba97938bedae0b8"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/generators/static_gen.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "925a9401e27358a466baadfb660056a24394cf2fa21f5613e2d7f50ab8935e71"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/generators/static_struct_gen.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "eb08e6e59b0e0947c4ab263a0749efbb28430c5741634c413a2be011fcdad88f"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/generators/struct_gen.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "fa1bcda4501a597922be7c7ef4ad13738536a9c97529996671e264acd709c680"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/lib.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "6f47da878479b503b5202bda84ad8935607264ac03c0b68203109fad9cd479db"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/registry/mod.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "84eed5c113b322e5267b2b130987e6bb726b4e7c38ce50292cd6cc57b8e06994"
+          },
+          {
+            "archive_member": "gl_generator-0.14.0/registry/parse.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "5cb781082014f143b06ef7d3678f3c4ca59133a5732d4e136fd750b78fb9453f"
+          }
+        ],
+        "path": "texts/6c2fa4f6587e0ba4/SOURCE-NOTICES.txt",
+        "sha256": "6c2fa4f6587e0ba45724ffedf927a7c81f7711e54f9a3da271ff4c6e0cb9ea93",
+        "url": "https://static.crates.io/crates/gl_generator/gl_generator-0.14.0.crate"
+      }
+    ],
+    "homepage_declared": "https://github.com/brendanzab/gl-rs/",
+    "member": "gl_generator",
+    "name": "gl_generator",
+    "published_archive_url": "https://static.crates.io/crates/gl_generator/gl_generator-0.14.0.crate",
+    "published_notices": {},
+    "registry_checksum": "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d",
+    "repository_declared": "https://github.com/brendanzab/gl-rs/",
+    "revision": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "3a04551479651e2330918d90182cbd9a286b491fe2d386c5ee1459c1d4c220d2",
+      "Cargo.toml.orig": "4daaaac088657de6c5b6223ca9f890b8b5621f073068c65c0d759b0625d36280",
+      "generators/debug_struct_gen.rs": "6fecccf8e57d4be93ea2657328d6e111ca44bc69542a5522cd7360d80ca64630",
+      "generators/global_gen.rs": "1696013af16bb92a3fa7cf3802a57ec6f7ba460322ede33aa2af30fc9911bd98",
+      "generators/mod.rs": "100a1da965bf11eaa9fad48a06c7856b60f48363a4a707e34ba97938bedae0b8",
+      "generators/static_gen.rs": "925a9401e27358a466baadfb660056a24394cf2fa21f5613e2d7f50ab8935e71",
+      "generators/static_struct_gen.rs": "eb08e6e59b0e0947c4ab263a0749efbb28430c5741634c413a2be011fcdad88f",
+      "generators/struct_gen.rs": "fa1bcda4501a597922be7c7ef4ad13738536a9c97529996671e264acd709c680",
+      "lib.rs": "6f47da878479b503b5202bda84ad8935607264ac03c0b68203109fad9cd479db",
+      "registry/mod.rs": "84eed5c113b322e5267b2b130987e6bb726b4e7c38ce50292cd6cc57b8e06994",
+      "registry/parse.rs": "5cb781082014f143b06ef7d3678f3c4ca59133a5732d4e136fd750b78fb9453f"
+    },
+    "upstream": "brendanzab/gl-rs",
+    "version": "0.14.0"
   },
   "gpu-alloc-types@0.3.1": {
     "authors_declared": [
@@ -746,6 +1055,174 @@
     },
     "upstream": "iced-rs/iced",
     "version": "0.14.2"
+  },
+  "khronos_api@3.1.0": {
+    "authors_declared": [
+      "Brendan Zabarauskas <bjzaba@yahoo.com.au>",
+      "Corey Richardson",
+      "Arseny Kapoulkine",
+      "Pierre Krieger <pierre.krieger1708@gmail.com>"
+    ],
+    "declared_license": "Apache-2.0",
+    "files": [
+      {
+        "path": "texts/cfc7749b96f63bd3/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE"
+      },
+      {
+        "path": "texts/bf4da21bd20bcfb5/LICENSE-ANGLE",
+        "sha256": "bf4da21bd20bcfb5b60b7ecc67fa864a79be049e21d6178076887f178dd6c71a",
+        "url": "https://raw.githubusercontent.com/google/angle/7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE"
+      },
+      {
+        "excerpts": [
+          {
+            "archive_member": "khronos_api-3.1.0/api/xml/gl.xml",
+            "lines": [
+              3,
+              25
+            ],
+            "source_sha256": "7dae830ddacefd2af92aef2b438ff89f90fb5496f596dec8282b212eb4fc51e3"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api/xml/glx.xml",
+            "lines": [
+              3,
+              25
+            ],
+            "source_sha256": "338cee03c97e78aa167dd667407ab973f4bc656c58cf9002aa54fa78b2f9ff32"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api/xml/wgl.xml",
+            "lines": [
+              3,
+              27
+            ],
+            "source_sha256": "41e0a2182217b099b1628757956cb103cea9660e830f4d2f9fa07bf3a3679feb"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_angle/scripts/egl.xml",
+            "lines": [
+              3,
+              24
+            ],
+            "source_sha256": "523fc17745545daca85c5b107b4a4c1a23dd3de39f70e499c77249e3dd6569ec"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_angle/scripts/egl_angle_ext.xml",
+            "lines": [
+              3,
+              10
+            ],
+            "source_sha256": "98c60fa9fe46f50dd4e101c2262b4293adeeae48a18c39ad63dc085e639b6096"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_angle/scripts/gl.xml",
+            "lines": [
+              3,
+              25
+            ],
+            "source_sha256": "baac3f2e27b4949773f4ee2e6ed8e43a2ae96a428b9d73ae9d1e9c0c404cae1f"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_angle/scripts/gl_angle_ext.xml",
+            "lines": [
+              3,
+              10
+            ],
+            "source_sha256": "dcf1ca2ce9536bd2ea6cab6e93ce0a37821793a9ed12f280f005a3459e2905e8"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_angle/scripts/wgl.xml",
+            "lines": [
+              3,
+              27
+            ],
+            "source_sha256": "41e0a2182217b099b1628757956cb103cea9660e830f4d2f9fa07bf3a3679feb"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_egl/api/egl.xml",
+            "lines": [
+              3,
+              24
+            ],
+            "source_sha256": "523fc17745545daca85c5b107b4a4c1a23dd3de39f70e499c77249e3dd6569ec"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_webgl/specs/latest/1.0/webgl.idl",
+            "lines": [
+              6,
+              25
+            ],
+            "source_sha256": "9bd8707845fb68ff349f95b320582160423ee4cdf47294cbd980933b3b25dae9"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/api_webgl/specs/latest/2.0/webgl2.idl",
+            "lines": [
+              6,
+              25
+            ],
+            "source_sha256": "4e9ba68c298e76e85f312f86d474975da4ce656e35c2ad4a8c706437d50253a1"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/build.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "88b55daa5f6f0c90e1ab906c08b74834671316bdadc88d7cc25adfa19fc57e62"
+          },
+          {
+            "archive_member": "khronos_api-3.1.0/src/lib.rs",
+            "lines": [
+              1,
+              13
+            ],
+            "source_sha256": "befbc0e187097e6c9da1ecbd79e0e1af462b6f6466108247745f6aa38abe0673"
+          }
+        ],
+        "path": "texts/a2dfd0b195f88409/SOURCE-NOTICES.txt",
+        "sha256": "a2dfd0b195f884099160869178ea631de901f31958df09410c56d0f017be5e61",
+        "url": "https://static.crates.io/crates/khronos_api/khronos_api-3.1.0.crate"
+      }
+    ],
+    "homepage_declared": "https://github.com/brendanzab/gl-rs/",
+    "member": "khronos_api",
+    "name": "khronos_api",
+    "published_archive_url": "https://static.crates.io/crates/khronos_api/khronos_api-3.1.0.crate",
+    "published_notices": {},
+    "registry_checksum": "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc",
+    "repository_declared": "https://github.com/brendanzab/gl-rs/",
+    "revision": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "09de2fe5ad503839def621c48b94a7d74f29393acd482b49c0cccf2fe0664da1",
+      "Cargo.toml.orig": "4a1ac66b226935a2ce69cca4c1c56be36cea83a5da382514db5ea967568e3ca9",
+      "api/xml/gl.xml": "7dae830ddacefd2af92aef2b438ff89f90fb5496f596dec8282b212eb4fc51e3",
+      "api/xml/glx.xml": "338cee03c97e78aa167dd667407ab973f4bc656c58cf9002aa54fa78b2f9ff32",
+      "api/xml/wgl.xml": "41e0a2182217b099b1628757956cb103cea9660e830f4d2f9fa07bf3a3679feb",
+      "api_angle/scripts/egl.xml": "523fc17745545daca85c5b107b4a4c1a23dd3de39f70e499c77249e3dd6569ec",
+      "api_angle/scripts/egl_angle_ext.xml": "98c60fa9fe46f50dd4e101c2262b4293adeeae48a18c39ad63dc085e639b6096",
+      "api_angle/scripts/gl.xml": "baac3f2e27b4949773f4ee2e6ed8e43a2ae96a428b9d73ae9d1e9c0c404cae1f",
+      "api_angle/scripts/gl_angle_ext.xml": "dcf1ca2ce9536bd2ea6cab6e93ce0a37821793a9ed12f280f005a3459e2905e8",
+      "api_angle/scripts/wgl.xml": "41e0a2182217b099b1628757956cb103cea9660e830f4d2f9fa07bf3a3679feb",
+      "api_egl/api/egl.xml": "523fc17745545daca85c5b107b4a4c1a23dd3de39f70e499c77249e3dd6569ec",
+      "api_webgl/specs/latest/1.0/webgl.idl": "9bd8707845fb68ff349f95b320582160423ee4cdf47294cbd980933b3b25dae9",
+      "api_webgl/specs/latest/2.0/webgl2.idl": "4e9ba68c298e76e85f312f86d474975da4ce656e35c2ad4a8c706437d50253a1",
+      "build.rs": "88b55daa5f6f0c90e1ab906c08b74834671316bdadc88d7cc25adfa19fc57e62",
+      "src/lib.rs": "befbc0e187097e6c9da1ecbd79e0e1af462b6f6466108247745f6aa38abe0673"
+    },
+    "upstream": "brendanzab/gl-rs",
+    "upstream_components": {
+      "api_angle": {
+        "gitmodules_sha256": "6024f0df9ac9609199b69ec9bbaf3e37a73f93f306336b6ab832f63a1df4288b",
+        "parent_tree": "87ca063633db8cac918192f3917940eafe6447f2",
+        "parent_tree_url": "https://api.github.com/repos/brendanzab/gl-rs/git/trees/87ca063633db8cac918192f3917940eafe6447f2",
+        "repository": "https://github.com/google/angle",
+        "revision": "7403dd2cd3764fe96660fe09892e764e9ae1dbca"
+      }
+    },
+    "version": "3.1.0"
   },
   "lyon@1.0.19": {
     "authors_declared": [

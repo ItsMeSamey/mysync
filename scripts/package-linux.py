@@ -156,7 +156,7 @@ def locked_registry_notices(package: dict, directory: Path) -> tuple[set[Path], 
     name, version = package["name"], package["version"]
     if package.get("source") != source or package["id"] != f"{source}#{name}@{version}":
         return set(), {}
-    if digest(NOTICE_CATALOG) != "97688dd6f71cdd23b325a4ca710ad96340d4b26195d7a366af13b5ad2c0c01e8":
+    if digest(NOTICE_CATALOG) != "10d690bf3f7c419f5d1e0dd7e4f12dd38f7c78540230ab5dbd3ffea0b39fdee4":
         raise ValueError("Registry notice catalog digest mismatch")
     note = json.loads(NOTICE_CATALOG.read_text()).get(f"{name}@{version}")
     if note is None:

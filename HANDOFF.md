@@ -476,10 +476,20 @@ and saved folder remained, and Files again recorded No changes. The system
 notification prompt was declined, and the incoming launcher was restored.
 This covers Main's embedded folder setup and cold reopen on fresh app state.
 
-Full production readiness remains incomplete. Actual Linux and Windows Sync
-notice ZIPs passed byte checks with the previously qualified executables;
-this is not a new native build or complete third-party redistribution check.
-The Windows notice layout fixture also passed. A Main Release APK from
+Actual Linux and Windows Sync notice ZIPs passed byte checks with the
+previously qualified executables. The Windows notice layout fixture also
+passed. Main's resolved desktop notice collection then passed for all 486
+packages in the qualified Linux build and all 437 in the Windows build. Four
+Windows imports needed their own upstream texts: AccessKit Windows,
+clipboard-win, gl_generator and khronos_api. Their exact-package supplements
+preserve upstream attribution and licenses. Three focused notice regressions
+passed. The production scripts' exact metadata options also collected all
+494 Linux and 420 Windows packages with no missing notices; source and output
+bytes matched. These are metadata and notice-copy checks, with no new native
+build, helper execution, installer or runtime qualification. The supplements
+were checked against their published archives and pinned upstream sources;
+existing registry notices were byte-checked against the retained cache, not
+redownloaded and independently revalidated. A Main Release APK from
 `d9c6703` with Sync `2c9618d` built with actual exit zero and passed exact notice
 bytes, package identity, JNI provenance and 16 KiB alignment checks. That
 packaging build reused the verified native libraries. Final Debug and Release

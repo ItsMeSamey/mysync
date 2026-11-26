@@ -43,6 +43,20 @@ each selected tab and settled heading matched, and the original launcher
 returned. Reviewed captures show readable content and controls. Final Sync
 Release installed in place while preserving the package set and QA app; its
 folder save/reopen check remains pending.
+
+The new x86-64 Linux Sync distribution built from published Main `76425148`
+and Sync `9a2b62c` with actual exit 0. Its ZIP, extracted executable and manifest
+matched, and all 311 compiled-package notices passed. In a private native
+desktop session, a nonempty local folder passed keyboard draft/picker
+cancellation, save and fresh-process reopen at the 560×480 minimum. The name,
+path, account and space ID matched across launches; both showed a completed
+local cycle. The marker's name, size and SHA-256 were unchanged. Both Sync
+processes and the source-equivalent Main closed normally with exit 0; no owned
+process remained. The native chooser's autocomplete required correcting its
+location text before confirmation, using the keyboard in the same picker.
+The test helper's full-frame guard also required fresh observations when the
+Last Sync timer changed; rejected stale inputs were not app failures. This is
+ordinary local persistence evidence, not cross-device synchronization evidence.
 See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime

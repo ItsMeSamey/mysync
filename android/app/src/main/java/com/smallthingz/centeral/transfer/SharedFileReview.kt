@@ -72,7 +72,6 @@ internal class SharedFileActivity internal constructor(
         private set
     var requestedSubmittedTransfer by mutableStateOf<SubmittedSharedTransfer?>(null)
         private set
-    private val pickers = SharedFilePickers(activity, owner, ::sourceResult, ::destinationResult)
     private var previewedFile: Pair<String, Int>? = null
     private var reviewOnResume: String? = null
     var freshReviewId by mutableStateOf<String?>(null)
@@ -82,6 +81,9 @@ internal class SharedFileActivity internal constructor(
         override fun onPause(owner: LifecycleOwner) { clearFreshReview() }
         override fun onStop(owner: LifecycleOwner) { clearFreshReview() }
     }
+
+    // Registering an original picker can synchronously deliver its restored result.
+    private val pickers = SharedFilePickers(activity, owner, ::sourceResult, ::destinationResult)
 
     init { activity.lifecycle.addObserver(reviewLifecycle) }
 
@@ -174,7 +176,6 @@ internal class SharedFileActivity internal constructor(
 
     fun receive(intent: Intent) {
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
-        clearFreshReview()
         val multiple = intent.action == Intent.ACTION_SEND_MULTIPLE
         val sources = try {
             if (multiple) SharedFileIntentParser.parseMultiple(intent)
@@ -191,6 +192,7 @@ internal class SharedFileActivity internal constructor(
         }
         try {
             val id = inbox.receiveMultiple(owner, sources, current.transfer?.owner)
+            clearFreshReview()
             notice = null
             if (current.transfer?.let { it.owner != null && it.canStartTransfer } == true) {
                 requestFreshReview(id)
@@ -287,7 +289,6 @@ internal class SharedFileActivity internal constructor(
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             }, id)
         } catch (_: Exception) {
-            // The registry retains a possibly delivered launch ID; a later result cannot select another claim.
             inbox.cancel(owner, id)
             report("The file picker could not open. Return from any open picker before trying again.")
         }

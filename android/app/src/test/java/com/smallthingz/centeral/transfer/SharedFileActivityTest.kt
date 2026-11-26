@@ -175,6 +175,17 @@ class SharedFileActivityTest {
         assertTrue(f.actions.sends.isEmpty())
     }
 
+    @Test fun rejectedSecondShareKeepsTheOriginalFreshReview() = Fixture().use { f ->
+        val id = f.import()
+        f.ui.receive(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, SECOND_SOURCE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+
+        assertEquals(id, f.inbox.snapshot(f.owner).slot?.id)
+        assertEquals(id, f.ui.freshReviewId)
+        assertTrue(f.ui.takeFreshReview(id, OWNER, enabled = true))
+        assertTrue(f.actions.sends.isEmpty())
+    }
+
     @Test fun recreatedOpenReviewReadsTheRetainedFileOnceWithoutRearmingFreshShare() = Fixture().use { f ->
         val id = f.importMultiple()
         val draft = checkNotNull(f.inbox.snapshot(f.owner).slot)
@@ -545,6 +556,53 @@ class SharedFileActivityTest {
         assertEquals(listOf(OWNER, SECOND_SOURCE, flags, PEER), f.actions.sends.last())
         f.actions.sendResult.complete("second"); drain()
         assertNull(f.inbox.snapshot(f.owner).slot)
+    }
+
+    @Test fun restoredSourceResultKeepsItsFreshReviewUntilResume() = withQueuedRestoredSource { f, replacement, restored, original ->
+        val draft = checkNotNull(f.inbox.snapshot(f.owner).slot)
+        assertEquals(original, draft.id)
+        assertEquals(SharedFileKind.Share, draft.kind)
+        assertEquals(OWNER, draft.originalOwner)
+        assertEquals(PEER, draft.recipient)
+        assertEquals(SOURCE, draft.source?.uri)
+        assertNull(restored.freshReviewId)
+
+        replacement.start().resume()
+        assertEquals(draft.id, restored.freshReviewId)
+        assertTrue(restored.takeFreshReview(draft.id, OWNER, enabled = true))
+        assertFalse(restored.takeFreshReview(draft.id, OWNER, enabled = true))
+        assertNull(shadowOf(replacement.get()).nextStartedActivityForResult)
+        assertTrue(f.actions.sends.isEmpty())
+    }
+
+    private fun withQueuedRestoredSource(
+        currentOwner: TransferOwner = OWNER,
+        verify: (Fixture, org.robolectric.android.controller.ActivityController<GrantActivity>, SharedFileActivity, String) -> Unit,
+    ) = Fixture().use { f ->
+        f.ui.chooseSource(OWNER, PEER, null)
+        val original = checkNotNull(f.inbox.snapshot(f.owner).slot).id
+        val request = checkNotNull(shadowOf(f.controller.get()).nextStartedActivityForResult)
+        val saved = Bundle()
+        f.controller.saveInstanceState(saved)
+        f.ui.destroy()
+        f.actions.current = currentOwner
+
+        val replacement = Robolectric.buildActivity(GrantActivity::class.java).create(saved)
+        var restored: SharedFileActivity? = null
+        try {
+            val result = Intent().setData(SOURCE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            assertTrue(replacement.get().activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK, result))
+            assertEquals(SharedFileKind.Source, f.inbox.snapshot(f.owner).slot?.kind)
+            val attached = SharedFileActivity(replacement.get(), f.owner, null, f.actions, f.inbox)
+            restored = attached
+            // No looper drain or lifecycle event between registration and these assertions.
+            verify(f, replacement, attached, original)
+        } finally {
+            replacement.get().finish()
+            restored?.finish()
+            restored?.destroy()
+            replacement.pause().stop().destroy()
+        }
     }
 
     @Test fun conflictingOrUnreadablePickerResultCannotCreateAReview() = Fixture().use { f ->

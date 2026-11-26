@@ -28,8 +28,7 @@ fn owner(
     {
         return Err("Invalid package Provider binding".into());
     }
-    let mut guard = super::mobile()
-        .lock()
+    let mut guard = super::runtime_slot::lock_for_request(super::mobile(), &super::MOBILE_LIFECYCLE)
         .map_err(|_| "Mobile Provider unavailable")?;
     let mobile = guard.as_mut().ok_or("Centeral has not been bootstrapped")?;
     let context = mobile

@@ -35,6 +35,7 @@ mod managed_sync;
 mod native_folder_session;
 mod package_policy;
 mod provider_continuity;
+mod runtime_slot;
 mod session_write;
 #[cfg_attr(
     not(feature = "legacy-client-regressions"),
@@ -505,9 +506,8 @@ fn mobile_request_with_generation(
     request: Request,
 ) -> Result<MobileResponse, String> {
     let context = {
-        let mut guard = holder
-            .lock()
-            .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+        let mut guard = runtime_slot::lock_for_request(holder, &MOBILE_LIFECYCLE)
+            .map_err(str::to_owned)?;
         guard
             .as_mut()
             .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?
@@ -537,9 +537,8 @@ fn mobile_request_for_account_with_generation(
         });
     }
     let context = {
-        let mut guard = holder
-            .lock()
-            .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+        let mut guard = runtime_slot::lock_for_request(holder, &MOBILE_LIFECYCLE)
+            .map_err(str::to_owned)?;
         let runtime = guard
             .as_mut()
             .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?;
@@ -614,9 +613,8 @@ fn mobile_request_for_owner_with_encoding(
         });
     }
     let context = {
-        let mut guard = holder
-            .lock()
-            .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+        let mut guard = runtime_slot::lock_for_request(holder, &MOBILE_LIFECYCLE)
+            .map_err(str::to_owned)?;
         let runtime = guard
             .as_mut()
             .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?;

@@ -315,6 +315,12 @@ remains the retained combined-source qualification.
   The original test completed and returned the caller; that does not count as a
   functional pass. Startup ordering is under investigation in the connected
   environment; the earlier passing Sync test used a different Main native build.
+  A separate cold launch with the same new APK pair then reached normal ready
+  controls and a fresh local result without a manual refresh. The earlier failure
+  remains valid: startup is intermittent. The request-context acquisition fix
+  now waits for an active lifecycle lease to restore the runtime. Its four local
+  lock regressions pass; the old acquisition behavior fails the waiting case.
+  Fresh native builds and Android qualification of this fix remain pending.
   Two earlier native attempts stopped at the memory guard with actual child exit
   143 and no OOM event; neither is credited as a pass.
   Historical APKs used additional uncommitted runtime changes and remain distinct

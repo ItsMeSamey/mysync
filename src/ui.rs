@@ -894,7 +894,7 @@ fn update_inner(state: &mut State, message: Message, now: Instant) -> Task<Messa
                 state.busy = false;
                 state.operation_label = None;
                 state.form_operation = None;
-                return keyboard::focus("sync-name");
+                return restore_name_after_chooser_cancel(generation);
             };
             state.draft_path = Some(path.clone());
             if state.pending_attach.is_none()
@@ -2595,8 +2595,13 @@ fn create_view(state: &State) -> Element<'_, Message> {
         .on_input_maybe(state.form_operation.is_none().then_some(Message::DraftName))
         .on_submit_maybe(local_folder_actions_available(state).then_some(submit))
         .padding(12);
+    let name_input: Element<'_, Message> = Element::new(ChooserNameInput {
+        generation: state.form_generation,
+        value: &state.draft_name,
+        content: name_input.into(),
+    });
     let name_input = if state.form_operation.is_none() {
-        name_input.into()
+        name_input
     } else {
         keyboard::disabled(name_input)
     };
@@ -2742,6 +2747,257 @@ fn create_view(state: &State) -> Element<'_, Message> {
         .style(raised_surface)
         .into()
 }
+
+// Only the matching chooser-cancel operation opts into cursor-preserving focus.
+// Ordinary focus, cursor movement and selection operations retain Iced semantics.
+struct NameCursorRestore(bool);
+
+fn restore_name_after_chooser_cancel(generation: u64) -> Task<Message> {
+    use iced::advanced::widget::Id;
+    use iced::advanced::widget::operation::{self, Focusable, Outcome, Scrollable};
+
+    struct Restore {
+        target: Id,
+        scroll_id: Id,
+        restored: bool,
+    }
+
+    struct Reveal {
+        scroll_id: Id,
+        frame: Option<(Rectangle, Rectangle, Vector)>,
+        name: Option<Rectangle>,
+    }
+
+    impl Operation for Reveal {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            translation: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == Some(&self.scroll_id) {
+                self.frame = Some((bounds, content, translation));
+            }
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+            if id == Some(&Id::new("sync-name")) {
+                if state.is_focused() {
+                    self.name = Some(bounds);
+                }
+            } else {
+                state.unfocus();
+            }
+        }
+
+        fn finish(&self) -> Outcome<()> {
+            let (Some((viewport, content, translation)), Some(name)) = (self.frame, self.name)
+            else {
+                return Outcome::None;
+            };
+            // This Name has one start-anchored vertical form scrollable. Match
+            // the shared focus helper's margin, oversized fallback and clamp.
+            let margin = 4.0_f32.min(viewport.height / 4.0);
+            let top = viewport.y + margin;
+            let bottom = viewport.y + viewport.height - margin;
+            let visible_y = name.y - translation.y;
+            let delta = if name.height > bottom - top || visible_y < top {
+                visible_y - top
+            } else if visible_y + name.height > bottom {
+                visible_y + name.height - bottom
+            } else {
+                0.0
+            };
+            let next = (translation.y + delta)
+                .clamp(0.0, (content.height - viewport.height).max(0.0));
+            if (next - translation.y).abs() <= f32::EPSILON {
+                Outcome::None
+            } else {
+                Outcome::Chain(Box::new(operation::scrollable::scroll_to(
+                    self.scroll_id.clone(),
+                    scrollable::AbsoluteOffset { x: None, y: Some(next) },
+                )))
+            }
+        }
+    }
+
+    impl Operation for Restore {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn custom(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+            if id == Some(&self.target)
+                && let Some(request) = state.downcast_mut::<NameCursorRestore>()
+            {
+                request.0 = true;
+                self.restored = true;
+            }
+        }
+
+        fn finish(&self) -> Outcome<()> {
+            if self.restored {
+                // All follow-up passes finish inside this one widget action,
+                // before the desktop loop's completion redraw. A disabled or
+                // replaced Name cannot initiate cleanup or reveal.
+                Outcome::Chain(Box::new(Reveal {
+                    scroll_id: self.scroll_id.clone(),
+                    frame: None,
+                    name: None,
+                }))
+            } else {
+                Outcome::None
+            }
+        }
+    }
+
+    iced::advanced::widget::operate(Restore {
+        target: format!("sync-name-restore:{generation}").into(),
+        scroll_id: format!("sync-create-fields:{generation}").into(),
+        restored: false,
+    })
+    .discard()
+}
+
+// A transparent adapter keeps the stock TextInput tree, layout and input path.
+// The ordinary Operation::TextInput trait has no cursor getter; use the stock
+// concrete state only for the explicit cancellation request above.
+struct ChooserNameInput<'a> {
+    generation: u64,
+    value: &'a str,
+    content: Element<'a, Message>,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for ChooserNameInput<'_> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+        let mut request = NameCursorRestore(false);
+        operation.custom(
+            Some(&format!("sync-name-restore:{}", self.generation).into()),
+            layout.bounds(),
+            &mut request,
+        );
+        if request.0 {
+            type InputState = text_input::State<
+                <iced::Renderer as iced::advanced::text::Renderer>::Paragraph,
+            >;
+            let input = tree.state.downcast_mut::<InputState>();
+            let cursor = input.cursor().state(&text_input::Value::new(self.value));
+            input.focus();
+            match cursor {
+                text_input::cursor::State::Index(index) => input.move_cursor_to(index),
+                text_input::cursor::State::Selection { start, end } => {
+                    input.select_range(start, end);
+                }
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, Message, Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
 
 fn action_error_scroll_id(generation: u64) -> String {
     format!("sync-action-error-text:{generation}")
@@ -5460,6 +5716,700 @@ mod tests {
             &mut messages,
         );
         messages
+    }
+
+    #[test]
+    fn chooser_cancel_preserves_selected_name_for_unassisted_typing() {
+        use iced::advanced::clipboard::{Clipboard, Kind};
+        use iced::advanced::widget::Id;
+        use iced::keyboard::{self as keys, key};
+
+        #[derive(Default)]
+        struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard {
+            fn read(&self, kind: Kind) -> Option<String> {
+                (kind == Kind::Standard).then(|| self.0.clone()).flatten()
+            }
+            fn write(&mut self, kind: Kind, contents: String) {
+                assert_eq!(kind, Kind::Standard);
+                self.0 = Some(contents);
+            }
+        }
+        fn tap(
+            ui: &mut TestUi<'_>,
+            renderer: &mut iced::Renderer,
+            clipboard: &mut LocalClipboard,
+            key: keys::Key,
+            code: key::Code,
+            modifiers: keys::Modifiers,
+            text: Option<&str>,
+        ) -> Vec<Message> {
+            let events = [
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(modifiers)),
+                iced::Event::Keyboard(keys::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                    text: text.map(Into::into),
+                    repeat: false,
+                }),
+                iced::Event::Keyboard(keys::Event::KeyReleased {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                }),
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(keys::Modifiers::empty())),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &events,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut messages,
+            );
+            assert_eq!(statuses[1], iced::event::Status::Captured);
+            messages
+        }
+
+        let mut renderer = focus_test_renderer();
+        let mut state = responsive_empty_state(Instant::now());
+        state.width = 560.0;
+        let size = Size::new(560.0, 480.0);
+        let focus = update(&mut state, Message::Add);
+        assert!(state.creating && !state.busy && state.form_operation.is_none());
+        assert!(state.sets.is_empty() && state.draft_path.is_none());
+        let original_mode = state.draft_mode;
+        let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+        apply_focus_task(&mut ui, &renderer, focus);
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let mut clipboard = LocalClipboard::default();
+        // Seed through the actual editor, not a draft/cursor assignment.
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[iced::Event::InputMethod(
+                iced::advanced::input_method::Event::Commit("alpha omega".into()),
+            )],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert_eq!(statuses, [iced::event::Status::Captured]);
+        assert!(
+            matches!(messages.as_slice(), [Message::DraftName(name)] if name == "alpha omega")
+        );
+        let cache = ui.into_cache();
+        let typed = update(&mut state, messages.remove(0));
+        assert_eq!(typed.units(), 0);
+        drop(typed);
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        for (character, code) in [("a", key::Code::KeyA), ("c", key::Code::KeyC)] {
+            assert!(tap(
+                &mut ui,
+                &mut renderer,
+                &mut clipboard,
+                keys::Key::Character(character.into()),
+                code,
+                keys::Modifiers::COMMAND,
+                None,
+            )
+            .is_empty());
+        }
+        // Ctrl+C observes the actual Ctrl+A selection without changing it.
+        assert_eq!(clipboard.0.as_deref(), Some("alpha omega"));
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let mut messages = tap(
+            &mut ui,
+            &mut renderer,
+            &mut clipboard,
+            keys::Key::Named(key::Named::Enter),
+            key::Code::Enter,
+            keys::Modifiers::empty(),
+            None,
+        );
+        assert!(matches!(messages.as_slice(), [Message::ChooseFolder]));
+        let cache = ui.into_cache();
+        let previous_generation = state.form_generation;
+        // Never poll the native chooser future or deliver a selected folder.
+        drop(update(&mut state, messages.remove(0)));
+        let generation = state.form_generation;
+        assert_ne!(generation, previous_generation);
+        assert!(state.busy && state.creating);
+        assert_eq!(
+            state.form_operation,
+            Some(FormOperation::Choosing(generation))
+        );
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::Unfocused)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        assert!(focused_ids(&mut ui, &renderer).is_empty());
+        let cache = ui.into_cache();
+        let stale = update(&mut state, Message::FolderChosen(previous_generation, None));
+        assert_eq!(stale.units(), 0);
+        drop(stale);
+        assert!(state.busy);
+        assert_eq!(
+            state.form_operation,
+            Some(FormOperation::Choosing(generation))
+        );
+
+        let focus = update(&mut state, Message::FolderChosen(generation, None));
+        assert!(state.creating && !state.busy && state.form_operation.is_none());
+        assert_eq!(state.draft_name, "alpha omega");
+        assert_eq!(state.draft_mode, original_mode);
+        assert!(state.draft_path.is_none() && state.sets.is_empty());
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::Focused)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        // Only the cancellation reducer's operation may restore focus.
+        apply_focus_task(&mut ui, &renderer, focus);
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let messages = tap(
+            &mut ui,
+            &mut renderer,
+            &mut clipboard,
+            keys::Key::Character("Z".into()),
+            key::Code::KeyZ,
+            keys::Modifiers::SHIFT,
+            Some("Z"),
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::DraftName(name)] if name == "Z"),
+            "Chooser Cancel must preserve the selected Name range for unassisted replacement; got {messages:?}"
+        );
+        // Inspect the actual text edit only; no save or further action runs.
+    }
+
+    #[test]
+    fn chooser_cancel_preserves_name_caret_and_directed_ranges() {
+        use iced::advanced::clipboard::{Clipboard, Kind};
+        use iced::advanced::widget::Id;
+        use iced::keyboard::{self as keys, key};
+
+        #[derive(Default)]
+        struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard {
+            fn read(&self, kind: Kind) -> Option<String> {
+                (kind == Kind::Standard).then(|| self.0.clone()).flatten()
+            }
+            fn write(&mut self, kind: Kind, contents: String) {
+                assert_eq!(kind, Kind::Standard);
+                self.0 = Some(contents);
+            }
+        }
+        fn tap(
+            ui: &mut TestUi<'_>,
+            renderer: &mut iced::Renderer,
+            clipboard: &mut LocalClipboard,
+            key: keys::Key,
+            code: key::Code,
+            modifiers: keys::Modifiers,
+            text: Option<&str>,
+        ) -> Vec<Message> {
+            let events = [
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(modifiers)),
+                iced::Event::Keyboard(keys::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                    text: text.map(Into::into),
+                    repeat: false,
+                }),
+                iced::Event::Keyboard(keys::Event::KeyReleased {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                }),
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(keys::Modifiers::empty())),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &events,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut messages,
+            );
+            assert_eq!(statuses[1], iced::event::Status::Captured);
+            messages
+        }
+
+        for (case, caret_from_start, selection_steps, expected) in [
+            ("end caret", None, 0_i32, "alpha omegaZ"),
+            ("interior caret", Some(2), 0, "alZpha omega"),
+            ("forward range", Some(2), 3, "alZomega"),
+            ("reversed range", Some(5), -3, "alpZ omega"),
+        ] {
+            let mut renderer = focus_test_renderer();
+            let mut state = responsive_empty_state(Instant::now());
+            state.width = 560.0;
+            let size = Size::new(560.0, 480.0);
+            let focus = update(&mut state, Message::Add);
+            assert!(state.creating && !state.busy && state.form_operation.is_none());
+            assert!(state.sets.is_empty() && state.draft_path.is_none());
+            let original_mode = state.draft_mode;
+            let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+            let mut clipboard = LocalClipboard::default();
+            // Seed through the actual editor, not a draft/cursor assignment.
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &[iced::Event::InputMethod(
+                    iced::advanced::input_method::Event::Commit("alpha omega".into()),
+                )],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert!(
+                matches!(messages.as_slice(), [Message::DraftName(name)] if name == "alpha omega")
+            );
+            let cache = ui.into_cache();
+            let typed = update(&mut state, messages.remove(0));
+            assert_eq!(typed.units(), 0);
+            drop(typed);
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            if let Some(index) = caret_from_start {
+                assert!(tap(
+                    &mut ui, &mut renderer, &mut clipboard,
+                    keys::Key::Named(key::Named::Home), key::Code::Home,
+                    keys::Modifiers::empty(), None,
+                ).is_empty());
+                for _ in 0..index {
+                    assert!(tap(
+                        &mut ui, &mut renderer, &mut clipboard,
+                        keys::Key::Named(key::Named::ArrowRight), key::Code::ArrowRight,
+                        keys::Modifiers::empty(), None,
+                    ).is_empty());
+                }
+            }
+            for _ in 0..selection_steps.unsigned_abs() {
+                let (key, code) = if selection_steps > 0 {
+                    (key::Named::ArrowRight, key::Code::ArrowRight)
+                } else {
+                    (key::Named::ArrowLeft, key::Code::ArrowLeft)
+                };
+                assert!(tap(
+                    &mut ui, &mut renderer, &mut clipboard,
+                    keys::Key::Named(key), code, keys::Modifiers::SHIFT, None,
+                ).is_empty());
+            }
+            if selection_steps != 0 {
+                assert!(tap(
+                    &mut ui, &mut renderer, &mut clipboard,
+                    keys::Key::Character("c".into()), key::Code::KeyC,
+                    keys::Modifiers::COMMAND, None,
+                ).is_empty());
+                assert_eq!(clipboard.0.as_deref(), Some("pha"), "{case}: actual selection");
+            }
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+            let mut messages = tap(
+                &mut ui,
+                &mut renderer,
+                &mut clipboard,
+                keys::Key::Named(key::Named::Enter),
+                key::Code::Enter,
+                keys::Modifiers::empty(),
+                None,
+            );
+            assert!(matches!(messages.as_slice(), [Message::ChooseFolder]));
+            let cache = ui.into_cache();
+            let previous_generation = state.form_generation;
+            // Never poll the native chooser future or deliver a selected folder.
+            drop(update(&mut state, messages.remove(0)));
+            let generation = state.form_generation;
+            assert_ne!(generation, previous_generation);
+            assert!(state.busy && state.creating);
+            assert_eq!(
+                state.form_operation,
+                Some(FormOperation::Choosing(generation))
+            );
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::Unfocused)],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+            assert!(messages.is_empty());
+            assert!(focused_ids(&mut ui, &renderer).is_empty());
+            let cache = ui.into_cache();
+            let stale = update(&mut state, Message::FolderChosen(previous_generation, None));
+            assert_eq!(stale.units(), 0);
+            drop(stale);
+            assert!(state.busy);
+            assert_eq!(
+                state.form_operation,
+                Some(FormOperation::Choosing(generation))
+            );
+
+            let focus = update(&mut state, Message::FolderChosen(generation, None));
+            assert!(state.creating && !state.busy && state.form_operation.is_none());
+            assert_eq!(state.draft_name, "alpha omega");
+            assert_eq!(state.draft_mode, original_mode);
+            assert!(state.draft_path.is_none() && state.sets.is_empty());
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::Focused)],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+            assert!(messages.is_empty());
+            // Only the cancellation reducer's operation may restore focus.
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+            if selection_steps != 0 {
+                // One public extension discriminates direction: reversed 5→2
+                // becomes 5→3, while forward 2→5 becomes 2→6. No reselection.
+                assert!(tap(
+                    &mut ui, &mut renderer, &mut clipboard,
+                    keys::Key::Named(key::Named::ArrowRight), key::Code::ArrowRight,
+                    keys::Modifiers::SHIFT, None,
+                ).is_empty());
+            }
+            let messages = tap(
+                &mut ui,
+                &mut renderer,
+                &mut clipboard,
+                keys::Key::Character("Z".into()),
+                key::Code::KeyZ,
+                keys::Modifiers::SHIFT,
+                Some("Z"),
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::DraftName(name)] if name == expected),
+                "{case}: chooser Cancel must retain the caret/directed range; got {messages:?}, expected {expected:?}"
+            );
+            // Inspect the actual text edit only; no save or further action runs.
+        }
+    }
+
+    #[test]
+    fn chooser_cancel_reveals_selected_name_in_the_first_widget_action() {
+        use iced::advanced::clipboard::{Clipboard, Kind};
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable};
+        use futures::FutureExt;
+        use iced::keyboard::{self as keys, key};
+
+        struct Probe {
+            scroll_id: Id,
+            scroll: Option<(Rectangle, Rectangle, Vector)>,
+            name: Option<Rectangle>,
+        }
+        impl Operation for Probe {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn scrollable(
+                &mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle,
+                offset: Vector, _: &mut dyn Scrollable,
+            ) {
+                if id == Some(&self.scroll_id) {
+                    assert!(self.scroll.replace((bounds, content, offset)).is_none());
+                }
+            }
+            fn focusable(
+                &mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable,
+            ) {
+                if id == Some(&Id::new("sync-name")) {
+                    assert!(self.name.replace(bounds).is_none());
+                }
+            }
+        }
+        fn inspect(ui: &mut TestUi<'_>, renderer: &iced::Renderer, state: &State) -> Probe {
+            let mut probe = Probe {
+                scroll_id: format!("sync-create-fields:{}", state.form_generation).into(),
+                scroll: None,
+                name: None,
+            };
+            ui.operate(renderer, &mut probe);
+            assert!(probe.scroll.is_some() && probe.name.is_some());
+            probe
+        }
+        fn fully_visible(probe: &Probe) -> bool {
+            let (viewport, _, offset) = probe.scroll.unwrap();
+            let name = probe.name.unwrap();
+            let x = name.x - offset.x;
+            let y = name.y - offset.y;
+            name.width > 0.0 && name.height > 0.0 &&
+                x >= viewport.x && x + name.width <= viewport.x + viewport.width &&
+                y >= viewport.y && y + name.height <= viewport.y + viewport.height
+        }
+
+        #[derive(Default)]
+        struct LocalClipboard(Option<String>);
+        impl Clipboard for LocalClipboard {
+            fn read(&self, kind: Kind) -> Option<String> {
+                (kind == Kind::Standard).then(|| self.0.clone()).flatten()
+            }
+            fn write(&mut self, kind: Kind, contents: String) {
+                assert_eq!(kind, Kind::Standard);
+                self.0 = Some(contents);
+            }
+        }
+        fn tap(
+            ui: &mut TestUi<'_>,
+            renderer: &mut iced::Renderer,
+            clipboard: &mut LocalClipboard,
+            key: keys::Key,
+            code: key::Code,
+            modifiers: keys::Modifiers,
+            text: Option<&str>,
+        ) -> Vec<Message> {
+            let events = [
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(modifiers)),
+                iced::Event::Keyboard(keys::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                    text: text.map(Into::into),
+                    repeat: false,
+                }),
+                iced::Event::Keyboard(keys::Event::KeyReleased {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: key::Physical::Code(code),
+                    location: keys::Location::Standard,
+                    modifiers,
+                }),
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(keys::Modifiers::empty())),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &events,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut messages,
+            );
+            assert_eq!(statuses[1], iced::event::Status::Captured);
+            messages
+        }
+
+        let mut renderer = focus_test_renderer();
+        let mut state = responsive_empty_state(Instant::now());
+        state.width = 560.0;
+        let size = Size::new(560.0, 480.0);
+        let focus = update(&mut state, Message::Add);
+        assert!(state.creating && !state.busy && state.form_operation.is_none());
+        assert!(state.sets.is_empty() && state.draft_path.is_none());
+        let original_mode = state.draft_mode;
+        // Static visible rows create natural overflow; no group action is sent.
+        state.draft_available_groups = (0..8)
+            .map(|n| admin_group(&format!("Additional group {n}"), "account-a"))
+            .collect();
+        let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+        apply_focus_task(&mut ui, &renderer, focus);
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let mut clipboard = LocalClipboard::default();
+        // Seed through the actual editor, not a draft/cursor assignment.
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[iced::Event::InputMethod(
+                iced::advanced::input_method::Event::Commit("alpha omega".into()),
+            )],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert_eq!(statuses, [iced::event::Status::Captured]);
+        assert!(
+            matches!(messages.as_slice(), [Message::DraftName(name)] if name == "alpha omega")
+        );
+        let cache = ui.into_cache();
+        let typed = update(&mut state, messages.remove(0));
+        assert_eq!(typed.units(), 0);
+        drop(typed);
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        for (character, code) in [("a", key::Code::KeyA), ("c", key::Code::KeyC)] {
+            assert!(tap(
+                &mut ui,
+                &mut renderer,
+                &mut clipboard,
+                keys::Key::Character(character.into()),
+                code,
+                keys::Modifiers::COMMAND,
+                None,
+            )
+            .is_empty());
+        }
+        // Ctrl+C observes the actual Ctrl+A selection without changing it.
+        assert_eq!(clipboard.0.as_deref(), Some("alpha omega"));
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let initial = inspect(&mut ui, &renderer, &state);
+        let (viewport, content, offset) = initial.scroll.unwrap();
+        assert!(fully_visible(&initial), "Name initially fits and is visible");
+        assert!(content.height - viewport.height > offset.y + viewport.height,
+            "fixture must naturally overflow by more than one page");
+        let event = keyboard::tests::page_key(true, keys::Modifiers::empty());
+        let mut page_messages = Vec::new();
+        let (_, statuses) = ui.update(
+            std::slice::from_ref(&event), mouse::Cursor::Unavailable,
+            &mut renderer, &mut clipboard, &mut page_messages,
+        );
+        assert!(page_messages.is_empty(), "PageDown must not edit or activate");
+        assert_eq!(statuses.len(), 1);
+        let routed = key_event(event, statuses[0], iced::window::Id::unique());
+        assert!(routed.as_ref().is_none_or(|message|
+            matches!(message, Message::PageConfirmation(true))));
+        let cache = ui.into_cache();
+        let page = routed.map(|message| update(&mut state, message));
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        if let Some(page) = page {
+            apply_focus_task(&mut ui, &renderer, page);
+        }
+        let clipped = inspect(&mut ui, &renderer, &state);
+        let (viewport, _, offset) = clipped.scroll.unwrap();
+        let name = clipped.name.unwrap();
+        assert!(offset.y > initial.scroll.unwrap().2.y);
+        assert!(name.y + name.height - offset.y <= viewport.y,
+            "public PageDown must put the entire focused Name above the viewport");
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        clipboard.0 = None;
+        assert!(tap(
+            &mut ui, &mut renderer, &mut clipboard,
+            keys::Key::Character("c".into()), key::Code::KeyC,
+            keys::Modifiers::COMMAND, None,
+        ).is_empty());
+        assert_eq!(clipboard.0.as_deref(), Some("alpha omega"),
+            "public paging must retain the actual selected range");
+
+        let mut messages = tap(
+            &mut ui,
+            &mut renderer,
+            &mut clipboard,
+            keys::Key::Named(key::Named::Enter),
+            key::Code::Enter,
+            keys::Modifiers::empty(),
+            None,
+        );
+        assert!(matches!(messages.as_slice(), [Message::ChooseFolder]));
+        let cache = ui.into_cache();
+        let previous_generation = state.form_generation;
+        // Never poll the native chooser future or deliver a selected folder.
+        drop(update(&mut state, messages.remove(0)));
+        let generation = state.form_generation;
+        assert_ne!(generation, previous_generation);
+        assert!(state.busy && state.creating);
+        assert_eq!(
+            state.form_operation,
+            Some(FormOperation::Choosing(generation))
+        );
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::Unfocused)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        assert!(focused_ids(&mut ui, &renderer).is_empty());
+        let cache = ui.into_cache();
+        let stale = update(&mut state, Message::FolderChosen(previous_generation, None));
+        assert_eq!(stale.units(), 0);
+        drop(stale);
+        assert!(state.busy);
+        assert_eq!(
+            state.form_operation,
+            Some(FormOperation::Choosing(generation))
+        );
+
+        let focus = update(&mut state, Message::FolderChosen(generation, None));
+        assert!(state.creating && !state.busy && state.form_operation.is_none());
+        assert_eq!(state.draft_name, "alpha omega");
+        assert_eq!(state.draft_mode, original_mode);
+        assert!(state.draft_path.is_none() && state.sets.is_empty());
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::Focused)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        let before_action = inspect(&mut ui, &renderer, &state);
+        assert!(!fully_visible(&before_action),
+            "the rebuilt form must still require a reveal before its Cancel action");
+        let declared_actions = focus.units();
+        let mut stream = iced_runtime::task::into_stream(focus).expect("Cancel widget action");
+        {
+            let action = stream.next().now_or_never()
+                .expect("Cancel must immediately produce its widget action")
+                .expect("Cancel widget action must exist");
+            let iced_runtime::Action::Widget(mut operation) = action else {
+                panic!("Cancel must produce a widget action, not external work");
+            };
+            // Exactly one desktop action. Its Outcome::Chain passes are
+            // synchronous; do not poll a second action before observing geometry.
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+        }
+        let revealed = inspect(&mut ui, &renderer, &state);
+        assert!(fully_visible(&revealed),
+            "Cancel's first widget action must reveal the entire selected Name; name={:?}, scroll={:?}",
+            revealed.name, revealed.scroll);
+        assert!(revealed.scroll.unwrap().2.y < before_action.scroll.unwrap().2.y,
+            "the first widget action must actually reduce the clipped offset");
+        assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+        let messages = tap(
+            &mut ui,
+            &mut renderer,
+            &mut clipboard,
+            keys::Key::Character("Z".into()),
+            key::Code::KeyZ,
+            keys::Modifiers::SHIFT,
+            Some("Z"),
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::DraftName(name)] if name == "Z"),
+            "Chooser Cancel must preserve the selected Name range for unassisted replacement; got {messages:?}"
+        );
+        assert_eq!(declared_actions, 1, "Cancel must have no delayed reveal action");
+        assert!(stream.next().now_or_never()
+            .expect("the sole completed widget action must exhaust the task").is_none(),
+            "Cancel must not queue a later widget action");
+        // No chooser/save future, paint, blink, timer or extra action was driven.
     }
 
     #[test]

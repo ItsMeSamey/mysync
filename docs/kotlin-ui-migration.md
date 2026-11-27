@@ -55,6 +55,19 @@ historical phase names do not imply a failing regression), plus
 All 97 selected final-4 build/test/signing files are covered by the verified
 `android-retained-final-4-chain` archive and its three retained dependencies.
 
+A subsequent Main-only candidate applies Kotlin-UI's existing Android 16
+source-aware automatic-focus guard to the platform ScrollView. It suppresses
+only the duplicate `View.onFocusChanged` rectangle request; platform child-focus
+reveal and explicit caller rectangles remain enabled. The affected dashboard
+and native-control suites passed 32/32, including an explicit four-argument
+focus-request fallback on API 28 and 35, with actual exit 0 and unchanged
+sources (`main-focus-rectangle-candidate-tests-2`). The preceding 30-case attempt
+had one API 28 native-font extraction failure from temporary-disk exhaustion;
+that original failed run is retained. Verified archived duplicates were retired
+before the successful rerun. Fresh candidate APKs and the API 36 phone check
+remain pending: this guard has not yet been shown to fix the observed phone
+defect, and the earlier API 35 keyboard case still is not a failing reproduction.
+
 Standalone Sync's final-3 Release passed the physical System-theme draft
 assertions: the same focused editor retained its text and selection through
 Dark and Light, and typing replaced the selected text without refocusing.

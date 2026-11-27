@@ -258,6 +258,40 @@ class CenteralNativeUiTest {
     }
 
     @Test
+    @Config(sdk = [28, 35])
+    fun explicitFocusRectangleStillRevealsAnOffscreenControl() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val ui = CenteralNativeUi(controller.get(), dark = false)
+        try {
+            val target = View(ui.context).apply { minimumHeight = 48 }
+            val content = ui.column(
+                View(ui.context).apply { minimumHeight = 600 }, target,
+                View(ui.context).apply { minimumHeight = 500 },
+            )
+            val scroll = ui.scroll(content)
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(220, View.MeasureSpec.EXACTLY))
+            scroll.layout(0, 0, 320, 220)
+            val viewport = scroll.viewport
+            assertTrue(target.top > viewport.height)
+            // Older frameworks do not expose the source-aware overload. Invoke the
+            // app's implementation to check loading and explicit-caller fallback.
+            val request = viewport.javaClass.getMethod("requestChildRectangleOnScreen",
+                View::class.java, Rect::class.java, Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType).apply { isAccessible = true }
+            val bounds = Rect(target.left, target.top, target.right, target.bottom)
+            assertEquals(true, request.invoke(viewport, content, bounds, true,
+                View.RECTANGLE_ON_SCREEN_REQUEST_SOURCE_INPUT_FOCUS))
+            assertTrue(target.top >= viewport.scrollY)
+            assertTrue(target.bottom <= viewport.scrollY + viewport.height)
+            ui.release(scroll)
+        } finally {
+            ui.close()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun scrollRetainsItsFocusViewportAndReleasesItsThemedIndicator() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val ui = CenteralNativeUi(controller.get(), dark = false)

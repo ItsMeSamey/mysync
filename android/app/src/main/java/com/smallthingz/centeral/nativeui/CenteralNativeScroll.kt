@@ -1,5 +1,6 @@
 package com.smallthingz.centeral.nativeui
 
+import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -8,6 +9,7 @@ import android.widget.ScrollView
 import smallthingz.ui.controls.textSurfaceRange
 import smallthingz.ui.gallery.GalleryPlatformScrollIndicator
 import smallthingz.ui.reverb.ReverbEnvironment
+import smallthingz.ui.scroll.nativeIsAutomaticFocusRectangle
 
 /** Android owns scroll input and focused-descendant visibility. Kotlin-UI owns the indicator. */
 internal class CenteralNativeScroll(
@@ -21,6 +23,18 @@ internal class CenteralNativeScroll(
     private var closed = false
 
     val viewport: ScrollView = object : ScrollView(context) {
+        override fun requestChildRectangleOnScreen(
+            child: View, rectangle: Rect, immediate: Boolean, source: Int,
+        ): Boolean {
+            // Match Kotlin-UI's Android 16 focus guard. ScrollView's requestChildFocus
+            // already reveals the full target; View.onFocusChanged can follow it with
+            // undefined getLocalVisibleRect output when the target is offscreen.
+            if (source == View.RECTANGLE_ON_SCREEN_REQUEST_SOURCE_INPUT_FOCUS &&
+                nativeIsAutomaticFocusRectangle(this)
+            ) return true
+            return super.requestChildRectangleOnScreen(child, rectangle, immediate)
+        }
+
         override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
             super.onLayout(changed, left, top, right, bottom)
             applyPendingPosition()

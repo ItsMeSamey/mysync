@@ -2583,7 +2583,7 @@ fn create_view(state: &State) -> Element<'_, Message> {
                 .into()
         },
     );
-    let retry_is_primary = state.draft_path.is_some() && state.form_error.is_some();
+    let retry_is_primary = state.draft_path.is_some();
     let submit = if retry_is_primary {
         Message::RetrySave
     } else {
@@ -5484,6 +5484,63 @@ mod tests {
                 "retry={retry}, messages={messages:?}"
             );
         }
+
+        // Keep the corrected failed draft, then cancel a replacement choice.
+        // Exercise the mounted controls at the native minimum size.
+        state.width = 560.0;
+        let size = Size::new(state.width, 480.0);
+        let retained_path = state.draft_path.clone();
+        let retained_mode = state.draft_mode;
+        let retained_groups = state.draft_groups.clone();
+        assert_eq!(retained_path, Some(PathBuf::from("chosen-folder")));
+        assert_eq!(state.draft_name, "Corrected");
+        assert_eq!(state.form_error.as_deref(), Some("Name is too long"));
+
+        let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+        apply_focus_task(
+            &mut ui,
+            &renderer,
+            keyboard::focus("centeralsync-control-8:"),
+        );
+        assert_eq!(
+            focused_ids(&mut ui, &renderer),
+            [iced::advanced::widget::Id::new("centeralsync-control-8:")]
+        );
+        let mut messages = press_enter(&mut ui, &mut renderer);
+        assert!(matches!(messages.as_slice(), [Message::ChooseFolder]));
+        let cache = ui.into_cache();
+
+        // Do not poll the native chooser future or start any save work.
+        drop(update(&mut state, messages.remove(0)));
+        let generation = state.form_generation;
+        assert!(state.busy && state.creating);
+        assert_eq!(
+            state.form_operation,
+            Some(FormOperation::Choosing(generation))
+        );
+        assert!(state.form_error.is_none());
+        let cache = TestUi::build(view(&state), size, cache, &mut renderer).into_cache();
+
+        let focus = update(&mut state, Message::FolderChosen(generation, None));
+        assert!(state.creating && !state.busy && state.form_operation.is_none());
+        assert_eq!(state.draft_path, retained_path);
+        assert_eq!(state.draft_name, "Corrected");
+        assert_eq!(state.draft_mode, retained_mode);
+        assert_eq!(state.draft_groups, retained_groups);
+        assert!(state.form_error.is_none());
+        let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+        // Use only the cancellation reducer's returned focus operation.
+        apply_focus_task(&mut ui, &renderer, focus);
+        assert_eq!(
+            focused_ids(&mut ui, &renderer),
+            [iced::advanced::widget::Id::new("sync-name")]
+        );
+        let messages = press_enter(&mut ui, &mut renderer);
+        assert!(
+            matches!(messages.as_slice(), [Message::RetrySave]),
+            "Canceling a replacement chooser must keep Name Enter on the retained folder's save action; got {messages:?}"
+        );
+        // Inspect the actual widget message only; never dispatch this save.
     }
 
     fn available_space(account: &str, id: &str) -> AvailableSet {

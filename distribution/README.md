@@ -71,6 +71,15 @@ or Zenity, and Main running under the same OS user. See [Desktop setup](../READM
 for those prerequisites. A successful package check does not exercise
 installation or runtime workflows.
 
+The qualified x86-64 artifact built from source `acc425f1` requires GLIBC 2.39
+symbols (ZIP SHA-256
+`139bac106b7c71791dbb7902513a154bd6fa9bbe43e79dd37e7d70ad8e9667ba`).
+Its ELF interpreter and direct libraries resolved on the qualification host,
+which has GLIBC 2.41. This does not establish compatibility with older GLIBC,
+dynamically loaded desktop libraries or another distribution. Runtime
+requirements depend on the build toolchain and host; a locally built ZIP is not
+a universal Linux binary. Qualify the intended runtime baseline separately.
+
 ## First-party-only desktop ZIP
 
 To reproduce the narrower first-party notice check with a previously built

@@ -1353,6 +1353,264 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         emptyWorkspace()
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h360dp-land-notnight-mdpi",
+        shadows = [DialogRootInsetsShadow::class])
+    fun landscapeImeReflowKeepsTheFloatingNameLabelVisible() {
+        val host = standalone()
+        val activity = host.get()
+        val root = activity.window.decorView
+        await("Landscape workspace must have its natural 640x360 window and enabled Add") {
+            root.isAttachedToWindow && root.width == 640 && root.height == 360 &&
+                button(root, "Add folder") != null && text(root, "Choose what stays together") != null
+        }
+        assertEquals(1f, activity.resources.configuration.fontScale, 0f)
+        assertEquals(1f, activity.resources.displayMetrics.density, 0f)
+        assertEquals(Configuration.ORIENTATION_LANDSCAPE, activity.resources.configuration.orientation)
+        assertEquals(640, activity.resources.configuration.screenWidthDp)
+        assertEquals(360, activity.resources.configuration.screenHeightDp)
+        click(root, "Add folder")
+        host.windowFocusChanged(false)
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        val decor = panel.decor
+        val name = editor(panel)
+        val named = generateSequence(name.parent) { it.parent }.filterIsInstance<SyncNameField>().single()
+        val labeled = generateSequence(name.parent) { it.parent }
+            .filterIsInstance<smallthingz.ui.components.NativeLabeledTextField>().single()
+        val body = generateSequence(name.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        val rows = body.getChildAt(0) as ViewGroup
+        val layout = body.parent as smallthingz.ui.components.NativeBoundedDialogContentLayout
+        val title = requireNotNull(text(decor, "New sync space"))
+        val cancel = requireNotNull(button(decor, "Cancel"))
+        val choose = requireNotNull(button(decor, "Choose folder"))
+        val footer = generateSequence(cancel.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        fun windowRect(view: View) = Rect(0, 0, view.width, view.height).apply {
+            val location = IntArray(2).also(view::getLocationInWindow)
+            offset(location[0], location[1])
+        }
+        fun visibleRect(view: View) = Rect().also { assertTrue(view.getGlobalVisibleRect(it)) }
+        fun fullyVisible(view: View): Boolean {
+            val visible = Rect()
+            return view.isShown && view.isAttachedToWindow && view.hasWindowFocus() && view.isLaidOut &&
+                !view.isLayoutRequested && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(visible) && visible == windowRect(view)
+        }
+        fun settle() {
+            var previous: List<Int>? = null
+            var stable = 0
+            var completed = false
+            val scroller = ReflectionHelpers.getField<android.widget.OverScroller>(body, "mScroller")
+            val frame = object : Runnable {
+                override fun run() {
+                    // ScrollView normally advances while Choreographer's animation clock is
+                    // locked to the frame. Polling between frames can run behind its start time
+                    // after Robolectric resets uptime between tests in the same native runtime.
+                    body.computeScroll()
+                    val geometry = listOf(decor.width, decor.height, layout.height, title.top,
+                        body.height, body.scrollY, rows.height, named.top, labeled.height,
+                        name.top, name.scrollX, footer.height)
+                    val laidOut = listOf(decor, layout, title, body, rows, named, labeled, name, footer)
+                        .all { it.isLaidOut && !it.isLayoutRequested }
+                    stable = if (scroller.isFinished && laidOut && geometry == previous) stable + 1 else 0
+                    previous = geometry
+                    completed = stable >= 4
+                    if (!completed) body.postOnAnimation(this)
+                }
+            }
+            body.postOnAnimation(frame)
+            try {
+                await("Natural inset layout and editor scrolling must settle") { completed }
+            } finally {
+                body.removeCallbacks(frame)
+            }
+        }
+        // Draw the existing measured field, without laying it out or changing its state.
+        // Above the editor, exclude the two pixels nearest its border: remaining alpha
+        // is actual floating-label ink, not the outer wrapper's margin/background.
+        fun upperLabelInk(): Pair<Rect, Int> {
+            assertSame(labeled, name.parent)
+            assertNull(labeled.background)
+            assertTrue("Floating label must reserve real space above the editor", name.top > 2)
+            val bitmap = android.graphics.Bitmap.createBitmap(labeled.width, labeled.height,
+                android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                labeled.draw(android.graphics.Canvas(bitmap))
+                val pixels = IntArray(labeled.width * (name.top - 2))
+                bitmap.getPixels(pixels, 0, labeled.width, 0, 0, labeled.width, name.top - 2)
+                val ink = Rect()
+                pixels.forEachIndexed { index, color ->
+                    if (android.graphics.Color.alpha(color) != 0) {
+                        val x = index % labeled.width
+                        val y = index / labeled.width
+                        ink.union(x, y, x + 1, y + 1)
+                    }
+                }
+                return ink to pixels.contentHashCode()
+            } finally { bitmap.recycle() }
+        }
+        fun capture(stage: String, detail: String) {
+            val directory = System.getProperty("centeral.test.uiCaptureDir") ?: return
+            val output = java.io.File(directory).apply { check(isDirectory || mkdirs()) }
+            val bitmap = android.graphics.Bitmap.createBitmap(decor.width, decor.height,
+                android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                decor.draw(android.graphics.Canvas(bitmap))
+                java.io.File(output, "landscape-ime-$stage.png").outputStream().use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally { bitmap.recycle() }
+            java.io.File(output, "landscape-ime-$stage.txt").writeText(detail)
+        }
+        settle()
+        assertEquals(640, decor.width)
+        assertTrue(decor.height in 1..360) // Keep the content-sized window contract.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            assertEquals(Rect(0, 0, 640, 360), requireNotNull(panel.window).windowManager.currentWindowMetrics.bounds)
+        }
+        assertTrue(fullyVisible(named) && fullyVisible(title) && fullyVisible(cancel) && fullyVisible(choose))
+        assertSame(layout, title.parent)
+        assertSame(layout, footer.parent)
+        assertSame(named, rows.getChildAt(0))
+        val normalTopSpacing = title.top
+        assertTrue("The ordinary dialog must initially have decorative top spacing", normalTopSpacing > 0)
+        val titleHeight = title.height
+        val actionHeights = cancel.height to choose.height
+        val rowMargin = (named.layoutParams as ViewGroup.MarginLayoutParams).topMargin
+        assertEquals(activity.dp(4), rowMargin)
+        assertTrue(name.requestFocusFromTouch()) // Original editor only; no focus repair after inset dispatch.
+        val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(input.commitText("R24 draft", 1))
+        assertTrue(input.setSelection(4, 9))
+        var previousInk: Pair<Rect, Int>? = null
+        var stableInk = 0
+        await("The original valid Name and floating-label paint must settle") {
+            val ink = upperLabelInk()
+            stableInk = if (!ink.first.isEmpty && ink == previousInk) stableInk + 1 else 0
+            previousInk = ink
+            stableInk >= 4 && decor.findFocus() === name && name.text.toString() == "R24 draft" &&
+                name.selectionStart == 4 && name.selectionEnd == 9
+        }
+        settle()
+        assertTrue(fullyVisible(named))
+        assertFalse(labeled.supportingView.isShown)
+        capture("before-insets", "layout=${windowRect(layout)}, body=${windowRect(body)}, bodyY=${body.scrollY}, " +
+            "named=${windowRect(named)}, labeled=${windowRect(labeled)}, editor=${windowRect(name)}, " +
+            "rowMargin=$rowMargin, top=$normalTopSpacing, upperLabelInk=${upperLabelInk().first}")
+        val originalInsets = requireNotNull(decor.rootWindowInsets)
+        // 156px before native exterior-paint clearance: approximately the phone's
+        // 152dp budget, with room to include the actual first-row 4dp margin.
+        val topInset = 24
+        val imeBottom = 180
+        val crampedInsets = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsets.Builder(originalInsets)
+                .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, topInset, 0, 0))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imeBottom))
+                .setVisible(WindowInsets.Type.systemBars() or WindowInsets.Type.ime(), true).build()
+        } else {
+            @Suppress("DEPRECATION")
+            originalInsets.replaceSystemWindowInsets(0, topInset, 0, imeBottom)
+        }
+        val token = DialogRootInsetsShadow.model(decor, crampedInsets)
+        var dispatches = 0
+        try {
+            // Persist on this actual decor only, forwarding through DecorView's normal
+            // onApply path and the production descendants' inset/layout listeners.
+            // The root-inset model supports API28 compat queries; it is not the reflow.
+            decor.setOnApplyWindowInsetsListener { view, _ ->
+                dispatches++
+                view.onApplyWindowInsets(crampedInsets)
+            }
+            decor.dispatchApplyWindowInsets(crampedInsets)
+            settle()
+            // A later platform dispatch must not erase the fixture during ordinary frames.
+            decor.dispatchApplyWindowInsets(originalInsets)
+            settle()
+            capture("insets-before-oracle", "layout=${windowRect(layout)}, title=${windowRect(title)}, " +
+                "body=${windowRect(body)}, bodyY=${body.scrollY}, named=${windowRect(named)}, " +
+                "labeled=${windowRect(labeled)}, editor=${windowRect(name)}, footer=${windowRect(footer)}, " +
+                "rowMargin=$rowMargin, top=${title.top}, dispatches=$dispatches")
+            assertTrue(dispatches >= 2)
+            assertSame(panel, ShadowDialog.getLatestDialog())
+            assertEquals(listOf(panel), ShadowDialog.getShownDialogs().filter { it.isShowing })
+            assertEquals(640, decor.width)
+            assertTrue(decor.height in 1..360)
+            assertTrue(androidx.core.view.ViewCompat.getRootWindowInsets(name)?.isVisible(
+                androidx.core.view.WindowInsetsCompat.Type.ime()) == true)
+            assertTrue("Insets must reach the real bounded content, not just its getter: ${layout.height}",
+                layout.height in 152..156)
+            assertTrue(windowRect(layout).top >= topInset)
+            assertTrue(windowRect(layout).bottom <= 360 - imeBottom)
+            assertTrue("Title and both complete actions must fit before testing Name",
+                fullyVisible(title) && fullyVisible(cancel) && fullyVisible(choose))
+            assertEquals(titleHeight, title.height)
+            assertEquals(actionHeights, cancel.height to choose.height)
+            assertTrue((0 until requireNotNull(title.layout).lineCount).all { title.layout.getEllipsisCount(it) == 0 })
+            assertTrue(windowRect(title).bottom <= windowRect(body).top)
+            assertTrue(windowRect(body).bottom <= windowRect(footer).top)
+            assertTrue(windowRect(cancel).bottom <= 360 - imeBottom && windowRect(choose).bottom <= 360 - imeBottom)
+            val namedInRows = Rect(0, 0, named.width, named.height).also { rows.offsetDescendantRectToMyCoords(named, it) }
+            assertEquals("Include the real first-row margin in the fit budget", rowMargin, namedInRows.top)
+            val unreclaimedBody = layout.height - normalTopSpacing - title.height - footer.height
+            assertTrue("The normal spacing must leave a genuine field deficit", unreclaimedBody < labeled.height)
+            assertTrue("Reclaiming only top decoration must fit the field AND first-row margin: " +
+                "row=$namedInRows, normalBody=$unreclaimedBody, top=$normalTopSpacing",
+                namedInRows.bottom <= unreclaimedBody + normalTopSpacing)
+            assertTrue(title.top in 0..normalTopSpacing)
+            assertEquals(layout.height - title.top - title.height - footer.height, body.height)
+            assertTrue(rows.height > body.height)
+            assertSame(name, decor.findFocus())
+            assertTrue(name.hasWindowFocus())
+            assertEquals("R24 draft", name.text.toString())
+            assertEquals(4, name.selectionStart)
+            assertEquals(9, name.selectionEnd)
+            assertTrue(mode(panel, SyncMode.SendReceive).isChecked)
+            val beforeInputInk = upperLabelInk().first
+            assertFalse("The floating label must paint before further input", beforeInputInk.isEmpty)
+            val beforeInputPaint = Rect(beforeInputInk).apply {
+                val location = IntArray(2).also(labeled::getLocationInWindow)
+                offset(location[0], location[1])
+            }
+            val beforeInputVisible = Rect()
+            assertTrue("Resizing around the IME must keep Name visible before typing: " +
+                "paint=$beforeInputPaint, field=${windowRect(labeled)}, body=${windowRect(body)}, bodyY=${body.scrollY}",
+                labeled.getGlobalVisibleRect(beforeInputVisible) && beforeInputVisible.contains(beforeInputPaint))
+            assertTrue("The complete Name editor must remain visible before typing", fullyVisible(name))
+            // Same live connection, no requestFocus, setSelection, manual layout or scrolling.
+            assertTrue(input.commitText("notes", 1))
+            await("Input must continue through the inset reflow without refocusing") { name.text.toString() == "R24 notes" }
+            settle()
+            assertSame(name, decor.findFocus())
+            assertEquals(9, name.selectionStart)
+            assertEquals(9, name.selectionEnd)
+            assertTrue(choose.isEnabled && !labeled.supportingView.isShown)
+            assertTrue(mode(panel, SyncMode.SendReceive).isChecked)
+            assertNull(shadowOf(activity).nextStartedActivityForResult)
+            val ink = upperLabelInk().first
+            assertFalse("The real floating label must still paint above the editor", ink.isEmpty)
+            val paintInWindow = Rect(ink).apply {
+                val location = IntArray(2).also(labeled::getLocationInWindow)
+                offset(location[0], location[1])
+            }
+            val visible = visibleRect(labeled)
+            val geometry = "layout=${windowRect(layout)}, title=${windowRect(title)}, body=${windowRect(body)}, " +
+                "bodyY=${body.scrollY}, normalBody=$unreclaimedBody, normalTop=$normalTopSpacing, top=${title.top}, " +
+                "firstRow=$namedInRows, named=${windowRect(named)}, labeled=${windowRect(labeled)}, " +
+                "editor=${windowRect(name)}, upperLabelInk=$paintInWindow, visible=$visible, dispatches=$dispatches"
+            capture("after-reflow-input", geometry)
+            assertTrue("Cramped landscape IME must keep actual floating Name label paint visible: $geometry",
+                visible.contains(paintInWindow))
+            assertTrue("The complete valid Name editor must remain visible", fullyVisible(name))
+            assertTrue(fullyVisible(title) && fullyVisible(cancel) && fullyVisible(choose))
+            click(decor, "Cancel")
+            await("The ordinary Cancel action must close the draft") { !panel.isShowing }
+            assertNull(shadowOf(activity).nextStartedActivityForResult)
+        } finally {
+            decor.setOnApplyWindowInsetsListener(null)
+            DialogRootInsetsShadow.remove(token)
+            if (decor.isAttachedToWindow) decor.dispatchApplyWindowInsets(originalInsets)
+        }
+    }
+
     @Test @Config(sdk = [28, 35], qualifiers = "w400dp-h240dp-land-notnight-mdpi")
     fun oversizedInvalidNameKeepsCaretUsableAfterKeyboardReturn() {
         check(fontScaleToRestore == null)

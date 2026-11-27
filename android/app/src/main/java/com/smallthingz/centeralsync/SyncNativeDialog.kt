@@ -90,7 +90,12 @@ internal class SyncNativeDialog(
             header.ellipsize = android.text.TextUtils.TruncateAt.END
         }
         androidx.core.view.ViewCompat.setAccessibilityHeading(header, true)
-        val layout = NativeBoundedDialogContentLayout(context, body, footer, 16, { anchor.rootView.height }, header)
+        val layout = NativeBoundedDialogContentLayout(
+            context, body, footer, 16, { anchor.rootView.height }, header,
+            minimumMeasuredBodyHeight = if (folderRoute is SyncDialogRoute.Add) {
+                { nameField?.takeIf { it.visibility != View.GONE }?.measuredHeight ?: 0 }
+            } else null,
+        )
         // Keyboard users can leave the editor for the scrolling body without refocusing Name.
         viewport.apply {
             isFocusableInTouchMode = true

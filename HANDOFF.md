@@ -1,5 +1,34 @@
 # CenteralSync source checkpoint
 
+Round 21 installed the round-17 QA Release on the physical Android device with
+one ordinary `adb install -r`: actual exit 0 and Success, installed SHA-256
+`39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
+UID 11571, user 0 and the incoming app's task/window were unchanged. Independent
+Sol review accepted the preserving-update evidence; this is not a complete
+private-data audit or physical UI acceptance. Main was not updated.
+
+The first UI attempt stopped before launch/input: this phone does not advertise
+the proposed Activity Manager task-focus command. The failure is preserved.
+The corrected v3 helper, independently source-reviewed by Astra, uses ordinary
+Back from the observed root screen and requires exact caller restoration; it
+has not run. Next qualify IME-first Back, accepted draft cancellation and fresh
+Add reset. Later shell-requested rotation must restore original display settings
+and demonstrate completed lifecycle replacement, or be labeled orientation-only.
+These physical checks cannot establish the zero-frame JVM race.
+
+See `council-r21-install-completion.json`, `council-r21-installed-result.json`,
+`council-r21-install-review.md` and `council-r21-ui-source-review.md` in the
+qualification kit. No phone job, claim or restoration debt remains. Acquire a
+fresh shared-device turn before continuing; whole-product readiness is open.
+
+The 16-entry `council-round21-installation-evidence.zip` preserves the exact
+installation record, reviews and corrected UI preparation. SHA-256
+`9706f776c0721105209a0df1f1ee6f4a11bc75443eb5c211f395d514af63dcbb`
+and all member hashes/CRCs/modes were verified locally and on DC. Exact paths
+are in `council-round21-install-retention.json`.
+
+## Earlier round 20
+
 Round 20 qualified default-renderer startup/resize/close for the unchanged
 packaged Release. With renderer/driver overrides absent, the real app rendered
 a settled prerequisite page at 1180x760, reflowed at 560x480 with visible text

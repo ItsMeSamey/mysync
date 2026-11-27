@@ -1,5 +1,24 @@
 # Kotlin-UI migration
 
+Round 16 prevents accepted Rename Cancel from restoring its discarded draft
+when the Activity is replaced during the exit animation. Source/test commit
+`28038e5` is upstream. Six selected JVM executions passed: cancellation/recreation
+on SDK28/35 and four SDK35 edit-restoration/dialog-lifecycle controls. Independent
+source and runtime reviews accepted the result. Earlier entry/readiness failures
+remain separate; the original direct-click timing is unresolved, and SDK28's
+red/green pair additionally changes the entry fixture.
+
+Fresh Debug/Release APKs match both final test inventories and passed package/API,
+notices, alignment and QA-signing payload checks; Release completed R8 and vital
+lint. Independent artifact review accepted all three APKs. The complete
+186-member evidence archive was verified locally and on DC. No phone update or
+physical recreation is claimed. The next test-only proposal targets Sync's
+animated Add-folder Back dismissal across Activity replacement; it is unexecuted.
+See the [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for exact identities and limits. Production readiness remains incomplete.
+
+## Earlier qualification history
+
 Round 15 keeps appearance guidance usable at 320×480/font scale 2 with system-bar
 insets. A five-line navigation warning could collapse the Settings viewport to
 zero; concise guidance retains Apply, Undo and two-Back discard choices while
@@ -15,9 +34,7 @@ the three APKs, and all 175 evidence-archive members were verified locally and o
 DC. The phone still has the round-14 Release: this round does not claim a device
 update or physical system-bar check. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact identities and the next cancellation/recreation case.
-
-## Earlier qualification history
+for exact identities and the current continuation.
 
 Round 14 prevents ordinary destination selection from discarding an unsaved
 appearance preview after one system Back. The draft stays visible with Apply/Undo

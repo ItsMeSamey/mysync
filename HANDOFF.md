@@ -2,6 +2,48 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 16 prevents a canceled Rename draft from reopening when the Activity is
+replaced before its exit animation finishes. Saved state omits Rename fields
+while the current sheet has accepted dismissal; ordinary open drafts keep their
+existing restoration behavior. Source and the regression are upstream as
+`28038e54945b4358788264be88588dced6a31e83`.
+
+Six selected local JVM executions passed: the accepted-Cancel/recreation case on
+SDK28 and SDK35, plus four SDK35 controls for edit validation, rejected-draft
+selection/focus/scroll restoration, blocked dismissal and silent nested teardown.
+Both final runs use identical unchanged 3,217-entry source inventories. The
+focused SDK35 baseline fails at the intended post-replacement absence assertion;
+its green run changes only the two production files. SDK28's clean baseline
+also reproduces, but the final test additionally adopts the reviewed focused
+entry. Earlier entry/readiness failures remain separate; the original direct
+click timing is unresolved. Independent source and runtime reviews accepted this
+bounded result, not general or physical recreation readiness.
+
+Fresh Main Debug/Release assemblies match that complete tested inventory and
+passed package/API28/37, attribution and 16 KiB alignment checks. Release finished
+R8 and vital lint. Independent artifact review accepted all three APK identities
+and the unchanged 736-entry Release payload in the local QA signed copy, SHA-256
+`21004fe987cfbf9c822a289d29119dd967f4b69df811b78428359f80c8339415`.
+This artifact has not been installed; the phone remains on the round-14 Release.
+
+The 186-member `council-round16-functional-evidence.zip` retains all eight JVM
+attempts, fresh assembly, three APKs, proposals, reviews and original receipts.
+Archive SHA-256
+`886a05db2f230a8770b15bff4a19829ec4760889b9103a9b8ded0aa570b0fcc4`
+and every member were verified locally and on DC. Current receipts are
+`council-round16-qualified-tests.json`, `council-r16-main-apks-1` and
+`council-round16-retention.json` in the qualification kit. The older round-13
+local archive duplicate was retired only after a fresh DC CRC/hash/all-126-member
+verification; its remote archive remains intact. Round-12 retention is also on DC.
+
+Next ordinary UI case: Sync Add-folder system Back followed immediately by
+Activity replacement during animated dismissal. A test-only proposal records
+public input consumption, original window ownership and zero frames/time through
+retirement. It has not run; no Sync defect or production fix is established.
+Production readiness remains open.
+
+### Earlier round 15
+
 Round 15 fixes a compact large-text layout defect in Main's appearance guidance.
 At 320×480 with font scale 2 and 24/48-pixel system-bar insets, rejecting a section
 change used five lines of guidance and reduced the Settings scroll viewport to
@@ -42,11 +84,6 @@ The older round-12 archive remains on DC; its duplicate local ZIP was removed
 only after a fresh archive/CRC/all-209-member verification. The separate
 `council-r15-space-retirement.json` also records disposable build-cache eviction.
 No source or current APK was removed.
-
-Next ordinary UI case: reproduce accepted Rename Cancel followed immediately
-by Activity replacement while its exit animation is pending. Source review
-identified a possible canceled-draft restoration; runtime reproduction and a
-production fix are not established. Production readiness remains open.
 
 ### Earlier round 14
 

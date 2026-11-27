@@ -64,9 +64,46 @@ focus-request fallback on API 28 and 35, with actual exit 0 and unchanged
 sources (`main-focus-rectangle-candidate-tests-2`). The preceding 30-case attempt
 had one API 28 native-font extraction failure from temporary-disk exhaustion;
 that original failed run is retained. Verified archived duplicates were retired
-before the successful rerun. Fresh candidate APKs and the API 36 phone check
-remain pending: this guard has not yet been shown to fix the observed phone
-defect, and the earlier API 35 keyboard case still is not a failing reproduction.
+before the successful rerun.
+
+Main final-5 Debug and Release built from
+`69585c7fcb654d081c5db55fce72b13a5065a89e` with actual exit 0 and
+`source-changes.json` equal to `[]`. The process, APK-check and signing receipts
+are under `/dev/shm/centeral-kotlin-ui.nxkiudmo/evidence/main-native-apks-final-5`.
+The APK SHA-256 hashes were verified.
+
+- Debug `466b01f96970574b50311d3a357c9169da5fb5a7afa453bb275e5641be5340de`
+- Unsigned Release `d0e51bb5a3b550179f83722750a07757e9f0c95f057127af375072f4794fbb6f`
+- Signed phone-test Release `540e6e900890e6bca2b24e24b40f9f08aa6f009eba02bc83fd9c3e79de37a849`
+
+The in-place update exited 0, the installed APK matched the signed Release
+hash exactly, and the package set, both QA apps and the incoming caller were
+preserved (`main-update97-summary.json`). Main96 originally exited 1 on the
+helper's open-IME precondition. Its screenshot and metadata show the focused,
+empty Search requests field above the IME after reopening final-4 Settings
+(`main-ime96-summary.json`). Both summaries are in
+`/workspace/.tmp/reverb-ui-migration-20261127`. The final-5 physical API 36
+check still failed: opening the keyboard left Search requests outside the
+visible hierarchy. No text was sent, and Home returned to the exact incoming
+launcher with no uncertain inputs or cleanup debt (`main-ime98-summary.json`).
+The focus guard does not resolve this observed defect. System-theme draft
+retention remains pending. Local investigation continues into viewport resizing
+and scroll animation; no animation cause is yet established.
+
+
+The next Settings candidate makes programmatic focus scrolling synchronous in
+its owned viewport, preserving platform touch scrolling and flings. The
+strengthened keyboard test settles tap-time scrolling, then checks immediately
+after layout and on every animation frame. On unchanged final-5 code it failed
+on the first frame: the visible post-layout editor moved below the viewport
+(`main-ime-per-frame-baseline-1`, actual exit 1, unchanged sources). With the
+Settings change, that case and 30 others passed. The remaining API 28 theme
+case failed while extracting Robolectric ICU data because temporary storage was
+full, before app assertions. An isolated retry passed both API 28 and 35 theme
+cases with actual exit 0. All 32 unique affected cases have now passed on
+identical application sources, with the original infrastructure failure retained
+(`main-ime-candidate6-test-collation.json`). This proves the local animation
+regression; fresh final-6 APKs and the physical API 36 check remain pending.
 
 Standalone Sync's final-3 Release passed the physical System-theme draft
 assertions: the same focused editor retained its text and selection through

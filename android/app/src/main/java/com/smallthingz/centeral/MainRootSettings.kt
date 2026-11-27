@@ -115,6 +115,10 @@ internal class MainRootSettings(
         if (viewport === next) return
         viewport?.removeOnLayoutChangeListener(revealSearchOnShrink)
         viewport = next
+        // This viewport belongs to Settings. A resize-triggered focus animation can
+        // overwrite the post-layout editor reveal on its next frame. Keep focus
+        // scrolling synchronous; touch scrolling and flings remain platform-owned.
+        next.isSmoothScrollingEnabled = false
         next.addOnLayoutChangeListener(revealSearchOnShrink)
     }
 

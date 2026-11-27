@@ -2182,6 +2182,9 @@ class DashboardRowIdentityTest {
                 }
             }
             assertTrue(editor.isInTouchMode)
+            // Let tap-time scrolling settle beyond ScrollView's 250 ms smooth-scroll gap.
+            shadowOf(Looper.getMainLooper()).idleFor(256, TimeUnit.MILLISECONDS)
+            viewport.computeScroll()
             assertTrue(editor.isFocused)
             assertTrue(editor.hasWindowFocus())
             assertTrue(editor.nativeLocalFullyVisibleIn(viewport))
@@ -2195,16 +2198,26 @@ class DashboardRowIdentityTest {
                 viewportBefore.bottom - keyboard < editorBefore.top)
             val scrollBefore = viewport.scrollY
 
-            dispatchInsets(keyboard)
-            awaitFrame(controller, "Settings viewport laid out above the keyboard") {
-                root.paddingBottom == keyboard && viewport.height == resizedHeight
+            fun assertEditorVisible(phase: String) {
+                assertTrue("Search clipped $phase: editor=${editor.nativeLocalBounds()}, " +
+                    "viewport=${viewport.nativeLocalBounds()}, scrollY=${viewport.scrollY}",
+                    editor.nativeLocalFullyVisibleIn(viewport))
             }
-            var settledFrames = 0
+            val decor = activity.window.decorView
+            dispatchInsets(keyboard)
+            // Lay out synchronously so the first observation precedes any animation frame.
+            decor.measure(View.MeasureSpec.makeMeasureSpec(decor.width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(decor.height, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, decor.measuredWidth, decor.measuredHeight)
+            assertEquals(keyboard, root.paddingBottom)
+            assertEquals(resizedHeight, viewport.height)
+            assertEditorVisible("immediately after keyboard layout")
+            var frame = 0
             awaitFrame(controller, "settled touch-focus scrolling with the keyboard open") {
-                // A real draw advances ScrollView's animation after layout. Merely laying
-                // out the test window leaves the resize-triggered scroll unconsumed.
                 viewport.computeScroll()
-                ++settledFrames >= 32
+                frame++
+                assertEditorVisible("after keyboard animation frame $frame")
+                frame == 32
             }
             assertTrue("Search needs to scroll into the reduced viewport", viewport.scrollY > scrollBefore)
             assertSame(editor, search())

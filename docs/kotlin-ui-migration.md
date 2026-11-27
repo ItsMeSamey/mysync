@@ -7,7 +7,8 @@ each SDK. The unchanged regressions failed at their target assertions before
 the fixes. Fresh Debug/Release APKs passed for both apps, and their exact signed
 phone-test Releases installed in place with the package set, QA apps and caller
 preserved. Sync's fresh draft-entry/cancellation flow has bounded physical
-evidence; Main's UI check remains pending. Round 9's real Main-hosted Sync
+evidence. Main passed the ordinary Files/Add folder/Cancel/Home flow with
+complete captures and existing folder labels retained. Round 9's real Main-hosted Sync
 draft-recreation test passed unchanged on SDK 28 and 35, preserving route,
 draft, selection and editing focus, then proving Cancel resets the draft.
 It uses a keyboard-hidden configuration change at fixed geometry, not rotation.

@@ -32,7 +32,12 @@ The signed phone-test Releases are Main
 and Sync
 `ebd90389bc1ae8a9a0d2a45fd4d77a470a05666e2000234fa1a7e35a6184deab`.
 Both installed in place on API 36, preserving the complete package set, both
-QA apps and exact incoming launcher. Main's fresh UI check is pending.
+QA apps and exact incoming launcher. Main's new Release then passed launch,
+Files, Add folder, Cancel and Home. All five inputs returned 0 and every
+after-capture completed. The new dialog had visible footer actions; Cancel
+closed it with both existing folder labels still visible, and Home restored
+the exact original caller. This flow does not qualify keyboard editing,
+recreation or the font-reflow fix physically.
 Sync's new Release passed launch, Add folder and Name entry. Cancel's input
 returned 0, but its immediate capture failed the helper's time reserve; the
 later fresh observation showed the dialog closed and existing folder visible
@@ -52,9 +57,14 @@ setup/compile failures remain separate; no production defect was found here.
 
 Receipts include `council-round8-main-qualified-tests.json`,
 `council-round8-sync-qualified-tests.json`, `council-round9-main-sync-qualified-tests.json`,
-`main-update111-receipt.json`, `sync-update109-receipt.json` and
-`sync-ui110-summary.json` in the qualification kit. The 49-member round-8 APK
-archive and 172-member JVM archive have independently verified copies on DC.
+`main-update111-receipt.json`, `main-ui112-summary.json`,
+`sync-update109-receipt.json` and `sync-ui110-summary.json` in the qualification
+kit. The 49-member round-8 APK, 172-member JVM and 82-member round-9 integration
+archives have independently verified copies on DC. Round 9's exact source and
+retained JVM results received independent review; all failed fixture attempts
+remain separate from passing test evidence. Main's 42 retained phone files and
+Add/Cancel images also received independent review; the 43-member physical
+archive (including its summary) has a verified copy on DC.
 The goal remains active; production readiness is not established.
 
 ### Previous round-6 Android and current Linux evidence

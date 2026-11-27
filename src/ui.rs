@@ -2583,11 +2583,17 @@ fn create_view(state: &State) -> Element<'_, Message> {
                 .into()
         },
     );
+    let retry_is_primary = state.draft_path.is_some() && state.form_error.is_some();
+    let submit = if retry_is_primary {
+        Message::RetrySave
+    } else {
+        Message::ChooseFolder
+    };
     let name_input = text_input("Name (optional)", &state.draft_name)
         .id("sync-name")
         .style(name_input_style)
         .on_input_maybe(state.form_operation.is_none().then_some(Message::DraftName))
-        .on_submit_maybe(local_folder_actions_available(state).then_some(Message::ChooseFolder))
+        .on_submit_maybe(local_folder_actions_available(state).then_some(submit))
         .padding(12);
     let name_input = if state.form_operation.is_none() {
         name_input.into()
@@ -2659,7 +2665,6 @@ fn create_view(state: &State) -> Element<'_, Message> {
     ]
     .spacing(18)
     .width(Length::Fill);
-    let retry_is_primary = state.draft_path.is_some() && state.form_error.is_some();
     let actions = row![
         {
             let action = state.form_operation.is_none().then_some(Message::CancelAdd);
@@ -5455,6 +5460,30 @@ mod tests {
             &mut messages,
         );
         messages
+    }
+
+    #[test]
+    fn name_enter_follows_primary_folder_action_after_correction() {
+        let mut renderer = focus_test_renderer();
+        let mut state = editing_space(false);
+        state.form_error = None;
+        for retry in [false, true] {
+            if retry {
+                state.draft_path = Some(PathBuf::from("chosen-folder"));
+                state.form_error = Some("Name is too long".into());
+                drop(update(&mut state, Message::DraftName("Corrected".into())));
+            }
+            let mut ui = test_ui(&state, Default::default(), &mut renderer);
+            apply_focus_task(&mut ui, &renderer, keyboard::focus("sync-name"));
+            let messages = press_enter(&mut ui, &mut renderer);
+            assert!(
+                matches!(
+                    (retry, messages.as_slice()),
+                    (false, [Message::ChooseFolder]) | (true, [Message::RetrySave])
+                ),
+                "retry={retry}, messages={messages:?}"
+            );
+        }
     }
 
     fn available_space(account: &str, id: &str) -> AvailableSet {

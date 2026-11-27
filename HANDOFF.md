@@ -6,9 +6,25 @@ touch, keyboard, accessibility or editor input, and clears on dismissal.
 Eleven focused JVM checks passed with unchanged sources: seven on Robolectric
 SDK 35 and four on SDK 28, with no failures, errors or skips. The original
 lost-scroll failure was reproduced before the fix; independent reviews also
-checked the callback interleavings and evidence. Fresh APK and physical-device
-qualification for this change remain pending. Main's handoff records the full
-continuation, including the unfinished Linux Enter-to-retry correction.
+checked the callback interleavings and evidence. Fresh Debug and Release APK
+builds passed with actual exit 0 and unchanged sources, including package/API
+checks, ZIP alignment, all 34 Kotlin-UI files and 49 Maven component notices.
+Release vital lint passed. The verified signed Release is
+`c3a2e2f6ea6368b560f21b045d7c99a4d1812e78564bc5ec1991b4d6c826348e`.
+It installed in place on the physical API 36 phone with the full package set,
+both QA apps and exact incoming launcher preserved. New folder-draft runtime
+checks remain pending. Receipts are `council-sync-apks-1` and
+`sync-update106-receipt.json` in the local qualification kit.
+
+On Linux, Enter in the Name editor now follows the displayed primary action:
+after correcting a failed save with a retained folder, it retries that save
+instead of reopening the chooser. The new Iced keyboard-dispatch regression
+failed on the old behavior and passed on the fix. The existing compact-form
+and valid-name keyboard/readability cases also passed, each as one exact test
+with actual exit 0 and unchanged sources. Sol/Astra reviewed the change;
+subsequent rustfmt changed only the new assertion's formatting. Fresh Linux
+Release packaging and native-window checks for this change remain pending.
+Main's handoff records the full continuation.
 
 This branch preserves standalone and embedded Sync source changes and small
 regression tests. The checkpoint supports review and continuation.

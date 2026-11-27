@@ -1,5 +1,15 @@
 # CenteralSync source checkpoint
 
+The latest Android change restores the matching folder draft's body scroll
+after Activity recreation. Restoration waits for ready rows, yields to newer
+touch, keyboard, accessibility or editor input, and clears on dismissal.
+Eleven focused JVM checks passed with unchanged sources: seven on Robolectric
+SDK 35 and four on SDK 28, with no failures, errors or skips. The original
+lost-scroll failure was reproduced before the fix; independent reviews also
+checked the callback interleavings and evidence. Fresh APK and physical-device
+qualification for this change remain pending. Main's handoff records the full
+continuation, including the unfinished Linux Enter-to-retry correction.
+
 This branch preserves standalone and embedded Sync source changes and small
 regression tests. The checkpoint supports review and continuation.
 Release and production qualification remain open.

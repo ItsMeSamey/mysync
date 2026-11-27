@@ -4869,7 +4869,8 @@
     "build.gradle: use the host settings repositories, align compileSdk to host Android 37.2, and stage original upstream notice/provenance assets.",
     "NativeFloatingDialog uses the library cutout-mode resource for SHORT_EDGES on API 28\u201329 and ALWAYS on API 30 and higher.",
     "NativeTextField preserves live selection endpoints while recoloring native handles, including animated palette changes, without replacing the editor or Editable.",
-    "NativeFloatingDialog exposes read-only accepted-dismissal state derived from visibility exit and NativeFloatingPredictiveMotion commit state, allowing route owners to omit closing dialogs from saved UI state without changing animations or callbacks. In-progress and canceled predictive gestures remain distinct from committed dismissal."
+    "NativeFloatingDialog exposes read-only accepted-dismissal state derived from visibility exit and NativeFloatingPredictiveMotion commit state, allowing route owners to omit closing dialogs from saved UI state without changing animations or callbacks. In-progress and canceled predictive gestures remain distinct from committed dismissal.",
+    "NativeBoundedDialogContentLayout optionally reclaims only decorative top spacing after the first natural body measurement to meet a caller-provided measured body minimum; header, horizontal gutters, footer dimensions and default callers retain their original allocation. Sync Add opts in using the current Name field height; oversized content retains normal scrolling."
   ],
   "excluded_paths": [
     "docs/qa/** (upstream generated experiment logs and results; not library source)"
@@ -4894,6 +4895,11 @@
       "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialogMotion.kt",
       "bytes": 10447,
       "sha256": "7df658d4981679f5944787941dd8edfca30afbd9eef538ab3419fd5306956e6c"
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBoundedDialogContentLayout.kt",
+      "bytes": 4640,
+      "sha256": "2624cfe43179f6b8f2f03b3939aafac4b2427dabb22e7493c7835a12fb18454d"
     }
   ]
 }

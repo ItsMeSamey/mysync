@@ -15,6 +15,9 @@ import kotlin.math.roundToInt
  * [availableHeight] supplies the visible height in pixels only when the parent offers UNSPECIFIED
  * height. A bounded parent supplies the budget directly. Request layout when that fallback budget
  * changes. Width must be bounded by the dialog host.
+ * [minimumMeasuredBodyHeight] optionally reads a desired body viewport height in pixels after the
+ * first body measurement. Only decorative top spacing may be reclaimed; the measured header and
+ * footer are unchanged. Oversized content still scrolls within the available budget.
  * The caller owns surface styling, window sizing, child semantics, callbacks and disposal; this
  * layout neither creates a window nor requires an Activity. Pass unparented body/footer content,
  * not existing scroll viewports. Insets and footer spacing remain the caller's shared recipe.
@@ -26,6 +29,7 @@ class NativeBoundedDialogContentLayout(
     private val contentInsetDp: Int,
     private val availableHeight: () -> Int,
     private val header: View? = null,
+    private val minimumMeasuredBodyHeight: (() -> Int)? = null,
 ) : ViewGroup(context) {
     private val density = resources.displayMetrics.density
     private var topInset = 0
@@ -61,6 +65,14 @@ class NativeBoundedDialogContentLayout(
         footerScroll.measure(exact(innerWidth), MeasureSpec.makeMeasureSpec(footerLimit, MeasureSpec.AT_MOST))
         val remaining = (innerHeight - footerScroll.measuredHeight).coerceAtLeast(0)
         scroll.measure(exact(innerWidth), MeasureSpec.makeMeasureSpec(remaining, MeasureSpec.AT_MOST))
+        // Read the naturally measured child only after the original footer/body allocation.
+        // Reset topInset above on every pass and never offer reclaimed space to the footer.
+        val requiredBody = minimumMeasuredBodyHeight?.invoke()?.coerceAtLeast(0) ?: 0
+        val reclaimed = minOf(topInset, (requiredBody - remaining).coerceAtLeast(0))
+        if (reclaimed > 0) {
+            topInset -= reclaimed
+            scroll.measure(exact(innerWidth), MeasureSpec.makeMeasureSpec(remaining + reclaimed, MeasureSpec.AT_MOST))
+        }
         setMeasuredDimension(width, minOf(limit, scroll.measuredHeight + footerScroll.measuredHeight + topInset + headerHeight))
     }
 

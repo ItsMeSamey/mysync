@@ -12,8 +12,17 @@ native handles are recolored, including later animation frames. Upstream
 component notices remain intact. The affected Sync suite passed 28/28 cases,
 including Android 9 and Android 15 theme checks, with actual exit 0 and unchanged
 sources. Main's affected suite passed 29/29 on the same application sources.
-Fresh Debug/Release APK builds and physical-device checks for this follow-up
-are pending; the final-2 package and phone results below apply to earlier code.
+Final-3 Debug and Release builds from `727a2e4` passed with actual exit 0
+and unchanged sources. Both APKs passed package identity, API 28/37, ZIP
+alignment, all 34 exact Kotlin-UI notice/provenance files and notices for 49
+runtime Maven artifacts. Release vital lint passed. The signed Release SHA-256
+`2814f285e19e6725a237561759e7366e5f6de384a8f8b25858f560e7e68c0e29`
+installed in place, preserving the package set, both QA apps and exact incoming
+launcher. The local update receipt is `sync-update91-summary.json` under the
+qualification kit. Physical theme/editor validation is still pending. Main's
+separate phone check exposed its Settings search editor falling outside the
+viewport when the keyboard opens; a fix is being qualified. The final-2 workflow
+results below apply to the preceding application sources.
 
 Clone Main from `android-kotlin-ui-20261127-main` in
 [SmallThingz/centeral](https://github.com/SmallThingz/centeral). Read Main's

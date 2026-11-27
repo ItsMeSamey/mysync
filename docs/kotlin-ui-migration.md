@@ -1,5 +1,17 @@
 # Kotlin-UI migration
 
+Round 13 preserves Main's keyboard navigation destination across Activity
+recreation independently of the selected page, while yielding to newer input
+or page-editor focus. The original defect reproduced on SDK 28 and 35, then all
+22 selected local JVM checks passed. Fresh Debug/Release APKs from `696a330`
+passed packaging, notices and alignment checks; Release also completed R8 and
+vital lint. Physical
+installation/navigation evidence for this artifact is still pending. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for artifact identities and the precise scope of the current qualification.
+
+## Earlier qualification history
+
 Round 12 changes production UI behavior: Main preserves keyboard navigation focus
 through bar/rail/chooser transitions and keeps a focused rail row visible after
 height reflow. Sync gives accepted child accessibility reveals precedence over
@@ -8,8 +20,6 @@ on SDK 28 and 35; all 31 final selected local JVM checks passed. Source and
 retained-runtime reviews accepted the final changes. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for current artifact identities, physical evidence and remaining work.
-
-## Earlier qualification history
 
 The round-7/8 source follow-up fixes Settings editor clipping after
 font reflow and deferred Sync Setup focus restoration. Main passed three

@@ -2,6 +2,35 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 13 fixes keyboard focus loss when Main's Activity is recreated. The saved
+keyboard destination is now separate from the selected page: an unselected
+Files button can regain focus while Devices remains selected. Restoration waits
+for the replacement navigation to be ready and yields permanently to newer key
+input or another focus owner. Existing page editors keep their text, selection
+and focus; navigation changes and lifecycle disposal cancel the pending return.
+
+The original regression failed at its final focus assertion on Robolectric SDK
+28 and 35 after actual Activity replacement and all geometry, route and input-mode
+preconditions. With the fix, 11 selected checks passed on each SDK (22 total),
+with actual exit 0, no failures/errors/skips and unchanged complete source
+inventories. Independent review verified the source transitions and original
+XML. The two failing baselines and one passing pilot are retained separately.
+These are local JVM checks: replacement uses an unhandled keyboard-hidden
+configuration change at fixed geometry. The accessibility control exercises
+keyboard `ACTION_FOCUS`, not accessibility focus or general TalkBack behavior.
+
+Main source/test commit `696a330` produced fresh Debug and Release APKs, with
+actual exit 0 and exactly the same input inventory as the final JVM runs. Both
+passed package/API 28/37, 16 KiB ZIP/native-library alignment and exact packaged
+notices; Release completed R8 and vital lint. The phone-test Release is
+`e1a48cbcaf53a4b21589388d77c80587a1f4c5a1c3ab3c0475f92996cc49207c`.
+The build and verification receipts are in `council-r13-main-apks-1`; the final
+test receipt is `council-round13-qualified-tests.json`. Phone installation and
+navigation checks on this artifact remain pending. Sync remains at `5e3db85`;
+the last installed artifacts are identified in round 12 below.
+
+### Earlier round 12
+
 Round 12 fixes three ordinary UI defects. Main preserves the keyboard destination
 when navigation changes between bar, rail and chooser, including Settings. A
 newer page focus wins over a pending handoff. When only the rail height shrinks,
@@ -44,9 +73,9 @@ chains. The 209-member `council-round12-functional-evidence.zip` retains all
 12 JVM attempts, both APK assemblies, six artifacts and exact source/review
 inputs. Its archive and every member hash were independently verified on DC.
 The later phone updates and final publication are recorded separately.
-A source-backed follow-up is investigating navigation keyboard focus across
-Activity recreation; it has not yet been reproduced. The round-12 handoff
-tests cover the existing view's measure/layout changes.
+The round-12 handoff tests cover the existing view's measure/layout changes.
+The separate Activity-recreation defect was subsequently reproduced and fixed
+in round 13 above.
 
 ### Earlier rounds 7–11
 

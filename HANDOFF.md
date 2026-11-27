@@ -3,7 +3,7 @@
 ## Active continuation: Kotlin-UI and platform readiness
 
 Production readiness is open. Final-2 Debug and Release APK builds passed for
-Main HEAD `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,
+Main `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,
 embedded Sync `67ce9f0`) and standalone Sync
 `67ce9f0be9d98acabc92b0d8752fcd3076a28810`, with actual exit 0 and unchanged
 sources. All four APKs passed package identity, API 28/37, ZIP alignment and
@@ -15,16 +15,27 @@ libraries. Main Release completed R8, and both releases completed vital lint.
 
 The signed Main Release SHA-256
 `4e67cd8d1601d93a08dab2271a8442f1402b529602f1d75a5e9feaa48011ac43`
-is staged and has not been installed. The signed Sync Release SHA-256
+also installed in place, preserving the package set, both QA apps and the exact
+launcher. Its separate Android folder workflow remains pending. The signed Sync
+Release SHA-256
 `2b2301b84680c5af64a4b743f5a7475d677a72708add27a0ddfd09c60f3df089`
 installed in place with the same package set, both QA apps and the exact
 incoming launcher preserved. On the phone, Add a folder and Choose were enabled
-with the optional group warning visible. The draft was named and DocumentsUI
-opened. Folder save and reopen remain pending.
+with the optional group warning visible. The system picker saved a newly created
+nonempty local Documents folder. After Main's update, Sync passed a verified
+stop/absence/fresh-process reopen: the name, raw folder URI, account, space ID,
+ownership and Send and receive mode matched. The 73-byte marker's SHA-256 was
+unchanged. The exact comparison and source observations are retained in
+`phone-persistence-final-2` under the local qualification kit. The UI still
+reports no sync recorded and requests the folder's normal Read contents setup
+in Main; a completed automatic cycle remains unverified. The launcher returned.
+The current companion pin `a80ab2982a2d2c187a6490de2d19bc2c0d1b30f9` adds only
+this qualification record to the tested Sync `67ce9f0` application sources.
 
 Sync `67ce9f0` separates optional group-list availability from mandatory
 account/folder discovery. Unavailable selected groups must be cleared before
-choosing. Existing access checks are unchanged. The affected standalone Sync suite passed 59/59 and Main's embedded
+choosing. Existing access checks are unchanged. The affected standalone Sync
+suite passed 59/59 and Main's embedded
 dashboard/folder suite passed 50/50, with actual exit 0, unchanged sources and
 zero failures, errors or skips. An earlier Main notice-staging attempt stopped
 before tests because Cargo was missing from PATH.

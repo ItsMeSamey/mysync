@@ -426,6 +426,203 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         await("Fresh landscape draft closes") { !fresh.isShowing }
     }
 
+    @Test fun floatingPredictiveCommitStateExcludesGestureAndCancellationReturn() {
+        val motion = smallthingz.ui.components.NativeFloatingPredictiveMotion(animateCancellation = true)
+        assertFalse(motion.isCommitted)
+        motion.started()
+        motion.progressed(0.65f)
+        assertTrue(motion.active)
+        assertFalse(motion.isCommitted)
+        motion.cancelled()
+        assertTrue("Cancellation really has a pending return animation", motion.hasContinuation)
+        assertFalse("A cancellation return must remain restorable", motion.isCommitted)
+        assertFalse(motion.frame(0L, 1f))
+        assertFalse(motion.frame(80_000_000L, 1f))
+        assertTrue(motion.hasContinuation)
+        assertFalse(motion.isCommitted)
+        assertFalse(motion.frame(160_000_000L, 1f))
+        assertFalse(motion.hasContinuation)
+        assertFalse(motion.isCommitted)
+        assertFalse("Ordinary Back still requires its commit animation", motion.ordinaryBack())
+        assertTrue("Accepted commit is observable before its first frame", motion.isCommitted)
+        assertFalse(motion.frame(200_000_000L, 1f))
+        assertTrue(motion.frame(420_000_000L, 1f))
+        assertTrue(motion.commitCompleted)
+        assertTrue(motion.isCommitted)
+        motion.finishCommitCallback()
+        motion.started()
+        assertFalse("A new uncommitted gesture is not the previous commit", motion.isCommitted)
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun floatingDialogDismissalStatePreservesUncommittedBackAndDefersCallbacks() {
+        val host = standalone()
+        click(host.get().window.decorView, "Add folder")
+        val open = dialog() as smallthingz.ui.components.NativeFloatingDialog
+        open.awaitSettledPanel()
+        editor(open).setText("Keep until accepted close")
+        assertFalse(open.isDismissalRequested)
+        val dispatcher = open.onBackPressedDispatcher
+        dispatcher.dispatchOnBackStarted(androidx.activity.BackEventCompat(0f, 0f, 0f,
+            androidx.activity.BackEventCompat.EDGE_LEFT))
+        dispatcher.dispatchOnBackProgressed(androidx.activity.BackEventCompat(0f, 0f, 0.65f,
+            androidx.activity.BackEventCompat.EDGE_LEFT))
+        assertFalse("In-progress predictive Back is not a close", open.isDismissalRequested)
+        dispatcher.dispatchOnBackCancelled()
+        assertFalse("The cancellation-return interval is not a close", open.isDismissalRequested)
+        assertTrue(open.isShowing && open.decor.isAttachedToWindow)
+        assertEquals("Keep until accepted close", editor(open).text.toString())
+        dispatcher.onBackPressed()
+        assertTrue("Committed Back is observable without a frame", open.isDismissalRequested)
+        assertTrue("The owner callback still waits for animation", open.isShowing && open.decor.isAttachedToWindow)
+        await("Committed Back still delivers the owner callback") { !open.isShowing }
+        host.focusAttachedWindow()
+        click(host.get().window.decorView, "Add folder")
+        val fresh = dialog() as smallthingz.ui.components.NativeFloatingDialog
+        fresh.awaitSettledPanel()
+        assertEquals("", editor(fresh).text.toString())
+        assertFalse(fresh.isDismissalRequested)
+        fresh.requestDismiss()
+        assertTrue("The visibility-exit path reports accepted dismissal too", fresh.isDismissalRequested)
+        assertTrue("Visibility exit is still animated", fresh.isShowing && fresh.decor.isAttachedToWindow)
+        await("Visibility exit still delivers its owner callback") { !fresh.isShowing }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun backBeforeExitFrameDoesNotRestoreCanceledAddDraft() {
+        val host = standalone()
+        val originalActivity = host.get()
+        val originalDecor = originalActivity.window.decorView
+        await("Original portrait Activity and Add action are ready") {
+            originalDecor.isAttachedToWindow && originalDecor.hasWindowFocus() &&
+                originalDecor.isLaidOut && !originalDecor.isLayoutRequested &&
+                originalDecor.width == 360 && originalDecor.height == 640 &&
+                button(originalDecor, "Add folder") != null
+        }
+        val originalWidth = originalDecor.width
+        val originalHeight = originalDecor.height
+        val hadFoldersPreference = prefs.contains("sets")
+        val originalFolders = prefs.getString("sets", null)
+        assertTrue("Fixture starts without local folders",
+            originalFolders == null || JSONArray(originalFolders).length() == 0)
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertNull(shadowOf(originalActivity).nextStartedActivityForResult)
+
+        click(originalDecor, "Add folder")
+        val original = dialog()
+        original.awaitSettledPanel()
+        assertTrue(original is smallthingz.ui.components.NativeFloatingDialog)
+        assertEquals(originalWidth, original.decor.width)
+        assertTrue(original.decor.height in 1..originalHeight)
+        assertNotNull(text(original.decor, "New sync space"))
+        val name = editor(original)
+        assertEquals("", name.text.toString())
+        assertTrue(name.requestFocus())
+        val typedName = "Canceled local notes"
+        val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue("The real editor accepts local text", input.commitText(typedName, 1))
+        val nameBounds = Rect()
+        await("Typed draft is visible, focused and ready for dialog Back") {
+            original.decor.hasWindowFocus() && name.isAttachedToWindow && name.isShown && name.isEnabled &&
+                name.hasFocus() && name.text.toString() == typedName &&
+                name.selectionStart == typedName.length && name.selectionEnd == typedName.length &&
+                name.getGlobalVisibleRect(nameBounds) && nameBounds.width() == name.width &&
+                nameBounds.height() == name.height && button(original.decor, "Cancel") != null &&
+                button(original.decor, "Choose folder") != null
+        }
+        original.awaitSettledPanel()
+        assertTrue((original as ComponentDialog).onBackPressedDispatcher.hasEnabledCallbacks())
+        assertTrue(org.robolectric.shadows.ShadowChoreographer.isPaused())
+        assertEquals(java.time.Duration.ofMillis(16),
+            org.robolectric.shadows.ShadowChoreographer.getFrameDelay())
+
+        // A real unhandled configuration change replaces the Activity at the same viewport.
+        // Prepare it before Back; the accepted input -> retirement edge must not pump a frame.
+        val previous = Configuration(originalActivity.resources.configuration)
+        val next = Configuration(previous).apply {
+            hardKeyboardHidden = if (hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_YES)
+                Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
+        }
+        val changes = previous.diff(next)
+        assertEquals(ActivityInfo.CONFIG_KEYBOARD_HIDDEN, changes)
+        val metrics = android.util.DisplayMetrics().apply { setTo(originalActivity.resources.displayMetrics) }
+        val choreographer = android.view.Choreographer.getInstance()
+        var observedFrames = 0
+        var framesAtRetirement: Int? = null
+        var uptimeAtRetirement: Long? = null
+        val frameWitness = android.view.Choreographer.FrameCallback { observedFrames++ }
+        val retirementWitness = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                framesAtRetirement = observedFrames
+                uptimeAtRetirement = android.os.SystemClock.uptimeMillis()
+            }
+        }
+        originalActivity.lifecycle.addObserver(retirementWitness)
+        choreographer.postFrameCallback(frameWitness)
+        val inputTime = android.os.SystemClock.uptimeMillis()
+        try {
+            assertTrue("Original dialog still owns the input window", original.decor.hasWindowFocus())
+            assertSame("The typed editor still owns focus", name, original.decor.findFocus())
+            val down = android.view.KeyEvent(inputTime, inputTime, android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_BACK, 0)
+            val up = android.view.KeyEvent(inputTime, inputTime, android.view.KeyEvent.ACTION_UP,
+                android.view.KeyEvent.KEYCODE_BACK, 0)
+            assertTrue("Dialog must consume the one Back press", original.dispatchKeyEvent(down))
+            assertTrue("Dialog must consume the one Back release", original.dispatchKeyEvent(up))
+            assertTrue("Framework, not the test, must mark Back as tracked", up.isTracking)
+            assertFalse("Back must not be canceled", up.isCanceled)
+            assertTrue("Accepted Back still owns an attached animated window", original.isShowing &&
+                original.decor.isAttachedToWindow && original.decor.windowToken != null)
+            assertSame(originalActivity, host.get())
+            assertEquals("No frame may run before recreation starts", 0, observedFrames)
+            assertEquals(inputTime, android.os.SystemClock.uptimeMillis())
+            // No await, idle, extra input, manual dismissal or animation advance on this edge.
+            host.configurationChange(next, metrics, changes).visible()
+        } finally {
+            choreographer.removeFrameCallback(frameWitness)
+            originalActivity.lifecycle.removeObserver(retirementWitness)
+        }
+        assertEquals("The old Activity retires before any next frame", 0, framesAtRetirement)
+        assertEquals("No animation time elapsed before retirement", inputTime, uptimeAtRetirement)
+        val replacement = host.get()
+        assertNotSame(originalActivity, replacement)
+        assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, originalActivity.lifecycle.currentState)
+        assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, replacement.lifecycle.currentState)
+        assertFalse("Original dialog retired with its Activity", original.isShowing)
+        assertFalse(original.decor.isAttachedToWindow)
+        assertEquals(next.hardKeyboardHidden, replacement.resources.configuration.hardKeyboardHidden)
+        val replacementDecor = replacement.window.decorView
+        var replacementFrameObserved = false
+        replacementDecor.postOnAnimation { replacementFrameObserved = true }
+        await("Replacement page has naturally rendered at the unchanged viewport") {
+            replacementFrameObserved && replacementDecor.isAttachedToWindow && replacementDecor.isLaidOut &&
+                !replacementDecor.isLayoutRequested && replacementDecor.width == originalWidth &&
+                replacementDecor.height == originalHeight && button(replacementDecor, "Add folder") != null
+        }
+        // Do not focus the replacement page or wait for absence: either could obscure the oracle.
+        assertFalse("Accepted Back must not restore the canceled Add route after Activity replacement",
+            ShadowDialog.getShownDialogs().any { it.isShowing && text(it.decor, "New sync space") != null })
+        assertNull(text(replacementDecor, typedName))
+        assertEquals(hadFoldersPreference, prefs.contains("sets"))
+        assertEquals(originalFolders, prefs.getString("sets", null))
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertNull(shadowOf(replacement).nextStartedActivityForResult)
+
+        host.focusAttachedWindow()
+        click(replacementDecor, "Add folder")
+        val fresh = dialog()
+        fresh.awaitSettledPanel()
+        assertNotSame(original, fresh)
+        assertNotSame(name, editor(fresh))
+        assertEquals("Fresh Add must start with an empty name", "", editor(fresh).text.toString())
+        assertTrue(mode(fresh, SyncMode.SendReceive).isChecked)
+        assertEquals(originalFolders, prefs.getString("sets", null))
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertNull(shadowOf(replacement).nextStartedActivityForResult)
+        click(fresh.decor, "Cancel")
+        await("Fresh draft closes through its public Cancel action") { !fresh.isShowing }
+    }
+
     @Test @Config(shadows = [DialogRootInsetsShadow::class])
     fun draftSelectionAndModeSurviveActivityRecreationAndBackClearsDraft() {
         val host = standalone()

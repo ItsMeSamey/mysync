@@ -307,6 +307,13 @@ internal class NativeSyncScreen(
                 }
             })
             backup.save(this)
+            // An accepted close can still be animating when the Activity saves its state.
+            // Omit only this folder route's restoration; leave its live owner and callback intact.
+            if (dialog?.let { it.folderRoute != null && it.folderRoute == draft.route && it.isDismissalRequested } == true) {
+                remove("route")
+                remove("new_space_name_editing_account")
+                remove("folder-body-y")
+            }
         }
     }
 

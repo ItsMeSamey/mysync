@@ -48,6 +48,7 @@ internal class SyncNativeDialog(
     private var onDismiss = dismiss
     private val viewport get() = body.parent as android.widget.ScrollView
     val bodyY get() = pendingBodyY ?: viewport.scrollY
+    val isDismissalRequested get() = (dialog as? NativeFloatingDialog)?.isDismissalRequested == true
     private var latestBodyReady = false
     private var restoreListener: View.OnLayoutChangeListener? = null
     private val bodyRevealInput = SyncSetupFocusInput(

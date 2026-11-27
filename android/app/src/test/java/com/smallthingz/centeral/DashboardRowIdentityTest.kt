@@ -2605,6 +2605,123 @@ class DashboardRowIdentityTest {
 
     @Test
     @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    fun nonBackNavigationCannotConsumeAppearanceDiscardConfirmation() {
+        withDashboard(snapshot()) { controller, _ ->
+            val activity = controller.get()
+            val decor = activity.window.decorView
+            val appearance = ReflectionHelpers.getField<MainRootAppearance>(activity, "appearance")
+            val originalClock = ReflectionHelpers.getField<() -> Long>(appearance, "now")
+            var now = 100L
+            val preferences = activity.getPreferences(Context.MODE_PRIVATE)
+            val preference = "appearance_theme"
+            val initialPreference = preferences.getString(preference, null)
+            val initiallyPresent = preferences.contains(preference)
+            val warning = "Press Back again to discard appearance changes."
+            fun navigation(label: String) = activityNodes(controller).singleOrNull {
+                it.isTab && hasText(it, label)
+            }
+            fun option(mode: NativeThemeMode): NativeChip? {
+                val selector = activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull()
+                    ?: return null
+                val label = activity.getString(mode.labelRes)
+                return nodes(selector).filterIsInstance<NativeChip>().singleOrNull { it.text.toString() == label }
+            }
+            fun settingsAction(label: String): View? = activityNodes(controller)
+                .filterIsInstance<ReverbSettingsTopBar>().singleOrNull()?.let { bar ->
+                    nodes(bar).filterIsInstance<ReverbToolbarActionView>()
+                        .singleOrNull { it.accessibilityAction.tooltipText == label }?.accessibilityAction
+                }
+            fun admitted(target: View?): Boolean {
+                target ?: return false
+                val visible = android.graphics.Rect()
+                return target.rootView === decor && target.isAttachedToWindow && target.isShown &&
+                    target.hasWindowFocus() && target.isEnabled && target.isClickable &&
+                    target.isLaidOut && !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
+                    target.getGlobalVisibleRect(visible) && visible.width() == target.width &&
+                    visible.height() == target.height &&
+                    ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+            }
+            fun assertPreferenceUnchanged() {
+                assertEquals(initialPreference, preferences.getString(preference, null))
+                assertEquals(initiallyPresent, preferences.contains(preference))
+            }
+            fun assertSameActiveWindow() {
+                assertSame(activity, controller.get())
+                assertSame(decor, controller.get().window.decorView)
+                assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+                assertTrue(decor.isAttachedToWindow && decor.hasWindowFocus())
+                assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+            }
+
+            // Only the clock is injected. Draft edits, Back and navigation use real public UI.
+            ReflectionHelpers.setField(appearance, "now", { now })
+            try {
+                awaitFrame(controller, "visible Settings rail control") { admitted(navigation("Settings")) }
+                assertTrue(requireNotNull(navigation("Devices")).isSelected)
+                click(requireNotNull(navigation("Settings")))
+                awaitFrame(controller, "clean System Settings and an admitted Dark choice") {
+                    navigation("Settings")?.isSelected == true && option(NativeThemeMode.SYSTEM)?.isChecked == true &&
+                        settingsAction("Apply")?.isEnabled == false && admitted(option(NativeThemeMode.DARK))
+                }
+                assertFalse(appearance.dirty)
+                assertFalse(appearance.saving)
+                assertPreferenceUnchanged()
+                val dark = requireNotNull(option(NativeThemeMode.DARK))
+                click(dark)
+                awaitFrame(controller, "public Dark preview with Undo and Apply available") {
+                    option(NativeThemeMode.DARK) === dark && dark.isChecked &&
+                        settingsAction("Undo")?.isEnabled == true && settingsAction("Apply")?.isEnabled == true
+                }
+                assertTrue(appearance.dirty)
+                assertFalse(appearance.saving)
+                assertFalse(activityNodes(controller).any { hasText(it, warning) })
+                assertSameActiveWindow()
+                assertPreferenceUnchanged()
+
+                // Exactly one actual Back, followed by a different kind of action in the same window.
+                activity.onBackPressedDispatcher.onBackPressed()
+                awaitFrame(controller, "first dirty Back warns and Devices navigation is admitted") {
+                    activityNodes(controller).any { it.isShown && hasText(it, warning) } &&
+                        admitted(navigation("Devices"))
+                }
+                assertTrue(requireNotNull(navigation("Settings")).isSelected)
+                val devices = requireNotNull(navigation("Devices"))
+                assertFalse(devices.isSelected)
+                assertSame(dark, option(NativeThemeMode.DARK))
+                assertTrue(dark.isChecked && appearance.dirty)
+                assertEquals(ThemeMode.Dark, appearance.mode)
+                assertFalse(appearance.saving)
+                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
+                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
+                assertSameActiveWindow()
+                assertPreferenceUnchanged()
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+
+                now = 200L // Within the two-second interval regardless of fixture-frame duration.
+                click(devices)
+                // Do not await the expected Settings result or repair focus/navigation after input.
+                repeat(8) { awaitFrame(controller, "settled frame after ordinary Devices navigation") { true } }
+                assertSameActiveWindow()
+                assertPreferenceUnchanged()
+                assertFalse(appearance.saving)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                assertTrue("Ordinary destination navigation must not consume Back-to-discard confirmation",
+                    requireNotNull(navigation("Settings")).isSelected)
+                assertFalse(requireNotNull(navigation("Devices")).isSelected)
+                assertSame("The existing Dark draft control must remain mounted", dark, option(NativeThemeMode.DARK))
+                assertTrue(dark.isChecked && appearance.dirty)
+                assertEquals(ThemeMode.Dark, appearance.mode)
+                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
+                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
+            } finally {
+                ReflectionHelpers.setField(appearance, "now", originalClock)
+            }
+        }
+    }
+
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
     fun settingsBackConsentEndsWhenTheWindowLosesFocus() = settingsBackConsentEnds { controller ->
         controller.get().onWindowFocusChanged(false)
         controller.get().onWindowFocusChanged(true)

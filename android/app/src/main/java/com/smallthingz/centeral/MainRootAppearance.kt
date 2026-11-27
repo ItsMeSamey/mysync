@@ -199,9 +199,17 @@ internal class MainRootAppearance(
         }
     }
 
-    fun leave(): Boolean {
+    /** Only explicit Back can arm or consume the two-press discard confirmation. */
+    fun leave(fromBack: Boolean = true): Boolean {
         if (closed || saving) return false
         if (!dirty) return true
+        if (!fromBack) {
+            firstBackAt = null
+            backWarning = null
+            message = "Apply or Undo appearance changes before changing sections, or press Back twice to discard."
+            observers.notifyChanged()
+            return false
+        }
         val time = now()
         val previous = firstBackAt
         if (previous != null && backRevision == revision && time >= previous && time - previous <= 2_000L) {

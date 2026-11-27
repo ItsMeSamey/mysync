@@ -74,14 +74,16 @@ internal class MainRootHost(
 
     fun cancelNavigationFocusRestore() = chrome.cancelNavigationFocusRestore()
 
-    private fun navigate(next: MobileTab) {
+    private fun navigate(next: MobileTab) = navigateTo(next, fromBack = false)
+
+    private fun navigateTo(next: MobileTab, fromBack: Boolean) {
         cancelNavigationFocusRestore()
         val route = next.visibleDestination()
         if (route == tab) return
         if (tab == MobileTab.Account) {
-            if (!appearance.leave()) {
-                // Deliver each rejection even if the next normal frame is coalesced.
-                if (appearance.backWarning != null) bindSettingsAppearance()
+            if (!appearance.leave(fromBack = fromBack)) {
+                // Bind both navigation guidance and Back cues without waiting for a coalesced frame.
+                bindSettingsAppearance()
                 return
             }
             applyFromRevision = null
@@ -170,7 +172,7 @@ internal class MainRootHost(
 
     private fun bindSettingsAppearance() {
         chrome.bindSettings(appearance.dirty, appearance.saving, appearance.message,
-            { navigate(previousSection) }, appearance::undo, {
+            { navigateTo(previousSection, fromBack = true) }, appearance::undo, {
                 if (appearance.dirty && !appearance.saving) {
                     applyFromRevision = appearance.successfulApplyRevision
                     appearance.apply()
@@ -195,7 +197,7 @@ internal class MainRootHost(
         if (sharedReview.onBack()) return true
         if (!authenticated) return false
         if (tab == MobileTab.Account) {
-            navigate(previousSection)
+            navigateTo(previousSection, fromBack = true)
             return true
         }
         return tab == MobileTab.Files && files.onBack()

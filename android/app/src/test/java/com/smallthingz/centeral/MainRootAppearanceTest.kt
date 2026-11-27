@@ -48,6 +48,90 @@ class MainRootAppearanceTest {
     }
 
     @Test
+    fun ordinaryNavigationDoesNotArmBackConfirmation() {
+        val prefs = Preferences()
+        val owner = prefs.owner()
+        owner.edit(ThemeMode.Dark)
+        repeat(2) {
+            assertFalse(owner.leave(fromBack = false))
+            assertTrue(owner.dirty)
+            assertEquals(ThemeMode.Dark, owner.mode)
+            assertNull(owner.backWarning)
+            assertEquals("Apply or Undo appearance changes before changing sections, or press Back twice to discard.",
+                owner.message)
+            assertEquals(0, prefs.writes)
+            prefs.time += 100
+        }
+        assertFalse("Navigation must not count as the first Back", owner.leave())
+        assertNotNull(owner.backWarning)
+        assertEquals("Press Back again to discard appearance changes.", owner.message)
+        prefs.time += 100
+        assertTrue("Two subsequent explicit Back presses still confirm discard", owner.leave())
+        assertFalse(owner.dirty)
+        assertEquals(ThemeMode.System, owner.mode)
+        assertEquals(0, prefs.writes)
+    }
+
+    @Test
+    fun ordinaryNavigationDisarmsAnOlderBackConfirmation() {
+        val prefs = Preferences()
+        val owner = prefs.owner()
+        owner.edit(ThemeMode.Dark)
+        assertFalse(owner.leave())
+        val firstWarning = checkNotNull(owner.backWarning)
+        prefs.time += 100
+        assertFalse("Ordinary navigation must not consume an armed Back", owner.leave(fromBack = false))
+        assertTrue(owner.dirty)
+        assertEquals(ThemeMode.Dark, owner.mode)
+        assertNull(owner.backWarning)
+        assertEquals("Apply or Undo appearance changes before changing sections, or press Back twice to discard.",
+            owner.message)
+        prefs.time += 100
+        assertFalse("Back after a different navigation attempt must start a fresh pair", owner.leave())
+        assertNotSame(firstWarning, checkNotNull(owner.backWarning))
+        assertTrue(owner.dirty)
+        assertEquals(ThemeMode.Dark, owner.mode)
+        prefs.time += 100
+        assertTrue(owner.leave())
+        assertFalse(owner.dirty)
+        assertEquals(ThemeMode.System, owner.mode)
+        assertNull(owner.message)
+        assertEquals(0, prefs.writes)
+    }
+
+    @Test
+    fun ordinaryNavigationPreservesCleanAndPendingApplyRules() {
+        val prefs = Preferences()
+        val owner = prefs.owner()
+        assertTrue("Clean destination selection remains immediate", owner.leave(fromBack = false))
+        assertNull(owner.message)
+        assertNull(owner.backWarning)
+        owner.edit(ThemeMode.Dark)
+        owner.apply()
+        assertTrue(owner.saving)
+        assertFalse(owner.leave(fromBack = false))
+        assertTrue(owner.saving && owner.dirty)
+        assertEquals(ThemeMode.Dark, owner.mode)
+        assertNull(owner.message)
+        assertNull(owner.backWarning)
+        assertEquals(0, prefs.writes)
+        prefs.startWrite()
+        assertFalse(owner.leave(fromBack = false))
+        assertTrue(owner.saving)
+        assertNull(owner.message)
+        assertNull(owner.backWarning)
+        prefs.finishWrite(true)
+        assertFalse(owner.saving)
+        assertFalse(owner.dirty)
+        assertEquals(ThemeMode.Dark, owner.mode)
+        assertEquals(1L, owner.successfulApplyRevision)
+        assertEquals("Appearance saved.", owner.message)
+        assertTrue(owner.leave(fromBack = false))
+        assertEquals(1, prefs.writes)
+    }
+
+
+    @Test
     fun backRequiresTwoPressesInTimeOnTheSameRevision() {
         val prefs = Preferences()
         val owner = prefs.owner()

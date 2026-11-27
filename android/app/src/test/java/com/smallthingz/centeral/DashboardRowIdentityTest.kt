@@ -2152,10 +2152,11 @@ class DashboardRowIdentityTest {
             val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             val editor = requireNotNull(search())
             val viewport = generateSequence(editor.parent) { it.parent }.filterIsInstance<ScrollView>().first()
-            val navigationBar = 24
+            // Match the physical 432dp-wide phone's cutout and 322dp IME.
+            val navigationBar = 0
             fun dispatchInsets(keyboard: Int) {
                 val insets = WindowInsets.Builder()
-                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 24, 0, 0))
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 40, 0, 0))
                     .setVisible(WindowInsets.Type.statusBars(), true)
                     .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, navigationBar))
                     .setVisible(WindowInsets.Type.navigationBars(), true)
@@ -2187,9 +2188,11 @@ class DashboardRowIdentityTest {
             val originalHeight = viewport.height
             val editorBefore = editor.nativeLocalBounds()
             val viewportBefore = viewport.nativeLocalBounds()
-            val keyboard = navigationBar + viewportBefore.bottom - editorBefore.top + 24
+            val keyboard = 322
             val resizedHeight = originalHeight - (keyboard - navigationBar)
             assertTrue("The keyboard fixture must leave room for the editor", resizedHeight > editor.height)
+            assertTrue("The keyboard fixture must obscure the editor before scrolling",
+                viewportBefore.bottom - keyboard < editorBefore.top)
             val scrollBefore = viewport.scrollY
 
             dispatchInsets(keyboard)
@@ -2197,7 +2200,12 @@ class DashboardRowIdentityTest {
                 root.paddingBottom == keyboard && viewport.height == resizedHeight
             }
             var settledFrames = 0
-            awaitFrame(controller, "settled touch-focus scrolling with the keyboard open") { ++settledFrames >= 32 }
+            awaitFrame(controller, "settled touch-focus scrolling with the keyboard open") {
+                // A real draw advances ScrollView's animation after layout. Merely laying
+                // out the test window leaves the resize-triggered scroll unconsumed.
+                viewport.computeScroll()
+                ++settledFrames >= 32
+            }
             assertTrue("Search needs to scroll into the reduced viewport", viewport.scrollY > scrollBefore)
             assertSame(editor, search())
             assertTrue(editor.isFocused)

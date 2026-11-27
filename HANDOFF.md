@@ -34,9 +34,39 @@ be revealed after its Settings viewport shrinks. The affected Main suite passed
 30/30 with actual exit 0, no failures, errors or skips, and unchanged sources.
 The new touch-input/inset case also passes on the old API 35 implementation:
 it covers ordinary keyboard interaction but does not reproduce the observed
-API 36 failure. Fresh APKs and physical keyboard/theme checks are still pending;
-this change is not yet a verified fix for that phone defect. The final-2 workflow
-results below apply to the preceding application sources.
+API 36 failure. Final-4 Main Debug/Release builds from
+`b908c673a89b9df7286da8026dd4337043ff79b9` subsequently passed with actual exit 0,
+unchanged sources, R8/vital lint and the same exact package, notice, native
+provenance and alignment checks. Signed Release SHA-256
+`d391c7281142bd0886189aca8b9b72be4acb7de0659ef74fbc33cfc495cd9842`
+installed in place with the package set, both QA apps and caller preserved.
+The physical API 36 check still failed: the keyboard reduced the Settings
+viewport from 1,957 to 1,152 pixels, but Search requests disappeared below it.
+No text was sent; Home returned to the exact incoming launcher, with no cleanup
+debt. This candidate does not resolve the observed defect. Main's physical
+System-theme draft check remains pending.
+
+The local keyboard test now advances the platform scroll animation between
+frames and uses the phone's 432×960 dp layout, 40 dp top inset and 322 dp IME.
+It still passes on API 35 with the unchanged final-4 production implementation;
+this is broader interaction coverage, not a reproduction of the API 36 defect.
+Both diagnostic runs passed 1/1 with actual exit 0 and unchanged sources.
+Receipts are `main-ime-animation-red-1` and `main-ime-animation-red-2` (the
+historical phase names do not imply a failing regression), plus
+`main-update94-summary.json` and `main-ime95-summary.json` in the local kit.
+All 97 selected final-4 build/test/signing files are covered by the verified
+`android-retained-final-4-chain` archive and its three retained dependencies.
+
+Standalone Sync's final-3 Release passed the physical System-theme draft
+assertions: the same focused editor retained its text and selection through
+Dark and Light, and typing replaced the selected text without refocusing.
+The original system theme was restored. The runner exited 1 because its return
+check required the original Launcher window token, which changed during theme
+recreation. A separate input-free observation confirmed the same incoming
+Launcher activity/task and restored theme; the original failed runner receipt
+is retained alongside that evidence in `sync-theme93-summary.json`. No folder
+was selected or saved. The final-2 workflow results below apply to the preceding
+application sources. Production readiness remains open.
 
 Production readiness is open. Final-2 Debug and Release APK builds passed for
 Main `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,

@@ -16,7 +16,15 @@ libraries. Main Release completed R8, and both releases completed vital lint.
 The signed Main Release SHA-256
 `4e67cd8d1601d93a08dab2271a8442f1402b529602f1d75a5e9feaa48011ac43`
 also installed in place, preserving the package set, both QA apps and the exact
-launcher. Its separate Android folder workflow remains pending. The signed Sync
+launcher. Its separate nonempty Documents folder saved through the normal
+Android picker. A verified stop/absence/fresh-process reopen retained the exact
+name, raw folder URI, account, space ID, ownership and Send and receive mode.
+Automatic local sync completed with “No changes” before and after reopening,
+and the 74-byte marker's SHA-256 remained unchanged. The exact comparison and
+source observations are retained in `main-phone-persistence-final-2` under the
+local qualification kit. Each phone turn returned to the incoming launcher.
+This verifies ordinary local persistence, not cross-device synchronization.
+The signed Sync
 Release SHA-256
 `2b2301b84680c5af64a4b743f5a7475d677a72708add27a0ddfd09c60f3df089`
 installed in place with the same package set, both QA apps and the exact

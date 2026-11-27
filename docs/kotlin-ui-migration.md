@@ -9,8 +9,10 @@ runtime reviews accepted the result. Source/test revisions `f7dbf08` and
 `bc211dd` are upstream, and fresh Debug/Release APKs passed packaging, notices,
 alignment and the complete source-inventory match to those tests. Release also
 completed R8 and vital lint. Update118 installed its exact hash on API 36 while
-preserving the package set and incoming launcher; workflow qualification is
-separate. Independent artifact review accepted the three APKs, and the complete
+preserving the package set and incoming launcher. Main119 subsequently passed
+ordinary ADB Tab-to-Files, Enter and exact Home return on this Release. This
+does not qualify physical recreation or the appearance-discard sequence.
+Independent artifact review accepted the three APKs, and the complete
 137-member build/test evidence archive was independently verified on DC. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact artifact identities, evidence and remaining work.

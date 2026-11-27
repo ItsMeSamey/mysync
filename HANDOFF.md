@@ -32,8 +32,19 @@ Receipts are `council-round14-qualified-tests.json` and `council-r14-main-apks-1
 under the qualification kit. Main update118 installed this exact Release on
 API 36. The complete package set, both QA package presences and exact incoming
 launcher were preserved, all 24 update commands returned 0, and the phone claim
-was released. `main-update118-receipt.json` records installation only; physical
-appearance/navigation qualification is not established by these builds.
+was released. `main-update118-receipt.json` records installation only.
+
+Main119 then passed ordinary keyboard navigation on that installed API 36
+Release. Nine individual ADB Tab events reached the unselected Files button
+while Devices remained selected; one Enter selected Files. All 12 inputs
+returned 0 and guarded Home restored the exact original launcher before release.
+Reviewed images show the separate focus/selection state and the selected Files
+page. The immediate Files image still shows updating; its later XML observes
+selected Folder sync and enabled Add folder. These are successive observations,
+not a same-frame readiness claim. The 389-member `main-ui119-evidence.zip` on DC
+retains every original capture/command, with all member hashes verified.
+Hardware-keyboard delivery, recreation and the appearance-discard sequence remain
+outside this physical check. The earlier 116/117 failures remain preserved.
 Sync remains at `5e3db85`, and SSH is excluded from this UI continuation.
 Production readiness remains open; continue ordinary UI work within the recorded
 platform and user scope below.

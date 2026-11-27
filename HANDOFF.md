@@ -30,15 +30,29 @@ Sync7 passed all 59 selected ordinary UI cases, including both new regressions,
 with no failures, errors or skips and unchanged sources. Main's affected
 dashboard and managed-folder UI checks passed all 50 cases on the same feature
 sources. Its first attempt stopped before tests because the notice step lacked
-Cargo on PATH; the corrected command passed. These JVM results do not establish
-that the physical standalone startup blocker is fixed.
+Cargo on PATH; the corrected command passed.
 
 The prior Sync `9a2b62c` Debug/Release APKs passed identity, API 28/37, alignment,
 all 34 exact Kotlin-UI notice files and 49 runtime dependency notices, with no
 native libraries. The fresh physical profile still had disabled Add controls
-on that baseline after normal setup. New Debug/Release builds, package checks
-and physical folder save/cold-reopen qualification for this UI fix are pending.
-Use Main's migration status for the full platform evidence. Windows native
+on that baseline after normal setup. The subsequent final-2 Debug and Release
+builds at `67ce9f0` passed with unchanged sources, exact packaged notices,
+identity/API/alignment checks and vital lint. Signed Release SHA-256
+`2b2301b84680c5af64a4b743f5a7475d677a72708add27a0ddfd09c60f3df089`
+installed in place, preserving the package set, both QA apps and caller.
+
+On the phone, Add and Choose became available with the optional group warning
+visible. A newly created nonempty local Documents folder was selected through
+the system picker and saved. After updating Main to its verified final-2 Release,
+Sync passed a verified stop/absence/fresh-process reopen: the name, raw folder
+URI, account, space ID, ownership and mode matched, and the 73-byte marker's
+SHA-256 was unchanged. The original launcher was restored. Local receipts and
+the exact comparison are retained under
+`/workspace/.tmp/reverb-ui-migration-20261127/phone-persistence-final-2`.
+The UI still reports no sync recorded and requests the folder's normal Read
+contents setup in Main; no completed automatic cycle is claimed. Main's separate
+Android folder workflow remains pending. Use Main's migration status for the
+full platform evidence. Windows native
 execution and macOS build/runtime remain unavailable and unverified.
 
 Build outputs, generated data/logs and dependency caches stay outside Git.

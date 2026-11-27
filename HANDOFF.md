@@ -17,10 +17,35 @@ return and three observer-semantics checks. Initial test-host setup failures
 are retained separately and are not defect reproductions. Receipts are
 `council-round7-android-qualified-tests.json` and
 `council-round8-sync-qualified-tests.json` in the qualification kit.
-This is a source checkpoint: fresh APK and physical qualification of these
-changes are pending. The APK evidence below applies to the preceding sources.
-The next integration check covers an open embedded Sync draft across recreation
-of the real Main Activity. Release and whole-product qualification remain open.
+Fresh Debug and Release APKs from `434aa2c` passed with actual exit 0 and
+unchanged sources, including package/API 28/37 checks, alignment, all 34
+Kotlin-UI files, 49 Maven artifact notices and Release vital lint. The signed
+phone-test Release SHA-256 is
+`ebd90389bc1ae8a9a0d2a45fd4d77a470a05666e2000234fa1a7e35a6184deab`.
+It installed in place on API 36 with the package set, both QA apps and exact
+incoming launcher preserved. The phone run covered launch, Add folder, Name
+entry, Cancel and Home. Reviewed captures show the typed editor and both
+dialog actions above the keyboard. Cancel's input returned 0, but its immediate
+capture failed the helper's time reserve. The subsequent fresh observation
+showed the dialog closed and the existing folder visible before exact Home
+return. That failed capture remains recorded; this run does not qualify the
+loading/accessibility race or recreation physically.
+
+Round 9 adds a real Main-hosted Sync integration regression. It passed unchanged
+on Robolectric SDK 28 and 35: real Main Activity replacement retains Files,
+the open dialog, name, mode, selection and editing focus; subsequent typing
+replaces the selected word without refocusing; Cancel then reopens a fresh
+empty/default draft without launching a chooser or saving a folder. This uses
+a keyboard-hidden configuration change at fixed 960×640 dp, with modeled IME
+visibility on the original dialog only. It is not rotation/resize or physical
+IME evidence. Earlier fixture setup and compile failures are retained separately;
+no new production defect was found by this test.
+
+Current receipts are `council-r8-sync-apks-1`, `sync-update109-receipt.json`,
+`sync-ui110-summary.json` and `council-round9-main-sync-qualified-tests.json`.
+Independent artifact/runtime review accepted the bounded Sync evidence. The
+49-member round-8 APK archive and 172-member JVM archive have independently
+verified copies on DC. Release and whole-product qualification remain open.
 
 ## Earlier qualified builds and native workflows
 

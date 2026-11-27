@@ -25,9 +25,18 @@ passed package/API 28/37, 16 KiB ZIP/native-library alignment and exact packaged
 notices; Release completed R8 and vital lint. The phone-test Release is
 `e1a48cbcaf53a4b21589388d77c80587a1f4c5a1c3ab3c0475f92996cc49207c`.
 The build and verification receipts are in `council-r13-main-apks-1`; the final
-test receipt is `council-round13-qualified-tests.json`. Phone installation and
-navigation checks on this artifact remain pending. Sync remains at `5e3db85`;
-the last installed artifacts are identified in round 12 below.
+test receipt is `council-round13-qualified-tests.json`. Independent artifact
+review confirmed the exact source/test/build linkage and all three APK hashes.
+The 126-member `council-round13-functional-evidence.zip` retains the five JVM
+attempts, APK assembly, three artifacts and source/review inputs. Its archive
+and every member were independently hash-verified on DC.
+
+Main update115 installed this Release in place on API 36. The installed hash
+matched; the complete package set, both QA package presences and exact incoming
+launcher were preserved, with all update commands returning 0. The phone claim
+was released. `main-update115-receipt.json` records installation only; a fresh
+keyboard-navigation smoke is queued separately. Sync remains at `5e3db85` with
+its round-12 installed artifact unchanged.
 
 ### Earlier round 12
 

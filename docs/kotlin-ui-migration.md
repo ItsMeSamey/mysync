@@ -5,8 +5,10 @@ recreation independently of the selected page, while yielding to newer input
 or page-editor focus. The original defect reproduced on SDK 28 and 35, then all
 22 selected local JVM checks passed. Fresh Debug/Release APKs from `696a330`
 passed packaging, notices and alignment checks; Release also completed R8 and
-vital lint. Physical
-installation/navigation evidence for this artifact is still pending. See the
+vital lint. Independent review accepted the exact artifact/source linkage and
+the complete evidence archive was verified on DC. Main update115 installed the
+Release with its exact hash, package set and incoming launcher preserved.
+Physical keyboard-navigation checks are queued separately. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for artifact identities and the precise scope of the current qualification.
 

@@ -519,10 +519,13 @@ class MainActivity : ComponentActivity() {
     }
 
     @android.annotation.SuppressLint("RestrictedApi")
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
-        inputEpoch.dispatchKey { super.dispatchKeyEvent(event) }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (::host.isInitialized) host.cancelNavigationFocusRestore()
+        return inputEpoch.dispatchKey { super.dispatchKeyEvent(event) }
+    }
 
     override fun onUserInteraction() {
+        if (::host.isInitialized) host.cancelNavigationFocusRestore()
         inputEpoch.advance()
         super.onUserInteraction()
     }

@@ -9,6 +9,7 @@ import android.graphics.drawable.StateListDrawable
 import android.view.KeyEvent
 import android.view.Gravity
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -121,6 +122,13 @@ internal class WorkspaceChrome(
     private var layoutMode: MainRootNavigationLayout? = null
     private data class NavigationFocusHandoff(val destination: MobileTab, val target: View, val fallback: View?)
     private var navigationFocusHandoff: NavigationFocusHandoff? = null
+    private data class NavigationFocusRestore(val destination: MobileTab, val selected: MobileTab, val fallback: View)
+    private var navigationFocusRestore: NavigationFocusRestore? = null
+    private var navigationRestoreObserver: ViewTreeObserver? = null
+    private val navigationRestoreFocusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, next ->
+        val pending = navigationFocusRestore
+        if (pending != null && next != null && next !== pending.fallback) cancelNavigationFocusRestore()
+    }
     private val paletteObserver: AutoCloseable
 
     private var closed = false
@@ -183,6 +191,7 @@ internal class WorkspaceChrome(
 
     fun bind(tab: MobileTab, accountId: String, working: String?) {
         val next = tab.visibleDestination()
+        if (navigationFocusRestore?.let { it.selected != next } == true) cancelNavigationFocusRestore()
         val changed = destination != next
         if (changed && destination == MobileTab.Account) {
             endSettingsBackPreview(animate = false)
@@ -325,15 +334,78 @@ internal class WorkspaceChrome(
         for (view in settingsBackViews) view.translationX = offset
     }
 
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) {
-            navigationFocusHandoff = null
-            endSettingsBackPreview(animate = false)
+    /** Save only an actual keyboard navigation owner, separately from the selected route. */
+    fun keyboardNavigationDestination(): MobileTab? {
+        if (closed || !isShown || isInTouchMode) return null
+        val focused = findFocus()?.takeIf { it.isShown } ?: return null
+        return (barButtons.entries + railButtons.entries).firstOrNull { it.value === focused }?.key
+            ?: MobileTab.Account.takeIf { focused === settings.accessibilityAction }
+            ?: destination.takeIf { focused === chooser }
+    }
+
+    /** The replacement host's neutral focus is the only owner this restore may replace. */
+    fun restoreNavigationFocus(tab: MobileTab, selected: MobileTab, fallback: View) {
+        cancelNavigationFocusRestore()
+        if (closed || !tab.available) return
+        val focused = rootView.findFocus()
+        if (focused != null && focused !== fallback) return
+        navigationFocusRestore = NavigationFocusRestore(tab, selected, fallback)
+        if (isAttachedToWindow) observeNavigationRestoreFocus()
+        requestLayout()
+    }
+
+    fun cancelNavigationFocusRestore() {
+        navigationFocusRestore = null
+        navigationRestoreObserver?.takeIf { it.isAlive }?.removeOnGlobalFocusChangeListener(navigationRestoreFocusListener)
+        navigationRestoreObserver = null
+    }
+
+    private fun observeNavigationRestoreFocus() {
+        if (navigationFocusRestore == null || navigationRestoreObserver != null) return
+        navigationRestoreObserver = rootView.viewTreeObserver.also {
+            it.addOnGlobalFocusChangeListener(navigationRestoreFocusListener)
         }
     }
 
+    private fun restoreNavigationFocusIfReady(childrenLaidOut: Boolean = false) {
+        val pending = navigationFocusRestore ?: return
+        val focused = rootView.findFocus()
+        if (closed || focused != null && focused !== pending.fallback) {
+            cancelNavigationFocusRestore()
+            return
+        }
+        if (!isAttachedToWindow || !isShown || !hasWindowFocus()) return
+        if (!childrenLaidOut && (!isLaidOut || isLayoutRequested)) return
+        val target = when {
+            layoutMode == MainRootNavigationLayout.Rail -> railButtons[pending.destination]
+            pending.destination == MobileTab.Account -> settings.accessibilityAction
+            layoutMode == MainRootNavigationLayout.Bar -> barButtons[pending.destination]
+            layoutMode == MainRootNavigationLayout.Chooser -> chooser
+            else -> null
+        }
+        cancelNavigationFocusRestore()
+        if (target == null || !target.isShown || !target.isEnabled || !target.isFocusable ||
+            !target.isLaidOut || target.width <= 0 || target.height <= 0 ||
+            target.isInTouchMode && !target.isFocusableInTouchMode) return
+        if (target.requestFocus()) target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        observeNavigationRestoreFocus()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            cancelNavigationFocusRestore()
+            navigationFocusHandoff = null
+            endSettingsBackPreview(animate = false)
+        } else restoreNavigationFocusIfReady()
+    }
+
     override fun onDetachedFromWindow() {
+        cancelNavigationFocusRestore()
         navigationFocusHandoff = null
         endSettingsBackPreview(animate = false)
         super.onDetachedFromWindow()
@@ -437,6 +509,7 @@ internal class WorkspaceChrome(
                 }
             }
         }
+        restoreNavigationFocusIfReady(childrenLaidOut = true)
         val handoff = navigationFocusHandoff ?: return
         navigationFocusHandoff = null
         if (closed || !isAttachedToWindow || !hasWindowFocus() ||
@@ -515,6 +588,7 @@ internal class WorkspaceChrome(
     override fun close() {
         if (closed) return
         closed = true
+        cancelNavigationFocusRestore()
         navigationFocusHandoff = null
         endSettingsBackPreview(animate = false)
         settingsBinding = null

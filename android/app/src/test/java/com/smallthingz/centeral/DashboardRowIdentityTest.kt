@@ -253,6 +253,153 @@ class DashboardRowIdentityTest {
 
     @Test
     @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
+        shadows = [NoNativeLibrary::class])
+    fun newerKeyInputCancelsPendingNavigationRestoration() {
+        check(!mainSyncNaturalFrames)
+        mainSyncNaturalFrames = true
+        try {
+            withDashboard(snapshot()) { controller, _ ->
+                val activity = controller.get()
+                val decor = activity.window.decorView
+                var readyChrome: WorkspaceChrome? = null
+                awaitFrame(controller, "Main navigation is ready before the newer-key control") {
+                    val all = activityNodes(controller)
+                    val chrome = all.filterIsInstance<WorkspaceChrome>().singleOrNull()
+                    val files = all.singleOrNull { it.isTab && hasText(it, "Files") }
+                    val ready = chrome != null && chrome.isShown && chrome.hasWindowFocus() &&
+                        chrome.isLaidOut && !chrome.isLayoutRequested && files != null &&
+                        files.isShown && files.isEnabled && files.isFocusable && files.isLaidOut
+                    if (ready) readyChrome = chrome
+                    ready
+                }
+                val chrome = requireNotNull(readyChrome)
+                val content = requireNotNull(activity.findViewById<ViewGroup>(android.R.id.content))
+                assertEquals(1, content.childCount)
+                val fallback = content.getChildAt(0)
+                assertTrue(fallback.requestFocusFromTouch())
+                assertSame(fallback, decor.findFocus())
+                assertFalse(fallback.isInTouchMode)
+                chrome.restoreNavigationFocus(MobileTab.Files, MobileTab.Overview, fallback)
+                // A real Activity key dispatch must cancel restoration even when this modifier
+                // neither moves focus nor activates a route. Do not pump a frame between events.
+                try {
+                    activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT))
+                } finally {
+                    activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT))
+                }
+                assertSame("The modifier must not change the fixture's focus owner", fallback, decor.findFocus())
+                repeat(32) { awaitFrame(controller, "settled navigation after newer key input") { true } }
+                assertSame("Newer key input supersedes saved navigation without needing a focus change", fallback, decor.findFocus())
+                val all = activityNodes(controller)
+                val devices = all.single { it.isTab && hasText(it, "Devices") }
+                val files = all.single { it.isTab && hasText(it, "Files") }
+                assertTrue(devices.isSelected)
+                assertFalse(files.isSelected)
+                assertTrue(all.any { hasText(it, "Your devices") })
+                assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+            }
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
+        shadows = [NoNativeLibrary::class])
+    fun activityRecreationKeepsKeyboardFocusOnUnselectedFilesDestination() {
+        check(!mainSyncNaturalFrames)
+        // Reuse the qualified WindowManager frame pump, without changing display geometry.
+        mainSyncNaturalFrames = true
+        try {
+            withDashboard(snapshot()) { controller, _ ->
+                fun navigation(label: String): View? = activityNodes(controller).singleOrNull {
+                    it.isTab && hasText(it, label)
+                }
+                fun ready(target: View?): Boolean {
+                    target ?: return false
+                    val decor = controller.get().window.decorView
+                    val visible = android.graphics.Rect()
+                    return target.rootView === decor && decor.isAttachedToWindow && decor.windowToken != null &&
+                        target.isAttachedToWindow && target.isShown && target.isEnabled && target.isFocusable &&
+                        target.hasWindowFocus() && target.isLaidOut && !target.isLayoutRequested &&
+                        target.width > 0 && target.height > 0 && target.getGlobalVisibleRect(visible) &&
+                        visible.width() == target.width && visible.height() == target.height &&
+                        ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+                }
+                fun awaitNavigation(description: String) {
+                    // Do not gate readiness on selected destination or the focus result under test.
+                    awaitFrame(controller, description) {
+                        ready(navigation("Devices")) && ready(navigation("Files"))
+                    }
+                }
+                fun assertDevicesSelected() {
+                    val all = activityNodes(controller)
+                    val devices = requireNotNull(navigation("Devices"))
+                    assertSame("Devices must remain the only selected destination", devices,
+                        all.filter { it.isTab && it.isSelected }.singleOrNull())
+                    assertFalse("Keyboard focus alone must not select Files", requireNotNull(navigation("Files")).isSelected)
+                    assertTrue("Devices content must remain visible", all.any { hasText(it, "Your devices") })
+                    assertTrue("No section chooser or other dialog is involved", ShadowDialog.getShownDialogs().none { it.isShowing })
+                }
+
+                awaitNavigation("original Devices and Files navigation admits keyboard focus")
+                val original = controller.get()
+                val originalDecor = original.window.decorView
+                assertTrue("Original geometry fixture requires a laid-out decor", originalDecor.isLaidOut)
+                val originalWidth = originalDecor.width
+                val originalHeight = originalDecor.height
+                assertTrue("Original geometry fixture requires positive measured decor dimensions",
+                    originalWidth > 0 && originalHeight > 0)
+                val originalConfiguration = Configuration(original.resources.configuration)
+                val originalFiles = requireNotNull(navigation("Files"))
+                assertDevicesSelected()
+                // Public focus setup is confined to the original window; Files is never activated.
+                focus(controller, originalFiles)
+                assertSame(originalFiles, originalDecor.findFocus())
+                assertTrue(originalFiles.isFocused)
+                assertDevicesSelected()
+
+                // The existing helper changes only CONFIG_KEYBOARD_HIDDEN, saves/restores state,
+                // destroys the old Activity, and admits window focus after replacement traversal.
+                // It never requests focus on a replacement navigation control.
+                recreateDashboard(controller)
+                val replacement = controller.get()
+                val replacementDecor = replacement.window.decorView
+                assertNotSame("A retained chrome resize is not this regression", original, replacement)
+                assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, original.lifecycle.currentState)
+                assertFalse(originalDecor.isAttachedToWindow)
+                assertFalse(originalFiles.isAttachedToWindow)
+                assertNotSame(originalDecor, replacementDecor)
+                val replacementConfiguration = replacement.resources.configuration
+                assertEquals(originalConfiguration.screenWidthDp, replacementConfiguration.screenWidthDp)
+                assertEquals(originalConfiguration.screenHeightDp, replacementConfiguration.screenHeightDp)
+                assertEquals(originalConfiguration.orientation, replacementConfiguration.orientation)
+                awaitNavigation("replacement Devices and Files navigation is attached and ready")
+                // Let posted restore work and native window frames finish without further input.
+                repeat(32) { awaitFrame(controller, "settled replacement navigation frame") { true } }
+                assertSame(replacement, controller.get())
+                assertTrue("Replacement geometry fixture requires a laid-out decor", replacementDecor.isLaidOut)
+                assertEquals("Recreation fixture must preserve measured decor width", originalWidth, replacementDecor.width)
+                assertEquals("Recreation fixture must preserve measured decor height", originalHeight, replacementDecor.height)
+                assertDevicesSelected()
+                val replacementFiles = requireNotNull(navigation("Files"))
+                assertNotSame(originalFiles, replacementFiles)
+                assertTrue("Replacement Files still meets navigation readiness", ready(replacementFiles))
+                assertFalse("Replacement input-mode fixture requires Files outside touch mode before assessing focus restoration",
+                    replacementFiles.isInTouchMode)
+                assertSame("Activity recreation must restore keyboard focus to unselected Files while Devices stays selected",
+                    replacementFiles, replacementDecor.findFocus())
+                assertTrue(replacementFiles.isFocused)
+            }
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
         shadows = [NoNativeLibrary::class, MainSyncDraftRootInsetsShadow::class])
     fun mainHostedSyncDraftSurvivesActivityRecreationAndCancelResetsIt() {
         assertMainHostedSyncDraftRecreation(rotateToLandscape = false)

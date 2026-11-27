@@ -430,6 +430,58 @@ class WorkspaceChromeRailInsetsTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
+    fun restoredNavigationDoesNotReplacePageEditorFocus() = withScene {
+        val editor = android.widget.EditText(activity).apply { setText("Family documents") }
+        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
+        frame()
+        assertTrue(root.button("Files").requestFocusFromTouch())
+        assertEquals(MobileTab.Files, chrome.keyboardNavigationDestination())
+        assertEquals(MobileTab.Overview, selected)
+        assertTrue(editor.requestFocusFromTouch())
+        editor.setSelection(7, 16)
+        assertSame(editor, root.findFocus())
+        assertNull("Page-editor focus must not be saved as navigation focus", chrome.keyboardNavigationDestination())
+
+        chrome.restoreNavigationFocus(MobileTab.Files, selected, root)
+        repeat(3) { frame() }
+        assertSame("An existing page-editor owner wins over saved navigation focus", editor, root.findFocus())
+        assertEquals("Family documents", editor.text.toString())
+        assertEquals(7, editor.selectionStart)
+        assertEquals(16, editor.selectionEnd)
+        assertEquals(MobileTab.Overview, selected)
+        assertTrue(selections.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
+    fun newerAccessibilityFocusCancelsNavigationRestoration() = withScene {
+        val editor = android.widget.EditText(activity).apply { setText("Newer input") }
+        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
+        frame()
+        assertTrue(root.requestFocusFromTouch())
+        assertSame(root, root.findFocus())
+        chrome.restoreNavigationFocus(MobileTab.Files, selected, root)
+        assertNotSame("The accessibility request must actually change the focus owner", editor, root.findFocus())
+        assertTrue(editor.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+        assertSame(editor, root.findFocus())
+        editor.setSelection(2, 5)
+        // Return to the same neutral root before any layout: comparing only the final owner
+        // would miss the intervening accepted focus choice and replay the obsolete restore.
+        assertTrue(root.requestFocusFromTouch())
+        assertSame(root, root.findFocus())
+        repeat(3) { frame() }
+        assertSame("Newer focus permanently supersedes the pending navigation restore", root, root.findFocus())
+        assertEquals("Newer input", editor.text.toString())
+        assertEquals(2, editor.selectionStart)
+        assertEquals(5, editor.selectionEnd)
+        assertEquals(MobileTab.Overview, selected)
+        assertTrue(selections.isEmpty())
+        assertTrue(dialogs().isEmpty())
+    }
+
+
+    @Test
     @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
     fun resizingNavigationKeepsKeyboardFocusOnTheSameDestination() = withScene {
         resize(412, 800)

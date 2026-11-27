@@ -67,9 +67,15 @@ internal class MainRootHost(
         files.view.visibility = View.GONE
         onboarding.view.visibility = View.VISIBLE
         cleanup.visibility = View.GONE
+        saved?.getString("main.navigationFocus")?.let { name ->
+            mobileDestinations.firstOrNull { it.name == name }
+        }?.let { chrome.restoreNavigationFocus(it, tab, view) }
     }
 
+    fun cancelNavigationFocusRestore() = chrome.cancelNavigationFocusRestore()
+
     private fun navigate(next: MobileTab) {
+        cancelNavigationFocusRestore()
         val route = next.visibleDestination()
         if (route == tab) return
         if (tab == MobileTab.Account) {
@@ -185,6 +191,7 @@ internal class MainRootHost(
     }
 
     fun onBack(): Boolean {
+        cancelNavigationFocusRestore()
         if (sharedReview.onBack()) return true
         if (!authenticated) return false
         if (tab == MobileTab.Account) {
@@ -194,6 +201,7 @@ internal class MainRootHost(
         return tab == MobileTab.Files && files.onBack()
     }
     fun pause() {
+        cancelNavigationFocusRestore()
         chrome.endSettingsBackPreview(animate = false)
         session?.pause()
     }
@@ -201,6 +209,7 @@ internal class MainRootHost(
 
     fun save(out: Bundle) {
         out.putString("main.destination", tab.name)
+        out.putString("main.navigationFocus", chrome.keyboardNavigationDestination()?.name)
         out.putString("main.beforeSettings", previousSection.name)
         applyFromRevision?.let { out.putLong("main.applyFromRevision", it) }
         out.putBundle("main.dashboard", session?.save() ?: restored)

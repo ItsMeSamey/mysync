@@ -65,11 +65,13 @@ upstream MIT text tied to the revision identified by the locked archive.
 Missing, empty or mismatched required notice files cause the command to fail.
 The script verifies every entry before publishing the ZIP to a new path.
 
-The package provides the Sync executable and its notices. Running it still
-requires a compatible Linux desktop session, a file chooser via an XDG portal
-or Zenity, and Main running under the same OS user. See [Desktop setup](../README.md#desktop)
-for those prerequisites. A successful package check does not exercise
-installation or runtime workflows.
+The package provides the Sync executable and its notices. Opening the UI
+requires a compatible Linux desktop session and session bus. You can open,
+edit and cancel a local folder draft while Main is unavailable. Selecting an
+actual folder requires an XDG portal or Zenity; connected folder operations
+require Main running under the same OS user. See [Desktop setup](../README.md#desktop)
+for setup. A successful package check alone does not exercise installation or
+runtime workflows.
 
 The qualified x86-64 artifact built from source `acc425f1` requires GLIBC 2.39
 symbols (ZIP SHA-256

@@ -102,9 +102,10 @@ app in a graphical desktop session with its session bus available.
 cargo run --bin centeralsync
 ```
 
-Centeral should already be running for the same OS user. Choose **Add folder**,
-optionally select groups, and choose a local folder. Leaving all groups unchecked
-keeps the sync space on your own linked devices.
+You can open Sync and edit or cancel a local folder draft while Centeral is
+unavailable. For connected folder operations, start Centeral under the same OS
+user. Choose **Add folder**, optionally select groups, and choose a local folder.
+Leaving all groups unchecked keeps the sync space on your own linked devices.
 
 ## Android
 

@@ -1,5 +1,33 @@
 # CenteralSync source checkpoint
 
+Round 19 qualified the packaged Release's local draft flow on a fresh, owned
+private X11 desktop with `ICED_BACKEND=tiny-skia`. With Main unavailable, the
+real executable opened its prerequisite page, retained selected Name text
+through 560x480 -> 1180x760 -> 560x480 resizing, accepted replacement text without
+refocusing, canceled to the empty page, and reopened with an empty Name. Normal
+Alt+F4 completed with actual app exit 0. The executable remained unchanged at
+SHA-256 `6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`.
+No app source change or rebuild was needed. Setup documentation now separates
+offline draft editing from chooser and connected-operation prerequisites.
+
+Independent visual/runtime review accepted settled captures, excluding loading
+and resize-transition frames. Mode reset was not visually rechecked because the
+compact reopened form's mode controls were outside its viewport. A separate
+process audit verified held direct-child cleanup, not all possible descendants.
+Folder selection, Save, persistence, Main integration, default renderer selection,
+physical desktop behavior and other platforms remain outside this run.
+Whole-product readiness remains open; the next distinct gap is unforced
+default-selection startup/resize/close, not another software draft-flow replay.
+
+The 44-entry `council-round19-native-evidence.zip` contains 22 captures, the event
+record, logs, frozen helper, reviews and artifact references. Archive SHA-256
+`dfc580b356069e93a96b86dc474f960323a2d7321c64a68e274efd92c69dcb5e`
+and every member's hash/CRC/mode were verified locally and on DC. See
+`council-r19-native-completion.json` and `council-round19-native-retention.json`
+in the qualification kit for exact retained paths and scope.
+
+## Earlier round 18
+
 Round 18 fixes Linux Name Enter after canceling a replacement folder chooser.
 Opening that chooser clears the previous error while preserving the chosen path.
 Retry is now primary whenever a path remains, so cancellation returns Name Enter

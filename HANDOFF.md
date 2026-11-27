@@ -1,5 +1,39 @@
 # CenteralSync source checkpoint
 
+Round 12 fixes a folder-draft restoration race: a child accepting an accessibility
+show-on-screen action now supersedes the old pending scroll position. Rejected
+actions leave the pending restore intact. Temporary observers preserve exact
+existing delegates and current accessibility importance, and are removed when
+restoration completes or is cancelled. This applies to standalone and embedded
+Sync; the existing Setup observer operates on a separate window tree.
+
+The regression reproduced on Robolectric SDK 28 and 35: the child was visibly
+revealed, but saved draft state still held the old offset. The baseline stopped
+at that assertion; it did not observe the later jump. Eight selected cases then
+passed on each SDK, including accepted/rejected reveals, exact delegate return,
+viewport input, delayed rows and all three observer controls. Both final runs
+had actual exit 0, no failures/errors/skips and unchanged sources. Independent
+source and retained-runtime review accepted this bounded local JVM evidence.
+
+Source checkpoint `3b9b44d` has fresh Debug and Release APKs, both completed
+with actual exit 0 and unchanged inputs. Package/API 28/37, ZIP alignment,
+all 34 Kotlin-UI files, 49 runtime artifact notices and Release vital lint
+passed. The new local phone-test Release SHA-256 is
+`2cf0242b4b5f51d6edd26b959cb5bde373ab66fe637e199a28a208f2e02777d6`.
+Update114 installed it in place on API 36. Its installed hash matched, the
+complete package set and both QA package presences were retained, and the exact
+incoming launcher stayed in place. The phone claim was released. This is
+installation evidence; older workflow observations below apply to their
+explicitly identified earlier artifact. Independent artifact review accepted
+the new source/build chain. The new receipts are
+`council-round12-qualified-tests.json`, `council-r12-sync-apks-1` and
+`sync-update114-receipt.json` in the qualification kit. The 209-member round-12
+functional archive includes all JVM attempts and new APKs; its archive and every
+member hash were independently verified on DC. The later phone update and
+final publication are recorded separately.
+
+## Earlier rounds 7–11
+
 The round-7/8 council follow-up fixes deferred Setup focus restoration. Cancel
 while discovery is loading now returns focus when the original launcher becomes
 ready. A newer touch, key or accepted accessibility action cancels that return,

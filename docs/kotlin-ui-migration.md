@@ -1,11 +1,13 @@
 # Kotlin-UI migration
 
-Production readiness remains open. Main's keyboard-visibility fix is verified
-by a failing-then-passing local regression and the final-6 optimized Release
-on the physical API 36 phone. Its System-theme draft check remains pending;
-standalone Sync's corresponding physical assertions have passed. Native Linux
-workflow results are recorded below. Windows and macOS native validation remain
-unavailable: the user confirmed that only Linux hosts are available.
+Production readiness remains open. Main's final-6 optimized Release passed the
+physical API 36 keyboard check and retained its focused search draft and selected
+range through System-theme changes. The selection assertion completed in a
+separate continuation of the same task; the original helper failure is retained
+below. Standalone Sync's corresponding physical assertions have passed. Native
+Linux workflow results are recorded below. Windows native execution and macOS
+build/runtime remain unverified: the user confirmed that only Linux hosts are
+available. These scoped results do not establish whole-product readiness.
 
 The earlier Android theme follow-up preserves Main Settings search text,
 selected characters, caret and focus across system-theme recreation. Standalone
@@ -48,8 +50,8 @@ installed in place with the package set, both QA apps and caller preserved.
 The physical API 36 check still failed: the keyboard reduced the Settings
 viewport from 1,957 to 1,152 pixels, but Search requests disappeared below it.
 No text was sent; Home returned to the exact incoming launcher, with no cleanup
-debt. This candidate does not resolve the observed defect. Main's physical
-System-theme draft check remains pending.
+debt. This candidate did not resolve the observed defect. Main's physical
+System-theme draft check was still pending at that checkpoint.
 
 The local keyboard test now advances the platform scroll animation between
 frames and uses the phone's 432×960 dp layout, 40 dp top inset and 322 dp IME.
@@ -93,9 +95,9 @@ empty Search requests field above the IME after reopening final-4 Settings
 check still failed: opening the keyboard left Search requests outside the
 visible hierarchy. No text was sent, and Home returned to the exact incoming
 launcher with no uncertain inputs or cleanup debt (`main-ime98-summary.json`).
-The focus guard does not resolve this observed defect. System-theme draft
-retention remains pending. Local investigation continues into viewport resizing
-and scroll animation; no animation cause is yet established.
+The focus guard did not resolve this observed defect. System-theme draft
+retention remained pending at that checkpoint. The investigation then continued
+into viewport resizing and scroll animation.
 
 
 The next Settings candidate makes programmatic focus scrolling synchronous in
@@ -123,7 +125,24 @@ exact incoming launcher, with no failures or cleanup debt. The parent reviewed
 `typed.png`; receipts are `main-update100-summary.json` and
 `main-ime101-summary.json`. The final-6 archive retains all 55 selected build
 and regression files, with every member verified, plus a hash-verified DC copy.
-Main's physical System-theme draft check is next; overall readiness is open.
+Main's physical System-theme assertions subsequently passed through the original
+attempt plus a separate continuation. Attempt 102 selected the whole draft,
+requested Dark then Light, restored the original Dark mode and returned Home.
+All six input commands completed with exit 0. Its helper exited 1 because it
+mistook the ordinal among visible XML siblings for the editor's native index;
+the saved Light XML retained the focused draft and the same native ancestry.
+The original failure and mode/caller restoration receipts remain unchanged.
+Continuation 103 resumed the same Main task and window, then sent only the text
+`retained`, without selecting, tapping or refocusing the field. It replaced the
+entire draft, proving that the selected range survived those theme changes and
+the additional Home/resume. All continuation steps exited 0; the reviewed
+screenshot shows the complete focused editor above the keyboard. Home restored
+the exact incoming launcher and the short device claim was released, with no
+uncertain input or restoration debt. No global appearance setting changed in
+103. This is not an uninterrupted rerun of the theme helper. Receipts are
+`main-theme102-summary.json`, `main-theme103-summary.json` and the verified
+20-file `main-theme103-evidence.json.xz` bundle in the local qualification kit.
+
 
 Standalone Sync's final-3 Release passed the physical System-theme draft
 assertions: the same focused editor retained its text and selection through
@@ -156,21 +175,24 @@ scroll position, and that reopening restores the expected route state.
 
 | Area | Evidence at this snapshot and remaining work |
 | --- | --- |
-| Source checkpoints | Final-2 Main was built from `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`). Embedded and standalone Sync use `67ce9f0be9d98acabc92b0d8752fcd3076a28810`, which separates optional group-list availability from mandatory account/folder discovery. It retains a visible warning and requires clearing unavailable selected groups before local folder selection. Earlier companion pin `41b13fe` added documentation only to those tested Sync application sources. |
+| Source checkpoints | Latest Android artifacts use Main `fe6c2bc3ed1c7031b962d5ab4a91ae52f4da83d5` (final-6) and standalone Sync `727a2e40b13696646a60c90e1d20e4620f3fb74f` (final-3). Main includes the keyboard-animation correction and embedded Sync theme adaptation; subsequent Main changes are documentation only. Companion pin `922123c` adds documentation to the tested Sync application sources. Earlier local-folder results below apply to final-2 Main `a282df0` and Sync application source `67ce9f0`; the changed code since then concerns native UI theme/focus handling. |
 | Library and compilation | Kotlin-UI Debug and Release AAR assembly and exact verification of all 34 library notices passed. Earlier app and embedded Sync sources compiled in the working trees. The inspected production and test runtime graphs contain no Compose components. |
 | Ordinary Android JVM tests | At `67ce9f0`, the affected standalone Sync suite passed 59/59 and Main's embedded dashboard/folder suite passed 50/50, with actual exit 0, unchanged sources and zero failures, errors or skips. An earlier Main notice-staging PATH failure occurred before tests. The prior 182/182 Main and 57/57 Sync runs apply to the baseline. Main's prior coverage includes dashboard/recreation, Settings, API 28/34/35 system bars, managed folders, local integration and transfer presentation, including compact light/dark and wide layouts, large text, fresh text metrics and retained Recipient focus. The 15 archived Compose cases are inactive and excluded. |
 | Optional physical layout fixture | The separate native-view fixture assembled successfully with unchanged sources. Its APK passed identity, API 28/37, exact Kotlin-UI/Maven attribution, native provenance and 16 KiB alignment. The synthetic paused-transfer case then passed on the phone at 360×640 dp, double text size and dark palette: native scrolling, full references, disclosure/Tab focus and exactly one correct accessible Resume callback. The Activity and controller closed and the exact launcher returned. No transfer worker ran. The first host-only attempt stopped before instrumentation on an activity-name spelling comparison; the corrected controller normalized equivalent names. |
-| Android APKs | Both final-2 Debug/Release builds passed with actual exit 0 and unchanged sources. All four APKs passed package identity, API 28/37, ZIP alignment, first-party attribution and the 34 exact Kotlin-UI files. Main passed exact notices for 86 Maven artifacts and 164 Rust build-input packages, plus AGP provenance and 16 KiB alignment for all five native libraries. Sync passed exact notices for 49 Maven artifacts and contains no native libraries. Main Release completed R8, and both releases completed vital lint. |
+| Android APKs | Latest Main final-6 and Sync final-3 Debug/Release builds passed with actual exit 0 and unchanged sources. All four APKs passed package identity, API 28/37, ZIP alignment, first-party attribution and the 34 exact Kotlin-UI files. Main passed exact notices for 86 Maven artifacts and 164 Rust build-input packages, plus AGP provenance and 16 KiB alignment for all five native libraries. Sync passed exact notices for 49 Maven artifacts and contains no native libraries. Main Release completed R8, and both releases completed vital lint. |
+| Latest Android theme and keyboard checks | Main final-6 passed the physical API 36 initial-keyboard check and the theme-selection assertion through attempts 102/103 described above. Sync final-3 passed its physical theme/draft assertions. Their original helper failures remain recorded. Main has 32 unique affected cases observed passing across the candidate run and identical-source isolated retry; this is not one uninterrupted 32/32 run. |
 | Android phone | Signed Sync Release SHA-256 `2b2301b84680c5af64a4b743f5a7475d677a72708add27a0ddfd09c60f3df089` installed in place, preserving the package set, both QA apps and the exact incoming launcher. Add and Choose were enabled with the optional group warning visible. A nonempty local Documents folder saved through the normal picker. After Main's update, Sync passed verified stop/absence/fresh-process reopen with identical name, raw folder URI, account, space ID, ownership and mode; the 73-byte marker hash was unchanged. Read contents and Change or delete contents were then saved for only that folder through Main's normal UI, preserving the other folder's choices and leaving group sharing off. A further verified stop/absence/fresh-process reopen completed an automatic local cycle with “No changes”; the final 73-byte marker hash was unchanged. The optional group-list warning remains visible. Signed Main Release SHA-256 `4e67cd8d1601d93a08dab2271a8442f1402b529602f1d75a5e9feaa48011ac43` also installed in place with the package set, both QA apps and caller preserved. Main's separate nonempty Documents folder passed normal picker save and verified stop/absence/fresh-process reopen: name, raw folder URI, account, space ID, ownership and mode matched, and the 74-byte marker hash was unchanged. Automatic local sync completed with “No changes” before and after reopening. Each turn restored the incoming launcher. These are ordinary local persistence checks, not cross-device synchronization evidence. |
 | Linux | The new x86-64 Sync distribution built from published Main `76425148` and Sync `9a2b62c`, actual exit 0, with all 311 compiled-package notices and exact ZIP/extracted manifest/executable checks passing. Its native 560×480 workflow passed keyboard draft/picker cancellation, nonempty-folder save and fresh-process reopen: name/path/account/space ID matched, a completed local cycle appeared in both launches, and the marker bytes were unchanged. Both Sync launches and the source-equivalent Main closed normally with exit 0, with no owned processes left. The chooser's autocomplete required a keyboard location correction before confirmation; no mouse picker fallback was used. Prior Main/TUI builds and five focused regressions still apply to unchanged desktop code. Broader workflows remain unverified. |
 | Windows and macOS | Earlier Windows cross-build/static checks passed. Windows native execution and macOS build/runtime remain unverified because only Linux desktop hosts are available. |
 
 First-party code uses GPL-3.0-only. Retain imported component notices.
 
-Local receipts are under `/dev/shm/centeral-kotlin-ui.nxkiudmo/evidence`
-in `main-native-apks-final-2`, `sync-native-apks-final-2`,
-`main-embedded-sync-ui-final-3` and `sync-native-ui-tests-7`. The phone install
-receipt is `sync-update56-summary.json` in the local qualification kit.
+Local receipts and verified retention archives are recorded in the qualification
+kit at `/workspace/.tmp/reverb-ui-migration-20261127`. Earlier phase directories
+were retired only after archive verification; use the retained manifests to
+recover those receipts. Main final-6 has a separate 55-file archive and a
+hash-verified DC copy. The latest phone update receipts are
+`main-update100-summary.json` and `sync-update91-summary.json`.
 
 An additional native Linux Main check passed at 520×480: Settings applied Light,
 Dark and System immediately, Escape retained Dark, and Dark/System each survived

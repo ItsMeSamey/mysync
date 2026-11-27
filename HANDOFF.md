@@ -2,12 +2,14 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
-Production readiness remains open. Main's keyboard-visibility fix is verified
-by a failing-then-passing local regression and the final-6 optimized Release
-on the physical API 36 phone. Its System-theme draft check remains pending;
-standalone Sync's corresponding physical assertions have passed. Native Linux
-workflow results are recorded below. Windows and macOS native validation remain
-unavailable: the user confirmed that only Linux hosts are available.
+Production readiness remains open. Main's final-6 optimized Release passed the
+physical API 36 keyboard check and retained its focused search draft and selected
+range through System-theme changes. The selection assertion completed in a
+separate continuation of the same task; the original helper failure is retained
+below. Standalone Sync's corresponding physical assertions have passed. Native
+Linux workflow results are recorded below. Windows native execution and macOS
+build/runtime remain unverified: the user confirmed that only Linux hosts are
+available. These scoped results do not establish whole-product readiness.
 
 The earlier Android theme follow-up preserves Main Settings search text,
 selected characters, caret and focus across system-theme recreation. Standalone
@@ -50,8 +52,8 @@ installed in place with the package set, both QA apps and caller preserved.
 The physical API 36 check still failed: the keyboard reduced the Settings
 viewport from 1,957 to 1,152 pixels, but Search requests disappeared below it.
 No text was sent; Home returned to the exact incoming launcher, with no cleanup
-debt. This candidate does not resolve the observed defect. Main's physical
-System-theme draft check remains pending.
+debt. This candidate did not resolve the observed defect. Main's physical
+System-theme draft check was still pending at that checkpoint.
 
 The local keyboard test now advances the platform scroll animation between
 frames and uses the phone's 432×960 dp layout, 40 dp top inset and 322 dp IME.
@@ -95,9 +97,9 @@ empty Search requests field above the IME after reopening final-4 Settings
 check still failed: opening the keyboard left Search requests outside the
 visible hierarchy. No text was sent, and Home returned to the exact incoming
 launcher with no uncertain inputs or cleanup debt (`main-ime98-summary.json`).
-The focus guard does not resolve this observed defect. System-theme draft
-retention remains pending. Local investigation continues into viewport resizing
-and scroll animation; no animation cause is yet established.
+The focus guard did not resolve this observed defect. System-theme draft
+retention remained pending at that checkpoint. The investigation then continued
+into viewport resizing and scroll animation.
 
 
 The next Settings candidate makes programmatic focus scrolling synchronous in
@@ -125,7 +127,24 @@ exact incoming launcher, with no failures or cleanup debt. The parent reviewed
 `typed.png`; receipts are `main-update100-summary.json` and
 `main-ime101-summary.json`. The final-6 archive retains all 55 selected build
 and regression files, with every member verified, plus a hash-verified DC copy.
-Main's physical System-theme draft check is next; overall readiness is open.
+Main's physical System-theme assertions subsequently passed through the original
+attempt plus a separate continuation. Attempt 102 selected the whole draft,
+requested Dark then Light, restored the original Dark mode and returned Home.
+All six input commands completed with exit 0. Its helper exited 1 because it
+mistook the ordinal among visible XML siblings for the editor's native index;
+the saved Light XML retained the focused draft and the same native ancestry.
+The original failure and mode/caller restoration receipts remain unchanged.
+Continuation 103 resumed the same Main task and window, then sent only the text
+`retained`, without selecting, tapping or refocusing the field. It replaced the
+entire draft, proving that the selected range survived those theme changes and
+the additional Home/resume. All continuation steps exited 0; the reviewed
+screenshot shows the complete focused editor above the keyboard. Home restored
+the exact incoming launcher and the short device claim was released, with no
+uncertain input or restoration debt. No global appearance setting changed in
+103. This is not an uninterrupted rerun of the theme helper. Receipts are
+`main-theme102-summary.json`, `main-theme103-summary.json` and the verified
+20-file `main-theme103-evidence.json.xz` bundle in the local qualification kit.
+
 
 Standalone Sync's final-3 Release passed the physical System-theme draft
 assertions: the same focused editor retained its text and selection through

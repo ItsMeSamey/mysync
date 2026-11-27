@@ -1968,6 +1968,82 @@ class DashboardRowIdentityTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    fun settingsBackConsentEndsWhenTheWindowLosesFocus() = settingsBackConsentEnds { controller ->
+        controller.get().onWindowFocusChanged(false)
+        controller.get().onWindowFocusChanged(true)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    fun settingsBackConsentEndsWhenTheSameActivityPauses() = settingsBackConsentEnds { controller ->
+        controller.pause().resume()
+    }
+
+    private fun settingsBackConsentEnds(interrupt: (ActivityController<MainActivity>) -> Unit) {
+        withDashboard(snapshot()) { controller, _ ->
+            val appearance = ReflectionHelpers.getField<MainRootAppearance>(controller.get(), "appearance")
+            // Keep the second Back inside the two-second interval, independent of fixture frames.
+            ReflectionHelpers.setField(appearance, "now", { 100L })
+            openPrimary(controller, "Settings")
+            appearance.edit(ThemeMode.Dark)
+            assertFalse(appearance.leave())
+            assertNotNull(appearance.backWarning)
+            interrupt(controller)
+            assertNull("Window interruption must disarm the old Back warning", appearance.backWarning)
+            assertNull(appearance.message)
+            assertTrue(appearance.dirty)
+            assertEquals(ThemeMode.Dark, appearance.mode)
+            assertFalse("The first Back after returning must warn again", appearance.leave())
+            assertTrue("A second deliberate Back may discard", appearance.leave())
+            assertEquals(ThemeMode.System, appearance.mode)
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    fun settingsThemeChoicesRejectInputUntilApplyFinishes() {
+        withDashboard(snapshot()) { controller, _ ->
+            val appearance = ReflectionHelpers.getField<MainRootAppearance>(controller.get(), "appearance")
+            val store = ReflectionHelpers.getField<MainAppearanceStore>(appearance, "store")
+            val writer = ReflectionHelpers.getField<(ThemeMode, () -> Boolean, (Boolean?) -> Unit) -> Unit>(store, "write")
+            var receipt: ((Boolean?) -> Unit)? = null
+            val delayed: (ThemeMode, () -> Boolean, (Boolean?) -> Unit) -> Unit = { _, _, complete -> receipt = complete }
+            fun option(mode: NativeThemeMode): NativeChip = activityNodes(controller)
+                .filterIsInstance<NativeThemeSelector>().single().let { selector ->
+                    nodes(selector).filterIsInstance<NativeChip>()
+                        .single { it.text.toString() == controller.get().getString(mode.labelRes) }
+                }
+            fun applyEnabled() = activityNodes(controller).filterIsInstance<ReverbSettingsTopBar>().single()
+                .let { bar -> nodes(bar).filterIsInstance<ReverbToolbarActionView>()
+                    .single { it.accessibilityAction.tooltipText == "Apply" }.accessibilityAction.isEnabled }
+            openPrimary(controller, "Settings")
+            appearance.edit(ThemeMode.Dark)
+            awaitFrame(controller, "editable dark preview") { option(NativeThemeMode.DARK).isChecked && applyEnabled() }
+            ReflectionHelpers.setField(store, "write", delayed)
+            try {
+                appearance.apply()
+                assertTrue(appearance.saving)
+                assertNotNull(receipt)
+                assertFalse("Pending Apply must reject even input before the next bind",
+                    option(NativeThemeMode.LIGHT).performAccessibilityAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                awaitFrame(controller, "pending Apply disables header actions") { !applyEnabled() }
+                for (mode in NativeThemeMode.entries) assertFalse(option(mode).isEnabled)
+                assertEquals(ThemeMode.Dark, appearance.mode)
+                checkNotNull(receipt).invoke(false)
+                receipt = null
+                awaitFrame(controller, "failed Apply restores editable theme choices") { option(NativeThemeMode.LIGHT).isEnabled }
+                click(option(NativeThemeMode.LIGHT))
+                assertEquals(ThemeMode.Light, appearance.mode)
+            } finally {
+                receipt?.invoke(false)
+                ReflectionHelpers.setField(store, "write", writer)
+            }
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w900dp-h640dp-land-notnight-mdpi")
     @android.annotation.SuppressLint("RestrictedApi")
     fun appearancePreviewUndoApplyAndRelaunchThroughLauncherSettings() {

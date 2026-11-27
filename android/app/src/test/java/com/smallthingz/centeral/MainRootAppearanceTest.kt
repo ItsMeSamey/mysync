@@ -242,6 +242,33 @@ class MainRootAppearanceTest {
     }
 
     @Test
+    fun windowInterruptionPreservesTheDraftAndPendingSaveResult() {
+        val prefs = Preferences()
+        val owner = prefs.owner()
+        owner.observe {}.use {
+            owner.edit(ThemeMode.Dark)
+            assertFalse(owner.leave())
+            owner.windowInactive()
+            assertNull(owner.message)
+            assertNull(owner.backWarning)
+            assertTrue(owner.dirty)
+            assertEquals(ThemeMode.Dark, owner.mode)
+            owner.apply()
+            owner.windowInactive()
+            assertTrue(owner.saving)
+            assertEquals(ThemeMode.Dark, owner.mode)
+            prefs.startWrite()
+            prefs.finishWrite(false)
+            val failure = owner.message
+            assertNotNull(failure)
+            owner.windowInactive()
+            assertEquals(failure, owner.message)
+            assertTrue(owner.dirty)
+            assertEquals(ThemeMode.Dark, owner.mode)
+        }
+    }
+
+    @Test
     fun replacementObserverGetsLivePreviewAndTheDurableCompletion() {
         val prefs = Preferences()
         val owner = prefs.owner()

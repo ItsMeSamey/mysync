@@ -2,6 +2,26 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+The latest council follow-up fixes three ordinary Android UI defects. Main
+disarms a pending Back-to-discard confirmation when its window loses focus or
+pauses, while retaining the appearance draft and pending save. Theme choices
+reject input immediately while Apply is pending and expose disabled state.
+Standalone and embedded Sync retain a folder draft's body scroll across Activity
+replacement, wait for ready content, and let newer input supersede restoration.
+Closing the draft resets its position.
+
+The focused JVM checks passed in four serial runs: Main 17/17 on Robolectric
+SDK 35 and 4/4 on SDK 28; Sync 7/7 on SDK 35 and 4/4 on SDK 28. All runs had
+actual exit 0, no failures/errors/skips and unchanged sources. The original
+Back, pending-Apply and lost-scroll failures were reproduced before applying
+their fixes. Independent Sol/Astra reviews checked the changes and retained
+failure/pass evidence. Fresh Debug/Release APK builds and physical-device checks
+for these changes are still pending. The Linux Name/Enter retry follow-up also
+remains unfinished. These source checkpoints do not establish production
+readiness. Receipts are under `council-*` in the existing local qualification kit.
+
+### Previous optimized-release evidence
+
 Production readiness remains open. Main's final-6 optimized Release passed the
 physical API 36 keyboard check and retained its focused search draft and selected
 range through System-theme changes. The selection assertion completed in a

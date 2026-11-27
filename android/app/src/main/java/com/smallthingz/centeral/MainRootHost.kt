@@ -147,7 +147,7 @@ internal class MainRootHost(
             val dashboard = session ?: MainRootDashboard(activity, ui, chrome, files, shares, account, transfers,
                 current, state.accountGeneration, state.sessionGeneration, tunnels, internet, mesh,
                 restored?.takeIf { mainRootStateMatches(it, current, state.accountGeneration, state.sessionGeneration) },
-                debugLogout, ::navigate, appearance::edit, invalidate).also { session = it; restored = null }
+                debugLogout, ::navigate, appearance::edit, { !appearance.saving }, invalidate).also { session = it; restored = null }
             val attempted = applyFromRevision
             if (attempted != null && !appearance.saving) {
                 applyFromRevision = null

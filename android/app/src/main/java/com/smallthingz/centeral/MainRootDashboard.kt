@@ -37,6 +37,7 @@ internal class MainRootDashboard(
     debugLogout: Boolean,
     private val navigate: (MobileTab) -> Unit,
     private val setTheme: (ThemeMode) -> Unit,
+    private val canChangeTheme: () -> Boolean,
     private val invalidate: () -> Unit,
 ) : AutoCloseable {
     private val token = Any()
@@ -50,7 +51,7 @@ internal class MainRootDashboard(
     private val sensitive = MainRootSensitiveDialogs(activity, ui, account)
     private val devices = MainRootDevices(activity, ui, saved?.getBundle("devices"))
     private val people = MainRootPeople(activity, ui, saved?.getBundle("people"))
-    private val settings = MainRootSettings(ui, saved, debugLogout)
+    private val settings = MainRootSettings(ui, saved, debugLogout, canChangeTheme)
     private val savedApps = MainRootSavedApps(ui)
     private val appAccess = NativeLocalIntegrationAccessSection(ui)
     private val network by lazy { NetworkWorkspace(ui, tunnels, internet,

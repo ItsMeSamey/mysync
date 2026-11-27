@@ -22,6 +22,7 @@ internal class MainRootSettings(
     private val ui: CenteralNativeUi,
     saved: Bundle?,
     debugConfirmLogout: Boolean,
+    private val canChangeTheme: () -> Boolean = { true },
 ) : AutoCloseable {
     private var closed = false
     private var accountId: String? = null
@@ -41,10 +42,10 @@ internal class MainRootSettings(
     private var changeTheme: ((ThemeMode) -> Unit)? = null
     private val themeSelector = ReverbThemeSelector(
         ui.context, ui.environment.theme, selectedTheme,
-        inputAllowed = { !closed && changeTheme != null },
+        inputAllowed = { !closed && changeTheme != null && canChangeTheme() },
         onSelectionRequest = { mode ->
             val action = changeTheme
-            if (closed || action == null) false else {
+            if (closed || action == null || !canChangeTheme()) false else {
                 action(when (mode) {
                     NativeThemeMode.SYSTEM -> ThemeMode.System
                     NativeThemeMode.LIGHT -> ThemeMode.Light
@@ -230,7 +231,7 @@ internal class MainRootSettings(
         ViewCompat.setAccessibilityHeading(this, true)
     }
 
-    private fun bindTheme() = themeSelector.bind(selectedTheme, changeTheme != null && !closed, ui.environment.theme)
+    private fun bindTheme() = themeSelector.bind(selectedTheme, changeTheme != null && !closed && canChangeTheme(), ui.environment.theme)
 
     private fun closeLogoutDialog() {
         confirmLogout = null

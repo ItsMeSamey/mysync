@@ -671,7 +671,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
-        if (!hasFocus) inputEpoch.cancel()
+        if (!hasFocus) {
+            inputEpoch.cancel()
+            if (::appearance.isInitialized) appearance.windowInactive()
+        }
         super.onWindowFocusChanged(hasFocus)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
             ProcessRecoveryClipboard.get(this).focusChanged(clipboardFocusOwner, hasFocus)
@@ -683,6 +686,7 @@ class MainActivity : ComponentActivity() {
         picker?.pause()
         inputEpoch.cancel()
         embedded.onPause()
+        appearance.windowInactive()
         host.pause()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ProcessRecoveryClipboard.get(this).deactivate(clipboardFocusOwner)
         super.onPause()

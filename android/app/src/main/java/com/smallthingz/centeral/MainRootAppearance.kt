@@ -135,12 +135,17 @@ internal class MainRootAppearance(
         return AutoCloseable {
             subscription.close()
             // Keep the preview across recreation. Back consent belongs to the visible window.
-            if (observers.empty && firstBackAt != null) {
-                firstBackAt = null
-                message = null
-                backWarning = null
-            }
+            if (observers.empty) windowInactive()
         }
+    }
+
+    /** A Back confirmation belongs to one uninterrupted visible-window interaction. */
+    fun windowInactive() {
+        if (firstBackAt == null) return
+        firstBackAt = null
+        backWarning = null
+        message = null
+        observers.notifyChanged()
     }
 
     private fun rememberDraft() {

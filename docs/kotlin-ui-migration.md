@@ -1,5 +1,13 @@
 # Kotlin-UI migration
 
+The current source follow-up resets interrupted Back confirmations, gates theme
+choices during Apply, and retains Sync folder-draft scroll across recreation.
+Its 32 focused JVM cases passed across separate Robolectric SDK 28/35 runs.
+Fresh optimized APK and physical-device qualification remain pending; see the
+[current handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for the exact scope and continuation. The release evidence below predates these
+changes.
+
 Production readiness remains open. Main's final-6 optimized Release passed the
 physical API 36 keyboard check and retained its focused search draft and selected
 range through System-theme changes. The selection assertion completed in a

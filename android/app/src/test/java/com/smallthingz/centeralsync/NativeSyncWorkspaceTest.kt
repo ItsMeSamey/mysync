@@ -169,6 +169,140 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
             assertTrue(host.get().dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-notnight-mdpi")
+    fun visibleDisabledHostKeepsAddDraftAndReenablePreservesNewerCancelFocus() {
+        val supplied = initial.copy(sets = emptyList())
+        open(supplied, 1f)
+        val activity = host.get()
+        click(root, "Add folder")
+        await("Add dialog did not open") {
+            org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing == true
+        }
+        val panel = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+        val decor = requireNotNull(panel.window).decorView
+        await("Add dialog did not attach") {
+            decor.isAttachedToWindow && decor.windowToken != null && decor.parent != null
+        }
+        // One initial window-focus admission, matching the existing native-dialog fixture.
+        // Neither this window nor any control is refocused after the host is reenabled.
+        host.windowFocusChanged(false)
+        val viewRoot = requireNotNull(org.robolectric.util.ReflectionHelpers
+            .callInstanceMethod<Any?>(decor, "getViewRootImpl"))
+        org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(viewRoot)
+            .callWindowFocusChanged(true)
+        val name = decor.descendants().filterIsInstance<android.widget.EditText>().single()
+        val choose = requireNotNull(button(decor, "Choose folder"))
+        val cancel = requireNotNull(button(decor, "Cancel"))
+        val surface = decor.descendants()
+            .filterIsInstance<smallthingz.ui.components.NativeFloatingPanelSurface>().single()
+        fun visible(view: View): Boolean {
+            val rect = Rect()
+            return view.isShown && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(rect) && rect.width() == view.width && rect.height() == view.height
+        }
+        fun settle(message: String) {
+            var stableFrames = 0
+            val frame = object : Runnable {
+                override fun run() {
+                    val settled = !screen.refreshing && decor.hasWindowFocus() &&
+                        !decor.isLayoutRequested && !name.isLayoutRequested && !choose.isLayoutRequested &&
+                        surface.alpha == 1f && surface.translationX == 0f && surface.translationY == 0f &&
+                        visible(name) && visible(choose) && visible(cancel)
+                    stableFrames = if (settled) stableFrames + 1 else 0
+                    if (stableFrames < 2) decor.postOnAnimation(this)
+                }
+            }
+            decor.postOnAnimation(frame)
+            try { await(message) { stableFrames >= 2 } }
+            finally { decor.removeCallbacks(frame) }
+        }
+        fun assertRetainedForm() {
+            assertSame(activity, host.get())
+            assertTrue(root.isShown && panel.isShowing && decor.isShown)
+            assertSame(panel, org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            assertSame(name, decor.descendants().filterIsInstance<android.widget.EditText>().single())
+            for ((label, original) in listOf("Choose folder" to choose, "Cancel" to cancel)) {
+                assertSame(original, decor.descendants().filterIsInstance<NativeMaterialButtonView>()
+                    .single { it.contentDescription == label })
+            }
+            assertEquals(1L, screen.generation)
+            assertEquals(supplied.accountId, screen.snapshot.accountId)
+            assertEquals(supplied.providerGeneration, screen.snapshot.providerGeneration)
+            assertEquals(SyncDialogRoute.Add(TEST_SYNC_ACCOUNT), screen.draft.route)
+            assertFalse(screen.pickerPending)
+            assertFalse(screen.pickerInFlight)
+            assertFalse(screen.foreground.preparingFolderSelection)
+            assertNull(screen.foreground.pickerLaunchRequest)
+            assertEquals(supplied, backend.value)
+            assertTrue("Only the existing fake owner's refresh may run",
+                backend.actions.all { it == SyncForegroundAction.RefreshAndSync })
+        }
+        fun editText(value: String): Boolean = name.performAccessibilityAction(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT,
+            android.os.Bundle().apply {
+                putCharSequence(android.view.accessibility.AccessibilityNodeInfo
+                    .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            })
+
+        settle("Initial Add form did not reach visible, focused-window geometry")
+        assertRetainedForm()
+        assertTrue(screen.hostEnabled && name.isEnabled && choose.isEnabled && cancel.isEnabled)
+        // Initial focus is fixture admission, not a claim about physical touch or IME delivery.
+        assertTrue(name.requestFocusFromTouch())
+        await("Initial Name focus was not admitted") { decor.findFocus() === name && name.hasFocus() }
+        val draft = "R28 visible host draft"
+        assertTrue("Enabled Name must accept the public text action", editText(draft))
+        settle("Initial public Name edit did not settle")
+        assertEquals(draft, name.text.toString())
+        assertEquals(draft, screen.draft.name)
+        assertSame(name, decor.findFocus())
+
+        screen.bind(true, TEST_SYNC_ACCOUNT, 1, false)
+        settle("Visible disabled host did not retain its naturally laid-out form")
+        assertRetainedForm()
+        assertFalse(screen.hostEnabled)
+        assertFalse("Visible host disable must disable the same Name editor", name.isEnabled)
+        assertFalse("Visible host disable must disable the same Choose action", choose.isEnabled)
+        assertTrue("Cancel remains usable while the host disables editing", cancel.isEnabled)
+        assertFalse("Disabled Name must reject the same public text action", editText("must not replace draft"))
+        settle("Disabled editing attempt did not settle")
+        assertEquals(draft, name.text.toString())
+        assertEquals(draft, screen.draft.name)
+
+        assertTrue("A newer public keyboard-focus choice must be accepted by Cancel",
+            cancel.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+        await("Cancel did not become the actual dialog focus owner") {
+            decor.hasWindowFocus() && decor.findFocus() === cancel && cancel.hasFocus() && !name.hasFocus()
+        }
+        val displacedFocus = mutableListOf<View?>()
+        val focusObserver = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { _, next ->
+            if (next !== cancel) displacedFocus += next
+        }
+        val observer = decor.viewTreeObserver
+        observer.addOnGlobalFocusChangeListener(focusObserver)
+        try {
+            screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
+            settle("Reenabled host did not settle with the same visible form")
+            assertRetainedForm()
+            assertTrue(screen.hostEnabled && name.isEnabled && choose.isEnabled)
+            assertEquals(draft, name.text.toString())
+            assertEquals(draft, screen.draft.name)
+            assertTrue("Reenabling must not displace newer Cancel focus: $displacedFocus", displacedFocus.isEmpty())
+            assertSame(cancel, decor.findFocus())
+            assertTrue(cancel.hasFocus())
+            assertFalse(name.hasFocus())
+        } finally {
+            if (observer.isAlive) observer.removeOnGlobalFocusChangeListener(focusObserver)
+        }
+        assertTrue(cancel.performClick())
+        await("Public Cancel did not close the retained Add form") { !panel.isShowing && screen.draft.route == null }
+        assertFalse(screen.pickerPending)
+        assertFalse(screen.pickerInFlight)
+        assertEquals(supplied, backend.value)
+        assertTrue(backend.actions.all { it == SyncForegroundAction.RefreshAndSync })
+    }
+
+
     @Test fun buttonsExpose48DpBoundsAndAcceptAFingerTapAt44Dp() {
         open(initial, 1f)
         val detail = requireNotNull(button(root, "Details & sharing"))

@@ -45,6 +45,7 @@ internal class SyncDrafts(saved: Bundle?) {
     val groups = saved?.getStringArrayList("groups").orEmpty().toMutableSet()
     val optionModes = saved?.getBundle("options")?.let { Bundle(it) } ?: Bundle()
     var handledToken = saved?.getString("handled-picker")
+    var nameLockedForPicker = route is SyncDialogRoute.Add && saved?.getBoolean("name-picker-lock") == true
     var setupDetails = saved?.getBoolean("setupDetails") == true
 
     fun beginAdd(account: String) {
@@ -54,6 +55,7 @@ internal class SyncDrafts(saved: Bundle?) {
         end = 0
         selectedMode = SyncMode.SendReceive
         editingAccount = null
+        nameLockedForPicker = false
         groups.clear()
     }
 
@@ -90,6 +92,7 @@ internal class SyncDrafts(saved: Bundle?) {
         putStringArrayList("groups", ArrayList(groups))
         putBundle("options", Bundle(optionModes))
         putString("handled-picker", handledToken)
+        putBoolean("name-picker-lock", nameLockedForPicker)
         putBoolean("setupDetails", setupDetails)
     }
 }

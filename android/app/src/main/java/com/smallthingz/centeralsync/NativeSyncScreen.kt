@@ -383,7 +383,12 @@ internal class NativeSyncScreen(
 
     fun choose(operation: PendingFolderOperation) {
         if (!canChoose || operation.accountId != snapshot.accountId) return
-        try { owner.prepareFolderSelection(operation) } catch (failure: Exception) {
+        try {
+            if (owner.prepareFolderSelection(operation) && draft.route is SyncDialogRoute.Add) {
+                draft.nameLockedForPicker = true
+                invalidate()
+            }
+        } catch (failure: Exception) {
             owner.reportLocalFailure(failure)
             gate?.refresh()
         }

@@ -70,6 +70,14 @@ private fun NativeSyncScreen.addDialog(add: SyncDialogRoute.Add) {
     val screen = this
     val same = add.account == snapshot.accountId
     val allowed = canChoose && same
+    val pickerOwnsDraft = pickerPending || pickerInFlight || foreground.preparingFolderSelection ||
+        foreground.pickerLaunchRequest != null
+    if (pickerOwnsDraft) draft.nameLockedForPicker = true
+    else if (!refreshing) draft.nameLockedForPicker = false
+    // Keep a submitted Name locked until its completion reaches this presentation.
+    // An unrelated refresh never starts this lock or interrupts local editing.
+    val nameEditable = controlsReady && same && !snapshot.accountId.isNullOrBlank() &&
+        !draft.nameLockedForPicker
     fun groupsReady() = draft.groups.isEmpty() || snapshot.sharingProjectionAvailable
     val invalidName = syncSpaceNameError(draft.name.trim())
     if (snapshot.accountId != null && !same) draft.editingAccount = null
@@ -82,7 +90,7 @@ private fun NativeSyncScreen.addDialog(add: SyncDialogRoute.Add) {
         screen.error?.let { label("error", it, error = true) }
         val nameField = retain("name-field") { SyncNameField(theme, draft, screen::folderNameInput, screen::invalidate) }
         field = nameField
-        nameField.bind(allowed, invalidName)
+        nameField.bind(nameEditable, invalidName)
         label("account", "Account ID: ${add.account}", selectable = true)
         modeSelector(draft.selectedMode, allowed, allowReceiveOnly = false) {
             draft.selectedMode = it

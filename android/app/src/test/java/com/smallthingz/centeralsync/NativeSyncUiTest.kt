@@ -2452,6 +2452,438 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertFalse(panel.isShowing)
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi")
+    fun standaloneAddNameKeepsEditingDuringHeldForegroundRefresh() {
+        lateinit var provider: AccountTestProvider
+        val host = standalone { provider = it }
+        val activity = host.get()
+        val root = activity.window.decorView
+        val refreshOwner = owner(host)
+        val folders = prefs.getString("sets", null)
+        assertTrue(folders == null || JSONArray(folders).length() == 0)
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        await("Idle standalone catalog admits Add") {
+            !refreshOwner.state.value.busy && button(root, "Add folder") != null
+        }
+        click(root, "Add folder")
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        val decor = panel.decor
+        val token = requireNotNull(decor.windowToken)
+        val name = editor(panel)
+        assertNotNull(text(decor, "New sync space"))
+        assertTrue(mode(panel, SyncMode.SendReceive).isChecked)
+        assertEquals("", name.text.toString())
+        assertTrue("One initial Name focus request is required", name.requestFocus())
+        val draft = "R28 held draft"
+        val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue("The real Name editor accepts the initial draft", input.commitText(draft, 1))
+
+        // The usual button helper filters disabled buttons out. Retain the live control for both states.
+        fun chooseButton() = decor.descendants().filterIsInstance<NativeMaterialButtonView>()
+            .singleOrNull { it.isShown && it.contentDescription == "Choose folder" }
+        await("Focused draft and enabled Choose are visible before refreshing") {
+            name.isAttachedToWindow && name.isShown && name.isEnabled && name.hasFocus() &&
+                decor.findFocus() === name && decor.hasWindowFocus() &&
+                name.text.toString() == draft && name.selectionStart == draft.length && name.selectionEnd == draft.length &&
+                chooseButton()?.isEnabled == true && !refreshOwner.state.value.busy
+        }
+        val choose = requireNotNull(chooseButton())
+        val revision = refreshOwner.state.value.completionRevision
+        val originalErrors = refreshOwner.state.value.snapshot.errors
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        assertNull(provider.beforeScoped)
+
+        fun requireSameEditor() {
+            assertSame(activity, host.get())
+            assertEquals(listOf(panel), ShadowDialog.getShownDialogs().filter { it.isShowing })
+            assertSame(choose, chooseButton())
+            assertSame(name, editor(panel))
+            assertTrue(name.isAttachedToWindow && name.rootView === decor && decor.hasWindowFocus())
+            assertEquals(token, decor.windowToken)
+        }
+        fun requireDraft(stage: String, expected: String) {
+            assertEquals("$stage exact Name text", expected, name.text.toString())
+            assertEquals("$stage Name caret start", expected.length, name.selectionStart)
+            assertEquals("$stage Name caret end", expected.length, name.selectionEnd)
+        }
+        var firstDeparture: String? = null
+        val focusTrace = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { old, next ->
+            if (firstDeparture == null && old === name && next !== name) {
+                firstDeparture = "next=${next?.javaClass?.name}, Name enabled=${name.isEnabled}, Choose enabled=${choose.isEnabled}"
+                println("R28 standalone held refresh first focus departure: $firstDeparture")
+            }
+        }
+        val tree = decor.viewTreeObserver
+        tree.addOnGlobalFocusChangeListener(focusTrace)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val providerHeld = java.util.concurrent.atomic.AtomicBoolean()
+        provider.beforeScoped = {
+            check(Looper.myLooper() != Looper.getMainLooper())
+            providerHeld.set(true)
+            entered.countDown()
+            try { check(release.await(20, TimeUnit.SECONDS)) }
+            finally { providerHeld.set(false) }
+        }
+        var firstFailure: Throwable? = null
+        try {
+            try {
+                assertTrue("Admit one real foreground refresh", refreshOwner.submit(SyncForegroundAction.RefreshAndSync))
+                await("Held scoped refresh renders the retained Choose control disabled") {
+                    entered.count == 0L && providerHeld.get() && refreshOwner.state.value.busy &&
+                        chooseButton() === choose && !choose.isEnabled
+                }
+                requireSameEditor()
+                assertEquals(revision, refreshOwner.state.value.completionRevision)
+                assertTrue("Scoped provider response is still held at the editor checkpoint", providerHeld.get())
+                println("R28 standalone held refresh before release: Choose enabled=${choose.isEnabled}, " +
+                    "Name enabled=${name.isEnabled}, focused=${name.hasFocus() && decor.findFocus() === name}, " +
+                    "text=${name.text}, caret=${name.selectionStart}/${name.selectionEnd}")
+                requireDraft("Held refresh", draft)
+                assertTrue("Unrelated held refresh must keep Name enabled while Choose is disabled", name.isEnabled)
+                assertTrue("Name must keep editing focus during held refresh", name.hasFocus() && decor.findFocus() === name)
+                assertNull("Name must not depart focus during the held interval", firstDeparture)
+            } catch (failure: Throwable) {
+                firstFailure = failure
+            } finally {
+                release.countDown()
+                provider.beforeScoped = null
+            }
+
+            try {
+                await("Released refresh settles and re-enables the same Choose control") {
+                    !refreshOwner.state.value.busy && chooseButton() === choose && choose.isEnabled
+                }
+                requireSameEditor()
+                assertEquals("Exactly one owner operation completed", revision + 1L, refreshOwner.state.value.completionRevision)
+                assertEquals(originalErrors, refreshOwner.state.value.snapshot.errors)
+                assertEquals(folders, prefs.getString("sets", null))
+                assertFalse(PendingFolderPicker(prefs).hasPending())
+                assertNull(shadowOf(activity).nextStartedActivityForResult)
+                println("R28 standalone held refresh after release: Choose enabled=${choose.isEnabled}, " +
+                    "Name enabled=${name.isEnabled}, focused=${name.hasFocus() && decor.findFocus() === name}, " +
+                    "text=${name.text}, caret=${name.selectionStart}/${name.selectionEnd}")
+            } catch (failure: Throwable) {
+                val original = firstFailure ?: throw failure
+                original.addSuppressed(failure)
+            }
+            firstFailure?.let { throw it }
+
+            requireDraft("Released refresh", draft)
+            assertTrue("Selection and input must continue without focus repair", name.isEnabled && decor.findFocus() === name)
+            val keyboard = android.view.inputmethod.BaseInputConnection(decor, false)
+            val down = android.os.SystemClock.uptimeMillis()
+            for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                keyboard.sendKeyEvent(android.view.KeyEvent(down, android.os.SystemClock.uptimeMillis(), action,
+                    android.view.KeyEvent.KEYCODE_Z, 0, 0, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                    android.view.InputDevice.SOURCE_KEYBOARD))
+            }
+            await("One unassisted key extends the same draft") { name.text.toString() == "${draft}z" }
+            requireSameEditor()
+            requireDraft("Unassisted continuation", "${draft}z")
+            assertTrue(name.hasFocus() && decor.findFocus() === name)
+            assertNull(firstDeparture)
+        } finally {
+            if (tree.isAlive) tree.removeOnGlobalFocusChangeListener(focusTrace)
+        }
+        click(decor, "Cancel")
+        await("Cancel closes the existing Add draft") { !panel.isShowing }
+        assertEquals(folders, prefs.getString("sets", null))
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi")
+    fun standaloneAddNameLocksForOwnPickerAndReturnsUnchangedAfterCancellation() {
+        lateinit var provider: AccountTestProvider
+        val host = standalone { provider = it }
+        val activity = host.get()
+        val root = activity.window.decorView
+        val pickerOwner = owner(host)
+        val journal = PendingFolderPicker(prefs)
+        fun ownerIdle() = pickerOwner.state.value.let {
+            !it.busy && !it.preparingFolderSelection && it.pickerLaunchRequest == null
+        }
+        await("Idle standalone catalog admits Add") { ownerIdle() && button(root, "Add folder") != null }
+        click(root, "Add folder")
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        val decor = panel.decor
+        val token = requireNotNull(decor.windowToken)
+        val name = editor(panel)
+        fun chooseButton() = decor.descendants().filterIsInstance<NativeMaterialButtonView>()
+            .singleOrNull { it.isShown && it.contentDescription == "Choose folder" }
+
+        assertEquals("", name.text.toString())
+        assertTrue(name.requestFocus())
+        val draft = "R28 picker draft"
+        val caret = 5
+        val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(input.commitText(draft, 1))
+        assertTrue(input.setSelection(caret, caret))
+        await("Same-window focused draft with an interior caret and enabled Choose") {
+            ownerIdle() && decor.hasWindowFocus() && decor.findFocus() === name && name.isEnabled &&
+                name.text.toString() == draft && name.selectionStart == caret && name.selectionEnd == caret &&
+                chooseButton()?.isEnabled == true
+        }
+        val choose = requireNotNull(chooseButton())
+        val folders = prefs.getString("sets", null)
+        val mutations = provider.mutations
+        val errors = pickerOwner.state.value.snapshot.errors
+        assertTrue(folders == null || JSONArray(folders).length() == 0)
+        assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+        assertFalse(journal.hasPending())
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        assertNull(provider.beforeScoped)
+
+        fun requireSameDraft(stage: String) {
+            assertSame(activity, host.get())
+            assertEquals(listOf(panel), ShadowDialog.getShownDialogs().filter { it.isShowing })
+            assertSame(choose, chooseButton())
+            assertSame(name, editor(panel))
+            assertTrue(name.isAttachedToWindow && name.isShown && name.rootView === decor)
+            assertEquals(token, decor.windowToken)
+            assertEquals("$stage Name text", draft, name.text.toString())
+            assertEquals("$stage Name selection start", caret, name.selectionStart)
+            assertEquals("$stage Name selection end", caret, name.selectionEnd)
+        }
+        var requestCode: Int? = null
+        fun captureTreeLaunch(): Boolean {
+            val launch = shadowOf(activity).nextStartedActivityForResult ?: return false
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, launch.intent.action)
+            assertNull("Only one document-tree picker should launch", requestCode)
+            requestCode = launch.requestCode
+            return true
+        }
+        var firstFailure: Throwable? = null
+        fun checkStage(checks: () -> Unit) {
+            try {
+                checks()
+            } catch (failure: Throwable) {
+                val original = firstFailure
+                if (original == null) firstFailure = failure else original.addSuppressed(failure)
+            }
+        }
+
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val providerHeld = java.util.concurrent.atomic.AtomicBoolean()
+        provider.beforeScoped = {
+            check(Looper.myLooper() != Looper.getMainLooper())
+            providerHeld.set(true)
+            entered.countDown()
+            try { check(release.await(20, TimeUnit.SECONDS)) }
+            finally { providerHeld.set(false) }
+        }
+        try {
+            checkStage {
+                assertTrue("Perform the enabled Add Choose folder action", choose.performClick())
+                await("Background scoped callback holds real preparation and the same Choose is disabled") {
+                    entered.count == 0L && providerHeld.get() && pickerOwner.state.value.preparingFolderSelection &&
+                        chooseButton() === choose && !choose.isEnabled
+                }
+                assertFalse("No Android picker launch before releasing preparation", captureTreeLaunch())
+                assertNull(pickerOwner.state.value.pickerLaunchRequest)
+                assertFalse(journal.hasPending())
+                assertTrue(decor.hasWindowFocus())
+                requireSameDraft("Held preparation")
+                assertFalse("Own held preparation disables the retained Name", name.isEnabled)
+                assertTrue("The scoped callback was still held at the UI checkpoint", providerHeld.get())
+            }
+        } finally {
+            release.countDown()
+            provider.beforeScoped = null
+        }
+
+        try {
+            checkStage {
+                await("Released preparation launches the Android document-tree picker") {
+                    requestCode != null || captureTreeLaunch()
+                }
+                await("The launched picker retains its journal and the owner acknowledges the launch") {
+                    !providerHeld.get() && journal.hasPending() && ownerIdle()
+                }
+                requireSameDraft("Launched picker")
+                assertFalse("Name stays disabled while its document-tree picker is pending", name.isEnabled)
+                assertFalse("Choose stays disabled while its document-tree picker is pending", choose.isEnabled)
+            }
+        } finally {
+            requestCode?.let { code ->
+                checkStage {
+                    assertTrue("Deliver RESULT_CANCELED to the launched picker registration",
+                        activity.activityResultRegistry.dispatchResult(code, Activity.RESULT_CANCELED, null))
+                }
+            }
+        }
+        checkStage {
+            await("The picker cancellation settles its journal and re-enables the same form") {
+                ownerIdle() && !journal.hasPending() && chooseButton() === choose && choose.isEnabled && name.isEnabled
+            }
+            requireSameDraft("Picker canceled")
+            assertEquals(errors, pickerOwner.state.value.snapshot.errors)
+        }
+        checkStage {
+            click(decor, "Cancel")
+            await("Cancel closes the original Add form with no pending picker") {
+                !panel.isShowing && ownerIdle() && !journal.hasPending()
+            }
+            assertEquals(folders, prefs.getString("sets", null))
+            assertEquals(provider.mutationDiagnostics(), mutations, provider.mutations)
+            assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+            assertNull(shadowOf(activity).nextStartedActivityForResult)
+        }
+        firstFailure?.let { throw it }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi")
+    fun addNameStaysLockedUntilOwnPickerCompletionAcrossPresentationReplacement() {
+        AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
+        val journal = PendingFolderPicker(prefs)
+        val grants = PickerGrants()
+        val draft = "R28 submitted draft"
+        val caret = 5
+        val folders = prefs.getString("sets", null)
+        val publishCompletion = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var submitted: PendingFolderOperation? = null
+        var consumptionStarted = false
+        var consumedRevision = 0L
+        val backend = object : SyncForegroundBackend {
+            override fun observe(changed: () -> Unit) = AutoCloseable { }
+            override fun snapshot() = SyncForegroundSnapshot(
+                accountId = TEST_SYNC_ACCOUNT, consumedPickerRevision = consumedRevision,
+            )
+            override fun hasPendingPicker() = journal.hasPending()
+            override suspend fun execute(action: SyncForegroundAction) {
+                when (action) {
+                    is SyncForegroundAction.PrepareFolderSelection -> {
+                        check(submitted == null)
+                        submitted = action.operation
+                        journal.begin(action.operation, action.preparationId)
+                    }
+                    SyncForegroundAction.RefreshAndSync -> {
+                        if (journal.hasPending()) {
+                            // Model adoption at the fake boundary. This journal has no tree URI.
+                            journal.adopt(grants) { error("The fixture must not look up real folder ownership") }
+                            consumptionStarted = true
+                            publishCompletion.await()
+                            consumedRevision++
+                        }
+                    }
+                    else -> error("Unexpected action in the handoff fixture: $action")
+                }
+            }
+        }
+        val store = androidx.lifecycle.ViewModelStore()
+        val holder = object : androidx.lifecycle.ViewModelStoreOwner { override val viewModelStore = store }
+        val factory = object : androidx.lifecycle.ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T =
+                SyncForegroundOwner(backend) as T
+        }
+        val pickerOwner = androidx.lifecycle.ViewModelProvider(holder, factory)[SyncForegroundOwner::class.java]
+        var host: ActivityController<ComponentActivity>? = null
+        var mounted: NativeSyncScreen? = null
+        fun mount(saved: Bundle? = null): NativeSyncScreen {
+            val next = Robolectric.buildActivity(ComponentActivity::class.java).create()
+            host = next
+            pickerOwner.embeddedPresentationAttached()
+            return NativeSyncScreen(next.get(), pickerOwner, saved, embedded = true).also { screen ->
+                mounted = screen
+                next.get().setContentView(screen.view)
+                screen.bind(true, TEST_SYNC_ACCOUNT, 1L, enabled = true)
+                next.start().postCreate(null).resume().visible().focusAttachedWindow()
+                screen.onResume()
+            }
+        }
+        fun unmount() {
+            mounted?.onPause()
+            mounted?.close()
+            mounted = null
+            host?.pause()?.stop()?.destroy()
+            host = null
+        }
+        fun requireHeldHandoff(panel: Dialog, name: EditText) {
+            val state = pickerOwner.state.value
+            assertTrue("The fake adopter has cleared the journal and withheld completion",
+                consumptionStarted && state.busy && !publishCompletion.isCompleted && !journal.hasPending())
+            assertNull(state.pickerCompletionToken)
+            assertEquals(listOf(panel), ShadowDialog.getShownDialogs().filter { it.isShowing })
+            assertSame(name, editor(panel))
+            assertTrue(name.isShown && name.isAttachedToWindow && name.rootView === panel.decor)
+            assertFalse("The submitted Name stays disabled until its own completion", name.isEnabled)
+            assertEquals(draft, name.text.toString())
+            assertEquals(caret, name.selectionStart)
+            assertEquals(caret, name.selectionEnd)
+        }
+
+        try {
+            assertFalse(journal.hasPending())
+            val screen = mount()
+            click(screen.view, "Add folder")
+            val panel = dialog()
+            panel.awaitSettledPanel()
+            val name = editor(panel)
+            assertTrue(name.requestFocus())
+            val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+            assertTrue(input.commitText(draft, 1))
+            assertTrue(input.setSelection(caret, caret))
+            await("The embedded Add draft admits Choose with the interior caret") {
+                name.isEnabled && panel.decor.findFocus() === name &&
+                    name.text.toString() == draft && name.selectionStart == caret && name.selectionEnd == caret &&
+                    button(panel.decor, "Choose folder") != null
+            }
+            click(panel.decor, "Choose folder")
+            val activity = requireNotNull(host).get()
+            await("The production screen launches the document-tree picker") {
+                shadowOf(activity).nextStartedActivityForResult?.let { launch ->
+                    assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, launch.intent.action)
+                    true
+                } ?: false
+            }
+            await("The pending journal renders Close on the same Add form") {
+                journal.hasPending() && button(panel.decor, "Close") != null
+            }
+            assertSame(name, editor(panel))
+            assertFalse(name.isEnabled)
+            assertEquals(draft, requireNotNull(submitted).name)
+
+            // Supply readiness at the owner boundary. The real Android URI result
+            // handler is covered by other fixtures and is deliberately outside this case.
+            pickerOwner.pickerReady()
+            await("The journal clears and the same form renders Cancel before completion") {
+                consumptionStarted && !journal.hasPending() && button(panel.decor, "Cancel") != null
+            }
+            requireHeldHandoff(panel, name)
+
+            val saved = screen.save()
+            unmount()
+            mount(saved)
+            assertNotSame(activity, requireNotNull(host).get())
+            val restoredPanel = dialog()
+            restoredPanel.awaitSettledPanel()
+            val restoredName = editor(restoredPanel)
+            assertFalse(panel.isShowing)
+            assertNotSame(name, restoredName)
+            requireHeldHandoff(restoredPanel, restoredName)
+
+            publishCompletion.complete(Unit)
+            await("The real owner delivers completion and retires the restored Add route") {
+                pickerOwner.state.value.pickerCompletionToken != null && !pickerOwner.state.value.busy &&
+                    !restoredPanel.isShowing
+            }
+            assertEquals(1L, consumedRevision)
+            assertFalse(journal.hasPending())
+            assertEquals(folders, prefs.getString("sets", null))
+            assertTrue(grants.taken.isEmpty() && grants.released.isEmpty())
+            assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+            assertNull(shadowOf(requireNotNull(host).get()).nextStartedActivityForResult)
+        } finally {
+            publishCompletion.complete(Unit)
+            try { unmount() } finally { store.clear() }
+        }
+    }
+
     @Test @Config(sdk = [28, 35], application = SetupFocusHostApplication::class)
     fun acceptedAccessibilityFocusSupersedesDeferredSetupReturn() =
         withDeferredSetupReturn { _, details ->

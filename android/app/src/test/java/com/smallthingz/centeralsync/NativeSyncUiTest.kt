@@ -565,6 +565,167 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
     }
 
+    @Test @Config(sdk = [28, 35])
+    fun cancellingSetupDuringLoadingReturnsFocusWhenTheLauncherIsReady() {
+        val id = "e".repeat(32)
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.availableResources = syncFixtureResources(app, mapOf(id to "Archive"))
+        }
+        val root = host.get().window.decorView
+        await("Missing setup launcher") { button(root, "Set up folder Archive") != null }
+        val launcher = requireNotNull(button(root, "Set up folder Archive"))
+        assertTrue(launcher.requestFocusFromTouch())
+        click(root, "Set up folder Archive")
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        provider.beforeScoped = {
+            entered.countDown()
+            check(release.await(20, TimeUnit.SECONDS))
+        }
+        try {
+            assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+            await("Loading must disable the retained launcher before cancellation") {
+                entered.count == 0L && owner(host).state.value.busy && !launcher.isEnabled
+            }
+            assertFalse(launcher.hasFocus())
+            click(panel.decor, "Cancel")
+            await("Setup did not close while loading") { !panel.isShowing }
+            host.focusAttachedWindow()
+            await("Page must regain window focus while loading remains held") {
+                root.hasWindowFocus() && owner(host).state.value.busy
+            }
+        } finally {
+            release.countDown()
+        }
+        await("Loading did not settle with the original launcher enabled") {
+            !owner(host).state.value.busy && launcher.isEnabled &&
+                button(root, "Set up folder Archive") === launcher
+        }
+        assertTrue("Page lost window focus before the focus-return check", root.hasWindowFocus())
+        assertFalse("The focus-return fixture must remain in keyboard mode", root.isInTouchMode)
+        await("Ready launcher did not regain keyboard focus after Cancel during loading") {
+            launcher.hasFocus()
+        }
+        assertSame(launcher, button(root, "Set up folder Archive"))
+        assertFalse(panel.isShowing)
+    }
+
+    @Test @Config(sdk = [28, 35], application = SetupFocusHostApplication::class)
+    fun acceptedAccessibilityFocusSupersedesDeferredSetupReturn() =
+        withDeferredSetupReturn { _, details ->
+            assertFalse("The accessibility focus action must change the focused target", details.hasFocus())
+            assertTrue("Folder details must accept ACTION_FOCUS while Setup remains disabled",
+                details.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+            assertTrue("Accepted ACTION_FOCUS must actually focus Folder details", details.hasFocus())
+        }
+
+    @Test @Config(sdk = [28, 35], application = SetupFocusHostApplication::class)
+    fun presentationGenerationChangeRetiresDeferredSetupReturnForTheSameFolder() =
+        withDeferredSetupReturn { host, details ->
+            // Deliberately do not send accessibility, touch or key input in this case:
+            // only the presentation generation must retire the pending return.
+            assertTrue(details.requestFocusFromTouch())
+            assertTrue(details.hasFocus())
+            host.get().files.bind(true, TEST_SYNC_ACCOUNT, 2, enabled = true)
+            assertEquals(View.VISIBLE, host.get().files.view.visibility)
+            assertTrue("Generation rebinding must not itself remove the comparison focus", details.hasFocus())
+        }
+
+    private fun withDeferredSetupReturn(
+        supersede: (ActivityController<FilesActivity>, NativeMaterialButtonView) -> Unit,
+    ) {
+        val id = "e".repeat(32)
+        val provider = installAccountTestProvider(app).also {
+            it.availableResources = syncFixtureResources(app, mapOf(id to "Archive"))
+            (app as SetupFocusHostApplication).provider = it
+        }
+        shadowOf(app.packageManager).addOrUpdateProvider(ProviderInfo().apply {
+            authority = ProviderAccess.AUTHORITY
+            packageName = ProviderAccess.PACKAGE
+            name = "TestCenteralProvider"
+            exported = true
+            readPermission = ProviderAccess.PERMISSION
+        })
+        shadowOf(app).grantPermissions(ProviderAccess.PERMISSION)
+        AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
+        val host = Robolectric.buildActivity(FilesActivity::class.java).also { controller = it }
+            .create().start().postCreate(null).resume().visible()
+        host.focusAttachedWindow()
+        val foreground = androidx.lifecycle.ViewModelProvider(host.get(), SyncForegroundOwner.Factory(app))
+            .get("centeral.embedded.files", SyncForegroundOwner::class.java)
+        val root = host.get().window.decorView
+        val label = "Set up folder Archive"
+        try {
+            await("Round8 Setup launcher is not ready") { !foreground.state.value.busy && button(root, label) != null }
+        } catch (failure: AssertionError) {
+            val shown = root.descendants().filter { it.isShown }.mapNotNull { node ->
+                when (node) {
+                    is NativeMaterialButtonView -> "action=${node.contentDescription}, enabled=${node.isEnabled}"
+                    is smallthingz.ui.text.view.ParagraphView -> node.getText()
+                    is android.widget.TextView -> node.text.toString()
+                    else -> null
+                }
+            }.filter { it.isNotBlank() }.distinct().toList()
+            throw AssertionError("Round8 Setup fixture did not become ready; busy=${foreground.state.value.busy}; visible=$shown", failure)
+        }
+        val launcher = requireNotNull(button(root, label))
+        assertEquals("setup:$TEST_SYNC_ACCOUNT:$id", launcher.tag)
+        assertTrue(launcher.requestFocusFromTouch())
+        click(root, label)
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        provider.beforeScoped = {
+            entered.countDown()
+            check(release.await(20, TimeUnit.SECONDS))
+        }
+        lateinit var details: NativeMaterialButtonView
+        try {
+            assertTrue(foreground.submit(SyncForegroundAction.RefreshAndSync))
+            await("Round8 held loading did not disable and defocus the launcher") {
+                entered.count == 0L && foreground.state.value.busy && !launcher.isEnabled && !launcher.hasFocus()
+            }
+            click(panel.decor, "Cancel")
+            await("Round8 Cancel did not close Setup") { !panel.isShowing }
+            host.focusAttachedWindow()
+            await("Round8 page did not regain window focus during held loading") {
+                root.hasWindowFocus() && foreground.state.value.busy
+            }
+            details = requireNotNull(button(root, "Folder details for Archive"))
+            assertTrue("Folder details must remain enabled during loading", details.isEnabled)
+            // Establish a different initial focus without synthesizing user input.
+            assertTrue(host.get().files.view.requestFocusFromTouch())
+            assertFalse(details.hasFocus())
+            supersede(host, details)
+            assertTrue("The newer focus choice must be visible before release", details.hasFocus())
+        } finally {
+            release.countDown()
+        }
+        await("Round8 held operation did not settle") { !foreground.state.value.busy }
+        await("Round8 original launcher did not become ready in the same visible folder") {
+            !foreground.state.value.busy && launcher.isEnabled && button(root, label) === launcher &&
+                button(root, "Folder details for Archive") === details
+        }
+        assertTrue("Round8 page lost window focus", root.hasWindowFocus())
+        assertFalse("Round8 fixture left keyboard mode", root.isInTouchMode)
+        var frames = 0
+        await("Round8 posted focus frames did not drain") { ++frames >= 4 }
+        assertTrue("Round8 launcher readiness changed before the final focus assertion",
+            !foreground.state.value.busy && launcher.isEnabled && button(root, label) === launcher)
+        assertEquals("setup:$TEST_SYNC_ACCOUNT:$id", launcher.tag)
+        assertTrue(root.hasWindowFocus())
+        assertFalse(root.isInTouchMode)
+        assertSame("Deferred Setup return overwrote the newer focus choice", details, root.findFocus())
+        assertFalse(launcher.hasFocus())
+        assertSame(launcher, button(root, label))
+        assertFalse(panel.isShowing)
+    }
+
     @Test fun signedOutAndPendingDiscoveryShowMismatchOnlyAfterTheNewAccountIsKnown() {
         saveFolders(listOf("Saved account fixture"))
         lateinit var provider: AccountTestProvider
@@ -1140,6 +1301,22 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertTrue(viewport.canScrollVertically(1))
         assertSame(error, text(root, warning))
         assertFalse(SyncRepository(app).sets().any { it.id == id })
+    }
+
+    /** Supply the embedded UI host hook using the existing in-process catalog fixture.
+     * Host generations in these tests belong to presentation binding; no host policy is modeled. */
+    class SetupFocusHostApplication : android.app.Application(), SyncFeatureHost {
+        internal lateinit var provider: AccountTestProvider
+        override val syncProviderTransport: SyncProviderTransport = object : SyncProviderTransport {
+            override val providerGeneration: String = TEST_SYNC_PROVIDER_GENERATION
+            override fun request(requestJson: String, expectedAccount: String?): String? =
+                provider.call(if (expectedAccount == null) "request" else "request_for_owner", null, Bundle().apply {
+                    putString("app_id", CenteralClient.APP_ID)
+                    putString("request", requestJson)
+                    putString("expected_account", expectedAccount)
+                    putString("expected_provider_generation", TEST_SYNC_PROVIDER_GENERATION)
+                }).getString("response")
+        }
     }
 
     class FilesActivity : ComponentActivity() {

@@ -1,5 +1,29 @@
 # CenteralSync source checkpoint
 
+The round-7/8 council follow-up fixes deferred Setup focus restoration. Cancel
+while discovery is loading now returns focus when the original launcher becomes
+ready. A newer touch, key or accepted accessibility action cancels that return,
+as does changing the displayed workspace identity or leaving the route. The
+temporary accessibility observer preserves existing delegates, current
+accessibility importance and the pinned Kotlin-UI button semantics.
+
+The lost-return regression failed before the first fix on Robolectric SDK 28
+and 35. Further council review found two focus-stealing cases: accepted
+accessibility focus and a presentation-generation change while loading. Both
+reproduced at the exact final assertion on each SDK. With the reviewed fix,
+six selected cases passed on each SDK, with actual exit 0, no failures, errors,
+skips or source changes. They include both regressions, the normal deferred
+return and three observer-semantics checks. Initial test-host setup failures
+are retained separately and are not defect reproductions. Receipts are
+`council-round7-android-qualified-tests.json` and
+`council-round8-sync-qualified-tests.json` in the qualification kit.
+This is a source checkpoint: fresh APK and physical qualification of these
+changes are pending. The APK evidence below applies to the preceding sources.
+The next integration check covers an open embedded Sync draft across recreation
+of the real Main Activity. Release and whole-product qualification remain open.
+
+## Earlier qualified builds and native workflows
+
 The latest Android change restores the matching folder draft's body scroll
 after Activity recreation. Restoration waits for ready rows, yields to newer
 touch, keyboard, accessibility or editor input, and clears on dismissal.

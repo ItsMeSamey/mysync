@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.ProviderInfo
 import android.content.res.Configuration
 import android.graphics.Insets
@@ -180,6 +181,59 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         retired.setText("Late write from the dismissed dialog")
         rotate(host)
         assertEquals("New draft", editor(dialog()).text.toString())
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-notnight-mdpi")
+    fun systemThemeRetainsTheOpenNameEditorUntilCancel() {
+        val host = standalone()
+        val activity = host.get()
+        click(activity.window.decorView, "Add folder")
+        val open = dialog()
+        val name = editor(open)
+        assertTrue(name.requestFocus())
+        name.setText("Family archive")
+        name.setSelection(9, 3)
+        await("Initial selection frame") { true }
+        assertEquals("Selection start before any configuration change", 9, name.selectionStart)
+        assertEquals("Selection end before any configuration change", 3, name.selectionEnd)
+
+        val bars = androidx.core.view.WindowCompat.getInsetsController(requireNotNull(open.window), open.decor)
+        fun setNightMode(night: Boolean) {
+            val original = activity.resources.configuration
+            val next = Configuration(original).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    if (night) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            }
+            assertEquals(ActivityInfo.CONFIG_UI_MODE, original.diff(next))
+            host.configurationChange(next, activity.resources.displayMetrics, ActivityInfo.CONFIG_UI_MODE)
+            assertSame(activity, host.get())
+            await("Open dialog did not apply the system theme") { bars.isAppearanceLightStatusBars == !night }
+            assertTrue(open.isShowing)
+            assertSame(open, ShadowDialog.getLatestDialog())
+            assertSame(name, editor(open))
+            assertTrue(name.hasFocus())
+            assertEquals("Family archive", name.text.toString())
+        }
+
+        setNightMode(true)
+        assertEquals(9, name.selectionStart)
+        assertEquals(3, name.selectionEnd)
+        name.setSelection(5)
+        setNightMode(false)
+        assertEquals(5, name.selectionStart)
+        assertEquals(5, name.selectionEnd)
+
+        click(open.decor, "Cancel")
+        await("Cancel did not close the new-folder dialog") { !open.isShowing }
+        host.focusAttachedWindow()
+        click(activity.window.decorView, "Add folder")
+        val reopened = dialog()
+        assertNotSame(open, reopened)
+        val freshName = editor(reopened)
+        assertEquals("", freshName.text.toString())
+        assertEquals(0, freshName.selectionStart)
+        assertEquals(0, freshName.selectionEnd)
+        assertFalse(freshName.hasFocus())
     }
 
     @Test @Config(sdk = [28])

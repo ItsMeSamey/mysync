@@ -13,11 +13,11 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private val appearance by lazy { SyncAppearancePreference(this) }
     private lateinit var screen: NativeSyncScreen
     private lateinit var insets: NativeWindowInsetsBinding
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val appearance = SyncAppearancePreference(this)
         appearance.applyActivityStyle()
         super.onCreate(savedInstanceState)
         val owner = ViewModelProvider(this, SyncForegroundOwner.Factory(applicationContext))[SyncForegroundOwner::class.java]
@@ -34,7 +34,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::screen.isInitialized) screen.refreshAppearance()
+        if (::screen.isInitialized) {
+            appearance.applyActivityStyle()
+            screen.refreshAppearance()
+        }
     }
 
     override fun onResume() {

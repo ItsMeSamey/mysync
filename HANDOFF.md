@@ -4,6 +4,17 @@ This branch preserves standalone and embedded Sync source changes and small
 regression tests. The checkpoint supports review and continuation.
 Release and production qualification remain open.
 
+The Android theme follow-up keeps the open folder editor in place when the
+system switches between Light and Dark. It preserves the draft, focus, caret
+and selection, then cancels back to a fresh empty draft. Main's shared Kotlin-UI
+module records a local adaptation that preserves live selection endpoints while
+native handles are recolored, including later animation frames. Upstream
+component notices remain intact. The affected Sync suite passed 28/28 cases,
+including Android 9 and Android 15 theme checks, with actual exit 0 and unchanged
+sources. Main's affected suite passed 29/29 on the same application sources.
+Fresh Debug/Release APK builds and physical-device checks for this follow-up
+are pending; the final-2 package and phone results below apply to earlier code.
+
 Clone Main from `android-kotlin-ui-20261127-main` in
 [SmallThingz/centeral](https://github.com/SmallThingz/centeral). Read Main's
 `HANDOFF.md` for setup and `handoff-sources.json` for the exact Sync and SSH

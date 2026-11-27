@@ -73,14 +73,14 @@ private fun NativeSyncScreen.addDialog(add: SyncDialogRoute.Add) {
     fun groupsReady() = draft.groups.isEmpty() || snapshot.sharingProjectionAvailable
     val invalidName = syncSpaceNameError(draft.name.trim())
     if (snapshot.accountId != null && !same) draft.editingAccount = null
-    modal("add:${add.account}", "New sync space", cancel = ::dismissFolderDraft, content = {
+    modal("add:${add.account}", "New sync space", folderRoute = add, cancel = ::dismissFolderDraft, content = {
         if (failedLaunch) {
             action("retry-picker", "Retry folder chooser", !busy) { owner.retryPickerLaunch() }
             action("cancel-picker", "Cancel folder selection", !refreshing, click = ::cancelPicker)
         }
         if (!same) label("changed", "The current account changed or is unavailable. Close this dialog and retry discovery before choosing a folder.", error = true)
         screen.error?.let { label("error", it, error = true) }
-        val nameField = retain("name-field") { SyncNameField(theme, draft, screen::invalidate) }
+        val nameField = retain("name-field") { SyncNameField(theme, draft, screen::folderNameInput, screen::invalidate) }
         field = nameField
         nameField.bind(allowed, invalidName)
         label("account", "Account ID: ${add.account}", selectable = true)
@@ -129,7 +129,7 @@ private fun NativeSyncScreen.setupDialog(route: SyncDialogRoute.Setup, item: Ava
     val name = item.name.ifBlank { "Unnamed folder" }
     val confirmed = confirmedAvailableFolderWriteAccess(item, snapshot.accountId, controlsReady && snapshot.availableAccessCurrent)
     val allowed = canChoose && confirmed != null
-    modal("setup:${item.accountId}:${item.id}", "Set up folder · $name", cancel = ::dismissFolderDraft, content = {
+    modal("setup:${item.accountId}:${item.id}", "Set up folder · $name", folderRoute = route, cancel = ::dismissFolderDraft, content = {
         if (failedLaunch) action("retry-picker", "Retry folder chooser", !busy) { owner.retryPickerLaunch() }
         if (pickerPending) action("cancel-picker", "Cancel folder selection", !refreshing, click = ::cancelPicker)
         screen.error?.let { label("error", it, error = true) }

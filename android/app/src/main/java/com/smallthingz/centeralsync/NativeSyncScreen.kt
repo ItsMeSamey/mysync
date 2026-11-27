@@ -44,6 +44,9 @@ internal class NativeSyncScreen(
     var generation = 0L
         private set
     val draft = SyncDrafts(saved)
+    private var pendingFolderScroll = draft.route?.let { route ->
+        saved?.getInt("folder-body-y")?.takeIf { it > 0 }?.let { route to it }
+    }
     private val prefs = activity.getSharedPreferences("sync", Context.MODE_PRIVATE)
     val repository = SyncRepository(activity.applicationContext)
     private val picker = PendingFolderPicker(prefs)
@@ -277,6 +280,9 @@ internal class NativeSyncScreen(
                 putString("new_space_name_editing_account", name.getString("editing"))
             }
             putString("launched-preparation", launchedPreparation)
+            val folderOffset = dialog?.takeIf { it.folderRoute != null && it.folderRoute == draft.route }?.bodyY
+                ?: pendingFolderScroll?.takeIf { it.first == draft.route }?.second
+            if (folderOffset != null && folderOffset > 0) putInt("folder-body-y", folderOffset)
             putInt("scroll", restoreScroll ?: scroll.scrollY)
             putBundle("workspace", pendingWorkspace ?: lastIdentity?.let { identity ->
                 Bundle().apply {
@@ -483,15 +489,26 @@ internal class NativeSyncScreen(
     }
 
     fun modal(key: String, title: String, guarded: Boolean = false, dismissible: Boolean = true,
-              cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
-        if (dialog?.key != key) {
+              folderRoute: SyncDialogRoute? = null, cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
+        if (dialog?.key != key || dialog?.folderRoute != folderRoute) {
             retireDialog()
-            dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel)
+            val offset = pendingFolderScroll?.takeIf { it.first == folderRoute }?.second
+            dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel, folderRoute, offset)
+            if (folderRoute != null) pendingFolderScroll = null
         }
-        dialog!!.bind(title, cancel, dismissible, content, actions)
+        val bodyReady = folderRoute !is SyncDialogRoute.Add || snapshot.accountId == folderRoute.account
+        dialog!!.bind(title, cancel, dismissible, bodyReady, content, actions)
+    }
+
+    fun folderNameInput() {
+        dialog?.cancelScrollRestore()
+        draft.editingAccount = null
     }
 
     fun retireDialog() {
+        dialog?.let { current ->
+            current.folderRoute?.takeIf { it == draft.route }?.let { pendingFolderScroll = it to current.bodyY }
+        }
         field?.captureSelection()
         field = null
         dialog?.close()
@@ -500,6 +517,7 @@ internal class NativeSyncScreen(
 
     fun closeRoute() {
         retireDialog()
+        pendingFolderScroll = null
         draft.route = null
         draft.editingAccount = null
         pausedName = null

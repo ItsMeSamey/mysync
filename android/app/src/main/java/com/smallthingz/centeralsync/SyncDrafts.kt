@@ -91,7 +91,7 @@ internal class SyncDrafts(saved: Bundle?) {
     }
 }
 
-internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, changed: () -> Unit) :
+internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, onInput: () -> Unit, changed: () -> Unit) :
     FrameLayout(theme.context), AutoCloseable {
     private val recipe = theme.appearance.joinedFields
     private val field = recipe.createField(context, theme.colors, "Name (optional)")
@@ -109,9 +109,16 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
         editor.imeOptions = EditorInfo.IME_ACTION_DONE
         editor.setText(draft.name)
         editor.setSelection(draft.start, draft.end)
+        editor.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                val accepted = super.performAccessibilityAction(host, action, args)
+                if (accepted && nameWatcher != null) onInput()
+                return accepted
+            }
+        }
         nameWatcher = editor.doAfterTextChanged { value ->
             draft.name = value.toString()
-            draft.editingAccount = null
+            onInput()
             changed()
         }
     }

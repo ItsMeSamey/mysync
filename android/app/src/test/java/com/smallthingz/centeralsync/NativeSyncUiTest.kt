@@ -306,6 +306,124 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
     @Test @Config(qualifiers = "w900dp-h412dp-land-mdpi")
     fun readOnlyLandscapeLargeText() = landscapeSetup(2f)
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
+    fun newFolderDraftRestoresBodyScrollOnlyUntilDismissed() {
+        val lastGroup = "Group ID: group-19"
+        val host = standalone { provider ->
+            val members = JSONArray().put(JSONObject().put("public_key", TEST_SYNC_ACCOUNT).put("role", "admin"))
+            provider.groups = JSONArray().apply {
+                repeat(20) { index ->
+                    put(JSONObject().put("id", "group-$index").put("name", "Folder group $index").put("members", members))
+                }
+            }
+        }
+        fun openDraft(): Dialog {
+            click(host.get().window.decorView, "Add folder")
+            return dialog()
+        }
+        fun viewport(panel: Dialog): android.widget.ScrollView {
+            await("The populated folder draft must lay out its group rows") {
+                text(panel.decor, lastGroup)?.let { it.isLaidOut && !it.isLayoutRequested } == true
+            }
+            val row = requireNotNull(text(panel.decor, lastGroup))
+            return generateSequence(row.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        }
+
+        val first = openDraft()
+        first.awaitSettledPanel()
+        val body = viewport(first)
+        await("Draft body must overflow") { body.canScrollVertically(1) }
+        body.scrollTo(0, Int.MAX_VALUE / 2)
+        val offset = body.scrollY
+        assertTrue(offset > 0)
+
+        // Exercise real Activity replacement without changing the viewport geometry.
+        // ActivityController.recreate() focuses before this dialog host attaches.
+        val previousActivity = host.get()
+        host.configurationChange(Configuration(previousActivity.resources.configuration).apply {
+            keyboardHidden = if (keyboardHidden == Configuration.KEYBOARDHIDDEN_YES)
+                Configuration.KEYBOARDHIDDEN_NO else Configuration.KEYBOARDHIDDEN_YES
+        }).visible()
+        assertNotSame(previousActivity, host.get())
+        val restored = dialog()
+        assertFalse(first.isShowing)
+        restored.awaitSettledPanel()
+        val restoredBody = viewport(restored)
+        await("Recreated draft lost body offset $offset") { restoredBody.scrollY == offset }
+        click(restored.decor, "Cancel")
+        await("Draft did not close") { !restored.isShowing }
+        host.focusAttachedWindow()
+        val fresh = openDraft()
+        fresh.awaitSettledPanel()
+        assertEquals(0, viewport(fresh).scrollY)
+    }
+
+    private fun withPendingFolderScroll(check: (SyncNativeDialog, android.widget.ScrollView) -> Unit) {
+        val activity = standalone().get()
+        val panel = SyncNativeDialog("add:test", activity.window.decorView, false,
+            com.smallthingz.centeralsync.ui.theme.SyncTheme(activity), {}, {}, SyncDialogRoute.Add("test"), 37)
+        try {
+            panel.bindTestRows(ready = false, count = 60)
+            dialog().awaitSettledPanel()
+            val viewport = panel.body.parent as android.widget.ScrollView
+            await("Initial placeholder rows must overflow") { viewport.canScrollVertically(1) }
+            assertEquals(37, panel.bodyY)
+            assertEquals(0, viewport.scrollY)
+            check(panel, viewport)
+        } finally {
+            panel.close()
+        }
+    }
+
+    private fun SyncNativeDialog.bindTestRows(ready: Boolean, count: Int) {
+        bind("Folder draft", {}, true, ready, {
+            repeat(count) { label("row-$it", "Folder option $it") }
+        }, {})
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun acceptedViewportAccessibilityScrollSupersedesScheduledDraftRestore() = withPendingFolderScroll { panel, viewport ->
+        panel.bindTestRows(ready = true, count = 60)
+        // No traversal between the eligible bind and the user's platform accessibility action.
+        assertTrue(viewport.performAccessibilityAction(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+        assertEquals("Save must immediately follow the live viewport", viewport.scrollY, panel.bodyY)
+        var previous = -1
+        var stableFrames = 0
+        await("Accepted platform scroll must settle beyond the saved offset") {
+            // Robolectric's frame queue does not drive ScrollView's draw-time animation.
+            viewport.computeScroll()
+            val current = viewport.scrollY
+            stableFrames = if (current > 37 && current == previous) stableFrames + 1 else 0
+            previous = current
+            stableFrames >= 4
+        }
+        val userY = viewport.scrollY
+        assertTrue(userY > 37)
+        panel.bindTestRows(ready = true, count = 61)
+        await("Later ready rows must finish layout") { !panel.body.isLayoutRequested && !viewport.isLayoutRequested }
+        assertEquals(userY, viewport.scrollY)
+        assertEquals(userY, panel.bodyY)
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun shorterUnreadyRowsCannotConsumeScheduledDraftRestore() = withPendingFolderScroll { panel, viewport ->
+        panel.bindTestRows(ready = true, count = 60)
+        panel.bindTestRows(ready = false, count = 1)
+        await("Short unready body must finish layout") {
+            !panel.body.isLayoutRequested && !viewport.isLayoutRequested && !viewport.canScrollVertically(1)
+        }
+        assertEquals(0, viewport.scrollY)
+        assertEquals("Save must retain the unapplied offset", 37, panel.bodyY)
+        panel.bindTestRows(ready = true, count = 60)
+        await("Returning ready rows must consume the offset") { viewport.scrollY == 37 }
+        viewport.scrollTo(0, 90)
+        panel.bindTestRows(ready = true, count = 61)
+        await("Rebound rows must finish layout") { !panel.body.isLayoutRequested && !viewport.isLayoutRequested }
+        assertEquals("Restore must only run once", 90, viewport.scrollY)
+        assertEquals(90, panel.bodyY)
+    }
+
     private fun landscapeSetup(font: Float) {
         RuntimeEnvironment.setFontScale(font)
         val name = "Centeral-QA-Pair-${"1".repeat(32)}"

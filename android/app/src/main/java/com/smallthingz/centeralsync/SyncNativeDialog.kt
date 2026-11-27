@@ -28,7 +28,17 @@ import smallthingz.ui.components.NativeTextStyle
 internal class SyncNativeDialog(
     val key: String, private val anchor: View, private val guarded: Boolean, private val hostTheme: SyncTheme,
     private val onInput: () -> Unit, dismiss: () -> Unit,
+    val folderRoute: SyncDialogRoute? = null, private var pendingBodyY: Int? = null,
 ) : AutoCloseable {
+    private companion object {
+        val scrollAccessibilityActions = setOf(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+            android.R.id.accessibilityActionScrollUp,
+            android.R.id.accessibilityActionScrollDown,
+        )
+    }
+
     private lateinit var surface: NativeFloatingPanelSurface
     private lateinit var header: NativeText
     lateinit var body: SyncRows
@@ -36,6 +46,21 @@ internal class SyncNativeDialog(
     lateinit var footer: SyncRows
         private set
     private var onDismiss = dismiss
+    private val viewport get() = body.parent as android.widget.ScrollView
+    val bodyY get() = pendingBodyY ?: viewport.scrollY
+    private var latestBodyReady = false
+    private var restoreListener: View.OnLayoutChangeListener? = null
+
+    fun cancelScrollRestore() {
+        restoreListener?.let(viewport::removeOnLayoutChangeListener)
+        restoreListener = null
+        pendingBodyY = null
+    }
+
+    private fun recordInput() {
+        cancelScrollRestore()
+        onInput()
+    }
 
     private fun panel(context: Context): NativeFloatingPanelSurface {
         val theme = SyncTheme(context).apply { updateDark(hostTheme.dark) }
@@ -49,24 +74,33 @@ internal class SyncNativeDialog(
         androidx.core.view.ViewCompat.setAccessibilityHeading(header, true)
         val layout = NativeBoundedDialogContentLayout(context, body, footer, 16, { anchor.rootView.height }, header)
         // Keyboard users can leave the editor for the scrolling body without refocusing Name.
-        (body.parent as android.widget.ScrollView).apply {
+        viewport.apply {
             isFocusableInTouchMode = true
             descendantFocusability = android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            if (pendingBodyY != null) {
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                        val accepted = super.performAccessibilityAction(host, action, args)
+                        if (accepted && action in scrollAccessibilityActions) recordInput()
+                        return accepted
+                    }
+                }
+            }
         }
         return object : NativeFloatingPanelSurface(context, theme.density.density,
             theme.appearance.floatingWindowRecipe, theme.colors), NativeSurfaceInputAdmission {
             init { setPanelViewport(layout) }
             override fun admitsSurfaceInput(descendant: View) = isShown && isAttachedToWindow && hasWindowFocus()
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) onInput()
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) recordInput()
                 return super.dispatchTouchEvent(event)
             }
             override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_SCROLL) onInput()
+                if (event.actionMasked == MotionEvent.ACTION_SCROLL) recordInput()
                 return super.dispatchGenericMotionEvent(event)
             }
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) onInput()
+                if (event.action == KeyEvent.ACTION_DOWN) recordInput()
                 return super.dispatchKeyEvent(event)
             }
         }.apply {
@@ -102,7 +136,8 @@ internal class SyncNativeDialog(
     }
 
     fun bind(title: String, cancel: () -> Unit, dismissible: Boolean,
-             content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
+             bodyReadyForScroll: Boolean, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
+        latestBodyReady = bodyReadyForScroll
         onDismiss = cancel
         val theme = body.theme
         if (theme.dark != hostTheme.dark) {
@@ -124,6 +159,18 @@ internal class SyncNativeDialog(
         dialog.setCanceledOnTouchOutside(dismissible)
         body.update(content)
         footer.update(actions)
+        val offset = pendingBodyY
+        if (offset != null && restoreListener == null && bodyReadyForScroll) {
+            val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (latestBodyReady && viewport.height > 0 && body.height > 0) {
+                    viewport.scrollTo(0, offset)
+                    cancelScrollRestore()
+                }
+            }
+            restoreListener = listener
+            viewport.addOnLayoutChangeListener(listener)
+            viewport.requestLayout()
+        }
         if (!dialog.isShowing) dialog.show()
         dialog.window?.let { window ->
             val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
@@ -133,6 +180,7 @@ internal class SyncNativeDialog(
     }
 
     override fun close() {
+        cancelScrollRestore()
         dialog.dismiss()
         body.close()
         footer.close()

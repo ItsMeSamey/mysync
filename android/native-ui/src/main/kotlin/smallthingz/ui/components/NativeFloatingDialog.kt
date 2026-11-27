@@ -240,6 +240,13 @@ class NativeFloatingDialog(
         inheritSecurePolicy()
     }
 
+    /**
+     * True after an accepted dismissal, including before its owner callback is delivered.
+     * A predictive gesture in progress or returning after cancellation is not a dismissal.
+     * Owners may use this when saving route state without interrupting the exit animation.
+     */
+    val isDismissalRequested: Boolean get() = visibilityMotion.exiting || predictiveMotion.isCommitted
+
     /** Close button, outside click and Escape own the source AnimatedVisibility exit. */
     fun requestDismiss() {
         if (disposed || visibilityMotion.exiting) return

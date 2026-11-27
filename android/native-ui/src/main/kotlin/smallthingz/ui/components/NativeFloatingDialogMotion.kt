@@ -143,6 +143,8 @@ class NativeFloatingPredictiveMotion(private val animateCancellation: Boolean = 
     var commitCompleted = false
         private set
     val hasContinuation get() = continuation != null
+    /** An accepted commit, whether its continuation is pending or already completed. */
+    val isCommitted: Boolean get() = commitCompleted || (continuation != null && committedContinuation)
 
     fun started(rawProgress: Float = 0f) {
         val returning = animateCancellation && continuation != null && !committedContinuation

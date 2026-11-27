@@ -4868,7 +4868,8 @@
   "local_adaptations": [
     "build.gradle: use the host settings repositories, align compileSdk to host Android 37.2, and stage original upstream notice/provenance assets.",
     "NativeFloatingDialog uses the library cutout-mode resource for SHORT_EDGES on API 28\u201329 and ALWAYS on API 30 and higher.",
-    "NativeTextField preserves live selection endpoints while recoloring native handles, including animated palette changes, without replacing the editor or Editable."
+    "NativeTextField preserves live selection endpoints while recoloring native handles, including animated palette changes, without replacing the editor or Editable.",
+    "NativeFloatingDialog exposes read-only accepted-dismissal state derived from visibility exit and NativeFloatingPredictiveMotion commit state, allowing route owners to omit closing dialogs from saved UI state without changing animations or callbacks. In-progress and canceled predictive gestures remain distinct from committed dismissal."
   ],
   "excluded_paths": [
     "docs/qa/** (upstream generated experiment logs and results; not library source)"
@@ -4881,13 +4882,18 @@
     },
     {
       "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialog.kt",
-      "bytes": 21719,
-      "sha256": "bea9af0e160efd8b6ebccfe15a223d00c9db8d79cdd4513b4cbd8700d766904e"
+      "bytes": 22114,
+      "sha256": "6e6bcbb0d8fc4d7e240d09e88e5cd23ab221c14f7aead5a83b4281dc2dcf29ca"
     },
     {
       "path": "src/main/kotlin/smallthingz/ui/components/NativeControls.kt",
       "bytes": 28707,
       "sha256": "1f4068d750b51d73943fc1485d77eba6c8b53223ee325333e1b75fa261101a7b"
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialogMotion.kt",
+      "bytes": 10447,
+      "sha256": "7df658d4981679f5944787941dd8edfca30afbd9eef538ab3419fd5306956e6c"
     }
   ]
 }

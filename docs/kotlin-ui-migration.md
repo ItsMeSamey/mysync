@@ -4,8 +4,14 @@ The current round-7/8 source follow-up fixes Settings editor clipping after
 font reflow and deferred Sync Setup focus restoration. Main passed three
 selected Robolectric SDK 35 checks and two SDK 28 checks; Sync passed six on
 each SDK. The unchanged regressions failed at their target assertions before
-the fixes. Fresh APKs and physical checks for these changes are pending.
-Main-hosted Sync draft recreation is the next integration check. See the
+the fixes. Fresh Debug/Release APKs passed for both apps, and their exact signed
+phone-test Releases installed in place with the package set, QA apps and caller
+preserved. Sync's fresh draft-entry/cancellation flow has bounded physical
+evidence; Main's UI check remains pending. Round 9's real Main-hosted Sync
+draft-recreation test passed unchanged on SDK 28 and 35, preserving route,
+draft, selection and editing focus, then proving Cancel resets the draft.
+It uses a keyboard-hidden configuration change at fixed geometry, not rotation.
+See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact evidence and remaining work.
 

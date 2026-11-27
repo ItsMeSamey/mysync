@@ -251,6 +251,206 @@ class DashboardRowIdentityTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
+        shadows = [NoNativeLibrary::class, MainSyncDraftRootInsetsShadow::class])
+    fun mainHostedSyncDraftSurvivesActivityRecreationAndCancelResetsIt() {
+        check(NoNativeLibrary.syncUiCatalogCalls.isEmpty())
+        check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(false, true))
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val notificationPermission = android.Manifest.permission.POST_NOTIFICATIONS
+        val notificationWasGranted = application.checkSelfPermission(notificationPermission) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val grantNotificationForFixture = android.os.Build.VERSION.SDK_INT >= 33 && !notificationWasGranted
+        try {
+            // Keep the ordinary startup notification prompt outside this folder-draft lifecycle check.
+            // Establish the platform permission before either Activity is created; do not drain result intents.
+            if (grantNotificationForFixture) shadowOf(application).grantPermissions(notificationPermission)
+            withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+                val account = requireNotNull(owner.snapshot().identity).publicId
+                val generation = owner.snapshot().accountGeneration
+                fun stableAccount() {
+                    assertEquals(account, owner.snapshot().identity?.publicId)
+                    assertEquals(generation, owner.snapshot().accountGeneration)
+                }
+                fun filesRouteSelected(): Boolean {
+                    val all = activityNodes(controller)
+                    return listOf("Files", "Folder sync").all { label ->
+                        all.count { hasText(it, label) && it.isSelected } == 1
+                    }
+                }
+                fun draft() = removeDialog("New sync space")
+                fun name() = draft()?.second?.filterIsInstance<EditText>()?.singleOrNull()
+                fun mode(label: String) = draft()?.second?.filterIsInstance<NativeChip>()
+                    ?.singleOrNull { it.text.toString() == label }
+                fun settledDraft(): Dialog {
+                    awaitFrame(controller, "Main-hosted Sync draft attaches with ready controls") {
+                        val current = draft() ?: return@awaitFrame false
+                        val decor = current.first.window?.decorView ?: return@awaitFrame false
+                        val field = name() ?: return@awaitFrame false
+                        val surface = current.second.filterIsInstance<smallthingz.ui.components.NativeFloatingPanelSurface>()
+                            .singleOrNull() ?: return@awaitFrame false
+                        val visible = android.graphics.Rect()
+                        decor.isAttachedToWindow && decor.windowToken != null && field.isEnabled &&
+                            field.isLaidOut && field.width > 0 && field.height > 0 &&
+                            surface.isLaidOut && !surface.isLayoutRequested && surface.alpha == 1f &&
+                            surface.translationX == 0f && surface.translationY == 0f &&
+                            surface.getGlobalVisibleRect(visible) &&
+                            visible.width() == surface.width && visible.height() == surface.height &&
+                            button(current.second, "Cancel")?.isEnabled == true && mode("Send only")?.isEnabled == true
+                    }
+                    return requireNotNull(draft()).first
+                }
+                fun assertEmptyWorkspace() {
+                    val all = activityNodes(controller)
+                    assertTrue("Main must retain Files / Folder sync", filesRouteSelected())
+                    assertTrue("The original empty Sync workspace must remain", all.any { hasText(it, "Choose what stays together") })
+                    assertFalse("No saved folder row may appear", all.any { (it.tag as? String)?.startsWith("card:attached:") == true })
+                }
+                fun assertNoChooser(activity: MainActivity) {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        assertEquals("Both Activity owners use the granted startup-notification fixture",
+                            android.content.pm.PackageManager.PERMISSION_GRANTED,
+                            activity.checkSelfPermission(notificationPermission))
+                    }
+                    assertNull("Draft editing must not launch a chooser or other result Activity",
+                        shadowOf(activity).nextStartedActivityForResult)
+                }
+                fun admitDraftWindow(dialog: Dialog) {
+                    val decor = requireNotNull(dialog.window).decorView
+                    assertTrue(decor.isAttachedToWindow)
+                    controller.windowFocusChanged(false)
+                    val root = requireNotNull(decor.parent)
+                    check(root.javaClass.name == "android.view.ViewRootImpl")
+                    Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+                    awaitFrame(controller, "Sync dialog window owns input") { decor.hasWindowFocus() }
+                }
+
+                openPrimary(controller, "Files")
+                try {
+                    awaitFrame(controller, "Main Files admits the stable empty Sync catalog") {
+                        filesRouteSelected() && button(activityNodes(controller), "Add folder")?.isEnabled == true &&
+                            activityNodes(controller).any { hasText(it, "Choose what stays together") }
+                    }
+                } catch (failure: Throwable) {
+                    val all = activityNodes(controller)
+                    println("sync-catalog-readiness[route=${filesRouteSelected()}," +
+                        "addEnabled=${button(all, "Add folder")?.isEnabled}," +
+                        "empty=${all.any { hasText(it, "Choose what stays together") }}," +
+                        "catalogCalls=${NoNativeLibrary.syncUiCatalogCalls}," +
+                        "nodes=${all.filter { viewLabels(it).isNotEmpty() }.map {
+                            "${it.javaClass.simpleName}:${viewLabels(it)}:selected=${it.isSelected}:enabled=${it.isEnabled}:tab=${it.isTab}"
+                        }}]")
+                    throw failure
+                }
+                assertTrue("The real embedded host must read the fixture catalog",
+                    NoNativeLibrary.syncUiCatalogCalls.contains("list_resources"))
+                stableAccount()
+                assertEmptyWorkspace()
+                val originalActivity = controller.get()
+                assertNoChooser(originalActivity)
+                click(requireNotNull(button(activityNodes(controller), "Add folder")))
+                val originalDialog = settledDraft()
+                assertEquals(listOf(originalDialog), ShadowDialog.getShownDialogs().filter { it.isShowing })
+                val originalDecor = requireNotNull(originalDialog.window).decorView
+                // Model only window admission, as in the existing real-dashboard dialog tests.
+                admitDraftWindow(originalDialog)
+                click(requireNotNull(mode("Send only")))
+                awaitFrame(controller, "original Sync draft records its chosen mode") { mode("Send only")?.isChecked == true }
+                val originalName = requireNotNull(name())
+                focus(controller, originalName)
+                val originalInput = requireNotNull(originalName.onCreateInputConnection(EditorInfo()))
+                assertTrue(originalInput.commitText("Family archive", 1))
+                originalName.setSelection(7, 14)
+                awaitFrame(controller, "original draft owns editing focus and the selected word") {
+                    originalName.hasWindowFocus() && originalDecor.findFocus() === originalName &&
+                        originalName.text.toString() == "Family archive" &&
+                        originalName.selectionStart == 7 && originalName.selectionEnd == 14 &&
+                        mode("Send only")?.isChecked == true
+                }
+                stableAccount()
+                assertNoChooser(originalActivity)
+
+                // Existing helper performs real save/destroy/create/restore on an unhandled
+                // configuration change, and grants the replacement dialog window focus only.
+                val modeledRoot = MainSyncDraftRootInsetsShadow.showIme(originalDecor)
+                try {
+                    assertSame("Original editor must still own focus before saving", originalName, originalDecor.findFocus())
+                    assertTrue("Original editing ownership requires visible public root IME insets",
+                        ViewCompat.getRootWindowInsets(originalName)?.isVisible(
+                            androidx.core.view.WindowInsetsCompat.Type.ime()) == true)
+                    recreateDashboard(controller, expectedSheet = "New sync space")
+                } finally {
+                    MainSyncDraftRootInsetsShadow.remove(modeledRoot)
+                }
+                val replacementActivity = controller.get()
+                val replacementDialog = settledDraft()
+                val replacementName = requireNotNull(name())
+                assertNotSame(originalActivity, replacementActivity)
+                assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, originalActivity.lifecycle.currentState)
+                assertNotSame(originalDialog, replacementDialog)
+                assertFalse(originalDialog.isShowing)
+                assertFalse(originalName.isAttachedToWindow)
+                assertNotSame(originalName, replacementName)
+                assertEquals("Exactly one restored dialog may remain",
+                    listOf(replacementDialog), ShadowDialog.getShownDialogs().filter { it.isShowing })
+                stableAccount()
+                assertEmptyWorkspace()
+                assertNoChooser(replacementActivity)
+                assertEquals("Main-hosted recreation must preserve the draft name", "Family archive", replacementName.text.toString())
+                assertTrue("Main-hosted recreation must preserve the draft mode", requireNotNull(mode("Send only")).isChecked)
+                assertEquals("Main-hosted recreation must preserve selection start", 7,
+                    minOf(replacementName.selectionStart, replacementName.selectionEnd))
+                assertEquals("Main-hosted recreation must preserve selection end", 14,
+                    maxOf(replacementName.selectionStart, replacementName.selectionEnd))
+                assertTrue("Replacement dialog must own window input", replacementName.hasWindowFocus())
+                assertSame("Main-hosted recreation must preserve editing focus", replacementName,
+                    requireNotNull(replacementDialog.window).decorView.findFocus())
+                assertFalse(replacementName.isInTouchMode)
+
+                // No focus request, tap, setText or setSelection after recreation.
+                val replacementInput = requireNotNull(replacementName.onCreateInputConnection(EditorInfo()))
+                assertTrue(replacementInput.commitText("notes", 1))
+                awaitFrame(controller, "replacement input replaces the restored selected word") {
+                    replacementName.text.toString() == "Family notes"
+                }
+                assertSame(replacementDialog, requireNotNull(draft()).first)
+                assertTrue(replacementName.hasFocus())
+                assertEquals(12, replacementName.selectionStart)
+                assertEquals(12, replacementName.selectionEnd)
+
+                click(requireNotNull(button(requireNotNull(draft()).second, "Cancel")))
+                awaitFrame(controller, "Cancel closes the restored Sync draft") { !replacementDialog.isShowing }
+                controller.windowFocusChanged(true)
+                awaitFrame(controller, "Main Files returns to the empty workspace") {
+                    filesRouteSelected() && button(activityNodes(controller), "Add folder")?.isEnabled == true
+                }
+                assertEmptyWorkspace()
+                click(requireNotNull(button(activityNodes(controller), "Add folder")))
+                val reopened = settledDraft()
+                admitDraftWindow(reopened)
+                assertNotSame(originalDialog, reopened)
+                assertNotSame(replacementDialog, reopened)
+                assertEquals(listOf(reopened), ShadowDialog.getShownDialogs().filter { it.isShowing })
+                assertEquals("Cancel must reset the name before reopening", "", requireNotNull(name()).text.toString())
+                assertTrue("Cancel must restore the default mode", requireNotNull(mode("Send and receive")).isChecked)
+                assertFalse(requireNotNull(mode("Send only")).isChecked)
+                stableAccount()
+                assertNoChooser(replacementActivity)
+                click(requireNotNull(button(requireNotNull(draft()).second, "Cancel")))
+                awaitFrame(controller, "The fresh draft also closes without saving") { !reopened.isShowing }
+                controller.windowFocusChanged(true)
+                assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+                assertEmptyWorkspace()
+                assertNoChooser(replacementActivity)
+            }
+        } finally {
+            if (grantNotificationForFixture) shadowOf(application).denyPermissions(notificationPermission)
+            check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(true, false))
+            NoNativeLibrary.syncUiCatalogCalls.clear()
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w960dp-h480dp-land-mdpi")
     fun filesToolbarKeepsActualTabsAndFocusAcrossEmbeddedModeChanges() {
         withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
@@ -3190,6 +3390,49 @@ class DashboardRowIdentityTest {
             })
         }.toString()
 
+    /** Model only the original dialog's root IME state; replacement focus is production-owned. */
+    @Implements(className = "android.view.ViewRootImpl", isInAndroidSdk = false)
+    class MainSyncDraftRootInsetsShadow : org.robolectric.shadows.ShadowViewRootImpl() {
+        @org.robolectric.annotation.RealObject
+        private lateinit var ownedRoot: Any
+
+        companion object {
+            private val modeled = java.util.IdentityHashMap<Any, WindowInsets>()
+
+            @Suppress("DEPRECATION")
+            fun showIme(decor: View): Any {
+                check(decor.isAttachedToWindow)
+                val root = requireNotNull(decor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                val original = requireNotNull(decor.rootWindowInsets)
+                val bottom = maxOf(original.systemWindowInsetBottom, original.stableInsetBottom) + 160
+                val insets = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    WindowInsets.Builder(original)
+                        .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, bottom))
+                        .setVisible(WindowInsets.Type.ime(), true).build()
+                } else {
+                    // API28 compat derives IME visibility from a system bottom inset larger
+                    // than the unchanged stable bottom; no API29 Builder is called here.
+                    original.replaceSystemWindowInsets(original.systemWindowInsetLeft,
+                        original.systemWindowInsetTop, original.systemWindowInsetRight, bottom)
+                }
+                synchronized(modeled) {
+                    check(!modeled.containsKey(root)) { "Original dialog IME fixture is already installed" }
+                    modeled[root] = insets
+                }
+                return root
+            }
+
+            fun remove(root: Any) = synchronized(modeled) { checkNotNull(modeled.remove(root)); Unit }
+        }
+
+        @Implementation(minSdk = 28)
+        protected fun getWindowInsets(forceConstruct: Boolean): WindowInsets? =
+            synchronized(modeled) { modeled[ownedRoot] }
+                ?: Shadow.directlyOn<WindowInsets?>(ownedRoot, "android.view.ViewRootImpl", "getWindowInsets",
+                    ReflectionHelpers.ClassParameter.from(java.lang.Boolean.TYPE, forceConstruct))
+    }
+
     @Implements(value = RustBridge::class, isInAndroidSdk = false)
     class NoNativeLibrary {
         @Implementation
@@ -3203,6 +3446,10 @@ class DashboardRowIdentityTest {
 
         @Implementation
         fun nativeRequestForAccount(appId: String, requestJson: String, expectedAccount: String): String? {
+            syncUiCatalogResponse(appId, requestJson)?.let {
+                check(expectedAccount == "f".repeat(64)) { "UI fixture account changed" }
+                return it
+            }
             renameRejection.get()?.takeIf { JSONObject(requestJson).optString("operation") == "rename_device" }?.let {
                 check(appId == "com.smallthingz.centeral.android" && expectedAccount == "f".repeat(64))
                 requests.add(requestJson)
@@ -3225,8 +3472,24 @@ class DashboardRowIdentityTest {
         }
 
         @Implementation
+        fun nativeSyncRequestForOwner(requestJson: String, expectedAccount: String,
+            expectedProviderGeneration: String): String? {
+            val response = syncUiCatalogResponse(BuildConfig.BUILTIN_SYNC_APP_ID, requestJson) ?: return null
+            check(expectedAccount == "f".repeat(64) && expectedProviderGeneration == renderProviderGeneration) {
+                "UI fixture catalog owner changed"
+            }
+            return response
+        }
+
+        @Implementation
         fun nativeRequestForOwner(appId: String, requestJson: String, expectedAccount: String,
             expectedProviderGeneration: String): String? {
+            syncUiCatalogResponse(appId, requestJson)?.let {
+                check(expectedAccount == "f".repeat(64) && expectedProviderGeneration == renderProviderGeneration) {
+                    "UI fixture catalog owner changed"
+                }
+                return it
+            }
             val response = renderConnectionMetrics.get() ?: return null
             check(appId == "com.smallthingz.centeral.android")
             check(JSONObject(requestJson).getString("operation") == "get_connection_metrics")
@@ -3236,6 +3499,7 @@ class DashboardRowIdentityTest {
 
         @Implementation
         fun nativeRequest(appId: String, requestJson: String): String {
+            syncUiCatalogResponse(appId, requestJson)?.let { return it }
             val request = JSONObject(requestJson)
             when (request.getString("operation")) {
                 "respond_to_connection" -> Unit
@@ -3250,6 +3514,23 @@ class DashboardRowIdentityTest {
 
         companion object {
             const val renderProviderGeneration = "layout-fixture-provider"
+            // Opt-in catalog for the real Main-hosted Sync draft test; all existing
+            // dashboard fixtures retain their previous synthetic responses when disabled.
+            val syncUiCatalogEnabled = java.util.concurrent.atomic.AtomicBoolean()
+            val syncUiCatalogCalls = ConcurrentLinkedQueue<String>()
+            private fun syncUiCatalogResponse(appId: String, requestJson: String): String? {
+                if (!syncUiCatalogEnabled.get() || appId != BuildConfig.BUILTIN_SYNC_APP_ID) return null
+                val operation = JSONObject(requestJson).getString("operation")
+                syncUiCatalogCalls.add(operation)
+                val data: Any = when (operation) {
+                    "get_identity" -> JSONObject().put("public_key", "f".repeat(64))
+                    "register_app" -> JSONObject.NULL
+                    "list_groups", "list_resources", "log_read" -> JSONArray()
+                    else -> error("Unexpected request in UI-only Sync catalog fixture: $operation")
+                }
+                return JSONObject().put("result", if (operation == "get_identity") "identity" else "ok")
+                    .put("data", data).put("provider_generation", renderProviderGeneration).toString()
+            }
             val renderConnectionMetrics = AtomicReference<String?>()
             val renameRejection = AtomicReference<String?>()
             val syncIdentityFailure = AtomicReference<RuntimeException?>()

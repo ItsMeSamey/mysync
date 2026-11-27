@@ -21,12 +21,40 @@ The final six selected Sync cases passed on each SDK, including normal return
 and observer semantics, with actual exit 0 and unchanged sources. Failed
 test-host setup attempts remain separate from the valid defect reproductions.
 
-Receipts are `council-round8-main-qualified-tests.json` and
-`council-round8-sync-qualified-tests.json` in the qualification kit. These
-source changes have not yet received fresh APK or physical qualification;
-the build and phone evidence below applies to earlier sources. The next council
-integration check covers an open Sync folder draft through recreation of the
-real Main Activity, joining its Files route state with the embedded dialog.
+Fresh Debug/Release builds from Main `5e1581cd` and Sync `434aa2c` passed with
+actual exit 0 and unchanged sources. Both pairs passed package/API 28/37,
+ZIP alignment, all 34 Kotlin-UI files and exact component-notice checks. Main
+completed R8, with 86 Maven artifacts, 164 retained-JNI input packages and all
+five native libraries aligned to 16 KiB. Both releases passed vital lint.
+Independent review verified each artifact against its build and source receipt.
+The signed phone-test Releases are Main
+`2fdcb99180e5423639259f1c980c5cf8c1980a49fdea71db5e29c9f4e9109fbd`
+and Sync
+`ebd90389bc1ae8a9a0d2a45fd4d77a470a05666e2000234fa1a7e35a6184deab`.
+Both installed in place on API 36, preserving the complete package set, both
+QA apps and exact incoming launcher. Main's fresh UI check is pending.
+Sync's new Release passed launch, Add folder and Name entry. Cancel's input
+returned 0, but its immediate capture failed the helper's time reserve; the
+later fresh observation showed the dialog closed and existing folder visible
+before exact Home return. Reviewed images show the editor and dialog actions
+above the keyboard. The failed immediate capture remains recorded. This run
+does not physically qualify the loading/accessibility race or recreation.
+
+Round 9 adds a real Main-hosted Sync integration regression. It passed unchanged
+on Robolectric SDK 28 and 35, with actual exit 0 and no failures, errors, skips
+or source changes. A real Main Activity replacement retains Files, the open
+dialog, name, mode, selected word and editing focus; typing replaces that word
+without refocusing. Cancel resets the draft before reopening, with no chooser
+or saved folder. The trigger is an unhandled keyboard-hidden configuration
+change at fixed 960×640 dp. Only the original dialog's IME visibility is modeled;
+this is not rotation/resize or physical IME qualification. Earlier fixture
+setup/compile failures remain separate; no production defect was found here.
+
+Receipts include `council-round8-main-qualified-tests.json`,
+`council-round8-sync-qualified-tests.json`, `council-round9-main-sync-qualified-tests.json`,
+`main-update111-receipt.json`, `sync-update109-receipt.json` and
+`sync-ui110-summary.json` in the qualification kit. The 49-member round-8 APK
+archive and 172-member JVM archive have independently verified copies on DC.
 The goal remains active; production readiness is not established.
 
 ### Previous round-6 Android and current Linux evidence

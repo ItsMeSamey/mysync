@@ -48,6 +48,13 @@ Release step and these five checks are complete; continue with a distinct
 ordinary UI qualification gap. Native behavior of the new artifact and
 Windows/macOS remain unqualified, and whole-product readiness remains open.
 
+Independent final artifact and retained-test reviews accepted these bounded
+results. The 49-entry `council-round18-release-evidence.zip` retains the package,
+all five logs, source inventories, reviews and publication receipts. SHA-256
+`0a96094b6ed058e74e88761280aa8147d39d56a5d2036f99b5aee487a15ccf31`
+and every member's hash/CRC/mode were verified locally and on DC. See
+`council-round18-release-retention.json` for the exact retained paths.
+
 ### Earlier round 17
 
 Round 17 fixes standalone Sync's canceled Add dialog reopening when Activity

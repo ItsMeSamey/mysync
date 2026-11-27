@@ -1093,6 +1093,129 @@ class DashboardRowIdentityTest {
     fun deviceSearchKeepsInventorySelectionAndRecoveryAtLargeText() = inspectDeviceSearch(2f, "font-2")
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun acceptedRenameCancelDoesNotRestoreDraftDuringActivityRecreation() {
+        check(!mainSyncNaturalFrames)
+        mainSyncNaturalFrames = true
+        val id = publicId("a")
+        val initial = JSONObject(snapshot()).put("devices", JSONArray().put(JSONObject()
+            .put("id", id).put("name", "This phone").put("platform", "android")
+            .put("current", true).put("revoked", false))).toString()
+        try {
+            withDashboard(initial) { controller, _ ->
+                fun details() = activityNodes(controller).singleOrNull { it.contentDescription == "Details for This phone" }
+                fun rename() = button(activityNodes(controller), "Rename device")?.takeIf { it.isShown }
+                fun panel() = removeDialog("Rename device")
+                fun editor() = panel()?.second?.filterIsInstance<EditText>()?.singleOrNull()
+                fun admitted(target: View?, root: View): Boolean {
+                    target ?: return false
+                    val visible = android.graphics.Rect()
+                    return target.rootView === root && root.isAttachedToWindow && root.hasWindowFocus() &&
+                        root.isLaidOut && !root.isLayoutRequested && ancestors(target).none { it.isLayoutRequested } &&
+                        target.isShown && target.isEnabled && target.isClickable && target.isLaidOut &&
+                        !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
+                        target.getGlobalVisibleRect(visible) && visible.width() == target.width &&
+                        visible.height() == target.height &&
+                        ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+                }
+                val oldActivity = controller.get()
+                val oldDecor = oldActivity.window.decorView
+                awaitFrame(controller, "visible device Details action") { admitted(details(), oldDecor) }
+                click(requireNotNull(details()))
+                awaitFrame(controller, "visible Rename device action") { admitted(rename(), oldDecor) }
+                val trigger = requireNotNull(rename())
+                focus(controller, trigger)
+                awaitFrame(controller, "focused original Rename device action") {
+                    rename() === trigger && oldDecor.findFocus() === trigger && admitted(trigger, oldDecor)
+                }
+                click(trigger)
+                awaitFrame(controller, "original Rename dialog and current name") {
+                    panel()?.first?.window?.decorView?.isAttachedToWindow == true &&
+                        editor()?.text?.toString() == "This phone"
+                }
+                val originalDialog = requireNotNull(panel()).first
+                val originalSheet = originalDialog as smallthingz.ui.components.NativeActionSheet
+                val originalDialogDecor = requireNotNull(originalDialog.window).decorView
+                val originalEditor = requireNotNull(editor())
+                controller.windowFocusChanged(false)
+                val root = requireNotNull(originalDialogDecor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+                focus(controller, originalEditor)
+                originalEditor.selectAll()
+                val input = requireNotNull(originalEditor.onCreateInputConnection(EditorInfo()))
+                val discardedDraft = "Canceled local draft"
+                assertTrue(input.commitText(discardedDraft, 1))
+                awaitFrame(controller, "edited local draft with admitted Cancel") {
+                    originalEditor.text.toString() == discardedDraft &&
+                        button(requireNotNull(panel()).second, "Save")?.isEnabled == true &&
+                        admitted(button(requireNotNull(panel()).second, "Cancel"), originalDialogDecor)
+                }
+                repeat(16) { awaitFrame(controller, "original Rename animation frames") { true } }
+                awaitFrame(controller, "original Rename Cancel is ready after animation and reflow") {
+                    panel()?.first === originalDialog && originalEditor.text.toString() == discardedDraft &&
+                        originalSheet.acceptsContentActions &&
+                        admitted(button(requireNotNull(panel()).second, "Cancel"), originalDialogDecor)
+                }
+                val cancel = requireNotNull(button(requireNotNull(panel()).second, "Cancel"))
+                assertTrue(admitted(cancel, originalDialogDecor))
+                assertTrue(originalSheet.acceptsContentActions)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                val originalWidth = oldDecor.width
+                val originalHeight = oldDecor.height
+                assertEquals(360, originalWidth)
+                assertEquals(640, originalHeight)
+
+                click(cancel)
+                // No frame/looper advance between accepted Cancel and real save/destroy/create.
+                assertTrue("Fixture: the accepted Cancel exit must still have its original window", originalDialog.isShowing)
+                assertTrue(originalDialogDecor.isAttachedToWindow)
+                assertFalse("Fixture: Cancel must have entered the sheet's public input-blocked exit",
+                    originalSheet.acceptsContentActions)
+                recreateDashboard(controller)
+                awaitFrame(controller, "replacement dashboard has rebound the original device") {
+                    controller.get().lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                        details()?.isAttachedToWindow == true && controller.get().window.decorView.isLaidOut
+                }
+                repeat(16) { awaitFrame(controller, "settled replacement local dialog routes") { true } }
+                assertNotSame(oldActivity, controller.get())
+                assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, oldActivity.lifecycle.currentState)
+                assertFalse(oldDecor.isAttachedToWindow)
+                assertFalse(originalDialog.isShowing)
+                assertFalse(originalDialogDecor.isAttachedToWindow)
+                assertEquals(originalWidth, controller.get().window.decorView.width)
+                assertEquals(originalHeight, controller.get().window.decorView.height)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                assertFalse("Accepted Cancel must not restore the discarded Rename draft in a replacement Activity",
+                    ShadowDialog.getShownDialogs().any { dialog ->
+                        dialog.isShowing && dialog.window?.decorView?.let { decor ->
+                            nodes(decor).any { hasText(it, "Rename device") }
+                        } == true
+                    })
+
+                // A fresh public opening must take its name from the unchanged device row.
+                val replacementDecor = controller.get().window.decorView
+                assertTrue(replacementDecor.hasWindowFocus())
+                if (rename() == null) {
+                    awaitFrame(controller, "replacement device Details action") { admitted(details(), replacementDecor) }
+                    click(requireNotNull(details()))
+                }
+                awaitFrame(controller, "fresh Rename device action") { admitted(rename(), replacementDecor) }
+                click(requireNotNull(rename()))
+                awaitFrame(controller, "fresh Rename draft uses the original name") {
+                    editor()?.text?.toString() == "This phone"
+                }
+                assertNotSame(originalDialog, requireNotNull(panel()).first)
+                assertNotSame(originalEditor, requireNotNull(editor()))
+                assertFalse(requireNotNull(button(requireNotNull(panel()).second, "Save")).isEnabled)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+            }
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h480dp-mdpi")
     fun renameEditorRestoresSelectionFocusAndBodyScrollInReplacementActivity() {
         val id = publicId("a")

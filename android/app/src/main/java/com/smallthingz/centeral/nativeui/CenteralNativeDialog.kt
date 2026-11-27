@@ -86,6 +86,10 @@ internal class CenteralNativeDialog(
         sheet.bind(title, ::completeDismissal)
     }
 
+    /** An accepted animated exit must not resurrect a canceled local draft on recreation. */
+    internal val isDismissalPending: Boolean
+        get() = !closed && !sheet.acceptsContentActions
+
     fun requestDismiss() {
         if (admitsDismissal()) sheet.requestAnimatedDismiss()
     }

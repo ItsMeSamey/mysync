@@ -18,6 +18,13 @@ sources, checking complete field/action visibility, retained selection and focus
 typing without refocusing and Cancel/reset. Two invalid fixture assumptions were
 corrected and their failures retained separately; no production change was needed.
 This remains JVM evidence, with original-dialog IME visibility modeled.
+Round 11 adds font-scale-2 rotation, actual text-size checks and accessibility
+scrolling through both Sync modes. Eleven final SDK 28/35 checks passed across
+standalone and Main-hosted Sync, including the existing regressions. An earlier
+Main navigation rejection and passing diagnostic retries remain recorded; the
+new fixture now waits for current layout/input readiness before one click.
+Production is unchanged; physical rotation and full screen-reader behavior
+remain unqualified.
 See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact evidence and remaining work.

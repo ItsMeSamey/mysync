@@ -46,6 +46,7 @@ import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.Paragraph
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.unit.IntSize
+import smallthingz.ui.unit.sp
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryGateway
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryOwner
@@ -274,9 +275,32 @@ class DashboardRowIdentityTest {
         }
     }
 
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi",
+        shadows = [NoNativeLibrary::class, MainSyncDraftRootInsetsShadow::class])
+    fun mainHostedSyncLargeFontDraftRotatesAndModesRemainReachable() {
+        check(!mainSyncNaturalFrames)
+        val originalQualifiers = org.robolectric.RuntimeEnvironment.getQualifiers()
+        val originalFontScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        mainSyncNaturalFrames = true
+        try {
+            org.robolectric.RuntimeEnvironment.setFontScale(2f)
+            assertMainHostedSyncDraftRecreation(rotateToLandscape = true, largeFont = true)
+        } finally {
+            try {
+                org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY,
+                    originalQualifiers)
+            } finally {
+                try { org.robolectric.RuntimeEnvironment.setFontScale(originalFontScale) }
+                finally { mainSyncNaturalFrames = false }
+            }
+        }
+    }
+
     private var mainSyncNaturalFrames = false
 
-    private fun assertMainHostedSyncDraftRecreation(rotateToLandscape: Boolean) {
+    private fun assertMainHostedSyncDraftRecreation(rotateToLandscape: Boolean, largeFont: Boolean = false) {
+        if (largeFont) check(rotateToLandscape && mainSyncNaturalFrames)
         check(NoNativeLibrary.syncUiCatalogCalls.isEmpty())
         check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(false, true))
         val application = org.robolectric.RuntimeEnvironment.getApplication()
@@ -289,6 +313,7 @@ class DashboardRowIdentityTest {
             // Establish the platform permission before either Activity is created; do not drain result intents.
             if (grantNotificationForFixture) shadowOf(application).grantPermissions(notificationPermission)
             withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+                if (largeFont) assertEquals(2f, controller.get().resources.configuration.fontScale, 0f)
                 val account = requireNotNull(owner.snapshot().identity).publicId
                 val generation = owner.snapshot().accountGeneration
                 fun stableAccount() {
@@ -353,7 +378,7 @@ class DashboardRowIdentityTest {
                     awaitFrame(controller, "Sync dialog window owns input") { decor.hasWindowFocus() }
                 }
 
-                openPrimary(controller, "Files")
+                if (largeFont) openMeasuredPrimary(controller, "Files") else openPrimary(controller, "Files")
                 try {
                     awaitFrame(controller, "Main Files admits the stable empty Sync catalog") {
                         filesRouteSelected() && button(activityNodes(controller), "Add folder")?.isEnabled == true &&
@@ -382,11 +407,16 @@ class DashboardRowIdentityTest {
                 val originalDecor = requireNotNull(originalDialog.window).decorView
                 // Model only window admission, as in the existing real-dashboard dialog tests.
                 admitDraftWindow(originalDialog)
-                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, originalDialog, 360, 640)
+                if (largeFont) assertMainHostedSyncLargeFont(originalDialog)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, originalDialog, 360, 640,
+                    requireFooterVisible = !largeFont)
+                if (largeFont) assertMainHostedSyncFooterReachable(controller, originalDialog)
+                if (largeFont) revealMainHostedSyncControl(controller, originalDialog, requireNotNull(mode("Send only")))
                 click(requireNotNull(mode("Send only")))
                 awaitFrame(controller, "original Sync draft records its chosen mode") { mode("Send only")?.isChecked == true }
                 val originalName = requireNotNull(name())
                 focus(controller, originalName)
+                if (largeFont) settleMainHostedSyncScroll(controller, ancestors(originalName).filterIsInstance<ScrollView>().first())
                 val originalInput = requireNotNull(originalName.onCreateInputConnection(EditorInfo()))
                 assertTrue(originalInput.commitText("Family archive", 1))
                 originalName.setSelection(7, 14)
@@ -398,6 +428,8 @@ class DashboardRowIdentityTest {
                 }
                 stableAccount()
                 assertNoChooser(originalActivity)
+                if (largeFont) assertMainHostedSyncDraftGeometry(controller, originalDialog, 360, 640,
+                    requireFooterVisible = false)
 
                 // Existing helper performs real save/destroy/create/restore on an unhandled
                 // configuration change, and grants the replacement dialog window focus only.
@@ -463,7 +495,9 @@ class DashboardRowIdentityTest {
                 // Keep the original keyboard fixture check; real display reconfiguration may
                 // change system touch mode. Editing restoration below must work in either mode.
                 if (!rotateToLandscape) assertFalse(replacementName.isInTouchMode)
-                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360)
+                if (largeFont) assertMainHostedSyncLargeFont(replacementDialog)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360,
+                    requireFooterVisible = !largeFont)
 
                 // No focus request, tap, setText or setSelection after recreation.
                 val replacementInput = requireNotNull(replacementName.onCreateInputConnection(EditorInfo()))
@@ -475,7 +509,48 @@ class DashboardRowIdentityTest {
                 assertTrue(replacementName.hasFocus())
                 assertEquals(12, replacementName.selectionStart)
                 assertEquals(12, replacementName.selectionEnd)
-                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360,
+                    requireFooterVisible = !largeFont)
+
+                if (largeFont) {
+                    assertMainHostedSyncFooterReachable(controller, replacementDialog)
+                    val body = ancestors(replacementName).filterIsInstance<ScrollView>().first()
+                    assertTrue("Large-font Add body must overflow the short viewport",
+                        body.getChildAt(0).height + body.paddingTop + body.paddingBottom > body.height)
+                    assertTrue("The restored Name position must leave forward-scrolling content", body.canScrollVertically(1))
+                    val beforeScroll = body.scrollY
+                    assertTrue("The public body scroll action must be accepted", body.performAccessibilityAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+                    settleMainHostedSyncScroll(controller, body)
+                    assertTrue("Accepted accessibility scroll must advance the live body", body.scrollY > beforeScroll)
+                    fun unchangedDraft() {
+                        assertSame(replacementDialog, requireNotNull(draft()).first)
+                        assertSame(replacementName, name())
+                        assertEquals("Family notes", replacementName.text.toString())
+                        assertEquals(12, replacementName.selectionStart)
+                        assertEquals(12, replacementName.selectionEnd)
+                        stableAccount()
+                        assertNoChooser(replacementActivity)
+                        assertMainHostedSyncLargeFont(replacementDialog)
+                        assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360,
+                            requireNameVisible = false, requireFooterVisible = false)
+                        assertMainHostedSyncFooterReachable(controller, replacementDialog)
+                    }
+                    unchangedDraft()
+                    // Add offers these two modes only. Restore Send only before Cancel so the
+                    // existing reopen/default-mode assertion still proves that the choice was reset.
+                    for (label in listOf("Send and receive", "Send only")) {
+                        val target = requireNotNull(mode(label))
+                        unchangedDraft()
+                        revealMainHostedSyncControl(controller, replacementDialog, target)
+                        click(target)
+                        awaitFrame(controller, "large-font mode action selects $label") { mode(label)?.isChecked == true }
+                        settleMainHostedSyncScroll(controller, body)
+                        unchangedDraft()
+                        assertTrue(requireNotNull(mode(label)).isChecked)
+                        assertFalse(requireNotNull(mode(if (label == "Send only") "Send and receive" else "Send only")).isChecked)
+                    }
+                }
 
                 click(requireNotNull(button(requireNotNull(draft()).second, "Cancel")))
                 awaitFrame(controller, "Cancel closes the restored Sync draft") { !replacementDialog.isShowing }
@@ -487,7 +562,10 @@ class DashboardRowIdentityTest {
                 click(requireNotNull(button(activityNodes(controller), "Add folder")))
                 val reopened = settledDraft()
                 admitDraftWindow(reopened)
-                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, reopened, 640, 360)
+                if (largeFont) assertMainHostedSyncLargeFont(reopened)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, reopened, 640, 360,
+                    requireFooterVisible = !largeFont)
+                if (largeFont) assertMainHostedSyncFooterReachable(controller, reopened)
                 assertNotSame(originalDialog, reopened)
                 assertNotSame(replacementDialog, reopened)
                 assertEquals(listOf(reopened), ShadowDialog.getShownDialogs().filter { it.isShowing })
@@ -513,6 +591,8 @@ class DashboardRowIdentityTest {
     /** Observe the measured windows and clipped control bounds; never scroll or refocus a target. */
     private fun assertMainHostedSyncDraftGeometry(
         controller: ActivityController<MainActivity>, dialog: Dialog, width: Int, height: Int,
+        requireNameVisible: Boolean = true,
+        requireFooterVisible: Boolean = true,
     ) {
         val activity = controller.get()
         val decor = requireNotNull(dialog.window).decorView
@@ -567,16 +647,96 @@ class DashboardRowIdentityTest {
             "editor=${editor.nativeLocalBounds()}, cancel=${cancel.nativeLocalBounds()}, choose=${choose.nativeLocalBounds()}"
         for ((label, control) in listOf("Cancel" to cancel, "Choose folder" to choose)) {
             assertTrue("$label must remain enabled: $geometry", control.isEnabled)
-            assertTrue("$label must be fully visible: $geometry",
-                control.nativeLocalFullyVisibleIn(footerViewport) && control.nativeLocalFullyVisibleIn(decor))
+            if (requireFooterVisible) {
+                assertTrue("$label must be fully visible: $geometry",
+                    control.nativeLocalFullyVisibleIn(footerViewport) && control.nativeLocalFullyVisibleIn(decor))
+            }
         }
-        assertTrue("The complete Name field and editor must be visible without a reveal: $geometry",
-            field.nativeLocalFullyVisibleIn(bodyViewport) && field.nativeLocalFullyVisibleIn(decor) &&
-                editor.nativeLocalFullyVisibleIn(bodyViewport) && editor.nativeLocalFullyVisibleIn(decor))
+        if (requireNameVisible) {
+            assertTrue("The complete Name field and editor must be visible without a reveal: $geometry",
+                field.nativeLocalFullyVisibleIn(bodyViewport) && field.nativeLocalFullyVisibleIn(decor) &&
+                    editor.nativeLocalFullyVisibleIn(bodyViewport) && editor.nativeLocalFullyVisibleIn(decor))
+        }
         assertTrue("The footer must not overlap the body: $geometry",
             bodyViewport.nativeLocalBounds().bottom <= footerViewport.nativeLocalBounds().top)
         assertFalse("Cancel and Choose folder must not overlap: $geometry",
             android.graphics.Rect.intersects(cancel.nativeLocalBounds(), choose.nativeLocalBounds()))
+    }
+
+    private fun assertMainHostedSyncLargeFont(dialog: Dialog) {
+        val decor = requireNotNull(dialog.window).decorView
+        assertEquals("The dialog must retain font scale 2", 2f, decor.resources.configuration.fontScale, 0f)
+        val editor = nodes(decor).filterIsInstance<EditText>().single()
+        // SyncTheme uses this public joined-field recipe; it uses nonlinear Density conversion
+        // on both APIs, so the current 16sp editor is 28px here rather than a hardcoded 2x size.
+        val editorSp = smallthingz.ui.components.NativeUiAppearance.Default.joinedFields.fieldStyle.editorStyle.textStyle.sizeSp
+        val editorPx = with(smallthingz.ui.unit.Density(editor.context)) { editorSp.sp.toPx() }
+        assertEquals("Name must actually render its scaled recipe font", editorPx, editor.textSize, 0.5f)
+        assertTrue("Name must be larger than its scale-1 font", editor.textSize > editorSp * editor.resources.displayMetrics.density)
+        val field = ancestors(editor).filterIsInstance<NativeLabeledTextField>().first()
+        val body = ancestors(editor).filterIsInstance<ScrollView>().first()
+        val availableWidth = body.width - body.paddingLeft - body.paddingRight
+        val availableHeight = body.height - body.paddingTop - body.paddingBottom
+        assertTrue("Name cannot fit its allocated viewport; this is a sizing failure, not a missed focus reveal: " +
+            "field=${field.nativeLocalBounds()}, editor=${editor.nativeLocalBounds()}, " +
+            "body=${body.nativeLocalBounds()}, content=${availableWidth}x$availableHeight, scroll=${body.scrollY}",
+            field.width in 1..availableWidth && field.height in 1..availableHeight &&
+                editor.width in 1..availableWidth && editor.height in 1..availableHeight)
+        for (label in listOf("Send and receive", "Send only")) {
+            val chip = nodes(decor).filterIsInstance<NativeChip>().single { it.text.toString() == label }
+            val style = chip.choiceStyle
+            val typography = if (chip.isChecked) style.selectedTextStyle ?: style.textStyle else style.textStyle
+            val sizeSp = typography?.sizeSp ?: style.textSizeSp
+            val expected = with(smallthingz.ui.unit.Density(chip.context)) { sizeSp.sp.toPx() }
+            assertEquals("$label must actually render the scaled choice font", expected, chip.textSize, 0.5f)
+            assertTrue("$label must be larger than its scale-1 font", chip.textSize > sizeSp * chip.resources.displayMetrics.density)
+            val layout = requireNotNull(chip.layout) { "$label must have a measured text layout" }
+            assertTrue(layout.lineCount > 0)
+            assertEquals(label, layout.text.toString())
+        }
+    }
+
+    private fun revealMainHostedSyncControl(controller: ActivityController<MainActivity>, dialog: Dialog, target: View) {
+        val decor = requireNotNull(dialog.window).decorView
+        val body = ancestors(target).filterIsInstance<ScrollView>().first()
+        fun visible() = target.nativeLocalFullyVisibleIn(body) && target.nativeLocalFullyVisibleIn(decor)
+        assertTrue(target.isEnabled && target.isAttachedToWindow && target.hasWindowFocus())
+        assertTrue("The complete control cannot fit its allocated viewport: " +
+            "target=${target.nativeLocalBounds()}, body=${body.nativeLocalBounds()}, scroll=${body.scrollY}",
+            target.width in 1..(body.width - body.paddingLeft - body.paddingRight) &&
+                target.height in 1..(body.height - body.paddingTop - body.paddingBottom))
+        if (!visible()) {
+            assertTrue("The target must accept its public accessibility reveal", target.performAccessibilityAction(
+                android.R.id.accessibilityActionShowOnScreen, null))
+            settleMainHostedSyncScroll(controller, body)
+        }
+        assertTrue("The complete target must be visible before activation: " +
+            "target=${target.nativeLocalBounds()}, body=${body.nativeLocalBounds()}, window=${decor.nativeLocalBounds()}", visible())
+    }
+
+    private fun assertMainHostedSyncFooterReachable(controller: ActivityController<MainActivity>, dialog: Dialog) {
+        // The footer scrolls independently. Reveal without activating Choose, and leave Cancel usable.
+        for (label in listOf("Choose folder", "Cancel")) {
+            val control = requireNotNull(button(nodes(requireNotNull(dialog.window).decorView), label))
+            revealMainHostedSyncControl(controller, dialog, control)
+        }
+    }
+
+    /** Drive pending public ScrollView animation after accessibility or original focus, with a fixed frame budget. */
+    private fun settleMainHostedSyncScroll(controller: ActivityController<MainActivity>, body: ScrollView) {
+        var previous = body.scrollY
+        var stableFrames = 0
+        repeat(48) { frame ->
+            awaitFrame(controller, "large-font accessibility scroll frame") {
+                // Match the existing standalone fixture: Robolectric does not drive draw-time computeScroll.
+                body.computeScroll()
+                stableFrames = if (body.scrollY == previous && !body.isLayoutRequested) stableFrames + 1 else 0
+                previous = body.scrollY
+                true
+            }
+            if (frame >= 20 && stableFrames >= 4) return
+        }
+        fail("Accessibility scroll did not settle in 48 frames: offset=${body.scrollY}, stable=$stableFrames")
     }
 
     @Test
@@ -2835,6 +2995,70 @@ class DashboardRowIdentityTest {
             }
         } finally {
             org.robolectric.RuntimeEnvironment.setFontScale(priorScale)
+        }
+    }
+
+    /** The natural large-font fixture waits for each current navigation surface before one click. */
+    private fun openMeasuredPrimary(controller: ActivityController<MainActivity>, label: String) {
+        check(mainSyncNaturalFrames)
+        fun state(target: View): String = (sequenceOf(target) + ancestors(target)).joinToString { view ->
+            val bounds = android.graphics.Rect()
+            val visible = view.getGlobalVisibleRect(bounds)
+            val admitted = (view as? NativeSurfaceInputAdmission)?.admitsSurfaceInput(target)
+            "${view.javaClass.simpleName}[enabled=${view.isEnabled},shown=${view.isShown}," +
+                "attached=${view.isAttachedToWindow},focus=${view.hasWindowFocus()}," +
+                "layout=${view.isLaidOut}/${view.isLayoutRequested},size=${view.width}x${view.height}," +
+                "visible=$visible:$bounds,surfaceAccepts=$admitted]"
+        }
+        fun readyTarget(description: String, resolve: () -> Pair<View, View>?): View {
+            var ready: View? = null
+            var lastState = "No current target"
+            try {
+                awaitFrame(controller, description) {
+                    val pair = resolve()
+                    if (pair == null) false else {
+                        val (root, target) = pair
+                        val bounds = android.graphics.Rect()
+                        lastState = "sameRoot=${target.rootView === root}; " + state(target)
+                        val accepts = target.rootView === root && root.isAttachedToWindow && root.windowToken != null &&
+                            target.isAttachedToWindow && target.isShown && target.isEnabled && target.isClickable &&
+                            (target.hasOnClickListeners() || target is NativeChip) &&
+                            target.isLaidOut && !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
+                            target.getGlobalVisibleRect(bounds) && bounds.width() == target.width && bounds.height() == target.height &&
+                            ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+                        if (accepts) ready = target
+                        accepts
+                    }
+                }
+            } catch (failure: Throwable) {
+                println("navigation-readiness[$description]: $lastState")
+                throw failure
+            }
+            return requireNotNull(ready)
+        }
+        fun activate(target: View) {
+            try { click(target) } catch (failure: Throwable) {
+                println("rejected-navigation[labels=${viewLabels(target)}]: ${state(target)}")
+                throw failure
+            }
+        }
+        val navigation = readyTarget("measured navigation to $label") {
+            val root = controller.get().window.decorView
+            val all = nodes(root)
+            val target = all.singleOrNull { hasText(it, label) && it.isTab }
+                ?: all.filterIsInstance<NativeMaterialButtonView>()
+                    .singleOrNull { it.label.getText().endsWith(" · Choose section") }
+            target?.let { root to it }
+        }
+        val isTab = navigation.isTab
+        activate(navigation)
+        if (!isTab) {
+            val choice = readyTarget("current chooser admits $label") {
+                removeDialog("Choose section")?.let { (dialog, all) ->
+                    if (!dialog.isShowing) null else button(all, label)?.let { requireNotNull(dialog.window).decorView to it }
+                }
+            }
+            activate(choice)
         }
     }
 

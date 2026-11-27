@@ -78,7 +78,36 @@ The 77-member `council-round10-rotation-evidence.zip` preserves all six runs,
 failed/corrected test sources and reviews; its archive and every member hash
 were independently verified on DC. Code and tests ran in the connected environment.
 
-Receipts include `council-round10-qualified-tests.json`,
+Round 11 extends the rotation scenario to font scale 2 in standalone and
+Main-hosted Sync. The tests verify actual nonlinear text sizing, complete Name
+wrapper/editor visibility before any reveal, retained selection/focus and
+typing without refocusing. Public accessibility paging must move the overflowing
+body; both mode choices must be fully reachable before activation, retain the
+edited name, and end on Send only so Cancel/reopen proves the default is restored.
+Main also checks each footer action through its independent scroll viewport.
+The final eleven selected checks passed in four serial SDK 28/35 runs: Main
+three per SDK, Sync three on SDK 35 and two on SDK 28. Every run had actual
+exit 0, no failures/errors/skips and unchanged inputs during execution. The
+later Main-only fixture edit does not alter the previously tested Sync inputs.
+
+An earlier SDK 28 attempt rejected the Files item inside the section chooser,
+before opening the draft. Two diagnostic reruns passed; the original rejected
+state was not captured, so its exact cause remains unestablished. The new
+large-font Main fixture now waits for the current target's natural layout and
+public surface input readiness before one click. It does not retry clicks or
+change input ownership; the established navigation helpers remain unchanged.
+The failure and diagnostic passes remain separate from the final matrix.
+Only tests and handoff documentation changed; production still matches the
+qualified APK sources above. Physical large-text rotation, real IME resizing
+and complete screen-reader behavior remain unqualified.
+Independent source and retained-runtime reviews accepted the bounded final
+matrix. The 97-member `council-round11-large-font-evidence.zip` retains all eight
+runs, candidate sources and reviews; its archive and every member hash were
+independently verified on DC. All coding, compilation and JVM tests stayed in
+the connected environment.
+
+Receipts include `council-round11-qualified-tests.json`,
+`council-round10-qualified-tests.json`,
 `council-round8-main-qualified-tests.json`,
 `council-round8-sync-qualified-tests.json`, `council-round9-main-sync-qualified-tests.json`,
 `main-update111-receipt.json`, `main-ui112-summary.json`,

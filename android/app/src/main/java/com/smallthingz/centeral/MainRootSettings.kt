@@ -61,14 +61,17 @@ internal class MainRootSettings(
     private val searchField = ui.field("Search requests", "") {}
     private var restoredSearchEditor = saved?.getBundle(SEARCH_EDITOR)
     private var viewport: ScrollView? = null
-    private val revealSearchOnShrink = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+    private var revealRestoredSearch = false
+    private val revealSearchAfterLayout = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
         val height = bottom - top
         val editor = searchField.editor
-        if (height > 0 && height < oldBottom - oldTop && editor.isAttachedToWindow &&
-            editor.isShown && editor.isFocused && editor.hasWindowFocus()
-        ) {
-            // Focus was acquired before the IME shrank the page. Reveal the editor using
-            // its new layout, after ScrollView has laid out and clamped the content.
+        if (height <= 0 || editor.height <= 0 || !editor.isAttachedToWindow) return@OnLayoutChangeListener
+        val restoredFocus = revealRestoredSearch
+        revealRestoredSearch = false
+        val shrankWithWindowFocus = height < oldBottom - oldTop && editor.hasWindowFocus()
+        if ((restoredFocus || shrankWithWindowFocus) && editor.isShown && editor.isFocused) {
+            // Use the full editor after the viewport has laid out and applied its saved scroll.
+            // TextView can subsequently ask to reveal just the selection line.
             val bounds = Rect()
             editor.getDrawingRect(bounds)
             editor.requestRectangleOnScreen(bounds, true)
@@ -99,10 +102,12 @@ internal class MainRootSettings(
     private val restoreLogout = Runnable { showLogoutIfNeeded() }
     private val attachment = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(v: View) {
+            if (revealRestoredSearch) viewport?.requestLayout()
             if (logoutWanted) v.post(restoreLogout)
         }
 
         override fun onViewDetachedFromWindow(v: View) {
+            revealRestoredSearch = false
             v.removeCallbacks(restoreLogout)
             closeLogoutDialog()
         }
@@ -114,13 +119,13 @@ internal class MainRootSettings(
 
     fun bindViewport(next: ScrollView) {
         if (viewport === next) return
-        viewport?.removeOnLayoutChangeListener(revealSearchOnShrink)
+        viewport?.removeOnLayoutChangeListener(revealSearchAfterLayout)
         viewport = next
         // This viewport belongs to Settings. A resize-triggered focus animation can
         // overwrite the post-layout editor reveal on its next frame. Keep focus
         // scrolling synchronous; touch scrolling and flings remain platform-owned.
         next.isSmoothScrollingEnabled = false
-        next.addOnLayoutChangeListener(revealSearchOnShrink)
+        next.addOnLayoutChangeListener(revealSearchAfterLayout)
     }
 
     fun bind(
@@ -165,7 +170,10 @@ internal class MainRootSettings(
         restoredSearchEditor?.let { state ->
             restoredSearchEditor = null
             val editor = searchField.editor
-            if (state.getBoolean("focused")) editor.requestFocus()
+            if (state.getBoolean("focused") && editor.requestFocus()) {
+                revealRestoredSearch = true
+                viewport?.requestLayout()
+            }
             val start = state.getInt("start", -1)
             val end = state.getInt("end", -1)
             if (start in 0..editor.length() && end in 0..editor.length()) editor.setSelection(start, end)
@@ -253,7 +261,7 @@ internal class MainRootSettings(
     override fun close() {
         if (closed) return
         closed = true
-        viewport?.removeOnLayoutChangeListener(revealSearchOnShrink)
+        viewport?.removeOnLayoutChangeListener(revealSearchAfterLayout)
         viewport = null
         view.removeOnAttachStateChangeListener(attachment)
         view.removeCallbacks(restoreLogout)

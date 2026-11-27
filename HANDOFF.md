@@ -2,6 +2,35 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+The round-7/8 council follow-up fixes Main's restored Settings search being
+partly clipped after a font-size reflow. A one-shot reveal runs after layout
+and saved-scroll restoration, only while the restored editor still owns focus.
+It preserves the text, selection and subsequent editing. The same regression
+reproduced a two-pixel bottom clip on Robolectric SDK 28 and 35. After the fix,
+Main passed three selected checks on SDK 35 and two on SDK 28, including stable
+full-editor visibility and replacement typing without refocusing. Each run had
+actual exit 0, no failures, errors, skips or source changes. Independent source
+and retained-evidence reviews accepted this bounded result.
+
+Standalone and embedded Sync now defer Setup focus return through loading but
+yield to newer input and displayed workspace changes. Accepted accessibility
+actions count as input; observing them preserves the existing delegates and
+Kotlin-UI button semantics. The original lost-return case and two subsequent
+focus-stealing cases were reproduced before their fixes on SDK 28 and 35.
+The final six selected Sync cases passed on each SDK, including normal return
+and observer semantics, with actual exit 0 and unchanged sources. Failed
+test-host setup attempts remain separate from the valid defect reproductions.
+
+Receipts are `council-round8-main-qualified-tests.json` and
+`council-round8-sync-qualified-tests.json` in the qualification kit. These
+source changes have not yet received fresh APK or physical qualification;
+the build and phone evidence below applies to earlier sources. The next council
+integration check covers an open Sync folder draft through recreation of the
+real Main Activity, joining its Files route state with the embedded dialog.
+The goal remains active; production readiness is not established.
+
+### Previous round-6 Android and current Linux evidence
+
 The latest council follow-up fixes three ordinary Android UI defects. Main
 disarms a pending Back-to-discard confirmation when its window loses focus or
 pauses, while retaining the appearance draft and pending save. Theme choices

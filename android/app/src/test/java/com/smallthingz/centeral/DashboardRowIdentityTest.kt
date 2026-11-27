@@ -2368,6 +2368,147 @@ class DashboardRowIdentityTest {
         }
     }
 
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun restoredSettingsSearchIsFullyVisibleAfterFontReflow() {
+        val priorScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        org.robolectric.RuntimeEnvironment.setFontScale(1f)
+        try {
+            withDashboard(snapshot()) { controller, _ ->
+                fun search() = activityNodes(controller).filterIsInstance<EditText>().singleOrNull()
+                fun viewport(editor: EditText) = ancestors(editor).filterIsInstance<ScrollView>().first()
+                fun settings() = activityNodes(controller).filterIsInstance<ReverbToolbarActionView>()
+                    .singleOrNull {
+                        it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()
+                            ?.contentDescription?.toString() == "Settings"
+                    }?.accessibilityAction
+                // Observe the actual paragraph above Search; never insert spacer rows or alter its text.
+                fun explanation() = activityNodes(controller).filterIsInstance<ParagraphView>().single {
+                    it.getText().startsWith("Manual: Approve incoming requests.")
+                }
+                fun contentBox(viewport: ScrollView) = viewport.nativeLocalBounds().apply {
+                    left += viewport.paddingLeft
+                    top += viewport.paddingTop
+                    right -= viewport.paddingRight
+                    bottom -= viewport.paddingBottom
+                }
+                fun settle(viewport: ScrollView) {
+                    repeat(32) {
+                        awaitFrame(controller, "bounded Settings scroll settlement") {
+                            viewport.computeScroll()
+                            true
+                        }
+                    }
+                }
+
+                awaitFrame(controller, "compact Settings header action before font reflow") { settings() != null }
+                click(requireNotNull(settings()))
+                awaitFrame(controller, "measured Settings search before font reflow") {
+                    search()?.let { it.isAttachedToWindow && it.width > 0 && it.height > 0 } == true
+                }
+                val previous = controller.get()
+                val original = requireNotNull(search())
+                val beforeViewport = viewport(original)
+                focus(controller, original)
+                val draft = "filter draft"
+                original.setText(draft)
+                original.setSelection(8, 2)
+                settle(beforeViewport)
+                assertTrue("Fixture: original editor must be fully visible",
+                    original.nativeLocalFullyVisibleIn(beforeViewport) &&
+                        contentBox(beforeViewport).contains(original.nativeLocalBounds()))
+                assertTrue("Fixture: original editor must own keyboard input",
+                    original.hasFocus() && original.hasWindowFocus() && !original.isInTouchMode)
+                assertEquals(2, minOf(original.selectionStart, original.selectionEnd))
+                assertEquals(8, maxOf(original.selectionStart, original.selectionEnd))
+                val savedOffset = beforeViewport.scrollY
+                assertTrue("Fixture: recreation must carry a nonzero saved Settings offset", savedOffset > 0)
+                val beforeText = textGeometry(explanation())
+                val beforeLines = beforeText.lineCount
+                val beforeEditorSize = original.textSize
+                val beforeTop = original.nativeLocalBounds().top - beforeViewport.nativeLocalBounds().top + savedOffset
+                assertEquals(1f, beforeText.fontScale, 0.001f)
+                assertEquals(360, previous.window.decorView.width)
+                assertEquals(640, previous.window.decorView.height)
+
+                val largerText = Configuration(previous.resources.configuration).apply { fontScale = 2f }
+                assertEquals(ActivityInfo.CONFIG_FONT_SCALE,
+                    Configuration(previous.resources.configuration).diff(largerText))
+                val largerMetrics = android.util.DisplayMetrics().apply {
+                    setTo(previous.resources.displayMetrics)
+                    scaledDensity = density * largerText.fontScale
+                }
+                // Do not update RuntimeEnvironment first: the old Activity must save its old layout.
+                recreateDashboard(controller, configuration = largerText, displayMetrics = largerMetrics)
+                awaitFrame(controller, "rebound Settings draft after font reflow") {
+                    search()?.let { it.isAttachedToWindow && it.width > 0 && it.height > 0 &&
+                        it.text.toString() == draft } == true
+                }
+                val replacement = requireNotNull(search())
+                val afterViewport = viewport(replacement)
+                assertNotSame(original, replacement)
+                assertNotSame(beforeViewport, afterViewport)
+                assertFalse(original.isAttachedToWindow)
+                // Let platform focus/scroll work run. Never wait for visibility or help reveal the new editor.
+                settle(afterViewport)
+                val afterText = textGeometry(explanation())
+                val afterTop = replacement.nativeLocalBounds().top - afterViewport.nativeLocalBounds().top + afterViewport.scrollY
+                assertEquals(360, controller.get().window.decorView.width)
+                assertEquals(640, controller.get().window.decorView.height)
+                assertEquals(2f, controller.get().resources.configuration.fontScale, 0.001f)
+                assertEquals(2f, afterText.fontScale, 0.001f)
+                assertTrue("Fixture: the rendered paragraph must actually wrap onto more lines", afterText.lineCount > beforeLines)
+                assertTrue("Fixture: the native editor must use larger text", replacement.textSize > beforeEditorSize)
+                assertTrue("Fixture: reflow must move the editor down in content coordinates", afterTop > beforeTop)
+                val box = contentBox(afterViewport)
+                assertTrue("Fixture: the viewport must have room for the complete editor",
+                    box.width() >= replacement.width && box.height() >= replacement.height)
+                // Project the old offset without changing the live viewport. A successful platform reveal
+                // may choose any new offset; preserving raw pixels alone must be insufficient in this case.
+                val staleOffset = savedOffset.coerceAtMost(afterViewport.scrollRange.maximum.toInt())
+                val atSavedOffset = replacement.nativeLocalBounds().apply {
+                    offset(0, afterViewport.scrollY - staleOffset)
+                }
+                assertFalse("Fixture: unchanged saved pixels must leave the reflowed editor clipped",
+                    box.contains(atSavedOffset))
+                assertTrue("Fixture: replacement window must own input", replacement.hasWindowFocus())
+                assertFalse("Fixture: remain in keyboard mode without an IME resize", replacement.isInTouchMode)
+                assertEquals(draft, replacement.text.toString())
+                assertEquals(2, minOf(replacement.selectionStart, replacement.selectionEnd))
+                assertEquals(8, maxOf(replacement.selectionStart, replacement.selectionEnd))
+                assertTrue("Restored Settings search must retain keyboard focus", replacement.hasFocus())
+
+                fun assertVisible() {
+                    assertTrue("Restored Settings search is clipped after font reflow: " +
+                        "editor=${replacement.nativeLocalBounds()}, viewport=${contentBox(afterViewport)}, " +
+                        "savedOffset=$savedOffset, actualOffset=${afterViewport.scrollY}, " +
+                        "lines=$beforeLines->${afterText.lineCount}",
+                        contentBox(afterViewport).contains(replacement.nativeLocalBounds()) &&
+                            replacement.nativeLocalFullyVisibleIn(afterViewport))
+                }
+                assertVisible()
+                repeat(8) {
+                    awaitFrame(controller, "restored Settings visibility remains stable") {
+                        afterViewport.computeScroll()
+                        assertVisible()
+                        true
+                    }
+                }
+                // A focused/selected field must accept replacement input without an extra focus request.
+                val input = requireNotNull(replacement.onCreateInputConnection(EditorInfo()))
+                assertTrue(input.commitText("X", 1))
+                awaitFrame(controller, "replacement input reaches the restored Settings search") {
+                    replacement.text.toString() == draft.replaceRange(2, 8, "X")
+                }
+                assertSame(replacement, search())
+                assertTrue(replacement.hasFocus())
+                assertVisible()
+            }
+        } finally {
+            org.robolectric.RuntimeEnvironment.setFontScale(priorScale)
+        }
+    }
+
     private fun openPrimary(controller: ActivityController<MainActivity>, label: String) {
         fun primary() = activityNodes(controller).singleOrNull { hasText(it, label) && it.isTab }
         fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
@@ -2707,6 +2848,7 @@ class DashboardRowIdentityTest {
         controller: ActivityController<MainActivity>,
         expectedSheet: String? = null,
         configuration: Configuration? = null,
+        displayMetrics: android.util.DisplayMetrics? = null,
     ) {
         val previous = controller.get()
         val previousDecor = previous.window.decorView
@@ -2721,7 +2863,7 @@ class DashboardRowIdentityTest {
         // MainActivity does not handle this change. Robolectric saves the Bundle and retained
         // instances, destroys the old Activity and creates/restores/resumes a new one.
         try {
-            controller.configurationChange(next, previous.resources.displayMetrics, changes)
+            controller.configurationChange(next, displayMetrics ?: previous.resources.displayMetrics, changes)
         } finally {
             if (previous.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED &&
                 previousDecor.isAttachedToWindow) {

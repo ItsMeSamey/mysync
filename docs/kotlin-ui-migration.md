@@ -1,6 +1,15 @@
 # Kotlin-UI migration
 
-The current source follow-up resets interrupted Back confirmations, gates theme
+The current round-7/8 source follow-up fixes Settings editor clipping after
+font reflow and deferred Sync Setup focus restoration. Main passed three
+selected Robolectric SDK 35 checks and two SDK 28 checks; Sync passed six on
+each SDK. The unchanged regressions failed at their target assertions before
+the fixes. Fresh APKs and physical checks for these changes are pending.
+Main-hosted Sync draft recreation is the next integration check. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for exact evidence and remaining work.
+
+The preceding source follow-up resets interrupted Back confirmations, gates theme
 choices during Apply, and retains Sync folder-draft scroll across recreation.
 Its 32 focused JVM cases passed across separate Robolectric SDK 28/35 runs.
 Fresh Debug/Release builds and artifact checks passed for both apps. Main's
@@ -17,8 +26,11 @@ The council's Linux Enter correction passed its red/green Iced event test and
 both affected layout/readability tests. Its fresh x86-64 Release package passed
 with 311 verified component notices and unchanged inputs. The packaged native
 executable then passed the 560×480 draft/theme/focus/cancellation workflow and
-normal shutdown. This does not add native failed-save Retry, picker/save,
-Windows or macOS evidence; the handoff records those limits.
+normal shutdown. A subsequent native run selected an owned nonempty folder,
+retained its path after a name-validation error, and saved with one Return
+after correcting Name. The saved name, path and Space ID survived normal close
+and a new-process reopen; the marker was unchanged and all owned processes
+closed. Windows and macOS native evidence remains unavailable.
 
 Production readiness remains open. Main's final-6 optimized Release passed the
 physical API 36 keyboard check and retained its focused search draft and selected

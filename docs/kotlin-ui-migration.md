@@ -26,6 +26,12 @@ scroll position, and that reopening restores the expected route state.
 | Windows and macOS | Earlier Windows cross-build/static checks passed. Windows native execution and macOS build/runtime remain unverified because only Linux desktop hosts are available. |
 
 First-party code uses GPL-3.0-only. Retain imported component notices.
+
+The existing Android Sync state remains unqualified: Main showed the three
+saved local-folder capabilities after its ordinary setup, but Sync still showed
+setup errors and no Add folder control. The user-authorized fresh-install test
+is pending; it will not establish that this existing-state case is fixed.
+
 Verify the pinned library source and compare its entire notice inventory
 with each final APK:
 

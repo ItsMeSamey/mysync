@@ -44,6 +44,14 @@ returned. Reviewed captures show readable content and controls. Final Sync
 Release installed in place while preserving the package set and QA app; its
 folder save/reopen check remains pending.
 
+On the existing Android Sync state, ordinary setup in Main displayed the three
+saved local-folder capabilities (create/manage resources, see resources and
+request managed folder sync). Sync still displayed setup errors and no Add
+folder control afterward. This is an unresolved existing-state result, not a
+successful folder test. The next check uses the user-authorized fresh reinstall
+of the disposable public Main/Sync apps; keep QA apps and shared Documents
+files intact. A fresh-state pass must not be reported as fixing this case.
+
 The new x86-64 Linux Sync distribution built from published Main `76425148`
 and Sync `9a2b62c` with actual exit 0. Its ZIP, extracted executable and manifest
 matched, and all 311 compiled-package notices passed. In a private native

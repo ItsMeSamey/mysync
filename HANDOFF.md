@@ -2,6 +2,103 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+### Current round 24: APK checks passed; physical geometry pending
+
+Round 24 addresses the landscape-IME clipping observed on Main's then-installed
+round-23 APK. Its three-file production/provenance change lets
+`NativeBoundedDialogContentLayout` reclaim only available top spacing when the
+naturally measured Name field needs more body height. Only the Add
+`SyncNativeDialog` opts in; `UPSTREAM.json` records the adaptation. Title,
+horizontal gutters and footer/action dimensions are preserved. The existing
+oversized-field native fallback and R23 reveal behavior remain intact.
+
+Original production failed the stronger **pre-input** label-paint oracle on
+API 28 and 35. The identical frame-driven regression now passes, with the label
+and full editor visible before typing and after unassisted continued input.
+The final2 matrix has 26 passes: ten standalone checks and three Main-hosted
+controls per SDK, with no failures, errors or skips. All four phases retain the
+same unchanged 3,218-entry source inventory, SHA-256
+`c888436375dd8589ff1b5377cc5a4a535c4a9affb55e837352433481216ec305`.
+Earlier weak-oracle passes and the diagnosed out-of-frame fixture clock failure
+are retained separately and excluded from these 26. See
+`council-round24-qualified-tests-v2.json`, Astra's framed regression review and
+Sol's final2 Main/matrix review in the qualification kit.
+
+Published source is Main `2fab231acaaaf5d7cd50d3ed49ff27a22deff2fa` and
+Sync `426db706c3e7d2c4f521e2bb02bc837dc37eeb04`; pushes `95efb6/0` and
+`d28f88/0` and exact remote heads are recorded in
+`council-round24-source-commits.json`.
+
+Both R24 applications now have completed Debug/Release assemblies and package
+checks on inventory `c8884363…`. Main2 completed `61929c/0`; v3 verification/QA
+checks completed `654479/0`, with independent artifact review. Sync2 completed
+`8d6b30/0`; v4 verification/QA checks completed `02cf07/0`, independently
+reviewed in `council-r24-sync-apk-review.md`. The receipts record
+package/API 28/37, notices and alignment success; QA packaging preserves all
+payload entries (Main 736, Sync 168). Main R8 and Release vital lint passed.
+The exact QA Release identities are:
+
+- Main: `d5f76963df02b35f5caee510f0d7c2a44825f563057e740dddd1552b891c425d`.
+- Sync: `1265b1f6abaa2ac204655663c0cbef488993583d1469b3baf274eb431c9ac6ac`.
+
+Main1's daemon disappearance during vital analysis after R8 remains a separate
+unchanged-source failure. Sync1 failed with explicit Java heap exhaustion during
+native-ui Kotlin compilation. Separate serial stages then restored Debug output
+FROM-CACHE and reused Release UP-TO-DATE output; they did not establish a fresh
+compiler pass or a heap-problem fix. Combined Sync2 subsequently assembled both
+variants successfully. No source or toolchain resource-setting change is claimed.
+
+The 376-entry R24 regression archive retains 15 phases and the 26 final2 passes,
+with invalid/diagnostic attempts kept separate. Archive SHA-256:
+`0eceb36cbe7d561b8cb9fd38f791e3680790d037a389c575e9749fbe597073d2`.
+Local verification and the exact DC full-member readback `144726/0` are recorded
+in `council-round24-regression-retention.json` and its
+`council-round24-regression-remote-verification.json` sidecar.
+The completed 119-entry APK/source archive retains all six exact APKs, their
+qualification and independent artifact reviews, failed attempts and both
+compiler-staging phases. Local verification `2b514d/0` and DC full-member
+verification `146251/0` agree on SHA-256
+`f2d28ef76f1b5b7d04fc2ed4f81d68adcef49dd4240e1c1541a847088eb9df19`.
+See `council-round24-apk-retention.json`; the source freeze is closed. The R23
+APK/archive records below remain historical.
+
+Main's exact R24 QA APK is installed by a preserving update (`145396/0`), with
+unchanged UID and incoming caller; the independent install review accepts that
+scope. The subsequent phone turn A reached Files only and returned to the exact
+Inject caller (`145801/0`). Turn B refused launch before input (`145860/1`): a
+focused freeform Reverb window and Launcher were both resumed on Display0.
+That turn was closed/released (`145867`); a v6 admission proposal is pending.
+These turn outcomes are parent-reported current status, not a geometry pass.
+No R24 Add/landscape-label/real-IME geometry acceptance or fullscreen-extraction
+result is established. Standalone Sync's last confirmed install remains R17.
+
+### Round 25: completed Linux chooser cancellation flow
+
+Round 25 exercised the unchanged R18 Sync Linux Release executable
+`6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`
+with a real Zenity directory chooser on private X11. A rapid double-click burst
+produced one chooser invocation. Ordinary WM close returned to the draft;
+typing `1` without refocusing succeeded. Reopening and visible Cancel returned
+again; unassisted `2` produced exact `R25 chooser draft12`. No folder was
+confirmed or saved; persisted configuration stayed unchanged. Sync exited
+normally with code 0 and the recorded owned processes were cleaned up.
+
+Independent review accepted the images, hashes and ownership/closure records.
+The black transitional chooser capture received no input; a fresh visible
+capture preceded closing. The earlier display-number fixture failure occurred
+before app launch and remains separate. This is Zenity fallback evidence, not
+portal, connected-operation, saved-folder or other-platform qualification.
+The 55-entry archive was verified locally and on DC (`144339/0`), SHA-256
+`6ee9570f4535ae5a0c80b700070bc93b97fd8a12b7b9abfc7f7fd99a3451a104`.
+See `council-round25-native-retention.json` and
+`council-r25-native-chooser-independent-review.md`.
+
+Whole-product readiness remains open. Platform gaps remain as recorded in
+Main's `docs/platform-readiness.md`. Older sections below retain their
+round-specific artifact identities and historical status.
+
+### Earlier round 23: historical source and APK checkpoint
+
 Round 23 fixes the floating Name label being clipped after hardware keyboard
 navigation returns from a lower mode chip in a short Add dialog. The reveal
 includes the full named field when it fits the visible viewport, including
@@ -40,12 +137,42 @@ All six APKs and their build/check/review records are retained in the 73-entry
 `b9565764a53bc053ede582a58476f04f52eeceb745feca39491808f05efdc4d2`.
 See `council-round23-apk-retention.json` for paths and verification receipts.
 
-No round-23 APK has been installed. Last confirmed phone installations remain
-Main round 14 and Sync round 17; re-observe them before any update. The next
-physical flow is Main-hosted draft rotation, input without refocusing, Cancel
-and fresh reset, using fresh shared-phone coordination. Its preparation and
-helper recovery checks do not count as device execution. Do not replay the
-completed standalone Back flow or the completed JVM keyboard probes.
+Main's round-23 QA Release is now installed by an ordinary preserving update.
+The exact installed digest matches the qualified APK above; UID and incoming
+caller task/window/user were unchanged. Sol accepted the original installation
+receipts. The 164-entry `council-r23-main-preparation.zip` retains those receipts,
+the reviewed UI helper and its clearly separated synthetic recovery checks;
+all member hashes, sizes, modes and CRCs were verified locally and on DC.
+Archive SHA-256:
+`402139c7085d5f72d81bedfcf788ef144906a9271384c29a575b691cdac13e0c`.
+See `council-r23-main-preparation-retention.json` in the qualification kit.
+
+The bounded round-23 Main physical flow is now completed and reviewed on that
+exact QA APK: shell-requested portrait-to-landscape replacement has same-PID
+destroy/create/resume evidence; `-after` typing continued without refocusing;
+one Back hid the IME with Send only retained, and Cancel closed the draft.
+Original angle 0/free mode was restored. A later HOT resume and fresh Add showed
+empty Name/default Send and receive; Cancel and final return completed.
+
+The first caller (Inject task39082/windowdc537bd) was superseded during a yielded
+interval; its exact restoration is not claimed. Peer update/reopen is reported
+context, while the changed identity is observed. Final Back restored the exact
+fresh caller, user0/task39151/windowae2bc5a. Closure `142214/0`, release
+`142216/0` and message40971 record no remaining job, claim or restoration debt.
+
+The R23 landscape capture clips the Name label on that APK. R24 addresses it
+in JVM tests and is now installed in Main; its physical geometry validation is
+still pending.
+No fullscreen IME extraction occurred. No chooser/Save/new-folder, hardware-key
+traversal or whole-product qualification follows. See
+`council-r23-main-physical-summary.json`, the final physical review and the
+independent closure review. The 181-entry archive was verified locally and on
+DC, SHA-256
+`a17b8e768981bef9ae0f5598d1152916486a41a1e557e439c0def9af69a5de6e`.
+After fresh DC readback `144903/0`, its local duplicate was retired; the verified
+DC archive remains. See `council-r23-main-physical-retention.json` and
+`council-r24-memory-archive-retirement.json`. Standalone Sync's last confirmed
+installation remains round17; the completed standalone Back flow is separate.
 
 Whole-product readiness remains open. Main's `docs/platform-readiness.md`
 records each target's remaining build/runtime gaps. Authenticated Actions

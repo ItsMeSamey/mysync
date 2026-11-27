@@ -444,6 +444,228 @@ class DashboardRowIdentityTest {
         }
     }
 
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi", shadows = [NoNativeLibrary::class])
+    fun mainHostedSyncNameKeepsFocusAfterVirtualKeyboardText() {
+        assertMainHostedSyncNameContinuity(updateTimestamp = false)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi", shadows = [NoNativeLibrary::class])
+    fun mainHostedSyncNameKeepsFocusAfterTimestampOnlyUpdate() {
+        assertMainHostedSyncNameContinuity(updateTimestamp = true)
+    }
+
+    private fun assertMainHostedSyncNameContinuity(updateTimestamp: Boolean) {
+        check(!mainSyncNaturalFrames && NoNativeLibrary.syncUiCatalogCalls.isEmpty())
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs = application.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        val originalSets = prefs.getString("sets", null)
+        assertTrue(originalSets == null || JSONArray(originalSets).length() == 0)
+        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+        val grantNotification = android.os.Build.VERSION.SDK_INT >= 33 &&
+            application.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(false, true))
+        mainSyncNaturalFrames = true
+        try {
+            if (grantNotification) shadowOf(application).grantPermissions(permission)
+            withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+                val activity = controller.get()
+                val account = requireNotNull(owner.snapshot().identity).publicId
+                val generation = owner.snapshot().accountGeneration
+                val folderName = "Paused local archive"
+                val oldTimestamp = 1_700_000_000_000L
+                val newTimestamp = oldTimestamp + 60_000L
+                val row = JSONObject().put("id", "c".repeat(32)).put("name", folderName)
+                    .put("tree_uri", "content://test.documents/tree/root").put("group_ids", JSONArray())
+                    .put("account_id", account).put("enabled", false)
+                    .put("mode", com.smallthingz.centeralsync.SyncMode.SendReceive.wireName)
+                    .put("last_sync_ms", oldTimestamp)
+                val seededSets = if (updateTimestamp) JSONArray().put(row).toString() else originalSets
+                if (updateTimestamp) assertTrue(prefs.edit().putString("sets", seededSets).commit())
+
+                fun timestampLabel(value: Long): String {
+                    val locale = activity.resources.configuration.locales[0]
+                    val format = java.text.DateFormat.getDateTimeInstance(
+                        java.text.DateFormat.SHORT, java.text.DateFormat.SHORT, locale)
+                    return "Last sync activity: ${format.format(java.util.Date(value))}"
+                }
+                fun workspaceShows(label: String) = activityNodes(controller).filterIsInstance<TextView>().any {
+                    it.text.toString() == label && it.isAttachedToWindow && it.isShown &&
+                        it.isLaidOut && !it.isLayoutRequested
+                }
+                fun addButton() = button(activityNodes(controller), "Add folder")
+                openMeasuredPrimary(controller, "Files")
+                awaitFrame(controller, "real Main Folder sync workspace is ready") {
+                    val content = if (updateTimestamp) workspaceShows(folderName) && workspaceShows(timestampLabel(oldTimestamp))
+                    else workspaceShows("Choose what stays together")
+                    content && addButton()?.let { it.isEnabled && it.isAttachedToWindow && it.isLaidOut } == true
+                }
+                assertTrue(NoNativeLibrary.syncUiCatalogCalls.contains("list_resources"))
+                assertNull(shadowOf(activity).nextStartedActivityForResult)
+                click(requireNotNull(addButton()))
+                fun form() = removeDialog("New sync space")
+                awaitFrame(controller, "ordinary portrait Add lays out empty Name and its actions") {
+                    val current = form() ?: return@awaitFrame false
+                    val decor = requireNotNull(current.first.window).decorView
+                    val name = current.second.filterIsInstance<EditText>().singleOrNull() ?: return@awaitFrame false
+                    val visible = android.graphics.Rect()
+                    decor.isAttachedToWindow && decor.windowToken != null && name.isAttachedToWindow &&
+                        name.isEnabled && name.isShown && name.isLaidOut && !name.isLayoutRequested &&
+                        name.getGlobalVisibleRect(visible) && visible.width() == name.width && visible.height() == name.height &&
+                        button(current.second, "Choose folder")?.isEnabled == true && button(current.second, "Cancel")?.isEnabled == true
+                }
+                val (dialog, fields) = requireNotNull(form())
+                val decor = requireNotNull(dialog.window).decorView
+                val token = requireNotNull(decor.windowToken)
+                val name = fields.filterIsInstance<EditText>().single()
+                assertEquals("", name.text.toString())
+                assertTrue(fields.filterIsInstance<NativeChip>().single { it.text.toString() == "Send and receive" }.isChecked)
+                controller.windowFocusChanged(false)
+                val windowRoot = requireNotNull(decor.parent)
+                check(windowRoot.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(windowRoot).callWindowFocusChanged(true)
+                awaitFrame(controller, "Add dialog owns its window input") { decor.hasWindowFocus() }
+                // Use the existing Main dialog fixture's single initial focus operation.
+                // From this point forward, all editing must retain that focus unaided.
+                focus(controller, name)
+                assertTrue("Name and Add must own the same focused window before input",
+                    decor.hasWindowFocus() && name.hasWindowFocus() && decor.findFocus() === name)
+
+                // Use the same public window-directed path as dispatchWindowTab, with the
+                // Android virtual keyboard's printable keycodes and no text/selection assignment.
+                val input = BaseInputConnection(decor, false)
+                fun sendKey(code: Int, modifiers: Int = 0) {
+                    val start = android.os.SystemClock.uptimeMillis()
+                    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                        input.sendKeyEvent(
+                            KeyEvent(start, android.os.SystemClock.uptimeMillis(), action, code, 0, modifiers,
+                                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+                    }
+                }
+                fun afterFrames(stage: String) {
+                    val hostDecor = activity.window.decorView
+                    var frames = 0
+                    val frame = object : Runnable {
+                        override fun run() {
+                            if (++frames == 1) hostDecor.postOnAnimation(this)
+                        }
+                    }
+                    hostDecor.postOnAnimation(frame)
+                    try { awaitFrame(controller, stage) { frames == 2 } }
+                    finally { hostDecor.removeCallbacks(frame) }
+                }
+                fun state(): String = "uptime=${android.os.SystemClock.uptimeMillis()}, " +
+                    "focused=${decor.findFocus()?.javaClass?.simpleName}, nameFocused=${name.hasFocus()}, " +
+                    "enabled=${name.isEnabled}, attached=${name.isAttachedToWindow}, " +
+                    "windowFocus=${decor.hasWindowFocus()}, touchMode=${name.isInTouchMode}, " +
+                    "imeInsets=${ViewCompat.getRootWindowInsets(name)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())}, " +
+                    "text=${name.text}, caret=${name.selectionStart}/${name.selectionEnd}"
+                var firstFocusDeparture: String? = null
+                var firstDisabledSample: String? = null
+                fun sampleEnabled(stage: String) {
+                    if (!name.isEnabled && firstDisabledSample == null) {
+                        firstDisabledSample = "$stage: ${state()}"
+                        println("R28 Name first disabled sample: $firstDisabledSample")
+                    }
+                }
+                fun assertDraft(stage: String, expected: String) {
+                    sampleEnabled(stage)
+                    println("R28 Name $stage: ${state()}")
+                    assertSame("$stage: same Main Activity", activity, controller.get())
+                    val current = requireNotNull(form()) { "$stage: Add must still be showing" }
+                    assertSame("$stage: same showing Add dialog", dialog, current.first)
+                    assertSame("$stage: same Name editor", name, current.second.filterIsInstance<EditText>().singleOrNull())
+                    assertTrue("$stage: Name stays attached, enabled and in the same window",
+                        name.isAttachedToWindow && name.isEnabled && name.rootView === decor &&
+                            decor.windowToken == token && decor.hasWindowFocus())
+                    assertNull("$stage: no observed Name disablement", firstDisabledSample)
+                    assertEquals("$stage: exact text delivery", expected, name.text.toString())
+                    assertSame("$stage: Name must retain editing focus", name, decor.findFocus())
+                    assertTrue("$stage: Name remains focused", name.hasFocus())
+                    assertNull("$stage: no observed Name focus departure", firstFocusDeparture)
+                    assertEquals("$stage: caret start", expected.length, name.selectionStart)
+                    assertEquals("$stage: caret end", expected.length, name.selectionEnd)
+                    assertTrue("$stage: Choose is enabled at the settled checkpoint",
+                        button(current.second, "Choose folder")?.isEnabled == true)
+                }
+                val focusTrace = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { old, next ->
+                    sampleEnabled("focus callback")
+                    if (firstFocusDeparture == null && old === name && next !== name) {
+                        firstFocusDeparture = "to ${next?.javaClass?.simpleName}: ${state()}"
+                        println("R28 Name first focus departure $firstFocusDeparture")
+                    }
+                }
+                val enabledTrace = android.view.ViewTreeObserver.OnPreDrawListener {
+                    sampleEnabled("pre-draw")
+                    true
+                }
+                val tree = decor.viewTreeObserver
+                tree.addOnGlobalFocusChangeListener(focusTrace)
+                tree.addOnPreDrawListener(enabledTrace)
+                try {
+                    assertStaysAttached(name) {
+                        assertDraft("before input", "")
+                        val draft = "R24-main-draft"
+                        if (updateTimestamp) {
+                            // Seed through the editor without making the refresh case depend on
+                            // the virtual-key burst whose behavior the other case is investigating.
+                            val editorInput = requireNotNull(name.onCreateInputConnection(EditorInfo()))
+                            assertTrue("Name accepts the timestamp fixture's initial draft", editorInput.commitText(draft, 1))
+                            afterFrames("initial editor commit crosses natural Main frames")
+                            assertDraft("before the timestamp-only update", draft)
+                        } else {
+                            sendKey(KeyEvent.KEYCODE_R, KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON)
+                            listOf(KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_MINUS,
+                                KeyEvent.KEYCODE_M, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_I, KeyEvent.KEYCODE_N,
+                                KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_A,
+                                KeyEvent.KEYCODE_F, KeyEvent.KEYCODE_T).forEach { sendKey(it) }
+                            afterFrames("public virtual-keyboard text crosses natural Main frames")
+                            assertDraft("after virtual-keyboard text", draft)
+                        }
+                        assertEquals("Typing leaves the stored folders unchanged", seededSets, prefs.getString("sets", null))
+                        val expectedSets = if (updateTimestamp) {
+                            val updated = JSONArray().put(row.put("last_sync_ms", newTimestamp)).toString()
+                            assertTrue("Publish one fixture timestamp change", prefs.edit().putString("sets", updated).commit())
+                            awaitFrame(controller, "observed sets change renders the new timestamp beneath Add") {
+                                workspaceShows(timestampLabel(newTimestamp)) && !workspaceShows(timestampLabel(oldTimestamp))
+                            }
+                            afterFrames("timestamp-only update crosses natural Main frames")
+                            assertDraft("after the observed timestamp-only update", draft)
+                            updated
+                        } else seededSets
+                        sendKey(KeyEvent.KEYCODE_Z)
+                        afterFrames("unassisted continuation crosses natural Main frames")
+                        assertDraft("after unassisted continuation", "${draft}z")
+                        assertEquals(account, owner.snapshot().identity?.publicId)
+                        assertEquals(generation, owner.snapshot().accountGeneration)
+                        assertEquals(expectedSets, prefs.getString("sets", null))
+                        assertNull(shadowOf(activity).nextStartedActivityForResult)
+                        assertFalse(prefs.contains("pending_folder_picker"))
+                    }
+                } finally {
+                    if (tree.isAlive) {
+                        tree.removeOnGlobalFocusChangeListener(focusTrace)
+                        tree.removeOnPreDrawListener(enabledTrace)
+                    }
+                }
+
+                click(requireNotNull(button(requireNotNull(form()).second, "Cancel")))
+                awaitFrame(controller, "Cancel closes the original draft") { !dialog.isShowing && form() == null }
+                assertNull(shadowOf(activity).nextStartedActivityForResult)
+            }
+        } finally {
+            try {
+                if (updateTimestamp) assertTrue(prefs.edit().putString("sets", originalSets).commit())
+                if (grantNotification) shadowOf(application).denyPermissions(permission)
+            } finally {
+                check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(true, false))
+                NoNativeLibrary.syncUiCatalogCalls.clear()
+                mainSyncNaturalFrames = false
+            }
+        }
+    }
+
     private var mainSyncNaturalFrames = false
 
     private fun assertMainHostedSyncDraftRecreation(rotateToLandscape: Boolean, largeFont: Boolean = false) {

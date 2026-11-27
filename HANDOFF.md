@@ -2,6 +2,59 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 23 fixes the floating Name label being clipped after hardware keyboard
+navigation returns from a lower mode chip in a short Add dialog. The reveal
+includes the full named field when it fits the visible viewport, including
+Android's direct child-focus path. Oversized or unsettled fields retain native
+caret behavior; disabled focus-reveal hints are respected. Tested source and
+regressions are upstream as `58a02bf23b593f391ea3f7373050ab9e96d3a73c`.
+
+The original regression failed before the fix on SDK 28 and 35, with captured
+paint showing the clipped label. The unchanged regression now passes on both.
+Nine standalone checks per SDK cover keyboard navigation, oversized validation,
+continued input, Cancel/reset and earlier restoration controls. Three Main-hosted
+checks per SDK cover recreation, rotation and large-font rotation: 24 selected
+passes, no failures or skips. All four final runs used the same unchanged
+3,218-entry source inventory, SHA-256
+`1bc5910efbbd5aba39c95b197900a178f0a3e07d84108c9c28b4b6eb4d475456`.
+Sol and Astra accepted the retained evidence within those JVM scopes.
+
+The 234-entry `council-round23-regression-evidence.zip` is verified locally and
+on DC, including all member hashes, sizes, modes and CRCs. Archive SHA-256:
+`67d64d53be70ef2bbc2bd78da43362784d0a4fdb682a827347ef8ed3e92c940b`.
+It preserves invalid fixture/oracle attempts separately from valid baseline
+failures and final qualification. See `council-round23-regression-retention.json`.
+
+Both applications' fresh Debug and Release builds and package checks passed
+against that same source inventory. Main passed R8 and Release vital lint;
+Sync passed Release vital lint and is not R8-minified. Package/API 28/37,
+attribution, alignment and Main ARM64 JNI provenance checks passed. QA packaging
+preserved all payload entries (Main 736, Sync 168). Independent artifact reviews
+accepted the exact outputs. The QA Release SHA-256 identities are:
+
+- Main: `d34e94479c916d9d562fd82456346d4480e8feb52e124b54bb397b3e29e2f655`.
+- Sync: `398a3831194c02400b97db271e9af1d394ad0e9e3c44aec8d615371a508e76bb`.
+
+All six APKs and their build/check/review records are retained in the 73-entry
+`council-round23-apk-evidence.zip`, verified locally and on DC. SHA-256:
+`b9565764a53bc053ede582a58476f04f52eeceb745feca39491808f05efdc4d2`.
+See `council-round23-apk-retention.json` for paths and verification receipts.
+
+No round-23 APK has been installed. Last confirmed phone installations remain
+Main round 14 and Sync round 17; re-observe them before any update. The next
+physical flow is Main-hosted draft rotation, input without refocusing, Cancel
+and fresh reset, using fresh shared-phone coordination. Its preparation and
+helper recovery checks do not count as device execution. Do not replay the
+completed standalone Back flow or the completed JVM keyboard probes.
+
+Whole-product readiness remains open. Main's `docs/platform-readiness.md`
+records each target's remaining build/runtime gaps. Authenticated Actions
+queries found no runs for Main `dfee1c83` or Sync `58a02bf2`; both checked-in CI
+workflows are manual and their jobs are disabled, so they supply no additional
+platform evidence. All implementation and compilation remained local.
+
+### Earlier round 22
+
 Round 22 fixes deferred Name restoration stealing newer accepted Cancel keyboard
 focus while an Add draft waits for readiness. A single temporary input observer
 now tracks Name and scroll restoration independently and returns the original

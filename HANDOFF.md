@@ -15,20 +15,31 @@ Main's handoff.
 First-party Sync code is licensed under GPL-3.0-only. See [LICENSE](LICENSE)
 and [NOTICE](NOTICE). Imported components retain their own licenses and
 attribution. See the [distribution instructions](distribution/README.md) for
-APK notices and standalone Linux packaging. The Linux notice source checks
-passed. The final distribution ZIP and its runtime checks remain open.
+APK notices and standalone Linux packaging. Main's migration status records the
+verified Linux distribution and native local-folder persistence check on the
+unchanged desktop sources at Sync `9a2b62c`.
 
-The Kotlin-UI port targets Android 9+ (API 28). Main8 passed 148 of 162
-ordinary JVM cases and Sync4 passed 54 of 55. Both exited 1 with no skips.
-Sync5 reran the 19-case native UI class after a fixture correction: all 19
-passed, exit 0, with no skips. The other 36 Sync cases passed in Sync4 on the
-same production code. Debug and Release APK assembly passed, including Release
-vital lint. Both APKs have the expected application ID, API 28 minimum and API
-37 target, pass ZIP alignment, and contain the two exact first-party files and
-all 34 Kotlin-UI notice/provenance files. Neither Sync APK contains native
-libraries. Release remains an unsigned qualification artifact. Physical phone
-checks and a complete indexed external runtime dependency notice collection
-remain open. Use Main's migration status for the full platform evidence.
+The Kotlin-UI port targets Android 9+ (API 28). This checkpoint separates an
+unavailable optional group catalog from mandatory account and folder discovery.
+Local folder selection stays available only after mandatory discovery succeeds;
+the group warning remains visible. A draft with selected unavailable groups
+must clear them before choosing a local folder. Existing access checks remain
+unchanged.
+
+Sync7 passed all 59 selected ordinary UI cases, including both new regressions,
+with no failures, errors or skips and unchanged sources. Main's affected
+dashboard and managed-folder UI checks passed all 50 cases on the same feature
+sources. Its first attempt stopped before tests because the notice step lacked
+Cargo on PATH; the corrected command passed. These JVM results do not establish
+that the physical standalone startup blocker is fixed.
+
+The prior Sync `9a2b62c` Debug/Release APKs passed identity, API 28/37, alignment,
+all 34 exact Kotlin-UI notice files and 49 runtime dependency notices, with no
+native libraries. The fresh physical profile still had disabled Add controls
+on that baseline after normal setup. New Debug/Release builds, package checks
+and physical folder save/cold-reopen qualification for this UI fix are pending.
+Use Main's migration status for the full platform evidence. Windows native
+execution and macOS build/runtime remain unavailable and unverified.
 
 Build outputs, generated data/logs and dependency caches stay outside Git.
 Main's handoff gives the pinned download and checksum for the omitted Gradle

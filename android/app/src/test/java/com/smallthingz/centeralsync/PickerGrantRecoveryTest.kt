@@ -814,6 +814,7 @@ internal class AccountTestProvider : android.content.ContentProvider() {
         mutationCalls.joinToString("\n") { it.stackTraceToString() }
     }
     var groups = JSONArray()
+    @Volatile var beforeRead: (String) -> Unit = {}
     @Volatile var availableResources = JSONArray()
     @Volatile var canWrite = true
     var groupReads = 0
@@ -853,8 +854,8 @@ internal class AccountTestProvider : android.content.ContentProvider() {
                 }
                 JSONObject.NULL
             }
-            "list_groups" -> { groupReads++; groups }
-            "list_resources" -> availableResources
+            "list_groups" -> { beforeRead(operation); groupReads++; groups }
+            "list_resources" -> { beforeRead(operation); availableResources }
             "get_resource_access" -> syncFixtureAccess(JSONObject(extras.getString("request")!!), availableResources, canWrite)
             "log_read" -> JSONArray()
             else -> error("Unexpected account test operation: $operation")

@@ -769,6 +769,76 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
     }
 
+    @Test fun coldFolderDiscoveryKeepsTheChooserAndReportsUnavailableSharing() {
+        val reason = "This operation is outside the app's approved permissions."
+        val warning = "Group sharing is unavailable. $reason"
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.beforeRead = { operation -> if (operation == "list_groups") throw SecurityException(reason) }
+        }
+        val root = host.get().window.decorView
+        val foreground = owner(host)
+        click(root, "Add a folder")
+        val add = dialog()
+        await("Local folder chooser did not show the group warning") {
+            button(add.decor, "Choose folder") != null && text(add.decor, warning) != null
+        }
+        val partial = foreground.state.value.snapshot
+        assertEquals(TEST_SYNC_ACCOUNT, partial.accountId)
+        assertEquals(TEST_SYNC_PROVIDER_GENERATION, partial.providerGeneration)
+        assertTrue(partial.availableAccessCurrent)
+        assertFalse(partial.sharingProjectionAvailable)
+        assertTrue(partial.groups.isEmpty())
+        click(add.decor, "Cancel")
+
+        provider.beforeRead = {}
+        assertTrue(foreground.submit(SyncForegroundAction.RefreshAndSync))
+        await("A successful empty group catalog did not clear its warning") {
+            val state = foreground.state.value
+            !state.busy && state.snapshot.sharingProjectionAvailable && state.snapshot.groups.isEmpty() &&
+                warning !in state.snapshot.errors && text(root, warning) == null
+        }
+
+        provider.beforeRead = { operation ->
+            if (operation == "list_groups") throw SecurityException(reason)
+            if (operation == "list_resources") error("Folder catalog failed")
+        }
+        assertTrue(foreground.submit(SyncForegroundAction.RefreshAndSync))
+        await("A failed mandatory folder read retained chooser readiness") {
+            val state = foreground.state.value
+            !state.busy && state.snapshot.accountId == null && !state.snapshot.availableAccessCurrent &&
+                !state.snapshot.sharingProjectionAvailable && text(root, "Folder catalog failed") != null &&
+                button(root, "Add a folder") == null
+        }
+    }
+
+    @Test fun unavailableGroupCatalogRequiresClearingADraftGroupBeforeChoosing() {
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.groups = JSONArray().put(JSONObject().put("id", "group").put("name", "Family")
+                .put("members", JSONArray().put(JSONObject().put("public_key", TEST_SYNC_ACCOUNT).put("role", "admin"))))
+        }
+        click(host.get().window.decorView, "Add folder")
+        val add = dialog()
+        fun chip(name: String) = add.decor.descendants().filterIsInstance<NativeChip>()
+            .singleOrNull { it.text.toString() == name && it.isShown }
+        requireNotNull(chip("Family")).performClick()
+        await("Group selection did not settle") { chip("Family")?.isChecked == true }
+        provider.beforeRead = { operation ->
+            if (operation == "list_groups") throw CenteralRequestRejected("permission_denied", "Cannot list groups", operation, null)
+        }
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("The draft kept its old group available") {
+            !owner(host).state.value.busy && chip("Family") == null && chip("Unavailable group")?.isChecked == true &&
+                text(add.decor, "Group sharing is unavailable. Cannot list groups") != null &&
+                button(add.decor, "Choose folder") == null
+        }
+        requireNotNull(chip("Unavailable group")).performClick()
+        await("Clearing the draft group did not enable local selection") { button(add.decor, "Choose folder") != null }
+    }
+
     @Test fun changedAccountCannotEditOrLaunchRestoredDraft() {
         lateinit var provider: AccountTestProvider
         val host = standalone {

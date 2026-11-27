@@ -199,7 +199,7 @@ internal class RepositorySyncForegroundBackend(
 ) : SyncForegroundBackend {
     private val application = context.applicationContext
     private val prefs = application.getSharedPreferences("sync", Context.MODE_PRIVATE)
-    private var groups = emptyList<Group>()
+    private var groupCatalog: SyncGroupCatalog? = null
     private var available = emptyList<AvailableSet>()
     private var consumedPickerRevision = 0L
     private data class DiscoveryOwner(val accountId: String, val providerGeneration: String?)
@@ -208,18 +208,19 @@ internal class RepositorySyncForegroundBackend(
     private var reusedFolderSelection: SyncSet? = null
     private var detachedFolder: SyncSet? = null
     private var sharingReview: SyncSharingReview? = null
-    private var sharingProjectionAvailable = false
 
     override fun snapshot(): SyncForegroundSnapshot {
         val saved = repository.sets()
         val feedback = repository.savedFolderFeedback()
+        val loadedGroups = groupCatalog as? SyncGroupCatalog.Loaded
+        val groupWarning = (groupCatalog as? SyncGroupCatalog.Unavailable)?.warning
         return SyncForegroundSnapshot(
-            saved, groups, available, feedback.errors,
+            saved, loadedGroups?.groups.orEmpty(), available, feedback.errors + listOfNotNull(groupWarning),
             null, consumedPickerRevision, discoveryOwner?.accountId, reusedFolderSelection,
             detachedFolder = detachedFolder,
             providerGeneration = discoveryOwner?.providerGeneration,
             sharingReview = sharingReview,
-            sharingProjectionAvailable = sharingProjectionAvailable,
+            sharingProjectionAvailable = loadedGroups != null,
             availableAccessCurrent = availableFolderAccess.isCurrent(discoveryOwner),
             localResults = repository.localResults(saved),
             folderActivity = repository.folderActivity(saved, discoveryOwner?.accountId, discoveryOwner?.providerGeneration),
@@ -263,25 +264,21 @@ internal class RepositorySyncForegroundBackend(
     private suspend fun discover(expectedOwner: DiscoveryOwner?): DiscoveryOwner = availableFolderAccess.discover {
         if (discoveryOwner === expectedOwner) {
             discoveryOwner = null
-            groups = emptyList()
             available = emptyList()
         }
-        sharingProjectionAvailable = false
+        groupCatalog = null
         val discovery = repository.discover()
-        groups = discovery.groups
-        sharingProjectionAvailable = true
+        groupCatalog = discovery.groupCatalog
         available = discovery.available
         DiscoveryOwner(discovery.accountId, discovery.providerGeneration).also { discoveryOwner = it }
     }
 
     private suspend fun refreshSharing(): DiscoveryOwner = availableFolderAccess.refreshGroups {
-        groups = emptyList()
-        sharingProjectionAvailable = false
+        groupCatalog = null
         val discovery = repository.discoverSharing()
         val current = DiscoveryOwner(discovery.accountId, discovery.providerGeneration)
         if (discoveryOwner != current) available = emptyList()
-        groups = discovery.groups
-        sharingProjectionAvailable = true
+        groupCatalog = discovery.groupCatalog
         discoveryOwner = current
         current
     }
@@ -356,8 +353,7 @@ internal class RepositorySyncForegroundBackend(
                         sharingReview = repository.reviewGroupSharing(action.expectedSet, action.groupId, action.isRevocation)
                     is SyncForegroundAction.ApplySharing -> availableFolderAccess.applySharing {
                         // An unknown reply must not leave old grants presented as current.
-                        groups = emptyList()
-                        sharingProjectionAvailable = false
+                        groupCatalog = null
                         val confirmed = checkNotNull(confirmedSharing)
                         repository.applySharing(confirmed)
                         if (confirmed.isActiveReview) usedOwner = refreshSharing()
@@ -375,8 +371,7 @@ internal class RepositorySyncForegroundBackend(
                 // Clear only the binding this action used or published. A later, distinct
                 // refresh may admit a new owner; this failed action never rebinds itself.
                 discoveryOwner = null
-                groups = emptyList()
-                sharingProjectionAvailable = false
+                groupCatalog = null
                 availableFolderAccess.invalidate()
                 available = emptyList()
             }

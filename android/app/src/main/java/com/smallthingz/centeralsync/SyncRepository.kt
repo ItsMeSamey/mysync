@@ -62,7 +62,14 @@ data class Group(val id: String, val name: String, val canShareNewSpace: Boolean
     val grantedResourceIds: Set<String>? = null)
 
 data class AvailableSet(val id: String, val name: String, val accountId: String? = null, val canWrite: Boolean? = null)
-internal data class SyncDiscovery(val groups: List<Group>, val available: List<AvailableSet>, val accountId: String, val providerGeneration: String? = null)
+internal sealed interface SyncGroupCatalog {
+    data class Loaded(val groups: List<Group>) : SyncGroupCatalog
+    data class Unavailable(val warning: String) : SyncGroupCatalog
+}
+internal data class SyncDiscovery(val groupCatalog: SyncGroupCatalog, val available: List<AvailableSet>,
+    val accountId: String, val providerGeneration: String?) {
+    val groups get() = (groupCatalog as? SyncGroupCatalog.Loaded)?.groups.orEmpty()
+}
 internal data class SyncMutation(val setId: String, val baseline: Entry?, val applied: Entry)
 
 internal const val DISCOVERY_ERROR_KEY = "last_discovery_error"
@@ -812,11 +819,26 @@ class SyncRepository internal constructor(
         }
     } }
 
+    private fun discoveryGroupCatalog(accountId: String): SyncGroupCatalog {
+        if (client.existingOnly) return SyncGroupCatalog.Unavailable("Group sharing is unavailable in this session.")
+        val rows = try {
+            client.groups()
+        } catch (denied: SecurityException) {
+            if (denied.message != "This operation is outside the app's approved permissions.") throw denied
+            return SyncGroupCatalog.Unavailable("Group sharing is unavailable. ${denied.message}")
+        } catch (rejected: CenteralRequestRejected) {
+            if (rejected.operation != "list_groups" || rejected.code != "permission_denied") throw rejected
+            return SyncGroupCatalog.Unavailable("Group sharing is unavailable. ${rejected.message}")
+        }
+        return SyncGroupCatalog.Loaded(rows.objects().map { it.syncGroup(accountId, client.appId) })
+    }
+
     internal suspend fun discover(): SyncDiscovery = owned(errorKey = DISCOVERY_ERROR_KEY) {
         val accountId = currentAccount()
         forAccount(accountId) {
             if (!client.existingOnly) client.registerApp()
-            val groups = if (client.existingOnly) emptyList() else client.groups().objects().map { it.syncGroup(accountId, client.appId) }
+            val groupCatalog = discoveryGroupCatalog(accountId)
+            currentCoroutineContext().ensureActive()
             val attached = sets().map { it.id }.toSet()
             val resources = client.listResources().objects()
             val gateway = client.syncBundleGateway()
@@ -845,12 +867,12 @@ class SyncRepository internal constructor(
                 if (access.any { !it.canRead }) null else candidate.copy(canWrite = access.all { it.canWrite })
             }
             currentCoroutineContext().ensureActive()
-            // Only a complete discovery can resolve its own persisted failure.
+            // The folder catalog is current. Any group warning travels with this discovery.
             if (prefs.contains(DISCOVERY_ERROR_KEY)) {
                 commitChecked(prefs.edit().remove(DISCOVERY_ERROR_KEY), listOf(DISCOVERY_ERROR_KEY),
                     "Cannot save discovery result")
             }
-            SyncDiscovery(groups, available, accountId, client.providerGeneration)
+            SyncDiscovery(groupCatalog, available, accountId, client.providerGeneration)
         }
     }
 
@@ -860,7 +882,7 @@ class SyncRepository internal constructor(
         val account = currentAccount()
         forAccount(account) {
             val groups = client.groups().objects().map { it.syncGroup(account, client.appId) }
-            SyncDiscovery(groups, emptyList(), account, client.providerGeneration)
+            SyncDiscovery(SyncGroupCatalog.Loaded(groups), emptyList(), account, client.providerGeneration)
         }
     }
 

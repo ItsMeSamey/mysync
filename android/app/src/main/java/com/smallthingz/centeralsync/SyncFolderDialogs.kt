@@ -70,6 +70,7 @@ private fun NativeSyncScreen.addDialog(add: SyncDialogRoute.Add) {
     val screen = this
     val same = add.account == snapshot.accountId
     val allowed = canChoose && same
+    fun groupsReady() = draft.groups.isEmpty() || snapshot.sharingProjectionAvailable
     val invalidName = syncSpaceNameError(draft.name.trim())
     if (snapshot.accountId != null && !same) draft.editingAccount = null
     modal("add:${add.account}", "New sync space", cancel = ::dismissFolderDraft, content = {
@@ -113,8 +114,8 @@ private fun NativeSyncScreen.addDialog(add: SyncDialogRoute.Add) {
         }
     }, actions = {
         actions("create", SyncAction(draftDismissLabel(), click = ::dismissFolderDraft),
-            SyncAction("Choose folder", allowed && invalidName == null) {
-                if (draft.route == add && syncSpaceNameError(draft.name.trim()) == null)
+            SyncAction("Choose folder", allowed && invalidName == null && groupsReady()) {
+                if (draft.route == add && groupsReady() && syncSpaceNameError(draft.name.trim()) == null)
                     choose(PendingFolderOperation(draft.name, draft.groups.toSet(), null, add.account, draft.selectedMode))
             })
     })

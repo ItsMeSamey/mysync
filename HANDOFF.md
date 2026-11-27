@@ -1,5 +1,31 @@
 # CenteralSync source checkpoint
 
+Round 18 fixes Linux Name Enter after canceling a replacement folder chooser.
+Opening that chooser clears the previous error while preserving the chosen path.
+Retry is now primary whenever a path remains, so cancellation returns Name Enter
+to Save instead of reopening the chooser. No-path drafts still choose a folder;
+the explicit Choose folder action remains available. The fix and additive
+regression are upstream as `acc425f1432446eb9d21ab3ada82f7eed4ba5ce9`.
+
+The real widget/reducer regression at 560x480 reproduced the intended final
+failure before the fix and passed afterward. Each invocation ran exactly one
+named test, with 123 others filtered; actual exits were 101 and 0. Both runs
+preserved their 1,614-entry source inventories. Across runs, only the staged UI
+file changed, by one production line; the same 57-line regression and every
+original assertion remained intact. Independent source and runtime reviews
+accepted the causal result. Both test executables, logs and source snapshots
+remain preserved locally.
+
+This checks keyboard dispatch, retained draft fields and reducer-returned focus.
+The chooser future is not polled and Save is not dispatched; native picker,
+persistence, visual and Windows/macOS behavior are not established by this test.
+Production Release compilation/qualification is the next step and has not yet
+completed. See `council-round18-final-runtime-review.md` and
+`council-round18-source-publication.json` in the qualification kit. Production
+readiness remains incomplete.
+
+## Earlier round 17
+
 Round 17 fixes the canceled Add dialog reopening when Activity replacement
 occurs before Back's exit animation advances. Shared Kotlin-UI exposes accepted
 dismissal separately from an active or canceled predictive gesture. Sync omits
@@ -32,10 +58,6 @@ Archive SHA-256
 and every member were verified locally and on DC. Receipts are
 `council-round17-qualified-tests.json`, `council-r17-sync-apks-1` and
 `council-round17-retention.json` in the qualification kit.
-
-The next local UI check concerns Name Enter after canceling a replacement Linux
-folder chooser. Its baseline has been launched; this checkpoint claims no Linux
-result. Production readiness remains incomplete.
 
 ## Earlier round 12
 

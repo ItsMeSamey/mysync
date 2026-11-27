@@ -1,5 +1,57 @@
 # CenteralSync source checkpoint
 
+Round 22 fixes deferred Name restoration stealing newer accepted Cancel keyboard
+focus while an Add draft waits for readiness. A single temporary input observer
+now tracks Name and scroll restoration independently and returns the original
+accessibility delegates when both finish. Source and regression tests are
+upstream as `e984da4b682cc604a937cfa04137f968f064d678`.
+
+The same regression failed at the intended assertion before the fix on SDK 28
+and 35. Seven standalone cases per SDK now pass, including no-input and rejected
+input controls plus both restoration-completion orderings. Main's existing
+embedded draft recreation/cancellation control also passed on both SDKs:
+16 final cases, with independent source and runtime review. This establishes
+ACTION_FOCUS keyboard-focus behavior, not general TalkBack or physical input.
+
+Both applications' fresh Debug and Release builds passed. Every build and all
+four final JVM runs used the same unchanged 3,217-entry source inventory
+(SHA-256 `7d611052aa60376ac74490b36e580c301eab0f6e8b976379848e4d62a58805ac`).
+All four APKs passed package/API 28/37, attribution and alignment checks. Main
+passed R8 and Release vital lint, with five ARM64 libraries, 86 Maven artifacts
+and 164 Rust package notices. Sync passed Release vital lint, has no native
+libraries and includes 49 Maven artifact notices. Each app preserves all
+34 Kotlin-UI attribution files. QA packaging preserved every non-signature
+payload entry (Main 736, Sync 168).
+
+The new QA Release SHA-256 identities are:
+
+- Main: `0c1c3e004b4ad54e21d4773beb254d71cc3e2dec06856d5f71287e0ec10008bc`.
+- Sync: `516230fd630ce951a2ed8c6b52dc92db7f987fbb2aeeea9f401686eb7ed1aa3a`.
+
+Neither round-22 APK has been installed. Current physical installs remain
+Sync round 17 and Main round 14; earlier phone results retain their original
+artifact identities. The final JVM evidence is retained in the verified
+97-entry `council-round22-regression-evidence.zip` on DC (SHA-256
+`9dce77ca117fc84e7a54a485064ed4fcd6c527fc70408ef23225c9df6ecbd9f3`).
+APK completion records are `council-r22-main-apk-completion.json` and
+`council-r22-sync-apk-completion.json` in the qualification kit.
+
+Independent Main and Sync artifact reviews accepted these exact outputs.
+The 72-entry `council-round22-apk-evidence.zip` retains all six APKs, original
+build/check receipts and reviews. Its SHA-256 is
+`4100e81613068e3abc069b6778f5909a1dad89ede0aeee2b911c7010679a307c`;
+all member hashes, sizes, modes and CRCs were verified locally and on DC.
+See `council-round22-apk-retention.json` for retained paths.
+
+Whole-product readiness remains open. Linux ARM64, Windows ARM64, both macOS
+architectures and Main Android x86-64 lack required artifact/runtime evidence;
+Windows x86-64 has historical GNU cross-builds, not current MSVC/native proof.
+Only Linux desktop hosts are available. The next distinct local acceptance
+probe exercises real Tab/Shift+Tab navigation through Add; it is written but
+has not run. All implementation and compilation remain local.
+
+## Earlier round 21
+
 Round 21 now qualifies the current standalone Sync QA Release's physical unsaved
 Add flow on the API 36 phone. With `R21-local-draft` entered and Send only
 selected, one ordinary system Back hid the visible keyboard while preserving the
@@ -30,11 +82,6 @@ gestures, Activity recreation or the zero-frame JVM race. Main's current APK
 remains uninstalled; its phone installation is still round 14. Windows/macOS
 native hosts are unavailable. Whole-product readiness remains open. Do not
 replay the completed standalone IME/Back/cancel/reset sequence.
-
-A new independent source review identified a possible deferred Name-focus
-restoration problem after accepted accessibility keyboard focus on Cancel.
-Round 22 is preparing a separating local regression; no runtime reproduction or
-fix is claimed yet. All implementation and compilation remain local.
 
 ## Earlier round 20
 
@@ -298,7 +345,7 @@ verified copies on DC. Release and whole-product qualification remain open.
 
 ## Earlier qualified builds and native workflows
 
-The latest Android change restores the matching folder draft's body scroll
+An earlier Android change restores the matching folder draft's body scroll
 after Activity recreation. Restoration waits for ready rows, yields to newer
 touch, keyboard, accessibility or editor input, and clears on dismissal.
 Eleven focused JVM checks passed with unchanged sources: seven on Robolectric

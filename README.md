@@ -32,10 +32,21 @@ receive read-only updates through Centeral's ACLs.
 This is intentionally an alpha application and protocol consumer. Configuration
 and manifest formats may change without migration or a version bump.
 
-## What works
+## Platform validation
 
-- macOS, Windows, and Linux desktop UI using Iced and the system light/dark mode
-  plus system accent color
+Desktop build targets are Linux, Windows and macOS on x86-64 and ARM64.
+Native Linux x86-64 workflows have been checked on the recorded artifacts;
+Linux ARM64, native Windows and both macOS architectures remain unqualified.
+Historical Windows GNU cross-builds do not establish MSVC or native runtime
+behavior, and Windows ARM64 builds require an unavailable Windows host.
+Android uses a universal APK without native libraries, requires Android 9+,
+and has bounded JVM and API 36 phone evidence. See [HANDOFF.md](HANDOFF.md)
+for the current artifact identities and remaining checks. Intended target
+support is not a production-readiness claim.
+
+## Implemented capabilities
+
+- Desktop UI using Iced, system light/dark mode and system accent color
 - Android 9+ client using Kotlin-UI native Views, Reverb appearance, Storage Access Framework,
   and periodic WorkManager synchronization
 - sync-space discovery on another linked device

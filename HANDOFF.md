@@ -35,9 +35,18 @@ At 560×480, that native executable retained the open draft, selected word and
 focus through real private-system Light → Dark → Light changes. Typing replaced
 the selection without refocusing; Escape cancelled and restored Add folder
 focus. Sync and Main closed normally with exit 0, with no owned children left.
-This run covered the software-rendered X11 session, not a native failed-save
-Retry or picker/save flow. Receipts are `council-linux-package-12n7i84_` and
-`council-linux-native-summary.json`; Windows and macOS native checks remain open.
+An additional native run on the same executable selected an owned nonempty
+folder with an overlong name and observed the exact name-validation error and
+retained path. After correcting the focused Name editor, one Return saved the
+folder without reopening the chooser or using a footer fallback. The new saved
+row appeared, and its name, path and Space ID survived normal close and reopen
+in a new process. Both Sync processes and Main closed with exit 0; the marker
+file was unchanged and no test children remained. Sol/Astra reviewed the input
+helper, including its single-dispatch and positive saved-row proof rules.
+These runs qualify the software-rendered X11 session. Receipts are
+`council-linux-package-12n7i84_`, `council-linux-native-summary.json` and
+`council-linux-native-retry-summary.json`. The round-7 evidence archive has a
+hash-verified copy on DC; Windows and macOS native checks remain open.
 Main's handoff records the full continuation.
 
 This branch preserves standalone and embedded Sync source changes and small

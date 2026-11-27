@@ -206,7 +206,7 @@ internal class MainRootAppearance(
         if (!fromBack) {
             firstBackAt = null
             backWarning = null
-            message = "Apply or Undo appearance changes before changing sections, or press Back twice to discard."
+            message = "Apply or Undo first. Press Back twice to discard."
             observers.notifyChanged()
             return false
         }

@@ -57,7 +57,7 @@ class MainRootAppearanceTest {
             assertTrue(owner.dirty)
             assertEquals(ThemeMode.Dark, owner.mode)
             assertNull(owner.backWarning)
-            assertEquals("Apply or Undo appearance changes before changing sections, or press Back twice to discard.",
+            assertEquals("Apply or Undo first. Press Back twice to discard.",
                 owner.message)
             assertEquals(0, prefs.writes)
             prefs.time += 100
@@ -84,7 +84,7 @@ class MainRootAppearanceTest {
         assertTrue(owner.dirty)
         assertEquals(ThemeMode.Dark, owner.mode)
         assertNull(owner.backWarning)
-        assertEquals("Apply or Undo appearance changes before changing sections, or press Back twice to discard.",
+        assertEquals("Apply or Undo first. Press Back twice to discard.",
             owner.message)
         prefs.time += 100
         assertFalse("Back after a different navigation attempt must start a fresh pair", owner.leave())

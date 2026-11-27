@@ -2604,6 +2604,231 @@ class DashboardRowIdentityTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w320dp-h480dp-port-notnight-mdpi",
+        shadows = [NoNativeLibrary::class, AppearanceSystemBarsRootInsetsShadow::class])
+    fun appearanceNavigationGuidanceKeepsThemeChoicesReachableWithSystemBarsAtLargeFont() {
+        check(!mainSyncNaturalFrames)
+        val priorScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        var modeledInsetsRoot: Any? = null
+        mainSyncNaturalFrames = true
+        try {
+            org.robolectric.RuntimeEnvironment.setFontScale(2f)
+            withDashboard(snapshot()) { controller, _ ->
+                val activity = controller.get()
+                val decor = activity.window.decorView
+                val content = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+                val preferences = activity.getPreferences(Context.MODE_PRIVATE)
+                val preference = "appearance_theme"
+                val originalPreference = preferences.getString(preference, null)
+                val originallyPresent = preferences.contains(preference)
+                val warning = "Press Back again to discard appearance changes."
+                val guidance = "Apply or Undo first. Press Back twice to discard."
+                var body: ScrollView? = null
+                fun option(mode: NativeThemeMode): NativeChip? {
+                    val selector = activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull()
+                        ?: return null
+                    return nodes(selector).filterIsInstance<NativeChip>().singleOrNull {
+                        it.text.toString() == activity.getString(mode.labelRes)
+                    }
+                }
+                fun action(label: String) = activityNodes(controller).filterIsInstance<ReverbSettingsTopBar>()
+                    .singleOrNull()?.let { bar -> nodes(bar).filterIsInstance<ReverbToolbarActionView>()
+                        .singleOrNull { it.accessibilityAction.tooltipText == label }?.accessibilityAction }
+                fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
+                    .singleOrNull { it.label.getText() == "Settings · Choose section" }
+                fun message(text: String) = activityNodes(controller).filterIsInstance<ParagraphView>()
+                    .singleOrNull { it.isShown && it.getText() == text }
+                fun whole(target: View?): Boolean {
+                    target ?: return false
+                    val visible = android.graphics.Rect()
+                    return target.isAttachedToWindow && target.isShown && target.isLaidOut &&
+                        !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
+                        target.getGlobalVisibleRect(visible) && visible.width() == target.width &&
+                        visible.height() == target.height
+                }
+                fun admitted(target: View?, root: View = decor): Boolean = target != null &&
+                    target.rootView === root && target.hasWindowFocus() && target.isEnabled &&
+                    target.isClickable && whole(target) &&
+                    ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+                fun settle() {
+                    repeat(16) { awaitFrame(controller, "natural appearance layout and scroll frame") {
+                        body?.computeScroll()
+                        true
+                    } }
+                }
+                fun reveal(target: NativeChip, stage: String) {
+                    if (!whole(target)) {
+                        assertTrue("$stage: public theme-choice reveal must be accepted",
+                            target.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+                        settle()
+                    }
+                    assertTrue("$stage: full theme choice must be visible and input-admitted", admitted(target))
+                }
+                fun unchanged() {
+                    assertSame(activity, controller.get())
+                    assertSame(decor, activity.window.decorView)
+                    assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+                    assertTrue(decor.isAttachedToWindow && decor.hasWindowFocus())
+                    assertEquals("Status bar inset must remain applied", 24, content.paddingTop)
+                    assertEquals("Navigation bar inset must remain applied", 48, content.paddingBottom)
+                    assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+                    assertEquals(originalPreference, preferences.getString(preference, null))
+                    assertEquals(originallyPresent, preferences.contains(preference))
+                    assertTrue(NoNativeLibrary.requests.isEmpty())
+                }
+                fun assertCompleteMessage(view: ParagraphView, stage: String) {
+                    val text = textGeometry(view)
+                    assertEquals("$stage: actual paragraph font scale", 2f, text.fontScale, 0.001f)
+                    assertTrue("$stage: the scaled line must exceed its scale-1 20sp height",
+                        text.getLineBottom(0) - text.getLineTop(0) > 20f * text.density)
+                    assertFalse("$stage: message text must not overflow its measured height", text.didOverflowHeight)
+                    assertFalse("$stage: message text must not overflow its measured width", text.didOverflowWidth)
+                    val paint = view.originalAccessibilityBoundsInView()
+                    assertTrue("$stage: message needs a positive measured paint viewport", paint.width > 0f && paint.height > 0f)
+                    assertTrue("$stage: first line must fit the padded paint viewport: $paint", text.getLineTop(0) >= paint.top - 0.5f)
+                    assertTrue("$stage: last line must fit the padded paint viewport: $paint",
+                        text.getLineBottom(text.lineCount - 1) <= paint.bottom + 0.5f)
+                    assertTrue("$stage: every line must fit the padded paint viewport width: $paint",
+                        (0 until text.lineCount).all {
+                            text.getLineLeft(it) >= paint.left - 0.5f && text.getLineRight(it) <= paint.right + 0.5f
+                        })
+                    assertFalse("$stage: message must not truncate lines", text.didExceedMaxLines)
+                    assertEquals("$stage: complete message text must be laid out", text.source.length,
+                        text.getLineEnd(text.lineCount - 1))
+                    assertTrue("$stage: complete message view must be visible", whole(view))
+                }
+
+                awaitFrame(controller, "natural 320x480 Main window at font scale 2") {
+                    decor.isLaidOut && !decor.isLayoutRequested && decor.width > 0 && decor.height > 0 &&
+                        activityNodes(controller).filterIsInstance<WorkspaceChrome>().singleOrNull()?.let { whole(it) } == true
+                }
+                assertEquals(320, activity.resources.configuration.screenWidthDp)
+                assertEquals(480, activity.resources.configuration.screenHeightDp)
+                assertEquals(320, activity.resources.displayMetrics.widthPixels)
+                assertEquals(480, activity.resources.displayMetrics.heightPixels)
+                assertEquals(320, decor.width)
+                assertEquals(480, decor.height)
+                assertEquals(2f, activity.resources.configuration.fontScale, 0.001f)
+                val chrome = activityNodes(controller).filterIsInstance<WorkspaceChrome>().single()
+                assertTrue("Fixture: naturally laid-out chrome must be fully inside the window", whole(chrome))
+                // Public inset delivery models a 24dp status bar and 48dp navigation bar.
+                // Production's window binding owns the resulting padding and natural remeasure.
+                val bars = if (android.os.Build.VERSION.SDK_INT == 28) {
+                    modeledInsetsRoot = AppearanceSystemBarsRootInsetsShadow.install(decor)
+                    requireNotNull(decor.rootWindowInsets)
+                } else requireNotNull(androidx.core.view.WindowInsetsCompat.Builder()
+                    .setInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars(),
+                        androidx.core.graphics.Insets.of(0, 24, 0, 0))
+                    .setInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars(),
+                        androidx.core.graphics.Insets.of(0, 0, 0, 48))
+                    .setVisible(androidx.core.view.WindowInsetsCompat.Type.systemBars(), true)
+                    .build().toWindowInsets())
+                assertTrue(content.dispatchApplyWindowInsets(bars).isConsumed)
+                awaitFrame(controller, "natural layout after public system bar insets") {
+                    content.paddingTop == 24 && content.paddingBottom == 48 &&
+                        content.isLaidOut && !content.isLayoutRequested && whole(chrome)
+                }
+                fun settingsEntry() = activityNodes(controller).filterIsInstance<ReverbToolbarActionView>()
+                    .singleOrNull {
+                        it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()
+                            ?.contentDescription?.toString() == "Settings"
+                    }?.accessibilityAction
+                awaitFrame(controller, "fully visible compact Settings action") { admitted(settingsEntry()) }
+                click(requireNotNull(settingsEntry()))
+                awaitFrame(controller, "real clean Settings theme selector") {
+                    option(NativeThemeMode.SYSTEM)?.isChecked == true && option(NativeThemeMode.DARK)?.isLaidOut == true &&
+                        action("Apply")?.isEnabled == false && chooser() != null
+                }
+                val dark = requireNotNull(option(NativeThemeMode.DARK))
+                body = ancestors(dark).filterIsInstance<ScrollView>().first()
+                reveal(dark, "Fixture before the preview")
+                click(dark)
+                awaitFrame(controller, "Dark draft and enabled appearance actions") {
+                    dark.isChecked && admitted(action("Undo")) && admitted(action("Apply"))
+                }
+                val light = requireNotNull(option(NativeThemeMode.LIGHT))
+                val choiceTypography = light.choiceStyle.textStyle
+                val choiceSp = choiceTypography?.sizeSp ?: light.choiceStyle.textSizeSp
+                assertEquals("Theme choice must render its actual large-font recipe",
+                    with(smallthingz.ui.unit.Density(light.context)) { choiceSp.sp.toPx() }, light.textSize, 0.5f)
+                assertTrue(light.textSize > choiceSp * light.resources.displayMetrics.density)
+                unchanged()
+
+                activity.onBackPressedDispatcher.onBackPressed()
+                awaitFrame(controller, "existing dirty Back warning is laid out") {
+                    message(warning)?.let { it.isLaidOut && !it.isLayoutRequested } == true
+                }
+                settle()
+                val oldMessage = requireNotNull(message(warning))
+                assertCompleteMessage(oldMessage, "Fixture existing Back warning")
+                reveal(light, "Fixture existing Back warning")
+                assertTrue("Fixture: old warning leaves navigation usable", admitted(chooser()))
+                assertTrue("Fixture: old warning leaves Undo and Apply usable",
+                    admitted(action("Undo")) && admitted(action("Apply")))
+                val viewport = requireNotNull(body)
+                val oldViewportHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
+                val oldMessageHeight = oldMessage.height
+                val oldLineCount = textGeometry(oldMessage).lineCount
+                assertTrue("Fixture: a whole theme choice fits below the old warning", oldViewportHeight >= light.height)
+                assertTrue(dark.isChecked && !light.isChecked)
+                unchanged()
+
+                // Only real compact navigation: open its dialog and activate the visible Devices row.
+                click(requireNotNull(chooser()))
+                awaitFrame(controller, "current section chooser attaches") {
+                    removeDialog("Choose section")?.first?.window?.decorView?.isAttachedToWindow == true
+                }
+                val dialog = requireNotNull(removeDialog("Choose section")).first
+                val dialogDecor = requireNotNull(dialog.window).decorView
+                // Existing Robolectric window-focus model only; no control focus or layout is manufactured.
+                controller.windowFocusChanged(false)
+                if (!dialogDecor.hasWindowFocus()) {
+                    val windowRoot = requireNotNull(dialogDecor.parent)
+                    check(windowRoot.javaClass.name == "android.view.ViewRootImpl")
+                    Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(windowRoot).callWindowFocusChanged(true)
+                }
+                fun devices() = button(nodes(dialogDecor), "Devices")
+                awaitFrame(controller, "visible Devices choice in the current focused dialog") {
+                    dialog.isShowing && admitted(devices(), dialogDecor)
+                }
+                click(requireNotNull(devices()))
+                awaitFrame(controller, "section chooser dismissed after its one activation") { !dialog.isShowing }
+                controller.windowFocusChanged(true)
+                settle()
+                unchanged()
+                assertNotNull("Rejected navigation must keep the Settings route", chooser())
+                assertSame(dark, option(NativeThemeMode.DARK))
+                assertSame(light, option(NativeThemeMode.LIGHT))
+                assertTrue("Rejected navigation must retain Dark without saving", dark.isChecked && !light.isChecked)
+                val guidanceMessage = requireNotNull(message(guidance))
+                val newViewportHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
+                val newText = textGeometry(guidanceMessage)
+                println("Appearance guidance layout: window=${decor.width}x${decor.height}; " +
+                    "font=${newText.fontScale}; messageHeight=$oldMessageHeight->${guidanceMessage.height}; " +
+                    "lines=$oldLineCount->${newText.lineCount}; body=$oldViewportHeight->$newViewportHeight; " +
+                    "choice=${light.nativeLocalBounds()}; bodyBounds=${viewport.nativeLocalBounds()}; " +
+                    "chrome=${chrome.width}x${chrome.height}; insets=${content.paddingTop}/${content.paddingBottom}")
+                assertCompleteMessage(guidanceMessage, "Navigation guidance")
+                assertTrue("Navigation guidance must leave Undo and Apply fully usable",
+                    admitted(action("Undo")) && admitted(action("Apply")))
+                assertTrue("Navigation guidance must leave compact navigation fully usable", admitted(chooser()))
+                assertTrue("Navigation guidance must leave room to reveal a complete appearance choice: " +
+                    "oldBody=$oldViewportHeight, newBody=$newViewportHeight, choiceHeight=${light.height}",
+                    light.height in 1..newViewportHeight &&
+                        light.width in 1..(viewport.width - viewport.paddingLeft - viewport.paddingRight))
+                reveal(light, "Navigation guidance")
+                click(light)
+                awaitFrame(controller, "reachable Light choice accepts one public click") { light.isChecked && !dark.isChecked }
+                unchanged()
+            }
+        } finally {
+            modeledInsetsRoot?.let(AppearanceSystemBarsRootInsetsShadow::remove)
+            try { org.robolectric.RuntimeEnvironment.setFontScale(priorScale) }
+            finally { mainSyncNaturalFrames = false }
+        }
+    }
+
+    @Test
     @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
     fun nonBackNavigationCannotConsumeAppearanceDiscardConfirmation() {
         withDashboard(snapshot()) { controller, _ ->
@@ -2714,7 +2939,7 @@ class DashboardRowIdentityTest {
                 assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
                 assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
 
-                val guidance = "Apply or Undo appearance changes before changing sections, or press Back twice to discard."
+                val guidance = "Apply or Undo first. Press Back twice to discard."
                 val guidanceView = activityNodes(controller).singleOrNull { hasText(it, guidance) }
                 val guidanceBounds = android.graphics.Rect()
                 assertTrue("Rejected destination selection must display the navigation guidance",
@@ -4098,6 +4323,50 @@ class DashboardRowIdentityTest {
                     .put("id", id).put("public_key", publicId(letter)).put("incoming", false)) }
             })
         }.toString()
+
+
+    /** Supply the OS-owned stable/root bar state that API28's inset redispatch reads. */
+    @Implements(className = "android.view.ViewRootImpl", isInAndroidSdk = false)
+    class AppearanceSystemBarsRootInsetsShadow : org.robolectric.shadows.ShadowViewRootImpl() {
+        @org.robolectric.annotation.RealObject
+        private lateinit var ownedRoot: Any
+
+        companion object {
+            private val modeled = java.util.IdentityHashMap<Any, WindowInsets>()
+
+            fun install(decor: View): Any {
+                check(android.os.Build.VERSION.SDK_INT == 28 && decor.isAttachedToWindow)
+                val root = requireNotNull(decor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                // API28's framework constructor accepts system, decor and stable inset rectangles.
+                // No application View size, padding, focus or scroll state is assigned here.
+                val insets = ReflectionHelpers.callConstructor(WindowInsets::class.java,
+                    ReflectionHelpers.ClassParameter.from(android.graphics.Rect::class.java,
+                        android.graphics.Rect(0, 24, 0, 48)),
+                    ReflectionHelpers.ClassParameter.from(android.graphics.Rect::class.java, android.graphics.Rect()),
+                    ReflectionHelpers.ClassParameter.from(android.graphics.Rect::class.java,
+                        android.graphics.Rect(0, 24, 0, 48)),
+                    ReflectionHelpers.ClassParameter.from(java.lang.Boolean.TYPE, false),
+                    ReflectionHelpers.ClassParameter.from(java.lang.Boolean.TYPE, false),
+                    ReflectionHelpers.ClassParameter.from(android.view.DisplayCutout::class.java, null))
+                check(insets.systemWindowInsetTop == 24 && insets.systemWindowInsetBottom == 48)
+                check(insets.stableInsetTop == 24 && insets.stableInsetBottom == 48)
+                synchronized(modeled) {
+                    check(!modeled.containsKey(root))
+                    modeled[root] = insets
+                }
+                return root
+            }
+
+            fun remove(root: Any) = synchronized(modeled) { checkNotNull(modeled.remove(root)); Unit }
+        }
+
+        @Implementation(minSdk = 28, maxSdk = 28)
+        protected fun getWindowInsets(forceConstruct: Boolean): WindowInsets? =
+            synchronized(modeled) { modeled[ownedRoot] }
+                ?: Shadow.directlyOn<WindowInsets?>(ownedRoot, "android.view.ViewRootImpl", "getWindowInsets",
+                    ReflectionHelpers.ClassParameter.from(java.lang.Boolean.TYPE, forceConstruct))
+    }
 
     /** Model only the original dialog's root IME state; replacement focus is production-owned. */
     @Implements(className = "android.view.ViewRootImpl", isInAndroidSdk = false)

@@ -2,6 +2,36 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 20 closed the separate default-renderer startup gap for the unchanged
+packaged Sync Release. With renderer/driver overrides absent, the real app
+rendered a settled prerequisite page at 1180x760, reflowed at 560x480, and exited
+normally through Alt+F4 with actual exit 0. All four captures were inspected;
+both sizes kept the text and controls visible. The run took 32.36 seconds and
+reaped its five held direct children. The binary hash remained
+`6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`.
+
+This qualifies unforced renderer selection on the fresh private X11 desktop.
+The selected compositor was not identified; neither physical GPU acceleration
+nor another desktop environment is established. No chooser, Save, persistence
+or Main integration was exercised. Shared cgroup counters showed no new limit
+or OOM events, but are not per-app resource measurements. Current receipts are
+`council-r20-native-ngnb38mm.json` and `council-r20-native-completion.json` in the
+qualification kit. No source change or rebuild was needed for this check.
+
+Independent Astra visual/runtime and Sol process reviews accepted this bounded
+result. The 28-entry `council-round20-native-evidence.zip` retains the helper,
+all captures/logs, reviews, prior artifact references and publication receipts.
+Archive SHA-256
+`6353209c74919f7906a135a03762a57aa5c041c33e6bf665c4d042fb101247a9`
+and all member hashes/CRCs/modes were verified locally and on DC; exact paths are
+in `council-round20-native-retention.json`.
+
+Whole-product readiness remains open. Current round-17 Android APKs still need
+their physical Back/recreation validation; Windows/macOS lack available native
+hosts. Do not replay the completed round-19 draft or round-20 startup sequences.
+
+### Earlier round 19
+
 Round 19 qualified the packaged Sync Release's local draft flow on a fresh,
 owned private X11 desktop with software rendering (`ICED_BACKEND=tiny-skia`).
 With Main unavailable, the real executable opened its prerequisite page,

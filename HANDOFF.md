@@ -15,18 +15,38 @@ one named case, with 123 filtered; actual exits were 101 and 0. Both retained
 1,614-entry before/after inventories are unchanged. Only staged `src/ui.rs`
 differs between runs, by that production line; the identical 57-line additive
 regression preserves every original assertion. Independent source and runtime
-reviews accepted the causal result. Both 80 MB test executables, complete logs
-and source snapshots are preserved locally.
+reviews accepted the causal result. Both test executables, complete logs and source snapshots are retained in the
+56-entry regression archive verified locally and on DC; duplicate raw test
+executables and the test target were retired to fit the Release build.
 
-The passing path checks keyboard dispatch, generation-matched cancellation,
-retained draft fields and Name focus. It does not poll the chooser future or
-dispatch Save, and makes no native picker, persistence, visual or Windows/macOS
-claim. Production Release compilation/qualification is next and remains pending.
-Receipts are `council-r18-linux-baseline-3u7ye9jx`,
-`council-r18-linux-candidate-abhlf166`, `council-round18-final-runtime-review.md`
-and `council-round18-source-publication.json` in the qualification kit.
-Production readiness remains open. Continue from this Release step; the focused
-red/green regression is already complete.
+The fresh x86-64 Linux production Release from Sync `acc425f1` and Main support
+`e54bad99` completed locally with actual exit 0. It used the unchanged production
+profile, offline dependencies and one compile job. All 1,702 live/staged inputs
+matched before and after. The ZIP, executable, manifest and notices for 311
+observed packages passed verification. Package SHA-256:
+`139bac106b7c71791dbb7902513a154bd6fa9bbe43e79dd37e7d70ad8e9667ba`.
+Executable SHA-256:
+`6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`.
+
+Five additional existing widget tests passed individually from the unchanged
+archived candidate test executable, without recompilation: compact form/focus
+pixels, retry-feedback paging, form paging/thumb dragging, resize/clamping of
+returned scroll positions, and Cancel after a chooser detour. Each ran one case
+with 123 filtered, no failures or skips. They exercise local rendering and
+widget/reducer operations; picker/save/provider tasks remain unpolled.
+
+Static ELF inspection found the interpreter and all four direct libraries on
+this host. This exact artifact imports GLIBC 2.39 symbols; the host has GLIBC
+2.41. That is a compatibility floor for this artifact, not evidence for older
+Linux systems, transitive/dynamically loaded libraries or native workflows.
+The production executable was not launched in this round.
+
+Current receipts are `council-r18-linux-package-_dybm5gf`,
+`council-r18-linux-release-completion.json`, `council-r18-related-ui-rfyfcr7x.json`
+and `council-r18-linux-loader-inspection.json` in the qualification kit. The
+Release step and these five checks are complete; continue with a distinct
+ordinary UI qualification gap. Native behavior of the new artifact and
+Windows/macOS remain unqualified, and whole-product readiness remains open.
 
 ### Earlier round 17
 

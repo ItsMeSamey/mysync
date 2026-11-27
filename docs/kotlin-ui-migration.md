@@ -14,7 +14,7 @@ Main completed R8/vital lint and Sync completed vital lint. Independent artifact
 reviews accepted all six APKs. The complete 175-member evidence archive was
 verified locally and on DC. No new phone installation is claimed. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact identities and the next Linux UI check. Production readiness remains
+for exact identities and the current desktop follow-up. Production readiness remains
 incomplete.
 
 ## Earlier qualification history

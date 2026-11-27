@@ -2,6 +2,34 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 18 fixes Linux folder-form keyboard continuation after canceling a
+replacement chooser. The retained path now keeps Retry primary after the chooser
+clears the old error, so Name Enter emits Save instead of opening the chooser
+again. No-path behavior and the explicit Choose folder action remain available.
+Sync source and the regression are upstream as
+`acc425f1432446eb9d21ab3ada82f7eed4ba5ce9`.
+
+The selected widget/reducer regression reproduced the intended final assertion
+failure at 560x480, then passed with the one-line fix. Each run executed exactly
+one named case, with 123 filtered; actual exits were 101 and 0. Both retained
+1,614-entry before/after inventories are unchanged. Only staged `src/ui.rs`
+differs between runs, by that production line; the identical 57-line additive
+regression preserves every original assertion. Independent source and runtime
+reviews accepted the causal result. Both 80 MB test executables, complete logs
+and source snapshots are preserved locally.
+
+The passing path checks keyboard dispatch, generation-matched cancellation,
+retained draft fields and Name focus. It does not poll the chooser future or
+dispatch Save, and makes no native picker, persistence, visual or Windows/macOS
+claim. Production Release compilation/qualification is next and remains pending.
+Receipts are `council-r18-linux-baseline-3u7ye9jx`,
+`council-r18-linux-candidate-abhlf166`, `council-round18-final-runtime-review.md`
+and `council-round18-source-publication.json` in the qualification kit.
+Production readiness remains open. Continue from this Release step; the focused
+red/green regression is already complete.
+
+### Earlier round 17
+
 Round 17 fixes standalone Sync's canceled Add dialog reopening when Activity
 replacement occurs before Back's exit animation advances. Shared Kotlin-UI now
 exposes read-only accepted-dismissal state; Sync omits only the matching closing
@@ -41,10 +69,6 @@ kit. Current APKs, JNI reuse inputs and the round-16/17 archives remain retained
 Regenerable Android intermediates, older compiler caches and Robolectric test
 SDK jars were retired after verification to fit the next Linux build locally;
 future Android JVM work must regenerate/reacquire those cached inputs.
-
-Next ordinary UI case: Name Enter after canceling a replacement Linux folder
-chooser. Its reviewed baseline has been launched locally; no Linux result is
-claimed at this checkpoint. Production readiness remains open.
 
 ### Earlier round 16
 

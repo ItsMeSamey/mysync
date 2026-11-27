@@ -2,6 +2,44 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 14 fixes an unsaved appearance-preview loss: after one system Back,
+selecting a destination could consume the pending discard confirmation. Ordinary
+destination selection now retains the draft, clears that confirmation and shows
+Apply/Undo guidance. Two fresh system Back presses still discard and return.
+Dirty Settings exposes Undo in its toolbar; this is a system-Back contract.
+
+The original UI regression reproduced at its intended assertion on Robolectric
+SDK 28 and 35. The final strengthened matrix passed 19 selected cases: 14 pure
+model cases once, three SDK 35 UI cases and two SDK 28 UI cases. It verifies
+visible replacement guidance, a fresh public Back confirmation and discard,
+unchanged preferences, normal Apply/relaunch and Activity-recreation focus.
+All runs had actual exit 0, no failures/errors/skips and unchanged sources.
+Independent source and retained-runtime reviews accepted this bounded result.
+Two failing baselines and the earlier shorter 19-case candidate remain separate.
+
+Production fix `f7dbf08` and strengthened tests `bc211dd` are upstream. Fresh Main
+Debug and Release assemblies completed with the exact same complete source
+inventory as both final JVM runs. Packaging, API 28/37, notices and 16 KiB
+ZIP/native-library alignment checks passed; Release completed R8 and vital lint.
+The new phone-test Release SHA-256 is
+`65d32e6e0c6fa42d168f1bf18bd2414ce2be215259d8edaccd4cccffe5697d43`.
+Independent artifact review accepted all three APK identities, packaged notices,
+alignment and the unchanged payload of the signed test copy. The 137-member
+`council-round14-functional-evidence.zip` retains all six JVM attempts, the APK
+assembly, three artifacts, source proposals and reviews. Its archive and every
+member were independently verified on DC; physical evidence is separate.
+Receipts are `council-round14-qualified-tests.json` and `council-r14-main-apks-1`
+under the qualification kit. Main update118 installed this exact Release on
+API 36. The complete package set, both QA package presences and exact incoming
+launcher were preserved, all 24 update commands returned 0, and the phone claim
+was released. `main-update118-receipt.json` records installation only; physical
+appearance/navigation qualification is not established by these builds.
+Sync remains at `5e3db85`, and SSH is excluded from this UI continuation.
+Production readiness remains open; continue ordinary UI work within the recorded
+platform and user scope below.
+
+### Earlier round 13
+
 Round 13 fixes keyboard focus loss when Main's Activity is recreated. The saved
 keyboard destination is now separate from the selected page: an unselected
 Files button can regain focus while Devices remains selected. Restoration waits
@@ -34,9 +72,16 @@ and every member were independently hash-verified on DC.
 Main update115 installed this Release in place on API 36. The installed hash
 matched; the complete package set, both QA package presences and exact incoming
 launcher were preserved, with all update commands returning 0. The phone claim
-was released. `main-update115-receipt.json` records installation only; a fresh
-keyboard-navigation smoke is queued separately. Sync remains at `5e3db85` with
-its round-12 installed artifact unchanged.
+was released. `main-update115-receipt.json` records installation only. Subsequent
+Main116 and Main117 keyboard attempts remain incomplete. Main116 reached neutral
+root focus but exhausted its per-step time reserve; a fresh cleanup restored the
+exact caller. The finite Main117 driver reached the focused search editor after
+three Tabs, then refused its normal accessibility placeholder text. No Enter was
+sent; all inputs returned 0 and guarded Home restored the exact caller before
+release. Original PNG/XML/command evidence is retained in separately verified
+`main-ui116-evidence.zip` and `main-ui117-evidence.zip` on DC. The parser correction
+uses those observations; neither attempt qualifies destination activation or
+physical recreation. Sync's round-12 installed artifact is unchanged.
 
 ### Earlier round 12
 

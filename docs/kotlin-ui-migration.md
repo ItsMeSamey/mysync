@@ -1,5 +1,22 @@
 # Kotlin-UI migration
 
+Round 14 prevents ordinary destination selection from discarding an unsaved
+appearance preview after one system Back. The draft stays visible with Apply/Undo
+guidance, while two fresh system Back presses retain their discard behavior.
+Both intended defect baselines reproduced; the strengthened final matrix passed
+14 pure model cases and five UI cases across SDK 28/35. Independent source and
+runtime reviews accepted the result. Source/test revisions `f7dbf08` and
+`bc211dd` are upstream, and fresh Debug/Release APKs passed packaging, notices,
+alignment and the complete source-inventory match to those tests. Release also
+completed R8 and vital lint. Update118 installed its exact hash on API 36 while
+preserving the package set and incoming launcher; workflow qualification is
+separate. Independent artifact review accepted the three APKs, and the complete
+137-member build/test evidence archive was independently verified on DC. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for exact artifact identities, evidence and remaining work.
+
+## Earlier qualification history
+
 Round 13 preserves Main's keyboard navigation destination across Activity
 recreation independently of the selected page, while yielding to newer input
 or page-editor focus. The original defect reproduced on SDK 28 and 35, then all
@@ -8,11 +25,10 @@ passed packaging, notices and alignment checks; Release also completed R8 and
 vital lint. Independent review accepted the exact artifact/source linkage and
 the complete evidence archive was verified on DC. Main update115 installed the
 Release with its exact hash, package set and incoming launcher preserved.
-Physical keyboard-navigation checks are queued separately. See the
+Physical keyboard attempts 116/117 remain incomplete: their parser/time-reserve
+holds and verified caller restoration are retained separately. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for artifact identities and the precise scope of the current qualification.
-
-## Earlier qualification history
 
 Round 12 changes production UI behavior: Main preserves keyboard navigation focus
 through bar/rail/chooser transitions and keeps a focused rail row visible after

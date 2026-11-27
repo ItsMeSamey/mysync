@@ -5,9 +5,17 @@
 Production readiness is open. Main and standalone/embedded Sync use the
 Android 9+ (API 28) Kotlin-UI port. Main's application port is published at
 `61ef642f66cfd1708b39b7f9f2abe628e0cb5ea2`. The Sync companion is now pinned to
-`9a2b62c8b684e98d03de74c5c9d70eb46d54c894`, with header insets, Android 9 dialog
-regressions and runtime-notice integration. This checkpoint adds Main's
-verified Settings, dialog and selection-restoration fixes and notice packaging.
+`67ce9f0be9d98acabc92b0d8752fcd3076a28810`. It separates optional group-list
+availability from mandatory account/folder discovery. The local chooser stays
+available after successful mandatory discovery, while the group warning remains
+visible; unavailable selected draft groups must be cleared before choosing.
+Existing access checks are unchanged. Sync7 passed 59 selected UI cases and
+Main's affected dashboard/folder checks passed 50, all with actual exit 0, no
+failures/errors/skips and unchanged sources. Main's first retry stopped before
+tests because Cargo was missing from PATH; the corrected command passed. New
+Debug/Release builds and physical folder qualification for this fix remain
+pending. Earlier APK and phone evidence below applies to Sync `9a2b62c`, and
+the observed standalone startup blocker is not yet established as fixed.
 
 The final Main ordinary Android suite passed all 182 cases with no failures,
 errors or skips (actual exit 0; source unchanged). This includes dashboard

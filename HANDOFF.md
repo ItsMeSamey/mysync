@@ -15,10 +15,34 @@ SDK 35 and 4/4 on SDK 28; Sync 7/7 on SDK 35 and 4/4 on SDK 28. All runs had
 actual exit 0, no failures/errors/skips and unchanged sources. The original
 Back, pending-Apply and lost-scroll failures were reproduced before applying
 their fixes. Independent Sol/Astra reviews checked the changes and retained
-failure/pass evidence. Fresh Debug/Release APK builds and physical-device checks
-for these changes are still pending. The Linux Name/Enter retry follow-up also
-remains unfinished. These source checkpoints do not establish production
-readiness. Receipts are under `council-*` in the existing local qualification kit.
+failure/pass evidence. Fresh Main and Sync Debug/Release APK builds passed with
+actual exit 0 and unchanged sources. Both pairs passed package identity,
+API 28/37, ZIP alignment and exact component notices. Main completed R8 and its
+five native libraries passed 16 KiB alignment; both releases passed vital lint.
+Main's signed Release (`8b73f88145f6840f6baca495155237685b8f6191a83cabe58c7372dc09a13118`)
+installed in place with the full package set, both QA apps and exact incoming
+launcher preserved. Sync's new signed Release
+(`c3a2e2f6ea6368b560f21b045d7c99a4d1812e78564bc5ec1991b4d6c826348e`)
+also installed with those checks passing. Main's API 36 Settings run passed
+Light preview, dirty-Back warning and Undo restoring Auto. A clean Back input
+returned 0, but its immediate capture stopped at the helper's time reserve;
+the next fresh observation showed Devices before Home restored the exact caller.
+That failed capture remains recorded. This does not physically qualify the
+sub-two-second interruption race or pending-save input; their JVM regressions
+passed. New Sync folder-draft runtime checks remain pending.
+
+The Linux Name/Enter correction now follows the visible Retry Save action when
+a folder is retained after a failed save. Its actual Iced keyboard-dispatch
+test reproduced the old chooser behavior and passed on the fix; both affected
+compact-form and valid-name keyboard/readability cases also passed. Each pass
+was one exact test with exit 0 and unchanged sources. A later rustfmt change
+only formatted the new assertion. Fresh Linux Release packaging and native
+window checks remain unfinished.
+These checkpoints do not establish production readiness. Receipts are under
+`council-*`, `main-update105-receipt.json`, `sync-update106-receipt.json` and
+`main-ui107-summary.json` in the existing qualification kit.
+The 184-file Android evidence archive has a hash-verified copy on DC; coding and
+compilation remain in the connected environment.
 
 ### Previous optimized-release evidence
 

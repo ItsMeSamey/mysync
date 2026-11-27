@@ -12,6 +12,12 @@ complete captures and existing folder labels retained. Round 9's real Main-hoste
 draft-recreation test passed unchanged on SDK 28 and 35, preserving route,
 draft, selection and editing focus, then proving Cancel resets the draft.
 It uses a keyboard-hidden configuration change at fixed geometry, not rotation.
+Round 10 adds natural 360×640-to-640×360 viewport rotation coverage for standalone
+and Main-hosted Sync. Seven selected SDK 28/35 cases passed with unchanged
+sources, checking complete field/action visibility, retained selection and focus,
+typing without refocusing and Cancel/reset. Two invalid fixture assumptions were
+corrected and their failures retained separately; no production change was needed.
+This remains JVM evidence, with original-dialog IME visibility modeled.
 See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact evidence and remaining work.

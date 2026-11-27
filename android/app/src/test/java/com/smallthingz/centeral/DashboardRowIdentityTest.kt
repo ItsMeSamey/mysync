@@ -254,6 +254,29 @@ class DashboardRowIdentityTest {
     @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
         shadows = [NoNativeLibrary::class, MainSyncDraftRootInsetsShadow::class])
     fun mainHostedSyncDraftSurvivesActivityRecreationAndCancelResetsIt() {
+        assertMainHostedSyncDraftRecreation(rotateToLandscape = false)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi",
+        shadows = [NoNativeLibrary::class, MainSyncDraftRootInsetsShadow::class])
+    fun mainHostedSyncDraftSurvivesPortraitToLandscapeAndCancelResetsIt() {
+        check(!mainSyncNaturalFrames)
+        val originalQualifiers = org.robolectric.RuntimeEnvironment.getQualifiers()
+        mainSyncNaturalFrames = true
+        try {
+            assertMainHostedSyncDraftRecreation(rotateToLandscape = true)
+        } finally {
+            try {
+                org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY,
+                    originalQualifiers)
+            } finally { mainSyncNaturalFrames = false }
+        }
+    }
+
+    private var mainSyncNaturalFrames = false
+
+    private fun assertMainHostedSyncDraftRecreation(rotateToLandscape: Boolean) {
         check(NoNativeLibrary.syncUiCatalogCalls.isEmpty())
         check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(false, true))
         val application = org.robolectric.RuntimeEnvironment.getApplication()
@@ -274,8 +297,13 @@ class DashboardRowIdentityTest {
                 }
                 fun filesRouteSelected(): Boolean {
                     val all = activityNodes(controller)
+                    // Narrow portrait navigation may expose the public section chooser instead of tabs.
+                    // Keep the established wide test's selected-tab predicate unchanged.
+                    val filesChooser = if (rotateToLandscape) button(all, "Files · Choose section") else null
                     return listOf("Files", "Folder sync").all { label ->
-                        all.count { hasText(it, label) && it.isSelected } == 1
+                        if (label == "Files" && filesChooser != null)
+                            filesChooser.nativeStateDescription == "Current section: Files"
+                        else all.count { hasText(it, label) && it.isSelected } == 1
                     }
                 }
                 fun draft() = removeDialog("New sync space")
@@ -354,6 +382,7 @@ class DashboardRowIdentityTest {
                 val originalDecor = requireNotNull(originalDialog.window).decorView
                 // Model only window admission, as in the existing real-dashboard dialog tests.
                 admitDraftWindow(originalDialog)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, originalDialog, 360, 640)
                 click(requireNotNull(mode("Send only")))
                 awaitFrame(controller, "original Sync draft records its chosen mode") { mode("Send only")?.isChecked == true }
                 val originalName = requireNotNull(name())
@@ -378,7 +407,33 @@ class DashboardRowIdentityTest {
                     assertTrue("Original editing ownership requires visible public root IME insets",
                         ViewCompat.getRootWindowInsets(originalName)?.isVisible(
                             androidx.core.view.WindowInsetsCompat.Type.ime()) == true)
-                    recreateDashboard(controller, expectedSheet = "New sync space")
+                    if (rotateToLandscape) {
+                        val landscape = Configuration(originalActivity.resources.configuration).apply {
+                            orientation = Configuration.ORIENTATION_LANDSCAPE
+                            screenWidthDp = 640
+                            screenHeightDp = 360
+                        }
+                        val landscapeMetrics = android.util.DisplayMetrics().apply {
+                            setTo(originalActivity.resources.displayMetrics)
+                            widthPixels = 640
+                            heightPixels = 360
+                        }
+                        org.robolectric.android.Bootstrap.applyQualifiers("+w640dp-h360dp-land-mdpi",
+                            org.robolectric.RuntimeEnvironment.getApiLevel(), landscape, landscapeMetrics)
+                        assertEquals(originalActivity.resources.configuration.fontScale, landscape.fontScale, 0f)
+                        assertEquals(360, landscape.smallestScreenWidthDp)
+                        val changes = Configuration(originalActivity.resources.configuration).diff(landscape)
+                        assertTrue("Rotation must change orientation", changes and ActivityInfo.CONFIG_ORIENTATION != 0)
+                        assertTrue("Rotation must change the available dp size", changes and ActivityInfo.CONFIG_SCREEN_SIZE != 0)
+                        // Update WindowManager's display before delivering the copied configuration.
+                        // Do not manually lay out the old window or alter RuntimeEnvironment qualifiers.
+                        org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY,
+                            "w640dp-h360dp-land-mdpi")
+                        recreateDashboard(controller, expectedSheet = "New sync space",
+                            configuration = landscape, displayMetrics = landscapeMetrics)
+                    } else {
+                        recreateDashboard(controller, expectedSheet = "New sync space")
+                    }
                 } finally {
                     MainSyncDraftRootInsetsShadow.remove(modeledRoot)
                 }
@@ -405,7 +460,10 @@ class DashboardRowIdentityTest {
                 assertTrue("Replacement dialog must own window input", replacementName.hasWindowFocus())
                 assertSame("Main-hosted recreation must preserve editing focus", replacementName,
                     requireNotNull(replacementDialog.window).decorView.findFocus())
-                assertFalse(replacementName.isInTouchMode)
+                // Keep the original keyboard fixture check; real display reconfiguration may
+                // change system touch mode. Editing restoration below must work in either mode.
+                if (!rotateToLandscape) assertFalse(replacementName.isInTouchMode)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360)
 
                 // No focus request, tap, setText or setSelection after recreation.
                 val replacementInput = requireNotNull(replacementName.onCreateInputConnection(EditorInfo()))
@@ -417,6 +475,7 @@ class DashboardRowIdentityTest {
                 assertTrue(replacementName.hasFocus())
                 assertEquals(12, replacementName.selectionStart)
                 assertEquals(12, replacementName.selectionEnd)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, replacementDialog, 640, 360)
 
                 click(requireNotNull(button(requireNotNull(draft()).second, "Cancel")))
                 awaitFrame(controller, "Cancel closes the restored Sync draft") { !replacementDialog.isShowing }
@@ -428,6 +487,7 @@ class DashboardRowIdentityTest {
                 click(requireNotNull(button(activityNodes(controller), "Add folder")))
                 val reopened = settledDraft()
                 admitDraftWindow(reopened)
+                if (rotateToLandscape) assertMainHostedSyncDraftGeometry(controller, reopened, 640, 360)
                 assertNotSame(originalDialog, reopened)
                 assertNotSame(replacementDialog, reopened)
                 assertEquals(listOf(reopened), ShadowDialog.getShownDialogs().filter { it.isShowing })
@@ -448,6 +508,75 @@ class DashboardRowIdentityTest {
             check(NoNativeLibrary.syncUiCatalogEnabled.compareAndSet(true, false))
             NoNativeLibrary.syncUiCatalogCalls.clear()
         }
+    }
+
+    /** Observe the measured windows and clipped control bounds; never scroll or refocus a target. */
+    private fun assertMainHostedSyncDraftGeometry(
+        controller: ActivityController<MainActivity>, dialog: Dialog, width: Int, height: Int,
+    ) {
+        val activity = controller.get()
+        val decor = requireNotNull(dialog.window).decorView
+        val orientation = if (width > height) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        val display = requireNotNull(activity.getSystemService(android.hardware.display.DisplayManager::class.java)
+            .getDisplay(android.view.Display.DEFAULT_DISPLAY))
+        val displaySize = android.graphics.Point()
+        @Suppress("DEPRECATION")
+        display.getRealSize(displaySize)
+        assertEquals("The actual display width must change with the resources", width, displaySize.x)
+        assertEquals("The actual display height must change with the resources", height, displaySize.y)
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            for ((label, manager) in listOf("Main" to activity.windowManager,
+                "Sync dialog" to requireNotNull(dialog.window).windowManager)) {
+                val bounds = manager.currentWindowMetrics.bounds
+                assertEquals("$label WindowMetrics must match the display", android.graphics.Rect(0, 0, width, height), bounds)
+            }
+        }
+        for ((label, root) in listOf("Main" to activity.window.decorView, "Sync dialog" to decor)) {
+            val configuration = root.resources.configuration
+            val metrics = root.resources.displayMetrics
+            val actual = "$label config=${configuration.orientation}:${configuration.screenWidthDp}x${configuration.screenHeightDp}dp," +
+                " metrics=${metrics.widthPixels}x${metrics.heightPixels}, decor=${root.width}x${root.height}"
+            assertEquals(actual, orientation, configuration.orientation)
+            assertEquals(actual, width, configuration.screenWidthDp)
+            assertEquals(actual, height, configuration.screenHeightDp)
+            assertEquals(actual, 1f, metrics.density, 0.001f)
+            assertEquals(actual, width, metrics.widthPixels)
+            assertEquals(actual, height, metrics.heightPixels)
+            assertEquals(actual, width, root.width)
+            // Floating dialogs wrap their content; require a naturally measured window within
+            // the real viewport rather than forcing short portrait content to fill the screen.
+            if (root === activity.window.decorView) assertEquals(actual, height, root.height)
+            else assertTrue(actual, root.height in 1..height)
+            val location = IntArray(2).also(root::getLocationOnScreen)
+            assertTrue("$actual location=${location.contentToString()}",
+                location[0] >= 0 && location[1] >= 0 &&
+                    location[0] + root.width <= width && location[1] + root.height <= height)
+        }
+        val all = nodes(decor)
+        val editor = all.filterIsInstance<EditText>().single()
+        val field = ancestors(editor).filterIsInstance<NativeLabeledTextField>().first()
+        val bodyViewport = ancestors(editor).filterIsInstance<ScrollView>().first()
+        val cancel = requireNotNull(button(all, "Cancel"))
+        val choose = requireNotNull(button(all, "Choose folder"))
+        val footerViewport = ancestors(cancel).filterIsInstance<ScrollView>().first()
+        assertSame("Both footer actions must share the measured footer", footerViewport,
+            ancestors(choose).filterIsInstance<ScrollView>().first())
+        assertNotSame("The body and footer retain separate viewports", bodyViewport, footerViewport)
+        val geometry = "window=${decor.nativeLocalBounds()}, body=${bodyViewport.nativeLocalBounds()}, " +
+            "footer=${footerViewport.nativeLocalBounds()}, name=${field.nativeLocalBounds()}, " +
+            "editor=${editor.nativeLocalBounds()}, cancel=${cancel.nativeLocalBounds()}, choose=${choose.nativeLocalBounds()}"
+        for ((label, control) in listOf("Cancel" to cancel, "Choose folder" to choose)) {
+            assertTrue("$label must remain enabled: $geometry", control.isEnabled)
+            assertTrue("$label must be fully visible: $geometry",
+                control.nativeLocalFullyVisibleIn(footerViewport) && control.nativeLocalFullyVisibleIn(decor))
+        }
+        assertTrue("The complete Name field and editor must be visible without a reveal: $geometry",
+            field.nativeLocalFullyVisibleIn(bodyViewport) && field.nativeLocalFullyVisibleIn(decor) &&
+                editor.nativeLocalFullyVisibleIn(bodyViewport) && editor.nativeLocalFullyVisibleIn(decor))
+        assertTrue("The footer must not overlap the body: $geometry",
+            bodyViewport.nativeLocalBounds().bottom <= footerViewport.nativeLocalBounds().top)
+        assertFalse("Cancel and Choose folder must not overlap: $geometry",
+            android.graphics.Rect.intersects(cancel.nativeLocalBounds(), choose.nativeLocalBounds()))
     }
 
     @Test
@@ -2946,6 +3075,10 @@ class DashboardRowIdentityTest {
 
 
     private fun awaitFrame(controller: ActivityController<MainActivity>, description: String, ready: () -> Boolean) {
+        if (mainSyncNaturalFrames) {
+            awaitMainSyncNaturalFrame(controller, description, ready)
+            return
+        }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         val clockStartMs = android.os.SystemClock.uptimeMillis()
         var iterations = 0
@@ -2983,6 +3116,39 @@ class DashboardRowIdentityTest {
             "idleNs=$idleNanos,longestIdleNs=$longestIdleNanos,layoutNs=$layoutNanos," +
             "longestLayoutNs=$longestLayoutNanos,deadlineOverrunNs=${System.nanoTime() - deadline}"
         fail("Timed out waiting for $description; no focus result established; pump[$pump]; " +
+            "scheduler[${schedulerDiagnostics()}]; " + failureDiagnostics(controller))
+    }
+
+    /** The geometry regression must observe WindowManager traversals, never manufacture a viewport. */
+    private fun awaitMainSyncNaturalFrame(
+        controller: ActivityController<MainActivity>, description: String, ready: () -> Boolean,
+    ) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        val looper = Looper.getMainLooper()
+        val queue = shadowOf(looper)
+        val handler = android.os.Handler.createAsync(looper)
+        do {
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofMillis(16))
+            var reached = false
+            val marker = Runnable { reached = true }
+            check(handler.post(marker))
+            try {
+                for (turn in 0 until 1024) {
+                    if (reached) break
+                    queue.runOneTask()
+                }
+                check(reached) { "Main queue did not reach the frame marker while waiting: $description" }
+            } finally { handler.removeCallbacks(marker) }
+            if (ready()) return
+            Thread.sleep(2)
+        } while (System.nanoTime() < deadline)
+        val decor = controller.get().window.decorView
+        val metrics = decor.resources.displayMetrics
+        val dialogs = ShadowDialog.getShownDialogs().filter { it.isShowing }.map { dialog ->
+            dialog.window?.decorView?.let { "${it.width}x${it.height}, attached=${it.isAttachedToWindow}" }
+        }
+        fail("Timed out waiting for $description; natural window traversal only; " +
+            "metrics=${metrics.widthPixels}x${metrics.heightPixels}, Main=${decor.width}x${decor.height}, dialogs=$dialogs; " +
             "scheduler[${schedulerDiagnostics()}]; " + failureDiagnostics(controller))
     }
 

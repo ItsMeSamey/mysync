@@ -55,7 +55,31 @@ change at fixed 960×640 dp. Only the original dialog's IME visibility is modele
 this is not rotation/resize or physical IME qualification. Earlier fixture
 setup/compile failures remain separate; no production defect was found here.
 
-Receipts include `council-round8-main-qualified-tests.json`,
+Round 10 adds measured portrait-to-landscape coverage for standalone Sync and
+the real Main-hosted Sync screen. The display, resources and naturally measured
+Activity change from 360×640 to 640×360; the content-sized dialog must fit that
+viewport with the complete Name field and footer actions visible. Both tests
+retain the draft, mode, selected word and actual editor focus after Activity
+replacement, then type without refocusing and prove Cancel resets the draft.
+Seven selected cases passed across four serial Robolectric SDK 28/35 runs,
+including the existing restoration regressions: Main two per SDK, Sync two on
+SDK 35 and one on SDK 28. Every run had actual exit 0, no failures/errors/skips
+and identical complete source inventories before and after execution.
+
+The council corrected two invalid fixture assumptions before those passes:
+floating dialogs need not fill the screen height, and restored editing need
+not preserve system non-touch mode. Those failed attempts remain separate from
+product-defect evidence; no production change was required. This round adds
+tests only, so production still matches the qualified APK sources above. The
+original dialog's IME visibility is modeled; physical rotation, real keyboard
+resizing and broader platform readiness remain unqualified.
+Independent source and retained-evidence reviews accepted this bounded matrix.
+The 77-member `council-round10-rotation-evidence.zip` preserves all six runs,
+failed/corrected test sources and reviews; its archive and every member hash
+were independently verified on DC. Code and tests ran in the connected environment.
+
+Receipts include `council-round10-qualified-tests.json`,
+`council-round8-main-qualified-tests.json`,
 `council-round8-sync-qualified-tests.json`, `council-round9-main-sync-qualified-tests.json`,
 `main-update111-receipt.json`, `main-ui112-summary.json`,
 `sync-update109-receipt.json` and `sync-ui110-summary.json` in the qualification

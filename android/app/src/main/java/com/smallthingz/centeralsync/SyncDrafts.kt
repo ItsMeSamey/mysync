@@ -91,7 +91,7 @@ internal class SyncDrafts(saved: Bundle?) {
     }
 }
 
-internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, onInput: () -> Unit, changed: () -> Unit) :
+internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, private val onInput: () -> Unit, changed: () -> Unit) :
     FrameLayout(theme.context), AutoCloseable {
     private val recipe = theme.appearance.joinedFields
     private val field = recipe.createField(context, theme.colors, "Name (optional)")
@@ -101,6 +101,18 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
     private val group = recipe.createGroup(context, theme.colors, field)
     private var colors = theme.colors
     private var nameWatcher: TextWatcher? = null
+    val hasPendingEditingRestore get() = nameWatcher != null && draft.editingAccount == account
+    var onEditingRestoreChanged: (() -> Unit)? = null
+
+    private fun recordInput() {
+        onInput()
+        onEditingRestoreChanged?.invoke()
+    }
+
+    private fun cancelEditingRestore() {
+        draft.editingAccount = null
+        onEditingRestoreChanged?.invoke()
+    }
 
     init {
         addView(group.view)
@@ -112,13 +124,13 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
         editor.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
                 val accepted = super.performAccessibilityAction(host, action, args)
-                if (accepted && nameWatcher != null) onInput()
+                if (accepted && nameWatcher != null) recordInput()
                 return accepted
             }
         }
         nameWatcher = editor.doAfterTextChanged { value ->
             draft.name = value.toString()
-            onInput()
+            recordInput()
             changed()
         }
     }
@@ -151,22 +163,24 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
     private fun restoreEditing() {
         if (!editor.requestFocus()) return
         editor.setSelection(draft.start, draft.end)
-        draft.editingAccount = null
+        cancelEditingRestore()
         ViewCompat.getWindowInsetsController(editor)?.show(WindowInsetsCompat.Type.ime())
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (nameWatcher != null && event.actionMasked == MotionEvent.ACTION_DOWN) draft.editingAccount = null
+        if (nameWatcher != null && event.actionMasked == MotionEvent.ACTION_DOWN) cancelEditingRestore()
         return super.dispatchTouchEvent(event)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (nameWatcher != null && event.action == KeyEvent.ACTION_DOWN) draft.editingAccount = null
+        if (nameWatcher != null && event.action == KeyEvent.ACTION_DOWN) cancelEditingRestore()
         return super.dispatchKeyEvent(event)
     }
 
     override fun close() {
         nameWatcher?.let(editor::removeTextChangedListener)
         nameWatcher = null
+        onEditingRestoreChanged?.invoke()
+        onEditingRestoreChanged = null
     }
 }

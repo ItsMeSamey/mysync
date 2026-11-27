@@ -51,20 +51,33 @@ internal class SyncNativeDialog(
     val isDismissalRequested get() = (dialog as? NativeFloatingDialog)?.isDismissalRequested == true
     private var latestBodyReady = false
     private var restoreListener: View.OnLayoutChangeListener? = null
-    private val bodyRevealInput = SyncSetupFocusInput(
-        setOf(android.R.id.accessibilityActionShowOnScreen), ::recordInput,
-    )
+    private var closed = false
+    private var nameField: SyncNameField? = null
+    private val restoreInputActions = mutableSetOf<Int>()
+    private val restoreInput = SyncSetupFocusInput(restoreInputActions, ::recordInput)
+    private val editingRestoreChanged: () -> Unit = ::observeRestoreInput
+
+    private fun observeRestoreInput() {
+        val editing = !closed && nameField?.hasPendingEditingRestore == true
+        restoreInputActions.clear()
+        if (!closed && pendingBodyY != null) restoreInputActions += android.R.id.accessibilityActionShowOnScreen
+        if (editing) restoreInputActions += android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS
+        if (restoreInputActions.isEmpty()) restoreInput.clear()
+        else restoreInput.bind(if (editing) viewport else body, footer.takeIf { editing })
+    }
 
     fun cancelScrollRestore() {
         restoreListener?.let(viewport::removeOnLayoutChangeListener)
         restoreListener = null
         pendingBodyY = null
-        bodyRevealInput.clear()
+        observeRestoreInput()
     }
 
     private fun recordInput() {
+        if (closed) return
         cancelScrollRestore()
         onInput()
+        observeRestoreInput()
     }
 
     private fun panel(context: Context): NativeFloatingPanelSurface {
@@ -164,9 +177,17 @@ internal class SyncNativeDialog(
         dialog.setCanceledOnTouchOutside(dismissible)
         body.update(content)
         footer.update(actions)
-        // A child's accepted reveal travels through requestRectangleOnScreen, not the
-        // viewport's accessibility delegate. New input must supersede the saved offset.
-        if (pendingBodyY != null) bodyRevealInput.bind(body)
+        val currentName = (0 until body.childCount).map(body::getChildAt)
+            .filterIsInstance<SyncNameField>().singleOrNull()
+        if (nameField !== currentName) {
+            nameField?.onEditingRestoreChanged = null
+            nameField = currentName
+            currentName?.onEditingRestoreChanged = editingRestoreChanged
+        }
+        // One delegate owner for both pending operations: clearing a saved scroll must
+        // not retire Name-input observation (or restore another retired wrapper).
+        // Footer focus is independent of whether the body has a saved scroll offset.
+        observeRestoreInput()
         val offset = pendingBodyY
         if (offset != null && restoreListener == null && bodyReadyForScroll) {
             val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -188,6 +209,9 @@ internal class SyncNativeDialog(
     }
 
     override fun close() {
+        closed = true
+        nameField?.onEditingRestoreChanged = null
+        nameField = null
         cancelScrollRestore()
         dialog.dismiss()
         body.close()

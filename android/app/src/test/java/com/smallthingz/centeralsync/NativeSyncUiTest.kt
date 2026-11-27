@@ -846,6 +846,303 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertEquals(0, viewport(fresh).scrollY)
     }
 
+    @Test @Config(sdk = [28, 35])
+    fun acceptedCancelFocusSupersedesDeferredAddNameRestore() = checkDeferredAddNameFocus("cancel")
+
+    @Test @Config(sdk = [28, 35])
+    fun noNewInputPreservesDeferredAddNameRestore() = checkDeferredAddNameFocus("none")
+
+    @Test @Config(sdk = [28, 35])
+    fun rejectedDisabledActionPreservesDeferredAddNameRestore() = checkDeferredAddNameFocus("rejected")
+
+    private fun checkDeferredAddNameFocus(input: String) {
+        val activity = standalone().get()
+        val savedName = "Family archive"
+        val draft = SyncDrafts(Bundle().apply {
+            putString("route", "add")
+            putString("account", "test")
+            putString("name", savedName)
+            putInt("start", 3)
+            putInt("end", 9)
+            putString("new_space_name_editing_account", "test")
+        })
+        var activations = 0
+        val panel = SyncNativeDialog("add:test", activity.window.decorView, false,
+            com.smallthingz.centeralsync.ui.theme.SyncTheme(activity),
+            { draft.editingAccount = null }, { activations++ }, draft.route)
+        lateinit var name: SyncNameField
+        fun bind(ready: Boolean) {
+            panel.bind("New sync space", { activations++ }, true, true, {
+                name = retain("name-field") {
+                    SyncNameField(theme, draft, {
+                        panel.cancelScrollRestore()
+                        draft.editingAccount = null
+                    }, {})
+                }
+                name.bind(ready, null)
+                label("account", "Account ID: test", selectable = true)
+            }, {
+                actions("create", SyncAction("Cancel", click = { activations++ }),
+                    SyncAction("Choose folder", ready, click = { activations++ }))
+            })
+        }
+        fun admitted(view: View): Boolean {
+            val bounds = Rect()
+            return view.isAttachedToWindow && view.hasWindowFocus() && view.isShown &&
+                view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height &&
+                generateSequence(view.parent) { it.parent }.filterIsInstance<View>()
+                    .all { it.isLaidOut && !it.isLayoutRequested && it.isShown }
+        }
+        try {
+            bind(ready = false)
+            val window = dialog()
+            window.awaitSettledPanel()
+            val originalName = name
+            val originalEditor = name.editor
+            val cancel = requireNotNull(button(panel.footer, "Cancel"))
+            val choose = panel.footer.descendants().filterIsInstance<NativeMaterialButtonView>()
+                .single { it.contentDescription == "Choose folder" }
+            val viewport = panel.body.parent as android.widget.ScrollView
+            await("Disabled Name and enabled Cancel must have a current, visible dialog layout") {
+                admitted(originalName) && admitted(cancel) && admitted(choose) &&
+                    !originalEditor.isEnabled && cancel.isEnabled && !choose.isEnabled
+            }
+            // Initial neutral focus is fixture setup, not intervening user input.
+            assertTrue(viewport.requestFocus())
+            assertSame(viewport, window.decor.findFocus())
+            assertNotSame(cancel, window.decor.findFocus())
+            assertEquals(savedName, originalEditor.text.toString())
+            assertEquals(3, originalEditor.selectionStart)
+            assertEquals(9, originalEditor.selectionEnd)
+            assertEquals("No pending body-scroll restoration is part of this fixture", 0, panel.bodyY)
+            when (input) {
+                "cancel" -> {
+                    val info = requireNotNull(cancel.createAccessibilityNodeInfo())
+                    try {
+                        assertTrue("Cancel must advertise keyboard ACTION_FOCUS", info.actionList.any {
+                            it.id == android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS
+                        })
+                    } finally { info.recycle() }
+                    assertTrue("Cancel must accept the public keyboard-focus action",
+                        cancel.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+                    assertSame("The accepted action must actually focus Cancel", cancel, window.decor.findFocus())
+                }
+                "rejected" -> {
+                    assertFalse("The disabled chooser must reject keyboard focus",
+                        choose.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+                    assertSame("A rejected action must not move focus", viewport, window.decor.findFocus())
+                }
+                "none" -> Unit
+                else -> error("Unknown fixture input $input")
+            }
+            // No click, key, touch, refocus or selection repair before or after this ready bind.
+            bind(ready = true)
+            assertSame(originalName, name)
+            assertSame(originalEditor, name.editor)
+            assertSame(cancel, button(panel.footer, "Cancel"))
+            assertSame(window, ShadowDialog.getLatestDialog())
+            await("The same Name and footer must finish their ready layout") {
+                originalEditor.isEnabled && admitted(originalName) && admitted(cancel)
+            }
+            if (input == "cancel") {
+                assertSame("Ready Name must not steal newer accepted Cancel keyboard focus", cancel, window.decor.findFocus())
+                assertFalse(originalEditor.hasFocus())
+            } else {
+                assertSame("Without accepted newer input the saved Name focus must restore", originalEditor, window.decor.findFocus())
+            }
+            assertEquals(savedName, originalEditor.text.toString())
+            assertEquals(3, originalEditor.selectionStart)
+            assertEquals(9, originalEditor.selectionEnd)
+            assertEquals("Focus actions must not activate Cancel or Choose folder", 0, activations)
+            assertTrue(window.isShowing)
+        } finally {
+            panel.close()
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun completedScrollStillLetsCancelFocusSupersedeDeferredName() = checkCoexistingDraftRestores(scrollFirst = true)
+
+    @Test @Config(sdk = [28, 35])
+    fun restoredNameStillLetsChildRevealSupersedeDeferredScroll() = checkCoexistingDraftRestores(scrollFirst = false)
+
+    private fun checkCoexistingDraftRestores(scrollFirst: Boolean) {
+        val activity = standalone().get()
+        val savedName = "Family archive"
+        val draft = SyncDrafts(Bundle().apply {
+            putString("route", "add")
+            putString("account", "test")
+            putString("name", savedName)
+            putInt("start", 3)
+            putInt("end", 9)
+            putString("new_space_name_editing_account", "test")
+        })
+        var activations = 0
+        val panel = SyncNativeDialog("add:test", activity.window.decorView, false,
+            com.smallthingz.centeralsync.ui.theme.SyncTheme(activity),
+            { draft.editingAccount = null }, { activations++ }, draft.route, 37)
+        lateinit var name: SyncNameField
+        lateinit var cancel: NativeMaterialButtonView
+        lateinit var last: View
+        val viewport = panel.body.parent as android.widget.ScrollView
+        val delegates = linkedMapOf<View, androidx.core.view.AccessibilityDelegateCompat>()
+        val importance = linkedMapOf<View, Int>()
+        fun preserveDelegate(view: View) {
+            if (view in delegates) return
+            // Capture before observation starts. Compat may otherwise create a fresh wrapper
+            // each time a native delegate is read; install this forwarding identity once.
+            val value = view.importantForAccessibility
+            val original = androidx.core.view.ViewCompat.getAccessibilityDelegate(view)
+                ?: androidx.core.view.AccessibilityDelegateCompat()
+            androidx.core.view.ViewCompat.setAccessibilityDelegate(view, original)
+            view.importantForAccessibility = value
+            delegates[view] = original
+            importance[view] = value
+        }
+        preserveDelegate(viewport)
+        fun bind(nameReady: Boolean, rowsReady: Boolean) {
+            panel.bind("New sync space", { activations++ }, true, rowsReady, {
+                name = retain("name-field") {
+                    SyncNameField(theme, draft, {
+                        panel.cancelScrollRestore()
+                        draft.editingAccount = null
+                    }, {})
+                }
+                preserveDelegate(name.editor)
+                name.bind(nameReady, null)
+                repeat(60) { index ->
+                    val row = label("row-$index", "Folder option $index")
+                    if (index == 59) {
+                        last = row
+                        preserveDelegate(row)
+                    }
+                }
+            }, {
+                // The same retained native action pair used by SyncRows.actions; capture
+                // its real Cancel delegate before the dialog can observe its descendants.
+                val pair = retain("pair:create") { SyncActionPair(theme) }
+                pair.bind(SyncAction("Cancel", click = { activations++ }),
+                    SyncAction("Choose folder", nameReady, click = { activations++ }), true)
+                cancel = pair.descendants().filterIsInstance<NativeMaterialButtonView>()
+                    .single { it.contentDescription == "Cancel" }
+                preserveDelegate(cancel)
+            })
+        }
+        fun fullyVisible(view: View): Boolean {
+            val bounds = Rect()
+            return view.isAttachedToWindow && view.hasWindowFocus() && view.isShown &&
+                view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+        }
+        fun settled(): Boolean = viewport.isLaidOut && !viewport.isLayoutRequested &&
+            !panel.body.isLayoutRequested && !panel.footer.isLayoutRequested &&
+            generateSequence(viewport.parent) { it.parent }.filterIsInstance<View>()
+                .all { it.isLaidOut && !it.isLayoutRequested }
+        fun originalDelegates(vararg views: View) {
+            for (view in views) {
+                assertSame("Retired restoration must return the captured delegate for ${view.javaClass.simpleName}",
+                    delegates.getValue(view), androidx.core.view.ViewCompat.getAccessibilityDelegate(view))
+                assertEquals("Retirement must preserve current accessibility importance",
+                    importance.getValue(view), view.importantForAccessibility)
+            }
+        }
+        var primaryFailure: Throwable? = null
+        try {
+            bind(nameReady = false, rowsReady = false)
+            val window = dialog()
+            window.awaitSettledPanel()
+            val originalName = name
+            val originalEditor = name.editor
+            val originalCancel = cancel
+            val originalLast = last
+            await("Both restores need a naturally measured overflowing body and usable footer") {
+                settled() && fullyVisible(name) && fullyVisible(cancel) && !name.editor.isEnabled &&
+                    cancel.isEnabled && viewport.canScrollVertically(1)
+            }
+            assertFalse(last.getGlobalVisibleRect(Rect()))
+            assertTrue(viewport.requestFocus())
+            assertSame(viewport, window.decor.findFocus())
+            assertEquals(0, viewport.scrollY)
+            assertEquals(37, panel.bodyY)
+            // A legitimate importance change made while restoration is pending must survive
+            // retirement. AUTO and YES both preserve these controls' public accessibility.
+            for (view in delegates.keys) {
+                val changed = if (view.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                view.importantForAccessibility = changed
+                importance[view] = changed
+            }
+            if (scrollFirst) {
+                bind(nameReady = false, rowsReady = true)
+                await("Saved scroll must finish while Name remains disabled") {
+                    settled() && viewport.scrollY == 37 && !originalEditor.isEnabled && fullyVisible(cancel)
+                }
+                assertNotSame(cancel, window.decor.findFocus())
+                assertTrue("The visible Cancel must accept keyboard ACTION_FOCUS after scroll restoration",
+                    cancel.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
+                assertSame(cancel, window.decor.findFocus())
+                originalDelegates(*delegates.keys.toTypedArray())
+                bind(nameReady = true, rowsReady = true)
+                await("The ready Name bind must finish without moving the newer visible Cancel focus") {
+                    settled() && originalEditor.isEnabled && fullyVisible(cancel)
+                }
+                assertSame("Completing scroll must not end protection of newer Cancel keyboard focus",
+                    cancel, window.decor.findFocus())
+                assertFalse(originalEditor.hasFocus())
+            } else {
+                bind(nameReady = true, rowsReady = false)
+                await("Saved Name focus must restore visibly while the saved scroll is still deferred") {
+                    settled() && originalEditor.isEnabled && originalEditor.hasFocus() && fullyVisible(name)
+                }
+                assertSame(originalEditor, window.decor.findFocus())
+                assertEquals(0, viewport.scrollY)
+                assertEquals(37, panel.bodyY)
+                originalDelegates(cancel, viewport)
+                assertFalse(last.getGlobalVisibleRect(Rect()))
+                assertTrue("The offscreen child must accept a real public reveal after Name restoration",
+                    last.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+                val userY = viewport.scrollY
+                assertTrue("Accepted reveal must actually replace the old scroll position", userY > 37)
+                assertTrue(fullyVisible(last))
+                assertEquals(userY, panel.bodyY)
+                originalDelegates(*delegates.keys.toTypedArray())
+                bind(nameReady = true, rowsReady = true)
+                await("Ready rows must settle without undoing the user's accepted reveal") {
+                    viewport.computeScroll()
+                    settled()
+                }
+                assertEquals("Completing Name restoration must not let a later saved scroll undo child reveal",
+                    userY, viewport.scrollY)
+                assertEquals(userY, panel.bodyY)
+                assertTrue(fullyVisible(last))
+                assertTrue(fullyVisible(cancel))
+            }
+            assertSame(originalName, name)
+            assertSame(originalEditor, name.editor)
+            assertSame(originalCancel, cancel)
+            assertSame(originalLast, last)
+            assertSame(window, ShadowDialog.getLatestDialog())
+            assertEquals(savedName, originalEditor.text.toString())
+            assertEquals(3, originalEditor.selectionStart)
+            assertEquals(9, originalEditor.selectionEnd)
+            assertEquals("Focus/reveal must not activate either footer action", 0, activations)
+            assertTrue(window.isShowing)
+            originalDelegates(*delegates.keys.toTypedArray())
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
+        } finally {
+            try {
+                panel.close()
+                originalDelegates(*delegates.keys.toTypedArray())
+            } catch (failure: Throwable) {
+                if (primaryFailure == null) throw failure
+                primaryFailure.addSuppressed(failure)
+            }
+        }
+    }
+
     private fun withPendingFolderScroll(check: (SyncNativeDialog, android.widget.ScrollView) -> Unit) {
         val activity = standalone().get()
         val panel = SyncNativeDialog("add:test", activity.window.decorView, false,

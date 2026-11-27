@@ -47,10 +47,14 @@ folder save/reopen check remains pending.
 On the existing Android Sync state, ordinary setup in Main displayed the three
 saved local-folder capabilities (create/manage resources, see resources and
 request managed folder sync). Sync still displayed setup errors and no Add
-folder control afterward. This is an unresolved existing-state result, not a
-successful folder test. The next check uses the user-authorized fresh reinstall
-of the disposable public Main/Sync apps; keep QA apps and shared Documents
-files intact. A fresh-state pass must not be reported as fixing this case.
+folder control afterward. One cold restart, with process absence verified before
+relaunch, reproduced both errors and the missing Add control. This is an
+unresolved existing-state result, not a successful folder test. The authorized
+fresh reinstalls of public Main and Sync then passed: both installed APK hashes
+matched their verified Release artifacts, only the target package was removed,
+and the final package set, QA apps and incoming launcher were preserved. Fresh
+account/folder setup is pending. Shared Documents files were not targeted by
+these operations. A fresh-state pass must not be reported as fixing this case.
 
 The new x86-64 Linux Sync distribution built from published Main `76425148`
 and Sync `9a2b62c` with actual exit 0. Its ZIP, extracted executable and manifest

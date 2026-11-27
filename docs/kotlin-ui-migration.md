@@ -29,8 +29,11 @@ First-party code uses GPL-3.0-only. Retain imported component notices.
 
 The existing Android Sync state remains unqualified: Main showed the three
 saved local-folder capabilities after its ordinary setup, but Sync still showed
-setup errors and no Add folder control. The user-authorized fresh-install test
-is pending; it will not establish that this existing-state case is fixed.
+setup errors and no Add folder control, including after a verified cold restart.
+The authorized fresh reinstalls of public Main and Sync passed, with exact
+Release APK hashes and preserved final package sets, QA apps and launcher.
+Fresh account/folder setup is pending; it will not establish that this
+existing-state case is fixed. Shared Documents files were not targeted.
 
 Verify the pinned library source and compare its entire notice inventory
 with each final APK:

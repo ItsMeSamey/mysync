@@ -1,18 +1,30 @@
 # Kotlin-UI migration
 
+Round 21 adds physical standalone Sync evidence for the current round-17 QA APK:
+IME-first Back preserves a named Send-only draft; a second Back cancels; fresh
+Add resets Name and mode; Cancel and ordinary root Back restore the exact caller.
+No folder selection/save, Activity recreation or predictive gesture is claimed.
+Main's current APK still needs physical validation. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for artifact identity, retained interruptions and remaining work. Production
+readiness remains incomplete.
+
+## Round 17 build and JVM evidence
+
 Round 17 prevents accepted Sync Add-dialog Back from restoring the canceled route
 during immediate Activity replacement. Main `d5e9eaef` publishes the shared
 library adaptation; Sync `77689df5` publishes the saved-state fix and controls.
 Independent source/runtime reviews accepted both valid SDK28/35 baselines and
 11 final JVM passes, including the unchanged regression and Main hosted-draft
-preservation controls. This is bounded JVM evidence; physical/IME-first Back and
-canceled-gesture recreation remain unqualified.
+preservation controls. This is bounded JVM evidence; the later round-21 physical
+check above covers IME-first Back, while canceled-gesture recreation remains
+unqualified.
 
 Fresh Main/Sync Debug and Release APKs match the complete final test inventories.
 Package/API28/37, attribution, alignment and QA-signing payload checks passed;
 Main completed R8/vital lint and Sync completed vital lint. Independent artifact
 reviews accepted all six APKs. The complete 175-member evidence archive was
-verified locally and on DC. No new phone installation is claimed. See the
+verified locally and on DC. Installation occurred later in round 21. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact identities and the current desktop follow-up. Production readiness remains
 incomplete.

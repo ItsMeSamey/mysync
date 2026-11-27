@@ -2,36 +2,41 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
-Round 21 installed the round-17 standalone Sync QA Release on the physical
-Android device through one ordinary `adb install -r`, with actual exit 0 and
-Success. Installed SHA-256 is
+Round 21 now qualifies the current standalone Sync QA Release's physical unsaved
+Add flow on the API 36 phone. With `R21-local-draft` entered and Send only
+selected, one ordinary system Back hid the visible keyboard while preserving the
+same draft. A second Back closed it. Reopening Add showed an empty Name and
+Send and receive selected; visible Cancel returned to the unchanged folder page.
+The final ordinary Back restored the exact incoming launcher task/window/user
+(actual `136586/0`). Rotation settings were unchanged. No folder was chosen or
+saved, and no phone job, claim or restoration debt remains.
+
+Installed SHA-256 is
 `39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
-UID 11571, user 0 and the incoming app's task/window were unchanged. Independent
-Sol review accepted this preserving-update evidence; it is not a complete
-private-data audit or a physical UI pass. Main remains unchanged on round 14.
+The earlier preserving update remains recorded separately. The first launch-only
+turn was interrupted and restored independently; its screenshots do not count as
+draft acceptance. A later Cancel preflight stopped on an expired cooperative
+lease before input (`136567/1`); a fresh cleanup turn completed Cancel and caller
+restoration. Original records and all captures are retained, including these
+interruptions. See `council-r21-physical-draft-summary.json` and
+`council-r21-physical-records` in the qualification kit. Independent review of
+all 13 raw records and 10 original PNGs accepted this bounded result; see
+`council-r21-physical-independent-review.md`. The 16 allocated temporary XML
+paths all record successful cleanup. The complete 43-entry archive is retained
+on DC with all member hashes and CRCs verified; SHA-256
+`07d889e76a8253691d66ded11633cd15b3e3f26e58735874c312e3a7ea059706`.
+See `council-round21-physical-retention.json` for the exact path.
 
-The first UI attempt stopped before launch/input because this phone's Activity
-Manager help does not advertise the proposed task-focus command. The original
-failure is retained. The corrected, independently reviewed v3 helper returns
-through one ordinary Back from the observed root screen and still requires
-exact incoming-caller restoration. It has not been executed. The planned first
-flow is visible IME -> Back keeps the draft -> Back cancels -> fresh Add/reset.
-Rotation/recreation is a later separate check; it must retain the original
-settings and prove completed lifecycle replacement, or report orientation-only
-evidence. Neither physical check proves the zero-frame JVM race.
+These observations cover ordinary Back key events, not canceled predictive
+gestures, Activity recreation or the zero-frame JVM race. Main's current APK
+remains uninstalled; its phone installation is still round 14. Windows/macOS
+native hosts are unavailable. Whole-product readiness remains open. Do not
+replay the completed standalone IME/Back/cancel/reset sequence.
 
-Current receipts are `council-r21-install-completion.json`,
-`council-r21-installed-result.json`, `council-r21-install-review.md` and
-`council-r21-ui-source-review.md` in the qualification kit. There is no active
-phone job, claim or restoration debt. Resume with fresh shared-device
-coordination; old reservations and caller observations do not establish current
-availability. Whole-product readiness remains open.
-
-The 16-entry `council-round21-installation-evidence.zip` retains the exact
-installation record, reviews and unexecuted corrected UI preparation. SHA-256
-`9706f776c0721105209a0df1f1ee6f4a11bc75443eb5c211f395d514af63dcbb`
-and every member's hash/CRC/mode were verified locally and on DC; see
-`council-round21-install-retention.json` for paths.
+A new independent source review identified a possible deferred Name-focus
+restoration problem after accepted accessibility keyboard focus on Cancel.
+Round 22 is preparing a separating local regression; no runtime reproduction or
+fix is claimed yet. All implementation and compilation remain local.
 
 ### Earlier round 20
 

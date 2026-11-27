@@ -2,6 +2,54 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 12 fixes three ordinary UI defects. Main preserves the keyboard destination
+when navigation changes between bar, rail and chooser, including Settings. A
+newer page focus wins over a pending handoff. When only the rail height shrinks,
+the focused unselected row stays visible; later manual scrolling is preserved.
+Standalone and embedded Sync cancel a pending folder-draft scroll restore when
+a child accepts an accessibility show-on-screen action. Rejected actions retain
+the pending restore, and temporary observers preserve the exact delegates.
+
+All three defects reproduced on Robolectric SDK 28 and 35 before their fixes.
+The final selected matrix passed 31 cases in four serial runs: Main 6 on SDK 28
+and 9 on SDK 35, Sync 8 on each SDK. Every run had actual exit 0, no failures,
+errors or skips, and unchanged source inventories. These are local JVM component
+checks. The Sync baseline proves a stale saved offset after an accepted reveal;
+it stopped before the later jump-back checks. Supplemental and failed attempts
+remain separate from the final totals. Repeated independent Sol/Astra reviews
+corrected Settings mapping, repeated-measure focus retention and test preconditions
+before accepting the final source and retained results.
+
+Fresh Debug and Release APK assemblies from Main `e4469c2` and Sync `3b9b44d`
+completed with actual exit 0 and unchanged inputs. All four passed package/API
+28/37, ZIP alignment and exact first-party/Kotlin-UI/component-notice checks.
+Main completed R8 and its five native libraries passed 16 KiB alignment; both
+releases completed vital lint. The local phone-test Release hashes are Main
+`393586723527e35107e58d46756f8432377417c56c86c69eb3e2e1a2aa53ad26`
+and Sync
+`2cf0242b4b5f51d6edd26b959cb5bde373ab66fe637e199a28a208f2e02777d6`.
+These are newly qualified artifacts; older phone observations below apply to
+their explicitly identified earlier APKs.
+
+Main update113 and Sync update114 installed the new Releases in place on API 36.
+Each installed APK hash matched its qualified artifact; the complete package
+set, both QA package presences and exact incoming launcher were preserved.
+Both phone claims were released. These checks establish installation only.
+
+Current receipts are `council-round12-qualified-tests.json`,
+`council-r12-main-apks-1`, `council-r12-sync-apks-1`,
+`main-update113-receipt.json` and `sync-update114-receipt.json` in the
+qualification kit. Independent artifact reviews accepted both source/build
+chains. The 209-member `council-round12-functional-evidence.zip` retains all
+12 JVM attempts, both APK assemblies, six artifacts and exact source/review
+inputs. Its archive and every member hash were independently verified on DC.
+The later phone updates and final publication are recorded separately.
+A source-backed follow-up is investigating navigation keyboard focus across
+Activity recreation; it has not yet been reproduced. The round-12 handoff
+tests cover the existing view's measure/layout changes.
+
+### Earlier rounds 7–11
+
 The round-7/8 council follow-up fixes Main's restored Settings search being
 partly clipped after a font-size reflow. A one-shot reveal runs after layout
 and saved-scroll restoration, only while the restored editor still owns focus.

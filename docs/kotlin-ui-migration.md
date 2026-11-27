@@ -1,6 +1,17 @@
 # Kotlin-UI migration
 
-The current round-7/8 source follow-up fixes Settings editor clipping after
+Round 12 changes production UI behavior: Main preserves keyboard navigation focus
+through bar/rail/chooser transitions and keeps a focused rail row visible after
+height reflow. Sync gives accepted child accessibility reveals precedence over
+pending folder-draft scroll restoration. The three baseline defects reproduced
+on SDK 28 and 35; all 31 final selected local JVM checks passed. Source and
+retained-runtime reviews accepted the final changes. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for current artifact identities, physical evidence and remaining work.
+
+## Earlier qualification history
+
+The round-7/8 source follow-up fixes Settings editor clipping after
 font reflow and deferred Sync Setup focus restoration. Main passed three
 selected Robolectric SDK 35 checks and two SDK 28 checks; Sync passed six on
 each SDK. The unchanged regressions failed at their target assertions before

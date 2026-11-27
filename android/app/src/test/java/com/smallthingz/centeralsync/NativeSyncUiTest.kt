@@ -45,6 +45,7 @@ import org.robolectric.util.ReflectionHelpers
 import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeFloatingPanelSurface
 import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.unit.sp
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp-mdpi")
@@ -55,15 +56,21 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
     private val prefs get() = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
     private var controller: ActivityController<out Activity>? = null
     private var displayQualifiersToRestore: String? = null
+    private var fontScaleToRestore: Float? = null
 
     @After fun close() {
         try {
             controller?.pause()?.stop()?.destroy()
             WorkManager.getInstance(app).cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
         } finally {
-            displayQualifiersToRestore?.let {
-                org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY, it)
-                displayQualifiersToRestore = null
+            try {
+                displayQualifiersToRestore?.let {
+                    org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY, it)
+                    displayQualifiersToRestore = null
+                }
+            } finally {
+                fontScaleToRestore?.let(RuntimeEnvironment::setFontScale)
+                fontScaleToRestore = null
             }
         }
     }
@@ -145,9 +152,17 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
 
     @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi",
         shadows = [DialogRootInsetsShadow::class])
-    fun portraitDraftRetainsEditingAndVisibleActionsInShortLandscape() {
-        check(displayQualifiersToRestore == null)
+    fun portraitDraftRetainsEditingAndVisibleActionsInShortLandscape() = assertDraftRotationAtFontScale(1f)
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi",
+        shadows = [DialogRootInsetsShadow::class])
+    fun largeTextDraftRetainsEditingAndAccessibleChoicesAfterRotation() = assertDraftRotationAtFontScale(2f)
+
+    private fun assertDraftRotationAtFontScale(fontScale: Float) {
+        check(displayQualifiersToRestore == null && fontScaleToRestore == null)
         displayQualifiersToRestore = RuntimeEnvironment.getQualifiers()
+        fontScaleToRestore = app.resources.configuration.fontScale
+        RuntimeEnvironment.setFontScale(fontScale)
         val host = standalone()
         val originalActivity = host.get()
         val originalDecor = originalActivity.window.decorView
@@ -177,6 +192,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
                 assertEquals(width, root.resources.displayMetrics.widthPixels)
                 assertEquals(height, root.resources.displayMetrics.heightPixels)
                 assertEquals(1f, root.resources.displayMetrics.density, 0f)
+                assertEquals(fontScale, root.resources.configuration.fontScale, 0f)
                 assertEquals(width, root.resources.configuration.screenWidthDp)
                 assertEquals(height, root.resources.configuration.screenHeightDp)
             }
@@ -188,6 +204,33 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
         assertWindowGeometry(originalActivity, originalDialog, 360, 640)
         val originalName = editor(originalDialog)
+        val nameSizeSp = generateSequence(originalName.parent) { it.parent }
+            .filterIsInstance<SyncRows>().first().theme.appearance.joinedFields.fieldStyle.editorStyle.textStyle.sizeSp
+        val expectedEditorSize = with(smallthingz.ui.unit.Density(originalName.context)) { nameSizeSp.sp.toPx() }
+        assertEquals("Original Name uses the configured text scale", expectedEditorSize, originalName.textSize, .01f)
+        val originalEditorTextSize = originalName.textSize
+        fun assertNameFitsBody(panel: Dialog, name: EditText) {
+            val field = generateSequence(name.parent) { it.parent }
+                .filterIsInstance<smallthingz.ui.components.NativeLabeledTextField>().first()
+            val body = generateSequence(field.parent) { it.parent }
+                .filterIsInstance<android.widget.ScrollView>().first()
+            await("Name and body finish natural layout at fontScale=$fontScale") {
+                field.isLaidOut && !field.isLayoutRequested && !name.isLayoutRequested && !body.isLayoutRequested
+            }
+            val bodyBounds = Rect()
+            assertTrue(body.getGlobalVisibleRect(bodyBounds))
+            for (control in listOf(field, name)) {
+                val bounds = Rect()
+                val shown = control.isShown && control.getGlobalVisibleRect(bounds)
+                val geometry = "${control.javaClass.simpleName} ${control.width}x${control.height}, visible=$bounds, " +
+                    "body=${body.width}x${body.height}:$bodyBounds, scroll=${body.scrollY}, " +
+                    "dialog=${panel.decor.width}x${panel.decor.height}, fontScale=$fontScale"
+                assertTrue("The measured Name control must fit its body viewport: $geometry",
+                    control.width <= body.width && control.height <= body.height)
+                assertTrue("Focused Name must be fully visible without a reveal: $geometry",
+                    shown && bounds.width() == control.width && bounds.height() == control.height && bodyBounds.contains(bounds))
+            }
+        }
         assertTrue(mode(originalDialog, SyncMode.SendOnly).performClick())
         await("Original draft mode") { mode(originalDialog, SyncMode.SendOnly).isChecked }
         assertTrue(originalName.requestFocusFromTouch())
@@ -201,6 +244,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertEquals("Family archive", originalName.text.toString())
         assertEquals(7, originalName.selectionStart)
         assertEquals(14, originalName.selectionEnd)
+        if (fontScale > 1f) assertNameFitsBody(originalDialog, originalName)
         assertNull(shadowOf(originalActivity).nextStartedActivityForResult)
 
         val currentInsets = requireNotNull(originalDialog.decor.rootWindowInsets)
@@ -267,10 +311,13 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         restored.awaitSettledPanel()
         assertWindowGeometry(replacement, restored, 640, 360)
         val restoredName = editor(restored)
+        assertEquals("Rotation retains the actual editor text size", originalEditorTextSize, restoredName.textSize, .01f)
+        if (fontScale > 1f) assertNameFitsBody(restored, restoredName)
         fun fullyVisible(control: View): Rect {
             val rect = Rect()
             val visible = control.isShown && control.getGlobalVisibleRect(rect)
-            assertTrue("Complete ${control.javaClass.simpleName} in 640x360: $rect",
+            assertTrue("Complete ${control.javaClass.simpleName} ${control.width}x${control.height} " +
+                "at fontScale=$fontScale in 640x360: $rect",
                 visible &&
                     rect.width() == control.width && rect.height() == control.height &&
                     rect.left >= 0 && rect.top >= 0 && rect.right <= 640 && rect.bottom <= 360)
@@ -299,6 +346,71 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertEquals(12, restoredName.selectionStart)
         assertEquals(12, restoredName.selectionEnd)
         assertNull(shadowOf(replacement).nextStartedActivityForResult)
+        if (fontScale > 1f) {
+            val body = generateSequence(restoredName.parent) { it.parent }
+                .filterIsInstance<android.widget.ScrollView>().first()
+            val selected = mode(restored, SyncMode.SendOnly)
+            val style = selected.choiceStyle
+            val sizeSp = (style.selectedTextStyle ?: style.textStyle)?.sizeSp ?: style.textSizeSp
+            val expectedTextSize = with(smallthingz.ui.unit.Density(selected.context)) { sizeSp.sp.toPx() }
+            assertEquals("The actual mode text uses the enlarged font", expectedTextSize, selected.textSize, .01f)
+            assertTrue("Large text must grow beyond its unscaled size", selected.textSize > sizeSp)
+            assertTrue("Large-text draft exercises an overflowing body", body.canScrollVertically(1))
+            val beforeScroll = body.scrollY
+            assertTrue(body.performAccessibilityAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+            await("Accessibility scrolling advances the large-text body") {
+                body.computeScroll()
+                body.scrollY > beforeScroll
+            }
+            // Finish the public paging animation before revealing a specific control. Page
+            // offsets alone need not align a child fully with the viewport.
+            val scrollSettledAt = android.os.SystemClock.uptimeMillis() + 400
+            await("Accessibility page animation settles") {
+                body.computeScroll()
+                android.os.SystemClock.uptimeMillis() >= scrollSettledAt
+            }
+            // Exercise both choices, ending on the non-default one so reopening still proves
+            // that Cancel discarded the selected mode as well as the edited name.
+            for (choice in listOf(SyncMode.SendReceive, SyncMode.SendOnly)) {
+                val target = mode(restored, choice)
+                assertTrue("The mode target must fit the measured body viewport",
+                    target.height <= body.height && target.width <= body.width)
+                fun targetIsVisible(): Boolean {
+                    val bounds = Rect()
+                    return target.isShown && target.getGlobalVisibleRect(bounds) &&
+                        bounds.width() == target.width && bounds.height() == target.height
+                }
+                if (!targetIsVisible()) {
+                    assertTrue("Offscreen mode exposes the standard accessibility reveal action",
+                        target.performAccessibilityAction(
+                            android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id, null))
+                }
+                await("The full mode control is reachable at large text") { targetIsVisible() }
+                val revealSettledAt = android.os.SystemClock.uptimeMillis() + 400
+                await("Accessibility reveal animation settles") {
+                    body.computeScroll()
+                    android.os.SystemClock.uptimeMillis() >= revealSettledAt
+                }
+                val finalOffset = body.scrollY
+                val stableAt = android.os.SystemClock.uptimeMillis() + 32
+                await("Revealed mode remains stable after animation") {
+                    body.computeScroll()
+                    android.os.SystemClock.uptimeMillis() >= stableAt
+                }
+                assertEquals("A finished page animation must not move the revealed target", finalOffset, body.scrollY)
+                fullyVisible(target)
+                fullyVisible(requireNotNull(button(restored.decor, "Cancel")))
+                fullyVisible(requireNotNull(button(restored.decor, "Choose folder")))
+                assertTrue(target.performClick())
+                await("Reachable mode accepts activation") { mode(restored, choice).isChecked }
+                assertFalse(mode(restored, if (choice == SyncMode.SendOnly) SyncMode.SendReceive else SyncMode.SendOnly).isChecked)
+                assertEquals("Changing a reachable choice retains the edited name", "Family notes", editor(restored).text.toString())
+            }
+            assertTrue(SyncRepository(app).sets().isEmpty())
+            assertFalse(PendingFolderPicker(prefs).hasPending())
+            assertNull(shadowOf(replacement).nextStartedActivityForResult)
+        }
         click(restored.decor, "Cancel")
         await("Cancel closes the landscape draft") { !restored.isShowing }
         host.focusAttachedWindow()

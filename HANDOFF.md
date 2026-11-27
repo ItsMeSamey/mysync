@@ -58,7 +58,26 @@ Neither proved a production defect. Only tests changed; production still
 matches the qualified APK sources above. Original-dialog IME visibility is
 modeled, so these results do not qualify physical rotation or keyboard resizing.
 
-Current receipts are `council-round10-qualified-tests.json`,
+Round 11 adds font-scale-2 rotation and accessibility-reachability coverage for
+standalone and Main-hosted Sync. Actual rendered Name/mode text sizes follow the
+library's nonlinear scaling. The complete Name field remains visible before
+any reveal; rotation preserves selection/focus and accepts replacement typing
+without refocusing. Accessibility paging advances the overflowing body, both
+mode choices can be fully reached and activated, and Cancel clears the edited
+name and non-default mode before reopening. The final eleven checks passed:
+Sync three on SDK 35 and two on SDK 28; Main three per SDK. Each run had actual
+exit 0, no failures/errors/skips and unchanged inputs during execution.
+
+An earlier Main SDK 28 attempt rejected Files inside the section chooser before
+the draft opened. Both diagnostic reruns passed, leaving the original cause
+unestablished. Only the new Main test now waits for natural layout and the
+public surface input contract before one click; the earlier failure remains
+separate evidence. No production change was required. This remains JVM layout,
+editing and accessibility-action evidence, without physical rotation, real IME
+resizing or full screen-reader qualification.
+
+Current receipts are `council-round11-qualified-tests.json`,
+`council-round10-qualified-tests.json`,
 `council-r8-sync-apks-1`, `sync-update109-receipt.json`,
 `sync-ui110-summary.json` and `council-round9-main-sync-qualified-tests.json`.
 Independent artifact/runtime review accepted the bounded Sync evidence. The

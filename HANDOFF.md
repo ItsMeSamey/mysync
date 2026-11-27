@@ -35,12 +35,15 @@ stop/absence/fresh-process reopen: the name, raw folder URI, account, space ID,
 ownership and Send and receive mode matched. The 73-byte marker's SHA-256 was
 unchanged. The exact comparison and source observations are retained in
 `phone-persistence-final-2` under the local qualification kit. Read contents
-was subsequently saved for only that Sync folder through Main's normal UI.
-A further verified Sync stop/reopen retained the marker, but still recorded no
-sync. It now explains that Send and receive also needs Change or delete contents
-for that folder. Completing that setup and an automatic cycle remain pending.
-The launcher returned.
-The current companion pin `a80ab2982a2d2c187a6490de2d19bc2c0d1b30f9` adds only
+and Change or delete contents were then saved for only that Sync folder through
+Main's normal UI, preserving the other folder's choices and leaving group
+sharing off. A further verified stop/absence/fresh-process reopen completed an
+automatic local cycle with “No changes.” The final 73-byte marker hash was
+unchanged. Exact setup, process, cycle and marker evidence is retained in
+`sync-cycle-final-2` under the kit. The optional group-list warning remains
+visible. No manual sync or cross-device synchronization was exercised. The
+launcher returned.
+The current companion pin `41b13fe986795e829f385af33eb5d31c81f2f834` adds only
 this qualification record to the tested Sync `67ce9f0` application sources.
 
 Sync `67ce9f0` separates optional group-list availability from mandatory

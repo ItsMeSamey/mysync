@@ -34,9 +34,12 @@ nonempty local Documents folder. After Main's update, Sync passed a verified
 stop/absence/fresh-process reopen: the name, raw folder URI, account, space ID,
 ownership and Send and receive mode matched. The 73-byte marker's SHA-256 was
 unchanged. The exact comparison and source observations are retained in
-`phone-persistence-final-2` under the local qualification kit. The UI still
-reports no sync recorded and requests the folder's normal Read contents setup
-in Main; a completed automatic cycle remains unverified. The launcher returned.
+`phone-persistence-final-2` under the local qualification kit. Read contents
+was subsequently saved for only that Sync folder through Main's normal UI.
+A further verified Sync stop/reopen retained the marker, but still recorded no
+sync. It now explains that Send and receive also needs Change or delete contents
+for that folder. Completing that setup and an automatic cycle remain pending.
+The launcher returned.
 The current companion pin `a80ab2982a2d2c187a6490de2d19bc2c0d1b30f9` adds only
 this qualification record to the tested Sync `67ce9f0` application sources.
 
@@ -114,7 +117,15 @@ All three Main processes exited 0 and all owned processes were reaped. A
 subsequent native 520×480 check selected explicit Light and confirmed it remained
 selected after a normal close and fresh-process relaunch of the same private
 profile. Both additional Main processes exited 0 and all owned processes were
-reaped. Host theme changes were not exercised. The earlier welcome-only attempt remains incomplete evidence.
+reaped. A separate native 520×480 System-theme check then used genuine
+GSettings changes and private desktop portal services: the same running Main
+Welcome window followed light → dark → light, with matching typed portal values
+2 → 1 → 2. Main closed normally with exit 0 and all owned processes were reaped.
+The private session preserved the existing home variables and did not change
+shared desktop settings. Its receipts and reviewed screenshots are retained in
+`linux-system-theme-final-1` under the qualification kit. This verifies that
+isolated Linux session, not every desktop environment. The first infrastructure
+attempt and the earlier welcome-only attempt remain incomplete evidence.
 See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime

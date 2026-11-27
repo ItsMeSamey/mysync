@@ -7,9 +7,29 @@ A documented local Kotlin-UI adaptation preserves live selection endpoints
 while native text handles are recolored, including animated updates; original
 component notices remain intact. The affected Main suite passed 29/29 and Sync
 passed 28/28, including API 28 and 35, with actual exit 0, no failures, errors
-or skips and unchanged application sources. Fresh final-3 Debug/Release builds
-and physical-phone checks are pending. The final-2 package and phone results
-below apply to the preceding application sources.
+or skips and unchanged application sources. Final-3 Debug and Release builds
+passed for Main `422e4adc3bcc0efb59be591ca72147f692dc80bd` and Sync
+`727a2e40b13696646a60c90e1d20e4620f3fb74f`, with actual exit 0 and unchanged
+sources. Both pairs passed identity, API 28/37, alignment and exact attribution
+checks: all 34 Kotlin-UI files, Main's 86 Maven and 164 Rust build-input packages,
+and Sync's 49 Maven artifacts. Main's five native libraries passed provenance
+and 16 KiB alignment. Main Release completed R8; both completed vital lint.
+
+The new signed Release APKs installed in place, preserving the package set,
+both QA apps and exact incoming launcher: Main SHA-256
+`4b06fcb240793c0b8e283b4f6a66b21ec5fa1bbc0afa3e9c7fe8c93733f4762c`
+and Sync SHA-256
+`2814f285e19e6725a237561759e7366e5f6de384a8f8b25858f560e7e68c0e29`.
+Receipts are `main-update88-summary.json` and `sync-update91-summary.json`
+under the local qualification kit. Main's ordinary Settings check then exposed
+a defect: opening the search keyboard moved the editor out of the visible
+viewport. The guarded text step sent no input. Theme testing was not started.
+The original window could not complete its caller check within the claim;
+a fresh restoration-only window returned to the exact launcher and released.
+The defect and original incomplete attempt remain recorded in
+`main-ime89-diagnostic.json`. The keyboard fix and physical theme/editor checks
+are still pending qualification. The final-2 workflow results below apply to
+the preceding application sources.
 
 Final-2 Android Debug and Release APK builds passed for Main and standalone
 Sync. Main and standalone Sync passed nonempty-folder save and verified cold

@@ -2,7 +2,14 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
-The latest Android theme follow-up preserves Main Settings search text,
+Production readiness remains open. Main's keyboard-visibility fix is verified
+by a failing-then-passing local regression and the final-6 optimized Release
+on the physical API 36 phone. Its System-theme draft check remains pending;
+standalone Sync's corresponding physical assertions have passed. Native Linux
+workflow results are recorded below. Windows and macOS native validation remain
+unavailable: the user confirmed that only Linux hosts are available.
+
+The earlier Android theme follow-up preserves Main Settings search text,
 selected characters, caret and focus across system-theme recreation. Standalone
 Sync now retains its open folder editor across system Light/Dark changes.
 A documented local Kotlin-UI adaptation preserves live selection endpoints
@@ -105,7 +112,20 @@ full, before app assertions. An isolated retry passed both API 28 and 35 theme
 cases with actual exit 0. All 32 unique affected cases have now passed on
 identical application sources, with the original infrastructure failure retained
 (`main-ime-candidate6-test-collation.json`). This proves the local animation
-regression; fresh final-6 APKs and the physical API 36 check remain pending.
+regression. Final-6 Debug and Release then built from
+`fe6c2bc3ed1c7031b962d5ab4a91ae52f4da83d5` with actual exit 0, unchanged sources,
+R8/vital lint and the same exact notice, package, native-provenance and 16 KiB
+alignment checks. Signed Release SHA-256
+`ed074d84397c7abea081fd7c976c8470bf1915b68ba956c1d248a43f59d198b2`
+installed in place with the package set, both QA apps and caller preserved.
+The physical API 36 first-keyboard check passed: Search requests remained
+fully visible above the IME, accepted the harmless draft, and retained focus
+and text. All five input commands completed with exit 0; Home restored the
+exact incoming launcher, with no failures or cleanup debt. The parent reviewed
+`typed.png`; receipts are `main-update100-summary.json` and
+`main-ime101-summary.json`. The final-6 archive retains all 55 selected build
+and regression files, with every member verified, plus a hash-verified DC copy.
+Main's physical System-theme draft check is next; overall readiness is open.
 
 Standalone Sync's final-3 Release passed the physical System-theme draft
 assertions: the same focused editor retained its text and selection through

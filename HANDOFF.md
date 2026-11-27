@@ -48,10 +48,18 @@ At 560×480, the same packaged executable retained draft text, selection and
 focus through real private-system Light → Dark → Light changes. Replacement
 typing proved focus retention; Escape cancelled and returned focus to Add
 folder. Sync and Main both closed normally with exit 0, with no test children
-left. This qualifies the software-rendered X11 session. Native failed-save
-Retry, picker/save on this build, Windows execution and macOS build/runtime
-remain unverified. The Enter correction itself has the Iced event regression
-described above.
+left. A subsequent native run on this same executable selected an owned
+nonempty folder with an overlong name, observed the exact validation error and
+retained path, then corrected the focused Name editor. One Return saved that
+folder without reopening the chooser or using a footer fallback. The saved row
+appeared, and its name, path and Space ID matched after normal close and reopen
+in a new process. Both Sync processes and Main exited normally with code 0;
+the marker file was unchanged and cleanup left no test children. The driver
+and its input/outcome rules received independent Sol/Astra review. These runs
+qualify the software-rendered X11 session; Windows execution and macOS
+build/runtime remain unverified. The retained native Retry receipt is
+`council-linux-native-retry-summary.json`; its evidence archive has an
+independently hash-verified copy on DC.
 The final Sol source review and Astra artifact/native-evidence review found no
 concrete discrepancy within that scope. Their round-6 reports are retained in
 the qualification kit; this is a bounded review, not whole-product signoff.
@@ -934,14 +942,15 @@ request. Use source tests and fresh, isolated fixtures for new changes.
   checks are in `qualification/fixtures/`. Their README states ordering and
   scope. They are not automatically wired into normal builds.
 
-Whole-product qualification is broader than the completed ordinary goal above.
-Historical network/helper/router prerequisites remain excluded, and do not
-block this goal's completion. Native Windows runtime, a usable macOS SDK/linker
+Earlier ordinary-workflow checks did not establish whole-product qualification.
+The current readiness goal remains active. Historical network/helper/router
+prerequisites remain outside the user-authorized scope of this continuation.
+Native Windows runtime, a usable macOS SDK/linker
 and runtime, and an enabled semantic accessibility session were unavailable for
 qualification. The earlier network results are historical; this continuation
 did not repeat or extend them. Previous browser and process-access refusals
 remain in force; do not retry or route around those denied operations. New
-work should follow a new user objective and preserve these recorded limits.
+work should continue the active objective above within these recorded limits.
 
 Before device or GUI work, inspect actual current use. Shared phones use short
 turns: the first actual user retains control and contenders back off. Never

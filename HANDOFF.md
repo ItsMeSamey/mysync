@@ -41,7 +41,25 @@ visibility on the original dialog only. It is not rotation/resize or physical
 IME evidence. Earlier fixture setup and compile failures are retained separately;
 no new production defect was found by this test.
 
-Current receipts are `council-r8-sync-apks-1`, `sync-update109-receipt.json`,
+Round 10 adds actual portrait-to-landscape viewport coverage for standalone
+Sync and the real Main-hosted screen. On Robolectric SDK 28 and 35, the display,
+resources and naturally measured Activity change from 360×640 to 640×360. The
+content-sized dialog fits that viewport with the complete Name field and footer
+actions visible. Activity replacement retains name, mode, selection and editor
+focus; typing replaces the selected word without refocusing; Cancel resets the
+draft without launching a chooser or saving a folder. Seven selected checks
+passed across four serial runs: Sync two on SDK 35 and one on SDK 28; Main two
+per SDK. All had actual exit 0, no failures/errors/skips and identical complete
+source inventories before and after execution.
+
+Two earlier fixture failures remain recorded separately: an incorrect full
+dialog-height expectation and an unsupported system non-touch-mode requirement.
+Neither proved a production defect. Only tests changed; production still
+matches the qualified APK sources above. Original-dialog IME visibility is
+modeled, so these results do not qualify physical rotation or keyboard resizing.
+
+Current receipts are `council-round10-qualified-tests.json`,
+`council-r8-sync-apks-1`, `sync-update109-receipt.json`,
 `sync-ui110-summary.json` and `council-round9-main-sync-qualified-tests.json`.
 Independent artifact/runtime review accepted the bounded Sync evidence. The
 49-member round-8 APK archive and 172-member JVM archive have independently

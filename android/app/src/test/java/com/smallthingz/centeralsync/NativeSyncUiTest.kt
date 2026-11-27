@@ -54,10 +54,18 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
     private val app get() = RuntimeEnvironment.getApplication()
     private val prefs get() = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
     private var controller: ActivityController<out Activity>? = null
+    private var displayQualifiersToRestore: String? = null
 
     @After fun close() {
-        controller?.pause()?.stop()?.destroy()
-        WorkManager.getInstance(app).cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
+        try {
+            controller?.pause()?.stop()?.destroy()
+            WorkManager.getInstance(app).cancelUniqueWork("centeralsync").result.get(5, TimeUnit.SECONDS)
+        } finally {
+            displayQualifiersToRestore?.let {
+                org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY, it)
+                displayQualifiersToRestore = null
+            }
+        }
     }
 
     private fun standalone(intent: Intent? = null, configure: (AccountTestProvider) -> Unit = {}): ActivityController<MainActivity> {
@@ -126,13 +134,184 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
             fun remove(root: Any) = synchronized(modeled) { modeled.remove(root) }
         }
 
-        @org.robolectric.annotation.Implementation(minSdk = 35)
+        @org.robolectric.annotation.Implementation(minSdk = 28)
         protected fun getWindowInsets(forceConstruct: Boolean): android.view.WindowInsets? =
             synchronized(modeled) { modeled[ownedRoot] }
                 ?: org.robolectric.shadow.api.Shadow.directlyOn<android.view.WindowInsets?>(
                     ownedRoot, "android.view.ViewRootImpl", "getWindowInsets",
                     org.robolectric.util.ReflectionHelpers.ClassParameter.from(
                         java.lang.Boolean.TYPE, forceConstruct))
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi",
+        shadows = [DialogRootInsetsShadow::class])
+    fun portraitDraftRetainsEditingAndVisibleActionsInShortLandscape() {
+        check(displayQualifiersToRestore == null)
+        displayQualifiersToRestore = RuntimeEnvironment.getQualifiers()
+        val host = standalone()
+        val originalActivity = host.get()
+        val originalDecor = originalActivity.window.decorView
+        await("Initial portrait Activity geometry") { originalDecor.width == 360 && originalDecor.height == 640 }
+        click(originalDecor, "Add folder")
+        host.windowFocusChanged(false)
+        val originalDialog = dialog()
+        originalDialog.awaitSettledPanel()
+        fun assertWindowGeometry(activity: MainActivity, panel: Dialog, width: Int, height: Int) {
+            val size = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            activity.windowManager.defaultDisplay.getRealSize(size)
+            assertEquals(width, size.x)
+            assertEquals(height, size.y)
+            for (root in listOf(activity.window.decorView, panel.decor)) {
+                assertEquals(width, root.width)
+                // NativeFloatingDialog deliberately wraps short content; its window need not
+                // fill the display, but natural traversal must keep the complete window inside it.
+                if (root === activity.window.decorView) assertEquals(height, root.height)
+                else assertTrue("Dialog height ${root.height} must fit $height", root.height in 1..height)
+                val location = IntArray(2).also(root::getLocationOnScreen)
+                assertTrue("Window location ${location.contentToString()} must fit ${width}x$height",
+                    location[0] >= 0 && location[1] >= 0 &&
+                        location[0] + root.width <= width && location[1] + root.height <= height)
+                assertEquals(if (width > height) Configuration.ORIENTATION_LANDSCAPE else
+                    Configuration.ORIENTATION_PORTRAIT, root.resources.configuration.orientation)
+                assertEquals(width, root.resources.displayMetrics.widthPixels)
+                assertEquals(height, root.resources.displayMetrics.heightPixels)
+                assertEquals(1f, root.resources.displayMetrics.density, 0f)
+                assertEquals(width, root.resources.configuration.screenWidthDp)
+                assertEquals(height, root.resources.configuration.screenHeightDp)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                for (manager in listOf(activity.windowManager, requireNotNull(panel.window).windowManager)) {
+                    assertEquals(Rect(0, 0, width, height), manager.currentWindowMetrics.bounds)
+                }
+            }
+        }
+        assertWindowGeometry(originalActivity, originalDialog, 360, 640)
+        val originalName = editor(originalDialog)
+        assertTrue(mode(originalDialog, SyncMode.SendOnly).performClick())
+        await("Original draft mode") { mode(originalDialog, SyncMode.SendOnly).isChecked }
+        assertTrue(originalName.requestFocusFromTouch())
+        await("Original draft editing ownership") {
+            originalName.hasWindowFocus() && !originalName.isInTouchMode &&
+                originalDialog.decor.findFocus() === originalName
+        }
+        val input = requireNotNull(originalName.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(input.commitText("Family archive", 1))
+        originalName.setSelection(7, 14)
+        assertEquals("Family archive", originalName.text.toString())
+        assertEquals(7, originalName.selectionStart)
+        assertEquals(14, originalName.selectionEnd)
+        assertNull(shadowOf(originalActivity).nextStartedActivityForResult)
+
+        val currentInsets = requireNotNull(originalDialog.decor.rootWindowInsets)
+        val bottom = maxOf(currentInsets.systemWindowInsetBottom, currentInsets.stableInsetBottom) + 160
+        @Suppress("DEPRECATION")
+        val editingInsets = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsets.Builder(currentInsets).setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, bottom))
+                .setVisible(WindowInsets.Type.ime(), true).build()
+        } else currentInsets.replaceSystemWindowInsets(currentInsets.systemWindowInsetLeft,
+            currentInsets.systemWindowInsetTop, currentInsets.systemWindowInsetRight, bottom)
+        val modeledRoot = DialogRootInsetsShadow.model(originalDialog.decor, editingInsets)
+        try {
+            assertTrue(androidx.core.view.ViewCompat.getRootWindowInsets(originalName)?.isVisible(
+                androidx.core.view.WindowInsetsCompat.Type.ime()) == true)
+            val previousConfiguration = Configuration(originalActivity.resources.configuration)
+            val next = Configuration(previousConfiguration).apply {
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+                screenWidthDp = 640
+                screenHeightDp = 360
+                smallestScreenWidthDp = 360
+            }
+            val metrics = android.util.DisplayMetrics().apply {
+                setTo(originalActivity.resources.displayMetrics)
+                widthPixels = 640
+                heightPixels = 360
+            }
+            org.robolectric.android.Bootstrap.applyQualifiers("+w640dp-h360dp-land-mdpi",
+                RuntimeEnvironment.getApiLevel(), next, metrics)
+            assertEquals(previousConfiguration.fontScale, next.fontScale, 0f)
+            assertEquals(360, next.smallestScreenWidthDp)
+            val changed = previousConfiguration.diff(next)
+            assertTrue(changed and ActivityInfo.CONFIG_ORIENTATION != 0)
+            assertTrue(changed and ActivityInfo.CONFIG_SCREEN_SIZE != 0)
+            // Update the display used by WindowManager as well as Activity resources. Merely
+            // changing the orientation flag would retain a tall portrait dialog viewport.
+            org.robolectric.shadows.ShadowDisplayManager.changeDisplay(0, "w640dp-h360dp-land-mdpi")
+            try {
+                host.configurationChange(next, metrics, changed).visible()
+            } finally {
+                if (originalActivity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED &&
+                    originalDecor.isAttachedToWindow) {
+                    originalActivity.windowManager.removeViewImmediate(originalDecor)
+                }
+            }
+        } finally { DialogRootInsetsShadow.remove(modeledRoot) }
+
+        val replacement = host.get()
+        val restored = dialog()
+        assertNotSame(originalActivity, replacement)
+        assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, originalActivity.lifecycle.currentState)
+        assertFalse(originalDecor.isAttachedToWindow)
+        assertNotSame(originalDialog, restored)
+        assertFalse(originalDialog.isShowing)
+        assertFalse(originalName.isAttachedToWindow)
+        assertEquals(Configuration.ORIENTATION_LANDSCAPE, replacement.resources.configuration.orientation)
+        assertEquals(640, replacement.resources.configuration.screenWidthDp)
+        assertEquals(360, replacement.resources.configuration.screenHeightDp)
+        assertEquals(640, replacement.resources.displayMetrics.widthPixels)
+        assertEquals(360, replacement.resources.displayMetrics.heightPixels)
+        await("Replacement Activity and dialog use the short landscape viewport") {
+            replacement.window.decorView.width == 640 && replacement.window.decorView.height == 360 &&
+                restored.decor.width == 640 && restored.decor.height in 1..360
+        }
+        restored.awaitSettledPanel()
+        assertWindowGeometry(replacement, restored, 640, 360)
+        val restoredName = editor(restored)
+        fun fullyVisible(control: View): Rect {
+            val rect = Rect()
+            val visible = control.isShown && control.getGlobalVisibleRect(rect)
+            assertTrue("Complete ${control.javaClass.simpleName} in 640x360: $rect",
+                visible &&
+                    rect.width() == control.width && rect.height() == control.height &&
+                    rect.left >= 0 && rect.top >= 0 && rect.right <= 640 && rect.bottom <= 360)
+            return rect
+        }
+        fullyVisible(generateSequence(restoredName.parent) { it.parent }
+            .filterIsInstance<smallthingz.ui.components.NativeLabeledTextField>().first())
+        val nameBounds = fullyVisible(restoredName)
+        val cancelBounds = fullyVisible(requireNotNull(button(restored.decor, "Cancel")))
+        val chooseBounds = fullyVisible(requireNotNull(button(restored.decor, "Choose folder")))
+        assertFalse(Rect.intersects(cancelBounds, chooseBounds))
+        assertFalse(Rect.intersects(nameBounds, cancelBounds))
+        assertFalse(Rect.intersects(nameBounds, chooseBounds))
+        assertEquals("Family archive", restoredName.text.toString())
+        assertTrue(mode(restored, SyncMode.SendOnly).isChecked)
+        assertEquals(7, minOf(restoredName.selectionStart, restoredName.selectionEnd))
+        assertEquals(14, maxOf(restoredName.selectionStart, restoredName.selectionEnd))
+        assertTrue(restoredName.hasWindowFocus())
+        assertSame(restoredName, restored.decor.findFocus())
+        // Touch mode belongs to the system and may change when the display is reconfigured.
+        // The app must restore editing in either mode, without another tap or focus request.
+        // Public editing input, with no replacement tap, focus or selection assignment.
+        val replacementInput = requireNotNull(restoredName.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(replacementInput.commitText("notes", 1))
+        assertEquals("Family notes", restoredName.text.toString())
+        assertEquals(12, restoredName.selectionStart)
+        assertEquals(12, restoredName.selectionEnd)
+        assertNull(shadowOf(replacement).nextStartedActivityForResult)
+        click(restored.decor, "Cancel")
+        await("Cancel closes the landscape draft") { !restored.isShowing }
+        host.focusAttachedWindow()
+        click(replacement.window.decorView, "Add folder")
+        val fresh = dialog()
+        fresh.awaitSettledPanel()
+        assertEquals("", editor(fresh).text.toString())
+        assertTrue(mode(fresh, SyncMode.SendReceive).isChecked)
+        assertTrue(SyncRepository(app).sets().isEmpty())
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertNull(shadowOf(replacement).nextStartedActivityForResult)
+        click(fresh.decor, "Cancel")
+        await("Fresh landscape draft closes") { !fresh.isShowing }
     }
 
     @Test @Config(shadows = [DialogRootInsetsShadow::class])

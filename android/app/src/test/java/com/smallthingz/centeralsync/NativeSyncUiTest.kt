@@ -698,6 +698,108 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
     }
 
     @Test @Config(sdk = [28, 35])
+    fun acceptedChildAccessibilityRevealSupersedesScheduledDraftRestore() = withPendingFolderScroll { panel, viewport ->
+        val target = requireNotNull(text(panel.body, "Folder option 59"))
+        await("The reveal target must have its original natural layout") {
+            target.isLaidOut && !target.isLayoutRequested && !viewport.isLayoutRequested
+        }
+        assertFalse("The target must start outside the viewport", target.getGlobalVisibleRect(Rect()))
+        panel.bindTestRows(ready = true, count = 60)
+        assertSame(target, text(panel.body, "Folder option 59"))
+        // No frame between scheduling restoration and the accepted public child reveal.
+        assertTrue(target.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        val userY = viewport.scrollY
+        assertTrue("The child action must actually move the body beyond its old saved offset", userY > 37)
+        fun fullyVisible(): Boolean {
+            val bounds = Rect()
+            return target.getGlobalVisibleRect(bounds) &&
+                bounds.width() == target.width && bounds.height() == target.height
+        }
+        assertTrue("The accepted action must reveal the whole target", fullyVisible())
+        assertEquals("Accepted child reveal must supersede the saved body offset", userY, panel.bodyY)
+        await("The scheduled traversal must finish without undoing the child reveal") {
+            !panel.body.isLayoutRequested && !viewport.isLayoutRequested
+        }
+        assertEquals("A pending layout must not jump back after accepted reveal", userY, viewport.scrollY)
+        assertTrue(fullyVisible())
+        panel.bindTestRows(ready = true, count = 61)
+        await("Later rows must finish layout") { !panel.body.isLayoutRequested && !viewport.isLayoutRequested }
+        assertSame(target, text(panel.body, "Folder option 59"))
+        assertEquals("The retired restore callback must not return on another bind", userY, viewport.scrollY)
+        assertEquals(userY, panel.bodyY)
+        assertTrue(fullyVisible())
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun rejectedChildAccessibilityRevealPreservesScheduledDraftRestore() = withPendingFolderScroll { panel, viewport ->
+        val target = requireNotNull(text(panel.body, "Folder option 0"))
+        await("The first row must already be fully visible") {
+            val bounds = Rect()
+            target.isLaidOut && !target.isLayoutRequested && !viewport.isLayoutRequested &&
+                target.getGlobalVisibleRect(bounds) && bounds.width() == target.width && bounds.height() == target.height
+        }
+        assertEquals(0, viewport.scrollY)
+        panel.bindTestRows(ready = true, count = 60)
+        // A rectangle that is already visible does not require any platform scroll.
+        assertFalse(target.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        assertEquals(0, viewport.scrollY)
+        assertEquals("Rejected reveal must not consume the pending offset", 37, panel.bodyY)
+        await("The unchanged saved offset must still restore") { viewport.scrollY == 37 }
+        assertEquals(37, panel.bodyY)
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun acceptedChildRevealRestoresExactDelegateOutsideWorkspaceObserverTree() = withPendingFolderScroll { panel, viewport ->
+        val activityRoot = requireNotNull(controller).get().window.decorView
+        val target = requireNotNull(text(panel.body, "Folder option 59"))
+        assertNotSame(activityRoot, target.rootView)
+        assertFalse("The dialog body must not be a workspace descendant",
+            activityRoot.descendants().any { it === panel.body || it === target })
+        val original = object : androidx.core.view.AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View,
+                info: androidx.core.view.accessibility.AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.contentDescription = "Retained folder option delegate"
+            }
+        }
+        val importance = target.importantForAccessibility
+        androidx.core.view.ViewCompat.setAccessibilityDelegate(target, original)
+        target.importantForAccessibility = importance
+        // Reconcile a legitimate replacement delegate while restoration is still pending.
+        panel.bindTestRows(ready = false, count = 60)
+        val bodyWrapper = requireNotNull(androidx.core.view.ViewCompat.getAccessibilityDelegate(target))
+        assertNotSame("Pending reveal must observe this replacement delegate", original, bodyWrapper)
+        assertEquals(importance, target.importantForAccessibility)
+        val workspaceObserver = SyncSetupFocusInput { fail("Dialog reveal must not reach the workspace observer") }
+        try {
+            // This root is a superset of production's screen/toolbar roots, but a separate window.
+            workspaceObserver.bind(activityRoot)
+            assertSame(bodyWrapper, androidx.core.view.ViewCompat.getAccessibilityDelegate(target))
+            workspaceObserver.clear()
+            assertSame("Clearing the workspace owner must leave the body owner installed", bodyWrapper,
+                androidx.core.view.ViewCompat.getAccessibilityDelegate(target))
+            target.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            panel.bindTestRows(ready = true, count = 60)
+            assertTrue(target.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+            assertTrue(viewport.scrollY > 37)
+            assertEquals(viewport.scrollY, panel.bodyY)
+            assertSame("Accepted reveal must restore the exact replacement delegate", original,
+                androidx.core.view.ViewCompat.getAccessibilityDelegate(target))
+            assertEquals("Clear must preserve the current importance", View.IMPORTANT_FOR_ACCESSIBILITY_NO,
+                target.importantForAccessibility)
+            val info = requireNotNull(target.createAccessibilityNodeInfo())
+            try { assertEquals("Retained folder option delegate", info.contentDescription.toString()) }
+            finally { info.recycle() }
+            panel.bindTestRows(ready = true, count = 61)
+            assertSame("A later bind must not reinstall a retired wrapper", original,
+                androidx.core.view.ViewCompat.getAccessibilityDelegate(target))
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, target.importantForAccessibility)
+        } finally {
+            workspaceObserver.clear()
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
     fun shorterUnreadyRowsCannotConsumeScheduledDraftRestore() = withPendingFolderScroll { panel, viewport ->
         panel.bindTestRows(ready = true, count = 60)
         panel.bindTestRows(ready = false, count = 1)

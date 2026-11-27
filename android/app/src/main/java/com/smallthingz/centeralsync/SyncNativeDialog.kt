@@ -50,11 +50,15 @@ internal class SyncNativeDialog(
     val bodyY get() = pendingBodyY ?: viewport.scrollY
     private var latestBodyReady = false
     private var restoreListener: View.OnLayoutChangeListener? = null
+    private val bodyRevealInput = SyncSetupFocusInput(
+        setOf(android.R.id.accessibilityActionShowOnScreen), ::recordInput,
+    )
 
     fun cancelScrollRestore() {
         restoreListener?.let(viewport::removeOnLayoutChangeListener)
         restoreListener = null
         pendingBodyY = null
+        bodyRevealInput.clear()
     }
 
     private fun recordInput() {
@@ -159,6 +163,9 @@ internal class SyncNativeDialog(
         dialog.setCanceledOnTouchOutside(dismissible)
         body.update(content)
         footer.update(actions)
+        // A child's accepted reveal travels through requestRectangleOnScreen, not the
+        // viewport's accessibility delegate. New input must supersede the saved offset.
+        if (pendingBodyY != null) bodyRevealInput.bind(body)
         val offset = pendingBodyY
         if (offset != null && restoreListener == null && bodyReadyForScroll) {
             val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->

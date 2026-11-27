@@ -10,8 +10,12 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.accessibility.AccessibilityNodeProviderCompat
 
-/** Observe accepted accessibility input only while a deferred Setup return is owned. */
-internal class SyncSetupFocusInput(private val onInput: () -> Unit) {
+/** Observe accepted accessibility input only while deferred presentation work is owned. */
+internal class SyncSetupFocusInput(
+    private val observedActions: Set<Int>,
+    private val onInput: () -> Unit,
+) {
+    constructor(onInput: () -> Unit) : this(inputActions, onInput)
     private data class Binding(val original: AccessibilityDelegateCompat?, val delegate: AccessibilityDelegateCompat)
     private val bindings = linkedMapOf<View, Binding>()
 
@@ -31,7 +35,7 @@ internal class SyncSetupFocusInput(private val onInput: () -> Unit) {
                 override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
                     val accepted = super.performAccessibilityAction(host, action, args)
                     // A callback can retire this owner or install a newer deferred return.
-                    if (accepted && action in inputActions && bindings[host]?.delegate === this) onInput()
+                    if (accepted && action in observedActions && bindings[host]?.delegate === this) onInput()
                     return accepted
                 }
             }

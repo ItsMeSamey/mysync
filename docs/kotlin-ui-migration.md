@@ -51,6 +51,18 @@ did not modify shared desktop settings. Receipts and reviewed screenshots are in
 session, not every desktop environment. The first setup attempt stopped before
 Main launched and remains failed evidence.
 
+Standalone Sync also passed a native System-theme check at its 560×480
+minimum. In the same focused window, genuine portal preferences changed
+Light → Dark → Light while an open folder draft retained its text and selected
+word. Typing replaced that selected word without refocusing. Escape cancelled
+the draft and returned focus to Add folder on the empty page. Sync and Main
+both closed normally with exit 0, and all owned processes were reaped. This
+used isolated profiles and desktop settings; no folder picker or save was
+performed. Reviewed captures and receipts are retained in
+`linux-sync-theme-final-1` under the local qualification kit. The preceding
+setup/resize failures remain failed evidence. This qualifies the observed
+Linux session, not every desktop environment.
+
 The original final-1 Debug and Release APKs passed package checks on Main
 `15d5beb` with Sync `9a2b62c`. The earlier Main APK3 memory-limit failure remains
 diagnostic evidence. On the phone, the original optimized Main Release passed

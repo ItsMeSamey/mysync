@@ -134,6 +134,18 @@ Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime
 remain unverified.
 
+Standalone Sync also passed a native System-theme check at its 560×480
+minimum. In the same focused window, genuine portal preferences changed
+Light → Dark → Light while an open folder draft retained its text and selected
+word. Typing replaced that selected word without refocusing. Escape cancelled
+the draft and returned focus to Add folder on the empty page. Sync and Main
+both closed normally with exit 0, and all owned processes were reaped. This
+used isolated profiles and desktop settings; no folder picker or save was
+performed. Reviewed captures and receipts are retained in
+`linux-sync-theme-final-1` under the local qualification kit. The preceding
+setup/resize failures remain failed evidence. This qualifies the observed
+Linux session, not every desktop environment.
+
 This is a source-only handoff. It preserves the needed source, lockfiles,
 licenses and regression tests. Build outputs, credentials, generated files,
 fonts and dependency caches stay outside Git.

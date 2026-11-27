@@ -72,6 +72,12 @@ location text before confirmation, using the keyboard in the same picker.
 The test helper's full-frame guard also required fresh observations when the
 Last Sync timer changed; rejected stale inputs were not app failures. This is
 ordinary local persistence evidence, not cross-device synchronization evidence.
+The source-equivalent Main also passed a separate native Settings appearance
+check at 520×480 in a private profile: Light, Dark and System applied immediately,
+Escape retained Dark, and Dark and System each survived a normal close/relaunch.
+All three Main processes exited 0 and all owned processes were reaped. Explicit
+Light was checked live, but not across a separate relaunch; host theme changes
+were not exercised. The earlier welcome-only attempt remains incomplete evidence.
 See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime

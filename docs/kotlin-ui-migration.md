@@ -27,6 +27,12 @@ scroll position, and that reopening restores the expected route state.
 
 First-party code uses GPL-3.0-only. Retain imported component notices.
 
+An additional native Linux Main check passed at 520×480: Settings applied Light,
+Dark and System immediately, Escape retained Dark, and Dark/System each survived
+normal close/relaunch. All three app processes exited 0 and all owned processes
+were reaped. Explicit Light persistence and host theme transitions remain
+unverified. The private profile and display kept this separate from host settings.
+
 The existing Android Sync state remains unqualified: Main showed the three
 saved local-folder capabilities after its ordinary setup, but Sync still showed
 setup errors and no Add folder control, including after a verified cold restart.

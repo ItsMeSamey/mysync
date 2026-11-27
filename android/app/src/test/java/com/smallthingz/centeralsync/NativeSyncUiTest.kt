@@ -1143,6 +1143,430 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h240dp-land-notnight-mdpi")
+    fun addDraftHardwareTabRevealsModeAndReachesCancel() {
+        // The 360dp-tall form fits entirely; a short window must exercise real body scrolling.
+        val host = standalone()
+        val activity = host.get()
+        val root = activity.window.decorView
+        fun emptyWorkspace() {
+            assertNotNull("The ordinary empty workspace must remain", text(root, "Choose what stays together"))
+            assertFalse("Draft actions must not add a saved row", root.descendants().any {
+                (it.tag as? String)?.startsWith("card:attached:") == true
+            })
+            assertNull("Keyboard draft input must not launch a chooser or result Activity",
+                shadowOf(activity).nextStartedActivityForResult)
+        }
+        await("The real short-landscape workspace and Add action must be ready") {
+            root.isAttachedToWindow && root.width == 640 && root.height == 240 &&
+                button(root, "Add folder") != null && text(root, "Choose what stays together") != null
+        }
+        assertEquals(640, activity.resources.configuration.screenWidthDp)
+        assertEquals(240, activity.resources.configuration.screenHeightDp)
+        assertEquals(Configuration.ORIENTATION_LANDSCAPE, activity.resources.configuration.orientation)
+        assertEquals(1f, activity.resources.configuration.fontScale, 0f)
+        emptyWorkspace()
+        click(root, "Add folder")
+        host.windowFocusChanged(false)
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        assertEquals(listOf(panel), ShadowDialog.getShownDialogs().filter { it.isShowing })
+        assertEquals(640, panel.decor.width)
+        assertTrue("The natural dialog must fit the short window", panel.decor.height in 1..240)
+        val name = editor(panel)
+        val nameField = generateSequence(name.parent) { it.parent }.filterIsInstance<SyncNameField>().single()
+        val viewport = generateSequence(name.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        val sendOnly = mode(panel, SyncMode.SendOnly)
+        val sendReceive = mode(panel, SyncMode.SendReceive)
+        val cancel = requireNotNull(button(panel.decor, "Cancel"))
+        val keyboard = android.view.inputmethod.BaseInputConnection(panel.decor, false)
+        fun fullyVisible(view: View): Boolean {
+            val bounds = Rect()
+            return view.isAttachedToWindow && view.hasWindowFocus() && view.isShown &&
+                view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+        }
+        fun geometry(view: View): String {
+            val visible = Rect()
+            val intersects = view.getGlobalVisibleRect(visible)
+            return "${view.javaClass.simpleName}(size=${view.width}x${view.height},visible=$visible," +
+                "intersects=$intersects,attached=${view.isAttachedToWindow},windowFocus=${view.hasWindowFocus()}," +
+                "shown=${view.isShown},laidOut=${view.isLaidOut},layoutRequested=${view.isLayoutRequested}," +
+                "enabled=${view.isEnabled})"
+        }
+        fun capture(label: String) {
+            val directory = System.getProperty("centeral.test.uiCaptureDir") ?: return
+            val output = java.io.File(directory)
+            check(output.isDirectory || output.mkdirs())
+            val bitmap = android.graphics.Bitmap.createBitmap(panel.decor.width, panel.decor.height,
+                android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                panel.decor.draw(android.graphics.Canvas(bitmap))
+                java.io.File(output, "$label.png").outputStream().use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally { bitmap.recycle() }
+            java.io.File(output, "$label.txt").writeText("scrollY=${viewport.scrollY}; " +
+                "viewport=${geometry(viewport)}; nameField=${geometry(nameField)}; " +
+                "editor=${geometry(name)}; editorTop=${name.top}")
+        }
+        fun settled(): Boolean = !viewport.isLayoutRequested &&
+            !viewport.getChildAt(0).isLayoutRequested &&
+            generateSequence(viewport.parent) { it.parent }.filterIsInstance<View>()
+                .all { it.isLaidOut && !it.isLayoutRequested }
+        fun settleKeyboardScroll() {
+            var previousY = viewport.scrollY
+            var previousFocus = panel.decor.findFocus()
+            var stableFrames = 0
+            await("Keyboard focus and its natural scroll must settle") {
+                viewport.computeScroll()
+                val nextFocus = panel.decor.findFocus()
+                stableFrames = if (settled() && viewport.scrollY == previousY && nextFocus === previousFocus)
+                    stableFrames + 1 else 0
+                previousY = viewport.scrollY
+                previousFocus = nextFocus
+                stableFrames >= 4
+            }
+        }
+        fun key(code: Int, backwards: Boolean = false) {
+            assertTrue("Key input needs the live dialog window", panel.isShowing && panel.decor.hasWindowFocus())
+            assertSame(panel, ShadowDialog.getLatestDialog())
+            val downTime = android.os.SystemClock.uptimeMillis()
+            val modifiers = if (backwards) android.view.KeyEvent.META_SHIFT_ON or
+                android.view.KeyEvent.META_SHIFT_LEFT_ON else 0
+            for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                // BaseInputConnection dispatches asynchronously but returns false on these APIs.
+                // The following focus/selection/dismissal assertions prove actual handling.
+                keyboard.sendKeyEvent(android.view.KeyEvent(downTime, android.os.SystemClock.uptimeMillis(), action, code,
+                    0, modifiers, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                    android.view.InputDevice.SOURCE_KEYBOARD))
+            }
+        }
+        fun focusLabel(view: View?): String = when (view) {
+            name -> "Name"
+            sendOnly -> "Send only"
+            sendReceive -> "Send and receive"
+            cancel -> "Cancel"
+            null -> "no focus"
+            else -> view.javaClass.simpleName
+        }
+        fun tabTo(target: View, backwards: Boolean = false) {
+            // Traverse actual ViewRoot results; selectable text/viewport stops are legitimate.
+            // A repeated observable state ends the attempt, rather than guessing a Tab count.
+            // Leaving touch mode or scrolling can legitimately precede the next focus owner.
+            val visited = mutableSetOf<Triple<View?, Boolean, Int>>()
+            val path = mutableListOf<String>()
+            while (panel.decor.findFocus() !== target) {
+                val before = panel.decor.findFocus()
+                val beforeTouchMode = panel.decor.isInTouchMode
+                val beforeY = viewport.scrollY
+                path += "${focusLabel(before)}(touch=$beforeTouchMode,y=$beforeY)"
+                assertTrue("Keyboard traversal cycled before ${focusLabel(target)}: $path",
+                    visited.add(Triple(before, beforeTouchMode, beforeY)))
+                key(android.view.KeyEvent.KEYCODE_TAB, backwards)
+                await("${if (backwards) "Shift+Tab" else "Tab"} must advance from ${focusLabel(before)}: $path") {
+                    viewport.computeScroll()
+                    panel.decor.findFocus() !== before || panel.decor.isInTouchMode != beforeTouchMode ||
+                        viewport.scrollY != beforeY
+                }
+                settleKeyboardScroll()
+            }
+            settleKeyboardScroll()
+            assertSame(target, panel.decor.findFocus())
+            assertTrue("Keyboard-reached ${focusLabel(target)} must be fully visible; scroll=${viewport.scrollY}",
+                fullyVisible(target))
+        }
+        try {
+            await("The real Add body must overflow with enabled mode controls and a usable footer") {
+                settled() && name.isEnabled && sendOnly.isEnabled && sendReceive.isEnabled &&
+                    fullyVisible(nameField) && fullyVisible(cancel) && viewport.canScrollVertically(1)
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError("Coverage precondition: settled=${settled()}," +
+                "scrollY=${viewport.scrollY},canScrollDown=${viewport.canScrollVertically(1)}," +
+                "focus=${focusLabel(panel.decor.findFocus())}; viewport=${geometry(viewport)}; " +
+                "body=${geometry(viewport.getChildAt(0))}; name=${geometry(name)}; " +
+                "nameField=${geometry(nameField)}; sendOnly=${geometry(sendOnly)}; " +
+                "sendReceive=${geometry(sendReceive)}; cancel=${geometry(cancel)}", failure)
+        }
+        assertTrue(viewport.getChildAt(0).height + viewport.paddingTop + viewport.paddingBottom > viewport.height)
+        assertTrue("The complete mode chip must fit its viewport",
+            sendOnly.width > 0 && sendOnly.height > 0 && sendOnly.width <= viewport.width && sendOnly.height <= viewport.height)
+        assertTrue(sendReceive.isChecked)
+        assertFalse(sendOnly.isChecked)
+        // Obtain or confirm Name focus; window admission never repairs a target.
+        tabTo(name)
+        val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(input.commitText("Keyboard local draft", 1))
+        await("The public input connection must edit the retained Name") {
+            editor(panel) === name && name.text.toString() == "Keyboard local draft"
+        }
+        settleKeyboardScroll()
+        assertTrue(fullyVisible(nameField))
+        capture("initial-name")
+        assertFalse("Coverage precondition: Send only must start clipped, otherwise no keyboard reveal was exercised",
+            fullyVisible(sendOnly))
+        val beforeReveal = viewport.scrollY
+        tabTo(sendOnly)
+        assertTrue("Keyboard traversal must reveal the lower mode chip by actually scrolling", viewport.scrollY > beforeReveal)
+        assertTrue(sendOnly.isEnabled)
+        key(android.view.KeyEvent.KEYCODE_SPACE)
+        await("Space on the focused Send only chip must select it") { sendOnly.isChecked && !sendReceive.isChecked }
+        settleKeyboardScroll()
+        assertSame(sendOnly, mode(panel, SyncMode.SendOnly))
+        assertSame(name, editor(panel))
+        assertSame(sendOnly, panel.decor.findFocus())
+        assertTrue(fullyVisible(sendOnly))
+        assertEquals("Keyboard local draft", name.text.toString())
+        tabTo(name, backwards = true)
+        capture("returned-name")
+        assertTrue("Keyboard return must expose the complete named field: scrollY=${viewport.scrollY}; " +
+            "viewport=${geometry(viewport)}; field=${geometry(nameField)}; editor=${geometry(name)}; editorTop=${name.top}",
+            fullyVisible(nameField))
+        assertTrue(sendOnly.isChecked)
+        assertEquals("Keyboard local draft", name.text.toString())
+        tabTo(cancel)
+        assertSame(cancel, button(panel.decor, "Cancel"))
+        assertTrue(cancel.isEnabled)
+        assertEquals("Keyboard local draft", name.text.toString())
+        assertTrue(sendOnly.isChecked)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        // Space is delivered only after positively identifying focused, visible Cancel.
+        key(android.view.KeyEvent.KEYCODE_SPACE)
+        await("Keyboard Cancel must close the edited draft") { !panel.isShowing }
+        host.focusAttachedWindow()
+        emptyWorkspace()
+        click(root, "Add folder")
+        host.windowFocusChanged(false)
+        val fresh = dialog()
+        fresh.awaitSettledPanel()
+        assertNotSame(panel, fresh)
+        assertNotSame(name, editor(fresh))
+        assertEquals("", editor(fresh).text.toString())
+        assertTrue(mode(fresh, SyncMode.SendReceive).isChecked)
+        assertFalse(mode(fresh, SyncMode.SendOnly).isChecked)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        click(fresh.decor, "Cancel")
+        await("The fresh draft must also close without saving") { !fresh.isShowing }
+        host.focusAttachedWindow()
+        assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+        emptyWorkspace()
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w400dp-h240dp-land-notnight-mdpi")
+    fun oversizedInvalidNameKeepsCaretUsableAfterKeyboardReturn() {
+        check(fontScaleToRestore == null)
+        fontScaleToRestore = app.resources.configuration.fontScale
+        RuntimeEnvironment.setFontScale(2f) // Existing @After restores this even on failure.
+        val host = standalone()
+        val activity = host.get()
+        val root = activity.window.decorView
+        fun emptyWorkspace() {
+            assertNotNull(text(root, "Choose what stays together"))
+            assertFalse(root.descendants().any { (it.tag as? String)?.startsWith("card:attached:") == true })
+            assertNull("Local validation must not launch a chooser or result Activity",
+                shadowOf(activity).nextStartedActivityForResult)
+        }
+        await("Large-font short-window Add action must be ready") {
+            root.isAttachedToWindow && root.width == 400 && root.height == 240 &&
+                button(root, "Add folder") != null && text(root, "Choose what stays together") != null
+        }
+        assertEquals(400, activity.resources.configuration.screenWidthDp)
+        assertEquals(240, activity.resources.configuration.screenHeightDp)
+        assertEquals(2f, activity.resources.configuration.fontScale, 0f)
+        emptyWorkspace()
+        click(root, "Add folder")
+        host.windowFocusChanged(false)
+        val panel = dialog()
+        panel.awaitSettledPanel()
+        assertEquals(400, panel.decor.width)
+        assertTrue(panel.decor.height in 1..240)
+        assertEquals(2f, panel.context.resources.configuration.fontScale, 0f)
+        val name = editor(panel)
+        val named = generateSequence(name.parent) { it.parent }.filterIsInstance<SyncNameField>().single()
+        val labeled = generateSequence(name.parent) { it.parent }
+            .filterIsInstance<smallthingz.ui.components.NativeLabeledTextField>().single()
+        val body = generateSequence(name.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().first()
+        val rows = generateSequence(name.parent) { it.parent }.filterIsInstance<SyncRows>().first()
+        val sizeSp = rows.theme.appearance.joinedFields.fieldStyle.editorStyle.textStyle.sizeSp
+        val expectedTextSize = with(smallthingz.ui.unit.Density(name.context)) { sizeSp.sp.toPx() }
+        assertEquals("The displayed editor must use the enlarged font", expectedTextSize, name.textSize, .01f)
+        assertTrue(name.textSize > sizeSp)
+        val sendOnly = mode(panel, SyncMode.SendOnly)
+        val sendReceive = mode(panel, SyncMode.SendReceive)
+        val cancel = requireNotNull(button(panel.decor, "Cancel"))
+        val choose = panel.decor.descendants().filterIsInstance<NativeMaterialButtonView>()
+            .single { it.contentDescription == "Choose folder" }
+        val keyboard = android.view.inputmethod.BaseInputConnection(panel.decor, false)
+        fun fullyVisible(view: View): Boolean {
+            val bounds = Rect()
+            return view.isAttachedToWindow && view.hasWindowFocus() && view.isShown &&
+                view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+        }
+        fun settled(): Boolean = !body.isLayoutRequested && !body.getChildAt(0).isLayoutRequested &&
+            generateSequence(body.parent) { it.parent }.filterIsInstance<View>()
+                .all { it.isLaidOut && !it.isLayoutRequested }
+        fun settleKeyboardScroll() {
+            var previousY = body.scrollY
+            var previousFocus = panel.decor.findFocus()
+            var stableFrames = 0
+            await("Large-font keyboard focus and scrolling must settle") {
+                body.computeScroll()
+                val nextFocus = panel.decor.findFocus()
+                stableFrames = if (settled() && body.scrollY == previousY && nextFocus === previousFocus)
+                    stableFrames + 1 else 0
+                previousY = body.scrollY
+                previousFocus = nextFocus
+                stableFrames >= 4
+            }
+        }
+        fun key(code: Int, backwards: Boolean = false) {
+            assertTrue(panel.isShowing && panel.decor.hasWindowFocus())
+            assertSame(panel, ShadowDialog.getLatestDialog())
+            val down = android.os.SystemClock.uptimeMillis()
+            val modifiers = if (backwards) android.view.KeyEvent.META_SHIFT_ON or
+                android.view.KeyEvent.META_SHIFT_LEFT_ON else 0
+            for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                // ViewRoot delivery is asynchronous; semantic assertions, not this return value, prove handling.
+                keyboard.sendKeyEvent(android.view.KeyEvent(down, android.os.SystemClock.uptimeMillis(),
+                    action, code, 0, modifiers, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0, 0, android.view.InputDevice.SOURCE_KEYBOARD))
+            }
+        }
+        fun tabTo(target: View, backwards: Boolean = false) {
+            val visited = mutableSetOf<Triple<View?, Boolean, Int>>()
+            while (panel.decor.findFocus() !== target) {
+                val before = Triple(panel.decor.findFocus(), panel.decor.isInTouchMode, body.scrollY)
+                assertTrue("Keyboard traversal cycled before ${target.javaClass.simpleName}", visited.add(before))
+                key(android.view.KeyEvent.KEYCODE_TAB, backwards)
+                await("Tab must make observable focus, input-mode or scroll progress") {
+                    body.computeScroll()
+                    panel.decor.findFocus() !== before.first || panel.decor.isInTouchMode != before.second ||
+                        body.scrollY != before.third
+                }
+                settleKeyboardScroll()
+            }
+            settleKeyboardScroll()
+            assertSame(target, panel.decor.findFocus())
+            if (target !== name) assertTrue("The keyboard action target must be wholly visible", fullyVisible(target))
+        }
+        fun assertCaretUsable(stage: String) {
+            assertSame(name, panel.decor.findFocus())
+            assertTrue(name.isEnabled && name.hasWindowFocus())
+            assertEquals(name.selectionStart, name.selectionEnd)
+            val offset = name.selectionEnd
+            assertTrue(offset in 0..name.length())
+            val layout = requireNotNull(name.layout)
+            val line = layout.getLineForOffset(offset)
+            val location = IntArray(2).also(name::getLocationInWindow)
+            val visible = Rect()
+            assertTrue(name.getGlobalVisibleRect(visible))
+            val caretX = location[0] + name.totalPaddingLeft + layout.getPrimaryHorizontal(offset) - name.scrollX
+            val lineTop = location[1] + name.totalPaddingTop + layout.getLineTop(line) - name.scrollY
+            val lineBottom = location[1] + name.totalPaddingTop + layout.getLineBottom(line) - name.scrollY
+            val textLeft = location[0] + name.compoundPaddingLeft
+            val textRight = location[0] + name.width - name.compoundPaddingRight
+            val geometry = "caretX=$caretX, text=$textLeft..$textRight, line=$lineTop..$lineBottom, visible=$visible, " +
+                "body=${body.width}x${body.height}, named=${named.width}x${named.height}, " +
+                "editor=${name.width}x${name.height}, bodyY=${body.scrollY}, editorX=${name.scrollX}"
+            System.getProperty("centeral.test.uiCaptureDir")?.let { directory ->
+                val target = java.io.File(directory).apply { mkdirs() }
+                val bitmap = android.graphics.Bitmap.createBitmap(panel.decor.width, panel.decor.height,
+                    android.graphics.Bitmap.Config.ARGB_8888)
+                try {
+                    panel.decor.draw(android.graphics.Canvas(bitmap))
+                    java.io.File(target, "oversized-$stage.png").outputStream().use {
+                        assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                    val cursor = if (android.os.Build.VERSION.SDK_INT >= 29) name.textCursorDrawable?.bounds else null
+                    java.io.File(target, "oversized-$stage.txt").writeText("$geometry, cursorDrawable=$cursor\n")
+                } finally { bitmap.recycle() }
+            }
+            // Android paints an insertion endpoint at the content edge with an inward-clamped cursor.
+            // Require the whole horizontal text area, not an arbitrary ancestor-clipped edge, to fit.
+            assertTrue("The insertion position and its text line must remain usable: $geometry",
+                textLeft < textRight && visible.left <= textLeft && visible.right >= textRight &&
+                    caretX >= textLeft && caretX <= textRight && lineTop >= visible.top && lineBottom <= visible.bottom)
+        }
+        await("The initial editor, mode and footer must fit the natural short viewport") {
+            settled() && name.isEnabled && sendOnly.isEnabled && sendReceive.isEnabled &&
+                fullyVisible(body) && fullyVisible(name) && fullyVisible(cancel) && body.canScrollVertically(1) &&
+                sendOnly.height in 1..body.height && sendOnly.width in 1..body.width
+        }
+        assertTrue(sendReceive.isChecked)
+        assertFalse(sendOnly.isChecked)
+        tabTo(name)
+        val invalidName = "x".repeat(241) // Existing public validation rejects more than 240 UTF-8 bytes.
+        val error = "Name is too long. Use a shorter name."
+        assertTrue(requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+            .commitText(invalidName, 1))
+        await("Typing must retain the name and display its real local validation error") {
+            name.text.toString() == invalidName && labeled.supportingView.isShown &&
+                labeled.supportingView.text.toString() == error && !choose.isEnabled
+        }
+        settleKeyboardScroll()
+        assertTrue("Coverage precondition: real supporting error must wrap at this font/window",
+            requireNotNull(labeled.supportingView.layout).lineCount >= 2)
+        assertTrue("Coverage precondition: complete named field must exceed the actual viewport; " +
+            "field=${named.height}, editor=${name.height}, body=${body.height}", named.height > body.height)
+        assertTrue("Coverage precondition: the editor itself must fit", name.height in 1..body.height && name.width <= body.width)
+        assertFalse("The oversized whole field cannot be required to fit", fullyVisible(named))
+        assertCaretUsable("initial-name")
+        assertFalse("Coverage precondition: the lower mode chip must need keyboard reveal", fullyVisible(sendOnly))
+        val beforeModeY = body.scrollY
+        tabTo(sendOnly)
+        assertTrue("Tab must actually scroll to the lower mode chip", body.scrollY > beforeModeY)
+        key(android.view.KeyEvent.KEYCODE_SPACE)
+        await("Keyboard mode activation must work with the invalid draft") { sendOnly.isChecked && !sendReceive.isChecked }
+        settleKeyboardScroll()
+        assertSame(sendOnly, panel.decor.findFocus())
+        assertSame(sendOnly, mode(panel, SyncMode.SendOnly))
+        assertSame(name, editor(panel))
+        assertEquals(invalidName, name.text.toString())
+        assertFalse("Coverage precondition: returning to Name must need a reveal", fullyVisible(name))
+        val beforeNameY = body.scrollY
+        tabTo(name, backwards = true)
+        assertTrue("Shift+Tab must actually return toward the editor", body.scrollY < beforeNameY)
+        assertTrue(named.height > body.height)
+        assertCaretUsable("returned-name")
+        assertTrue(sendOnly.isChecked)
+        assertEquals(invalidName, name.text.toString())
+        // Continue editing the real returned focus owner without refocus or selection repair.
+        val returnedCaret = name.selectionEnd
+        val continuedName = invalidName.substring(0, returnedCaret) + "!" + invalidName.substring(returnedCaret)
+        assertTrue(requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo())).commitText("!", 1))
+        await("Returned caret must accept unassisted continued input") { name.text.toString() == continuedName }
+        settleKeyboardScroll()
+        assertCaretUsable("continued-name")
+        assertEquals(returnedCaret + 1, name.selectionEnd)
+        assertTrue(named.height > body.height)
+        assertSame(name, editor(panel))
+        assertTrue(sendOnly.isChecked)
+        assertEquals(error, labeled.supportingView.text.toString())
+        assertFalse(choose.isEnabled)
+        tabTo(cancel)
+        assertSame(cancel, button(panel.decor, "Cancel"))
+        key(android.view.KeyEvent.KEYCODE_SPACE)
+        await("Keyboard Cancel must discard the oversized invalid draft") { !panel.isShowing }
+        host.focusAttachedWindow()
+        emptyWorkspace()
+        click(root, "Add folder")
+        host.windowFocusChanged(false)
+        val fresh = dialog()
+        fresh.awaitSettledPanel()
+        assertNotSame(panel, fresh)
+        assertNotSame(name, editor(fresh))
+        assertEquals("", editor(fresh).text.toString())
+        assertTrue(mode(fresh, SyncMode.SendReceive).isChecked)
+        assertFalse(mode(fresh, SyncMode.SendOnly).isChecked)
+        assertNull(text(fresh.decor, error))
+        click(fresh.decor, "Cancel")
+        await("The fresh draft must also close without saving") { !fresh.isShowing }
+        host.focusAttachedWindow()
+        emptyWorkspace()
+    }
+
     private fun withPendingFolderScroll(check: (SyncNativeDialog, android.widget.ScrollView) -> Unit) {
         val activity = standalone().get()
         val panel = SyncNativeDialog("add:test", activity.window.decorView, false,

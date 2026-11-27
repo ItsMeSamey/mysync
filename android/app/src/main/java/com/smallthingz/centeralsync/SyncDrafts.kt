@@ -1,5 +1,6 @@
 package com.smallthingz.centeralsync
 
+import android.graphics.Rect
 import android.os.Bundle
 import android.text.InputType
 import android.text.TextWatcher
@@ -8,10 +9,12 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import com.smallthingz.centeralsync.ui.theme.SyncTheme
+import smallthingz.ui.components.NativeTextField
 
 internal sealed interface SyncDialogRoute {
     data class Add(val account: String) : SyncDialogRoute
@@ -94,7 +97,12 @@ internal class SyncDrafts(saved: Bundle?) {
 internal class SyncNameField(private val theme: SyncTheme, private val draft: SyncDrafts, private val onInput: () -> Unit, changed: () -> Unit) :
     FrameLayout(theme.context), AutoCloseable {
     private val recipe = theme.appearance.joinedFields
-    private val field = recipe.createField(context, theme.colors, "Name (optional)")
+    private val field = recipe.createField(context, theme.colors, "Name (optional)",
+        object : NativeTextField(context, theme.colors.settingsControls,
+            recipe.fieldStyle.editorStyle.copy(outlined = false)) {
+            override fun requestRectangleOnScreen(rectangle: Rect, immediate: Boolean): Boolean =
+                super.requestRectangleOnScreen(fittingNameReveal(this, rectangle) ?: rectangle, immediate)
+        })
     val editor = field.editor
     private val account = (draft.route as SyncDialogRoute.Add).account
 
@@ -132,6 +140,40 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
             draft.name = value.toString()
             recordInput()
             changed()
+        }
+    }
+
+    private fun fittingNameReveal(requestor: View, rectangle: Rect): Rect? {
+        val viewport = generateSequence(parent) { it.parent }.filterIsInstance<ScrollView>().firstOrNull()
+            ?: return null
+        if (!requestor.isFocused || !requestor.hasWindowFocus() || !requestor.isLaidOut || requestor.isLayoutRequested ||
+            !isLaidOut || isLayoutRequested || !viewport.isLaidOut || viewport.isLayoutRequested) return null
+
+        val visible = Rect()
+        val location = IntArray(2)
+        viewport.getLocationInWindow(location)
+        if (!viewport.getGlobalVisibleRect(visible) || !visible.intersect(
+                location[0] + viewport.paddingLeft, location[1] + viewport.paddingTop,
+                location[0] + viewport.width - viewport.paddingRight,
+                location[1] + viewport.height - viewport.paddingBottom)) return null
+
+        // Caret bounds omit the floating label above the editor. Include the named
+        // field only when it fits, and retain the caller's complete original request.
+        val reveal = Rect(0, 0, width, height)
+        offsetRectIntoDescendantCoords(requestor, reveal)
+        reveal.union(rectangle)
+        if (width <= 0 || height <= 0 || reveal.width() > visible.width() || reveal.height() > visible.height()) return null
+        return reveal
+    }
+
+    override fun requestChildFocus(child: View, focused: View) {
+        super.requestChildFocus(child, focused)
+        if (focused === editor && editor.revealOnFocusHint) {
+            // ScrollView reveals a focused descendant directly, without the editor's
+            // rectangle callback. Extend that handoff only for a fitting, settled field.
+            val rectangle = Rect()
+            editor.getDrawingRect(rectangle)
+            fittingNameReveal(editor, rectangle)?.let { editor.requestRectangleOnScreen(it, true) }
         }
     }
 

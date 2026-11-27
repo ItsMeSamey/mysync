@@ -6,11 +6,19 @@ Its 32 focused JVM cases passed across separate Robolectric SDK 28/35 runs.
 Fresh Debug/Release builds and artifact checks passed for both apps. Main's
 verified Release and Sync's Release installed in place with the package set,
 QA apps and exact launcher preserved. Main's ordinary Settings preview,
-discard-warning and Undo flow passed on the physical phone; the retained
-capture limitation and unfinished checks are in the
+discard-warning and Undo flow passed on the physical phone, as did Sync's
+draft entry/cancellation flow with the keyboard open. The retained capture
+limitation and unfinished checks are in the
 [current handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for the exact scope and continuation. The release evidence below predates these
 changes except where explicitly identified as the council follow-up.
+
+The council's Linux Enter correction passed its red/green Iced event test and
+both affected layout/readability tests. Its fresh x86-64 Release package passed
+with 311 verified component notices and unchanged inputs. The packaged native
+executable then passed the 560×480 draft/theme/focus/cancellation workflow and
+normal shutdown. This does not add native failed-save Retry, picker/save,
+Windows or macOS evidence; the handoff records those limits.
 
 Production readiness remains open. Main's final-6 optimized Release passed the
 physical API 36 keyboard check and retained its focused search draft and selected

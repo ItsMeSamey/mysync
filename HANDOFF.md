@@ -29,18 +29,35 @@ returned 0, but its immediate capture stopped at the helper's time reserve;
 the next fresh observation showed Devices before Home restored the exact caller.
 That failed capture remains recorded. This does not physically qualify the
 sub-two-second interruption race or pending-save input; their JVM regressions
-passed. New Sync folder-draft runtime checks remain pending.
+passed. Sync's new Release passed physical API 36 launch, Add folder, Name
+focus and typing, Cancel and exact launcher return. Its draft disappeared,
+the existing folder remained visible, and reviewed captures showed the editor
+and dialog actions above the keyboard. Overflowing-content recreation remains
+covered by JVM tests; this phone run did not exercise that case.
 
 The Linux Name/Enter correction now follows the visible Retry Save action when
 a folder is retained after a failed save. Its actual Iced keyboard-dispatch
 test reproduced the old chooser behavior and passed on the fix; both affected
 compact-form and valid-name keyboard/readability cases also passed. Each pass
 was one exact test with exit 0 and unchanged sources. A later rustfmt change
-only formatted the new assertion. Fresh Linux Release packaging and native
-window checks remain unfinished.
+only formatted the new assertion. The fresh x86-64 Linux Release package from
+Sync `7973cf7` passed with exit 0, unchanged inputs, exact ZIP/executable checks
+and all 311 observed-package notices. Its executable SHA-256 is
+`54e60345030b026800e1a285878b948c827cd80a62236ef8cd5c7e152e374dfb`.
+At 560×480, the same packaged executable retained draft text, selection and
+focus through real private-system Light → Dark → Light changes. Replacement
+typing proved focus retention; Escape cancelled and returned focus to Add
+folder. Sync and Main both closed normally with exit 0, with no test children
+left. This qualifies the software-rendered X11 session. Native failed-save
+Retry, picker/save on this build, Windows execution and macOS build/runtime
+remain unverified. The Enter correction itself has the Iced event regression
+described above.
+The final Sol source review and Astra artifact/native-evidence review found no
+concrete discrepancy within that scope. Their round-6 reports are retained in
+the qualification kit; this is a bounded review, not whole-product signoff.
 These checkpoints do not establish production readiness. Receipts are under
 `council-*`, `main-update105-receipt.json`, `sync-update106-receipt.json` and
-`main-ui107-summary.json` in the existing qualification kit.
+`main-ui107-summary.json` and `sync-ui108-summary.json` in the qualification kit.
 The 184-file Android evidence archive has a hash-verified copy on DC; coding and
 compilation remain in the connected environment.
 

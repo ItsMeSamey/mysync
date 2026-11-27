@@ -49,10 +49,16 @@ URI, account, space ID, ownership and mode matched, and the 73-byte marker's
 SHA-256 was unchanged. The original launcher was restored. Local receipts and
 the exact comparison are retained under
 `/workspace/.tmp/reverb-ui-migration-20261127/phone-persistence-final-2`.
-The UI still reports no sync recorded and requests the folder's normal Read
-contents setup in Main; no completed automatic cycle is claimed. Main's separate
-Android folder workflow remains pending. Use Main's migration status for the
-full platform evidence. Windows native
+After Read contents and Change or delete contents were saved for only that
+Sync folder through Main's normal UI, a further verified stop/absence/fresh-process
+reopen completed an automatic local cycle with “No changes.” The final 73-byte
+marker hash was unchanged. The other Main folder's choices and group sharing
+were unchanged. The optional group-list warning remains visible. Exact setup,
+process and marker evidence is retained in the sibling `sync-cycle-final-2`
+qualification directory. No manual sync or cross-device synchronization was
+exercised. Main's separate nonempty Android folder also passed save, verified
+cold reopen and automatic local cycles with its 74-byte marker unchanged.
+Use Main's migration status for the full platform evidence. Windows native
 execution and macOS build/runtime remain unavailable and unverified.
 
 Build outputs, generated data/logs and dependency caches stay outside Git.

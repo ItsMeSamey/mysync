@@ -2,6 +2,54 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 15 fixes a compact large-text layout defect in Main's appearance guidance.
+At 320×480 with font scale 2 and 24/48-pixel system-bar insets, rejecting a section
+change used five lines of guidance and reduced the Settings scroll viewport to
+zero. The concise message, “Apply or Undo first. Press Back twice to discard.”,
+retains all choices while leaving a 54-pixel viewport for the 48-pixel theme chip.
+No navigation, draft, persistence or Back-confirmation transition changed.
+
+The intended regression reproduced on Robolectric SDK 28 and 35, after the
+shorter Back-warning controls passed in the same window. The final matrix passed
+18 selected executions: 14 model cases once and two UI cases on each SDK. It
+checks complete paragraph painting, fully usable navigation and toolbar actions,
+a reachable theme choice that accepts a click, unchanged preferences and fresh
+two-Back discard behavior. Both final runs have actual exit 0, no failures,
+errors or skips, and the same unchanged complete source inventory. Independent
+source and retained-runtime reviews accepted this bounded result. The first
+Settings-locator failure, first API28 inset-delivery failure and earlier
+zero-inset passes remain separately recorded.
+
+Source and tests are upstream as `69782ad`. SDK28 uses a test-local OS root/stable
+inset model; SDK35 uses public content-inset dispatch. These are local JVM checks,
+not physical system-bar or general screen-reader qualification. The installed
+phone Release remains the round-14 artifact until a separately verified update.
+Fresh Main Debug and Release assemblies completed from the identical full source
+inventory as both final JVM runs. Packaging, API28/37, notices, 16 KiB ZIP/native
+alignment and the exact new/retired guidance strings passed verification; Release
+completed R8 and vital lint. Independent artifact review accepted all three APKs
+and the unchanged payload of the local QA signed copy. Its SHA-256 is
+`79adea5090fbdd3277dc96b4d7829600b4e141171eaee2c1b814d996b165086e`.
+The 175-member `council-round15-functional-evidence.zip` retains all eight JVM
+attempts, the APK assembly, three artifacts, proposals, reviews and original
+receipts. Archive SHA-256
+`0fc8705b81f8df48311b0bc4931294d839b84a9d3c562daa9f9fde5f3c0aa8c4`
+and every member were verified locally and on DC. Current receipts are
+`council-round15-qualified-tests.json`, `council-r15-main-apks-1` and
+`council-round15-retention.json` in the qualification kit.
+
+The older round-12 archive remains on DC; its duplicate local ZIP was removed
+only after a fresh archive/CRC/all-209-member verification. The separate
+`council-r15-space-retirement.json` also records disposable build-cache eviction.
+No source or current APK was removed.
+
+Next ordinary UI case: reproduce accepted Rename Cancel followed immediately
+by Activity replacement while its exit animation is pending. Source review
+identified a possible canceled-draft restoration; runtime reproduction and a
+production fix are not established. Production readiness remains open.
+
+### Earlier round 14
+
 Round 14 fixes an unsaved appearance-preview loss: after one system Back,
 selecting a destination could consume the pending discard confirmation. Ordinary
 destination selection now retains the draft, clears that confirmation and shows

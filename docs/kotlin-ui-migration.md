@@ -1,5 +1,24 @@
 # Kotlin-UI migration
 
+Round 15 keeps appearance guidance usable at 320×480/font scale 2 with system-bar
+insets. A five-line navigation warning could collapse the Settings viewport to
+zero; concise guidance retains Apply, Undo and two-Back discard choices while
+leaving the theme selector reachable. The intended defect reproduced on SDK28
+and SDK35, then 18 selected local JVM executions passed. Independent source and
+runtime reviews accepted the bounded result; fixture failures and zero-inset
+passes remain separate.
+
+Source/tests `69782ad` are upstream. Fresh Debug/Release APKs match the final test
+source inventory and pass package/API, notice, alignment and guidance-payload
+checks; Release completed R8 and vital lint. Independent artifact review accepted
+the three APKs, and all 175 evidence-archive members were verified locally and on
+DC. The phone still has the round-14 Release: this round does not claim a device
+update or physical system-bar check. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for exact identities and the next cancellation/recreation case.
+
+## Earlier qualification history
+
 Round 14 prevents ordinary destination selection from discarding an unsaved
 appearance preview after one system Back. The draft stays visible with Apply/Undo
 guidance, while two fresh system Back presses retain their discard behavior.
@@ -16,8 +35,6 @@ Independent artifact review accepted the three APKs, and the complete
 137-member build/test evidence archive was independently verified on DC. See the
 [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact artifact identities, evidence and remaining work.
-
-## Earlier qualification history
 
 Round 13 preserves Main's keyboard navigation destination across Activity
 recreation independently of the selected page, while yielding to newer input

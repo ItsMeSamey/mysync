@@ -2,6 +2,39 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 21 installed the round-17 standalone Sync QA Release on the physical
+Android device through one ordinary `adb install -r`, with actual exit 0 and
+Success. Installed SHA-256 is
+`39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
+UID 11571, user 0 and the incoming app's task/window were unchanged. Independent
+Sol review accepted this preserving-update evidence; it is not a complete
+private-data audit or a physical UI pass. Main remains unchanged on round 14.
+
+The first UI attempt stopped before launch/input because this phone's Activity
+Manager help does not advertise the proposed task-focus command. The original
+failure is retained. The corrected, independently reviewed v3 helper returns
+through one ordinary Back from the observed root screen and still requires
+exact incoming-caller restoration. It has not been executed. The planned first
+flow is visible IME -> Back keeps the draft -> Back cancels -> fresh Add/reset.
+Rotation/recreation is a later separate check; it must retain the original
+settings and prove completed lifecycle replacement, or report orientation-only
+evidence. Neither physical check proves the zero-frame JVM race.
+
+Current receipts are `council-r21-install-completion.json`,
+`council-r21-installed-result.json`, `council-r21-install-review.md` and
+`council-r21-ui-source-review.md` in the qualification kit. There is no active
+phone job, claim or restoration debt. Resume with fresh shared-device
+coordination; old reservations and caller observations do not establish current
+availability. Whole-product readiness remains open.
+
+The 16-entry `council-round21-installation-evidence.zip` retains the exact
+installation record, reviews and unexecuted corrected UI preparation. SHA-256
+`9706f776c0721105209a0df1f1ee6f4a11bc75443eb5c211f395d514af63dcbb`
+and every member's hash/CRC/mode were verified locally and on DC; see
+`council-round21-install-retention.json` for paths.
+
+### Earlier round 20
+
 Round 20 closed the separate default-renderer startup gap for the unchanged
 packaged Sync Release. With renderer/driver overrides absent, the real app
 rendered a settled prerequisite page at 1180x760, reflowed at 560x480, and exited

@@ -1,5 +1,34 @@
 # CenteralSync source checkpoint
 
+Round 20 qualified default-renderer startup/resize/close for the unchanged
+packaged Release. With renderer/driver overrides absent, the real app rendered
+a settled prerequisite page at 1180x760, reflowed at 560x480 with visible text
+and controls, and exited normally through Alt+F4 with actual exit 0. All four
+captures were inspected. The 32.36-second run reaped its five held direct
+children and retained binary SHA-256
+`6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`.
+
+This is unforced selection on a fresh private X11 desktop; the selected
+compositor, physical GPU use and other desktop environments were not identified
+or qualified. No chooser, Save, persistence or Main integration was exercised.
+Shared cgroup limit/OOM counters did not increase; they are not app-attributed
+resource measurements. See `council-r20-native-ngnb38mm.json` and
+`council-r20-native-completion.json` in the qualification kit. No app source
+change or rebuild was needed.
+
+Independent Astra visual/runtime and Sol process reviews accepted the bounded
+result. The 28-entry `council-round20-native-evidence.zip` retains captures,
+logs, the helper, reviews and prior artifact/publication references. Archive
+SHA-256 `6353209c74919f7906a135a03762a57aa5c041c33e6bf665c4d042fb101247a9`
+and all member hashes/CRCs/modes were verified locally and on DC. See
+`council-round20-native-retention.json` for retained paths.
+
+Whole-product readiness remains open. Current round-17 Android APKs still need
+physical Back/recreation validation, and Windows/macOS native hosts remain
+unavailable. Do not replay the completed round-19/20 Linux sequences.
+
+## Earlier round 19
+
 Round 19 qualified the packaged Release's local draft flow on a fresh, owned
 private X11 desktop with `ICED_BACKEND=tiny-skia`. With Main unavailable, the
 real executable opened its prerequisite page, retained selected Name text

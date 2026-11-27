@@ -2713,6 +2713,61 @@ class DashboardRowIdentityTest {
                 assertEquals(ThemeMode.Dark, appearance.mode)
                 assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
                 assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
+
+                val guidance = "Apply or Undo appearance changes before changing sections, or press Back twice to discard."
+                val guidanceView = activityNodes(controller).singleOrNull { hasText(it, guidance) }
+                val guidanceBounds = android.graphics.Rect()
+                assertTrue("Rejected destination selection must display the navigation guidance",
+                    guidanceView != null && guidanceView.isShown && guidanceView.width > 0 && guidanceView.height > 0 &&
+                        guidanceView.getGlobalVisibleRect(guidanceBounds) && guidanceBounds.width() == guidanceView.width &&
+                        guidanceBounds.height() == guidanceView.height)
+                assertFalse("Navigation guidance must replace the old Back warning",
+                    activityNodes(controller).any { it.isShown && hasText(it, warning) })
+                assertNull("Ordinary navigation must leave no armed Back warning", appearance.backWarning)
+
+                // Dirty Settings exposes Undo in the toolbar. The two-Back action here is Android system Back.
+                now = 300L
+                activity.onBackPressedDispatcher.onBackPressed()
+                repeat(8) { awaitFrame(controller, "settled frame after the fresh system Back") { true } }
+                assertSameActiveWindow()
+                assertPreferenceUnchanged()
+                assertFalse(appearance.saving)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                assertTrue("The next system Back must start a fresh confirmation and retain Settings",
+                    requireNotNull(navigation("Settings")).isSelected)
+                assertFalse(requireNotNull(navigation("Devices")).isSelected)
+                assertTrue(admitted(navigation("Devices")))
+                assertSame(dark, option(NativeThemeMode.DARK))
+                assertTrue(dark.isChecked && appearance.dirty)
+                assertEquals(ThemeMode.Dark, appearance.mode)
+                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
+                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
+                val freshWarningView = activityNodes(controller).singleOrNull { hasText(it, warning) }
+                val warningBounds = android.graphics.Rect()
+                assertTrue("The first system Back after navigation must show a fresh visible Back warning",
+                    freshWarningView != null && freshWarningView.isShown && freshWarningView.width > 0 && freshWarningView.height > 0 &&
+                        freshWarningView.getGlobalVisibleRect(warningBounds) && warningBounds.width() == freshWarningView.width &&
+                        warningBounds.height() == freshWarningView.height)
+                assertNotNull(appearance.backWarning)
+                assertFalse(activityNodes(controller).any { it.isShown && hasText(it, guidance) })
+
+                now = 400L
+                activity.onBackPressedDispatcher.onBackPressed()
+                repeat(8) { awaitFrame(controller, "settled frame after the confirming system Back") { true } }
+                assertSameActiveWindow()
+                assertPreferenceUnchanged()
+                assertFalse(appearance.saving)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                assertTrue("The second explicit system Back must discard and return to Devices",
+                    requireNotNull(navigation("Devices")).isSelected)
+                assertFalse(requireNotNull(navigation("Settings")).isSelected)
+                assertTrue(admitted(navigation("Devices")))
+                assertTrue(activityNodes(controller).any { it.isShown && hasText(it, "Your devices") })
+                assertNull(option(NativeThemeMode.DARK))
+                assertFalse(appearance.dirty)
+                assertEquals(ThemeMode.System, appearance.mode)
+                assertNull(appearance.backWarning)
+                assertNull(appearance.message)
             } finally {
                 ReflectionHelpers.setField(appearance, "now", originalClock)
             }

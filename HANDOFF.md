@@ -2,74 +2,78 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
-Production readiness is open. Main and standalone/embedded Sync use the
-Android 9+ (API 28) Kotlin-UI port. Main's application port is published at
-`61ef642f66cfd1708b39b7f9f2abe628e0cb5ea2`. The Sync companion is now pinned to
-`67ce9f0be9d98acabc92b0d8752fcd3076a28810`. It separates optional group-list
-availability from mandatory account/folder discovery. The local chooser stays
-available after successful mandatory discovery, while the group warning remains
-visible; unavailable selected draft groups must be cleared before choosing.
-Existing access checks are unchanged. Sync7 passed 59 selected UI cases and
-Main's affected dashboard/folder checks passed 50, all with actual exit 0, no
-failures/errors/skips and unchanged sources. Main's first retry stopped before
-tests because Cargo was missing from PATH; the corrected command passed. New
-Debug/Release builds and physical folder qualification for this fix remain
-pending. Earlier APK and phone evidence below applies to Sync `9a2b62c`, and
-the observed standalone startup blocker is not yet established as fixed.
+Production readiness is open. Final-2 Debug and Release APK builds passed for
+Main HEAD `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,
+embedded Sync `67ce9f0`) and standalone Sync
+`67ce9f0be9d98acabc92b0d8752fcd3076a28810`, with actual exit 0 and unchanged
+sources. All four APKs passed package identity, API 28/37, ZIP alignment and
+exact attribution checks. Each includes all 34 Kotlin-UI notice/provenance
+files. Main includes notices for 86 Maven artifacts and 164 Rust build-input
+packages. Its five native libraries match their AGP inputs and meet 16 KiB
+alignment. Sync includes notices for 49 Maven artifacts and has no native
+libraries. Main Release completed R8, and both releases completed vital lint.
 
-The final Main ordinary Android suite passed all 182 cases with no failures,
-errors or skips (actual exit 0; source unchanged). This includes dashboard
-recreation, API 28/34/35 system bars, Android 9 startup/dialogs, Settings icon and
-card pixels, managed folders, local integration views and transfer layouts.
+The signed Main Release SHA-256
+`4e67cd8d1601d93a08dab2271a8442f1402b529602f1d75a5e9feaa48011ac43`
+is staged and has not been installed. The signed Sync Release SHA-256
+`2b2301b84680c5af64a4b743f5a7475d677a72708add27a0ddfd09c60f3df089`
+installed in place with the same package set, both QA apps and the exact
+incoming launcher preserved. On the phone, Add a folder and Choose were enabled
+with the optional group warning visible. The draft was named and DocumentsUI
+opened. Folder save and reopen remain pending.
+
+Sync `67ce9f0` separates optional group-list availability from mandatory
+account/folder discovery. Unavailable selected groups must be cleared before
+choosing. Existing access checks are unchanged. The affected standalone Sync suite passed 59/59 and Main's embedded
+dashboard/folder suite passed 50/50, with actual exit 0, unchanged sources and
+zero failures, errors or skips. An earlier Main notice-staging attempt stopped
+before tests because Cargo was missing from PATH.
+
+Local receipts are under `/dev/shm/centeral-kotlin-ui.nxkiudmo/evidence` in
+`main-native-apks-final-2`, `sync-native-apks-final-2`,
+`main-embedded-sync-ui-final-3` and `sync-native-ui-tests-7`. The in-place
+install receipt is `/workspace/.tmp/reverb-ui-migration-20261127/sync-update56-summary.json`.
+The final-2 outputs and reports are also retained in the verified
+`android-retained-final-2` delta archive under that kit. Keep its
+`android-retained-final-1` baseline: the delta manifest references both archives.
+All 639 current logical files were checked against the retained content.
+
+At the prior baseline, Main's ordinary Android suite passed all 182 cases with
+no failures, errors or skips (actual exit 0, source unchanged). This includes
+dashboard recreation, API 28/34/35 system bars, Android 9 startup/dialogs,
+Settings icon and card pixels, managed folders, local integration views and
+transfer layouts.
 The transfer workflow passes compact light/dark and wide layouts, including
 large text, receipt disclosure/keyboard focus and retained Recipient focus when
 its model owner refreshes. Compact defaults now wait for current text metrics.
-Sync6 passed all 57 selected cases in one fresh run, including its Android 9
-folder dialog and standalone header insets. Earlier failed runs remain diagnostic
-evidence; these passing suites do not establish physical phone qualification.
+Sync6 passed all 57 selected cases, including its Android 9 folder dialog and
+standalone header insets. These broader suite results are historical.
 
-The final optimized Main Release passed the physical phone Settings flow:
-Light preview, dirty-Back warning, Undo and clean Back restored Auto and the
-incoming launcher without persisting an appearance change. Reviewed dark/light
-captures confirm the Settings icon is visible and the full public-ID text fits
-inside its card. Final Debug and Release builds now passed for Main
-`15d5beb3b609d74cc1c94539f4a94e914ea71b59` and the pinned Sync companion, with
-actual exit 0 and unchanged sources. All four APKs passed identity, API 28/37,
-ZIP alignment and exact attribution checks. Main includes 86 Maven artifacts,
-164 Rust build-input packages and all 34 Kotlin-UI notice/provenance files;
-its five packaged native libraries match their AGP inputs and meet 16 KiB
-alignment. Sync includes 49 Maven artifacts and all 34 Kotlin-UI files, with
-no native libraries. Main Release completed R8 and both releases completed
-vital lint. The earlier memory-limit termination remains historical diagnostic
-evidence. The separate physical-layout fixture also built and passed its package
-checks. Its synthetic paused-transfer case passed on the phone in a 360×640 dp
-viewport with double text size and the dark palette: native scrolling, complete
-references, retained disclosure/Tab focus and exactly one accessible Resume
-callback. The fixture closed and the original launcher returned. Main Release
-also passed Devices → Files (Folder sync) → Apps → People → Devices navigation;
-each selected tab and settled heading matched, and the original launcher
-returned. Reviewed captures show readable content and controls. Final Sync
-Release installed in place while preserving the package set and QA app; its
-folder save/reopen check remains pending.
+The original `main-native-apks-final-1` and `sync-native-apks-final-1` Debug and
+Release builds passed with Main `15d5beb` and Sync `9a2b62c`. Package identity,
+API levels, alignment, notices and Main native provenance passed. The earlier
+Main memory-limit termination remains diagnostic evidence. On the phone, the
+original optimized Main Release passed Light preview, dirty-Back warning, Undo
+and clean Back, restoring Auto and the incoming launcher. Captures show a visible
+Settings icon and the full public ID inside its card. Devices → Files (Folder
+sync) → Apps → People → Devices passed with matching selected tabs and settled
+headings. The separate native fixture passed its synthetic paused-transfer case
+at 360×640 dp with double text size and the dark palette, including native
+scrolling, complete references, retained disclosure/Tab focus and one accessible
+Resume callback. The fixture closed and the original launcher returned.
 
-On the existing Android Sync state, ordinary setup in Main displayed the three
-saved local-folder capabilities (create/manage resources, see resources and
-request managed folder sync). Sync still displayed setup errors and no Add
-folder control afterward. One cold restart, with process absence verified before
-relaunch, reproduced both errors and the missing Add control. This is an
-unresolved existing-state result, not a successful folder test. The authorized
-fresh reinstalls of public Main and Sync then passed: both installed APK hashes
-matched their verified Release artifacts, only the target package was removed,
-and the final package set, QA apps and incoming launcher were preserved. Fresh
-Main account creation passed, reaching Devices after the applying-account state.
-Standalone Sync passed its ordinary Android setup prompt, and Main saved all
-three local-folder capabilities. A verified cold restart of standalone Sync
-still displayed “This operation is outside the app's approved permissions.”
-with Add a folder disabled. This fresh-state functional blocker is unresolved.
-On the same account, Main's embedded Folder sync screen showed a clean empty
-state and enabled Add controls; that observation is not a folder save/reopen
-pass. Shared Documents files were not targeted by these operations. Retain the
-earlier existing-state failure separately.
+On the Sync `9a2b62c` phone baseline, the Release installed in place preserving
+the package set and QA app. Main showed all three saved local-folder capabilities
+(create/manage resources, see resources and request managed folder sync), while
+standalone Sync showed setup errors and no Add folder control after a verified
+cold restart. The subsequent fresh reinstalls matched both original Release APK
+hashes and preserved the final package set, QA apps and incoming launcher. Fresh
+Main account creation reached Devices, Sync passed its Android setup prompt, and
+Main saved all three capabilities. A verified standalone cold restart still
+displayed “This operation is outside the app's approved permissions.” with Add a
+folder disabled. Main's embedded Folder sync on the same account showed a clean
+empty state and enabled Add controls. Shared Documents were outside those
+operations.
 
 The new x86-64 Linux Sync distribution built from published Main `76425148`
 and Sync `9a2b62c` with actual exit 0. Its ZIP, extracted executable and manifest

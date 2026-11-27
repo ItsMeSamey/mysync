@@ -1,31 +1,40 @@
 # CenteralSync source checkpoint
 
-Round 21 installed the round-17 QA Release on the physical Android device with
-one ordinary `adb install -r`: actual exit 0 and Success, installed SHA-256
+Round 21 now qualifies the current standalone Sync QA Release's physical unsaved
+Add flow on the API 36 phone. With `R21-local-draft` entered and Send only
+selected, one ordinary system Back hid the visible keyboard while preserving the
+same draft. A second Back closed it. Reopening Add showed an empty Name and
+Send and receive selected; visible Cancel returned to the unchanged folder page.
+The final ordinary Back restored the exact incoming launcher task/window/user
+(actual `136586/0`). Rotation settings were unchanged. No folder was chosen or
+saved, and no phone job, claim or restoration debt remains.
+
+Installed SHA-256 is
 `39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
-UID 11571, user 0 and the incoming app's task/window were unchanged. Independent
-Sol review accepted the preserving-update evidence; this is not a complete
-private-data audit or physical UI acceptance. Main was not updated.
+The earlier preserving update remains recorded separately. The first launch-only
+turn was interrupted and restored independently; its screenshots do not count as
+draft acceptance. A later Cancel preflight stopped on an expired cooperative
+lease before input (`136567/1`); a fresh cleanup turn completed Cancel and caller
+restoration. Original records and all captures are retained, including these
+interruptions. See `council-r21-physical-draft-summary.json` and
+`council-r21-physical-records` in the qualification kit. Independent review of
+all 13 raw records and 10 original PNGs accepted this bounded result; see
+`council-r21-physical-independent-review.md`. The 16 allocated temporary XML
+paths all record successful cleanup. The complete 43-entry archive is retained
+on DC with all member hashes and CRCs verified; SHA-256
+`07d889e76a8253691d66ded11633cd15b3e3f26e58735874c312e3a7ea059706`.
+See `council-round21-physical-retention.json` for the exact path.
 
-The first UI attempt stopped before launch/input: this phone does not advertise
-the proposed Activity Manager task-focus command. The failure is preserved.
-The corrected v3 helper, independently source-reviewed by Astra, uses ordinary
-Back from the observed root screen and requires exact caller restoration; it
-has not run. Next qualify IME-first Back, accepted draft cancellation and fresh
-Add reset. Later shell-requested rotation must restore original display settings
-and demonstrate completed lifecycle replacement, or be labeled orientation-only.
-These physical checks cannot establish the zero-frame JVM race.
+These observations cover ordinary Back key events, not canceled predictive
+gestures, Activity recreation or the zero-frame JVM race. Main's current APK
+remains uninstalled; its phone installation is still round 14. Windows/macOS
+native hosts are unavailable. Whole-product readiness remains open. Do not
+replay the completed standalone IME/Back/cancel/reset sequence.
 
-See `council-r21-install-completion.json`, `council-r21-installed-result.json`,
-`council-r21-install-review.md` and `council-r21-ui-source-review.md` in the
-qualification kit. No phone job, claim or restoration debt remains. Acquire a
-fresh shared-device turn before continuing; whole-product readiness is open.
-
-The 16-entry `council-round21-installation-evidence.zip` preserves the exact
-installation record, reviews and corrected UI preparation. SHA-256
-`9706f776c0721105209a0df1f1ee6f4a11bc75443eb5c211f395d514af63dcbb`
-and all member hashes/CRCs/modes were verified locally and on DC. Exact paths
-are in `council-round21-install-retention.json`.
+A new independent source review identified a possible deferred Name-focus
+restoration problem after accepted accessibility keyboard focus on Cancel.
+Round 22 is preparing a separating local regression; no runtime reproduction or
+fix is claimed yet. All implementation and compilation remain local.
 
 ## Earlier round 20
 

@@ -2,6 +2,52 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 17 fixes standalone Sync's canceled Add dialog reopening when Activity
+replacement occurs before Back's exit animation advances. Shared Kotlin-UI now
+exposes read-only accepted-dismissal state; Sync omits only the matching closing
+folder route and its editing/scroll restoration keys from saved state. Active
+and canceled predictive gestures remain distinct from accepted dismissal. Live
+callbacks and animation are unchanged, and upstream provenance/notices remain
+intact. Published source checkpoints are Main
+`d5e9eaefc047c20b6d634564fa2742d08090cd49` and Sync
+`77689df5dae97197c98061011ae324df4c8264c1`.
+
+Both SDK28/35 baselines fail the intended absence assertion after tracked Back,
+zero-frame retirement and real Activity replacement. The unchanged 135-line
+regression now passes, including fresh empty/default Add checks. Eleven selected
+JVM executions passed: four Sync35, three Sync28 and two Main controls per SDK.
+All final runs share identical unchanged 3,217-entry inventories. Independent
+source/runtime reviews accepted this bounded result. Main's controls cover
+cutout/dismissal and hosted open-draft recreation, not the new Back race inside
+Main. Baseline queued-work diagnostics remain retained. Physical/IME-first Back
+and canceled-gesture recreation remain unqualified.
+
+Fresh Main and Sync Debug/Release assemblies match all four final JVM inventories.
+Both passed package/API28/37, notices, alignment and QA-signing payload checks.
+Main completed R8 and vital lint; Sync completed vital lint. Independent artifact
+reviews accepted all six APKs. The new QA Release SHA-256 values are Main
+`fe1a91e033d91820bf204ad374bf66b8262e7d7e8549b87ec6edcc6ac63391ba`
+and Sync `39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
+Neither has been installed; the phone remains on Main round 14 and Sync round 12.
+
+The 175-member `council-round17-functional-evidence.zip` preserves all six JVM
+phases, two APK phases, six artifacts, reviewed proposals and original receipts.
+Archive SHA-256
+`324e9b14230d6f12d8310a96fa6b77563f889c1af4954552bdd80bd9a67da17b`
+and every member were verified locally and on DC. Current receipts are
+`council-round17-qualified-tests.json`, `council-r17-main-apks-1`,
+`council-r17-sync-apks-1` and `council-round17-retention.json` in the qualification
+kit. Current APKs, JNI reuse inputs and the round-16/17 archives remain retained.
+Regenerable Android intermediates, older compiler caches and Robolectric test
+SDK jars were retired after verification to fit the next Linux build locally;
+future Android JVM work must regenerate/reacquire those cached inputs.
+
+Next ordinary UI case: Name Enter after canceling a replacement Linux folder
+chooser. Its reviewed baseline has been launched locally; no Linux result is
+claimed at this checkpoint. Production readiness remains open.
+
+### Earlier round 16
+
 Round 16 prevents a canceled Rename draft from reopening when the Activity is
 replaced before its exit animation finishes. Saved state omits Rename fields
 while the current sheet has accepted dismissal; ordinary open drafts keep their
@@ -35,12 +81,6 @@ and every member were verified locally and on DC. Current receipts are
 `council-round16-retention.json` in the qualification kit. The older round-13
 local archive duplicate was retired only after a fresh DC CRC/hash/all-126-member
 verification; its remote archive remains intact. Round-12 retention is also on DC.
-
-Next ordinary UI case: Sync Add-folder system Back followed immediately by
-Activity replacement during animated dismissal. A test-only proposal records
-public input consumption, original window ownership and zero frames/time through
-retirement. It has not run; no Sync defect or production fix is established.
-Production readiness remains open.
 
 ### Earlier round 15
 

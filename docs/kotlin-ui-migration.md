@@ -1,5 +1,24 @@
 # Kotlin-UI migration
 
+Round 17 prevents accepted Sync Add-dialog Back from restoring the canceled route
+during immediate Activity replacement. Main `d5e9eaef` publishes the shared
+library adaptation; Sync `77689df5` publishes the saved-state fix and controls.
+Independent source/runtime reviews accepted both valid SDK28/35 baselines and
+11 final JVM passes, including the unchanged regression and Main hosted-draft
+preservation controls. This is bounded JVM evidence; physical/IME-first Back and
+canceled-gesture recreation remain unqualified.
+
+Fresh Main/Sync Debug and Release APKs match the complete final test inventories.
+Package/API28/37, attribution, alignment and QA-signing payload checks passed;
+Main completed R8/vital lint and Sync completed vital lint. Independent artifact
+reviews accepted all six APKs. The complete 175-member evidence archive was
+verified locally and on DC. No new phone installation is claimed. See the
+[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
+for exact identities and the next Linux UI check. Production readiness remains
+incomplete.
+
+## Earlier qualification history
+
 Round 16 prevents accepted Rename Cancel from restoring its discarded draft
 when the Activity is replaced during the exit animation. Source/test commit
 `28038e5` is upstream. Six selected JVM executions passed: cancellation/recreation
@@ -12,12 +31,9 @@ Fresh Debug/Release APKs match both final test inventories and passed package/AP
 notices, alignment and QA-signing payload checks; Release completed R8 and vital
 lint. Independent artifact review accepted all three APKs. The complete
 186-member evidence archive was verified locally and on DC. No phone update or
-physical recreation is claimed. The next test-only proposal targets Sync's
-animated Add-folder Back dismissal across Activity replacement; it is unexecuted.
+physical recreation is claimed.
 See the [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
 for exact identities and limits. Production readiness remains incomplete.
-
-## Earlier qualification history
 
 Round 15 keeps appearance guidance usable at 320×480/font scale 2 with system-bar
 insets. A five-line navigation warning could collapse the Settings viewport to

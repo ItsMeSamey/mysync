@@ -15,13 +15,17 @@ import android.app.Dialog
 import android.os.Bundle
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Insets
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ScrollView
@@ -2125,6 +2129,96 @@ class DashboardRowIdentityTest {
                 if (originalMode == null) editor.remove(preference) else editor.putString(preference, originalMode)
                 assertTrue(editor.commit())
             }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w432dp-h960dp-port-notnight-mdpi")
+    fun settingsSearchStaysVisibleWhenTheKeyboardShrinksThePage() {
+        withDashboard(snapshot()) { controller, _ ->
+            fun search() = activityNodes(controller).filterIsInstance<EditText>().singleOrNull()
+            fun settings() = activityNodes(controller).filterIsInstance<ReverbToolbarActionView>()
+                .singleOrNull {
+                    it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()
+                        ?.contentDescription?.toString() == "Settings"
+                }
+                ?.accessibilityAction
+            awaitFrame(controller, "compact Settings header action") { settings() != null }
+            click(requireNotNull(settings()))
+            awaitFrame(controller, "attached Settings search editor") {
+                search()?.let { it.isAttachedToWindow && it.height > 0 } == true
+            }
+            val activity = controller.get()
+            val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            val editor = requireNotNull(search())
+            val viewport = generateSequence(editor.parent) { it.parent }.filterIsInstance<ScrollView>().first()
+            val navigationBar = 24
+            fun dispatchInsets(keyboard: Int) {
+                val insets = WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 24, 0, 0))
+                    .setVisible(WindowInsets.Type.statusBars(), true)
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, navigationBar))
+                    .setVisible(WindowInsets.Type.navigationBars(), true)
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, keyboard))
+                    .setVisible(WindowInsets.Type.ime(), keyboard > 0)
+                    .build()
+                assertTrue(root.dispatchApplyWindowInsets(insets).isConsumed)
+            }
+            dispatchInsets(0)
+            awaitFrame(controller, "Settings layout with system bars") { root.paddingBottom == navigationBar }
+            assertTrue("The editor must be reachable before the keyboard opens", editor.nativeLocalFullyVisibleIn(viewport))
+            InstrumentationRegistry.getInstrumentation().setInTouchMode(true)
+            val touchBounds = editor.nativeLocalBounds()
+            val down = android.os.SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, down, action,
+                    touchBounds.exactCenterX(), touchBounds.exactCenterY(), 0)
+                try {
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    assertTrue(activity.dispatchTouchEvent(event))
+                } finally {
+                    event.recycle()
+                }
+            }
+            assertTrue(editor.isInTouchMode)
+            assertTrue(editor.isFocused)
+            assertTrue(editor.hasWindowFocus())
+            assertTrue(editor.nativeLocalFullyVisibleIn(viewport))
+            val originalHeight = viewport.height
+            val editorBefore = editor.nativeLocalBounds()
+            val viewportBefore = viewport.nativeLocalBounds()
+            val keyboard = navigationBar + viewportBefore.bottom - editorBefore.top + 24
+            val resizedHeight = originalHeight - (keyboard - navigationBar)
+            assertTrue("The keyboard fixture must leave room for the editor", resizedHeight > editor.height)
+            val scrollBefore = viewport.scrollY
+
+            dispatchInsets(keyboard)
+            awaitFrame(controller, "Settings viewport laid out above the keyboard") {
+                root.paddingBottom == keyboard && viewport.height == resizedHeight
+            }
+            var settledFrames = 0
+            awaitFrame(controller, "settled touch-focus scrolling with the keyboard open") { ++settledFrames >= 32 }
+            assertTrue("Search needs to scroll into the reduced viewport", viewport.scrollY > scrollBefore)
+            assertSame(editor, search())
+            assertTrue(editor.isFocused)
+            assertTrue("The focused editor must be fully visible above the keyboard", editor.nativeLocalFullyVisibleIn(viewport))
+            val input = requireNotNull(editor.onCreateInputConnection(EditorInfo()))
+            assertTrue(input.commitText("filter draft", 1))
+            awaitFrame(controller, "Settings search receives input with the keyboard open") {
+                activityNodes(controller).any { hasText(it, "No matching requests") }
+            }
+            assertEquals("filter draft", editor.text.toString())
+            assertTrue(editor.nativeLocalFullyVisibleIn(viewport))
+
+            dispatchInsets(0)
+            awaitFrame(controller, "Settings viewport returns after the keyboard closes") {
+                root.paddingBottom == navigationBar && viewport.height == originalHeight
+            }
+            assertSame(editor, search())
+            assertTrue(editor.isFocused)
+            assertEquals("filter draft", editor.text.toString())
+            assertEquals(editor.length(), editor.selectionStart)
+            assertEquals(editor.selectionStart, editor.selectionEnd)
         }
     }
 

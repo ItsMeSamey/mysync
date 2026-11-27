@@ -224,7 +224,9 @@ internal class MainRootDashboard(
         val scroll = pages.getOrPut(tab) {
             val inset = (16 * activity.resources.displayMetrics.density).toInt()
             content.setPaddingRelative(inset, inset / 2, inset, inset + inset / 2)
-            ui.scroll(content, saved?.getInt("scroll." + tab.name) ?: 0)
+            ui.scroll(content, saved?.getInt("scroll." + tab.name) ?: 0).also {
+                if (tab == MobileTab.Account) settings.bindViewport(it.viewport)
+            }
         }
         mount(scroll)
     }

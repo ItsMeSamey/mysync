@@ -29,9 +29,14 @@ viewport. The guarded text step sent no input. Theme testing was not started.
 The original window could not complete its caller check within the claim;
 a fresh restoration-only window returned to the exact launcher and released.
 The defect and original incomplete attempt remain recorded in
-`main-ime89-diagnostic.json`. The keyboard fix and physical theme/editor checks
-are still pending qualification. The final-2 workflow results below apply to
-the preceding application sources.
+`main-ime89-diagnostic.json`. Main now requests that the focused search editor
+be revealed after its Settings viewport shrinks. The affected Main suite passed
+30/30 with actual exit 0, no failures, errors or skips, and unchanged sources.
+The new touch-input/inset case also passes on the old API 35 implementation:
+it covers ordinary keyboard interaction but does not reproduce the observed
+API 36 failure. Fresh APKs and physical keyboard/theme checks are still pending;
+this change is not yet a verified fix for that phone defect. The final-2 workflow
+results below apply to the preceding application sources.
 
 Production readiness is open. Final-2 Debug and Release APK builds passed for
 Main `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,

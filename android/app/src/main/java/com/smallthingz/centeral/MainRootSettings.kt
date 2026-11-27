@@ -1,8 +1,10 @@
 package com.smallthingz.centeral
 
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Bundle
 import android.view.View
+import android.widget.ScrollView
 import androidx.core.view.ViewCompat
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeDialog
@@ -57,6 +59,20 @@ internal class MainRootSettings(
     private val mutual = ui.toggle("Mutual", false, false) {}
     private val searchField = ui.field("Search requests", "") {}
     private var restoredSearchEditor = saved?.getBundle(SEARCH_EDITOR)
+    private var viewport: ScrollView? = null
+    private val revealSearchOnShrink = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+        val height = bottom - top
+        val editor = searchField.editor
+        if (height > 0 && height < oldBottom - oldTop && editor.isAttachedToWindow &&
+            editor.isShown && editor.isFocused && editor.hasWindowFocus()
+        ) {
+            // Focus was acquired before the IME shrank the page. Reveal the editor using
+            // its new layout, after ScrollView has laid out and clamped the content.
+            val bounds = Rect()
+            editor.getDrawingRect(bounds)
+            editor.requestRectangleOnScreen(bounds, true)
+        }
+    }
     private val requestNotice = ui.text("", NativeTypographyRole.BODY_MEDIUM, CenteralTextTone.MUTED)
     private val requests = MainPageRows(ui)
     private val export = ui.button("Export recovery key", false, CenteralButtonTier.OUTLINED) {}
@@ -93,6 +109,13 @@ internal class MainRootSettings(
 
     init {
         view.addOnAttachStateChangeListener(attachment)
+    }
+
+    fun bindViewport(next: ScrollView) {
+        if (viewport === next) return
+        viewport?.removeOnLayoutChangeListener(revealSearchOnShrink)
+        viewport = next
+        next.addOnLayoutChangeListener(revealSearchOnShrink)
     }
 
     fun bind(
@@ -225,6 +248,8 @@ internal class MainRootSettings(
     override fun close() {
         if (closed) return
         closed = true
+        viewport?.removeOnLayoutChangeListener(revealSearchOnShrink)
+        viewport = null
         view.removeOnAttachStateChangeListener(attachment)
         view.removeCallbacks(restoreLogout)
         logoutWanted = false

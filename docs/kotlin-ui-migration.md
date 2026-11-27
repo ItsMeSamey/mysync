@@ -36,8 +36,10 @@ receipt is `sync-update56-summary.json` in the local qualification kit.
 An additional native Linux Main check passed at 520×480: Settings applied Light,
 Dark and System immediately, Escape retained Dark, and Dark/System each survived
 normal close/relaunch. All three app processes exited 0 and all owned processes
-were reaped. Explicit Light persistence and host theme transitions remain
-unverified. The private profile and display kept this separate from host settings.
+were reaped. A subsequent 520×480 run confirmed explicit Light remained
+selected after a normal close and fresh-process relaunch; both additional Main
+processes exited 0 and all owned processes were reaped. Host theme transitions
+remain unverified. The private profile and display kept this separate from host settings.
 
 The original final-1 Debug and Release APKs passed package checks on Main
 `15d5beb` with Sync `9a2b62c`. The earlier Main APK3 memory-limit failure remains

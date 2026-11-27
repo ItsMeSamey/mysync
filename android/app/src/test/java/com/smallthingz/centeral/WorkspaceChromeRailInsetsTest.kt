@@ -430,6 +430,209 @@ class WorkspaceChromeRailInsetsTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
+    fun resizingNavigationKeepsKeyboardFocusOnTheSameDestination() = withScene {
+        resize(412, 800)
+        val peopleBar = root.button("People")
+        assertTrue(peopleBar.requestFocusFromTouch())
+        assertSame(peopleBar, root.findFocus())
+        assertEquals(MobileTab.Overview, selected)
+
+        resize(900, 412)
+        val peopleRail = root.button("People")
+        assertNotSame(peopleBar, peopleRail)
+        assertFalse(peopleBar.isShown)
+        await("Resizing from bar to rail must preserve the focused destination") {
+            root.findFocus() === peopleRail
+        }
+        assertTarget(peopleRail)
+        assertEquals("Resizing must not activate a destination", emptyList<MobileTab>(), selections)
+
+        resize(412, 800)
+        await("Returning to the bar must retain the same keyboard destination") {
+            root.findFocus() === peopleBar
+        }
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+        }
+        frame()
+        assertEquals(listOf(MobileTab.People), selections)
+        assertSame(content, chrome.page.text("Chosen: People"))
+
+        resize(300, 800)
+        val chooser = root.button("People · Choose section")
+        await("The compact chooser replaces the focused navigation item") {
+            root.findFocus() === chooser
+        }
+        resize(900, 412)
+        await("Expanding the focused chooser returns to the current destination") {
+            root.findFocus() === peopleRail
+        }
+        assertEquals(listOf(MobileTab.People), selections)
+        assertTrue(dialogs().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
+    fun resizingNavigationDoesNotTakeFocusFromThePageEditor() = withScene {
+        val editor = android.widget.EditText(activity).apply { setText("Family documents") }
+        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
+        resize(412, 800)
+        assertTrue(editor.requestFocusFromTouch())
+        editor.setSelection(7, 16)
+        for ((w, h) in listOf(900 to 412, 300 to 800, 412 to 800)) {
+            resize(w, h)
+            repeat(3) { frame() }
+            assertSame("Navigation reflow must leave the page's focus alone", editor, root.findFocus())
+            assertEquals("Family documents", editor.text.toString())
+            assertEquals(7, editor.selectionStart)
+            assertEquals(16, editor.selectionEnd)
+        }
+        assertTrue(selections.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
+    fun resizingSettingsNavigationKeepsItsEquivalentKeyboardTarget() = withScene {
+        resize(412, 800)
+        val settingsAction = root.tree().filterIsInstance<ReverbToolbarActionView>()
+            .single { it.isShown }.accessibilityAction
+        assertTrue(settingsAction.requestFocusFromTouch())
+        resize(900, 412)
+        val settingsRail = root.button("Settings")
+        await("Growing the focused Settings action must focus its rail counterpart") {
+            root.findFocus() === settingsRail
+        }
+        repeat(3) { frame() }
+        assertTarget(settingsRail)
+        resize(300, 800)
+        await("Narrowing the rail must retain Settings rather than open the primary chooser") {
+            root.findFocus() === settingsAction
+        }
+        assertTarget(settingsAction)
+        resize(900, 412)
+        await("The focused Settings toolbar returns to its rail row") {
+            root.findFocus() === settingsRail
+        }
+        repeat(3) { frame() }
+        assertTarget(settingsRail)
+        resize(412, 800)
+        await("Shrinking Settings navigation must return focus to the toolbar counterpart") {
+            root.findFocus() === settingsAction
+        }
+        resize(300, 800)
+        repeat(3) { frame() }
+        assertSame("The still-visible Settings toolbar action keeps its focus", settingsAction, root.findFocus())
+        assertEquals(MobileTab.Overview, selected)
+        assertTrue(selections.isEmpty())
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+        }
+        frame()
+        assertEquals(listOf(MobileTab.Account), selections)
+        assertTrue(dialogs().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
+    fun heightOnlyRailResizeKeepsFocusedUnselectedDestinationVisible() = withScene {
+        resize(900, 412)
+        val settingsRail = root.button("Settings")
+        val viewport = generateSequence(settingsRail.parent as View) { it.parent as? View }
+            .filterIsInstance<ScrollView>().first()
+        assertTrue(settingsRail.requestFocusFromTouch())
+        repeat(3) { frame() }
+        assertSame(settingsRail, root.findFocus())
+        assertTarget(settingsRail)
+        assertTrue(bounds(viewport).contains(bounds(settingsRail)))
+        assertEquals(MobileTab.Overview, selected)
+        assertFalse(settingsRail.isSelected)
+        val oldHeight = viewport.height
+
+        resize(900, 220)
+        // No focus request, rectangle request, scroll or input after the resize.
+        repeat(3) { frame() }
+        assertEquals(900, root.width)
+        assertEquals(220, root.height)
+        assertTrue("The real rail viewport must shrink", viewport.height in 1 until oldHeight)
+        assertSame(settingsRail, root.button("Settings"))
+        assertSame("Height-only layout must retain the keyboard owner", settingsRail, root.findFocus())
+        assertTarget(settingsRail)
+        assertTrue("The whole focused row must remain inside the shortened rail",
+            bounds(viewport).contains(bounds(settingsRail)))
+        assertEquals(MobileTab.Overview, selected)
+        assertFalse(settingsRail.isSelected)
+        assertTrue(selections.isEmpty())
+
+        // A separate, explicit user scroll may browse away from the focused row.
+        // Unchanged later layouts must not repeatedly force that row back on screen.
+        val revealedY = viewport.scrollY
+        assertTrue(revealedY > 0 && viewport.canScrollVertically(-1))
+        assertTrue(viewport.performAccessibilityAction(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null))
+        repeat(32) { frame(); viewport.computeScroll() }
+        val manualY = viewport.scrollY
+        assertTrue("Accepted manual browsing must move the viewport", manualY < revealedY)
+        assertSame(settingsRail, root.findFocus())
+        bind()
+        chrome.requestLayout()
+        repeat(4) {
+            frame()
+            viewport.computeScroll()
+            assertEquals("Unchanged layout must preserve the user's scroll", manualY, viewport.scrollY)
+        }
+        assertEquals(MobileTab.Overview, selected)
+        assertFalse(settingsRail.isSelected)
+        assertTrue(selections.isEmpty())
+        assertTrue(dialogs().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
+    fun repeatedMeasureKeepsThePendingNavigationDestination() = withScene {
+        resize(412, 800)
+        assertTrue(root.button("People").requestFocusFromTouch())
+        // Parents can measure multiple candidate widths before committing the layout.
+        for ((w, h) in listOf(300 to 800, 900 to 412)) {
+            width = w
+            height = h
+            root.layoutParams = root.layoutParams.apply { width = w; height = h }
+            root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        }
+        root.layout(0, 0, width, height)
+        repeat(3) { frame() }
+        assertSame("Coalesced navigation presentations retain the original unselected target",
+            root.button("People"), root.findFocus())
+        assertEquals(MobileTab.Overview, selected)
+        assertTrue(selections.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
+    fun newerPageFocusSupersedesNavigationHandoffBeforeLayout() = withScene {
+        val editor = android.widget.EditText(activity).apply { setText("Newer input") }
+        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
+        resize(412, 800)
+        assertTrue(root.button("People").requestFocusFromTouch())
+        // Split the ordinary measure/layout traversal at the pending focus handoff.
+        width = 900
+        height = 412
+        root.layoutParams = root.layoutParams.apply { width = 900; height = 412 }
+        root.measure(View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(412, View.MeasureSpec.EXACTLY))
+        assertNotSame("Fixture must introduce a different focus owner after measure", editor, root.findFocus())
+        assertTrue(editor.requestFocusFromTouch())
+        editor.setSelection(2, 5)
+        root.layout(0, 0, 900, 412)
+        repeat(3) { frame() }
+        assertSame("A newer explicit focus request must win", editor, root.findFocus())
+        assertEquals(2, editor.selectionStart)
+        assertEquals(5, editor.selectionEnd)
+        assertTrue(selections.isEmpty())
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h800dp-port-mdpi")
     fun compactNavigationKeepsFullLabelsSelectionAndDismissalAtLargeText() = withScene(2f) {
         resize(360, 800)

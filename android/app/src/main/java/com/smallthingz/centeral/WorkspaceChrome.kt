@@ -3,6 +3,7 @@ package com.smallthingz.centeral
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.view.KeyEvent
@@ -118,6 +119,8 @@ internal class WorkspaceChrome(
     private var modal: CenteralNativeDialog? = null
     private var destination = MobileTab.Overview
     private var layoutMode: MainRootNavigationLayout? = null
+    private data class NavigationFocusHandoff(val destination: MobileTab, val target: View, val fallback: View?)
+    private var navigationFocusHandoff: NavigationFocusHandoff? = null
     private val paletteObserver: AutoCloseable
 
     private var closed = false
@@ -324,10 +327,14 @@ internal class WorkspaceChrome(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) endSettingsBackPreview(animate = false)
+        if (!hasWindowFocus) {
+            navigationFocusHandoff = null
+            endSettingsBackPreview(animate = false)
+        }
     }
 
     override fun onDetachedFromWindow() {
+        navigationFocusHandoff = null
         endSettingsBackPreview(animate = false)
         super.onDetachedFromWindow()
     }
@@ -337,6 +344,25 @@ internal class WorkspaceChrome(
         val maxButtonWidth = barButtons.values.maxOf { it.preferredWidth(false) }
         val next = mainRootNavigationLayout(width, resources.displayMetrics.density, maxButtonWidth, primary.size)
         if (layoutMode != next) {
+            // A resize changes the navigation's presentation, not the user's keyboard target.
+            // Capture only a focused navigation control; an editor in the page keeps its focus.
+            val focused = findFocus().takeIf { hasWindowFocus() }
+            val focusedTab = (barButtons.entries + railButtons.entries)
+                .firstOrNull { it.value === focused }?.key
+                ?: MobileTab.Account.takeIf { focused === settings.accessibilityAction }
+            val pendingDestination = navigationFocusHandoff?.takeIf {
+                hasWindowFocus() && rootView.findFocus() === it.fallback
+            }?.destination
+            val focusDestination = pendingDestination ?: focusedTab ?: destination.takeIf { focused === chooser }
+            val replacement = focusDestination?.let { tab ->
+                when {
+                    next == MainRootNavigationLayout.Rail -> railButtons[tab]
+                    tab == MobileTab.Account -> settings.accessibilityAction
+                    next == MainRootNavigationLayout.Bar -> barButtons[tab]
+                    else -> chooser
+                }
+            }
+            navigationFocusHandoff = null
             val wasChooser = layoutMode == MainRootNavigationLayout.Chooser
             layoutMode = next
             rail.visibility = if (next == MainRootNavigationLayout.Rail) VISIBLE else GONE
@@ -350,6 +376,11 @@ internal class WorkspaceChrome(
                 choices.clear()
             }
             revealed = null
+            if (replacement != null && replacement !== focused) {
+                // Hiding the old control may make Android choose a temporary fallback.
+                // A different focus owner before layout wins over this handoff.
+                navigationFocusHandoff = NavigationFocusHandoff(checkNotNull(focusDestination), replacement, rootView.findFocus())
+            }
         }
         val density = resources.displayMetrics.density
         // Match the three pixel-rounded reservations in NativeCenteredTopBarLayout.
@@ -390,17 +421,29 @@ internal class WorkspaceChrome(
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         updateSettingsCue()
-        if (layoutMode != MainRootNavigationLayout.Rail) return
-        val viewport = rail.viewport
-        if (revealed == destination && railViewportHeight == viewport.height && railContentHeight == railRows.height) return
-        revealed = destination
-        railViewportHeight = viewport.height
-        railContentHeight = railRows.height
-        val selected = railButtons.getValue(destination)
-        val y = viewport.scrollY
-        when {
-            selected.top < y -> viewport.scrollTo(0, selected.top)
-            selected.bottom > y + viewport.height -> viewport.scrollTo(0, selected.bottom - viewport.height)
+        if (layoutMode == MainRootNavigationLayout.Rail) {
+            val viewport = rail.viewport
+            if (revealed != destination || railViewportHeight != viewport.height || railContentHeight != railRows.height) {
+                revealed = destination
+                railViewportHeight = viewport.height
+                railContentHeight = railRows.height
+                // A height-only reflow keeps its focused row; do not scroll it away
+                // merely because a different destination remains selected.
+                val target = railButtons.values.firstOrNull { it.hasFocus() } ?: railButtons.getValue(destination)
+                val y = viewport.scrollY
+                when {
+                    target.top < y -> viewport.scrollTo(0, target.top)
+                    target.bottom > y + viewport.height -> viewport.scrollTo(0, target.bottom - viewport.height)
+                }
+            }
+        }
+        val handoff = navigationFocusHandoff ?: return
+        navigationFocusHandoff = null
+        if (closed || !isAttachedToWindow || !hasWindowFocus() ||
+            rootView.findFocus() !== handoff.fallback || !handoff.target.isShown) return
+        if (handoff.target.requestFocus()) {
+            // A focused but unselected destination may differ from the selected rail row.
+            handoff.target.requestRectangleOnScreen(Rect(0, 0, handoff.target.width, handoff.target.height), true)
         }
     }
 
@@ -472,6 +515,7 @@ internal class WorkspaceChrome(
     override fun close() {
         if (closed) return
         closed = true
+        navigationFocusHandoff = null
         endSettingsBackPreview(animate = false)
         settingsBinding = null
         bindSettingsBar()

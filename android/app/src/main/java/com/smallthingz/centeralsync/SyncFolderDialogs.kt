@@ -45,7 +45,7 @@ internal fun NativeSyncScreen.bindDialogs() {
             val set = snapshot.sets.singleOrNull { it.id == route.setId && it.accountId == route.account && it.mode == route.original }
             if (set == null) { retireMissingFolderDialog(); return }
             val allowed = !busy && set.accountId != null && set.accountId == snapshot.accountId
-            modal("mode:${set.id}", "Sync mode for ${set.name}", cancel = ::closeRoute, content = {
+            modal("mode:${set.id}", "Sync mode for ${set.name}", folderRoute = route, cancel = ::closeRoute, content = {
                 modeSelector(draft.selectedMode, allowed) { draft.selectedMode = it; this@bindDialogs.invalidate() }
                 label("mode-hint", "Changing mode keeps your files and saved sync history. Publishing still requires write access.")
             }, actions = {

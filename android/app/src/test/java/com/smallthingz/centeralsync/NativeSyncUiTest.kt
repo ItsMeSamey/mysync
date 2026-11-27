@@ -623,6 +623,275 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         await("Fresh draft closes through its public Cancel action") { !fresh.isShowing }
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi")
+    fun backBeforeExitFrameDoesNotRestoreCanceledModeDraft() =
+        assertModeDraftRecreationWithoutSave(backBeforeReplacement = true)
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-mdpi")
+    fun openModeDraftSurvivesActivityRecreationUntilCancel() =
+        assertModeDraftRecreationWithoutSave(backBeforeReplacement = false)
+
+    private fun assertModeDraftRecreationWithoutSave(backBeforeReplacement: Boolean) {
+        // Same paused local-folder fixture as configuredFolderKeepsItsControlsDuringModeChangeResumeAndPause.
+        val set = JSONObject().put("id", "c".repeat(32)).put("name", "Local archive")
+            .put("tree_uri", "content://test.documents/tree/root").put("group_ids", JSONArray())
+            .put("account_id", TEST_SYNC_ACCOUNT).put("enabled", false)
+            .put("mode", SyncMode.SendReceive.wireName)
+        val storedFolders = JSONArray().put(set).toString()
+        assertTrue(prefs.edit().putString("sets", storedFolders).commit())
+        fun unchangedStoredMode() {
+            assertEquals("Editing/canceling Mode must not save the local folder", storedFolders, prefs.getString("sets", null))
+            assertEquals(SyncMode.SendReceive.wireName,
+                JSONArray(requireNotNull(prefs.getString("sets", null))).getJSONObject(0).getString("mode"))
+        }
+        fun noPicker(activity: Activity) {
+            assertFalse(PendingFolderPicker(prefs).hasPending())
+            assertNull(shadowOf(activity).nextStartedActivityForResult)
+        }
+        fun admitted(view: View): Boolean {
+            val bounds = Rect()
+            return view.isAttachedToWindow && view.isShown && view.isEnabled && view.hasWindowFocus() &&
+                view.width > 0 && view.height > 0 && view.isLaidOut && !view.isLayoutRequested &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height &&
+                generateSequence(view.parent) { it.parent }.filterIsInstance<View>()
+                    .all { it.isLaidOut && !it.isLayoutRequested }
+        }
+        var modeEntry = 0
+        fun openMode(root: View): Dialog {
+            await("The loaded local folder must expose its saved Mode action") {
+                button(root, "Sync mode: Send and receive") != null
+            }
+            val action = requireNotNull(button(root, "Sync mode: Send and receive"))
+            await("The Mode action must finish layout before visibility/reveal admission") {
+                action.isAttachedToWindow && action.isShown && action.isEnabled && action.hasWindowFocus() &&
+                    action.width > 0 && action.height > 0 && action.isLaidOut && !action.isLayoutRequested &&
+                    generateSequence(action.parent) { it.parent }.filterIsInstance<View>()
+                        .all { it.isLaidOut && !it.isLayoutRequested }
+            }
+            val viewport = generateSequence(action.parent) { it.parent }
+                .filterIsInstance<android.widget.ScrollView>().first()
+            val content = viewport.getChildAt(0)
+            modeEntry++
+            val entry = "${if (backBeforeReplacement) "back" else "open"}-$modeEntry"
+            fun windowRect(view: View) = Rect(0, 0, view.width, view.height).apply {
+                val location = IntArray(2).also(view::getLocationInWindow)
+                offset(location[0], location[1])
+            }
+            fun geometry(): String = generateSequence<View>(action) { it.parent as? View }.joinToString("\n") { view ->
+                val visible = Rect()
+                val hasVisibleRect = view.getGlobalVisibleRect(visible)
+                "${view.javaClass.simpleName} window=${windowRect(view)} visible=$hasVisibleRect:$visible " +
+                    "shown=${view.isShown} enabled=${view.isEnabled} attached=${view.isAttachedToWindow} " +
+                    "windowFocus=${view.hasWindowFocus()} laidOut=${view.isLaidOut} pending=${view.isLayoutRequested} " +
+                    "scrollY=${view.scrollY} padding=${view.paddingTop},${view.paddingBottom} " +
+                    "scrollBack=${view.canScrollVertically(-1)} scrollForward=${view.canScrollVertically(1)}"
+            }
+            // Capture only inside the animation frame, including ScrollView's draw-time work.
+            fun capture(stage: String) {
+                val info = action.createAccessibilityNodeInfo()
+                val actions = try { info?.actionList?.map { it.id } } finally { info?.recycle() }
+                val detail = "R26 Mode entry $entry/$stage actionIds=$actions\n${geometry()}"
+                println(detail)
+                val directory = System.getProperty("centeral.test.uiCaptureDir") ?: return
+                val output = java.io.File(directory).apply { check(isDirectory || mkdirs()) }
+                java.io.File(output, "mode-entry-$entry-$stage.txt").writeText(detail)
+                val bitmap = android.graphics.Bitmap.createBitmap(root.width, root.height,
+                    android.graphics.Bitmap.Config.ARGB_8888)
+                try {
+                    root.draw(android.graphics.Canvas(bitmap))
+                    java.io.File(output, "mode-entry-$entry-$stage.png").outputStream().use {
+                        check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally { bitmap.recycle() }
+            }
+            fun settle(stage: String) {
+                var previous: List<Int>? = null
+                var stable = 0
+                var completed = false
+                val frame = object : Runnable {
+                    override fun run() {
+                        // Keep native animation time frame-locked, as in the qualified R24 fixture.
+                        viewport.computeScroll()
+                        val target = windowRect(action)
+                        val visible = Rect().also { action.getGlobalVisibleRect(it) }
+                        val current = listOf(root.width, root.height, viewport.width, viewport.height,
+                            viewport.scrollY, content.height, target.left, target.top, target.right, target.bottom,
+                            visible.left, visible.top, visible.right, visible.bottom)
+                        val laidOut = (listOf(action) + generateSequence(action.parent) { it.parent }
+                            .filterIsInstance<View>().toList()).all { it.isLaidOut && !it.isLayoutRequested }
+                        stable = if (laidOut && current == previous) stable + 1 else 0
+                        previous = current
+                        if (stable >= 4) {
+                            capture(stage)
+                            completed = true
+                        } else viewport.postOnAnimation(this)
+                    }
+                }
+                viewport.postOnAnimation(frame)
+                try {
+                    await("Mode entry geometry must settle on natural animation frames: $entry/$stage") { completed }
+                } finally {
+                    viewport.removeCallbacks(frame)
+                    if (!completed) println("R26 Mode entry did not settle: $entry/$stage\n${geometry()}")
+                }
+            }
+            settle("before-scroll")
+            var page = 0
+            while (!admitted(action)) {
+                // This button's merged accessibility delegate does not accept SHOW_ON_SCREEN.
+                // Page its real workspace viewport instead, accepting only forward progress.
+                val visibleViewport = Rect()
+                assertTrue("Mode entry needs a visible scrolling viewport", viewport.getGlobalVisibleRect(visibleViewport))
+                assertTrue("The clipped Mode control must lie below the viewport; inspect captured geometry otherwise",
+                    windowRect(action).bottom > minOf(visibleViewport.bottom,
+                        windowRect(viewport).bottom - viewport.paddingBottom))
+                assertTrue("The Mode viewport must have forward overflow", viewport.canScrollVertically(1))
+                val before = viewport.scrollY
+                assertTrue("The Mode viewport accepts public accessibility paging",
+                    viewport.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+                settle("after-page-${++page}")
+                assertTrue("Accepted Mode navigation must make actual forward progress", viewport.scrollY > before)
+                assertSame("Mode navigation must retain the current action", action,
+                    button(root, "Sync mode: Send and receive"))
+            }
+            await("The public Mode action must be fully visible and ready") { admitted(action) }
+            assertTrue("Open Mode through its actual visible control", action.performClick())
+            return dialog().also { it.awaitSettledPanel() }
+        }
+
+        val host = standalone()
+        val originalActivity = host.get()
+        val originalDecor = originalActivity.window.decorView
+        await("Original portrait Activity and local folder are ready") {
+            originalDecor.isAttachedToWindow && originalDecor.hasWindowFocus() &&
+                originalDecor.isLaidOut && !originalDecor.isLayoutRequested &&
+                originalDecor.width == 360 && originalDecor.height == 640 &&
+                text(originalDecor, "Local archive") != null && button(originalDecor, "Details & sharing") != null
+        }
+        val width = originalDecor.width
+        val height = originalDecor.height
+        click(originalDecor, "Details & sharing")
+        val original = openMode(originalDecor)
+        val title = "Sync mode for Local archive"
+        assertTrue(original is smallthingz.ui.components.NativeFloatingDialog)
+        assertEquals(width, original.decor.width)
+        assertTrue(original.decor.height in 1..height)
+        assertNotNull(text(original.decor, title))
+        assertTrue(mode(original, SyncMode.SendReceive).isChecked)
+        val sendOnly = mode(original, SyncMode.SendOnly)
+        await("Mode selection and both footer actions must be fully visible") {
+            admitted(sendOnly) && button(original.decor, "Cancel")?.let(::admitted) == true &&
+                button(original.decor, "Save mode")?.let(::admitted) == true
+        }
+        assertTrue(sendOnly.performClick())
+        await("The unsaved Mode draft must retain its selected chip") {
+            sendOnly.isChecked && !mode(original, SyncMode.SendReceive).isChecked && admitted(sendOnly)
+        }
+        original.awaitSettledPanel()
+        unchangedStoredMode()
+        noPicker(originalActivity)
+        assertTrue((original as ComponentDialog).onBackPressedDispatcher.hasEnabledCallbacks())
+        assertTrue(org.robolectric.shadows.ShadowChoreographer.isPaused())
+        assertEquals(java.time.Duration.ofMillis(16), org.robolectric.shadows.ShadowChoreographer.getFrameDelay())
+
+        // Reuse R17's real, unhandled configuration replacement without changing the viewport.
+        val previous = Configuration(originalActivity.resources.configuration)
+        val next = Configuration(previous).apply {
+            hardKeyboardHidden = if (hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_YES)
+                Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
+        }
+        val changes = previous.diff(next)
+        assertEquals(ActivityInfo.CONFIG_KEYBOARD_HIDDEN, changes)
+        val metrics = android.util.DisplayMetrics().apply { setTo(originalActivity.resources.displayMetrics) }
+        val choreographer = android.view.Choreographer.getInstance()
+        var observedFrames = 0
+        var framesAtRetirement: Int? = null
+        var uptimeAtRetirement: Long? = null
+        val frameWitness = android.view.Choreographer.FrameCallback { observedFrames++ }
+        val retirementWitness = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                framesAtRetirement = observedFrames
+                uptimeAtRetirement = android.os.SystemClock.uptimeMillis()
+            }
+        }
+        originalActivity.lifecycle.addObserver(retirementWitness)
+        choreographer.postFrameCallback(frameWitness)
+        val edgeTime = android.os.SystemClock.uptimeMillis()
+        try {
+            assertTrue("Original Mode dialog owns the input window", original.decor.hasWindowFocus())
+            if (backBeforeReplacement) {
+                val down = android.view.KeyEvent(edgeTime, edgeTime, android.view.KeyEvent.ACTION_DOWN,
+                    android.view.KeyEvent.KEYCODE_BACK, 0)
+                val up = android.view.KeyEvent(edgeTime, edgeTime, android.view.KeyEvent.ACTION_UP,
+                    android.view.KeyEvent.KEYCODE_BACK, 0)
+                assertTrue("Mode dialog must consume the one Back press", original.dispatchKeyEvent(down))
+                assertTrue("Mode dialog must consume the one Back release", original.dispatchKeyEvent(up))
+                assertTrue("Framework, not the test, must track Back", up.isTracking)
+                assertFalse("Back must not be canceled", up.isCanceled)
+            }
+            assertTrue("Mode window must still be attached at the replacement edge", original.isShowing &&
+                original.decor.isAttachedToWindow && original.decor.windowToken != null)
+            assertSame(originalActivity, host.get())
+            assertEquals("No frame may run before recreation starts", 0, observedFrames)
+            assertEquals(edgeTime, android.os.SystemClock.uptimeMillis())
+            // No await, idle, dismissal, extra input or animation advance on this edge.
+            host.configurationChange(next, metrics, changes).visible()
+        } finally {
+            choreographer.removeFrameCallback(frameWitness)
+            originalActivity.lifecycle.removeObserver(retirementWitness)
+        }
+        assertEquals("Old Activity retires before the next frame", 0, framesAtRetirement)
+        assertEquals("No animation time elapses before retirement", edgeTime, uptimeAtRetirement)
+        val replacement = host.get()
+        assertNotSame(originalActivity, replacement)
+        assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, originalActivity.lifecycle.currentState)
+        assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, replacement.lifecycle.currentState)
+        assertFalse(original.isShowing)
+        assertFalse(original.decor.isAttachedToWindow)
+        assertEquals(next.hardKeyboardHidden, replacement.resources.configuration.hardKeyboardHidden)
+        val replacementDecor = replacement.window.decorView
+        var replacementFrameObserved = false
+        replacementDecor.postOnAnimation { replacementFrameObserved = true }
+        await("Replacement must naturally render the same loaded folder and saved Mode action") {
+            replacementFrameObserved && replacementDecor.isAttachedToWindow && replacementDecor.isLaidOut &&
+                !replacementDecor.isLayoutRequested && replacementDecor.width == width && replacementDecor.height == height &&
+                text(replacementDecor, "Local archive") != null && button(replacementDecor, "Sync mode: Send and receive") != null
+        }
+        unchangedStoredMode()
+        noPicker(replacement)
+        if (backBeforeReplacement) {
+            // Do not focus the page, wait for absence or issue another input before this oracle.
+            assertFalse("Accepted Back must not restore the canceled Mode route after Activity replacement",
+                ShadowDialog.getShownDialogs().any { it.isShowing && text(it.decor, title) != null })
+        } else {
+            val retained = dialog()
+            retained.awaitSettledPanel()
+            assertNotSame(original, retained)
+            assertEquals(listOf(retained), ShadowDialog.getShownDialogs().filter { it.isShowing })
+            assertNotNull(text(retained.decor, title))
+            assertTrue("An open Mode draft must retain its unsaved choice", mode(retained, SyncMode.SendOnly).isChecked)
+            assertFalse(mode(retained, SyncMode.SendReceive).isChecked)
+            assertEquals(width, retained.decor.width)
+            assertTrue(retained.decor.height in 1..height)
+            click(retained.decor, "Cancel")
+            await("The retained Mode draft closes through public Cancel") { !retained.isShowing }
+        }
+        host.focusAttachedWindow()
+        val fresh = openMode(replacementDecor)
+        assertNotSame(original, fresh)
+        assertEquals(listOf(fresh), ShadowDialog.getShownDialogs().filter { it.isShowing })
+        assertNotNull(text(fresh.decor, title))
+        assertTrue("Reopened Mode starts from the unchanged saved value", mode(fresh, SyncMode.SendReceive).isChecked)
+        assertFalse(mode(fresh, SyncMode.SendOnly).isChecked)
+        unchangedStoredMode()
+        noPicker(replacement)
+        click(fresh.decor, "Cancel")
+        await("Fresh Mode draft closes through public Cancel") { !fresh.isShowing }
+        assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
+        unchangedStoredMode()
+        noPicker(replacement)
+    }
+
     @Test @Config(shadows = [DialogRootInsetsShadow::class])
     fun draftSelectionAndModeSurviveActivityRecreationAndBackClearsDraft() {
         val host = standalone()

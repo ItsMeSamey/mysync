@@ -1,6 +1,61 @@
 # CenteralSync source checkpoint
 
-## Current round 24: APK checks passed; physical geometry pending
+## Current checkpoint: R26 publication and R28–29 findings
+
+Round 26 publishes Sync `f2962b3d4fb1fbd78a7a671b77c9dca36bdc32f5` (`165eb5/0`).
+The Mode dialog joins the existing dismissal guard so an accepted Back before
+the exit frame does not restore the canceled draft after Activity replacement.
+With original production, the corrected regression failed on SDK 28/35.
+The unchanged candidate tests pass six standalone Sync cases, with Mode Back, open-Mode draft survival
+and canceled Add on each SDK. The final JVM phases and both APK builds share
+unchanged source inventory `c7594b3685b81b17cb3ca791b890829d6a10a597615e57bb485f90952f4d7d46`.
+See `council-round26-qualified-tests.json` and `council-round26-source-publication.json`.
+
+Main and Sync completed Debug/Release assembly and package qualification
+(Main `c33dfd/0`, `728033/0`; Sync `3dc79e/0`, `9c6ddc/0`).
+Both meet min API 28 / target API 37, notice and alignment checks. Main uses
+the retained ARM64 JNI payload and passed R8 and Release vital lint. Sync is
+universal with no native libraries. Exact identities from both completion receipts:
+
+| R26 artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Main Debug | 64,560,706 | `67f85018e04d6c338dd32876ad7296d271771595bf2613dd499626392c6930df` |
+| Main unsigned Release | 35,459,467 | `8753c296dc94628e9f2a891a4475a8519230a8f41a620abd06ac7d5f384538cb` |
+| Main signed QA Release | 35,467,451 | `493ea6d635b17a7fc589604342404996cc75725c5314488c500ffab861166000` |
+| Sync Debug | 18,948,585 | `804dfcd5257c9ea294bc960deb828895ee8bb62a82462b55cc2673bb2adf62cc` |
+| Sync unsigned Release | 14,775,760 | `eff8ea0f51c05b7540f9f8d16103a58169071cfbf67ec31fdf644411d6142c18` |
+| Sync signed QA Release | 14,780,300 | `71fa1bdf414d883a8de0a4b72eff65ebfcc77cdb01fd1e942f36d3de5315e9b2` |
+
+The R26 archive contains 242 entries, including the APKs, qualified JVM phases
+and separately retained baseline and fixture-failure evidence. Its SHA-256 is
+`4af379adff99b4c4103a860981171f503508aa5b97ae8591cf7ff475b878f659`.
+Local verification and DC full-member verification `148187/0` are recorded
+in `council-round26-retention.json` and `council-round26-remote-verification.json`.
+R26 installation and physical behavior remain unqualified.
+
+**R28 Main portrait editing remains open.** The phone still used the exact R24
+Main QA APK `d5f76963df02b35f5caee510f0d7c2a44825f563057e740dddd1552b891c425d`.
+Name was focused with the IME visible, accepted exact `R24-main-draft`, then
+lost focus and the keyboard in the same portrait dialog. A read-only inspect
+confirmed the interruption. Cancel and exact caller/settings restoration
+completed. The timestamp change does not establish a cause. R28 v1 timed out
+at initial Name admission before either assertion path. V3 passed both API 35
+cases (`ec1c84/0`) after a single fixture focus operation. Virtual-key typing
+and a timestamp-only refresh each preserved editing and continuation. A held
+busy transition and the physical tap/IME path remain untested in v3. Landscape
+geometry remains unqualified. See `council-r28-main-portrait-focus-observation.json`
+and the v3 phase `council-r28-main-name-focus-v3-sdk35-1`.
+
+**R29 Linux selection retention remains open.** Native private X11/Zenity
+observations on the exact R18 Sync Release show all of `alphaomega` selected
+before Enter, then the caret at the end after Cancel. Unassisted `Z` appended
+to give `alphaomegaZ`; the expected replacement was `Z`. Sync exited normally,
+the owned chooser and session were cleaned up, and the store was unchanged.
+The result is in `/dev/shm/council-r25-native-73rj_obb/result.json` under case
+`r29-native-name-selection`. Independent review is pending. R25's typing at
+the existing caret remains qualified within its scope.
+
+## Earlier round 24: Android JVM and APK checkpoint
 
 Round 24 addresses the landscape-IME clipping observed on Main's then-installed
 round-23 APK. Its three-file production/provenance change lets
@@ -60,15 +115,11 @@ verification `146251/0` agree on SHA-256
 See `council-round24-apk-retention.json`; the source freeze is closed. The R23
 APK/archive records below remain historical.
 
-Main's exact R24 QA APK is installed by a preserving update (`145396/0`), with
-unchanged UID and incoming caller; the independent install review accepts that
-scope. The subsequent phone turn A reached Files only and returned to the exact
-Inject caller (`145801/0`). Turn B refused launch before input (`145860/1`): a
-focused freeform Reverb window and Launcher were both resumed on Display0.
-That turn was closed/released (`145867`); a v6 admission proposal is pending.
-These turn outcomes are parent-reported current status, not a geometry pass.
-No R24 Add/landscape-label/real-IME geometry acceptance or fullscreen-extraction
-result is established. Standalone Sync's last confirmed install remains R17.
+A preserving update installed Main's exact R24 QA APK (`145396/0`).
+The earlier Files-only turn returned to its exact Inject caller (`145801/0`).
+The separate launch refusal before input (`145860/1`) was closed and released.
+The later portrait editing observation and remaining geometry gap are recorded
+in the current checkpoint. Standalone Sync's last confirmed install remains R17.
 
 ## Round 25: completed Linux chooser cancellation flow
 

@@ -2,6 +2,38 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+Round 19 qualified the packaged Sync Release's local draft flow on a fresh,
+owned private X11 desktop with software rendering (`ICED_BACKEND=tiny-skia`).
+With Main unavailable, the real executable opened its prerequisite page,
+retained the selected Name draft through 560x480 -> 1180x760 -> 560x480 resizing,
+accepted replacement text without refocusing, canceled back to the empty page,
+and reopened with an empty Name. Normal Alt+F4 completed with actual app exit 0.
+The executable hash remained
+`6253165ec43b359add9f9631f5e7d213c3fea0b3597f14d7152f99e94fd41713`;
+no app source change or recompilation was needed.
+
+Independent visual/runtime review accepted the settled captures and excluded
+loading/resize-transition frames. The reopened compact form's mode controls
+were outside the viewport, so mode reset was not visually qualified. A separate
+process audit verified the held direct children were reaped; it is not a
+descendant-process census. Folder selection, Save, persistence, Main integration,
+default renderer selection, physical desktop behavior and other platforms are
+outside this run. Whole-product readiness remains open. The README prerequisites
+now distinguish opening/editing a draft from folder selection and connected use.
+
+The 44-entry `council-round19-native-evidence.zip` retains all 22 captures,
+the guided event record, logs, frozen helper, reviews and artifact references.
+Archive SHA-256
+`dfc580b356069e93a96b86dc474f960323a2d7321c64a68e274efd92c69dcb5e`
+and every member's hash/CRC/mode were verified locally and on DC. Current receipts
+are `council-r19-native-completion.json` and
+`council-round19-native-retention.json` in the qualification kit. The unchanged
+production binary is retained in the round-18 Release archive below. Continue
+with the unforced default-selection startup/resize/close gap; do not repeat the
+completed software-rendered draft sequence.
+
+### Earlier round 18
+
 Round 18 fixes Linux folder-form keyboard continuation after canceling a
 replacement chooser. The retained path now keeps Retry primary after the chooser
 clears the old error, so Name Enter emits Save instead of opening the chooser

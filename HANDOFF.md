@@ -1,5 +1,44 @@
 # CenteralSync source checkpoint
 
+Round 17 fixes the canceled Add dialog reopening when Activity replacement
+occurs before Back's exit animation advances. Shared Kotlin-UI exposes accepted
+dismissal separately from an active or canceled predictive gesture. Sync omits
+only the matching closing folder route and its editing/scroll restoration keys
+from saved state, without changing live callbacks or animation. Source and tests
+are published as `77689df5dae97197c98061011ae324df4c8264c1`, with shared Main
+library commit `d5e9eaefc047c20b6d634564fa2742d08090cd49`.
+
+Both SDK28/35 baselines reproduce the intended post-replacement absence failure.
+The unchanged regression now passes, including fresh empty/default Add checks.
+Seven selected Sync JVM executions and four Main cutout/hosted-draft controls
+passed, with identical unchanged full source inventories. Independent source and
+runtime reviews accepted this bounded result. The Main controls do not reproduce
+the new Back race inside Main; physical/IME-first Back and canceled-gesture
+recreation remain unqualified.
+
+Fresh Debug and Release assemblies match all four final JVM inventories.
+Package/API28/37, alignment, all 34 Kotlin-UI provenance/notices, 49 runtime
+artifact notices and Release vital lint passed. Independent review accepted the
+three APK identities and unchanged 168-entry Release payload after QA signing.
+The new QA Release SHA-256 is
+`39dcd6d9df546704516a3bd280e2c00b03dcd761d4244b25723e6c84a10efbf3`.
+It has not been installed; earlier installation claims retain their original
+artifact identities.
+
+The 175-member `council-round17-functional-evidence.zip` preserves both failing
+baselines, all 11 final passes, both apps' assembly/qualification and six APKs.
+Archive SHA-256
+`324e9b14230d6f12d8310a96fa6b77563f889c1af4954552bdd80bd9a67da17b`
+and every member were verified locally and on DC. Receipts are
+`council-round17-qualified-tests.json`, `council-r17-sync-apks-1` and
+`council-round17-retention.json` in the qualification kit.
+
+The next local UI check concerns Name Enter after canceling a replacement Linux
+folder chooser. Its baseline has been launched; this checkpoint claims no Linux
+result. Production readiness remains incomplete.
+
+## Earlier round 12
+
 Round 12 fixes a folder-draft restoration race: a child accepting an accessibility
 show-on-screen action now supersedes the old pending scroll position. Rejected
 actions leave the pending restore intact. Temporary observers preserve exact

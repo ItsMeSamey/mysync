@@ -12,9 +12,13 @@ checks, ZIP alignment, all 34 Kotlin-UI files and 49 Maven component notices.
 Release vital lint passed. The verified signed Release is
 `c3a2e2f6ea6368b560f21b045d7c99a4d1812e78564bc5ec1991b4d6c826348e`.
 It installed in place on the physical API 36 phone with the full package set,
-both QA apps and exact incoming launcher preserved. New folder-draft runtime
-checks remain pending. Receipts are `council-sync-apks-1` and
-`sync-update106-receipt.json` in the local qualification kit.
+both QA apps and exact incoming launcher preserved. On the new Release, the
+physical API 36 phone passed launch, Add folder, Name focus and typing, Cancel,
+and exact launcher return. The typed draft disappeared and the existing folder
+remained visible; reviewed captures show the field and both dialog actions
+above the keyboard. This run did not exercise overflowing content or Activity
+replacement; those remain JVM evidence. Receipts are `council-sync-apks-1`,
+`sync-update106-receipt.json` and `sync-ui108-summary.json` in the qualification kit.
 
 On Linux, Enter in the Name editor now follows the displayed primary action:
 after correcting a failed save with a retained folder, it retries that save
@@ -22,8 +26,18 @@ instead of reopening the chooser. The new Iced keyboard-dispatch regression
 failed on the old behavior and passed on the fix. The existing compact-form
 and valid-name keyboard/readability cases also passed, each as one exact test
 with actual exit 0 and unchanged sources. Sol/Astra reviewed the change;
-subsequent rustfmt changed only the new assertion's formatting. Fresh Linux
-Release packaging and native-window checks for this change remain pending.
+subsequent rustfmt changed only the new assertion's formatting. The fresh
+x86-64 Linux Release package built from `7973cf7` with actual exit 0, unchanged
+inputs, all 311 observed-package notices and exact ZIP/executable verification.
+Its executable SHA-256 is
+`54e60345030b026800e1a285878b948c827cd80a62236ef8cd5c7e152e374dfb`.
+At 560×480, that native executable retained the open draft, selected word and
+focus through real private-system Light → Dark → Light changes. Typing replaced
+the selection without refocusing; Escape cancelled and restored Add folder
+focus. Sync and Main closed normally with exit 0, with no owned children left.
+This run covered the software-rendered X11 session, not a native failed-save
+Retry or picker/save flow. Receipts are `council-linux-package-12n7i84_` and
+`council-linux-native-summary.json`; Windows and macOS native checks remain open.
 Main's handoff records the full continuation.
 
 This branch preserves standalone and embedded Sync source changes and small

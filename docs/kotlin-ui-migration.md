@@ -1,5 +1,16 @@
 # Kotlin-UI migration
 
+The latest Android theme follow-up preserves Main Settings search text,
+selected characters, caret and focus across system-theme recreation. Standalone
+Sync now retains its open folder editor across system Light/Dark changes.
+A documented local Kotlin-UI adaptation preserves live selection endpoints
+while native text handles are recolored, including animated updates; original
+component notices remain intact. The affected Main suite passed 29/29 and Sync
+passed 28/28, including API 28 and 35, with actual exit 0, no failures, errors
+or skips and unchanged application sources. Fresh final-3 Debug/Release builds
+and physical-phone checks are pending. The final-2 package and phone results
+below apply to the preceding application sources.
+
 Final-2 Android Debug and Release APK builds passed for Main and standalone
 Sync. Main and standalone Sync passed nonempty-folder save and verified cold
 reopen on the phone, with exact identity and unchanged marker bytes. Main
@@ -20,7 +31,7 @@ scroll position, and that reopening restores the expected route state.
 
 | Area | Evidence at this snapshot and remaining work |
 | --- | --- |
-| Source checkpoints | Final-2 Main was built from `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`). Embedded and standalone Sync use `67ce9f0be9d98acabc92b0d8752fcd3076a28810`, which separates optional group-list availability from mandatory account/folder discovery. It retains a visible warning and requires clearing unavailable selected groups before local folder selection. Current companion pin `41b13fe` adds documentation only to those tested Sync application sources. |
+| Source checkpoints | Final-2 Main was built from `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`). Embedded and standalone Sync use `67ce9f0be9d98acabc92b0d8752fcd3076a28810`, which separates optional group-list availability from mandatory account/folder discovery. It retains a visible warning and requires clearing unavailable selected groups before local folder selection. Earlier companion pin `41b13fe` added documentation only to those tested Sync application sources. |
 | Library and compilation | Kotlin-UI Debug and Release AAR assembly and exact verification of all 34 library notices passed. Earlier app and embedded Sync sources compiled in the working trees. The inspected production and test runtime graphs contain no Compose components. |
 | Ordinary Android JVM tests | At `67ce9f0`, the affected standalone Sync suite passed 59/59 and Main's embedded dashboard/folder suite passed 50/50, with actual exit 0, unchanged sources and zero failures, errors or skips. An earlier Main notice-staging PATH failure occurred before tests. The prior 182/182 Main and 57/57 Sync runs apply to the baseline. Main's prior coverage includes dashboard/recreation, Settings, API 28/34/35 system bars, managed folders, local integration and transfer presentation, including compact light/dark and wide layouts, large text, fresh text metrics and retained Recipient focus. The 15 archived Compose cases are inactive and excluded. |
 | Optional physical layout fixture | The separate native-view fixture assembled successfully with unchanged sources. Its APK passed identity, API 28/37, exact Kotlin-UI/Maven attribution, native provenance and 16 KiB alignment. The synthetic paused-transfer case then passed on the phone at 360×640 dp, double text size and dark palette: native scrolling, full references, disclosure/Tab focus and exactly one correct accessible Resume callback. The Activity and controller closed and the exact launcher returned. No transfer worker ran. The first host-only attempt stopped before instrumentation on an activity-name spelling comparison; the corrected controller normalized equivalent names. |

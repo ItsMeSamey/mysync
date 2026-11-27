@@ -614,9 +614,16 @@ open class NativeTextField(
         // API 28 retains construction-theme chrome. Do not reflect into Editor or
         // force a focus/selection change to refresh visible handles on newer APIs.
         if (Build.VERSION.SDK_INT < 29) return
+        // Centeral adaptation: a native handle repaint can create the selection
+        // controller and reorder a reversed range. Preserve the live endpoints
+        // here, including repaints performed by later color-animation frames.
+        val start = selectionStart
+        val end = selectionEnd
         textCursorDrawable?.mutate()?.let { it.setTint(color); textCursorDrawable = it }
         textSelectHandle?.mutate()?.let { it.setTint(color); setTextSelectHandle(it) }
         textSelectHandleLeft?.mutate()?.let { it.setTint(color); setTextSelectHandleLeft(it) }
         textSelectHandleRight?.mutate()?.let { it.setTint(color); setTextSelectHandleRight(it) }
+        if (start in 0..length() && end in 0..length() &&
+            (selectionStart != start || selectionEnd != end)) setSelection(start, end)
     }
 }

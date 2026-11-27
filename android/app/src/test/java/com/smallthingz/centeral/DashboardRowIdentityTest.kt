@@ -2128,6 +2128,55 @@ class DashboardRowIdentityTest {
         }
     }
 
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
+    fun settingsSearchKeepsItsSelectionAndFocusAcrossASystemThemeChange() {
+        withDashboard(snapshot()) { controller, _ ->
+            fun search() = activityNodes(controller).filterIsInstance<EditText>().singleOrNull()
+            val old = controller.get()
+            openPrimary(controller, "Settings")
+            awaitFrame(controller, "Settings search is available") { search()?.isShown == true }
+            val editor = requireNotNull(search())
+            focus(controller, editor)
+            editor.setText("filter draft")
+            editor.setSelection(8, 2)
+
+            val original = old.resources.configuration
+            val dark = Configuration(original).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+            }
+            assertEquals(ActivityInfo.CONFIG_UI_MODE, original.diff(dark))
+            recreateDashboard(controller, configuration = dark)
+
+            awaitFrame(controller, "Settings search is rebound with its draft") {
+                search()?.text?.toString() == "filter draft"
+            }
+            val replacement = requireNotNull(search())
+            assertNotSame(editor, replacement)
+            val ui = ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui")
+            val expected = ReverbDesign.appearance.resolveColorScheme(controller.get(), darkTheme = true)
+            assertEquals(expected.background, ui.environment.palette.background)
+            // Android may order the endpoints when the new window gains focus.
+            // The same characters must remain selected, and editing must stay focused.
+            assertEquals(2, minOf(replacement.selectionStart, replacement.selectionEnd))
+            assertEquals(8, maxOf(replacement.selectionStart, replacement.selectionEnd))
+            assertTrue(replacement.hasFocus())
+
+            replacement.setSelection(5)
+            val light = Configuration(controller.get().resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_NO
+            }
+            recreateDashboard(controller, configuration = light)
+            awaitFrame(controller, "Settings caret is restored on the return to light") {
+                search()?.text?.toString() == "filter draft"
+            }
+            val returned = requireNotNull(search())
+            assertEquals(5, returned.selectionStart)
+            assertEquals(5, returned.selectionEnd)
+            assertTrue(returned.hasFocus())
+        }
+    }
+
     private fun openPrimary(controller: ActivityController<MainActivity>, label: String) {
         fun primary() = activityNodes(controller).singleOrNull { hasText(it, label) && it.isTab }
         fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
@@ -2463,17 +2512,21 @@ class DashboardRowIdentityTest {
     }
 
     /** Deliver focus only after the replacement window has had a traversal on the paused clock. */
-    private fun recreateDashboard(controller: ActivityController<MainActivity>, expectedSheet: String? = null) {
+    private fun recreateDashboard(
+        controller: ActivityController<MainActivity>,
+        expectedSheet: String? = null,
+        configuration: Configuration? = null,
+    ) {
         val previous = controller.get()
         val previousDecor = previous.window.decorView
         val previousJob = ReflectionHelpers.getField<CenteralNativeUi>(previous, "ui").scope.coroutineContext.job
         val original = Configuration(previous.resources.configuration)
-        val next = Configuration(original).apply {
+        val next = configuration ?: Configuration(original).apply {
             hardKeyboardHidden = if (original.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_YES)
                 Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
         }
         val changes = original.diff(next)
-        check(changes == ActivityInfo.CONFIG_KEYBOARD_HIDDEN)
+        if (configuration == null) check(changes == ActivityInfo.CONFIG_KEYBOARD_HIDDEN)
         // MainActivity does not handle this change. Robolectric saves the Bundle and retained
         // instances, destroys the old Activity and creates/restores/resumes a new one.
         try {

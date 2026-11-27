@@ -2,6 +2,17 @@
 
 ## Active continuation: Kotlin-UI and platform readiness
 
+The latest Android theme follow-up preserves Main Settings search text,
+selected characters, caret and focus across system-theme recreation. Standalone
+Sync now retains its open folder editor across system Light/Dark changes.
+A documented local Kotlin-UI adaptation preserves live selection endpoints
+while native text handles are recolored, including animated updates; original
+component notices remain intact. The affected Main suite passed 29/29 and Sync
+passed 28/28, including API 28 and 35, with actual exit 0, no failures, errors
+or skips and unchanged application sources. Fresh final-3 Debug/Release builds
+and physical-phone checks are pending. The final-2 package and phone results
+below apply to the preceding application sources.
+
 Production readiness is open. Final-2 Debug and Release APK builds passed for
 Main `a282df0c0fe5d79c4591b02041c7f9b87985f7dc` (app code `15d5beb`,
 embedded Sync `67ce9f0`) and standalone Sync
@@ -43,7 +54,7 @@ unchanged. Exact setup, process, cycle and marker evidence is retained in
 `sync-cycle-final-2` under the kit. The optional group-list warning remains
 visible. No manual sync or cross-device synchronization was exercised. The
 launcher returned.
-The current companion pin `41b13fe986795e829f385af33eb5d31c81f2f834` adds only
+The earlier companion pin `41b13fe986795e829f385af33eb5d31c81f2f834` added only
 this qualification record to the tested Sync `67ce9f0` application sources.
 
 Sync `67ce9f0` separates optional group-list availability from mandatory

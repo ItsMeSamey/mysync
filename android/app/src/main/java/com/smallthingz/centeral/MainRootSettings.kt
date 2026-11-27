@@ -56,6 +56,7 @@ internal class MainRootSettings(
     private val manual = ui.toggle("Manual", false, false) {}
     private val mutual = ui.toggle("Mutual", false, false) {}
     private val searchField = ui.field("Search requests", "") {}
+    private var restoredSearchEditor = saved?.getBundle(SEARCH_EDITOR)
     private val requestNotice = ui.text("", NativeTypographyRole.BODY_MEDIUM, CenteralTextTone.MUTED)
     private val requests = MainPageRows(ui)
     private val export = ui.button("Export recovery key", false, CenteralButtonTier.OUTLINED) {}
@@ -133,6 +134,14 @@ internal class MainRootSettings(
         ui.bindToggle(mutual, policy == "mutual", mutationsEnabled) { if (mutationsEnabled) onPolicy("mutual") }
 
         ui.bindField(searchField, search, onSearchChange)
+        restoredSearchEditor?.let { state ->
+            restoredSearchEditor = null
+            val editor = searchField.editor
+            if (state.getBoolean("focused")) editor.requestFocus()
+            val start = state.getInt("start", -1)
+            val end = state.getInt("end", -1)
+            if (start in 0..editor.length() && end in 0..editor.length()) editor.setSelection(start, end)
+        }
         val matching = snapshot.array("connection_requests").filter {
             it.optBoolean("incoming") && (search.isBlank() || it.optString("public_key").contains(search, ignoreCase = true))
         }
@@ -205,6 +214,12 @@ internal class MainRootSettings(
     fun save(out: Bundle) {
         out.putBoolean(LOGOUT_OPEN, logoutWanted)
         out.putString(LOGOUT_ACCOUNT, accountId ?: savedAccountId)
+        val editor = searchField.editor
+        out.putBundle(SEARCH_EDITOR, restoredSearchEditor ?: Bundle().apply {
+            putInt("start", editor.selectionStart)
+            putInt("end", editor.selectionEnd)
+            putBoolean("focused", editor.isAttachedToWindow && editor.hasFocus())
+        })
     }
 
     override fun close() {
@@ -226,5 +241,6 @@ internal class MainRootSettings(
     private companion object {
         const val LOGOUT_OPEN = "main.settings.logout.open"
         const val LOGOUT_ACCOUNT = "main.settings.logout.account"
+        const val SEARCH_EDITOR = "main.settings.search.editor"
     }
 }

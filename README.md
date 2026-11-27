@@ -1,7 +1,9 @@
 # Centeral
 
 For the source-only continuation snapshot, start with [HANDOFF.md](HANDOFF.md).
-It identifies the matching sibling repositories and remaining work. Fonts,
+It identifies the matching sibling repositories and remaining work. See
+[Platform readiness](docs/platform-readiness.md) for architecture-specific build
+and native-validation gaps. Fonts,
 wrapper JARs, dependency caches and compiled applications are deliberately
 absent from this snapshot.
 

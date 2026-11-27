@@ -38,10 +38,13 @@ saved local-folder capabilities after its ordinary setup, but Sync still showed
 setup errors and no Add folder control, including after a verified cold restart.
 The authorized fresh reinstalls of public Main and Sync passed, with exact
 Release APK hashes and preserved final package sets, QA apps and launcher.
-Fresh Main account creation passed. Sync then passed its ordinary Android setup
-prompt and reached the empty-folder screen, with Add a folder disabled pending
-Main's app setup. Folder save/reopen remains pending; a fresh-state pass will
-not establish that the earlier case is fixed. Shared Documents were not targeted.
+Fresh Main account creation passed. Sync passed its ordinary Android setup
+prompt, and Main saved all three local-folder capabilities. Standalone Sync
+still reported an operation outside its approved permissions after a verified
+cold restart, leaving Add a folder disabled. This fresh-state blocker is
+unresolved. Main's embedded Folder sync screen showed a clean empty state and
+enabled Add controls on the same account; folder save/reopen remains pending.
+The existing-state failure is separate. Shared Documents were not targeted.
 
 Verify the pinned library source and compare its entire notice inventory
 with each final APK:

@@ -54,10 +54,14 @@ fresh reinstalls of public Main and Sync then passed: both installed APK hashes
 matched their verified Release artifacts, only the target package was removed,
 and the final package set, QA apps and incoming launcher were preserved. Fresh
 Main account creation passed, reaching Devices after the applying-account state.
-Standalone Sync passed its ordinary Android setup prompt and reached the empty
-folder screen; Add a folder remains disabled pending Main's app setup. Folder
-save/reopen is still pending. Shared Documents files were not targeted by these
-operations. A fresh-state pass must not be reported as fixing the earlier case.
+Standalone Sync passed its ordinary Android setup prompt, and Main saved all
+three local-folder capabilities. A verified cold restart of standalone Sync
+still displayed “This operation is outside the app's approved permissions.”
+with Add a folder disabled. This fresh-state functional blocker is unresolved.
+On the same account, Main's embedded Folder sync screen showed a clean empty
+state and enabled Add controls; that observation is not a folder save/reopen
+pass. Shared Documents files were not targeted by these operations. Retain the
+earlier existing-state failure separately.
 
 The new x86-64 Linux Sync distribution built from published Main `76425148`
 and Sync `9a2b62c` with actual exit 0. Its ZIP, extracted executable and manifest

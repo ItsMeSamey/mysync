@@ -153,6 +153,13 @@ internal class NativeSyncScreen(
     private val scroll = SyncScroll(theme, list)
     private val bottom = SyncRows(theme)
     private var restoreScroll = saved?.takeIf { it.containsKey("scroll") }?.getInt("scroll")
+    private var restoreScrollWorkspace = saved?.takeIf { restoreScroll != null }?.let {
+        if (it.containsKey("scroll-workspace")) it.getBundle("scroll-workspace") else it.getBundle("workspace")
+    }?.let {
+        WorkspaceIdentity(it.getString("account"), it.getString("host"), it.getLong("generation"), it.getString("provider"))
+    }
+    private var scrollBoundSnapshot: SyncForegroundSnapshot? = null
+    private var scrollBoundReady = false
     private val restoreScrollListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         applyRestoredScroll()
     }
@@ -293,6 +300,16 @@ internal class NativeSyncScreen(
                 ?: pendingFolderScroll?.takeIf { it.first == draft.route }?.second
             if (folderOffset != null && folderOffset > 0) putInt("folder-body-y", folderOffset)
             putInt("scroll", restoreScroll ?: scroll.scrollY)
+            // A newer reading position belongs to the visible list, not an older pending disclosure.
+            val scrollIdentity = if (restoreScroll != null) restoreScrollWorkspace else lastIdentity
+            putBundle("scroll-workspace", scrollIdentity?.let { identity ->
+                Bundle().apply {
+                    putString("account", identity.account)
+                    putString("host", identity.host)
+                    putLong("generation", identity.generation)
+                    putString("provider", identity.provider)
+                }
+            })
             putBundle("workspace", pendingWorkspace?.let(::Bundle) ?: lastIdentity?.let { identity ->
                 Bundle().apply {
                     putString("account", identity.account)
@@ -449,13 +466,14 @@ internal class NativeSyncScreen(
             reviewOnly = false
             lastIdentity = identity
         }
+        if (restoreScroll != null) restoredScrollMatchesWorkspace(identity)
 
         pendingWorkspace?.let { state ->
             if ((bound && (identity.generation != state.getLong("generation") ||
                     identity.host != null && identity.host != state.getString("host"))) ||
                 (!changing && identity.account != null && (identity.account != state.getString("account") ||
                     identity.provider != null && identity.provider != state.getString("provider")))) {
-                state.remove("setup-focus")
+                pendingWorkspace = null
             }
             if (identity.account != null && !changing &&
                 (identity.provider != null || state.getString("provider") == null)) {
@@ -480,6 +498,8 @@ internal class NativeSyncScreen(
             }
         }
 
+        val bindingSnapshot = snapshot
+        val bindingReady = (bindingSnapshot.accountId != null && !changing) || gate?.access?.allowed == false
         if (gate != null && !gate.access.allowed) {
             retireDialog()
             feedback.update {}
@@ -503,24 +523,52 @@ internal class NativeSyncScreen(
             if (resumed && view.isAttachedToWindow) bindDialogs()
             restoreSetupFocus()
         }
-        if (returnFocus != null || pendingWorkspace?.containsKey("setup-focus") == true ||
-            dialog?.folderRoute is SyncDialogRoute.Setup) setupFocusInput.bind(view, embeddedActions)
-        else setupFocusInput.clear()
-        if (restoreScroll != null && hasScrollContent()) {
+        scrollBoundSnapshot = bindingSnapshot.takeIf { snapshot === it }
+        scrollBoundReady = scrollBoundSnapshot != null && bindingReady
+        observeWorkspaceInput()
+        if (restoreScroll != null && hasScrollContent() && restoredScrollMatchesWorkspace()) {
             scroll.addOnLayoutChangeListener(restoreScrollListener)
             scroll.requestLayout()
         }
     }
 
     private fun hasScrollContent() =
-        list.childCount > 0 && ((snapshot.accountId != null && !changing) || gate?.access?.allowed == false)
+        list.childCount > 0 && (scrollBoundSnapshot?.sets?.isNotEmpty() == true || scrollBoundReady)
+
+    private fun restoredScrollMatchesWorkspace(identity: WorkspaceIdentity = workspaceIdentity()): Boolean {
+        val saved = restoreScrollWorkspace ?: return true
+        // Discovery can fill unknown fields; a known replacement must never inherit this position.
+        val replaced = (bound && identity.generation != saved.generation) ||
+            (bound && identity.host != null && saved.host != null && identity.host != saved.host) ||
+            (!changing && ((identity.account != null && saved.account != null && identity.account != saved.account) ||
+                (identity.provider != null && saved.provider != null && identity.provider != saved.provider)))
+        if (replaced) {
+            cancelWorkspaceScrollRestore()
+            observeWorkspaceInput()
+            return false
+        }
+        return bound && identity.generation == saved.generation &&
+            (saved.host == null || identity.host == saved.host) &&
+            (saved.account == null || identity.account == saved.account) &&
+            (saved.provider == null || identity.provider == saved.provider)
+    }
+
+    private fun cancelWorkspaceScrollRestore() {
+        restoreScroll = null
+        restoreScrollWorkspace = null
+        scroll.removeOnLayoutChangeListener(restoreScrollListener)
+    }
 
     private fun applyRestoredScroll() {
         val y = restoreScroll ?: return
-        if (!visible || !scroll.isShown || scroll.width <= 0 || scroll.height <= 0 || list.height <= 0 || !hasScrollContent()) return
+        if (!visible || !scroll.isShown || scroll.width <= 0 || scroll.height <= 0 || list.height <= 0 ||
+            list.isLayoutRequested || scrollBoundSnapshot == null || snapshot !== scrollBoundSnapshot ||
+            !hasScrollContent() || !restoredScrollMatchesWorkspace()) return
+        val range = (list.height + scroll.paddingTop + scroll.paddingBottom - scroll.height).coerceAtLeast(0)
+        if (!scrollBoundReady && y > range) return
         scroll.scrollTo(0, y)
-        restoreScroll = null
-        scroll.removeOnLayoutChangeListener(restoreScrollListener)
+        cancelWorkspaceScrollRestore()
+        observeWorkspaceInput()
     }
 
     fun modal(key: String, title: String, guarded: Boolean = false, dismissible: Boolean = true,
@@ -581,13 +629,21 @@ internal class NativeSyncScreen(
 
     private fun recordSetupInput() {
         inputRevision++
+        cancelWorkspaceScrollRestore()
         cancelSetupFocusReturn()
     }
 
     private fun cancelSetupFocusReturn(preserveSaved: Boolean = false) {
         returnFocus = null
         if (!preserveSaved) pendingWorkspace?.remove("setup-focus")
-        setupFocusInput.clear()
+        observeWorkspaceInput()
+    }
+
+    private fun observeWorkspaceInput() {
+        if (!closed && (restoreScroll != null || returnFocus != null ||
+                pendingWorkspace?.containsKey("setup-focus") == true || dialog?.folderRoute is SyncDialogRoute.Setup)) {
+            setupFocusInput.bind(view, embeddedActions)
+        } else setupFocusInput.clear()
     }
 
     private fun ownsSetupFocus(pending: SetupFocusReturn) =
@@ -620,8 +676,8 @@ internal class NativeSyncScreen(
     override fun close() {
         if (closed) return
         closed = true
+        cancelWorkspaceScrollRestore()
         cancelSetupFocusReturn()
-        scroll.removeOnLayoutChangeListener(restoreScrollListener)
         handler.removeCallbacks(renderTask)
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
         scope.cancel()

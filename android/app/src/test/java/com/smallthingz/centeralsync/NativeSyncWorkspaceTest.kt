@@ -15,6 +15,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.doOnNextLayout
+import androidx.core.view.doOnPreDraw
 import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -401,6 +402,225 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         await("Viewport did not lay out a second time") { laidOut }
         assertEquals(offset / 2, viewport.scrollY)
         assertEquals(offset / 2, screen.save().getInt("scroll"))
+    }
+
+    private fun folderListSnapshot(prefix: String) = initial.copy(reviewIds = null, sets = List(8) { index ->
+        set.copy(id = index.toString().padStart(32, '0'), name = "$prefix folder $index",
+            treeUri = "content://test.documents/tree/folder$index")
+    })
+
+    private fun workspaceViewport(firstName: String): SyncScroll {
+        val first = label(firstName)
+        val viewport = generateSequence(first.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        await("The workspace must have a measured, overflowing folder list") {
+            root.hasWindowFocus() && first.isLaidOut && !first.isLayoutRequested &&
+                viewport.height > 0 && !viewport.isLayoutRequested &&
+                viewport.getChildAt(0).height - viewport.height > 320
+        }
+        return viewport
+    }
+
+    private fun awaitWorkspaceDraw(viewport: SyncScroll) {
+        var drew = false
+        viewport.doOnPreDraw { drew = true }
+        viewport.invalidate()
+        await("The bound folder list must reach pre-draw") { drew }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun newerWorkspaceAccessibilityScrollSurvivesMatchingSnapshotAfterRecreation() =
+        checkWorkspaceScrollAfterMatchingSnapshot(revealMiddle = false)
+
+    @Test @Config(sdk = [28, 35])
+    fun newerWorkspaceChildAccessibilityRevealSurvivesMatchingSnapshotAfterRecreation() =
+        checkWorkspaceScrollAfterMatchingSnapshot(revealMiddle = true)
+
+    private fun checkWorkspaceScrollAfterMatchingSnapshot(revealMiddle: Boolean) {
+        val folders = folderListSnapshot("Local")
+        val middle = folders.sets.size / 2
+        // Legacy attached folders show the same confirmation rows before and after discovery.
+        // Keep geometry above the reveal target stable so a moving title cannot mimic lost scroll.
+        val known = if (revealMiddle) folders.copy(sets = folders.sets.mapIndexed { index, folder ->
+            if (index < middle) folder.copy(accountId = null) else folder
+        }) else folders
+        val firstName = known.sets.first().name
+        open(known, 1f)
+        val original = host.get()
+        assertEquals(0, workspaceViewport(firstName).scrollY)
+        val saved = screen.save()
+        assertEquals(0, saved.getInt("scroll", -1))
+        close()
+
+        open(known.copy(accountId = null, providerGeneration = null, sharingProjectionAvailable = false),
+            1f, saved = saved)
+        assertNotSame(original, host.get())
+        val viewport = workspaceViewport(firstName)
+        val first = label(firstName)
+        val observedFolder = known.sets[if (revealMiddle) middle else 0]
+        val card = requireNotNull(root.findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${observedFolder.id}"))
+        assertTrue(screen.changing)
+        assertNotNull(button(card, "Settings and details"))
+        assertEquals(0, viewport.scrollY)
+        assertTrue(first.getGlobalVisibleRect(Rect()))
+        val target = if (revealMiddle) label(observedFolder.name) else null
+        fun fullyVisible(view: View): Boolean {
+            val visible = Rect()
+            return view.getGlobalVisibleRect(visible) && visible.width() == view.width && visible.height() == view.height
+        }
+        if (target != null) {
+            assertTrue(target.isLaidOut && target.width > 0 && target.height > 0)
+            assertFalse("The middle title must start offscreen", target.getGlobalVisibleRect(Rect()))
+            assertTrue("The middle title must accept the public child reveal action",
+                target.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        } else {
+            assertTrue("The unresolved list must accept accessibility paging",
+                viewport.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+        }
+        var previousY = 0
+        var stable = 0
+        await("The accepted navigation must settle with the first folder title above the viewport") {
+            val y = viewport.scrollY
+            val arrived = y > 0 && !first.getGlobalVisibleRect(Rect()) && (target == null || fullyVisible(target))
+            stable = if (arrived && previousY == y) stable + 1 else 0
+            previousY = y
+            stable >= 4
+        }
+        val userY = viewport.scrollY
+        if (target != null) assertTrue("Showing the middle title must leave room below", viewport.canScrollVertically(1))
+
+        backend.publish(known)
+        await("The same folder card must rebind to its matching workspace") {
+            screen.controlsReady && button(card, "Details & sharing") != null
+        }
+        awaitWorkspaceDraw(viewport)
+        assertSame(first, label(firstName))
+        assertEquals("The saved top must yield to the user's newer page", userY, viewport.scrollY)
+        assertFalse("The first folder title must remain above the viewport", first.getGlobalVisibleRect(Rect()))
+        if (target != null) {
+            assertSame(target, text(card, observedFolder.name))
+            assertTrue("The revealed middle folder title must remain fully visible", fullyVisible(target))
+        }
+        assertEquals(userY, screen.save().getInt("scroll", -1))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun restoredWorkspaceScrollIsDiscardedForDifferentGeneration() {
+        val originalList = folderListSnapshot("Original")
+        open(originalList, 1f, generation = 1L)
+        val original = host.get()
+        val oldViewport = workspaceViewport(originalList.sets.first().name)
+        oldViewport.scrollTo(0, 320)
+        assertEquals(320, oldViewport.scrollY)
+        val saved = screen.save()
+        assertEquals(320, saved.getInt("scroll", -1))
+        assertEquals(1L, requireNotNull(saved.getBundle("workspace")).getLong("generation"))
+        close()
+
+        val replacementList = folderListSnapshot("Replacement")
+        open(replacementList, 1f, saved = saved, generation = 2L)
+        assertNotSame(original, host.get())
+        assertEquals(2L, screen.generation)
+        assertTrue(screen.controlsReady)
+        val firstName = replacementList.sets.first().name
+        val viewport = workspaceViewport(firstName)
+        // open() may already have completed the replacement layout. Observe automatic window
+        // frames without requiring another traversal or changing the viewport's position.
+        val decor = host.get().window.decorView
+        var settledFrames = 0
+        val witness = object : Runnable {
+            override fun run() {
+                val settled = decor.hasWindowFocus() && viewport.isLaidOut &&
+                    !decor.isLayoutRequested && !viewport.isLayoutRequested
+                settledFrames = if (settled) settledFrames + 1 else 0
+                if (settledFrames < 4) decor.postOnAnimation(this)
+            }
+        }
+        decor.postOnAnimation(witness)
+        try {
+            await("The new workspace generation must settle across window frames") { settledFrames == 4 }
+        } finally {
+            decor.removeCallbacks(witness)
+        }
+        assertEquals("A different workspace generation must open at the top", 0, viewport.scrollY)
+        assertTrue("The first replacement folder title must be visible", label(firstName).getGlobalVisibleRect(Rect()))
+        assertEquals(0, screen.save().getInt("scroll", -1))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun unresolvedLocalFolderRevealSurvivesSecondSaveAndMatchingDiscovery() {
+        val folders = folderListSnapshot("Local")
+        val middle = folders.sets.size / 2
+        // Keep title geometry stable when the matching identity arrives.
+        val known = folders.copy(sets = folders.sets.mapIndexed { index, folder ->
+            if (index < middle) folder.copy(accountId = null) else folder
+        })
+        val local = known.copy(accountId = null, providerGeneration = null, sharingProjectionAvailable = false)
+        val firstName = local.sets.first().name
+        val middleName = local.sets[middle].name
+        fun fullyVisible(title: View): Boolean {
+            val rect = Rect()
+            return title.height > 0 && title.getGlobalVisibleRect(rect) &&
+                rect.width() == title.width && rect.height() == title.height
+        }
+
+        open(local, 1f)
+        val original = host.get()
+        val viewport = workspaceViewport(firstName)
+        val title = label(middleName)
+        assertTrue(screen.changing)
+        assertEquals(0, viewport.scrollY)
+        assertFalse(title.getGlobalVisibleRect(Rect()))
+        assertTrue(title.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        var previousY = 0
+        var stable = 0
+        await("The accepted reveal must settle on the middle folder") {
+            val y = viewport.scrollY
+            stable = if (y > 0 && previousY == y && fullyVisible(title)) stable + 1 else 0
+            previousY = y
+            stable >= 4
+        }
+        val readingY = viewport.scrollY
+        assertTrue(viewport.canScrollVertically(1))
+        val saved = screen.save()
+        assertEquals(readingY, saved.getInt("scroll", -1))
+        close()
+
+        open(local.copy(sets = emptyList()), 1f, saved = saved)
+        val replacement = host.get()
+        assertNotSame(original, replacement)
+        val placeholder = label("Choose what stays together")
+        val short = generateSequence(placeholder.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        await("The empty local workspace must be laid out before the second save") {
+            screen.changing && fullyVisible(placeholder) && !short.isLayoutRequested &&
+                short.getChildAt(0).isLaidOut && !short.getChildAt(0).isLayoutRequested
+        }
+        assertEquals(0, short.scrollY)
+        assertTrue("The placeholder cannot represent the reading position",
+            short.getChildAt(0).height + short.paddingTop + short.paddingBottom - short.height < readingY)
+        val resaved = screen.save()
+        assertEquals("Saving the placeholder must retain the reading position", readingY, resaved.getInt("scroll", -1))
+        close()
+
+        open(local, 1f, saved = resaved)
+        assertNotSame(replacement, host.get())
+        val restored = workspaceViewport(firstName)
+        val restoredTitle = label(middleName)
+        assertTrue(screen.changing)
+        assertTrue("The unresolved list can represent the saved position",
+            restored.getChildAt(0).height - restored.height >= readingY)
+        assertEquals("Returning local folders must restore the offset before discovery", readingY, restored.scrollY)
+        assertTrue("The middle folder must be readable before discovery", fullyVisible(restoredTitle))
+
+        backend.publish(known)
+        val card = requireNotNull(root.findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${known.sets[middle].id}"))
+        await("The local card must rebind with the matching account and provider") {
+            screen.controlsReady && screen.snapshot.providerGeneration == known.providerGeneration &&
+                button(card, "Details & sharing") != null
+        }
+        awaitWorkspaceDraw(restored)
+        assertEquals("Discovery must preserve the restored reading position", readingY, restored.scrollY)
+        assertSame(restoredTitle, text(card, middleName))
+        assertTrue("The same middle folder must remain readable after discovery", fullyVisible(restoredTitle))
     }
 
     @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h240dp-land-notnight-mdpi")
@@ -1022,5 +1242,159 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         assertFalse(add.isShown)
         screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
         await("Showing Sync replaced the external toolbar") { button(decor, "Refresh and sync") === refresh }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun newerMiddleFolderRevealSurvivesSecondRotationBeforeMatchingDiscovery() {
+        val folders = folderListSnapshot("Local")
+        val middle = folders.sets.size / 2
+        val known = folders.copy(sets = folders.sets.mapIndexed { index, folder ->
+            if (index < middle) folder.copy(accountId = null) else folder
+        })
+        val unresolved = known.copy(accountId = null, providerGeneration = null, sharingProjectionAvailable = false)
+        val firstName = known.sets.first().name
+        val middleName = known.sets[middle].name
+        fun readable(title: View): Boolean {
+            val rect = Rect()
+            return title.height > 0 && title.getGlobalVisibleRect(rect) &&
+                rect.height() == title.height && rect.width() == title.width
+        }
+
+        open(known, 1f)
+        val original = host.get()
+        assertEquals(0, workspaceViewport(firstName).scrollY)
+        assertEquals(TEST_SYNC_ACCOUNT, screen.snapshot.accountId)
+        assertEquals(known.providerGeneration, screen.snapshot.providerGeneration)
+        val savedAtTop = screen.save()
+        assertEquals(0, savedAtTop.getInt("scroll", -1))
+        close()
+
+        open(unresolved, 1f, saved = savedAtTop)
+        val firstReplacement = host.get()
+        assertNotSame(original, firstReplacement)
+        val viewport = workspaceViewport(firstName)
+        val title = label(middleName)
+        assertTrue(screen.changing)
+        assertEquals(0, viewport.scrollY)
+        assertFalse(title.getGlobalVisibleRect(Rect()))
+        assertTrue("The offscreen folder title must accept the reveal",
+            title.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        var previousY = 0
+        var settled = 0
+        await("The middle title must settle fully inside the viewport before saving") {
+            val y = viewport.scrollY
+            settled = if (y > 0 && y == previousY && readable(title)) settled + 1 else 0
+            previousY = y
+            settled >= 4
+        }
+        val readingY = viewport.scrollY
+        assertTrue(viewport.canScrollVertically(1))
+        val resaved = screen.save()
+        assertEquals("The second save must capture the newer reading position", readingY, resaved.getInt("scroll", -1))
+        close()
+
+        open(unresolved, 1f, saved = resaved)
+        assertNotSame(firstReplacement, host.get())
+        val restored = workspaceViewport(firstName)
+        val restoredTitle = label(middleName)
+        assertNull(screen.snapshot.accountId)
+        assertNull(screen.snapshot.providerGeneration)
+        assertTrue(restored.getChildAt(0).height - restored.height >= readingY)
+        assertEquals("The second replacement must restore the newer reveal before discovery", readingY, restored.scrollY)
+        assertTrue("The revealed title must be readable while discovery is unresolved", readable(restoredTitle))
+
+        backend.publish(known)
+        val card = requireNotNull(root.findViewWithTag<View>("card:attached:$TEST_SYNC_ACCOUNT:${known.sets[middle].id}"))
+        await("The middle folder must rebind to matching discovery") {
+            screen.controlsReady && button(card, "Details & sharing") != null
+        }
+        awaitWorkspaceDraw(restored)
+        assertEquals(readingY, restored.scrollY)
+        assertSame(restoredTitle, text(card, middleName))
+        assertTrue(readable(restoredTitle))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun readySnapshotWaitsForItsRowsBeforeConsumingWorkspaceScroll() {
+        val folders = folderListSnapshot("Ordering")
+        val middle = folders.sets.size / 2
+        val known = folders.copy(sets = folders.sets.mapIndexed { index, folder ->
+            if (index < middle) folder.copy(accountId = null) else folder
+        })
+        val local = known.copy(accountId = null, providerGeneration = null, sharingProjectionAvailable = false)
+        val firstName = local.sets.first().name
+        val middleName = local.sets[middle].name
+        fun readable(title: View): Boolean {
+            val rect = Rect()
+            return title.height > 0 && title.getGlobalVisibleRect(rect) &&
+                rect.width() == title.width && rect.height() == title.height
+        }
+        open(local, 1f)
+        val original = workspaceViewport(firstName)
+        val title = label(middleName)
+        assertFalse(title.getGlobalVisibleRect(Rect()))
+        assertTrue(title.performAccessibilityAction(android.R.id.accessibilityActionShowOnScreen, null))
+        var previousY = 0
+        var stable = 0
+        await("The middle folder reveal must settle before saving") {
+            val y = original.scrollY
+            stable = if (y > 0 && y == previousY && readable(title)) stable + 1 else 0
+            previousY = y
+            stable >= 4
+        }
+        val readingY = original.scrollY
+        val saved = screen.save()
+        assertEquals(readingY, saved.getInt("scroll", -1))
+        close()
+
+        open(local.copy(sets = emptyList()), 1f, saved = saved)
+        val placeholder = label("Choose what stays together")
+        val viewport = generateSequence(placeholder.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        val rows = viewport.getChildAt(0)
+        await("The placeholder must finish layout before the short local list binds") {
+            rows.isLaidOut && !rows.isLayoutRequested && !viewport.isLayoutRequested
+        }
+        assertEquals(0, viewport.scrollY)
+        var witnessed = false
+        rows.doOnNextLayout {
+            assertTrue(screen.changing)
+            assertEquals(1, screen.snapshot.sets.size)
+            assertNotNull(text(root, firstName))
+            assertNull(text(root, middleName))
+            val shortRange = rows.height + viewport.paddingTop + viewport.paddingBottom - viewport.height
+            assertTrue("The bound cached list cannot represent the reading position", shortRange < readingY)
+            // The child has laid out, but its parent has not dispatched the scroll-restore callback.
+            backend.publish(known)
+            assertEquals(TEST_SYNC_ACCOUNT, screen.snapshot.accountId)
+            assertEquals(known.providerGeneration, screen.snapshot.providerGeneration)
+            assertEquals(known.sets.size, screen.snapshot.sets.size)
+            assertNotNull(text(root, firstName))
+            assertNull("The ready snapshot's rows must still be awaiting the posted render", text(root, middleName))
+            assertEquals(shortRange, rows.height + viewport.paddingTop + viewport.paddingBottom - viewport.height)
+            witnessed = true
+        }
+        backend.publish(local.copy(sets = local.sets.take(1)))
+        await("A ready snapshot must arrive while only the short cached rows are measured") { witnessed }
+        await("The full ready list must bind after the short-list traversal") {
+            screen.controlsReady && text(root, middleName) != null
+        }
+        val decor = host.get().window.decorView
+        var frames = 0
+        val witness = object : Runnable {
+            override fun run() {
+                frames = if (decor.hasWindowFocus() && !decor.isLayoutRequested &&
+                    !viewport.isLayoutRequested && !rows.isLayoutRequested) frames + 1 else 0
+                if (frames < 4) decor.postOnAnimation(this)
+            }
+        }
+        decor.postOnAnimation(witness)
+        try {
+            await("The full list must settle across window frames") { frames == 4 }
+        } finally {
+            decor.removeCallbacks(witness)
+        }
+        assertEquals("Only the ready snapshot's measured rows may consume the saved position", readingY, viewport.scrollY)
+        assertTrue("The middle folder must be readable after its rows arrive", readable(label(middleName)))
+        assertEquals(readingY, screen.save().getInt("scroll", -1))
     }
 }

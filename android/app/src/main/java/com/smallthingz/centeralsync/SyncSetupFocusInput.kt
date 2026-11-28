@@ -95,6 +95,7 @@ internal class SyncSetupFocusInput(
             android.R.id.accessibilityActionScrollUp, android.R.id.accessibilityActionScrollDown,
             android.R.id.accessibilityActionScrollLeft, android.R.id.accessibilityActionScrollRight,
             android.R.id.accessibilityActionScrollToPosition,
+            android.R.id.accessibilityActionShowOnScreen,
         )
     }
 }

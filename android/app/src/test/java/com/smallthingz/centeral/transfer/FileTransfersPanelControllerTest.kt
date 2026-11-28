@@ -7,11 +7,13 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import androidx.activity.ComponentActivity
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -56,9 +58,9 @@ class FileTransfersPanelControllerTest {
             draw()
         }
 
-        fun render(current: TransferOwner, submitted: SubmittedSharedTransfer? = null) {
+        fun render(current: TransferOwner, submitted: SubmittedSharedTransfer? = null, transfer: TransferView = entry) {
             panel.render(
-                snapshot = TransferSnapshot(current, listOf(entry), null, false, canStartTransfer = true),
+                snapshot = TransferSnapshot(current, listOf(transfer), null, false, canStartTransfer = true),
                 recipients = emptyList(), receiptPeers = emptyList(), loadingRecipients = false,
                 onRefreshRecipients = {}, onOpenDevices = {}, onOpenPeople = {}, onSelectFile = {},
                 onChooseDestination = {}, onAcceptSavedDestination = {}, onDecline = {},
@@ -89,6 +91,39 @@ class FileTransfersPanelControllerTest {
     private fun View.tree(): Sequence<View> = sequence {
         yield(this@tree)
         if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    fun transferProgressBarsReserveMaximumForFullyCountedTransfers() {
+        for (phase in listOf(TransferPhase.Sending, TransferPhase.Receiving)) Fixture().use { f ->
+            val incoming = phase == TransferPhase.Receiving
+            val verification = if (incoming) "File bytes received; waiting to save and verify."
+                else "File bytes transferred; waiting for the recipient to save and verify."
+            var retainedBar: ProgressBar? = null
+            for (size in listOf(1_000_000L, Long.MAX_VALUE)) {
+                val transfer = entry.copy(incoming = incoming, phase = phase,
+                    offer = TransferOffer("d".repeat(32), "Progress fixture.txt", size, "e".repeat(64)))
+                // Rebind the same widget through completion and back to an unfinished count.
+                for ((count, expectedProgress, percent) in listOf(
+                    Triple(0L, 0, 0), Triple(size - 1, 999, 99),
+                    Triple(size, 1000, 100), Triple(size - 1, 999, 99),
+                )) {
+                    f.render(owner, transfer = transfer.copy(transferredBytes = count))
+                    f.draw()
+                    val bar = f.panel.view.tree().filterIsInstance<ProgressBar>().single()
+                    retainedBar?.let { assertSame("Progress updates retain the mounted widget", it, bar) }
+                    retainedBar = bar
+                    assertTrue(bar.isAttachedToWindow)
+                    assertFalse(bar.isIndeterminate)
+                    assertEquals(1000, bar.max)
+                    assertEquals("$phase at $count / $size", expectedProgress, bar.progress)
+                    val labels = f.panel.view.tree().filterIsInstance<ParagraphView>().map { it.getText() }.toList()
+                    assertTrue(labels.any { it.endsWith(" · $percent%") })
+                    assertEquals(count == size, verification in labels)
+                }
+            }
+        }
     }
 
     @Test fun acknowledgesOnlyTheFullyVisibleHeaderForTheCurrentOwner() = Fixture().use { f ->

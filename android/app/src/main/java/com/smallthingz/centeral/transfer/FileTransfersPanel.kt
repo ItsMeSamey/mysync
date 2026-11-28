@@ -369,7 +369,12 @@ internal class FileTransfersPanelController(
                 ProgressBar(ui.context, null, android.R.attr.progressBarStyleHorizontal)
             }
             bar.isIndeterminate = fraction == null
-            if (fraction != null) { bar.max = 1000; bar.progress = (fraction * 1000).roundToInt() }
+            if (fraction != null) {
+                bar.max = 1000
+                // Rounding must not turn an unfinished byte count into a full bar.
+                bar.progress = (fraction * bar.max).roundToInt()
+                    .coerceAtMost(if (fraction < 1f) bar.max - 1 else bar.max)
+            }
         }
         val cardsFocused = nodes.any { (key, node) -> key.firstOrNull() == "choice" && node.hasFocus() }
         val collapseNow = measured && !wide && activeOutgoing != null && recipients.isNotEmpty() && collapsed != activeOutgoing.id

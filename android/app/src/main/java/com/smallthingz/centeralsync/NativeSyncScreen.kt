@@ -140,7 +140,7 @@ internal class NativeSyncScreen(
     }
 
     private val backdrop = theme.appearance.backdrops.attachPage(view, theme.colors)
-    internal val embeddedActions = if (embedded) SyncActionPair(theme, toolbar = true) else null
+    internal val embeddedActions = if (embedded) SyncActionPair(theme, toolbar = true, onInput = ::recordSetupInput) else null
     private val toolbar = SyncRows(theme).apply {
         if (!embedded) {
             val gutter = context.dp(WORKSPACE_INSET_DP)
@@ -165,6 +165,7 @@ internal class NativeSyncScreen(
     private var pendingWorkspace = saved?.getBundle("workspace")
     private var lastFeedback: List<Any?>? = null
     private var dialog: SyncNativeDialog? = null
+    private var dialogInputRevision = 0L
     var field: SyncNameField? = null
     private var pausedName: Bundle? = null
     private var queued = false
@@ -276,6 +277,11 @@ internal class NativeSyncScreen(
 
     fun save(): Bundle {
         val name = pausedName ?: captureName()
+        val closing = dialog?.takeIf {
+            it.folderRoute != null && it.folderRoute == draft.route && it.isDismissalRequested
+        }?.folderRoute
+        val focus = returnFocus?.takeIf(::ownsSetupFocus)
+            ?: if (closing is SyncDialogRoute.Setup) setupFocusReturn() else null
         return draft.save().apply {
             if (name != null) {
                 putInt("start", name.getInt("start"))
@@ -287,7 +293,7 @@ internal class NativeSyncScreen(
                 ?: pendingFolderScroll?.takeIf { it.first == draft.route }?.second
             if (folderOffset != null && folderOffset > 0) putInt("folder-body-y", folderOffset)
             putInt("scroll", restoreScroll ?: scroll.scrollY)
-            putBundle("workspace", pendingWorkspace ?: lastIdentity?.let { identity ->
+            putBundle("workspace", pendingWorkspace?.let(::Bundle) ?: lastIdentity?.let { identity ->
                 Bundle().apply {
                     putString("account", identity.account)
                     putString("host", identity.host)
@@ -295,6 +301,7 @@ internal class NativeSyncScreen(
                     putString("provider", identity.provider)
                     putStringArrayList("expanded", ArrayList(expanded))
                     putBoolean("review", reviewOnly)
+                    focus?.takeIf { it.workspace == identity }?.let { putString("setup-focus", it.tag) }
                     putBundle("peers", Bundle().apply {
                         selectedPeers.forEach { (folder, target) ->
                             putBundle(folder, Bundle().apply {
@@ -309,7 +316,7 @@ internal class NativeSyncScreen(
             backup.save(this)
             // An accepted close can still be animating when the Activity saves its state.
             // Omit only this folder route's restoration; leave its live owner and callback intact.
-            if (dialog?.let { it.folderRoute != null && it.folderRoute == draft.route && it.isDismissalRequested } == true) {
+            if (closing != null) {
                 remove("route")
                 remove("new_space_name_editing_account")
                 remove("folder-body-y")
@@ -436,7 +443,7 @@ internal class NativeSyncScreen(
         }
         val identity = workspaceIdentity()
         if (lastIdentity != identity) {
-            cancelSetupFocusReturn()
+            cancelSetupFocusReturn(preserveSaved = true)
             expanded.clear()
             selectedPeers.clear()
             reviewOnly = false
@@ -444,11 +451,20 @@ internal class NativeSyncScreen(
         }
 
         pendingWorkspace?.let { state ->
+            if ((bound && (identity.generation != state.getLong("generation") ||
+                    identity.host != null && identity.host != state.getString("host"))) ||
+                (!changing && identity.account != null && (identity.account != state.getString("account") ||
+                    identity.provider != null && identity.provider != state.getString("provider")))) {
+                state.remove("setup-focus")
+            }
             if (identity.account != null && !changing &&
                 (identity.provider != null || state.getString("provider") == null)) {
                 val savedIdentity = WorkspaceIdentity(state.getString("account"), state.getString("host"),
                     state.getLong("generation"), state.getString("provider"))
                 if (identity == savedIdentity) {
+                    state.getString("setup-focus")?.takeIf { draft.route == null }?.let {
+                        returnFocus = SetupFocusReturn(it, inputRevision, identity)
+                    }
                     expanded.addAll(state.getStringArrayList("expanded").orEmpty())
                     reviewOnly = state.getBoolean("review")
                     state.getBundle("peers")?.let { peers ->
@@ -485,9 +501,11 @@ internal class NativeSyncScreen(
             }
             feedbackScroll.visibility = if (feedback.childCount > 0) View.VISIBLE else View.GONE
             if (resumed && view.isAttachedToWindow) bindDialogs()
-            if (returnFocus != null) setupFocusInput.bind(view, embeddedActions)
             restoreSetupFocus()
         }
+        if (returnFocus != null || pendingWorkspace?.containsKey("setup-focus") == true ||
+            dialog?.folderRoute is SyncDialogRoute.Setup) setupFocusInput.bind(view, embeddedActions)
+        else setupFocusInput.clear()
         if (restoreScroll != null && hasScrollContent()) {
             scroll.addOnLayoutChangeListener(restoreScrollListener)
             scroll.requestLayout()
@@ -508,7 +526,9 @@ internal class NativeSyncScreen(
     fun modal(key: String, title: String, guarded: Boolean = false, dismissible: Boolean = true,
               folderRoute: SyncDialogRoute? = null, cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
         if (dialog?.key != key || dialog?.folderRoute != folderRoute) {
+            cancelSetupFocusReturn()
             retireDialog()
+            dialogInputRevision = inputRevision
             val offset = pendingFolderScroll?.takeIf { it.first == folderRoute }?.second
             dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel, folderRoute, offset)
             if (folderRoute != null) pendingFolderScroll = null
@@ -543,13 +563,19 @@ internal class NativeSyncScreen(
     }
 
     fun dismissFolderDraft() {
-        val setup = (draft.route as? SyncDialogRoute.Setup)?.item
-        val pending = setup?.let {
-            SetupFocusReturn("setup:${it.accountId}:${it.id}", inputRevision, workspaceIdentity())
-        }
+        val pending = setupFocusReturn()
         closeSyncFolderDraft(owner, ::cancelPicker, ::closeRoute)
         returnFocus = pending
         if (pending != null) setupFocusInput.bind(view, embeddedActions)
+    }
+
+    private fun setupFocusReturn(): SetupFocusReturn? {
+        val route = draft.route as? SyncDialogRoute.Setup ?: return null
+        val identity = workspaceIdentity()
+        if (changing || dialog?.folderRoute != route || dialogInputRevision != inputRevision ||
+            route.item.accountId != identity.account || route.generation != identity.generation ||
+            route.provider != identity.provider) return null
+        return SetupFocusReturn("setup:${route.item.accountId}:${route.item.id}", inputRevision, identity)
     }
 
     private fun recordSetupInput() {
@@ -557,8 +583,9 @@ internal class NativeSyncScreen(
         cancelSetupFocusReturn()
     }
 
-    private fun cancelSetupFocusReturn() {
+    private fun cancelSetupFocusReturn(preserveSaved: Boolean = false) {
         returnFocus = null
+        if (!preserveSaved) pendingWorkspace?.remove("setup-focus")
         setupFocusInput.clear()
     }
 
@@ -572,14 +599,14 @@ internal class NativeSyncScreen(
             cancelSetupFocusReturn()
             return
         }
-        if (!canChoose || !view.hasWindowFocus()) return
+        if (!canChoose || !snapshot.availableAccessCurrent || !view.hasWindowFocus()) return
         view.postOnAnimation {
             if (returnFocus !== pending) return@postOnAnimation
             if (!ownsSetupFocus(pending)) {
                 cancelSetupFocusReturn()
                 return@postOnAnimation
             }
-            if (!canChoose || !view.hasWindowFocus()) return@postOnAnimation
+            if (!canChoose || !snapshot.availableAccessCurrent || !view.hasWindowFocus()) return@postOnAnimation
             cancelSetupFocusReturn()
             val target = view.findViewWithTag<View>(pending.tag) ?: return@postOnAnimation
             if (target.isEnabled) {

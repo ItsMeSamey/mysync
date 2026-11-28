@@ -2,6 +2,8 @@ package com.smallthingz.centeralsync
 
 import android.content.Context
 import android.text.TextUtils
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -238,11 +240,26 @@ internal fun SyncRows.actions(key: String, first: SyncAction, second: SyncAction
     retain("pair:$key") { SyncActionPair(theme) }.bind(first, second, primarySecond)
 }
 
-internal class SyncActionPair(private val theme: SyncTheme, toolbar: Boolean = false) :
+internal class SyncActionPair(private val theme: SyncTheme, toolbar: Boolean = false, private val onInput: (() -> Unit)? = null) :
     FrameLayout(theme.context), AutoCloseable {
     private fun target(recipe: NativeButtonRecipe) = theme.buttonTarget(recipe.forDialogAction())
     private val first = target(theme.appearance.buttons.neutralText)
     private val second = target(theme.appearance.buttons.filled.copy(quietPaint = theme.appearance.buttons.tonal.enabledPaint))
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) onInput?.invoke()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) onInput?.invoke()
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) onInput?.invoke()
+        return super.dispatchKeyEvent(event)
+    }
+
     init {
         if (toolbar) {
             val gap = context.dp(smallthingz.ui.components.NativeScreenSpacing.CONTROL_GAP_DP)

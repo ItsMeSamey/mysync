@@ -1,6 +1,7 @@
 package com.smallthingz.centeralsync
 
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -30,6 +31,10 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.util.ReflectionHelpers
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeMaterialButtonView
 import java.util.concurrent.TimeUnit
@@ -95,7 +100,10 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     private val initial = SyncForegroundSnapshot(sets = listOf(set), accountId = TEST_SYNC_ACCOUNT,
         providerGeneration = "fixture-provider", sharingProjectionAvailable = true, reviewIds = emptySet())
 
-    private fun open(snapshot: SyncForegroundSnapshot, font: Float, externalToolbar: Boolean = false, saved: android.os.Bundle? = null) {
+    private fun open(
+        snapshot: SyncForegroundSnapshot, font: Float, externalToolbar: Boolean = false, saved: Bundle? = null,
+        accountId: String? = TEST_SYNC_ACCOUNT, generation: Long = 1, focusWindow: Boolean = true,
+    ) {
         RuntimeEnvironment.setFontScale(font)
         val app = RuntimeEnvironment.getApplication()
         AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
@@ -113,11 +121,12 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
             addView(screen.takeToolbarActions())
             addView(root, LinearLayout.LayoutParams(-1, 0, 1f))
         }) else activity.setContentView(root)
-        screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
-        host.start().postCreate(null).resume().visible().focusAttachedWindow()
+        screen.bind(true, accountId, generation, true)
+        host.start().postCreate(null).resume().visible()
+        if (focusWindow) host.focusAttachedWindow()
         screen.onResume()
         await("Embedded surface did not settle") {
-            root.isLaidOut && root.hasWindowFocus() && !screen.refreshing
+            root.windowToken != null && root.isLaidOut && root.hasWindowFocus() == focusWindow && !screen.refreshing
         }
     }
 
@@ -390,6 +399,170 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         await("Viewport did not lay out a second time") { laidOut }
         assertEquals(offset / 2, viewport.scrollY)
         assertEquals(offset / 2, screen.save().getInt("scroll"))
+    }
+
+    private val offeredFolder = AvailableSet("e".repeat(32), "Archive", TEST_SYNC_ACCOUNT, true)
+    private val setupLauncherTag get() = "setup:$TEST_SYNC_ACCOUNT:${offeredFolder.id}"
+    private val setupSnapshot get() = initial.copy(
+        sets = emptyList(), available = listOf(offeredFolder), availableAccessCurrent = true,
+    )
+
+    private fun saveAfterSetupCancel(): Bundle {
+        open(setupSnapshot, 1f)
+        val launcher = requireNotNull(button(root, "Set up folder Archive"))
+        assertTrue(launcher.requestFocusFromTouch())
+        assertFalse(root.isInTouchMode)
+        assertSame(launcher, root.findFocus())
+        assertTrue(launcher.performClick())
+        await("Setup dialog did not open") { ShadowDialog.getLatestDialog()?.isShowing == true }
+        val panel = requireNotNull(ShadowDialog.getLatestDialog())
+        val decor = requireNotNull(panel.window).decorView
+        await("Setup dialog did not attach") { decor.isAttachedToWindow && decor.windowToken != null }
+        host.windowFocusChanged(false)
+        val viewRoot = requireNotNull(ReflectionHelpers.callInstanceMethod<Any?>(decor, "getViewRootImpl"))
+        Shadow.extract<ShadowViewRootImpl>(viewRoot).callWindowFocusChanged(true)
+        await("Setup must own window focus before Cancel") {
+            decor.hasWindowFocus() && !root.hasWindowFocus() && text(decor, "Set up folder · Archive") != null
+        }
+        val cancel = requireNotNull(button(decor, "Cancel"))
+        show(cancel)
+        assertTrue(cancel.performClick())
+        await("Cancel must finish closing Setup before the page regains window focus") {
+            !panel.isShowing && !decor.isAttachedToWindow && screen.draft.route == null && !root.hasWindowFocus()
+        }
+        return screen.save().also { close() }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun restoredSetupFocusSurvivesUnresolvedBindAndResaveBeforeLauncherIsReady() {
+        val saved = saveAfterSetupCancel()
+        val waiting = setupSnapshot.copy(availableAccessCurrent = false)
+        val unresolved = waiting.copy(accountId = null, providerGeneration = null, available = emptyList())
+        open(unresolved, 1f, saved = saved, accountId = null, focusWindow = false)
+        assertTrue(root.isShown && screen.changing)
+        assertNull(root.findViewWithTag<View>(setupLauncherTag))
+        val unresolvedSave = screen.save()
+        close()
+        open(unresolved, 1f, saved = unresolvedSave, accountId = null, focusWindow = false)
+        assertTrue(screen.changing)
+        assertNull(root.findViewWithTag<View>(setupLauncherTag))
+
+        screen.bind(true, TEST_SYNC_ACCOUNT, 1, true)
+        backend.publish(waiting)
+        await("The matching workspace must render while its Setup launcher is still disabled") {
+            screen.controlsReady && !screen.refreshing && screen.snapshot.providerGeneration == waiting.providerGeneration &&
+                !root.hasWindowFocus() && root.findViewWithTag<View>(setupLauncherTag)?.isEnabled == false
+        }
+        val resaved = screen.save()
+        close()
+
+        open(setupSnapshot, 1f, saved = resaved, focusWindow = false)
+        val launcher = requireNotNull(button(root, "Set up folder Archive"))
+        assertSame(launcher, root.findViewWithTag<View>(setupLauncherTag))
+        val details = requireNotNull(button(root, "Folder details for Archive"))
+        assertTrue(details.requestFocusFromTouch())
+        assertSame(details, root.findFocus())
+        host.windowFocusChanged(true)
+        assertFalse(root.isInTouchMode)
+        await("The resaved return must focus the exact Setup launcher after readiness") {
+            root.hasWindowFocus() && root.findFocus() === launcher
+        }
+        assertFalse(ShadowDialog.getShownDialogs().any { it.isShowing })
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun restoredSetupFocusWaitsForLauncherAfterWindowFocus() {
+        val saved = saveAfterSetupCancel()
+        open(setupSnapshot.copy(availableAccessCurrent = false), 1f, saved = saved, focusWindow = false)
+        await("The saved workspace must render its disabled Setup launcher") {
+            screen.canChoose && root.findViewWithTag<View>(setupLauncherTag)?.let { it.isShown && !it.isEnabled } == true &&
+                button(root, "Folder details for Archive") != null
+        }
+        val launcher = requireNotNull(root.findViewWithTag<NativeMaterialButtonView>(setupLauncherTag))
+        val details = requireNotNull(button(root, "Folder details for Archive"))
+        assertTrue(screen.canChoose)
+        assertFalse(launcher.isEnabled)
+        assertTrue(details.requestFocusFromTouch())
+        host.windowFocusChanged(true)
+        assertFalse(root.isInTouchMode)
+        assertFocusAfterSetupReturnFrames(details)
+        assertFalse("Launcher readiness must still be withheld after the focus frames", launcher.isEnabled)
+
+        backend.publish(setupSnapshot)
+        await("The same launcher must become enabled without newer input") {
+            !screen.refreshing && launcher.isEnabled && button(root, "Set up folder Archive") === launcher
+        }
+        await("The saved return must survive window focus before launcher readiness") {
+            root.hasWindowFocus() && root.findFocus() === launcher
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun restoredSetupFocusIsDiscardedForDifferentWorkspaceGeneration() {
+        val saved = saveAfterSetupCancel()
+        open(setupSnapshot, 1f, saved = saved, generation = 2, focusWindow = false)
+        assertEquals(2L, screen.generation)
+        val launcher = requireNotNull(button(root, "Set up folder Archive"))
+        assertSame(launcher, root.findViewWithTag<View>(setupLauncherTag))
+        val details = requireNotNull(button(root, "Folder details for Archive"))
+        assertTrue(details.requestFocusFromTouch())
+        assertSame(details, root.findFocus())
+        host.windowFocusChanged(true)
+        assertFalse(root.isInTouchMode)
+        assertFocusAfterSetupReturnFrames(details)
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun reparentedToolbarKeyInputSupersedesRestoredSetupFocus() = restoredSetupFocusWithToolbar(keyInput = true)
+
+    @Test @Config(sdk = [28, 35])
+    fun reparentedToolbarFocusAloneDoesNotCancelRestoredSetupFocus() = restoredSetupFocusWithToolbar(keyInput = false)
+
+    private fun restoredSetupFocusWithToolbar(keyInput: Boolean) {
+        val saved = saveAfterSetupCancel()
+        open(setupSnapshot, 1f, externalToolbar = true, saved = saved, focusWindow = false)
+        val decor = host.get().window.decorView
+        val refresh = requireNotNull(button(decor, "Refresh and sync"))
+        assertNull(button(root, "Refresh and sync"))
+        val launcher = requireNotNull(button(root, "Set up folder Archive"))
+        assertTrue(refresh.requestFocusFromTouch())
+        assertSame(refresh, decor.findFocus())
+        val previousActions = backend.actions.toList()
+        host.windowFocusChanged(true)
+        assertFalse(decor.isInTouchMode)
+        assertSame("The toolbar must own focus when the real keyboard event is delivered", refresh, decor.findFocus())
+        if (!keyInput) {
+            assertFocusAfterSetupReturnFrames(launcher)
+            assertEquals(previousActions, backend.actions)
+            return
+        }
+        val time = SystemClock.uptimeMillis()
+        val down = KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0,
+            0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        val up = KeyEvent(time, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0,
+            0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_CANCELED, InputDevice.SOURCE_KEYBOARD)
+        assertTrue("The focused toolbar must consume the Enter key-down", host.get().dispatchKeyEvent(down))
+        assertTrue(host.get().dispatchKeyEvent(up))
+        assertFocusAfterSetupReturnFrames(refresh)
+        assertEquals("The canceled key-up must avoid triggering a refresh", previousActions, backend.actions)
+    }
+
+    private fun assertFocusAfterSetupReturnFrames(expected: View) {
+        val decor = host.get().window.decorView
+        var frames = 0
+        val witness = object : Runnable {
+            override fun run() {
+                if (++frames < 4) decor.postOnAnimation(this)
+            }
+        }
+        decor.postOnAnimation(witness)
+        try {
+            await("Window focus and deferred Setup return frames must settle") { decor.hasWindowFocus() && frames == 4 }
+            assertSame(expected, decor.findFocus())
+            assertFalse(ShadowDialog.getShownDialogs().any { it.isShowing })
+        } finally {
+            decor.removeCallbacks(witness)
+        }
     }
 
     @Test fun narrowCompletedPeers() = completedPeers(320, 1f, false)

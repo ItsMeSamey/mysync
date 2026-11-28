@@ -12,9 +12,11 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.EditText
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -43,6 +45,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.shadows.ShadowViewRootImpl
 import org.robolectric.util.ReflectionHelpers
 import smallthingz.ui.components.NativeChip
+import smallthingz.ui.components.NativeFloatingDialog
 import smallthingz.ui.components.NativeFloatingPanelSurface
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.unit.sp
@@ -2401,6 +2404,148 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
             !owner(host).state.value.busy && list.indexOfChild(folder) in 0 until list.indexOfChild(adjacent) &&
                 root.findFocus() === details
         }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun setupBackBeforeExitFrameRestoresFocusToRenamedLauncherAfterRecreation() =
+        assertSetupBackFocusAfterRecreation(newerInput = false)
+
+    @Test @Config(sdk = [28, 35])
+    fun newerFocusInputWinsAfterSetupBackBeforeExitFrameAndRecreation() =
+        assertSetupBackFocusAfterRecreation(newerInput = true)
+
+    private fun assertSetupBackFocusAfterRecreation(newerInput: Boolean) {
+        val folderId = "e".repeat(32)
+        val neighborId = "d".repeat(32)
+        val launcherTag = "setup:$TEST_SYNC_ACCOUNT:$folderId"
+        val originalLabel = "Set up folder Original folder"
+        val renamedLabel = "Set up folder Renamed folder"
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.availableResources = syncFixtureResources(app,
+                linkedMapOf(folderId to "Original folder", neighborId to "Adjacent folder"))
+        }
+        fun isBefore(root: View, firstId: String, secondId: String): Boolean {
+            val first = root.findViewWithTag<View>("card:offer:$TEST_SYNC_ACCOUNT:$firstId") ?: return false
+            val second = root.findViewWithTag<View>("card:offer:$TEST_SYNC_ACCOUNT:$secondId") ?: return false
+            val parent = first.parent as ViewGroup
+            return second.parent === parent && parent.indexOfChild(first) < parent.indexOfChild(second)
+        }
+
+        val originalActivity = host.get()
+        val originalDecor = originalActivity.window.decorView
+        await("Original Setup launcher and catalog order must be ready") {
+            originalDecor.hasWindowFocus() && button(originalDecor, originalLabel) != null &&
+                isBefore(originalDecor, folderId, neighborId)
+        }
+        val originalLauncher = requireNotNull(button(originalDecor, originalLabel))
+        assertEquals(launcherTag, originalLauncher.tag)
+        assertTrue(originalLauncher.requestFocusFromTouch())
+        assertFalse(originalDecor.isInTouchMode)
+        assertSame("The original folder launcher must own keyboard focus before opening", originalLauncher,
+            originalDecor.findFocus())
+        assertTrue(originalLauncher.performClick())
+        val panel = dialog() as NativeFloatingDialog
+        assertNotNull(text(panel.decor, "Set up folder · Original folder"))
+
+        provider.availableResources = syncFixtureResources(app,
+            linkedMapOf(neighborId to "Adjacent folder", folderId to "Renamed folder"))
+        assertTrue(owner(host).submit(SyncForegroundAction.RefreshAndSync))
+        await("The open Setup and its retained launcher must follow the rename and reorder") {
+            panel.isShowing && text(panel.decor, "Set up folder · Renamed folder") != null &&
+                button(originalDecor, renamedLabel) === originalLauncher && isBefore(originalDecor, neighborId, folderId)
+        }
+        panel.awaitSettledPanel()
+        assertFalse(panel.isDismissalRequested)
+        assertTrue(panel.decor.hasWindowFocus())
+        assertTrue(panel.onBackPressedDispatcher.hasEnabledCallbacks())
+
+        // Use the same unhandled configuration change and frame witness as the Add and Mode tests.
+        val previous = Configuration(originalActivity.resources.configuration)
+        val next = Configuration(previous).apply {
+            hardKeyboardHidden = if (hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_YES)
+                Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
+        }
+        val changes = previous.diff(next)
+        assertEquals(ActivityInfo.CONFIG_KEYBOARD_HIDDEN, changes)
+        val metrics = android.util.DisplayMetrics().apply { setTo(originalActivity.resources.displayMetrics) }
+        val choreographer = android.view.Choreographer.getInstance()
+        var observedFrames = 0
+        var framesAtRetirement: Int? = null
+        var uptimeAtRetirement: Long? = null
+        val frameWitness = android.view.Choreographer.FrameCallback { observedFrames++ }
+        val retirementWitness = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                framesAtRetirement = observedFrames
+                uptimeAtRetirement = android.os.SystemClock.uptimeMillis()
+            }
+        }
+        originalActivity.lifecycle.addObserver(retirementWitness)
+        choreographer.postFrameCallback(frameWitness)
+        val inputTime = android.os.SystemClock.uptimeMillis()
+        try {
+            val down = KeyEvent(inputTime, inputTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+            val up = KeyEvent(inputTime, inputTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+            assertTrue(panel.dispatchKeyEvent(down))
+            assertTrue(panel.dispatchKeyEvent(up))
+            assertTrue("The framework must track and accept Back", up.isTracking && !up.isCanceled)
+            assertTrue("Back must request dismissal before state is saved", panel.isDismissalRequested)
+            assertTrue("The accepted exit must still have its original window",
+                panel.isShowing && panel.decor.isAttachedToWindow && panel.decor.windowToken != null)
+            assertEquals(0, observedFrames)
+            host.configurationChange(next, metrics, changes).visible()
+        } finally {
+            choreographer.removeFrameCallback(frameWitness)
+            originalActivity.lifecycle.removeObserver(retirementWitness)
+        }
+        assertEquals("The old Activity must retire before the first exit frame", 0, framesAtRetirement)
+        assertEquals("No animation time may elapse before retirement", inputTime, uptimeAtRetirement)
+        assertNotSame(originalActivity, host.get())
+        assertEquals(next.hardKeyboardHidden, host.get().resources.configuration.hardKeyboardHidden)
+        assertFalse(panel.isShowing)
+        assertFalse(panel.decor.isAttachedToWindow)
+
+        val replacementDecor = host.get().window.decorView
+        // Deliver window focus after the replacement renders, so newer input can precede the deferred return.
+        await("Replacement must lay out the reordered catalog before receiving window focus") {
+            replacementDecor.isAttachedToWindow && replacementDecor.isLaidOut && !replacementDecor.isLayoutRequested &&
+                !replacementDecor.hasWindowFocus() && button(replacementDecor, renamedLabel) != null &&
+                isBefore(replacementDecor, neighborId, folderId)
+        }
+        assertFalse("Accepted Back must keep Setup closed on the replacement",
+            ShadowDialog.getShownDialogs().any { it.isShowing })
+        val replacementLauncher = requireNotNull(button(replacementDecor, renamedLabel))
+        assertNotSame(originalLauncher, replacementLauncher)
+        assertSame(replacementLauncher, replacementDecor.findViewWithTag<View>(launcherTag))
+        // Robolectric creates API 35's replacement ViewRoot in touch mode. Admit keyboard
+        // mode on the neutral page, without dispatching input or repairing launcher focus.
+        val page = replacementDecor.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        assertTrue(page.requestFocusFromTouch())
+        assertSame(page, replacementDecor.findFocus())
+        assertFalse(replacementDecor.isInTouchMode)
+        assertFalse(replacementDecor.hasWindowFocus())
+        host.windowFocusChanged(true)
+        assertFalse("The replacement must be in keyboard mode before the focus return", replacementDecor.isInTouchMode)
+        assertNotSame("The pending return must not already have run", replacementLauncher, replacementDecor.findFocus())
+
+        if (newerInput) {
+            val details = requireNotNull(button(replacementDecor, "Folder details for Adjacent folder"))
+            assertTrue("Newer focus input must be accepted before the deferred return runs",
+                details.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
+            assertSame(details, replacementDecor.findFocus())
+            var frames = 0
+            await("Replacement must regain window focus and process the deferred return") {
+                ++frames >= 4 && replacementDecor.hasWindowFocus()
+            }
+            assertSame("Newer focus must win over the saved Setup return", details, replacementDecor.findFocus())
+        } else {
+            await("Back must return keyboard focus to the renamed launcher for the original folder after recreation") {
+                replacementDecor.hasWindowFocus() && replacementDecor.findFocus() === replacementLauncher
+            }
+        }
+        assertFalse("The replacement must remain in keyboard mode", replacementDecor.isInTouchMode)
+        assertFalse("Setup must remain closed after the focus handoff", ShadowDialog.getShownDialogs().any { it.isShowing })
     }
 
     @Test @Config(sdk = [28, 35])

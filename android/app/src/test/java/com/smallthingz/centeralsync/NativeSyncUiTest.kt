@@ -3024,8 +3024,8 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         await("Missing warning for a verified foreign account") {
             text(root, warning) != null && text(root, "Another account") != null && !owner(host).state.value.busy
         }
-        assertNull(button(root, "Resume"))
-        assertNull(button(root, "Sync now"))
+        assertNull(button(root, "Resume sync for Saved account fixture"))
+        assertNull(button(root, "Sync now: Saved account fixture"))
     }
 
     @Test fun standaloneHeaderKeepsItsGutterAcrossWindowInsets() {
@@ -3108,13 +3108,13 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         click(change.decor, "Save mode")
         val repository = SyncRepository(app)
         await("Saved folder did not adopt Send only") {
-            repository.sets().single().mode == SyncMode.SendOnly && !change.isShowing && button(root, "Resume") != null
+            repository.sets().single().mode == SyncMode.SendOnly && !change.isShowing && button(root, "Resume sync for Local archive") != null
         }
-        val resume = requireNotNull(button(root, "Resume"))
+        val resume = requireNotNull(button(root, "Resume sync for Local archive"))
         assertTrue(resume.performClick())
-        await("Folder did not resume") { repository.sets().single().enabled && button(root, "Pause") === resume }
-        click(root, "Pause")
-        await("Folder did not pause") { !repository.sets().single().enabled && button(root, "Resume") === resume }
+        await("Folder did not resume") { repository.sets().single().enabled && button(root, "Pause sync for Local archive") === resume }
+        click(root, "Pause sync for Local archive")
+        await("Folder did not pause") { !repository.sets().single().enabled && button(root, "Resume sync for Local archive") === resume }
     }
 
     @Test fun admittedFolderSyncRetainsLongNameSharingAndHistoryAtNormalText() = heldFolder(1f)
@@ -3162,10 +3162,10 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         val location = requireNotNull(root.findViewWithTag<TextView>("text:location"))
         assertEquals(1, location.maxLines)
         click(root, "Hide details & sharing")
-        click(root, "Resume")
-        await("Folder did not become eligible to sync") { button(root, "Sync now") != null && repo.sets().single().enabled }
-        val sync = requireNotNull(button(root, "Sync now"))
-        val pause = requireNotNull(button(root, "Pause"))
+        click(root, "Resume sync for $name")
+        await("Folder did not become eligible to sync") { button(root, "Sync now: $name") != null && repo.sets().single().enabled }
+        val sync = requireNotNull(button(root, "Sync now: $name"))
+        val pause = requireNotNull(button(root, "Pause sync for $name"))
         val selected = repo.sets().single()
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -3209,9 +3209,9 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         }
         await("Owned operation did not settle after release") {
             !repo.busy.value && !owner(host).state.value.busy && text(root, "Syncing on this device") == null &&
-                owner(host).state.value.completionRevision == revision + 1 && button(root, "Pause") === pause
+                owner(host).state.value.completionRevision == revision + 1 && button(root, "Pause sync for $name") === pause
         }
-        click(root, "Pause")
+        click(root, "Pause sync for $name")
         await("Pause did not restore the original folder configuration") { repo.sets().single() == initial }
         assertEquals(recorded, prefs.getString(key, null))
         assertEquals(error, prefs.getString("last_error", null))

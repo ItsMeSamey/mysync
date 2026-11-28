@@ -135,6 +135,7 @@ private fun NativeSyncScreen.bindOffer(rows: SyncRows, item: AvailableSet) {
 
 private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
     val screen = this
+    val displayName = set.name.ifBlank { "Unnamed folder" }
     val account = snapshot.accountId.takeUnless { changing }
     val belongs = set.accountId != null && !account.isNullOrBlank() && account == set.accountId
     val unknown = set.accountId != null && account.isNullOrBlank()
@@ -150,7 +151,7 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
     val location = runCatching { "Folder: ${folderRootLabel(set.treeUri)}" }.getOrDefault("Folder location unavailable")
     val key = "attached:${set.id}:${set.accountId}:${set.treeUri}"
     with(rows) {
-        label("name", set.name.ifBlank { "Unnamed folder" }, title = true)
+        label("name", displayName, title = true)
         label("location", location, maxLines = if (activity == null) 1 else 2)
         if (activity == null) {
             label("enabled", if (set.enabled) "Automatic sync enabled" else "Paused on this device")
@@ -176,9 +177,11 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
                 label("other", "Another account")
                 label("switch", "Switch to this folder's account and retry discovery before syncing.")
             }
-            actions("sync", SyncAction("Sync now", !busy && set.enabled && belongs) {
+            actions("sync", SyncAction("Sync now", !busy && set.enabled && belongs,
+                description = "Sync now: $displayName") {
                 owner.submit(SyncForegroundAction.SyncOne(set.id))
-            }, SyncAction(if (set.enabled) "Pause" else "Resume", !busy && belongs) {
+            }, SyncAction(if (set.enabled) "Pause" else "Resume", !busy && belongs,
+                description = "${if (set.enabled) "Pause" else "Resume"} sync for $displayName") {
                 owner.submit(SyncForegroundAction.SetEnabled(set, !set.enabled))
             })
         }

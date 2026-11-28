@@ -8,6 +8,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -508,6 +509,72 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         }
     }
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-notnight-mdpi")
+    fun folderActionAccessibilityNamesRetainTargetsAndFocus() {
+        val research = set.copy(name = "Research")
+        val unnamed = set.copy(id = "2".repeat(32), name = "", treeUri = "content://test.documents/tree/other")
+        open(initial.copy(sets = listOf(research, unnamed)), 1f)
+        fun action(folder: SyncSet, label: String): NativeMaterialButtonView =
+            requireNotNull(root.findViewWithTag<View>("card:attached:${folder.accountId}:${folder.id}"))
+                .descendants().filterIsInstance<NativeMaterialButtonView>().single { it.label.getText() == label }
+        fun assertNode(control: NativeMaterialButtonView, description: String, enabled: Boolean = true) {
+            target(control)
+            val node = requireNotNull(control.createAccessibilityNodeInfo())
+            assertTrue(node.isVisibleToUser)
+            assertEquals("android.widget.Button", node.className.toString())
+            assertEquals(description, node.contentDescription.toString())
+            assertEquals(enabled, node.isEnabled)
+            assertEquals(enabled, node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+        }
+        fun captured() = backend.actions.filter {
+            it is SyncForegroundAction.SyncOne || it is SyncForegroundAction.SetEnabled
+        }
+        fun activate(control: NativeMaterialButtonView, expected: SyncForegroundAction) {
+            target(control)
+            assertTrue(control.requestFocusFromTouch())
+            assertTrue(control.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            await("Accessibility activation did not retain focus and finish its captured action") {
+                captured().lastOrNull() == expected && !screen.refreshing && control.hasFocus()
+            }
+        }
+        val researchSync = action(research, "Sync now")
+        val researchPause = action(research, "Pause")
+        val unnamedSync = action(unnamed, "Sync now")
+        val unnamedPause = action(unnamed, "Pause")
+        assertNode(researchSync, "Sync now: Research")
+        assertNode(researchPause, "Pause sync for Research")
+        assertNode(unnamedSync, "Sync now: Unnamed folder")
+        assertNode(unnamedPause, "Pause sync for Unnamed folder")
+        assertTrue(captured().isEmpty())
+
+        activate(unnamedSync, SyncForegroundAction.SyncOne(unnamed.id))
+        assertSame(unnamedSync, action(unnamed, "Sync now"))
+        assertEquals(listOf(SyncForegroundAction.SyncOne(unnamed.id)), captured())
+
+        activate(researchPause, SyncForegroundAction.SetEnabled(research, false))
+        await("Pause did not become Resume on its retained button") { researchPause.label.getText() == "Resume" }
+        assertSame(researchPause, action(research, "Resume"))
+        assertNode(researchPause, "Resume sync for Research")
+        assertTrue(researchPause.hasFocus())
+        assertNode(researchSync, "Sync now: Research", enabled = false)
+        assertFalse(researchSync.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(listOf(SyncForegroundAction.SyncOne(unnamed.id),
+            SyncForegroundAction.SetEnabled(research, false)), captured())
+
+        activate(researchPause, SyncForegroundAction.SetEnabled(research.copy(enabled = false), true))
+        await("Resume did not become Pause on its retained button") { researchPause.label.getText() == "Pause" }
+        assertSame(researchPause, action(research, "Pause"))
+        assertSame(researchSync, action(research, "Sync now"))
+        assertNode(researchPause, "Pause sync for Research")
+        assertTrue(researchPause.hasFocus())
+        assertNode(researchSync, "Sync now: Research")
+        assertSame(unnamedPause, action(unnamed, "Pause"))
+        assertNode(unnamedPause, "Pause sync for Unnamed folder")
+        assertEquals(listOf(SyncForegroundAction.SyncOne(unnamed.id),
+            SyncForegroundAction.SetEnabled(research, false),
+            SyncForegroundAction.SetEnabled(research.copy(enabled = false), true)), captured())
+    }
+
     @Test fun localResultAtNormalText() = savedResult(1f)
     @Test fun localResultAtLargeText() = savedResult(2f)
     @Test @Config(qualifiers = "w320dp-h480dp-night-mdpi") fun darkLocalResultAtNormalText() = savedResult(1f)
@@ -522,8 +589,8 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         val stamp = requireNotNull(syncLocalResultText(set, noChanges, root.resources.configuration.locales[0]).recordedTime)
         val timestamp = "Last local sync: $stamp"
         val result = label("No changes in the last sync.")
-        val sync = requireNotNull(button(root, "Sync now"))
-        val pause = requireNotNull(button(root, "Pause"))
+        val sync = requireNotNull(button(root, "Sync now: ${set.name}"))
+        val pause = requireNotNull(button(root, "Pause sync for ${set.name}"))
         val time = label(timestamp)
         fullyLaidOut(time)
         fun position(view: View): Int = IntArray(2).also(view::getLocationOnScreen)[1]
@@ -554,10 +621,10 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         await("Tab did not move from Sync now to Pause") { pause.hasFocus() }
         target(pause)
         enter()
-        await("Resume lost the focused Pause control") { button(root, "Resume") === pause && pause.hasFocus() }
-        assertNull(button(root, "Sync now"))
+        await("Resume lost the focused Pause control") { button(root, "Resume sync for ${set.name}") === pause && pause.hasFocus() }
+        assertNull(button(root, "Sync now: ${set.name}"))
         enter()
-        await("Pause did not retain focus after resuming") { button(root, "Pause") === pause && pause.hasFocus() }
+        await("Pause did not retain focus after resuming") { button(root, "Pause sync for ${set.name}") === pause && pause.hasFocus() }
         assertEquals(listOf(SyncForegroundAction.SyncOne(set.id), SyncForegroundAction.SetEnabled(set, false),
             SyncForegroundAction.SetEnabled(set.copy(enabled = false), true)), backend.actions.filter {
             it is SyncForegroundAction.SyncOne || it is SyncForegroundAction.SetEnabled
@@ -578,8 +645,8 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         backend.publish(snapshot(counted).copy(accountId = TEST_OTHER_ACCOUNT))
         screen.bind(true, TEST_OTHER_ACCOUNT, 2, true)
         show(label("Another account"))
-        assertNull(button(root, "Sync now"))
-        assertNull(button(root, "Pause"))
+        assertNull(button(root, "Sync now: ${set.name}"))
+        assertNull(button(root, "Pause sync for ${set.name}"))
         assertNull(text(root, timestamp))
     }
 

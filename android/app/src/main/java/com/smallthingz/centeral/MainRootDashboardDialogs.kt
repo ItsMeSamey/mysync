@@ -126,8 +126,10 @@ internal class MainRootDashboardDialogs(
             putString("account", identity.publicId)
             putLong("generation", accountGeneration)
             putLong("session", sessionGeneration)
-            if (kind == Kind.CONNECT) putString("connectionDraft", connectDraft)
             // Cancel retires restoration immediately; the live window may still finish its exit.
+            if (kind == Kind.CONNECT &&
+                sheet?.let { it.type == Kind.CONNECT && it.handle.isDismissalPending } != true
+            ) putString("connectionDraft", connectDraft)
             renameEditor?.takeUnless {
                 sheet?.let { it.type == Kind.RENAME && it.handle.isDismissalPending } == true
             }?.let {

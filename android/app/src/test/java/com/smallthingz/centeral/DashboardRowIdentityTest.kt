@@ -1752,6 +1752,116 @@ class DashboardRowIdentityTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun openConnectDraftSurvivesActivityRecreation() = inspectConnectDraftRecreation(cancelBeforeRecreation = false)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun connectDraftRestorationRespectsAcceptedCancelBeforeRecreation() =
+        inspectConnectDraftRecreation(cancelBeforeRecreation = true)
+
+    private fun inspectConnectDraftRecreation(cancelBeforeRecreation: Boolean) {
+        check(!mainSyncNaturalFrames)
+        mainSyncNaturalFrames = true
+        try {
+            withDashboard(snapshot()) { controller, _ ->
+                val title = "Connect to an account"
+                fun opener() = button(activityNodes(controller), "Connect another account")
+                fun panel() = removeDialog(title)
+                fun editor() = panel()?.second?.filterIsInstance<EditText>()?.singleOrNull()
+                fun admitted(target: View?, root: View): Boolean {
+                    target ?: return false
+                    val visible = android.graphics.Rect()
+                    return target.rootView === root && root.isAttachedToWindow && root.hasWindowFocus() &&
+                        root.isLaidOut && !root.isLayoutRequested && ancestors(target).none { it.isLayoutRequested } &&
+                        target.isShown && target.isEnabled && target.isClickable && target.isLaidOut &&
+                        !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
+                        target.getGlobalVisibleRect(visible) && visible.width() == target.width &&
+                        visible.height() == target.height &&
+                        ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
+                }
+                openMeasuredPrimary(controller, "People")
+                awaitFrame(controller, "People destination from measured primary navigation") {
+                    ShadowDialog.getShownDialogs().none { it.isShowing } && opener() != null
+                }
+                val oldActivity = controller.get()
+                val oldDecor = oldActivity.window.decorView
+                awaitFrame(controller, "visible Connect another account action") { admitted(opener(), oldDecor) }
+                click(requireNotNull(opener()))
+                awaitFrame(controller, "original local Connect form") {
+                    panel()?.first?.window?.decorView?.isAttachedToWindow == true && editor() != null
+                }
+                val originalDialog = requireNotNull(panel()).first
+                val originalSheet = originalDialog as smallthingz.ui.components.NativeActionSheet
+                val originalDialogDecor = requireNotNull(originalDialog.window).decorView
+                val originalEditor = requireNotNull(editor())
+                controller.windowFocusChanged(false)
+                val root = requireNotNull(originalDialogDecor.parent)
+                check(root.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+                focus(controller, originalEditor)
+                val localDraft = "Local draft before recreation"
+                val input = requireNotNull(originalEditor.onCreateInputConnection(EditorInfo()))
+                assertTrue(input.commitText(localDraft, 1))
+                awaitFrame(controller, "local Connect draft is retained") {
+                    editor() === originalEditor && originalEditor.text.toString() == localDraft
+                }
+                repeat(16) { awaitFrame(controller, "original Connect animation frames") { true } }
+                awaitFrame(controller, "Connect Cancel is admitted after animation and reflow") {
+                    panel()?.first === originalDialog && originalEditor.text.toString() == localDraft &&
+                        originalSheet.acceptsContentActions &&
+                        admitted(button(requireNotNull(panel()).second, "Cancel"), originalDialogDecor)
+                }
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                if (cancelBeforeRecreation) {
+                    click(requireNotNull(button(requireNotNull(panel()).second, "Cancel")))
+                    // No frame/looper advance before real save/destroy/create below.
+                    assertTrue(originalDialog.isShowing && originalDialogDecor.isAttachedToWindow)
+                    assertFalse("Accepted Cancel enters the sheet's public input-blocked exit",
+                        originalSheet.acceptsContentActions)
+                } else {
+                    assertTrue(originalSheet.acceptsContentActions)
+                }
+                recreateDashboard(controller, expectedSheet = if (cancelBeforeRecreation) null else title)
+                awaitFrame(controller, "replacement Main has rebound the People page") {
+                    controller.get().lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                        opener()?.isAttachedToWindow == true && controller.get().window.decorView.isLaidOut
+                }
+                repeat(16) { awaitFrame(controller, "settled replacement local Connect route") { true } }
+                assertNotSame(oldActivity, controller.get())
+                assertEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, oldActivity.lifecycle.currentState)
+                assertFalse(oldDecor.isAttachedToWindow)
+                assertFalse(originalDialog.isShowing)
+                assertFalse(originalDialogDecor.isAttachedToWindow)
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                if (cancelBeforeRecreation) {
+                    // Observe absence directly; never wait for or dismiss an incorrectly restored form.
+                    assertNull("Accepted Cancel must not restore the discarded Connect draft", panel())
+                    val replacementDecor = controller.get().window.decorView
+                    awaitFrame(controller, "fresh Connect another account action") {
+                        admitted(opener(), replacementDecor)
+                    }
+                    click(requireNotNull(opener()))
+                    awaitFrame(controller, "fresh Connect form attaches") {
+                        panel()?.first?.window?.decorView?.isAttachedToWindow == true && editor() != null
+                    }
+                    assertEquals("A fresh Connect form starts empty", "", requireNotNull(editor()).text.toString())
+                } else {
+                    val restored = requireNotNull(panel())
+                    assertNotSame(originalDialog, restored.first)
+                    assertNotSame(originalEditor, requireNotNull(editor()))
+                    assertEquals("An open Connect draft must survive recreation", localDraft,
+                        requireNotNull(editor()).text.toString())
+                }
+                // No Send request activation: this fixture observes only local form lifetime.
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+            }
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h480dp-mdpi")
     fun renameEditorRestoresSelectionFocusAndBodyScrollInReplacementActivity() {
         val id = publicId("a")

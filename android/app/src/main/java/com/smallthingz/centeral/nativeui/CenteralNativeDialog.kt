@@ -100,6 +100,14 @@ internal class CenteralNativeDialog(
         sheet.refreshDismissalAdmission()
     }
 
+    /** Observe keys before dispatch reaches a focused child (or the neutral sheet root). */
+    fun onKeyInput(onInput: () -> Unit) {
+        sheet.setOnKeyListener { _, _, event ->
+            if (acceptsInput() && event.action == KeyEvent.ACTION_DOWN) onInput()
+            false
+        }
+    }
+
     internal fun bindTheme(theme: ReverbTheme) {
         if (!closed) sheet.bindReverbTheme(theme)
     }
@@ -128,6 +136,7 @@ internal class CenteralNativeDialog(
         if (closed) return
         closed = true
         onDismiss = {}
+        sheet.setOnKeyListener(null)
         var failure = closePreservingPrimaryFailure(null) { ui.removeDialog(this) }
         failure = closePreservingPrimaryFailure(failure, sheet::dismiss)
         for (binding in inputBindings) failure = closePreservingPrimaryFailure(failure, binding::close)

@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Bundle
 import android.view.KeyEvent
 import android.view.Gravity
 import android.view.View
@@ -28,6 +29,7 @@ import smallthingz.ui.reverb.ReverbSettingsTopBar
 import smallthingz.ui.reverb.ReverbTitledTopBarLayout
 import smallthingz.ui.reverb.ReverbToolbarActionView
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.scroll.NativeVerticalViewport
 import kotlin.math.roundToInt
 
 internal enum class MobileTab(
@@ -118,6 +120,13 @@ internal class WorkspaceChrome(
     private val chooser = ui.button("Choose section") { openChooser() }
     private val choices = mutableMapOf<MobileTab, NativeMaterialButtonView>()
     private var modal: CenteralNativeDialog? = null
+    private var chooserCancel: NativeMaterialButtonView? = null
+    private var pendingChooser: Bundle? = null
+    private var chooserPlacement: Bundle? = null
+    private var chooserInitialScroll: Pair<NativeVerticalViewport, Int>? = null
+    private var releaseChooserPlacement: (() -> Unit)? = null
+    private var chooserScrollRestore: MainRootDialogScrollRestore? = null
+    private val restoreChooser = Runnable { restoreChooserIfReady() }
     private var destination = MobileTab.Overview
     private var layoutMode: MainRootNavigationLayout? = null
     private data class NavigationFocusHandoff(val destination: MobileTab, val target: View, val fallback: View?)
@@ -191,6 +200,7 @@ internal class WorkspaceChrome(
 
     fun bind(tab: MobileTab, accountId: String, working: String?) {
         val next = tab.visibleDestination()
+        if (pendingChooser?.getString("selected")?.let { it != next.name } == true) cancelChooserRestore()
         if (navigationFocusRestore?.let { it.selected != next } == true) cancelNavigationFocusRestore()
         val changed = destination != next
         if (changed && destination == MobileTab.Account) {
@@ -334,6 +344,56 @@ internal class WorkspaceChrome(
         for (view in settingsBackViews) view.translationX = offset
     }
 
+    /** Preserve an unfinished chooser separately from the route it has not changed yet. */
+    fun saveChooser(): Bundle? {
+        pendingChooser?.let { return Bundle(it) }
+        val current = modal?.takeUnless { it.isDismissalPending } ?: return null
+        if (chooserWasScrolled()) cancelChooserPlacement()
+        return chooserPlacement?.let(::Bundle) ?: Bundle().apply {
+            putString("selected", destination.name)
+            if (!current.body.isInTouchMode) {
+                putString("focus", choices.entries.firstOrNull { it.value.isFocused }?.key?.name
+                    ?: "cancel".takeIf { chooserCancel?.isFocused == true })
+            }
+            (chooserScrollRestore?.pendingPosition ?: current.body.mainRootDialogScrollPosition())
+                ?.let { putInt("scroll", it) }
+        }
+    }
+
+    fun restoreChooser(state: Bundle?) {
+        pendingChooser = state?.let(::Bundle)
+        requestLayout()
+    }
+
+    fun cancelChooserRestore() {
+        pendingChooser = null
+        removeCallbacks(restoreChooser)
+        cancelChooserPlacement()
+    }
+
+    private fun cancelChooserPlacement() {
+        chooserPlacement = null
+        chooserInitialScroll = null
+        releaseChooserPlacement?.invoke()
+        chooserScrollRestore?.close()
+        chooserScrollRestore = null
+    }
+
+    private fun chooserWasScrolled() = chooserInitialScroll?.let { (viewport, position) ->
+        viewport.state.value != position
+    } == true
+
+    private fun restoreChooserIfReady() {
+        val state = pendingChooser ?: return
+        if (!isAttachedToWindow || !isShown || !hasWindowFocus() || !isLaidOut || isLayoutRequested) return
+        if (closed || state.getString("selected") != destination.name) {
+            cancelChooserRestore()
+            return
+        }
+        pendingChooser = null
+        if (layoutMode == MainRootNavigationLayout.Chooser) openChooser(state)
+    }
+
     /** Save only an actual keyboard navigation owner, separately from the selected route. */
     fun keyboardNavigationDestination(): MobileTab? {
         if (closed || !isShown || isInTouchMode) return null
@@ -401,7 +461,10 @@ internal class WorkspaceChrome(
             cancelNavigationFocusRestore()
             navigationFocusHandoff = null
             endSettingsBackPreview(animate = false)
-        } else restoreNavigationFocusIfReady()
+        } else {
+            restoreNavigationFocusIfReady()
+            post(restoreChooser)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -443,8 +506,10 @@ internal class WorkspaceChrome(
             chooser.visibility = if (next == MainRootNavigationLayout.Chooser) VISIBLE else GONE
             barButtons.values.forEach { it.visibility = if (next == MainRootNavigationLayout.Bar) VISIBLE else GONE }
             if (wasChooser) {
+                cancelChooserRestore()
                 modal?.close()
                 modal = null
+                chooserCancel = null
                 choices.clear()
             }
             revealed = null
@@ -510,6 +575,7 @@ internal class WorkspaceChrome(
             }
         }
         restoreNavigationFocusIfReady(childrenLaidOut = true)
+        if (pendingChooser != null) post(restoreChooser)
         val handoff = navigationFocusHandoff ?: return
         navigationFocusHandoff = null
         if (closed || !isAttachedToWindow || !hasWindowFocus() ||
@@ -520,13 +586,20 @@ internal class WorkspaceChrome(
         }
     }
 
-    private fun tabButton(tab: MobileTab, onClick: () -> Unit): NativeMaterialButtonView =
+    private fun tabButton(tab: MobileTab, onInput: (() -> Unit)? = null, onClick: () -> Unit): NativeMaterialButtonView =
         ui.button(tab.label, tier = CenteralButtonTier.TEXT, onClick = onClick).apply {
             ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat(mergedRowAccessibility) {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.roleDescription = host.context.getString(smallthingz.ui.R.string.tab)
                     info.isSelected = host.isSelected
+                }
+
+                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                    val handled = super.performAccessibilityAction(host, action, args)
+                    if (handled && (action == AccessibilityNodeInfoCompat.ACTION_FOCUS ||
+                            action == AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS)) onInput?.invoke()
+                    return handled
                 }
             })
             bindTabPaint(this)
@@ -540,11 +613,14 @@ internal class WorkspaceChrome(
         button.background = StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_selected), selected) }
     }
 
-    private fun openChooser() {
+    private fun openChooser(saved: Bundle? = null) {
         if (closed || modal != null || layoutMode != MainRootNavigationLayout.Chooser || !isAttachedToWindow) return
+        cancelChooserRestore()
         val restoreFocus = chooser.isFocused || !chooser.isInTouchMode
         modal = ui.dialog("Choose section", onDismiss = {
+            cancelChooserRestore()
             modal = null
+            chooserCancel = null
             choices.clear()
             chooser.post { if (!closed && modal == null && restoreFocus && chooser.isShown) chooser.requestFocus() }
         }, anchor = chooser) {
@@ -556,8 +632,9 @@ internal class WorkspaceChrome(
             }
             var chosen = false
             for (tab in primary) {
-                val button = tabButton(tab) {
+                val button = tabButton(tab, ::cancelChooserPlacement) {
                     if (!chosen) {
+                        cancelChooserPlacement()
                         chosen = true
                         requestDismiss()
                         onSelect(tab)
@@ -568,9 +645,59 @@ internal class WorkspaceChrome(
                 button.setOnKeyListener(escape)
                 body.addView(button, LayoutParams(-1, maxOf(dp(48), button.intrinsicHeight(button.preferredWidth(false)))))
             }
-            val cancel = ui.button("Cancel") { requestDismiss() }
+            val cancel = ui.button("Cancel") {
+                cancelChooserPlacement()
+                requestDismiss()
+            }
+            chooserCancel = cancel
+            ViewCompat.setAccessibilityDelegate(cancel, object : AccessibilityDelegateCompat(cancel.mergedRowAccessibility) {
+                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                    val handled = super.performAccessibilityAction(host, action, args)
+                    if (handled && (action == AccessibilityNodeInfoCompat.ACTION_FOCUS ||
+                            action == AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS)) cancelChooserPlacement()
+                    return handled
+                }
+            })
             cancel.setOnKeyListener(escape)
             actions.addView(cancel, LayoutParams(-1, maxOf(dp(48), cancel.intrinsicHeight(cancel.preferredWidth(false)))))
+            onKeyInput(::cancelChooserPlacement)
+        }
+        saved?.let { state ->
+            chooserPlacement = state
+            val current = checkNotNull(modal)
+            val body = current.body
+            val observer = body.viewTreeObserver
+            val viewport = generateSequence(body.parent as? View) { it.parent as? View }
+                .filterIsInstance<NativeVerticalViewport>().firstOrNull()
+            chooserInitialScroll = viewport?.let { it to it.state.value }
+            val onFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (focused) body.invalidate() }
+            val listener = ViewTreeObserver.OnPreDrawListener {
+                if (!body.hasWindowFocus() || !body.isLaidOut) return@OnPreDrawListener true
+                releaseChooserPlacement?.invoke()
+                if (modal !== current || chooserPlacement !== state || current.isDismissalPending) return@OnPreDrawListener true
+                // A gesture made in the replacement window takes precedence over saved placement.
+                val scrolled = chooserWasScrolled()
+                cancelChooserPlacement()
+                if (scrolled) return@OnPreDrawListener true
+                val target = if (state.getString("focus") == "cancel") chooserCancel
+                    else choices.entries.firstOrNull { it.key.name == state.getString("focus") }?.value
+                if (target?.requestFocus() == true) {
+                    target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)
+                }
+                if (state.containsKey("scroll")) chooserScrollRestore = body.restoreMainRootDialogScroll(state.getInt("scroll"))
+                true
+            }
+            releaseChooserPlacement = {
+                val tree = if (observer.isAlive) observer else body.viewTreeObserver
+                if (tree.isAlive) {
+                    tree.removeOnWindowFocusChangeListener(onFocus)
+                    tree.removeOnPreDrawListener(listener)
+                }
+                releaseChooserPlacement = null
+            }
+            observer.addOnPreDrawListener(listener)
+            observer.addOnWindowFocusChangeListener(onFocus)
+            body.invalidate()
         }
     }
 
@@ -588,6 +715,7 @@ internal class WorkspaceChrome(
     override fun close() {
         if (closed) return
         closed = true
+        cancelChooserRestore()
         cancelNavigationFocusRestore()
         navigationFocusHandoff = null
         endSettingsBackPreview(animate = false)
@@ -595,6 +723,7 @@ internal class WorkspaceChrome(
         bindSettingsBar()
         modal?.close()
         modal = null
+        chooserCancel = null
         choices.clear()
         paletteObserver.close()
     }

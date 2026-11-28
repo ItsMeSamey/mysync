@@ -24,6 +24,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
@@ -33,6 +34,7 @@ import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.core.view.doOnPreDraw
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.transfer.SharedFileActivity
 import smallthingz.ui.common.NativeSurfaceInputAdmission
@@ -397,6 +399,167 @@ class DashboardRowIdentityTest {
         }
     }
 
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun compactSectionChooserRestoresPendingKeyboardChoiceAcrossActivityRecreation() {
+        withFocusedCompactSectionChoice { controller, original ->
+            val originalDecor = requireNotNull(original.window).decorView
+            val originalApps = originalDecor.findFocus()
+            // The helper delivers window focus only. No replacement row receives test input until Enter.
+            recreateDashboard(controller, expectedSheet = "Choose section")
+            assertFalse(original.isShowing)
+            assertFalse(originalDecor.isAttachedToWindow)
+            val (restored, choices) = requireNotNull(removeDialog("Choose section"))
+            assertSame(restored, ShadowDialog.getShownDialogs().single { it.isShowing })
+            val decor = requireNotNull(restored.window).decorView
+            val apps = requireNotNull(button(choices, "Apps"))
+            assertNotSame(originalApps, apps)
+            awaitFrame(controller, "replacement chooser buttons accept keyboard input") {
+                decor.hasWindowFocus() && apps.isLaidOut && apps.isShown && apps.isEnabled &&
+                    ancestors(apps).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(apps) }
+            }
+            repeat(32) { awaitFrame(controller, "settled replacement chooser") { true } }
+            assertSame(requireNotNull(button(choices, "People")), choices.filter { it.isTab && it.isSelected }.single())
+            assertTrue(activityNodes(controller).any { hasText(it, "Connect another account") })
+            assertFalse(apps.isInTouchMode)
+            assertSame("Apps must regain keyboard focus before the first key", apps, decor.findFocus())
+
+            assertTrue(restored.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+            assertTrue(restored.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+            awaitFrame(controller, "Enter opens Apps and closes the chooser") {
+                val all = activityNodes(controller)
+                ShadowDialog.getShownDialogs().none { it.isShowing } &&
+                    button(all, "Apps · Choose section")?.nativeStateDescription == "Current section: Apps" &&
+                    all.any { hasText(it, "Saved integrations") }
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun acceptedCompactSectionChooserCancelStaysDismissedAcrossActivityRecreation() {
+        withFocusedCompactSectionChoice { controller, original ->
+            val decor = requireNotNull(original.window).decorView
+            val sheet = original as smallthingz.ui.components.NativeActionSheet
+            val cancel = requireNotNull(button(nodes(decor), "Cancel"))
+            assertTrue(sheet.acceptsContentActions)
+            click(cancel)
+            // Save while the accepted animated dismissal still owns the window.
+            assertTrue(original.isShowing && decor.isAttachedToWindow)
+            assertFalse(sheet.acceptsContentActions)
+            recreateDashboard(controller)
+            awaitFrame(controller, "replacement Main displays the People page") {
+                activityNodes(controller).any { hasText(it, "Connect another account") }
+            }
+            repeat(32) { awaitFrame(controller, "settled replacement after Cancel") { true } }
+            assertFalse(original.isShowing)
+            assertFalse(decor.isAttachedToWindow)
+            assertTrue("An accepted Cancel must retire the chooser before state is saved",
+                ShadowDialog.getShownDialogs().none { it.isShowing })
+            val opener = requireNotNull(button(activityNodes(controller), "People · Choose section"))
+            assertEquals("Current section: People", opener.nativeStateDescription)
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun newerAccessibilityFocusWinsOverRestoredCompactSectionChooserFocus() {
+        withFocusedCompactSectionChoice { controller, original ->
+            lateinit var focusedFiles: View
+            var sawFocusedFrame = false
+            recreateDashboard(controller, expectedSheet = "Choose section") { restored, focusSheetWindow ->
+                val decor = requireNotNull(restored.window).decorView
+                val choices = nodes(decor)
+                val files = requireNotNull(button(choices, "Files"))
+                val apps = requireNotNull(button(choices, "Apps"))
+                assertFalse("Keep the sheet unfocused while its choices become accessible", decor.hasWindowFocus())
+                awaitFrame(controller, "Files exposes keyboard focus before the sheet gains window focus") {
+                    !decor.hasWindowFocus() && files.isLaidOut && !files.isLayoutRequested &&
+                        files.createAccessibilityNodeInfo()?.let { info ->
+                            info.isVisibleToUser && info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS }
+                        } == true
+                }
+
+                fun recordFirstFocusedFrame() {
+                    decor.doOnPreDraw {
+                        if (decor.hasWindowFocus()) sawFocusedFrame = true else recordFirstFocusedFrame()
+                    }
+                }
+                recordFirstFocusedFrame()
+                val observer = decor.viewTreeObserver
+                val onFocus = object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+                    override fun onWindowFocusChanged(hasFocus: Boolean) {
+                        if (!hasFocus) return
+                        observer.removeOnWindowFocusChangeListener(this)
+                        assertTrue(decor.hasWindowFocus())
+                        assertFalse("The accessibility action must precede the first focused traversal", sawFocusedFrame)
+                        assertNotSame("The saved Apps focus must still be pending", apps, decor.findFocus())
+                        assertTrue("Files must accept the public keyboard focus action",
+                            files.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
+                        assertSame(files, decor.findFocus())
+                        focusedFiles = files
+                        decor.invalidate()
+                    }
+                }
+                observer.addOnWindowFocusChangeListener(onFocus)
+                focusSheetWindow()
+            }
+
+            awaitFrame(controller, "the replacement chooser draws after Files receives focus") { sawFocusedFrame }
+            val (restored, choices) = requireNotNull(removeDialog("Choose section"))
+            assertFalse(original.isShowing)
+            assertSame(restored, ShadowDialog.getShownDialogs().single { it.isShowing })
+            assertSame("Saved Apps focus must yield to the accepted action on Files", focusedFiles,
+                requireNotNull(restored.window).decorView.findFocus())
+            assertSame(requireNotNull(button(choices, "People")), choices.filter { it.isTab && it.isSelected }.single())
+            assertTrue(activityNodes(controller).any { hasText(it, "Connect another account") })
+        }
+    }
+
+    private fun withFocusedCompactSectionChoice(block: (ActivityController<MainActivity>, Dialog) -> Unit) {
+        check(!mainSyncNaturalFrames)
+        val previousScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        mainSyncNaturalFrames = true
+        try {
+            org.robolectric.RuntimeEnvironment.setFontScale(2f)
+            withDashboard(snapshot()) { controller, _ ->
+                openMeasuredPrimary(controller, "People")
+                fun opener() = button(activityNodes(controller), "People · Choose section")
+                awaitFrame(controller, "People page and its compact navigation opener") {
+                    ShadowDialog.getShownDialogs().none { it.isShowing } && opener()?.isLaidOut == true &&
+                        activityNodes(controller).any { hasText(it, "Connect another account") }
+                }
+                if (!controller.get().hasWindowFocus()) controller.windowFocusChanged(true)
+                click(requireNotNull(opener()))
+                awaitFrame(controller, "original section chooser window attaches") {
+                    removeDialog("Choose section")?.first?.window?.decorView?.isAttachedToWindow == true
+                }
+                val (original, choices) = requireNotNull(removeDialog("Choose section"))
+                val decor = requireNotNull(original.window).decorView
+                controller.windowFocusChanged(false)
+                if (!decor.hasWindowFocus()) {
+                    val root = requireNotNull(decor.parent)
+                    check(root.javaClass.name == "android.view.ViewRootImpl")
+                    Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+                }
+                val apps = requireNotNull(button(choices, "Apps"))
+                awaitFrame(controller, "Apps choice is visible in the original focused dialog") {
+                    decor.hasWindowFocus() && apps.isLaidOut && apps.height > 0 && apps.boundsInRoot.height == apps.height.toFloat() &&
+                        ancestors(apps).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(apps) }
+                }
+                focus(controller, apps)
+                repeat(32) { awaitFrame(controller, "settled original chooser") { true } }
+                assertSame(apps, decor.findFocus())
+                assertFalse(apps.isSelected)
+                assertTrue(requireNotNull(button(choices, "People")).isSelected)
+                block(controller, original)
+            }
+        } finally {
+            try { org.robolectric.RuntimeEnvironment.setFontScale(previousScale) }
+            finally { mainSyncNaturalFrames = false }
+        }
+    }
 
     @Test
     @Config(sdk = [28, 35], qualifiers = "w960dp-h640dp-land-mdpi",
@@ -4328,6 +4491,7 @@ class DashboardRowIdentityTest {
         expectedSheet: String? = null,
         configuration: Configuration? = null,
         displayMetrics: android.util.DisplayMetrics? = null,
+        beforeFirstFocusedSheetFrame: ((Dialog, () -> Unit) -> Unit)? = null,
     ) {
         val previous = controller.get()
         val previousDecor = previous.window.decorView
@@ -4377,11 +4541,15 @@ class DashboardRowIdentityTest {
                 sheet.isShowing && sheetDecor.isAttachedToWindow && sheetDecor.windowToken != null
             }
             if (decor.hasWindowFocus()) controller.windowFocusChanged(false)
-            if (!sheetDecor.hasWindowFocus()) {
-                val root = requireNotNull(sheetDecor.parent)
-                check(root.javaClass.name == "android.view.ViewRootImpl")
-                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+            fun focusSheetWindow() {
+                if (!sheetDecor.hasWindowFocus()) {
+                    val root = requireNotNull(sheetDecor.parent)
+                    check(root.javaClass.name == "android.view.ViewRootImpl")
+                    Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(root).callWindowFocusChanged(true)
+                }
             }
+            if (beforeFirstFocusedSheetFrame == null) focusSheetWindow()
+            else beforeFirstFocusedSheetFrame(sheet, ::focusSheetWindow)
             awaitFrame(controller, "replacement dialog owns input") { sheetDecor.hasWindowFocus() }
         }
     }

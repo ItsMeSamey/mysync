@@ -67,12 +67,16 @@ internal class MainRootHost(
         files.view.visibility = View.GONE
         onboarding.view.visibility = View.VISIBLE
         cleanup.visibility = View.GONE
+        chrome.restoreChooser(saved?.getBundle("main.navigationChooser"))
         saved?.getString("main.navigationFocus")?.let { name ->
             mobileDestinations.firstOrNull { it.name == name }
         }?.let { chrome.restoreNavigationFocus(it, tab, view) }
     }
 
-    fun cancelNavigationFocusRestore() = chrome.cancelNavigationFocusRestore()
+    fun cancelNavigationFocusRestore() {
+        chrome.cancelNavigationFocusRestore()
+        chrome.cancelChooserRestore()
+    }
 
     private fun navigate(next: MobileTab) = navigateTo(next, fromBack = false)
 
@@ -203,7 +207,7 @@ internal class MainRootHost(
         return tab == MobileTab.Files && files.onBack()
     }
     fun pause() {
-        cancelNavigationFocusRestore()
+        chrome.cancelNavigationFocusRestore()
         chrome.endSettingsBackPreview(animate = false)
         session?.pause()
     }
@@ -212,6 +216,7 @@ internal class MainRootHost(
     fun save(out: Bundle) {
         out.putString("main.destination", tab.name)
         out.putString("main.navigationFocus", chrome.keyboardNavigationDestination()?.name)
+        out.putBundle("main.navigationChooser", chrome.saveChooser())
         out.putString("main.beforeSettings", previousSection.name)
         applyFromRevision?.let { out.putLong("main.applyFromRevision", it) }
         out.putBundle("main.dashboard", session?.save() ?: restored)

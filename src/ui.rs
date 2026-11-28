@@ -2409,6 +2409,8 @@ fn detail_view<'a>(
                 .wrapping(text::Wrapping::WordOrGlyph),
             text(set.local_root.display().to_string())
                 .size(12)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .color(muted),
             text(format!("Space ID: {}", set.id))
                 .size(12)
@@ -7267,6 +7269,169 @@ mod tests {
                 BTreeSet::from([expected_group.to_string()]),
                 "{scenario}: no other group may be selected"
             );
+        }
+    }
+
+    #[test]
+    fn selected_folder_path_reflows_and_remains_reachable() {
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::Scrollable;
+
+        #[derive(Default)]
+        struct Labels {
+            pending: Option<Id>,
+            ancestors: Vec<Id>,
+            text: Vec<(String, Rectangle, Option<Id>)>,
+            scrolls: Vec<(Option<Id>, Rectangle, Vector)>,
+        }
+        impl Operation for Labels {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                let entering = self.pending.take();
+                if let Some(id) = &entering {
+                    self.ancestors.push(id.clone());
+                }
+                visit(self);
+                if entering.is_some() {
+                    self.ancestors.pop();
+                }
+            }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                self.text
+                    .push((value.into(), bounds, self.ancestors.last().cloned()));
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                viewport: Rectangle,
+                _: Rectangle,
+                offset: Vector,
+                _: &mut dyn Scrollable,
+            ) {
+                self.pending = id.cloned();
+                self.scrolls.push((id.cloned(), viewport, offset));
+            }
+        }
+        fn inspect(ui: &mut TestUi<'_>, renderer: &iced::Renderer) -> Labels {
+            let mut labels = Labels::default();
+            ui.operate(renderer, &mut labels);
+            labels
+        }
+
+        // A valid directory component can exceed a whole viewport without spaces.
+        let path = format!("/home/user/Documents/{0}/{0}/files", "W".repeat(240));
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(include_bytes!(
+                "../../centeral/assets/SpaceGrotesk.ttf"
+            )));
+        let mut renderer =
+            futures::executor::block_on(<iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::with_name("Space Grotesk"),
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let line = iced::advanced::text::LineHeight::default()
+            .to_absolute(12.0.into())
+            .0;
+        for width in [560.0, 1180.0] {
+            let (mut state, startup) = boot();
+            drop(startup);
+            state.width = width;
+            let mut loaded = existing_space_outcome().loaded;
+            loaded.sets[0].local_root = PathBuf::from(&path);
+            drop(update(&mut state, Message::Loaded(Ok(loaded))));
+            let set = selected_set(&state).unwrap().clone();
+            let detail_id = Id::from(folder_detail_scroll_id(&set));
+            let mut ui = TestUi::build(
+                view(&state),
+                Size::new(width, 480.0),
+                Default::default(),
+                &mut renderer,
+            );
+            let labels = inspect(&mut ui, &renderer);
+            // The first full path is the header; the later copy labels Remove.
+            let header = labels
+                .text
+                .iter()
+                .find(|(value, _, scroll)| value == &path && scroll.as_ref() == Some(&detail_id))
+                .unwrap()
+                .1;
+            let space_id = labels
+                .text
+                .iter()
+                .find(|(value, _, scroll)| {
+                    value == &format!("Space ID: {}", set.id) && scroll.as_ref() == Some(&detail_id)
+                })
+                .unwrap()
+                .1;
+            let (_, viewport, mut offset) = labels
+                .scrolls
+                .iter()
+                .find(|(id, _, _)| id.as_ref() == Some(&detail_id))
+                .cloned()
+                .unwrap();
+            assert!(
+                header.height > 6.0 * line,
+                "the complete path must reflow at width {width}: {header:?}"
+            );
+            assert!(
+                header.x + header.width <= viewport.x + viewport.width - 10.0 + 0.5,
+                "path must fit before the scrollbar"
+            );
+            assert!(
+                space_id.y >= header.y + header.height,
+                "the space ID must follow the complete path"
+            );
+
+            for _ in 0..32 {
+                let hidden = header.y + header.height - offset.y - viewport.y - viewport.height;
+                if hidden <= 0.5 {
+                    break;
+                }
+                let mut messages = Vec::new();
+                let (_, statuses) = ui.update(
+                    &[iced::Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels {
+                            x: 0.0,
+                            y: -hidden.min(viewport.height / 2.0),
+                        },
+                    })],
+                    mouse::Cursor::Available(viewport.center()),
+                    &mut renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut messages,
+                );
+                assert!(messages.is_empty());
+                assert_eq!(statuses, [iced::event::Status::Captured]);
+                let next = inspect(&mut ui, &renderer)
+                    .scrolls
+                    .into_iter()
+                    .find(|(id, _, _)| id.as_ref() == Some(&detail_id))
+                    .unwrap()
+                    .2;
+                assert!(
+                    next.y > offset.y,
+                    "ordinary wheel input must reveal the path"
+                );
+                offset = next;
+            }
+            let last_line_bottom = header.y + header.height - offset.y;
+            if width == 560.0 {
+                assert!(
+                    offset.y > 0.0,
+                    "the compact case must exercise wheel scrolling"
+                );
+            }
+            assert!(last_line_bottom <= viewport.y + viewport.height + 0.5);
+            assert!(last_line_bottom - line >= viewport.y - 0.5);
+            let open = Id::from(open_folder_control_id(&set));
+            apply_focus_task(&mut ui, &renderer, keyboard::focus(open.clone()));
+            assert_eq!(focused_ids(&mut ui, &renderer), [open]);
+            assert!(matches!(press_enter(&mut ui, &mut renderer).as_slice(),
+                        [Message::OpenFolder(folder)] if folder == &set.local_root));
+            // Inspect the intent only; never launch a file manager or run a sync.
         }
     }
 

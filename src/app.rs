@@ -2339,6 +2339,12 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 "welcome-body".to_owned()
             } else if matches!(state.screen, Screen::Dashboard)
                 && state.tab == Tab::Files
+                && state.files_pane == FilesPane::FolderSync
+                && !state.navigation_open
+            {
+                "files-content".to_owned()
+            } else if matches!(state.screen, Screen::Dashboard)
+                && state.tab == Tab::Files
                 && state.files_pane == FilesPane::Send
                 && !state.navigation_open
             {
@@ -36918,6 +36924,75 @@ pub(crate) mod tests {
                     state.files = features::files::save_result_render_fixture();
                     let mut harness = Harness::with_bundled_font(size);
                     harness.settle(&mut state);
+                    harness.focus(&state, "files-pane-sync");
+                    let initial = harness.inspect(&state);
+                    assert_eq!(files_render_viewport(&initial).2.y, 0.0);
+                    // Route actual page keys through the root UI and subscription.
+                    // The fixed pane tab stays focused while the long form scrolls.
+                    for down in [true, false] {
+                        let before = harness.inspect(&state);
+                        let (viewport, content, offset) = files_render_viewport(&before);
+                        assert!(content.height > viewport.height + 1.0);
+                        let event = keyboard::tests::page_key(down, keys::Modifiers::empty());
+                        let (messages, statuses) =
+                            harness.event(&state, std::slice::from_ref(&event));
+                        assert!(messages.is_empty(), "paging must not activate a control");
+                        assert_eq!(statuses, [iced::event::Status::Ignored]);
+                        let routed = key_event(event, statuses[0], iced::window::Id::unique())
+                            .expect("unmodified page key reaches the host subscription");
+                        assert!(
+                            matches!(routed, Message::PageConfirmation(value) if value == down)
+                        );
+                        harness.dispatch(&mut state, routed);
+                        let after = harness.inspect(&state);
+                        let (_, _, next) = files_render_viewport(&after);
+                        let expected = (offset.y
+                            + if down {
+                                viewport.height
+                            } else {
+                                -viewport.height
+                            })
+                        .clamp(0.0, content.height - viewport.height);
+                        assert!(
+                            (next.y - expected).abs() <= 1.0,
+                            "Folder sync page key must scroll its actual content viewport"
+                        );
+                        if down {
+                            assert!(next.y > offset.y + 1.0);
+                        } else {
+                            assert!(next.y < offset.y - 1.0);
+                        }
+                        assert_eq!(after.focused, [Id::new("files-pane-sync")]);
+                        assert!(features::files::is_quiescent(&state.files));
+                        if down && size.width < COMPACT_WIDTH {
+                            for covered_down in [true, false] {
+                                harness.dispatch(&mut state, Message::ToggleNavigation);
+                                let event = keyboard::tests::page_key(
+                                    covered_down,
+                                    keys::Modifiers::empty(),
+                                );
+                                let (messages, statuses) =
+                                    harness.event(&state, std::slice::from_ref(&event));
+                                assert!(messages.is_empty());
+                                assert_eq!(statuses, [iced::event::Status::Ignored]);
+                                let routed =
+                                    key_event(event, statuses[0], iced::window::Id::unique())
+                                        .unwrap();
+                                let task = update(&mut state, routed);
+                                assert_eq!(task.units(), 0, "drawer must block Files paging");
+                                harness.apply(&state, task);
+                                harness.dispatch(&mut state, Message::ToggleNavigation);
+                                let restored = harness.inspect(&state);
+                                assert_eq!(files_render_viewport(&restored).2, next);
+                                assert_eq!(restored.focused, after.focused);
+                            }
+                        }
+                    }
+                    let field = features::files::name_field_fixture_target(&state.files).unwrap();
+                    assert_eq!(
+                        features::files::semantic_field_value(&state.files, &field),
+                        Some("Saved viewport folder")
+                    );
                     harness.focus(&state, &files_render_id("folder-name"));
                     harness.apply(
                         &state,

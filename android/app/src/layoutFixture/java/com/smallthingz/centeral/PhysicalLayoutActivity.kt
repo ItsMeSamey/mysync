@@ -17,6 +17,19 @@ import com.smallthingz.centeral.network.VpnStatus
 import com.smallthingz.centeral.sharedfolders.SharedFoldersColdIssue
 import com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecovery
 import com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecoveryNotice
+import com.smallthingz.centeral.sharedfolders.SharedFolderDirectory
+import com.smallthingz.centeral.sharedfolders.SharedFolderEntry
+import com.smallthingz.centeral.sharedfolders.SharedFolderExport
+import com.smallthingz.centeral.sharedfolders.SharedFolderListing
+import com.smallthingz.centeral.sharedfolders.SharedFolderRow
+import com.smallthingz.centeral.sharedfolders.SharedFoldersAvailability
+import com.smallthingz.centeral.sharedfolders.SharedFoldersCapability
+import com.smallthingz.centeral.sharedfolders.SharedFoldersContext
+import com.smallthingz.centeral.sharedfolders.SharedFoldersOwner
+import com.smallthingz.centeral.sharedfolders.SharedFoldersPage
+import com.smallthingz.centeral.sharedfolders.SharedFoldersSnapshot
+import com.smallthingz.centeral.sharedfolders.SharedFoldersWorkspaceView
+import com.smallthingz.centeral.transfer.FilesTabInputEpoch
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class PhysicalLayoutActivity : ComponentActivity() {
@@ -47,6 +60,11 @@ class PhysicalLayoutActivity : ComponentActivity() {
         private set
     internal var chooserDark = false
         private set
+    internal var sharedBrowse: SharedFoldersWorkspaceView? = null
+        private set
+    internal var sharedBrowseClosed = false
+        private set
+    private var sharedBrowseSnapshot: SharedFoldersSnapshot? = null
 
     companion object {
         @Volatile internal var fixtureScale = 0
@@ -72,11 +90,12 @@ class PhysicalLayoutActivity : ComponentActivity() {
         ui = CenteralNativeUi(this, dark)
         chooserDark = dark
         val chooserPage = intent.getStringExtra("page") == "chooser"
+        val sharedBrowsePage = intent.getStringExtra("page") == "shared-browse-reorder"
         if (chooserPage) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         frame = FrameLayout(this)
         viewport = FrameLayout(this)
-        frame.addView(viewport, FrameLayout.LayoutParams(physicalDp(360),
-            if (chooserPage) MATCH_PARENT else physicalDp(640)))
+        frame.addView(viewport, FrameLayout.LayoutParams(if (sharedBrowsePage) MATCH_PARENT else physicalDp(360),
+            if (chooserPage || sharedBrowsePage) MATCH_PARENT else physicalDp(640)))
         val page = when (intent.getStringExtra("page")) {
             "chooser" -> WorkspaceChrome(ui, { chooserSelections.add(it) }).also { chrome ->
                 chooserChrome = chrome
@@ -90,6 +109,7 @@ class PhysicalLayoutActivity : ComponentActivity() {
             "devices" -> PhysicalOverviewFixture(this, ui, guard).also { overview = it }.view
             "internet" -> internetFixture()
             "send-paused" -> PhysicalPausedTransfersFixture(ui, guard).also { pausedTransfers = it }.view
+            "shared-browse-reorder" -> sharedBrowseFixture()
             "files-notice" -> {
                 val notice = SharedFoldersColdRecovery(false,
                     listOf(SharedFoldersColdIssue(SafCopyColdKind.Copy, SafCopyColdReason.Unsettled, 1)))
@@ -112,6 +132,37 @@ class PhysicalLayoutActivity : ComponentActivity() {
         check(chooserChrome != null)
         chooserDark = dark
         ui.setDark(dark)
+    }
+
+    private fun sharedBrowseFixture(): SharedFoldersWorkspaceView {
+        check(fixtureScale == 1)
+        val owner = SharedFoldersOwner("a".repeat(64), 8, "b".repeat(64),
+            "fixture-provider", "centeral", "fixture-runtime")
+        val export = SharedFolderExport("c".repeat(64), "d".repeat(64), "centeral",
+            "reference-1", 3, "fixture-resource")
+        val share = SharedFolderRow(export, "Reference documents", "Mira's laptop",
+            "Reference documents", browseAllowed = true)
+        val browse = SharedFoldersPage.Browse(share, SharedFolderDirectory("root", "Reference documents"), null,
+            SharedFolderListing.Ready(listOf(
+                SharedFolderEntry("folder-1", "Design notes", true),
+                SharedFolderEntry("file-1", "Project notes.txt", false, 512))))
+        val snapshot = SharedFoldersSnapshot(SharedFoldersContext(owner, 9), owner, browse,
+            SharedFoldersAvailability.Ready, setOf(SharedFoldersCapability.Browse, SharedFoldersCapability.SaveCopy))
+        sharedBrowseSnapshot = snapshot
+        return SharedFoldersWorkspaceView(ui, snapshot, FilesTabInputEpoch(),
+            onIntent = { guard.blocked("shared browse intent ${it.javaClass.simpleName}") }).also {
+            sharedBrowse = it
+        }
+    }
+
+    internal fun reorderSharedBrowse() {
+        val snapshot = checkNotNull(sharedBrowseSnapshot)
+        val browse = snapshot.page as SharedFoldersPage.Browse
+        val entries = (browse.entries as SharedFolderListing.Ready<SharedFolderEntry>).entries
+        check(entries.map { it.handle } == listOf("folder-1", "file-1"))
+        val reordered = snapshot.copy(page = browse.copy(entries = SharedFolderListing.Ready(entries.reversed())))
+        checkNotNull(sharedBrowse).bind(reordered) { guard.blocked("shared browse intent ${it.javaClass.simpleName}") }
+        sharedBrowseSnapshot = reordered
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -156,6 +207,8 @@ class PhysicalLayoutActivity : ComponentActivity() {
         try {
             chooserChrome?.close()
             chooserClosed = chooserChrome != null
+            sharedBrowse?.close()
+            sharedBrowseClosed = sharedBrowse != null
             overview?.close()
             network?.close()
             pausedTransfers?.close()

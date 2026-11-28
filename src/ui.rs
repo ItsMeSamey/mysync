@@ -2313,7 +2313,9 @@ fn sidebar<'a>(state: &'a State, current_theme: &Theme, compact: bool) -> Elemen
                         row![
                             text("＋").color(state.accent),
                             column![
-                                text(&available.name).size(13),
+                                text(&available.name)
+                                    .size(13)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
                                 text(format!("Account: {}", available.account_id))
                                     .size(11)
                                     .width(Length::Fill)
@@ -7163,6 +7165,93 @@ mod tests {
                 BTreeSet::from([expected_group.to_string()]),
                 "{scenario}: no other group may be selected"
             );
+        }
+    }
+
+    #[test]
+    fn available_space_name_wraps_without_covering_attach() {
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::Focusable;
+
+        #[derive(Default)]
+        struct Labels {
+            text: Vec<(String, Rectangle)>,
+            controls: Vec<(Id, Rectangle)>,
+        }
+        impl Operation for Labels {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                self.text.push((value.into(), bounds));
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if let Some(id) = id {
+                    self.controls.push((id.clone(), bounds));
+                }
+            }
+        }
+
+        let name = "W".repeat(240);
+        let mut renderer = focus_test_renderer();
+        for width in [560.0, 1180.0] {
+            let (mut state, startup) = boot();
+            drop(startup);
+            drop(update(
+                &mut state,
+                Message::Loaded(Ok(existing_space_outcome().loaded)),
+            ));
+            let account = state.account_id.as_deref().unwrap();
+            let mut available = available_space(account, "unattached-space");
+            available.name = name.clone();
+            let control = Id::from(format!(
+                "centeralsync-control-3:{}:{}",
+                available.account_id, available.id
+            ));
+            state.available = vec![available.clone()];
+            let mut ui = TestUi::build(
+                view(&state),
+                Size::new(width, 480.0),
+                Default::default(),
+                &mut renderer,
+            );
+            let mut labels = Labels::default();
+            ui.operate(&renderer, &mut labels);
+            let bounds = |value: &str| {
+                let found: Vec<_> = labels
+                    .text
+                    .iter()
+                    .filter(|(text, _)| text == value)
+                    .collect();
+                assert_eq!(found.len(), 1, "one complete {value:?} label");
+                found[0].1
+            };
+            let title = bounds(&name);
+            let attach = bounds("Attach");
+            assert!(
+                title.height > 26.0,
+                "unbroken names must wrap at width {width}: {title:?}"
+            );
+            assert!(
+                title.x + title.width < attach.x,
+                "name must leave Attach readable"
+            );
+            let row = labels.controls.iter().find(|(id, _)| id == &control).unwrap().1;
+            assert!(
+                attach.x + attach.width <= row.x + row.width,
+                "Attach must fit inside its row"
+            );
+            let space_id = bounds(&format!("Space ID: {}", available.id));
+            assert!(
+                space_id.y >= title.y + title.height,
+                "space ID must follow the full name"
+            );
+            apply_focus_task(&mut ui, &renderer, keyboard::focus(control.clone()));
+            assert_eq!(focused_ids(&mut ui, &renderer), [control]);
+            let messages = press_enter(&mut ui, &mut renderer);
+            assert!(matches!(messages.as_slice(), [Message::Attach(row)]
+                if row.id == available.id && row.account_id == available.account_id));
+            // Observe activation only; do not start an attachment or folder picker.
         }
     }
 

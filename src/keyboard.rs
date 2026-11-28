@@ -228,6 +228,24 @@ impl<Message: Clone, R: renderer::Renderer> Widget<Message, Theme, R>
         if self.on_activate.is_none() && !matches!(event, Event::Window(_)) {
             return;
         }
+        if matches!(event, Event::Window(window::Event::Unfocused)) {
+            // The stock button cancels either pointer's press on FingerLost.
+            // Keep its laid-out content and forward the window event afterwards.
+            let cancel = Event::Touch(touch::Event::FingerLost {
+                id: touch::Finger(0),
+                position: cursor.position().unwrap_or_default(),
+            });
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                &cancel,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -1862,6 +1880,142 @@ pub(super) mod tests {
                     .is_empty()
             );
             assert_eq!(probe_send(&mut control, &mut tree, released, cursor).0, [7]);
+        }
+    }
+
+    #[test]
+    fn window_blur_cancels_held_pointer_press_without_losing_focus() {
+        let position = iced::Point::new(5.0, 5.0);
+        let cursor = mouse::Cursor::Available(position);
+        for (pressed, released) in [
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ),
+            (
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(1),
+                    position,
+                }),
+                Event::Touch(touch::Event::FingerLifted {
+                    id: touch::Finger(1),
+                    position,
+                }),
+            ),
+        ] {
+            let mut control = probe_control("action", true, false);
+            let mut tree = probe_tree(&control);
+            let (messages, captured) =
+                probe_send(&mut control, &mut tree, pressed.clone(), cursor);
+            assert!(messages.is_empty());
+            assert!(captured, "the stock button must receive the initial press");
+            assert!(probe_focused(&tree));
+
+            for event in [
+                Event::Window(window::Event::Unfocused),
+                Event::Window(window::Event::Focused),
+            ] {
+                assert!(
+                    probe_send(&mut control, &mut tree, event, cursor)
+                        .0
+                        .is_empty()
+                );
+                assert!(probe_focused(&tree), "window focus must retain control focus");
+            }
+            assert!(
+                probe_send(&mut control, &mut tree, released.clone(), cursor)
+                    .0
+                    .is_empty(),
+                "a release after window blur must not complete the old press: {released:?}"
+            );
+            assert!(probe_focused(&tree));
+            assert_eq!(
+                probe_send(
+                    &mut control,
+                    &mut tree,
+                    probe_key(keyboard::key::Named::Enter, true, false),
+                    mouse::Cursor::Unavailable,
+                )
+                .0,
+                [7],
+                "the retained focus must still support keyboard activation"
+            );
+
+            assert!(
+                probe_send(&mut control, &mut tree, pressed, cursor)
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(probe_send(&mut control, &mut tree, released, cursor).0, [7]);
+            assert!(probe_focused(&tree));
+        }
+    }
+
+    #[test]
+    fn window_blur_keeps_button_text_ready_to_draw_without_relayout() {
+        use iced::advanced::renderer::Headless;
+        type TextState = iced::advanced::text::paragraph::Plain<
+            <Renderer as iced::advanced::text::Renderer>::Paragraph,
+        >;
+
+        let mut renderer = futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::default(),
+            16.0.into(),
+            Some("tiny-skia"),
+        ))
+        .expect("the CPU renderer supports stock text-button tests");
+        let mut control: KeyboardControl<'_, u8> = KeyboardControl {
+            id: Id::new("refresh"),
+            on_activate: Some(7),
+            temporarily_disabled: false,
+            content: iced::widget::button(iced::widget::text("Refresh"))
+                .on_press(7)
+                .into(),
+        };
+        let mut tree = Tree::new(&control as &dyn Widget<u8, Theme, Renderer>);
+        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
+        let node = control.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let bounds = tree.children[0].children[0]
+            .state
+            .downcast_ref::<TextState>()
+            .min_bounds();
+        assert!(bounds.width > 0.0 && bounds.height > 0.0);
+        let cursor = mouse::Cursor::Available(iced::Point::new(5.0, 5.0));
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Window(window::Event::Unfocused),
+            Event::Window(window::Event::Focused),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut messages = Vec::new();
+            control.update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(messages.is_empty());
+            assert!(probe_focused(&tree));
+            let text = tree.children[0].children[0].state.downcast_ref::<TextState>();
+            assert_eq!(text.content(), "Refresh");
+            assert_eq!(text.min_bounds(), bounds);
+            control.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Light,
+                &renderer::Style::default(),
+                Layout::new(&node),
+                cursor,
+                &viewport,
+            );
         }
     }
 

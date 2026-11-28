@@ -1,8 +1,10 @@
 package com.smallthingz.centeral
 
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -36,6 +38,15 @@ class PhysicalLayoutActivity : ComponentActivity() {
         VpnStatus.MeshConnected("mesh-device", mapOf("mesh-device" to "100.90.0.2"), 1280, deviceNames = false),
     )
     private var network: NetworkWorkspace? = null
+    internal var chooserChrome: WorkspaceChrome? = null
+        private set
+    internal var chooserContent: View? = null
+        private set
+    internal val chooserSelections = mutableListOf<MobileTab>()
+    internal var chooserClosed = false
+        private set
+    internal var chooserDark = false
+        private set
 
     companion object {
         @Volatile internal var fixtureScale = 0
@@ -49,16 +60,33 @@ class PhysicalLayoutActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val dark = when (intent.getStringExtra("theme")) {
-            "light" -> false
-            "dark" -> true
-            else -> error("Missing fixture theme")
+        val dark = if (savedInstanceState?.containsKey("fixture.dark") == true) {
+            savedInstanceState.getBoolean("fixture.dark")
+        } else {
+            when (intent.getStringExtra("theme")) {
+                "light" -> false
+                "dark" -> true
+                else -> error("Missing fixture theme")
+            }
         }
         ui = CenteralNativeUi(this, dark)
+        chooserDark = dark
+        val chooserPage = intent.getStringExtra("page") == "chooser"
+        if (chooserPage) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         frame = FrameLayout(this)
         viewport = FrameLayout(this)
-        frame.addView(viewport, FrameLayout.LayoutParams(physicalDp(360), physicalDp(640)))
+        frame.addView(viewport, FrameLayout.LayoutParams(physicalDp(360),
+            if (chooserPage) MATCH_PARENT else physicalDp(640)))
         val page = when (intent.getStringExtra("page")) {
+            "chooser" -> WorkspaceChrome(ui, { chooserSelections.add(it) }).also { chrome ->
+                chooserChrome = chrome
+                val content = ui.text("Chosen: People")
+                chooserContent = content
+                chrome.page.addView(content)
+                chrome.bind(MobileTab.People, "", null)
+                chrome.showFeedback(false)
+                chrome.restoreChooser(savedInstanceState?.getBundle("fixture.chooser"))
+            }
             "devices" -> PhysicalOverviewFixture(this, ui, guard).also { overview = it }.view
             "internet" -> internetFixture()
             "send-paused" -> PhysicalPausedTransfersFixture(ui, guard).also { pausedTransfers = it }.view
@@ -78,6 +106,20 @@ class PhysicalLayoutActivity : ComponentActivity() {
             val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             frame.setPadding(safe.left, safe.top, safe.right, safe.bottom)
         }
+    }
+
+    internal fun setChooserDark(dark: Boolean) {
+        check(chooserChrome != null)
+        chooserDark = dark
+        ui.setDark(dark)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        chooserChrome?.let { chrome ->
+            outState.putBundle("fixture.chooser", chrome.saveChooser())
+            outState.putBoolean("fixture.dark", chooserDark)
+        }
+        super.onSaveInstanceState(outState)
     }
 
     private fun internetFixture(): NetworkWorkspace {
@@ -112,6 +154,8 @@ class PhysicalLayoutActivity : ComponentActivity() {
 
     override fun onDestroy() {
         try {
+            chooserChrome?.close()
+            chooserClosed = chooserChrome != null
             overview?.close()
             network?.close()
             pausedTransfers?.close()

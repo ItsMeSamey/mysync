@@ -3,8 +3,11 @@ package com.smallthingz.centeral
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Instrumentation
 import android.app.UiAutomation
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Window
 import android.view.accessibility.AccessibilityWindowInfo
 import java.io.File
 import java.util.UUID
@@ -15,6 +18,8 @@ internal class PhysicalFixtureInputGate(
     private val instrumentation: Instrumentation,
     private val activity: PhysicalLayoutActivity,
     options: Bundle,
+    private val currentActivity: () -> PhysicalLayoutActivity = { activity },
+    private val ownedWindow: (() -> Window)? = null,
 ) {
     val inputCase = requireNotNull(options.getString("input_case")).also {
         require(it.matches(Regex("[a-f0-9]{32}")))
@@ -23,6 +28,7 @@ internal class PhysicalFixtureInputGate(
     private val directory = File(activity.filesDir, "input-$inputCase")
     val automation = checkNotNull(instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES))
     private var number = 0
+    private var grantedWindowId: Int? = null
 
     init {
         require(deadline - SystemClock.elapsedRealtime() in 1L..120_000L)
@@ -34,10 +40,15 @@ internal class PhysicalFixtureInputGate(
 
     private fun focusedWindow(): Int {
         val ownedId = instrumentation.physicalMain {
-            check(activity.packageName == "com.smallthingz.centeral.layoutfixture" &&
-                activity.componentName.className == PhysicalLayoutActivity::class.java.name &&
-                activity.hasWindowFocus() && !activity.isFinishing && !activity.isDestroyed)
-            val decor = activity.window.decorView.createAccessibilityNodeInfo()
+            val current = currentActivity()
+            val window = ownedWindow?.invoke() ?: current.window
+            check(current.packageName == "com.smallthingz.centeral.layoutfixture" &&
+                current.componentName.className == PhysicalLayoutActivity::class.java.name &&
+                !current.isFinishing && !current.isDestroyed && window.decorView.isAttachedToWindow &&
+                window.decorView.hasWindowFocus())
+            check(generateSequence<Context>(window.context) { (it as? ContextWrapper)?.baseContext }
+                .any { it === current }) { "Input window belongs to a different Activity" }
+            val decor = window.decorView.createAccessibilityNodeInfo()
             try { decor.windowId } finally { decor.recycle() }
         }
         val root = checkNotNull(automation.rootInActiveWindow)
@@ -55,7 +66,7 @@ internal class PhysicalFixtureInputGate(
     private val windowId by lazy { focusedWindow() }
 
     fun grant(action: String): Long {
-        val original = windowId
+        val original = if (ownedWindow == null) windowId else focusedWindow()
         check(focusedWindow() == original && SystemClock.elapsedRealtime() < deadline)
         number++
         val request = "$inputCase:$number:${UUID.randomUUID()}:$action:$original"
@@ -74,8 +85,10 @@ internal class PhysicalFixtureInputGate(
         check(focusedWindow() == original)
         val now = SystemClock.elapsedRealtime()
         check(now < until && expiry <= deadline && expiry - now in 1L..3_000L)
+        grantedWindowId = original
         return expiry
     }
 
-    fun checkWindow(expected: Int) = check(expected == windowId && focusedWindow() == expected)
+    fun checkWindow(expected: Int = checkNotNull(grantedWindowId)) =
+        check(expected == (if (ownedWindow == null) windowId else grantedWindowId) && focusedWindow() == expected)
 }

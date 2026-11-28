@@ -82,6 +82,92 @@ class SharedFoldersLayoutTest {
     @Test @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
     fun reviewBrowseAndCleanupRemainReachableAtLargeText() = exercise(412, 800, 2f, ThemeMode.Dark)
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w960dp-h720dp-land-mdpi")
+    fun browseEntryAccessibilityNamesIncludeActionsAndRetainTargets() {
+        val owner = SharedFoldersOwner("a".repeat(64), 8, "b".repeat(64), "provider-original", "centeral", "runtime-original")
+        val context = SharedFoldersContext(owner, 9)
+        val export = SharedFolderExport("c".repeat(64), "d".repeat(64), "centeral", "reference-1", 3, "resource-original")
+        val share = SharedFolderRow(export, "Reference documents", "Mira's laptop", "Reference documents", browseAllowed = true)
+        val browse = SharedFoldersPage.Browse(share, SharedFolderDirectory("root", "Reference documents"), null,
+            SharedFolderListing.Ready(listOf(
+                SharedFolderEntry("folder-1", "Design notes", true),
+                SharedFolderEntry("file-1", "Project notes.txt", false, 512))))
+        val snapshot = SharedFoldersSnapshot(context, owner, browse, SharedFoldersAvailability.Ready,
+            setOf(SharedFoldersCapability.Browse, SharedFoldersCapability.SaveCopy))
+        val actions = mutableListOf<SharedFoldersIntent>()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val previousScale = RuntimeEnvironment.getFontScale()
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        var ui: CenteralNativeUi? = null
+        var workspace: SharedFoldersWorkspaceView? = null
+        try {
+            RuntimeEnvironment.setFontScale(1f)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            val visibilityProperty = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.setProperty(visibilityProperty, "true")
+            try {
+                controller.setup().visible()
+            } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityProperty)
+                else System.setProperty(visibilityProperty, previousVisibility)
+            }
+            val native = CenteralNativeUi(controller.get(), dark = false)
+            ui = native
+            val mounted = SharedFoldersWorkspaceView(native, snapshot, FilesTabInputEpoch(), onIntent = { intent ->
+                when (intent) {
+                    is SharedFoldersIntent.ListDirectory, is SharedFoldersIntent.ChooseCopyDestination -> actions += intent
+                    else -> error("Unexpected browse action: ${intent.javaClass.simpleName}")
+                }
+            })
+            workspace = mounted
+            mounted.setPadding(12, 12, 12, 12)
+            controller.get().setContentView(mounted)
+            native.bindWindow(mounted)
+            val folder = descendants(mounted).single { it.tag == "shared:item:folder-1" }
+            val file = descendants(mounted).single { it.tag == "shared:item:file-1" }
+            val controls = listOf(folder, file)
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            do {
+                shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                val decor = controller.get().window.decorView
+                decor.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY))
+                decor.layout(0, 0, 960, 720)
+                if (controls.all { it.isAttachedToWindow && it.width > 0 && it.height > 0 &&
+                        it.createAccessibilityNodeInfo().isVisibleToUser }) break
+                Thread.sleep(2)
+            } while (System.nanoTime() < end)
+            assertTrue(mounted.isAttachedToWindow)
+            controller.windowFocusChanged(true)
+            val descriptions = listOf("Open folder Design notes; item folder-1", "Save copy of Project notes.txt; item file-1")
+            controls.zip(descriptions).forEach { (control, description) ->
+                val node = requireNotNull(control.createAccessibilityNodeInfo())
+                assertTrue(node.isVisibleToUser)
+                assertTrue(node.isEnabled)
+                assertTrue(node.isClickable)
+                assertEquals("android.widget.Button", node.className.toString())
+                assertEquals(description, node.contentDescription.toString())
+                assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+            }
+            assertTrue(actions.isEmpty())
+            assertTrue(folder.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertEquals(listOf(SharedFoldersIntent.ListDirectory(context, export, "folder-1")), actions)
+            assertTrue(file.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertEquals(listOf(
+                SharedFoldersIntent.ListDirectory(context, export, "folder-1"),
+                SharedFoldersIntent.ChooseCopyDestination(context, export, "root", "file-1")), actions)
+        } finally {
+            workspace?.close()
+            ui?.close()
+            controller.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(previousScale)
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPause)
+        }
+    }
+
     private fun exercise(width: Int, height: Int, scale: Float, theme: ThemeMode) {
         val owner = SharedFoldersOwner("a".repeat(64), 8, "b".repeat(64), "provider-original", "centeral", "runtime-original")
         val context = SharedFoldersContext(owner, 9)
@@ -316,7 +402,7 @@ class SharedFoldersLayoutTest {
             val layout = paragraph(title)
             assertEquals(name.length, layout.getLineEnd(layout.lineCount - 1))
             repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
-            assertEquals("$name; item file-1", control.createAccessibilityNodeInfo().contentDescription.toString())
+            assertEquals("Save copy of $name; item file-1", control.createAccessibilityNodeInfo().contentDescription.toString())
             bounds("Save copy...")
             println("SHARED_ENTRY_GEOMETRY width=$layoutWidth height=$layoutHeight font=$scale inline=$inline " +
                 "title=${title.boundsInRoot} action=${control.boundsInRoot}")

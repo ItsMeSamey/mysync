@@ -897,7 +897,7 @@ internal class SharedFoldersWorkspaceView(
                                     else SharedFoldersIntent.ChooseCopyDestination(snapshot.context, page.share.export, page.directory.handle, entry.handle)
                                 button(if (entry.directory) "Open folder" else "Save copy...", tier = CenteralButtonTier.OUTLINED,
                                     enabled = snapshot.accepts(action), id = "shared:item:${entry.handle}",
-                                    description = "${entry.name}; item ${entry.handle}", click = { emit(action) })
+                                    description = "${if (entry.directory) "Open folder" else "Save copy of"} ${entry.name}; item ${entry.handle}", click = { emit(action) })
                             }
                         }
                     }

@@ -59,7 +59,8 @@ internal fun SharedFoldersWorkspaceView.SharedFolderUploadScreen(page: SharedFol
                         if (entry.directory) {
                             val open = SharedFoldersIntent.ListUploadDirectory(snapshot.context, page.share.export, work.operationId,
                                 work.operationRevision, entry.handle)
-                            button("Open folder", id = "shared:upload-item:${entry.handle}", tier = CenteralButtonTier.OUTLINED, enabled = snapshot.accepts(open), click = { emit(open) })
+                            button("Open folder", id = "shared:upload-item:${entry.handle}", description = "Open folder ${entry.name}; item ${entry.handle}",
+                                tier = CenteralButtonTier.OUTLINED, enabled = snapshot.accepts(open), click = { emit(open) })
                         } else label("Existing file; cannot be replaced")
                     }
                     page.nextCursor?.let { cursor ->

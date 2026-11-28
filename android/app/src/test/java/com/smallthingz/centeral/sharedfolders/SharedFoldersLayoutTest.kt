@@ -95,6 +95,7 @@ class SharedFoldersLayoutTest {
         val snapshot = SharedFoldersSnapshot(context, owner, browse, SharedFoldersAvailability.Ready,
             setOf(SharedFoldersCapability.Browse, SharedFoldersCapability.SaveCopy))
         val actions = mutableListOf<SharedFoldersIntent>()
+        val epoch = FilesTabInputEpoch()
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
         val previousScale = RuntimeEnvironment.getFontScale()
         val previousPause = ShadowChoreographer.isPaused()
@@ -103,9 +104,12 @@ class SharedFoldersLayoutTest {
             .getSystemService(android.view.accessibility.AccessibilityManager::class.java)
         val previousAccessibility = accessibility.isEnabled
         val previousExploration = accessibility.isTouchExplorationEnabled
+        val previousTouch = ShadowWindowManagerGlobal.getInTouchMode()
+        val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         var ui: CenteralNativeUi? = null
         var workspace: SharedFoldersWorkspaceView? = null
         try {
+            instrumentation.setInTouchMode(false)
             RuntimeEnvironment.setFontScale(1f)
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
@@ -119,7 +123,7 @@ class SharedFoldersLayoutTest {
             }
             val native = CenteralNativeUi(controller.get(), dark = false)
             ui = native
-            val mounted = SharedFoldersWorkspaceView(native, snapshot, FilesTabInputEpoch(), onIntent = { intent ->
+            val mounted = SharedFoldersWorkspaceView(native, snapshot, epoch, onIntent = { intent ->
                 when (intent) {
                     is SharedFoldersIntent.ListDirectory, is SharedFoldersIntent.ChooseCopyDestination -> actions += intent
                     else -> error("Unexpected browse action: ${intent.javaClass.simpleName}")
@@ -145,6 +149,10 @@ class SharedFoldersLayoutTest {
             } while (System.nanoTime() < end)
             assertTrue(mounted.isAttachedToWindow)
             controller.windowFocusChanged(true)
+            // Admit keyboard input only after the initial window-focus delivery has completed.
+            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            assertTrue("Keyboard admission: window=${mounted.hasWindowFocus()} touch=${mounted.isInTouchMode}",
+                mounted.hasWindowFocus() && !mounted.isInTouchMode)
             val descriptions = listOf("Open folder Design notes; item folder-1", "Save copy of Project notes.txt; item file-1")
             controls.zip(descriptions).forEach { (control, description) ->
                 val node = requireNotNull(control.createAccessibilityNodeInfo())
@@ -162,6 +170,48 @@ class SharedFoldersLayoutTest {
             assertEquals(listOf(
                 SharedFoldersIntent.ListDirectory(context, export, "folder-1"),
                 SharedFoldersIntent.ChooseCopyDestination(context, export, "root", "file-1")), actions)
+
+            run {
+                fun disclosure(label: String) = descendants(mounted).filterIsInstance<NativeMaterialButtonView>()
+                    .single { it.isShown && it.label.getText() == label }
+                val details = disclosure("Details")
+                val priorActions = actions.toList()
+                var detachments = 0
+                val listener = object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(view: View) = Unit
+                    override fun onViewDetachedFromWindow(view: View) { detachments++ }
+                }
+                details.addOnAttachStateChangeListener(listener)
+                try {
+                    val initialNode = requireNotNull(details.createAccessibilityNodeInfo())
+                    try { assertTrue(initialNode.isVisibleToUser) } finally { initialNode.recycle() }
+                    assertTrue(details.requestFocus())
+                    assertTrue(details.hasFocus())
+                    for (expanded in listOf(true, false)) {
+                        val decor = controller.get().window.decorView
+                        for (phase in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                            assertTrue(epoch.dispatchKey { decor.dispatchKeyEvent(KeyEvent(phase, KeyEvent.KEYCODE_ENTER)) })
+                        }
+                        shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                        decor.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY))
+                        decor.layout(0, 0, 960, 720)
+                        val drawn = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+                        try { decor.draw(Canvas(drawn)) } finally { drawn.recycle() }
+                        assertEquals("Browse disclosure content must follow Enter", expanded,
+                            descendants(mounted).filterIsInstance<ParagraphView>().any {
+                                it.getText() == "Directory: ${browse.directory.handle}"
+                            })
+                        assertSame("Toggling Browse details must retain its action", details,
+                            disclosure(if (expanded) "Hide details" else "Details"))
+                        assertTrue("Browse details must keep keyboard focus", details.hasFocus())
+                        assertEquals("Browse details must stay attached", 0, detachments)
+                        assertEquals("Disclosure must not emit a folder intent", priorActions, actions)
+                    }
+                } finally {
+                    details.removeOnAttachStateChangeListener(listener)
+                }
+            }
 
             mounted.isFocusableInTouchMode = true
             assertTrue(mounted.requestFocusFromTouch())
@@ -202,6 +252,111 @@ class SharedFoldersLayoutTest {
             ShadowChoreographer.setPaused(previousPause)
             shadowOf(accessibility).setTouchExplorationEnabled(previousExploration)
             shadowOf(accessibility).setEnabled(previousAccessibility)
+            instrumentation.setInTouchMode(previousTouch)
+        }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w960dp-h720dp-land-mdpi")
+    fun uploadDestinationAccessibilityNamesTrackHandlesAndRetainedRename() {
+        val owner = SharedFoldersOwner("a".repeat(64), 8, "b".repeat(64), "provider-original", "centeral", "runtime-original")
+        val context = SharedFoldersContext(owner, 9)
+        val export = SharedFolderExport("c".repeat(64), "d".repeat(64), "centeral", "destination-1", 3, "resource-original")
+        val work = SharedFolderUploadWork(operationId = "upload-original", operationRevision = 3,
+            state = SharedUploadState.Browsing, destinationName = null, pickerId = null, capturedSize = null,
+            capturedSha256 = null, recipientAcceptedBytes = null, committed = false, cleanupSettled = false,
+            canPrepareSource = true, canConfirm = false, canReconcile = false, canDismiss = false, busy = false,
+            maxFileBytes = null, failed = false)
+        val folders = listOf(SharedFolderEntry("folder-1", "Design notes", true), SharedFolderEntry("folder-2", "Design notes", true))
+        val upload = SharedFoldersPage.Upload(SharedFolderRow(export, "Destination", "Mira's laptop", "Destination"),
+            SharedFolderDirectory("root", "Destination"), null, SharedFolderListing.Ready(folders), null, work)
+        val snapshot = SharedFoldersSnapshot(context, owner, upload, SharedFoldersAvailability.Ready,
+            setOf(SharedFoldersCapability.AddFiles))
+        val actions = mutableListOf<SharedFoldersIntent>()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val previousScale = RuntimeEnvironment.getFontScale()
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        var ui: CenteralNativeUi? = null
+        var workspace: SharedFoldersWorkspaceView? = null
+        try {
+            RuntimeEnvironment.setFontScale(1f)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            val visibilityProperty = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.setProperty(visibilityProperty, "true")
+            try { controller.setup().visible() } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityProperty)
+                else System.setProperty(visibilityProperty, previousVisibility)
+            }
+            val native = CenteralNativeUi(controller.get(), dark = false)
+            ui = native
+            val mounted = SharedFoldersWorkspaceView(native, snapshot, FilesTabInputEpoch(), actions::add)
+            workspace = mounted
+            controller.get().setContentView(mounted)
+            native.bindWindow(mounted)
+            fun control(handle: String) = descendants(mounted).single { it.tag == "shared:upload-item:$handle" }
+            val controls = folders.map { control(it.handle) }
+            fun settle() {
+                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                do {
+                    shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                    val decor = controller.get().window.decorView
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY))
+                    decor.layout(0, 0, 960, 720)
+                    if (controls.all { control ->
+                            val visible = Rect()
+                            control.isAttachedToWindow && control.width > 0 && control.height > 0 && !control.isLayoutRequested &&
+                                control.getLocalVisibleRect(visible) && visible == Rect(0, 0, control.width, control.height) &&
+                                mounted.boundsInRoot.contains(control.boundsInRoot)
+                        }) return
+                    Thread.sleep(2)
+                } while (System.nanoTime() < end)
+                fail("Upload destination buttons did not become visible in the mounted window")
+            }
+            fun accessibleName(control: View): String? {
+                val node = requireNotNull(control.createAccessibilityNodeInfo())
+                try {
+                    assertTrue(node.isVisibleToUser && node.isEnabled && node.isClickable)
+                    assertEquals("android.widget.Button", node.className.toString())
+                    assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                    val visible = Rect()
+                    assertTrue(control.getLocalVisibleRect(visible))
+                    assertEquals(Rect(0, 0, control.width, control.height), visible)
+                    return node.contentDescription?.toString()
+                } finally { node.recycle() }
+            }
+            settle()
+            controller.windowFocusChanged(true)
+            val names = controls.map(::accessibleName)
+            assertTrue(actions.isEmpty())
+            controls.forEach { assertTrue(it.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)) }
+            val originalActions = folders.map {
+                SharedFoldersIntent.ListUploadDirectory(context, export, work.operationId, work.operationRevision, it.handle)
+            }
+            assertEquals(originalActions, actions)
+            assertEquals(folders.map { "Open folder ${it.name}; item ${it.handle}" }, names)
+
+            val nextContext = context.copy(revision = 10)
+            val nextWork = work.copy(operationRevision = 4)
+            val renamed = listOf(folders[0].copy(name = "Design archive"), folders[1])
+            mounted.bind(snapshot.copy(context = nextContext,
+                page = upload.copy(entries = SharedFolderListing.Ready(renamed), work = nextWork)), actions::add)
+            renamed.forEachIndexed { index, entry -> assertSame(controls[index], control(entry.handle)) }
+            settle()
+            assertEquals("Rebinding must not dispatch an upload action", originalActions, actions)
+            assertEquals(renamed.map { "Open folder ${it.name}; item ${it.handle}" }, controls.map(::accessibleName))
+            controls.forEach { assertTrue(it.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)) }
+            assertEquals(originalActions + renamed.map {
+                SharedFoldersIntent.ListUploadDirectory(nextContext, export, nextWork.operationId, nextWork.operationRevision, it.handle)
+            }, actions)
+        } finally {
+            workspace?.close()
+            ui?.close()
+            controller.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(previousScale)
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPause)
         }
     }
 

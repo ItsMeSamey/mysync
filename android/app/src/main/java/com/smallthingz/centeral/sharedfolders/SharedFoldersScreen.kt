@@ -886,7 +886,8 @@ internal class SharedFoldersWorkspaceView(
                     label(page.share.name, NativeTypographyRole.TITLE_MEDIUM)
                     label("From ${sharedDeviceLabel(page.share)} | Read-only", NativeTypographyRole.BODY_MEDIUM)
                     label(page.directory.name, NativeTypographyRole.TITLE_SMALL)
-                    button(if (details == page.share.export) "Hide details" else "Details", tier = CenteralButtonTier.TEXT, click = { details = if (details == page.share.export) null else page.share.export; redraw() })
+                    button(if (details == page.share.export) "Hide details" else "Details", id = sharedFolderControlId("details", page.share.export),
+                        tier = CenteralButtonTier.TEXT, click = { details = if (details == page.share.export) null else page.share.export; redraw() })
                     if (details == page.share.export) {
                         SharedFolderIdentity(page.share.export)
                         label("Directory: ${page.directory.handle}")

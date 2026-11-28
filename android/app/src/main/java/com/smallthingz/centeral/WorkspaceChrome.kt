@@ -134,7 +134,12 @@ internal class WorkspaceChrome(
     private val restoreChooser = Runnable { restoreChooserIfReady() }
     private var destination = MobileTab.Overview
     private var layoutMode: MainRootNavigationLayout? = null
-    private data class NavigationFocusHandoff(val destination: MobileTab, val target: View, val fallback: View?)
+    private data class NavigationFocusHandoff(
+        val destination: MobileTab,
+        val target: View,
+        val fallback: View?,
+        val closingChooser: Boolean,
+    )
     private var navigationFocusHandoff: NavigationFocusHandoff? = null
     private data class NavigationFocusRestore(val destination: MobileTab, val selected: MobileTab, val fallback: View)
     private var navigationFocusRestore: NavigationFocusRestore? = null
@@ -484,9 +489,12 @@ internal class WorkspaceChrome(
         val maxButtonWidth = barButtons.values.maxOf { it.preferredWidth(false) }
         val next = mainRootNavigationLayout(width, resources.displayMetrics.density, maxButtonWidth, primary.size)
         if (layoutMode != next) {
+            val wasChooser = layoutMode == MainRootNavigationLayout.Chooser
+            // The sheet can own window focus while its keyboard opener retains focus in this window.
+            val closingFocusedChooser = wasChooser && modal != null && chooser.isFocused && !chooser.isInTouchMode
             // A resize changes the navigation's presentation, not the user's keyboard target.
             // Capture only a focused navigation control; an editor in the page keeps its focus.
-            val focused = findFocus().takeIf { hasWindowFocus() }
+            val focused = findFocus().takeIf { hasWindowFocus() || closingFocusedChooser }
             val focusedTab = (barButtons.entries + railButtons.entries)
                 .firstOrNull { it.value === focused }?.key
                 ?: MobileTab.Account.takeIf { focused === settings.accessibilityAction }
@@ -503,7 +511,6 @@ internal class WorkspaceChrome(
                 }
             }
             navigationFocusHandoff = null
-            val wasChooser = layoutMode == MainRootNavigationLayout.Chooser
             layoutMode = next
             rail.visibility = if (next == MainRootNavigationLayout.Rail) VISIBLE else GONE
             bottom.visibility = if (next == MainRootNavigationLayout.Rail) GONE else VISIBLE
@@ -521,7 +528,9 @@ internal class WorkspaceChrome(
             if (replacement != null && replacement !== focused) {
                 // Hiding the old control may make Android choose a temporary fallback.
                 // A different focus owner before layout wins over this handoff.
-                navigationFocusHandoff = NavigationFocusHandoff(checkNotNull(focusDestination), replacement, rootView.findFocus())
+                navigationFocusHandoff = NavigationFocusHandoff(
+                    checkNotNull(focusDestination), replacement, rootView.findFocus(), closingFocusedChooser,
+                )
             }
         }
         val density = resources.displayMetrics.density
@@ -583,7 +592,7 @@ internal class WorkspaceChrome(
         if (pendingChooser != null) post(restoreChooser)
         val handoff = navigationFocusHandoff ?: return
         navigationFocusHandoff = null
-        if (closed || !isAttachedToWindow || !hasWindowFocus() ||
+        if (closed || !isAttachedToWindow || (!hasWindowFocus() && !handoff.closingChooser) ||
             rootView.findFocus() !== handoff.fallback || !handoff.target.isShown) return
         if (handoff.target.requestFocus()) {
             // A focused but unselected destination may differ from the selected rail row.

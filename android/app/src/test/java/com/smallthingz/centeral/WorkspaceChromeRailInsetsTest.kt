@@ -112,6 +112,10 @@ class WorkspaceChromeRailInsetsTest {
             bind(tab)
         }
 
+        fun windowFocus(focused: Boolean) {
+            controller.windowFocusChanged(focused)
+        }
+
         fun resize(w: Int, h: Int) {
             width = w
             height = h
@@ -527,6 +531,79 @@ class WorkspaceChromeRailInsetsTest {
         }
         assertEquals(listOf(MobileTab.People), selections)
         assertTrue(dialogs().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h800dp-land-mdpi")
+    fun resizingWithOpenCompactChooserReturnsKeyboardFocusToSelectedSection() {
+        for (focusEditor in listOf(false, true)) withScene(2f, automaticVsync = true) {
+            val editor = android.widget.EditText(activity).apply { setText("Newer input") }
+            chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
+            resize(360, 800)
+            bind(MobileTab.People)
+            frame()
+            val opener = root.button("People · Choose section")
+            assertTrue(opener.requestFocusFromTouch())
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+            }
+            await("Compact chooser attaches") { dialogs().singleOrNull()?.window?.decorView?.isAttachedToWindow == true }
+            val dialog = dialogs().single()
+            val decor = requireNotNull(dialog.window).decorView
+            windowFocus(false)
+            if (!decor.hasWindowFocus()) {
+                Shadow.extract<ShadowViewRootImpl>(requireNotNull(decor.parent)).callWindowFocusChanged(true)
+            }
+            val apps = decor.button("Apps")
+            await("Chooser receives window focus with its Apps choice visible") {
+                val visible = Rect()
+                decor.hasWindowFocus() && !root.hasWindowFocus() && apps.height > 0 &&
+                    apps.getLocalVisibleRect(visible) && visible.height() == apps.height
+            }
+            assertTrue(apps.requestFocusFromTouch())
+            assertSame(apps, decor.findFocus())
+            assertTrue(decor.hasWindowFocus())
+            assertFalse(root.hasWindowFocus())
+            assertFalse(opener.isInTouchMode)
+            assertSame(opener, root.findFocus())
+
+            // The host can finish reflow before the window manager returns focus from the sheet.
+            width = 900
+            root.layoutParams = root.layoutParams.apply { width = 900 }
+            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            assertFalse(opener.isShown)
+            assertFalse(dialog.isShowing)
+            assertFalse(root.hasWindowFocus())
+            if (focusEditor) {
+                assertNotSame("The editor must differ from the fallback captured during measure", editor, root.findFocus())
+                assertTrue(editor.requestFocusFromTouch())
+                editor.setSelection(2, 5)
+                assertSame(editor, root.findFocus())
+            }
+            assertFalse("Layout must run before host window focus returns", root.hasWindowFocus())
+            root.layout(0, 0, width, height)
+            assertFalse(root.hasWindowFocus())
+            val people = root.button("People")
+            val expectedFocus = if (focusEditor) editor else people
+            assertSame("Layout must honor the latest keyboard focus choice", expectedFocus, root.findFocus())
+            if (focusEditor) {
+                assertEquals(2, editor.selectionStart)
+                assertEquals(5, editor.selectionEnd)
+            }
+
+            windowFocus(true)
+            await("Host window focus returns after the chooser closes") { root.hasWindowFocus() }
+            assertSame("Window focus gain must preserve the layout's keyboard owner", expectedFocus, root.findFocus())
+            if (focusEditor) {
+                assertEquals(2, editor.selectionStart)
+                assertEquals(5, editor.selectionEnd)
+            }
+            assertEquals(MobileTab.People, selected)
+            assertTrue(people.isSelected)
+            assertTrue(selections.isEmpty())
+            assertTrue(dialogs().isEmpty())
+        }
     }
 
     @Test

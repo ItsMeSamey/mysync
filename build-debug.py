@@ -63,7 +63,7 @@ def validate_source_checkout(os_name: str) -> None:
         required.append("../centeralsync/android/feature/build.gradle.kts")
     missing = [relative for relative in required if not (ROOT / relative).is_file()]
     if missing:
-        fail("Missing sibling sources. Follow HANDOFF.md for the pinned checkouts:\n  "
+        fail("Missing sibling sources. See handoff-sources.json for the pinned checkouts:\n  "
              + "\n  ".join(missing))
     if os_name != "android" and not (ROOT / "assets/SpaceGrotesk.ttf").is_file():
         fail("Missing assets/SpaceGrotesk.ttf. See README.md and run "

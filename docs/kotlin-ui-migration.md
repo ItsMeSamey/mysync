@@ -4,9 +4,8 @@ Round 22 fixes delayed Name restoration overriding newer accepted Cancel
 keyboard focus. The causal regression now passes on SDK 28/35; with controls
 and Main-hosted preservation checks, 16 final JVM cases passed. Fresh Main and
 Sync Debug/Release builds and APK checks passed on the identical source
-inventory. The new APKs have not been installed. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact artifacts and [Platform readiness](platform-readiness.md) for every
+inventory. The new APKs have not been installed. See
+[Platform readiness](platform-readiness.md) for every
 declared architecture's validation disposition. Production readiness remains
 incomplete.
 
@@ -16,9 +15,7 @@ Round 21 adds physical standalone Sync evidence for the current round-17 QA APK:
 IME-first Back preserves a named Send-only draft; a second Back cancels; fresh
 Add resets Name and mode; Cancel and ordinary root Back restore the exact caller.
 No folder selection/save, Activity recreation or predictive gesture is claimed.
-Main's current APK still needs physical validation. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for artifact identity, retained interruptions and remaining work. Production
+Main's current APK still needs physical validation. Production
 readiness remains incomplete.
 
 ## Round 17 build and JVM evidence
@@ -36,9 +33,7 @@ Fresh Main/Sync Debug and Release APKs match the complete final test inventories
 Package/API28/37, attribution, alignment and QA-signing payload checks passed;
 Main completed R8/vital lint and Sync completed vital lint. Independent artifact
 reviews accepted all six APKs. The complete 175-member evidence archive was
-verified locally and on DC. Installation occurred later in round 21. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact identities and the current desktop follow-up. Production readiness remains
+verified locally and on DC. Installation occurred later in round 21. Production readiness remains
 incomplete.
 
 ## Earlier qualification history
@@ -56,8 +51,7 @@ notices, alignment and QA-signing payload checks; Release completed R8 and vital
 lint. Independent artifact review accepted all three APKs. The complete
 186-member evidence archive was verified locally and on DC. No phone update or
 physical recreation is claimed.
-See the [active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact identities and limits. Production readiness remains incomplete.
+Production readiness remains incomplete.
 
 Round 15 keeps appearance guidance usable at 320×480/font scale 2 with system-bar
 insets. A five-line navigation warning could collapse the Settings viewport to
@@ -72,9 +66,7 @@ source inventory and pass package/API, notice, alignment and guidance-payload
 checks; Release completed R8 and vital lint. Independent artifact review accepted
 the three APKs, and all 175 evidence-archive members were verified locally and on
 DC. The phone still has the round-14 Release: this round does not claim a device
-update or physical system-bar check. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact identities and the current continuation.
+update or physical system-bar check.
 
 Round 14 prevents ordinary destination selection from discarding an unsaved
 appearance preview after one system Back. The draft stays visible with Apply/Undo
@@ -89,9 +81,7 @@ preserving the package set and incoming launcher. Main119 subsequently passed
 ordinary ADB Tab-to-Files, Enter and exact Home return on this Release. This
 does not qualify physical recreation or the appearance-discard sequence.
 Independent artifact review accepted the three APKs, and the complete
-137-member build/test evidence archive was independently verified on DC. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact artifact identities, evidence and remaining work.
+137-member build/test evidence archive was independently verified on DC.
 
 Round 13 preserves Main's keyboard navigation destination across Activity
 recreation independently of the selected page, while yielding to newer input
@@ -102,18 +92,14 @@ vital lint. Independent review accepted the exact artifact/source linkage and
 the complete evidence archive was verified on DC. Main update115 installed the
 Release with its exact hash, package set and incoming launcher preserved.
 Physical keyboard attempts 116/117 remain incomplete: their parser/time-reserve
-holds and verified caller restoration are retained separately. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for artifact identities and the precise scope of the current qualification.
+holds and verified caller restoration are retained separately.
 
 Round 12 changes production UI behavior: Main preserves keyboard navigation focus
 through bar/rail/chooser transitions and keeps a focused rail row visible after
 height reflow. Sync gives accepted child accessibility reveals precedence over
 pending folder-draft scroll restoration. The three baseline defects reproduced
 on SDK 28 and 35; all 31 final selected local JVM checks passed. Source and
-retained-runtime reviews accepted the final changes. See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for current artifact identities, physical evidence and remaining work.
+retained-runtime reviews accepted the final changes.
 
 The round-7/8 source follow-up fixes Settings editor clipping after
 font reflow and deferred Sync Setup focus restoration. Main passed three
@@ -140,9 +126,6 @@ Main navigation rejection and passing diagnostic retries remain recorded; the
 new fixture now waits for current layout/input readiness before one click.
 Production is unchanged; physical rotation and full screen-reader behavior
 remain unqualified.
-See the
-[active handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for exact evidence and remaining work.
 
 The preceding source follow-up resets interrupted Back confirmations, gates theme
 choices during Apply, and retains Sync folder-draft scroll across recreation.
@@ -151,10 +134,7 @@ Fresh Debug/Release builds and artifact checks passed for both apps. Main's
 verified Release and Sync's Release installed in place with the package set,
 QA apps and exact launcher preserved. Main's ordinary Settings preview,
 discard-warning and Undo flow passed on the physical phone, as did Sync's
-draft entry/cancellation flow with the keyboard open. The retained capture
-limitation and unfinished checks are in the
-[current handoff](../HANDOFF.md#active-continuation-kotlin-ui-and-platform-readiness)
-for the exact scope and continuation. The release evidence below predates these
+draft entry/cancellation flow with the keyboard open. The release evidence below predates these
 changes except where explicitly identified as the council follow-up.
 
 The council's Linux Enter correction passed its red/green Iced event test and

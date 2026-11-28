@@ -81,7 +81,7 @@ class SourcePreparationTests(unittest.TestCase):
                     build.validate_source_checkout(target)
             build.validate_source_checkout("android")
             (self.root / "centeralssh/crates/process-wrap/Cargo.toml").unlink()
-            with self.assertRaisesRegex(SystemExit, r"HANDOFF.md[\s\S]*process-wrap"):
+            with self.assertRaisesRegex(SystemExit, r"handoff-sources\.json[\s\S]*process-wrap"):
                 build.validate_source_checkout("android")
 
     def test_only_retained_vendor_source_is_exempt_from_tree_check(self):

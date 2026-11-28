@@ -113,7 +113,7 @@ def main() -> None:
             for path in paths:
                 properties = path.with_suffix(".properties")
                 if not properties.is_file():
-                    raise ValueError(f"Missing {properties}; obtain the sibling checkouts from HANDOFF.md")
+                    raise ValueError(f"Missing {properties}; obtain the sibling checkouts listed in handoff-sources.json")
             # Both companions use exactly the same launcher.
             launcher = None
 

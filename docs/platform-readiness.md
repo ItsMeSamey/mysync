@@ -1,15 +1,13 @@
 # Platform readiness
 
 Production readiness remains incomplete. Build targets describe intended support;
-the evidence below describes what has actually been qualified. The source and
-artifact checkpoint is in [HANDOFF.md](../HANDOFF.md). First-party licensing is
+the evidence below describes what has actually been qualified. First-party licensing is
 GPL-3.0-only; imported components retain their notices.
 
 Round 26 publishes the Android Mode cancellation fix in Sync
 `f2962b3d4fb1fbd78a7a671b77c9dca36bdc32f5`. Six selected standalone JVM cases passed on
 SDK 28/35. Main ARM64 and universal Sync Debug/Release and QA checks passed on
-the same source inventory. The exact six APK identities and the verified
-242-entry R26 archive are recorded in [the current handoff](../HANDOFF.md#current-checkpoint-r26-publication-and-r2829-findings).
+the same source inventory.
 R26 physical validation remains open.
 
 | Target | Qualified evidence | Remaining release validation |

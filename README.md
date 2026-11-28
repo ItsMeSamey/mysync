@@ -1,7 +1,7 @@
 # Centeral
 
-For the source-only continuation snapshot, start with [HANDOFF.md](HANDOFF.md).
-It identifies the matching sibling repositories and remaining work. See
+For the source-only snapshot, use [handoff-sources.json](handoff-sources.json)
+for the matching sibling revisions and checkout layout. See
 [Platform readiness](docs/platform-readiness.md) for architecture-specific build
 and native-validation gaps. Fonts,
 wrapper JARs, dependency caches and compiled applications are deliberately

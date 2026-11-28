@@ -677,6 +677,46 @@ impl<M> Widget<M, Theme, Renderer> for Field<'_, M> {
         viewport: &Rectangle,
     ) {
         self.reconcile(tree);
+        if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            text: Some(text), ..
+        }) = event
+            && text.chars().nth(1).is_some()
+            && !text.chars().any(char::is_control)
+        {
+            // Dead-key fallback can deliver several characters in one key event.
+            // Preserve stock shortcuts, then insert the complete text through the
+            // same editor instead of its first-character-only KeyPressed path.
+            let mut key = event.clone();
+            if let Event::Keyboard(iced::keyboard::Event::KeyPressed { text, .. }) = &mut key {
+                *text = None;
+            }
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                &key,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if !shell.is_event_captured() {
+                let commit = Event::InputMethod(iced::advanced::input_method::Event::Commit(
+                    text.to_string(),
+                ));
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &commit,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+            return;
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,

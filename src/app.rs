@@ -36810,6 +36810,116 @@ pub(crate) mod tests {
             }
 
             #[test]
+            fn files_name_keeps_complete_composed_key_text_and_shortcuts() {
+                for (logical, text, code, modifiers, after_backspace) in [
+                    ("b", "^b", key::Code::KeyB, keys::Modifiers::empty(), "^"),
+                    ("B", "^B", key::Code::KeyB, keys::Modifiers::SHIFT, "^"),
+                    (
+                        "e\u{301}",
+                        "e\u{301}",
+                        key::Code::KeyE,
+                        keys::Modifiers::empty(),
+                        "",
+                    ),
+                    ("👩‍💻", "👩‍💻", key::Code::KeyU, keys::Modifiers::empty(), ""),
+                ] {
+                    let mut state = files_render_state(F::Draft, ThemeMode::Light);
+                    let mut harness = Harness::with_bundled_font(Size::new(520.0, 480.0));
+                    harness.settle(&mut state);
+                    let name = files_render_id("folder-name");
+                    harness.focus(&state, &name);
+                    harness.with_ui(&state, |ui, renderer| {
+                        let mut selection = SelectName {
+                            id: Id::from(name.clone()),
+                            matches: 0,
+                        };
+                        ui.operate(renderer, &mut selection);
+                        assert_eq!(selection.matches, 1);
+                    });
+
+                    // Stock Select All must take precedence even with multi-character
+                    // text. The following replacement proves it selected the suffix too.
+                    let (messages, statuses) = harness.event(
+                        &state,
+                        &[
+                            iced::Event::Keyboard(keys::Event::ModifiersChanged(
+                                keys::Modifiers::COMMAND,
+                            )),
+                            iced::Event::Keyboard(keys::Event::KeyPressed {
+                                key: keys::Key::Character("a".into()),
+                                modified_key: keys::Key::Character("a".into()),
+                                physical_key: key::Physical::Code(key::Code::KeyA),
+                                location: keys::Location::Standard,
+                                modifiers: keys::Modifiers::COMMAND,
+                                text: Some("^a".into()),
+                                repeat: false,
+                            }),
+                        ],
+                    );
+                    assert_eq!(statuses[1], iced::event::Status::Captured);
+                    assert!(
+                        messages.is_empty(),
+                        "Select All must not insert its text: {messages:?}"
+                    );
+
+                    let (mut messages, statuses) = harness.event(
+                        &state,
+                        &[
+                            iced::Event::Keyboard(keys::Event::ModifiersChanged(modifiers)),
+                            iced::Event::Keyboard(keys::Event::KeyPressed {
+                                key: keys::Key::Character(logical.to_lowercase().into()),
+                                modified_key: keys::Key::Character(logical.into()),
+                                physical_key: key::Physical::Code(code),
+                                location: keys::Location::Standard,
+                                modifiers,
+                                text: Some(text.into()),
+                                repeat: false,
+                            }),
+                        ],
+                    );
+                    assert_eq!(statuses[1], iced::event::Status::Captured);
+                    assert!(
+                        matches!(messages.as_slice(), [Message::Files(FMessage::NameChanged(value))]
+                            if value == text),
+                        "one key event must replace the selected name with all text {text:?}: {messages:?}"
+                    );
+                    // Apply only the emitted local edit. No work may be scheduled.
+                    let edit = update(&mut state, messages.remove(0));
+                    assert_eq!(edit.units(), 0);
+                    drop(edit);
+                    assert_eq!(harness.inspect(&state).focused, [Id::from(name.clone())]);
+
+                    // Harness rebuilds the production view with its retained widget cache.
+                    // Do not refocus or reset selection before checking the resulting cursor.
+                    let (messages, statuses) = harness.event(
+                        &state,
+                        &[
+                            iced::Event::Keyboard(keys::Event::ModifiersChanged(
+                                keys::Modifiers::empty(),
+                            )),
+                            iced::Event::Keyboard(keys::Event::KeyPressed {
+                                key: keys::Key::Named(key::Named::Backspace),
+                                modified_key: keys::Key::Named(key::Named::Backspace),
+                                physical_key: key::Physical::Code(key::Code::Backspace),
+                                location: keys::Location::Standard,
+                                modifiers: keys::Modifiers::empty(),
+                                text: None,
+                                repeat: false,
+                            }),
+                        ],
+                    );
+                    assert_eq!(statuses[1], iced::event::Status::Captured);
+                    assert!(
+                        matches!(messages.as_slice(), [Message::Files(FMessage::NameChanged(value))]
+                            if value == after_backspace),
+                        "Backspace must remove the final complete grapheme: {messages:?}"
+                    );
+                    assert_eq!(harness.inspect(&state).focused, [Id::from(name)]);
+                    assert!(state.service_runtime.is_none() && state.swarm.is_none());
+                }
+            }
+
+            #[test]
             fn files_name_selection_survives_runtime_health_insertion_and_removal() {
                 for mode in [ThemeMode::Light, ThemeMode::Dark] {
                     for health_initially_visible in [false, true] {

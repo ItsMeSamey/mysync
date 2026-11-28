@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.doOnNextLayout
+import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.startup.AppInitializer
@@ -488,25 +489,82 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         assertTrue(backend.actions.none { it is SyncForegroundAction.CheckCompletedPeer })
     }
 
-    @Test @Config(qualifiers = "w900dp-h480dp-land-mdpi") fun quietResultUsesOneLineOnlyWhenItFits() {
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h480dp-land-mdpi")
+    fun quietResultUsesOneLineOnlyWhenItFits() {
         val quiet = set.copy(lastConflictCount = 0, lastConflictMs = 0)
         val result = SyncLocalResultView.Recorded(SyncLocalResult(quiet.lastSyncMs, 0, 0, 0, quiet.mode, "fixture-provider"))
         val snapshot = initial.copy(sets = listOf(quiet), localResults = mapOf(quiet.id to result))
         open(snapshot, 1f)
-        val stamp = syncLocalResultText(quiet, result, root.resources.configuration.locales[0]).recordedTime
-        val combined = label("Last local sync: $stamp · No changes")
+        val locale = root.resources.configuration.locales[0]
+        val stamp = requireNotNull(syncLocalResultText(quiet, result, locale).recordedTime)
+        val originalText = "Last local sync: $stamp · No changes"
+        val combined = label(originalText)
         fullyLaidOut(combined)
         assertEquals(1, combined.lineCount)
         assertNull(text(root, "No changes in the last sync."))
         val renamed = quiet.copy(name = "Renamed quiet folder")
         backend.publish(snapshot.copy(sets = listOf(renamed)))
         label(renamed.name)
-        assertSame(combined, label("Last local sync: $stamp · No changes"))
+        assertSame(combined, label(originalText))
+        fullyLaidOut(combined)
+
+        val details = requireNotNull(button(root, "Details & sharing"))
+        assertNull(text(root, "This account"))
+        val changes = mutableListOf<String>()
+        val watcher = combined.doOnTextChanged { value, _, _, _ -> changes.add(value.toString()) }
+        assertTrue(details.performClick())
+        await("Expanded details did not finish layout") {
+            val owner = text(root, "This account")
+            details.label.getText() == "Hide details & sharing" && owner != null &&
+                owner.isLaidOut && owner.height > 0 && !owner.isLayoutRequested && !root.isLayoutRequested
+        }
+        assertSame(combined, label(originalText))
+        fullyLaidOut(combined)
+        assertEquals("Unchanged timestamp was rewritten: $changes", 0, changes.size)
+
+        val later = renamed.copy(lastSyncMs = renamed.lastSyncMs + TimeUnit.DAYS.toMillis(1))
+        val laterResult = SyncLocalResultView.Recorded(result.result.copy(completedAtMs = later.lastSyncMs))
+        val laterStamp = requireNotNull(syncLocalResultText(later, laterResult, locale).recordedTime)
+        assertNotEquals(stamp, laterStamp)
+        val laterText = "Last local sync: $laterStamp"
+        val laterCombined = "$laterText · No changes"
+        backend.publish(snapshot.copy(sets = listOf(later), localResults = mapOf(later.id to laterResult)))
+        assertSame(combined, label(laterCombined))
+        fullyLaidOut(combined)
+        assertEquals(laterCombined, changes.lastOrNull())
+        combined.removeTextChangedListener(watcher)
+
+        val wideWidth = root.width
+        val originalWidthParam = root.layoutParams.width
         val narrowerPane = combined.paint.measureText(combined.text.toString()).toInt()
+        assertTrue(narrowerPane in 1 until wideWidth)
         root.layoutParams = root.layoutParams.apply { width = narrowerPane }
         await("Narrow card did not split the complete timestamp and result") {
-            text(root, "Last local sync: $stamp") === combined && text(root, "No changes in the last sync.") != null
+            root.width == narrowerPane && text(root, laterText) === combined &&
+                text(root, "No changes in the last sync.") != null
         }
+        fullyLaidOut(combined)
+        fullyLaidOut(label("No changes in the last sync."))
+
+        root.layoutParams = root.layoutParams.apply { width = originalWidthParam }
+        await("Widened card did not recombine the updated timestamp and result") {
+            root.width == wideWidth && text(root, laterCombined) === combined &&
+                text(root, "No changes in the last sync.") == null
+        }
+        fullyLaidOut(combined)
+        assertEquals(1, combined.lineCount)
+
+        val counted = SyncLocalResultView.Recorded(laterResult.result.copy(outgoingChanges = 2))
+        backend.publish(snapshot.copy(sets = listOf(later), localResults = mapOf(later.id to counted)))
+        assertSame(combined, label(laterText))
+        fullyLaidOut(combined)
+        fullyLaidOut(label(requireNotNull(syncLocalResultText(later, counted, locale).detail)))
+        assertNull(text(root, laterCombined))
+
+        backend.publish(snapshot.copy(sets = listOf(later), localResults = mapOf(later.id to laterResult)))
+        assertSame(combined, label(laterCombined))
+        fullyLaidOut(combined)
+        assertNull(text(root, "No changes in the last sync."))
     }
 
     @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-notnight-mdpi")

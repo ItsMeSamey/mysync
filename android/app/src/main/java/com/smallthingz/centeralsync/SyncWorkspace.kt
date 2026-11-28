@@ -164,8 +164,8 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
             }
         }
         label("mode", set.mode.label)
-        val stamp = resultText.recordedTime.takeIf { belongs && activity == null }
-        val stampLabel = stamp?.let { label("stamp", "Last local sync: $it") }
+        val stamp = resultText.recordedTime.takeIf { belongs && activity == null }?.let { "Last local sync: $it" }
+        val stampLabel = stamp?.let { label("stamp", it, deferText = true) }
         if (set.accountId == null) {
             label("confirm-needed", "Account confirmation needed")
             label("confirm-hint", "Confirm which account owns this folder before syncing.")
@@ -187,7 +187,7 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
         }
         val detail = label("result", if (stamp == null) resultText.fullText else resultText.detail.orEmpty())
         val recorded = (result as? SyncLocalResultView.Recorded)?.result
-        fitResult(stampLabel, detail, recorded != null && recorded.mode == set.mode && recorded.outgoingChanges == 0 &&
+        fitResult(stampLabel, stamp.orEmpty(), detail, recorded != null && recorded.mode == set.mode && recorded.outgoingChanges == 0 &&
             recorded.incomingChanges == 0 && recorded.conflicts == 0 && set.lastConflictCount == 0)
         syncConflictHistory(set, locale)?.let { label("conflicts", it) }
         if (unknown) label("unknown", "Folder access hasn’t been verified.")

@@ -73,7 +73,8 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
     }
 
     fun label(key: String, value: String, title: Boolean = false, selectable: Boolean = false,
-              error: Boolean = false, live: Boolean = false, maxLines: Int = Int.MAX_VALUE): NativeText {
+              error: Boolean = false, live: Boolean = false, maxLines: Int = Int.MAX_VALUE,
+              deferText: Boolean = false): NativeText {
         val text = retain("text:$key") {
             NativeText(context, theme.colors.pageControls,
                 if (title) NativeTextStyle(20f, 26f, 600) else NativeTextStyle(14f, 20f),
@@ -88,18 +89,23 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
         text.ellipsize = TextUtils.TruncateAt.END.takeIf { maxLines != Int.MAX_VALUE }
         text.applyPalette(theme.colors.pageControls)
         if (error) text.setTextColor(theme.colors.error)
-        if (!TextUtils.equals(text.text, value)) text.text = value
+        if (!deferText && !TextUtils.equals(text.text, value)) text.text = value
         return text
     }
 
-    fun fitResult(stamp: NativeText?, detail: NativeText, canCombine: Boolean) {
-        if (stamp == null || !canCombine) {
+    fun fitResult(stamp: NativeText?, fullStamp: String, detail: NativeText, canCombine: Boolean) {
+        if (stamp == null) {
             detail.visibility = View.VISIBLE
             return
         }
-        inlineResult = InlineResult(stamp, detail, stamp.text.toString())
+        // The retained label can already contain the combined text; keep its raw value separate.
+        inlineResult = if (canCombine) InlineResult(stamp, detail, fullStamp) else null
         // A snapshot can rebind the timestamp without changing the card's measured dimensions.
-        if (width > 0) fitInlineResult(width)
+        if (canCombine && width > 0) fitInlineResult(width)
+        else {
+            if (!TextUtils.equals(stamp.text, fullStamp)) stamp.text = fullStamp
+            detail.visibility = View.VISIBLE
+        }
     }
 
     private fun fitInlineResult(cardWidth: Int) {

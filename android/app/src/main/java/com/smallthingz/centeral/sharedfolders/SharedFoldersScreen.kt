@@ -852,8 +852,6 @@ internal class SharedFoldersWorkspaceView(
                     returnFocusTo(sharedFolderControlId("browse", page.share.export))
                     emit(back)
                 })
-                label(page.share.name, NativeTypographyRole.TITLE_MEDIUM)
-                label("From ${sharedDeviceLabel(page.share)} | Read-only", NativeTypographyRole.BODY_MEDIUM)
                 if (page.status == SharedFolderBrowseStatus.Closing) label("Closing this folder...")
                 if (page.status == SharedFolderBrowseStatus.Uncertain && page.copy == null) {
                     label("This folder needs cleanup before you can open another one.")
@@ -866,6 +864,13 @@ internal class SharedFoldersWorkspaceView(
                 page.copy?.let { copy -> SharedCopyCard(copy, page.share.export, snapshot, emit) }
 
                 scrollBody {
+                    // Long names must not consume the listing or hide fixed copy actions.
+                    page.copy?.let { copy ->
+                        label(copy.fileName, NativeTypographyRole.BODY_SMALL)
+                        label("Destination: ${copy.destinationLabel}", NativeTypographyRole.BODY_SMALL)
+                    }
+                    label(page.share.name, NativeTypographyRole.TITLE_MEDIUM)
+                    label("From ${sharedDeviceLabel(page.share)} | Read-only", NativeTypographyRole.BODY_MEDIUM)
                     label(page.directory.name, NativeTypographyRole.TITLE_SMALL)
                     button(if (details == page.share.export) "Hide details" else "Details", tier = CenteralButtonTier.TEXT, click = { details = if (details == page.share.export) null else page.share.export; redraw() })
                     if (details == page.share.export) {
@@ -942,8 +947,6 @@ internal class SharedFoldersWorkspaceView(
 
     private fun SharedCopyCard(copy: SharedFolderCopy, export: SharedFolderExport, snapshot: SharedFoldersSnapshot, emit: (SharedFoldersIntent) -> Unit) {
         group(copy.operationId) {
-            label(copy.fileName, NativeTypographyRole.BODY_SMALL)
-            label("Destination: ${copy.destinationLabel}", NativeTypographyRole.BODY_SMALL)
             label(when (copy.state) {
                 SharedCopyState.Copying -> if (copy.copiedBytes != null && copy.totalBytes != null)
                     "Copying: ${copy.copiedBytes} of ${copy.totalBytes} bytes" else "Copying..."

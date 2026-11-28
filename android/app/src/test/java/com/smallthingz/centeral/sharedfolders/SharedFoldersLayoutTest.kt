@@ -79,7 +79,7 @@ class SharedFoldersLayoutTest {
     @Test @Config(qualifiers = "w960dp-h720dp-land-mdpi")
     fun overviewAndExplicitActionsRemainBoundAtWideSize() = exercise(960, 720, 1f, ThemeMode.Light)
 
-    @Test @Config(qualifiers = "w412dp-h800dp-port-mdpi")
+    @Test @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
     fun reviewBrowseAndCleanupRemainReachableAtLargeText() = exercise(412, 800, 2f, ThemeMode.Dark)
 
     private fun exercise(width: Int, height: Int, scale: Float, theme: ThemeMode) {
@@ -95,7 +95,9 @@ class SharedFoldersLayoutTest {
         val uploadConfirmation = SharedFolderUploadWork("upload-original", 3, SharedUploadState.Confirmation,
             "New project notes.txt", "source-original", 512, "1".repeat(64), null, false, false,
             false, true, true, false, false, 67_108_864, false)
-        val upload = SharedFoldersPage.Upload(remote, SharedFolderDirectory("upload-root", "Reference documents"), null,
+        val upload = SharedFoldersPage.Upload(
+            remote.copy(name = if (scale == 2f) "W".repeat(240) else remote.name),
+            SharedFolderDirectory("upload-root", "Reference documents"), null,
             SharedFolderListing.Ready(emptyList()), null, uploadConfirmation.copy(state = SharedUploadState.Browsing,
                 destinationName = null, pickerId = null, capturedSize = null, capturedSha256 = null,
                 canPrepareSource = true, canConfirm = false))
@@ -390,6 +392,28 @@ class SharedFoldersLayoutTest {
             click("Browse"); frame("browse") { nodes().any { has(it, "Project notes.txt") } }
             reveal("Save copy..."); bounds("Save copy...")
             entryGeometry("Project notes.txt", inline = width >= 960 && scale == 1f)
+            if (scale == 2f) {
+                val longName = "W".repeat(240)
+                val originalControl = tagged("shared:item:file-1")
+                val priorActions = actions.toList()
+                current = current.copy(page = browse.copy(share = remote.copy(name = longName),
+                    directory = browse.directory.copy(name = longName)))
+                frame("long folder title laid out") { nodes().any { has(it, longName) } && text(longName).height > 0 }
+                assertTrue("Long folder title leaves room to browse files",
+                    viewport().height >= 48 * workspace.resources.displayMetrics.density)
+                bounds("Back to shared folders")
+                val title = paragraph(text(longName))
+                assertTrue("Full folder name wraps", title.lineCount > 1)
+                assertEquals(longName.length, title.getLineEnd(title.lineCount - 1))
+                repeat(title.lineCount) { assertFalse(title.isLineEllipsized(it)) }
+                reveal("Save copy..."); bounds("Save copy...")
+                entryGeometry("Project notes.txt", inline = false)
+                assertSame("The file action survives the longer folder title", originalControl, tagged("shared:item:file-1"))
+                assertEquals(priorActions, actions)
+                current = current.copy(page = browse)
+                frame("ordinary folder title restored") { nodes().none { has(it, longName) } }
+                reveal("Save copy..."); bounds("Save copy...")
+            }
             if (width >= 960 && scale == 1f) {
                 val priorActions = actions.toList()
                 val originalControl = tagged("shared:item:file-1")
@@ -573,11 +597,22 @@ class SharedFoldersLayoutTest {
             frame("Manage access focus restored") { current.page is SharedFoldersPage.Overview && focused(sharedFolderControlId("manage", own.export)) }
             reveal("Stop sharing"); click("Stop sharing")
             assertEquals(SharedFoldersIntent.Stop(context, own.export), actions.last())
-            val copying = SharedFolderCopy("copy-original", "file-1", "Project notes.txt", "Chosen downloads destination",
+            val copying = SharedFolderCopy("copy-original", "file-1",
+                if (scale == 2f) "W".repeat(240) else "Project notes.txt",
+                if (scale == 2f) "Downloads/" + "W".repeat(240) else "Chosen downloads destination",
                 SharedCopyState.Copying, copiedBytes = 128, totalBytes = 512)
             current = current.copy(page = browse.copy(copy = copying, entries = SharedFolderListing.Ready(
                 (1..30).map { SharedFolderEntry("long-file-$it", "Directory document $it.txt", false, 512) })))
             frame("active copy strip") { nodes().any { has(it, "Copying: 128 of 512 bytes") } }
+            assertTrue("Long copy names leave room to browse files",
+                viewport().height >= 48 * workspace.resources.displayMetrics.density)
+            bounds("Cancel copy")
+            for (value in listOf(copying.fileName, "Destination: ${copying.destinationLabel}")) {
+                val layout = paragraph(text(value))
+                assertTrue(layout.lineCount > 0)
+                assertEquals(value.length, layout.getLineEnd(layout.lineCount - 1))
+                repeat(layout.lineCount) { assertFalse(layout.isLineEllipsized(it)) }
+            }
             reveal("Directory document 30.txt")
             bounds("Cancel copy")
             val progress = text("Copying: 128 of 512 bytes")
@@ -654,6 +689,8 @@ class SharedFoldersLayoutTest {
             frame("original Check file additions keyboard focus") { focused(checkAdditionsId) }
             pressUploadKey(android.view.KeyEvent.KEYCODE_ENTER)
             frame("separate additions entry restores safe Cancel") { nodes().any { has(it, "Add files") } && focused("shared:upload-cancel") }
+            assertTrue("Long upload folder name leaves room for the filename editor",
+                viewport().height >= 48 * workspace.resources.displayMetrics.density)
             reveal("Maximum file size: 64.0 MiB")
             uploadLimitBounds()
             assertTrue(actions.last() is SharedFoldersIntent.CheckFileAdditions)

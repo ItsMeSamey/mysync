@@ -13,7 +13,6 @@ internal fun SharedFoldersWorkspaceView.SharedFolderUploadScreen(page: SharedFol
     val cancel = SharedFoldersIntent.CancelUpload(snapshot.context, page.share.export, work.operationId)
     val reconcile = SharedFoldersIntent.ReconcileUpload(snapshot.context, page.share.export, work.operationId)
     val dismiss = SharedFoldersIntent.DismissUpload(snapshot.context, page.share.export, work.operationId)
-    label(page.share.name, NativeTypographyRole.TITLE_MEDIUM)
     label(when (work.state) {
         SharedUploadState.Checking -> "Checking file additions..."
         SharedUploadState.Browsing -> "Add files"
@@ -29,6 +28,7 @@ internal fun SharedFoldersWorkspaceView.SharedFolderUploadScreen(page: SharedFol
     // Keep the same scrolling body and controls across widths. A short normal-text
     // confirmation can use its natural height; expanded content keeps the available cap.
     scrollBody {
+        label(page.share.name, NativeTypographyRole.TITLE_MEDIUM)
         label("Destination: ${page.directory.name}")
         if (work.state in setOf(SharedUploadState.Browsing, SharedUploadState.Confirmation)) {
             work.maxFileBytes?.let { label("Maximum file size: ${formatTransferBytes(it)}", id = "shared:upload-limit") }

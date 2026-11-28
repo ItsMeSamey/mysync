@@ -295,6 +295,9 @@ impl SemanticAction {
             }
             Self::DismissError if has_error => return Some(Message::DismissError),
             Self::ShowFeedback if has_error => return Some(Message::ShowFeedback),
+            Self::CancelDraft if state.draft.is_some() && draft_editable(state) => {
+                return Some(Message::CancelDraft);
+            }
             Self::ToggleGroup(id, selected) if draft_editable(state) => {
                 let draft = state.draft.as_ref()?;
                 if draft.attach.is_some() {
@@ -444,7 +447,6 @@ impl SemanticAction {
             }
             Self::ChooseFolder if state.draft.is_some() => Message::ChooseFolder,
             Self::Save if state.draft.is_some() && validate_draft(state).is_ok() => Message::Save,
-            Self::CancelDraft if state.draft.is_some() => Message::CancelDraft,
             Self::Sync(id) if owned_set(state, id).is_some_and(|s| s.enabled) => {
                 Message::Sync(id.clone())
             }

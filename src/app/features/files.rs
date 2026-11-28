@@ -402,9 +402,6 @@ pub fn is_quiescent(state: &State) -> bool {
 
 /// Escape dismisses only a local review. Admitted work keeps its owner and result.
 pub fn dismiss_overlay(state: &mut State) -> Option<Task<Message>> {
-    if state.pending.is_some() {
-        return None;
-    }
     let message = if let Some(review) = &state.sharing_review {
         Message::CancelSharing(review.id)
     } else if let Some(review) = &state.mode_review {
@@ -420,6 +417,11 @@ pub fn dismiss_overlay(state: &mut State) -> Option<Task<Message>> {
     } else {
         return None;
     };
+    if state.pending.is_some()
+        && !(matches!(&message, Message::CancelDraft) && draft_editable(state))
+    {
+        return None;
+    }
     Some(update(state, message))
 }
 
@@ -560,6 +562,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
 }
 
 fn update_inner(state: &mut State, message: Message) -> Task<Message> {
+    let cancel_editable_draft = matches!(&message, Message::CancelDraft) && draft_editable(state);
     match message {
         Message::CompletedViews(message) => return completed_query::update(state, message),
         Message::SyncActivityChanged => return Task::none(),
@@ -924,7 +927,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
-        _ if state.pending.is_some() || state.context.is_none() => {}
+        _ if !cancel_editable_draft && (state.pending.is_some() || state.context.is_none()) => {}
         Message::Refresh => return begin(state, "Refreshing folders", Operation::Load),
         Message::Tick => {
             return begin_background(state, "Checking saved folders", Operation::Poll);
@@ -2005,13 +2008,15 @@ fn control_with_style(
     } else {
         label
     };
-    let presentation_only = matches!(
+    let available_while_pending = matches!(
         &message,
         Message::SetReviewFilter { .. } | Message::BackToFolderOverview { .. }
-    );
-    let action =
-        (eligible && (presentation_only || state.pending.is_none()) && state.context.is_some())
-            .then_some(message);
+    ) || (matches!(&message, Message::CancelDraft)
+        && draft_editable(state));
+    let action = (eligible
+        && (available_while_pending || state.pending.is_none())
+        && state.context.is_some())
+    .then_some(message);
     let label_text: Element<'static, Message> = if id.starts_with("completed-check:") {
         let (title, detail) = label.split_once('\n').unwrap_or((label, ""));
         let title = text(title.to_owned())
@@ -2053,7 +2058,7 @@ fn control_with_style(
     let keyboard = keyboard::keyboard_control_with_temporary_disable(
         control_id(state, id),
         action.clone(),
-        !presentation_only && eligible && state.pending.is_some() && state.context.is_some(),
+        !available_while_pending && eligible && state.pending.is_some() && state.context.is_some(),
         content,
     );
     semantic_adapter::annotated(
@@ -5712,6 +5717,173 @@ mod tests {
         assert!(!is_quiescent(&state));
         let _ = update(&mut state, Message::NameChanged("typed during sync".into()));
         assert_eq!(state.draft.as_ref().unwrap().name, "typed during sync");
+    }
+
+    #[test]
+    fn draft_cancel_and_escape_preserve_pending_work_and_respect_blocking_operations() {
+        for attach in [false, true] {
+            for (label, blocks_draft, saves_draft) in [
+                ("Checking saved folders", false, false),
+                ("Saving folder", true, true),
+                ("Choosing a folder", true, false),
+            ] {
+                for escape in [false, true] {
+                    let mut state = cancel_focus_fixture(1, attach);
+                    let open = if attach {
+                        Message::Attach("e".repeat(32))
+                    } else {
+                        Message::Add
+                    };
+                    drop(update(&mut state, open));
+                    drop(update(
+                        &mut state,
+                        Message::NameChanged("Local draft".into()),
+                    ));
+                    state.draft.as_mut().unwrap().folder = Some(PathBuf::from("/unused/folder"));
+                    let draft = state.draft.clone().unwrap();
+                    state.error = Some("Existing feedback".into());
+                    // Admission only records local state. No worker or chooser is started.
+                    let ticket = admit_inner(&mut state, label, blocks_draft).unwrap();
+                    state.pending.as_mut().unwrap().saves_draft = saves_draft;
+                    let sequence = state.sequence;
+
+                    if escape {
+                        let dismissal = dismiss_overlay(&mut state);
+                        assert_eq!(dismissal.is_some(), !blocks_draft);
+                        drop(dismissal);
+                    } else {
+                        drop(update(&mut state, Message::CancelDraft));
+                    }
+
+                    let pending = state.pending.as_ref().unwrap();
+                    assert_eq!(pending.ticket, ticket);
+                    assert_eq!(pending.label, label);
+                    assert_eq!(pending.blocks_draft, blocks_draft);
+                    assert_eq!(pending.saves_draft, saves_draft);
+                    assert_eq!(state.sequence, sequence);
+                    if blocks_draft {
+                        assert_eq!(state.draft.as_ref(), Some(&draft));
+                        assert_eq!(state.error.as_deref(), Some("Existing feedback"));
+                    } else {
+                        assert!(state.draft.is_none());
+                        assert!(state.error.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn actual_draft_cancel_button_allows_only_nonblocking_pending_work() {
+        use iced::{Event, Point, Renderer, Size, mouse};
+
+        #[derive(Default)]
+        struct ControlState {
+            enabled: Option<bool>,
+            activation_available: bool,
+        }
+        impl iced::advanced::widget::Operation for ControlState {
+            fn traverse(
+                &mut self,
+                visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+            ) {
+                visit(self);
+            }
+
+            fn custom(
+                &mut self,
+                _: Option<&iced::widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn std::any::Any,
+            ) {
+                if let Some(described) =
+                    state.downcast_mut::<iced_winit::accessibility::SemanticRoleControl>()
+                {
+                    assert!(self.enabled.is_none(), "one semantic control");
+                    self.enabled = Some(described.control.enabled);
+                    self.activation_available = described.control.activate.is_some();
+                }
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut renderer = runtime
+            .block_on(<Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::default(),
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .expect("existing CPU renderer");
+        let owner = Accessibility::new();
+        for attach in [false, true] {
+            for (pending_label, blocks_draft, saves_draft) in [
+                ("Checking saved folders", false, false),
+                ("Saving folder", true, true),
+                ("Choosing a folder", true, false),
+            ] {
+                let mut state = cancel_focus_fixture(1, attach);
+                let open = if attach {
+                    Message::Attach("e".repeat(32))
+                } else {
+                    Message::Add
+                };
+                drop(update(&mut state, open));
+                state.draft.as_mut().unwrap().folder = Some(PathBuf::from("/unused/folder"));
+                assert!(validate_draft(&state).is_ok());
+                let ticket = admit_inner(&mut state, pending_label, blocks_draft).unwrap();
+                state.pending.as_mut().unwrap().saves_draft = saves_draft;
+
+                for (id, label, message) in [
+                    ("draft-cancel", "Cancel", Message::CancelDraft),
+                    ("draft-save", "Save and sync", Message::Save),
+                    ("choose-folder", "Choose folder", Message::ChooseFolder),
+                    ("refresh", "Refresh", Message::Refresh),
+                ] {
+                    let mut ui = iced_runtime::UserInterface::build(
+                        control(&state, &owner, id, label, true, message.clone()),
+                        Size::new(520.0, 480.0),
+                        iced_runtime::user_interface::Cache::default(),
+                        &mut renderer,
+                    );
+                    let mut messages = Vec::new();
+                    let _ = ui.update(
+                        &[
+                            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                        ],
+                        mouse::Cursor::Available(Point::new(5.0, 5.0)),
+                        &mut renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut messages,
+                    );
+                    if id == "draft-cancel" && !blocks_draft {
+                        assert!(matches!(messages.as_slice(), [Message::CancelDraft]));
+                    } else {
+                        assert!(
+                            messages.is_empty(),
+                            "{id} must stay disabled during {pending_label}"
+                        );
+                    }
+                    let allowed = id == "draft-cancel" && !blocks_draft;
+                    let mut semantics = ControlState::default();
+                    ui.operate(&renderer, &mut semantics);
+                    assert_eq!(semantics.enabled, Some(allowed));
+                    assert_eq!(semantics.activation_available, allowed);
+                    let target = semantic_adapter::target(&state, &message);
+                    if allowed {
+                        assert!(matches!(
+                            target.expect("enabled semantic target").resolve(&state),
+                            Some(Message::CancelDraft)
+                        ));
+                    } else {
+                        assert!(target.is_none());
+                    }
+                    assert_eq!(state.pending.as_ref().unwrap().ticket, ticket);
+                }
+            }
+        }
     }
 
     #[test]

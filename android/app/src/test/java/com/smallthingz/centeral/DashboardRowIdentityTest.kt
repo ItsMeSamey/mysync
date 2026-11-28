@@ -517,6 +517,157 @@ class DashboardRowIdentityTest {
         }
     }
 
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun acceptedAccessibilityPagePreemptsRestoredCompactChooserFocus() =
+        checkRestoredCompactChooserPaging(forward = true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun rejectedAccessibilityPagePreservesRestoredCompactChooserFocus() =
+        checkRestoredCompactChooserPaging(forward = false)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun immediateSaveAfterAcceptedChooserPageDoesNotRestoreOldAppsFocus() =
+        checkRestoredCompactChooserPaging(forward = true, saveDuringDispatch = true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun immediateSaveAfterRejectedChooserPageRestoresOldAppsFocus() =
+        checkRestoredCompactChooserPaging(forward = false, saveDuringDispatch = true)
+
+    private fun checkRestoredCompactChooserPaging(forward: Boolean, saveDuringDispatch: Boolean = false) {
+        fun assertPeopleSelected(controller: ActivityController<MainActivity>, rows: List<View>) {
+            val buttons = rows.filterIsInstance<NativeMaterialButtonView>()
+            val people = buttons.single { it.label.getText() == "People" }
+            assertEquals(listOf(people), buttons.filter { it.isSelected })
+            val opener = requireNotNull(button(activityNodes(controller), "People · Choose section"))
+            assertEquals("Current section: People", opener.nativeStateDescription)
+        }
+        val originalQualifiers = org.robolectric.RuntimeEnvironment.getQualifiers()
+        try {
+            withFocusedCompactSectionChoice { controller, original ->
+                // The tall original exposes Apps. The short replacement exposes a page action at the top.
+                val resources = controller.get().resources
+                val short = Configuration(resources.configuration)
+                val metrics = android.util.DisplayMetrics().apply { setTo(resources.displayMetrics) }
+                val qualifiers = "w360dp-h320dp-land-mdpi"
+                org.robolectric.android.Bootstrap.applyQualifiers("+$qualifiers",
+                    org.robolectric.RuntimeEnvironment.getApiLevel(), short, metrics)
+                org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY, qualifiers)
+
+                var dispatched = false
+                var drewWithFocus = false
+                val captured = if (saveDuringDispatch) Bundle() else null
+                recreateDashboard(controller, expectedSheet = "Choose section", configuration = short,
+                    displayMetrics = metrics) { restored, focusSheetWindow ->
+                    val decor = requireNotNull(restored.window).decorView
+                    val apps = requireNotNull(button(nodes(decor), "Apps"))
+                    val viewport = ancestors(apps).filterIsInstance<NativeVerticalViewport>().first()
+                    assertFalse(decor.hasWindowFocus())
+                    awaitFrame(controller, "the unfocused replacement lays out an overflowing chooser") {
+                        viewport.isLaidOut && !viewport.isLayoutRequested && viewport.canScrollVertically(1)
+                    }
+                    fun witnessFirstFocusedDraw() {
+                        decor.doOnPreDraw {
+                            if (decor.hasWindowFocus()) drewWithFocus = true else witnessFirstFocusedDraw()
+                        }
+                    }
+                    witnessFirstFocusedDraw()
+                    val observer = decor.viewTreeObserver
+                    val listener = object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+                        override fun onWindowFocusChanged(hasFocus: Boolean) {
+                            if (!hasFocus) return
+                            observer.removeOnWindowFocusChangeListener(this)
+                            assertTrue(decor.hasWindowFocus())
+                            assertFalse(drewWithFocus)
+                            assertNotSame("Apps placement must still be pending", apps, decor.findFocus())
+                            assertEquals(0, viewport.saveScrollPosition())
+                            assertTrue(viewport.canScrollVertically(1))
+                            assertFalse(viewport.canScrollVertically(-1))
+                            val actions = requireNotNull(viewport.createAccessibilityNodeInfo()).actionList
+                            assertTrue(actions.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD })
+                            assertFalse(actions.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD })
+                            val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                                else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                            assertEquals("Only forward paging is accepted at the top", forward,
+                                viewport.performAccessibilityAction(action, null))
+                            assertEquals("Dispatch precedes the first animated movement", 0, viewport.saveScrollPosition())
+                            if (captured != null) {
+                                InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(controller.get(), captured)
+                                assertFalse("Save must finish before any focused pre-draw", drewWithFocus)
+                                assertEquals("No animated movement during save", 0, viewport.saveScrollPosition())
+                            }
+                            dispatched = true
+                            if (captured == null) decor.invalidate()
+                        }
+                    }
+                    observer.addOnWindowFocusChangeListener(listener)
+                    focusSheetWindow()
+                }
+
+                if (captured == null) {
+                    awaitFrame(controller, "replacement draws after the accessibility paging decision") {
+                        dispatched && drewWithFocus
+                    }
+                }
+                val (restored, choices) = requireNotNull(removeDialog("Choose section"))
+                assertFalse(original.isShowing)
+                if (captured != null) {
+                    assertTrue("The focus callback must capture the second save", dispatched)
+                    assertFalse("The Activity must have populated the captured state", captured.isEmpty)
+                    val previousActivity = controller.get()
+                    retireLauncher(controller)
+                    assertFalse(restored.isShowing)
+                    // A new controller receives only the Bundle captured in the focus callback.
+                    val next = Robolectric.buildActivity(MainActivity::class.java)
+                    AutoCloseable { retireLauncher(next) }.use {
+                        next.create(captured).start().restoreInstanceState(captured).postCreate(captured)
+                            .resume().visible().topActivityResumed(true)
+                        assertNotSame(previousActivity, next.get())
+                        val nextDecor = next.get().window.decorView
+                        awaitFrame(next, "the fresh Activity attaches before receiving window focus") {
+                            nextDecor.isAttachedToWindow && nextDecor.parent != null && nextDecor.windowToken != null
+                        }
+                        focusRestoredDashboardWindow(next, "Choose section")
+                        val (chooser, rows) = requireNotNull(removeDialog("Choose section"))
+                        assertNotSame(restored, chooser)
+                        val window = requireNotNull(chooser.window).decorView
+                        val nextApps = requireNotNull(button(rows, "Apps"))
+                        var drew = false
+                        window.doOnPreDraw { drew = true }
+                        window.invalidate()
+                        awaitFrame(next, "the chooser restored from the immediate save draws with window focus") {
+                            drew && window.hasWindowFocus() && nextApps.isLaidOut
+                        }
+                        if (forward) assertNotSame("The immediate save must retire old Apps focus after accepted paging",
+                            nextApps, window.findFocus())
+                        else assertSame("The immediate save must retain old Apps focus after rejected paging",
+                            nextApps, window.findFocus())
+                        assertPeopleSelected(next, rows)
+                    }
+                    return@withFocusedCompactSectionChoice
+                }
+                val apps = requireNotNull(button(choices, "Apps"))
+                val decor = requireNotNull(restored.window).decorView
+                if (forward) {
+                    assertNotSame("Accepted paging must supersede the saved Apps focus", apps, decor.findFocus())
+                    val viewport = ancestors(apps).filterIsInstance<NativeVerticalViewport>().first()
+                    awaitFrame(controller, "the accepted forward page visibly moves the chooser") {
+                        viewport.saveScrollPosition() > 0
+                    }
+                    assertNotSame(apps, decor.findFocus())
+                } else {
+                    assertSame("Rejected paging must leave the saved Apps focus intact", apps, decor.findFocus())
+                }
+                assertPeopleSelected(controller, choices)
+            }
+        } finally {
+            org.robolectric.shadows.ShadowDisplayManager.changeDisplay(android.view.Display.DEFAULT_DISPLAY, originalQualifiers)
+        }
+    }
+
     private fun withFocusedCompactSectionChoice(block: (ActivityController<MainActivity>, Dialog) -> Unit) {
         check(!mainSyncNaturalFrames)
         val previousScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale
@@ -3603,38 +3754,6 @@ class DashboardRowIdentityTest {
         fun palette(controller: ActivityController<MainActivity>) =
             ReflectionHelpers.getField<CenteralNativeUi>(controller.get(), "ui").environment.palette
 
-        fun retireLauncher(controller: ActivityController<MainActivity>) {
-            val activity = controller.get()
-            val decor = activity.window.peekDecorView()
-            val host = ReflectionHelpers.getField<MainRootHost?>(activity, "host")
-            val ui = ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui")
-            // As in withDashboard, remove owned content before pending Robolectric traversals.
-            if (host != null && host.view.parent != null) {
-                val content = checkNotNull(decor?.findViewById<ViewGroup>(android.R.id.content))
-                check(host.view.parent === content)
-                content.removeView(host.view)
-            }
-            activity.finish()
-            controller.close()
-            if (decor?.isAttachedToWindow == true) {
-                check(activity.window.peekDecorView() === decor)
-                activity.windowManager.removeViewImmediate(decor)
-            }
-            check(activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED)
-            check(decor?.isAttachedToWindow != true)
-            ui?.let { window ->
-                val job = window.scope.coroutineContext.job
-                check(job.isCancelled)
-                check(ReflectionHelpers.getField<Collection<*>>(window, "dialogs").isEmpty())
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                while (!job.isCompleted && System.nanoTime() < deadline) {
-                    drainMainRootFixtureCallbacks()
-                    if (!job.isCompleted) Thread.sleep(2)
-                }
-                check(job.isCompleted) { "Relaunch window scope still has live children" }
-            }
-        }
-
         val system = NativeThemeMode.SYSTEM
         val dark = NativeThemeMode.DARK
         val light = NativeThemeMode.LIGHT
@@ -4485,6 +4604,38 @@ class DashboardRowIdentityTest {
         }
     }
 
+    private fun retireLauncher(controller: ActivityController<MainActivity>) {
+        val activity = controller.get()
+        val decor = activity.window.peekDecorView()
+        val host = ReflectionHelpers.getField<MainRootHost?>(activity, "host")
+        val ui = ReflectionHelpers.getField<CenteralNativeUi?>(activity, "ui")
+        // As in withDashboard, remove owned content before pending Robolectric traversals.
+        if (host != null && host.view.parent != null) {
+            val content = checkNotNull(decor?.findViewById<ViewGroup>(android.R.id.content))
+            check(host.view.parent === content)
+            content.removeView(host.view)
+        }
+        activity.finish()
+        controller.close()
+        if (decor?.isAttachedToWindow == true) {
+            check(activity.window.peekDecorView() === decor)
+            activity.windowManager.removeViewImmediate(decor)
+        }
+        check(activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED)
+        check(decor?.isAttachedToWindow != true)
+        ui?.let { window ->
+            val job = window.scope.coroutineContext.job
+            check(job.isCancelled)
+            check(ReflectionHelpers.getField<Collection<*>>(window, "dialogs").isEmpty())
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (!job.isCompleted && System.nanoTime() < deadline) {
+                drainMainRootFixtureCallbacks()
+                if (!job.isCompleted) Thread.sleep(2)
+            }
+            check(job.isCompleted) { "Relaunch window scope still has live children" }
+        }
+    }
+
     /** Deliver focus only after the replacement window has had a traversal on the paused clock. */
     private fun recreateDashboard(
         controller: ActivityController<MainActivity>,
@@ -4524,6 +4675,14 @@ class DashboardRowIdentityTest {
             previousJob.isCancelled && previousJob.isCompleted && replacement === controller.get() &&
                 decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null
         }
+        focusRestoredDashboardWindow(controller, expectedSheet, beforeFirstFocusedSheetFrame)
+    }
+
+    private fun focusRestoredDashboardWindow(
+        controller: ActivityController<MainActivity>, expectedSheet: String?,
+        beforeFirstFocusedSheetFrame: ((Dialog, () -> Unit) -> Unit)? = null,
+    ) {
+        val decor = controller.get().window.decorView
         // If the restored sheet already covers the Activity, its window owns keyboard input.
         val showing = ShadowDialog.getShownDialogs().filter { it.isShowing }.singleOrNull()
         if (showing == null) controller.windowFocusChanged(true)

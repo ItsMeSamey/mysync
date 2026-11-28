@@ -4870,7 +4870,8 @@
     "NativeFloatingDialog uses the library cutout-mode resource for SHORT_EDGES on API 28\u201329 and ALWAYS on API 30 and higher.",
     "NativeTextField preserves live selection endpoints while recoloring native handles, including animated palette changes, without replacing the editor or Editable.",
     "NativeFloatingDialog exposes read-only accepted-dismissal state derived from visibility exit and NativeFloatingPredictiveMotion commit state, allowing route owners to omit closing dialogs from saved UI state without changing animations or callbacks. In-progress and canceled predictive gestures remain distinct from committed dismissal.",
-    "NativeBoundedDialogContentLayout optionally reclaims only decorative top spacing after the first natural body measurement to meet a caller-provided measured body minimum; header, horizontal gutters, footer dimensions and default callers retain their original allocation. Sync Add opts in using the current Name field height; oversized content retains normal scrolling."
+    "NativeBoundedDialogContentLayout optionally reclaims only decorative top spacing after the first natural body measurement to meet a caller-provided measured body minimum; header, horizontal gutters, footer dimensions and default callers retain their original allocation. Sync Add opts in using the current Name field height; oversized content retains normal scrolling.",
+    "NativeVerticalViewport exposes a read-only generation for accepted accessibility paging before animation starts; route owners can retire stale saved focus immediately without treating rejected actions or automatic focus reveal as new paging input."
   ],
   "excluded_paths": [
     "docs/qa/** (upstream generated experiment logs and results; not library source)"
@@ -4900,6 +4901,11 @@
       "path": "src/main/kotlin/smallthingz/ui/components/NativeBoundedDialogContentLayout.kt",
       "bytes": 4640,
       "sha256": "2624cfe43179f6b8f2f03b3939aafac4b2427dabb22e7493c7835a12fb18454d"
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalViewport.kt",
+      "bytes": 21553,
+      "sha256": "a5f988a29ada8cfab4b7a5aaddd231383acc00dcafa5cde7ad1483b8170236b4"
     }
   ]
 }

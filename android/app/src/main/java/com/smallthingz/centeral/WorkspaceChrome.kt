@@ -123,7 +123,12 @@ internal class WorkspaceChrome(
     private var chooserCancel: NativeMaterialButtonView? = null
     private var pendingChooser: Bundle? = null
     private var chooserPlacement: Bundle? = null
-    private var chooserInitialScroll: Pair<NativeVerticalViewport, Int>? = null
+    private data class ChooserInitialScroll(
+        val viewport: NativeVerticalViewport,
+        val position: Int,
+        val accessibilityGeneration: Long,
+    )
+    private var chooserInitialScroll: ChooserInitialScroll? = null
     private var releaseChooserPlacement: (() -> Unit)? = null
     private var chooserScrollRestore: MainRootDialogScrollRestore? = null
     private val restoreChooser = Runnable { restoreChooserIfReady() }
@@ -379,8 +384,8 @@ internal class WorkspaceChrome(
         chooserScrollRestore = null
     }
 
-    private fun chooserWasScrolled() = chooserInitialScroll?.let { (viewport, position) ->
-        viewport.state.value != position
+    private fun chooserWasScrolled() = chooserInitialScroll?.let { (viewport, position, generation) ->
+        viewport.state.value != position || viewport.accessibilityScrollGeneration != generation
     } == true
 
     private fun restoreChooserIfReady() {
@@ -669,7 +674,9 @@ internal class WorkspaceChrome(
             val observer = body.viewTreeObserver
             val viewport = generateSequence(body.parent as? View) { it.parent as? View }
                 .filterIsInstance<NativeVerticalViewport>().firstOrNull()
-            chooserInitialScroll = viewport?.let { it to it.state.value }
+            chooserInitialScroll = viewport?.let {
+                ChooserInitialScroll(it, it.state.value, it.accessibilityScrollGeneration)
+            }
             val onFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (focused) body.invalidate() }
             val listener = ViewTreeObserver.OnPreDrawListener {
                 if (!body.hasWindowFocus() || !body.isLaidOut) return@OnPreDrawListener true

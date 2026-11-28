@@ -79,6 +79,10 @@ class NativeVerticalViewport(
     var sourceAccessibilityChildren: (() -> List<View>)? = null
     override val bringIntoViewView: View get() = this
 
+    /** Accepted accessibility paging changes intent before its animation moves any pixels. */
+    var accessibilityScrollGeneration = 0L
+        private set
+
     /** New input admission only. It does not invent cancellation of an already-running fling. */
     var interactionEnabled = true
         set(value) {
@@ -357,6 +361,7 @@ class NativeVerticalViewport(
         val scope = attachedScope ?: return false
         val amount = nativeVerticalAccessibilityDelta(direction, height.toFloat(), state.value,
             state.maxValue, interactionEnabled) ?: return false
+        accessibilityScrollGeneration++
         scope.launch { owner.semanticsScrollBy(amount) }
         return true
     }

@@ -394,7 +394,10 @@ internal class NativeManagedFoldersWorkspace(
         val sameScope = previousPage?.let { it.owner == owner && it.appId == appId && it.state.binding == state.binding } == true
         val focusedView = if (sameScope) list.findFocus() else null
         val focused = focusedView?.tag as? String
-        val focusedWasVisible = focusedView?.getGlobalVisibleRect(Rect()) == true
+        val focusedWasFullyVisible = focusedView?.let {
+            val visible = Rect()
+            it.getGlobalVisibleRect(visible) && visible.width() == it.width && visible.height() == it.height
+        } == true
         val focusedState = focusedView?.let { ViewCompat.getStateDescription(it)?.toString() }
         previousPage = page
         attentionColors.clear()
@@ -484,7 +487,7 @@ internal class NativeManagedFoldersWorkspace(
             if (target != null && target.isEnabled) {
                 // A passive snapshot must not undo scrolling away from a retained focus.
                 // Fresh focus and explicit disclosure changes still reveal their target.
-                val revealFocus = target !== focusedView || !target.isFocused || focusedWasVisible ||
+                val revealFocus = target !== focusedView || !target.isFocused || focusedWasFullyVisible ||
                     ViewCompat.getStateDescription(target)?.toString() != focusedState
                 if ((target.isFocused || target.requestFocus()) && revealFocus) list.doOnNextLayout {
                     if (target.isFocused && target.isAttachedToWindow && target.hasWindowFocus() && !target.isInTouchMode) {

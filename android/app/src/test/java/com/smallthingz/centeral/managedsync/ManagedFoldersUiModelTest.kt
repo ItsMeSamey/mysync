@@ -329,32 +329,48 @@ class ManagedFoldersUiModelTest {
                 id = 0
                 toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE
             }
-            val point = android.view.MotionEvent.PointerCoords().apply {
-                x = viewport.width / 2f
-                y = viewport.height / 2f
-                setAxisValue(android.view.MotionEvent.AXIS_VSCROLL, 20f)
+            fun scrollUp(axisValue: Float) {
+                val point = android.view.MotionEvent.PointerCoords().apply {
+                    x = viewport.width / 2f
+                    y = viewport.height / 2f
+                    setAxisValue(android.view.MotionEvent.AXIS_VSCROLL, axisValue)
+                }
+                val now = android.os.SystemClock.uptimeMillis()
+                val wheel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_SCROLL,
+                    1, arrayOf(pointer), arrayOf(point), 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0)
+                try {
+                    assertTrue("The real viewport consumes wheel $axisValue", viewport.dispatchGenericMotionEvent(wheel))
+                } finally { wheel.recycle() }
             }
-            val now = android.os.SystemClock.uptimeMillis()
-            val wheel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_SCROLL,
-                1, arrayOf(pointer), arrayOf(point), 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0)
-            try {
-                assertTrue("The real viewport consumes the mouse wheel", viewport.dispatchGenericMotionEvent(wheel))
-            } finally { wheel.recycle() }
-            frame("user scrolled away while keeping keyboard focus") {
-                viewport.scrollY < focusedScroll && details.isFocused &&
-                    !details.getGlobalVisibleRect(android.graphics.Rect())
-            }
-            assertFalse(route.view.isInTouchMode)
-            val chosenScroll = viewport.scrollY
             val contentHeight = viewport.getChildAt(0).height
             val progressHeight = requireNotNull(progress(123)).height
-            f.gateway.activities.value = ManagedCycleActivity(BINDING, ID,
-                progress = ManagedFolderRunProgress(124, 456), cycle = cycle.cycle)
-            frame("next count laid out") { progress(124)?.height == progressHeight && !decor.isLayoutRequested }
-            assertEquals("Progress does not change content height", contentHeight, viewport.getChildAt(0).height)
-            assertSame(details, control("$ID/details"))
-            assertTrue(details.isFocused)
-            assertEquals("Passive progress must preserve the user's scroll", chosenScroll, viewport.scrollY)
+            fun assertProgressPreservesScroll(count: Int) {
+                val chosenScroll = viewport.scrollY
+                assertFalse(route.view.isInTouchMode)
+                f.gateway.activities.value = ManagedCycleActivity(BINDING, ID,
+                    progress = ManagedFolderRunProgress(count, 456), cycle = cycle.cycle)
+                frame("count $count laid out") { progress(count)?.height == progressHeight && !decor.isLayoutRequested }
+                assertEquals("Progress does not change content height", contentHeight, viewport.getChildAt(0).height)
+                assertSame(details, control("$ID/details"))
+                assertTrue(details.isFocused)
+                assertEquals("Passive progress at $count must preserve the user's scroll", chosenScroll, viewport.scrollY)
+            }
+
+            scrollUp(0.25f)
+            frame("focused Details partly clipped after fractional wheel") {
+                val visible = android.graphics.Rect()
+                viewport.scrollY < focusedScroll && details.isFocused && details.getGlobalVisibleRect(visible) &&
+                    visible.width() == details.width && visible.height() in 1 until details.height
+            }
+            val partialScroll = viewport.scrollY
+            assertProgressPreservesScroll(124)
+
+            scrollUp(20f)
+            frame("focused Details fully offscreen after wheel") {
+                viewport.scrollY < partialScroll && details.isFocused && !details.getGlobalVisibleRect(android.graphics.Rect())
+            }
+            val chosenScroll = viewport.scrollY
+            assertProgressPreservesScroll(125)
 
             // Enter is an explicit disclosure even when the retained focus was scrolled offscreen.
             try {
@@ -375,8 +391,8 @@ class ManagedFoldersUiModelTest {
             assertTrue(refresh.requestFocus())
             frame("Refresh focused") { refresh.isFocused && fullyVisible(refresh) }
             f.gateway.activities.value = ManagedCycleActivity(BINDING, ID,
-                progress = ManagedFolderRunProgress(125, 456), cycle = cycle.cycle)
-            frame("replacement Refresh focused") { progress(125) != null &&
+                progress = ManagedFolderRunProgress(126, 456), cycle = cycle.cycle)
+            frame("replacement Refresh focused") { progress(126) != null &&
                 control("/Refresh") !== refresh && control("/Refresh").isFocused && fullyVisible(control("/Refresh")) }
             assertEquals(0, f.gateway.actions)
             assertEquals(0, f.gateway.approvals)

@@ -3955,7 +3955,8 @@ fn view_draft<'a>(
             || "Choose a folder".into(),
             |path| path.display().to_string()
         ))
-        .size(14),
+        .size(14)
+        .wrapping(text::Wrapping::WordOrGlyph),
         control(
             state,
             owner,

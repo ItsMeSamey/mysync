@@ -8330,7 +8330,7 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         .padding(16)
         .style(elevated_surface_style);
     let account = container(account).padding(16).style(elevated_surface_style);
-    if compact {
+    let content = if compact {
         // Fixed section slots preserve focus when requests arrive or are resolved.
         column![preferences, requests, account, devices]
             .spacing(16)
@@ -8345,6 +8345,186 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         .spacing(ACCOUNT_PANE_GAP)
         .align_y(alignment::Vertical::Top)
         .into()
+    };
+    Element::new(SettingsCards { compact, content })
+}
+
+// Keep each card's own widget state while the surrounding layout changes shape.
+// The outer ManagementRows still owns account/tab replacement.
+struct SettingsCards<'a> {
+    compact: bool,
+    content: Element<'a, Message>,
+}
+
+struct SettingsCardsState {
+    compact: bool,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for SettingsCards<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SettingsCardsState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SettingsCardsState {
+            compact: self.compact,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<SettingsCardsState>();
+        let content = &mut tree.children[0];
+        if state.compact != self.compact {
+            // Container delegates its tree to its child. Compact has four direct
+            // cards; wide has two stateless columns, each with two card trees.
+            let [preferences, requests, account, devices]: [Tree; 4] = if state.compact {
+                std::mem::take(&mut content.children)
+                    .try_into()
+                    .expect("compact Settings has four card trees")
+            } else {
+                let [left, right]: [Tree; 2] = std::mem::take(&mut content.children)
+                    .try_into()
+                    .expect("wide Settings has two column trees");
+                let [preferences, account]: [Tree; 2] = left
+                    .children
+                    .try_into()
+                    .expect("left Settings column has two card trees");
+                let [requests, devices]: [Tree; 2] = right
+                    .children
+                    .try_into()
+                    .expect("right Settings column has two card trees");
+                [preferences, requests, account, devices]
+            };
+            content.children = if self.compact {
+                vec![preferences, requests, account, devices]
+            } else {
+                vec![
+                    Tree {
+                        children: vec![preferences, account],
+                        ..Tree::empty()
+                    },
+                    Tree {
+                        children: vec![requests, devices],
+                        ..Tree::empty()
+                    },
+                ]
+            };
+            state.compact = self.compact;
+        }
+        content.diff(&self.content);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -23648,6 +23828,85 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn settings_appearance_focus_survives_card_layout_resize() {
+            const DARK: &str = "centeral-control-41:Dark";
+            let mut state = unified_home_state(ThemeMode::Light);
+            state.tab = Tab::Account;
+            sync_navigation_highlights(&mut state);
+            let mut harness = Harness::with_bundled_font(Size::new(1280.0, 720.0));
+            harness.settle(&mut state);
+            harness.focus(&state, DARK);
+
+            // Focus only once. The 1280/1200/960 widths keep the desktop sidebar,
+            // so the first collapse isolates the Settings cards' inner breakpoint.
+            for (phase, size, split) in [
+                ("initial split", Size::new(1280.0, 720.0), true),
+                ("split layout control", Size::new(1200.0, 720.0), true),
+                ("card-only collapse", Size::new(960.0, 720.0), false),
+                ("minimum window", Size::new(520.0, 480.0), false),
+                ("compact layout control", Size::new(600.0, 480.0), false),
+                ("single column with sidebar", Size::new(960.0, 720.0), false),
+                ("card-only expansion", Size::new(1280.0, 720.0), true),
+            ] {
+                harness.size = size;
+                harness.dispatch(&mut state, Message::Resized(size.width));
+                let probe = harness.inspect(&state);
+                let heading = |label: &str| {
+                    let mut matches = probe.texts.iter().filter(|(text, _)| text == label);
+                    let bounds = matches
+                        .next()
+                        .expect("the actual Settings heading exists")
+                        .1;
+                    assert!(matches.next().is_none(), "one Settings heading for {label}");
+                    bounds
+                };
+                let appearance = heading("APPEARANCE");
+                let devices = heading("LINKED DEVICES");
+                if split {
+                    assert!(
+                        appearance.x + appearance.width < devices.x,
+                        "{phase}: actual cards must occupy separate columns"
+                    );
+                } else {
+                    assert!(
+                        (appearance.x - devices.x).abs() <= 0.5 && appearance.y < devices.y,
+                        "{phase}: actual cards must be vertically stacked"
+                    );
+                }
+                assert_eq!(
+                    probe.focused,
+                    [Id::new(DARK)],
+                    "{phase}: resizing must retain the exact Appearance choice without refocusing"
+                );
+                let (_, viewport, _, offset) = probe
+                    .scrolls
+                    .iter()
+                    .find(|entry| entry.0 == Id::new("dashboard-page"))
+                    .unwrap();
+                let raw = unified_control(&probe, DARK);
+                let visible = Rectangle {
+                    x: raw.x - offset.x,
+                    y: raw.y - offset.y,
+                    ..raw
+                };
+                unified_visible(visible, *viewport, phase);
+                unified_visible(visible, Rectangle::new(iced::Point::ORIGIN, size), phase);
+                assert!(
+                    matches!(
+                        harness.key(&state, key::Named::Enter).as_slice(),
+                        [Message::ThemeChanged(ThemeMode::Dark)]
+                    ),
+                    "{phase}: actual Enter must activate the retained Dark choice exactly once"
+                );
+                // Inspect the real input message without dispatching a preference-save future.
+                assert_eq!(state.theme_mode, ThemeMode::Light);
+                assert!(state.theme_save.is_none() && state.queued_theme.is_none());
+                assert!(state.pending_operation.is_none() && state.modal.is_none());
+                assert!(state.service_runtime.is_none() && state.swarm.is_none());
+            }
+        }
+
+        #[test]
         fn settings_preferences_stay_visible_and_focused_when_requests_change() {
             #[derive(Default)]
             struct CardContainers(Vec<Rectangle>);
@@ -36302,6 +36561,328 @@ pub(crate) mod tests {
                         ),
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn unified_add_folder_path_reflows_and_keeps_local_actions_at_minimum_size() {
+            use features::files::{Message as FMessage, RenderFixture as F};
+            use iced::advanced::graphics::text::{Text as DrawText, cosmic_text::SwashCache};
+
+            // Inspect the paragraphs actually submitted by the Main view. Widget bounds
+            // alone are clamped even when word-only layout paints beyond their right edge.
+            fn path_ink(
+                harness: &mut Harness,
+                state: &State,
+                path: &str,
+            ) -> Vec<(usize, usize, Rectangle)> {
+                harness.with_ui(state, |_, renderer| {
+                    let Renderer::Secondary(cpu) = renderer else {
+                        panic!("the existing harness must use its selected tiny-skia renderer");
+                    };
+                    let mut fonts = iced::advanced::graphics::text::font_system()
+                        .write()
+                        .unwrap();
+                    let mut raster = SwashCache::new();
+                    let mut found = 0;
+                    let mut ink = Vec::new();
+                    for layer in cpu.layers() {
+                        for group in &layer.text {
+                            for primitive in group.as_slice() {
+                                let DrawText::Paragraph {
+                                    paragraph,
+                                    position,
+                                    transformation,
+                                    ..
+                                } = primitive
+                                else {
+                                    continue;
+                                };
+                                let paragraph =
+                                    paragraph.upgrade().expect("live submitted paragraph");
+                                let buffer = paragraph.buffer();
+                                if buffer.lines.len() != 1 || buffer.lines[0].text() != path {
+                                    continue;
+                                }
+                                found += 1;
+                                let transform = group.transformation() * *transformation;
+                                let origin = *position * transform;
+                                let scale = transform.scale_factor();
+                                assert_eq!(
+                                    scale, 1.0,
+                                    "logical 520x480 at the actual capture scale"
+                                );
+                                for run in buffer.layout_runs() {
+                                    for glyph in run.glyphs {
+                                        let physical = glyph.physical((origin.x, origin.y), scale);
+                                        let image = raster
+                                            .get_image(fonts.raw(), physical.cache_key)
+                                            .as_ref()
+                                            .expect("the bundled font must rasterize the path");
+                                        let placement = &image.placement;
+                                        if placement.width == 0 || placement.height == 0 {
+                                            continue;
+                                        }
+                                        // Same baseline and raster placement used by tiny-skia drawing;
+                                        // retain the UNCLIPPED ink, including any offscreen glyphs.
+                                        ink.push((
+                                            glyph.start,
+                                            glyph.end,
+                                            Rectangle {
+                                                x: (physical.x + placement.left) as f32,
+                                                y: (physical.y - placement.top) as f32
+                                                    + (run.line_y * scale).round(),
+                                                width: placement.width as f32,
+                                                height: placement.height as f32,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(found, 1, "one actual selected-path paragraph");
+                    assert!(ink.iter().any(|(start, _, _)| *start == 0));
+                    assert!(
+                        ink.iter().any(|(_, end, _)| *end == path.len()),
+                        "the suffix must be shaped too"
+                    );
+                    ink
+                })
+            }
+
+            let size = Size::new(520.0, 480.0);
+            let long_path = format!("/home/user/Documents/{0}/{0}_TAIL", "W".repeat(240));
+            for path in ["/unused/Documents".to_owned(), long_path] {
+                let long = path.ends_with("_TAIL");
+                assert!(
+                    std::path::Path::new(&path)
+                        .components()
+                        .all(|part| part.as_os_str().len() <= 255)
+                );
+                let mut state = files_render_state(F::Draft, ThemeMode::Light);
+                // The existing in-memory admission fixture supplies a current ticket.
+                // Deliver only a synthetic FolderChosen result; no Save/chooser task is run.
+                let (FMessage::Completed(ticket, _), _) =
+                    features::files::save_result_render_reply(&mut state.files)
+                else {
+                    panic!("the existing fixture must return its admitted ticket");
+                };
+                assert_eq!(
+                    features::files::update(
+                        &mut state.files,
+                        FMessage::FolderChosen(ticket, Some(std::path::PathBuf::from(&path)))
+                    )
+                    .units(),
+                    0
+                );
+                assert!(features::files::is_quiescent(&state.files));
+                let mut harness = Harness::with_bundled_font(size);
+                harness.settle(&mut state);
+                let footer = files_render_footer(&harness.inspect(&state), size);
+                let name = files_render_id("folder-name");
+                harness.focus(&state, &name);
+                let (mut edits, statuses) = harness.event(
+                    &state,
+                    &[
+                        iced::Event::Keyboard(keys::Event::ModifiersChanged(
+                            keys::Modifiers::COMMAND,
+                        )),
+                        iced::Event::Keyboard(keys::Event::KeyPressed {
+                            key: keys::Key::Character("a".into()),
+                            modified_key: keys::Key::Character("a".into()),
+                            physical_key: key::Physical::Code(key::Code::KeyA),
+                            location: keys::Location::Standard,
+                            modifiers: keys::Modifiers::COMMAND,
+                            text: Some("a".into()),
+                            repeat: false,
+                        }),
+                        iced::Event::Keyboard(keys::Event::KeyReleased {
+                            key: keys::Key::Character("a".into()),
+                            modified_key: keys::Key::Character("a".into()),
+                            physical_key: key::Physical::Code(key::Code::KeyA),
+                            location: keys::Location::Standard,
+                            modifiers: keys::Modifiers::COMMAND,
+                        }),
+                        iced::Event::Keyboard(keys::Event::ModifiersChanged(
+                            keys::Modifiers::empty(),
+                        )),
+                        iced::Event::Keyboard(keys::Event::KeyPressed {
+                            key: keys::Key::Character("r".into()),
+                            modified_key: keys::Key::Character("r".into()),
+                            physical_key: key::Physical::Code(key::Code::KeyR),
+                            location: keys::Location::Standard,
+                            modifiers: keys::Modifiers::empty(),
+                            text: Some("r".into()),
+                            repeat: false,
+                        }),
+                        iced::Event::Keyboard(keys::Event::KeyReleased {
+                            key: keys::Key::Character("r".into()),
+                            modified_key: keys::Key::Character("r".into()),
+                            physical_key: key::Physical::Code(key::Code::KeyR),
+                            location: keys::Location::Standard,
+                            modifiers: keys::Modifiers::empty(),
+                        }),
+                    ],
+                );
+                assert_eq!(statuses[1], iced::event::Status::Captured);
+                assert_eq!(statuses[4], iced::event::Status::Captured);
+                assert!(
+                    matches!(edits.as_slice(), [Message::Files(FMessage::NameChanged(value))] if value == "r")
+                );
+                assert_eq!(update(&mut state, edits.remove(0)).units(), 0);
+                harness.settle(&mut state);
+                assert_eq!(harness.inspect(&state).focused, [Id::from(name.clone())]);
+                let field = features::files::name_field_fixture_target(&state.files).unwrap();
+                assert_eq!(
+                    features::files::semantic_field_value(&state.files, &field),
+                    Some("r")
+                );
+
+                let probe = harness.inspect(&state);
+                let (viewport, content, initial_offset) = files_render_viewport(&probe);
+                let labels: Vec<_> = probe
+                    .texts
+                    .iter()
+                    .filter(|(value, _)| value == &path)
+                    .collect();
+                assert_eq!(labels.len(), 1);
+                let bounds = labels[0].1;
+                assert!(
+                    bounds.x >= content.x
+                        && bounds.x + bounds.width <= content.x + content.width + 0.5
+                );
+                let ink = path_ink(&mut harness, &state, &path);
+                for (_, _, glyph) in &ink {
+                    assert!(
+                        glyph.x >= bounds.x - 1.0
+                            && glyph.x + glyph.width <= bounds.x + bounds.width + 1.0,
+                        "selected path glyph must fit its real text column before clipping: glyph={glyph:?}, column={bounds:?}"
+                    );
+                }
+                assert_eq!(initial_offset.x, 0.0);
+                if long {
+                    assert!(
+                        bounds.height > 6.0 * 14.0,
+                        "the long components must genuinely reflow"
+                    );
+                    let suffix = path.len() - "_TAIL".len();
+                    let mut offset = initial_offset;
+                    let mut suffix_ink: Vec<_> = ink
+                        .iter()
+                        .filter(|(start, _, _)| *start >= suffix)
+                        .map(|(_, _, rect)| *rect)
+                        .collect();
+                    assert_eq!(
+                        suffix_ink.len(),
+                        5,
+                        "all five ASCII suffix glyphs must be present"
+                    );
+                    assert!(
+                        suffix_ink
+                            .iter()
+                            .any(|rect| rect.y + rect.height > viewport.y + viewport.height),
+                        "the long-path suffix must start below the viewport"
+                    );
+                    for _ in 0..32 {
+                        let hidden = suffix_ink
+                            .iter()
+                            .map(|rect| rect.y + rect.height - viewport.y - viewport.height)
+                            .fold(0.0_f32, f32::max);
+                        if hidden <= 0.0 {
+                            break;
+                        }
+                        harness.with_ui(&state, |ui, renderer| {
+                            let mut messages = Vec::new();
+                            let (_, statuses) = ui.update(
+                                &[iced::Event::Mouse(mouse::Event::WheelScrolled {
+                                    delta: mouse::ScrollDelta::Pixels {
+                                        x: 0.0,
+                                        y: -(hidden + 2.0).min(viewport.height / 2.0),
+                                    },
+                                })],
+                                mouse::Cursor::Available(viewport.center()),
+                                renderer,
+                                &mut iced::advanced::clipboard::Null,
+                                &mut messages,
+                            );
+                            assert_eq!(statuses, [iced::event::Status::Captured]);
+                            assert!(
+                                messages.is_empty(),
+                                "reading the selected path must not start work"
+                            );
+                        });
+                        harness.settle(&mut state);
+                        let next = harness.inspect(&state);
+                        let (next_viewport, _, next_offset) = files_render_viewport(&next);
+                        assert_eq!(next_viewport, viewport);
+                        assert!(
+                            next_offset.y > offset.y,
+                            "accepted wheel input must move the actual body"
+                        );
+                        assert_eq!(next_offset.x, 0.0);
+                        assert_eq!(files_render_footer(&next, size), footer);
+                        offset = next_offset;
+                        suffix_ink = path_ink(&mut harness, &state, &path)
+                            .into_iter()
+                            .filter(|(start, _, _)| *start >= suffix)
+                            .map(|(_, _, rect)| rect)
+                            .collect();
+                    }
+                    assert!(offset.y > initial_offset.y);
+                    assert_eq!(suffix_ink.len(), 5);
+                    for glyph in &suffix_ink {
+                        unified_visible(*glyph, viewport, "selected-path suffix ink");
+                    }
+                    let pixels = harness.capture_520x480(&state);
+                    let reference_x = (bounds.x.floor() - 3.0).max(0.0) as usize;
+                    for glyph in &suffix_ink {
+                        let mut painted = 0;
+                        for y in glyph.y as usize..(glyph.y + glyph.height) as usize {
+                            for x in glyph.x as usize..(glyph.x + glyph.width) as usize {
+                                let at = (y * 520 + x) * 4;
+                                let background = (y * 520 + reference_x) * 4;
+                                if (0..3)
+                                    .any(|c| pixels[at + c].abs_diff(pixels[background + c]) > 12)
+                                {
+                                    painted += 1;
+                                }
+                            }
+                        }
+                        assert!(
+                            painted > 2,
+                            "each suffix glyph must actually paint after wheel reveal: {glyph:?}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        bounds.height <= 2.0 * 14.0,
+                        "short-path control stays compact"
+                    );
+                    for (_, _, glyph) in ink {
+                        unified_visible(glyph, viewport, "short selected-path ink");
+                    }
+                }
+                assert_eq!(
+                    features::files::semantic_field_value(&state.files, &field),
+                    Some("r")
+                );
+                assert_eq!(harness.inspect(&state).focused, [Id::from(name)]);
+                assert_eq!(files_render_footer(&harness.inspect(&state), size), footer);
+                harness.focus(&state, &files_render_id("draft-cancel"));
+                let mut messages = harness.key(&state, key::Named::Enter);
+                assert!(matches!(
+                    messages.as_slice(),
+                    [Message::Files(FMessage::CancelDraft)]
+                ));
+                harness.dispatch(&mut state, messages.remove(0));
+                assert!(features::files::name_field_fixture_target(&state.files).is_none());
+                assert!(features::files::is_quiescent(&state.files));
+                assert!(
+                    state.service_runtime.is_none()
+                        && state.swarm.is_none()
+                        && state.pending_operation.is_none()
+                );
             }
         }
 

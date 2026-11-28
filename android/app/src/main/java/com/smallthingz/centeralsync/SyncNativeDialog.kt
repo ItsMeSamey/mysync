@@ -85,7 +85,7 @@ internal class SyncNativeDialog(
         body = SyncRows(theme)
         footer = SyncRows(theme)
         header = NativeText(context, theme.colors.pageControls, NativeTextStyle(22f, 28f, 600))
-        if (key.startsWith("setup:")) {
+        if (key.startsWith("setup:") || folderRoute is SyncDialogRoute.Mode) {
             header.maxLines = if (context.resources.configuration.screenHeightDp <= 480) 1 else 2
             header.ellipsize = android.text.TextUtils.TruncateAt.END
         }

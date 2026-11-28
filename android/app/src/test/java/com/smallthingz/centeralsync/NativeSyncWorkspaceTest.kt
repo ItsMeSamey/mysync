@@ -303,6 +303,48 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     }
 
 
+    @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h360dp-land-notnight-mdpi")
+    fun longModeDraftNameRemainsReadableAtLargeText() {
+        val folder = set.copy(name = "W".repeat(240))
+        val saved = android.os.Bundle().apply {
+            putString("route", "mode")
+            putString("id", folder.id)
+            putString("account", folder.accountId)
+            putString("original", folder.mode.wireName)
+            putString("mode", folder.mode.wireName)
+        }
+        open(initial.copy(sets = listOf(folder)), 2f, saved = saved)
+        await("Restored mode draft did not open") {
+            org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing == true
+        }
+        val panel = requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+        val decor = requireNotNull(panel.window).decorView
+        val title = requireNotNull(text(decor, "Sync mode for ${folder.name}"))
+        show(title)
+        assertEquals(1, title.lineCount)
+        assertTrue(requireNotNull(title.layout).getEllipsisCount(0) > 0)
+
+        val name = requireNotNull(text(decor, "Folder: ${folder.name}"))
+        fullyLaidOut(name)
+        assertTrue(name.isTextSelectable)
+        val viewport = generateSequence(name.parent) { it.parent }
+            .filterIsInstance<android.widget.ScrollView>().first()
+        val layout = requireNotNull(name.layout)
+        val lastLine = Rect(0, layout.getLineTop(layout.lineCount - 1), name.width,
+            layout.getLineBottom(layout.lineCount - 1))
+        name.requestRectangleOnScreen(lastLine, true)
+        await("The full folder name's final line must be reachable") {
+            val position = IntArray(2).also(name::getLocationOnScreen)
+            val visible = Rect()
+            viewport.scrollY > 0 && viewport.getGlobalVisibleRect(visible) &&
+                position[1] + lastLine.top >= visible.top &&
+                position[1] + lastLine.bottom <= visible.bottom
+        }
+        show(requireNotNull(button(decor, "Cancel")))
+        show(requireNotNull(button(decor, "Save mode")))
+        assertEquals(folder.mode, screen.draft.selectedMode)
+    }
+
     @Test fun buttonsExpose48DpBoundsAndAcceptAFingerTapAt44Dp() {
         open(initial, 1f)
         val detail = requireNotNull(button(root, "Details & sharing"))

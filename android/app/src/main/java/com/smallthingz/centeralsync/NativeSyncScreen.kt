@@ -533,7 +533,8 @@ internal class NativeSyncScreen(
             dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel, folderRoute, offset)
             if (folderRoute != null) pendingFolderScroll = null
         }
-        val bodyReady = folderRoute !is SyncDialogRoute.Add || snapshot.accountId == folderRoute.account
+        val bodyReady = folderRoute !is SyncDialogRoute.Add ||
+            snapshot.accountId == folderRoute.account && snapshot.sharingProjectionAvailable
         dialog!!.bind(title, cancel, dismissible, bodyReady, content, actions)
     }
 

@@ -11,6 +11,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.doOnNextLayout
@@ -36,6 +37,7 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowViewRootImpl
 import org.robolectric.util.ReflectionHelpers
 import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeMaterialButtonView
 import java.util.concurrent.TimeUnit
 
@@ -399,6 +401,114 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         await("Viewport did not lay out a second time") { laidOut }
         assertEquals(offset / 2, viewport.scrollY)
         assertEquals(offset / 2, screen.save().getInt("scroll"))
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h240dp-land-notnight-mdpi")
+    fun openAddDraftRestoresBodyScrollAfterSharingGroupsArrive() = addDraftBodyRestore(readyEmpty = false)
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w640dp-h240dp-land-notnight-mdpi")
+    fun openAddDraftConsumesBodyScrollWhenSharingGroupsAreReadyAndEmpty() = addDraftBodyRestore(readyEmpty = true)
+
+    private fun addDraftBodyRestore(readyEmpty: Boolean) {
+        val populated = initial.copy(sets = emptyList(), groups = List(20) { index ->
+            Group("group-$index", "Sharing group $index", canShareNewSpace = true)
+        })
+        val lastGroupId = "Group ID: ${populated.groups.last().id}"
+        val editedMode = SyncMode.SendOnly
+        fun addDecor(): View {
+            await("The Add dialog did not attach") {
+                ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let {
+                    it.isAttachedToWindow && text(it, "New sync space") != null
+                } == true
+            }
+            val dialog = requireNotNull(ShadowDialog.getLatestDialog())
+            val decor = requireNotNull(dialog.window).decorView
+            val surface = decor.descendants().filterIsInstance<smallthingz.ui.components.NativeFloatingPanelSurface>().single()
+            val bounds = Rect()
+            await("The Add dialog entrance must finish before checking group visibility") {
+                surface.isLaidOut && !surface.isLayoutRequested && surface.alpha == 1f &&
+                    surface.translationX == 0f && surface.translationY == 0f &&
+                    surface.getGlobalVisibleRect(bounds) && bounds.width() == surface.width && bounds.height() == surface.height
+            }
+            return decor
+        }
+        fun body(decor: View): ScrollView = generateSequence(requireNotNull(text(decor, "Sync mode")).parent) { it.parent }
+            .filterIsInstance<ScrollView>().first()
+        fun mode(decor: View) = decor.descendants().filterIsInstance<NativeChip>()
+            .single { it.text.toString() == editedMode.label }
+        fun laidOut(view: View) = view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0
+        fun bodyLaidOut(viewport: ScrollView) = laidOut(viewport) && laidOut(viewport.getChildAt(0))
+        fun size(view: View) = view.width to view.height
+        fun fullyVisible(view: View): Boolean {
+            val visible = Rect()
+            return view.getGlobalVisibleRect(visible) && visible.width() == view.width && visible.height() == view.height
+        }
+
+        open(populated, 1f)
+        click(root, "Add folder")
+        val original = addDecor()
+        host.windowFocusChanged(false)
+        val dialogRoot = requireNotNull(ReflectionHelpers.callInstanceMethod<Any?>(original, "getViewRootImpl"))
+        Shadow.extract<ShadowViewRootImpl>(dialogRoot).callWindowFocusChanged(true)
+        val originalBody = body(original)
+        val choice = mode(original)
+        show(choice)
+        await("The Add mode choice must be enabled in the focused dialog") { original.hasWindowFocus() && choice.isEnabled }
+        assertTrue(choice.performClick())
+        val originalLastGroup = requireNotNull(text(original, lastGroupId))
+        await("The edited mode and populated body did not settle") {
+            choice.isChecked && bodyLaidOut(originalBody) && laidOut(originalLastGroup)
+        }
+        originalBody.scrollTo(0, Int.MAX_VALUE / 2)
+        val offset = originalBody.scrollY
+        assertTrue(offset > 0)
+        assertTrue("The last group must be visible before replacement", fullyVisible(originalLastGroup))
+        val hostSize = size(root)
+        val bodySize = size(originalBody)
+        val previousActivity = host.get()
+        val generation = screen.generation
+        val saved = screen.save()
+        assertEquals(offset, saved.getInt("folder-body-y"))
+        close()
+
+        val short = populated.copy(groups = emptyList(), sharingProjectionAvailable = readyEmpty)
+        open(short, 1f, saved = saved, generation = generation)
+        assertNotSame(previousActivity, host.get())
+        val restored = addDecor()
+        val restoredBody = body(restored)
+        await("The replacement Add dialog must lay out with a matching account and the empty group list") {
+            screen.controlsReady && screen.snapshot.accountId == populated.accountId &&
+                screen.snapshot.providerGeneration == populated.providerGeneration && screen.generation == generation &&
+                screen.snapshot.groups.isEmpty() && screen.snapshot.sharingProjectionAvailable == readyEmpty &&
+                text(restored, lastGroupId) == null && bodyLaidOut(restoredBody)
+        }
+        assertEquals(hostSize, size(root))
+        assertEquals(bodySize, size(restoredBody))
+        assertTrue(mode(restored).isChecked)
+        val shortRange = (restoredBody.getChildAt(0).height + restoredBody.paddingTop +
+            restoredBody.paddingBottom - restoredBody.height).coerceAtLeast(0)
+        assertTrue("The short body cannot reach the original offset", shortRange < offset)
+        val shortOffset = restoredBody.scrollY
+        val resavedOffset = screen.save().getInt("folder-body-y")
+
+        backend.publish(populated)
+        await("The same Add dialog must lay out the populated group list") {
+            screen.snapshot.sharingProjectionAvailable && bodyLaidOut(restoredBody) &&
+                text(restored, lastGroupId)?.let(::laidOut) == true
+        }
+        assertSame(restored, addDecor())
+        assertEquals(hostSize, size(root))
+        assertEquals(bodySize, size(restoredBody))
+        assertTrue(mode(restored).isChecked)
+        if (readyEmpty) {
+            assertEquals("A ready empty catalog applies the clamped offset", shortRange, shortOffset)
+            assertEquals("A ready empty catalog saves the clamped offset", shortRange, resavedOffset)
+            assertEquals("Later groups must not replay a consumed offset", shortOffset, restoredBody.scrollY)
+        } else {
+            assertEquals("Late groups must restore the exact original offset", offset, restoredBody.scrollY)
+            assertTrue("The restored offset must reveal the last group", fullyVisible(requireNotNull(text(restored, lastGroupId))))
+            assertEquals("Saving during the short layout must preserve the pending offset", offset, resavedOffset)
+        }
     }
 
     private val offeredFolder = AvailableSet("e".repeat(32), "Archive", TEST_SYNC_ACCOUNT, true)

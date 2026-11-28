@@ -25,8 +25,8 @@ import re
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "centeralsync"
 HAS_ANDROID_RUST = False
-ANDROID_PLATFORM = "37.1"
-ANDROID_BUILD_TOOLS = "36.0.0"
+ANDROID_PLATFORM = "37.2"
+ANDROID_BUILD_TOOLS = "37.0.0"
 
 
 def fail(message: str) -> "None":

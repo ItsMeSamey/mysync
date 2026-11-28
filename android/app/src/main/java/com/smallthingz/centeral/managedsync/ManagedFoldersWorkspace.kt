@@ -392,7 +392,10 @@ internal class NativeManagedFoldersWorkspace(
             return
         }
         val sameScope = previousPage?.let { it.owner == owner && it.appId == appId && it.state.binding == state.binding } == true
-        val focused = if (sameScope) list.findFocus()?.tag as? String else null
+        val focusedView = if (sameScope) list.findFocus() else null
+        val focused = focusedView?.tag as? String
+        val focusedWasVisible = focusedView?.getGlobalVisibleRect(Rect()) == true
+        val focusedState = focusedView?.let { ViewCompat.getStateDescription(it)?.toString() }
         previousPage = page
         attentionColors.clear()
         section = ""
@@ -478,8 +481,12 @@ internal class NativeManagedFoldersWorkspace(
         if (focused != null && view.hasWindowFocus() && !view.isInTouchMode) {
             val target = list.findViewWithTag<View>(focused) ?: if (focused.endsWith("/identity"))
                 list.findViewWithTag<View>(focused.substringBeforeLast('/') + "/Refresh devices") else null
-            if (target != null && target.isEnabled && (target.isFocused || target.requestFocus())) {
-                list.doOnNextLayout {
+            if (target != null && target.isEnabled) {
+                // A passive snapshot must not undo scrolling away from a retained focus.
+                // Fresh focus and explicit disclosure changes still reveal their target.
+                val revealFocus = target !== focusedView || !target.isFocused || focusedWasVisible ||
+                    ViewCompat.getStateDescription(target)?.toString() != focusedState
+                if ((target.isFocused || target.requestFocus()) && revealFocus) list.doOnNextLayout {
                     if (target.isFocused && target.isAttachedToWindow && target.hasWindowFocus() && !target.isInTouchMode) {
                         val reveal = if (focused == "/Dismiss message") target.parent as View else target
                         reveal.requestRectangleOnScreen(Rect(0, 0, reveal.width, reveal.height), true)

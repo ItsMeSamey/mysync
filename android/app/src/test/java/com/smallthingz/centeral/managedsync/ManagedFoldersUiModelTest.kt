@@ -251,6 +251,152 @@ class ManagedFoldersUiModelTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w320dp-h480dp-mdpi")
+    @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun progressUpdateKeepsUserScrollAwayFromRetainedFocus() = fixture { f ->
+        val folder = activeRow()
+        f.gateway.rows = listOf(folder)
+        f.gateway.first = emptyList()
+        assertTrue(f.model.refresh()); f.queue.drain()
+        val cycle = ManagedCycleActivity(BINDING, ID, progress = ManagedFolderRunProgress(123, 456))
+        f.gateway.activities.value = cycle
+        val controller = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
+        val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
+        val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
+        val previousScale = RuntimeEnvironment.getFontScale()
+        val previousTouch = org.robolectric.shadows.ShadowWindowManagerGlobal.getInTouchMode()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        var ui: CenteralNativeUi? = null
+        var workspace: NativeManagedFoldersWorkspace? = null
+        try {
+            org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+            org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
+            RuntimeEnvironment.setFontScale(1f)
+            val activity = controller.create().get()
+            val native = CenteralNativeUi(activity, dark = false)
+            ui = native
+            val route = NativeManagedFoldersWorkspace(native, f.model)
+            workspace = route
+            activity.setContentView(route.view)
+            native.bindWindow(route.view)
+            activity.window.setLayout(320, 480)
+            route.bind(OWNER)
+            val visibilityKey = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.setProperty(visibilityKey, "true")
+            try {
+                controller.start().postCreate(null).resume().visible().topActivityResumed(true)
+            } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityKey)
+                else System.setProperty(visibilityKey, previousVisibility)
+            }
+            val decor = activity.window.decorView
+            val viewport = route.view.viewport
+            fun nodes() = route.view.visibleDescendants().toList()
+            fun progress(count: Int) = nodes().filterIsInstance<ParagraphView>().singleOrNull {
+                it.getText() == "Syncing · $count of 456 file actions"
+            }
+            fun control(tag: String) = nodes().single { it.tag == tag }
+            fun fullyVisible(view: View): Boolean {
+                val bounds = android.graphics.Rect()
+                return view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+            }
+            fun frame(label: String, ready: () -> Boolean) {
+                val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                do {
+                    f.queue.drain()
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                        .idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY))
+                    decor.layout(0, 0, 320, 480)
+                    if (ready()) return
+                    Thread.sleep(2)
+                } while (System.nanoTime() < end)
+                fail("Managed folder did not reach $label; scroll=${viewport.scrollY}, focus=${decor.findFocus()?.tag}, " +
+                    "windowFocus=${route.view.hasWindowFocus()}, touchMode=${route.view.isInTouchMode}")
+            }
+            frame("attached counted progress") { route.view.isAttachedToWindow && progress(123) != null }
+            controller.windowFocusChanged(true)
+            instrumentation.setInTouchMode(false)
+            frame("window focus") { route.view.hasWindowFocus() }
+            val details = control("$ID/details")
+            assertTrue(details.requestFocusFromTouch())
+            frame("visible focused Details") { !route.view.isInTouchMode && details.isFocused && fullyVisible(details) }
+            val focusedScroll = viewport.scrollY
+            assertTrue("The fixture must overflow", focusedScroll > 0)
+            val pointer = android.view.MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE
+            }
+            val point = android.view.MotionEvent.PointerCoords().apply {
+                x = viewport.width / 2f
+                y = viewport.height / 2f
+                setAxisValue(android.view.MotionEvent.AXIS_VSCROLL, 20f)
+            }
+            val now = android.os.SystemClock.uptimeMillis()
+            val wheel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_SCROLL,
+                1, arrayOf(pointer), arrayOf(point), 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0)
+            try {
+                assertTrue("The real viewport consumes the mouse wheel", viewport.dispatchGenericMotionEvent(wheel))
+            } finally { wheel.recycle() }
+            frame("user scrolled away while keeping keyboard focus") {
+                viewport.scrollY < focusedScroll && details.isFocused &&
+                    !details.getGlobalVisibleRect(android.graphics.Rect())
+            }
+            assertFalse(route.view.isInTouchMode)
+            val chosenScroll = viewport.scrollY
+            val contentHeight = viewport.getChildAt(0).height
+            val progressHeight = requireNotNull(progress(123)).height
+            f.gateway.activities.value = ManagedCycleActivity(BINDING, ID,
+                progress = ManagedFolderRunProgress(124, 456), cycle = cycle.cycle)
+            frame("next count laid out") { progress(124)?.height == progressHeight && !decor.isLayoutRequested }
+            assertEquals("Progress does not change content height", contentHeight, viewport.getChildAt(0).height)
+            assertSame(details, control("$ID/details"))
+            assertTrue(details.isFocused)
+            assertEquals("Passive progress must preserve the user's scroll", chosenScroll, viewport.scrollY)
+
+            // Enter is an explicit disclosure even when the retained focus was scrolled offscreen.
+            try {
+                assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)))
+            } finally {
+                assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER)))
+            }
+            frame("explicit disclosure revealed") {
+                androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(details.createAccessibilityNodeInfo())
+                    .stateDescription?.toString() == "Expanded" && fullyVisible(details)
+            }
+            assertSame(details, control("$ID/details"))
+            assertTrue(details.isFocused)
+            assertTrue(viewport.scrollY > chosenScroll)
+
+            // Ordinary actions are replaced on a snapshot; their fresh focus still transfers and reveals.
+            val refresh = control("/Refresh")
+            assertTrue(refresh.requestFocus())
+            frame("Refresh focused") { refresh.isFocused && fullyVisible(refresh) }
+            f.gateway.activities.value = ManagedCycleActivity(BINDING, ID,
+                progress = ManagedFolderRunProgress(125, 456), cycle = cycle.cycle)
+            frame("replacement Refresh focused") { progress(125) != null &&
+                control("/Refresh") !== refresh && control("/Refresh").isFocused && fullyVisible(control("/Refresh")) }
+            assertEquals(0, f.gateway.actions)
+            assertEquals(0, f.gateway.approvals)
+            assertEquals(0, f.gateway.starts)
+            assertEquals(listOf(folder), f.model.state.value.folders)
+        } finally {
+            try {
+                workspace?.close()
+                ui?.close()
+                controller.pause().stop().destroy()
+            } finally {
+                RuntimeEnvironment.setFontScale(previousScale)
+                instrumentation.setInTouchMode(previousTouch)
+                org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay)
+                org.robolectric.shadows.ShadowChoreographer.setPaused(paused)
+            }
+        }
+    }
+
+    @Test
     @Config(sdk = [35], application = Application::class, manifest = Config.NONE, qualifiers = "w900dp-h800dp-mdpi")
     @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)

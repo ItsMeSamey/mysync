@@ -1,0 +1,135 @@
+# Review draft only: publish separately on default main before manual dispatch.
+# Supply the final published Main commit; the current R54 working tree is not a remote pin.
+name: Native desktop UI qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      main_revision:
+        description: Reviewed Main source-only commit (full 40-character SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [centeral, centeralsync]
+        platform:
+          - {runner: windows-2025, arch: X64, target: x86_64-pc-windows-msvc, suffix: .exe}
+          - {runner: windows-11-arm, arch: ARM64, target: aarch64-pc-windows-msvc, suffix: .exe}
+          - {runner: macos-15-intel, arch: X64, target: x86_64-apple-darwin, suffix: ''}
+          - {runner: macos-15, arch: ARM64, target: aarch64-apple-darwin, suffix: ''}
+    runs-on: ${{ matrix.platform.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MAIN_REVISION: ${{ inputs.main_revision }}
+      # Same-remote source snapshots declared by Main's handoff-sources.json.
+      SYNC_REVISION: 21e38aa7bbce6899876ccdb214edaa58e58f8a38
+      COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
+      APP: ${{ matrix.app }}
+      TARGET: ${{ matrix.platform.target }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Require an immutable source revision and native host
+        run: |
+          [[ "$MAIN_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.MAIN_REVISION }}
+          path: centeral
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SYNC_REVISION }}
+          path: centeralsync
+          persist-credentials: false
+      # Manifest/path-patch resolution only; no companion build or test command.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.COMPANION_REVISION }}
+          path: centeralssh
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Select native stable Rust
+        run: |
+          rustup toolchain install "stable-$TARGET" --profile minimal --no-self-update
+          rustup default "stable-$TARGET"
+      - name: Restore the verified font and record source/toolchain identity
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          for source in centeral centeralsync centeralssh; do
+            git -C "$source" rev-parse HEAD | tee "evidence/$source-revision.txt"
+          done
+          test "$(git -C centeral rev-parse HEAD)" = "$MAIN_REVISION"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          pins = {entry['directory']: entry['commit'] for entry in json.loads(Path('centeral/handoff-sources.json').read_text())['companions']}
+          assert pins['centeralsync'] == os.environ['SYNC_REVISION']
+          assert pins['centeralssh'] == os.environ['COMPANION_REVISION']
+          PY
+          rustc -vV | tee evidence/rustc.txt
+          grep -Fx "host: $TARGET" evidence/rustc.txt
+          cargo -V | tee evidence/cargo.txt
+          python -m venv font-prep
+          prep=font-prep/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then prep=font-prep/Scripts/python.exe; fi
+          "$prep" -m pip install fonttools==4.67.0
+          "$prep" centeral/scripts/prepare-source.py font
+      - name: Build the normal desktop release
+        run: |
+          set -euo pipefail
+          features=()
+          if [[ "$APP" == centeral ]]; then features=(--no-default-features --features desktop); fi
+          cargo build --manifest-path "$APP/Cargo.toml" --locked --release --target "$TARGET" --bin "$APP" "${features[@]}" --message-format=json-render-diagnostics 2> >(tee evidence/release-errors.log >&2) | tee evidence/release.jsonl
+          binary="target/$TARGET/release/$APP"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          wc -c "$binary" | tee evidence/binary-size.txt
+          if command -v sha256sum >/dev/null; then sha256sum "$binary"; else shasum -a 256 "$binary"; fi | tee evidence/binary-sha256.txt
+      - name: Run only the existing exact local UI regressions
+        run: |
+          set -euo pipefail
+          features=()
+          if [[ "$APP" == centeral ]]; then
+            features=(--no-default-features --features desktop)
+            tests=(
+              app::features::files::tests::draft_cancel_and_escape_preserve_pending_work_and_respect_blocking_operations
+              app::features::files::tests::actual_draft_cancel_button_allows_only_nonblocking_pending_work
+              app::tests::dashboard_status_tests::files_cancel_restores_keyboard_origin_and_enter_reopens_without_io
+              app::tests::dashboard_status_tests::files_delayed_cancel_focus_does_not_clear_replacement_generation_focus
+              app::tests::dashboard_status_tests::unified_files_shell_keeps_states_and_form_actions_inside_minimum_viewport
+              app::tests::dashboard_status_tests::settings_appearance_focus_survives_card_layout_resize
+            )
+          else
+            tests=(
+              ui::tests::cancel_returns_focus_to_an_enabled_origin_after_view_rebuild
+              ui::tests::responsive_and_discovery_changes_preserve_the_actual_form_input_focus
+              ui::tests::cancel_remains_available_while_background_sync_finishes
+            )
+          fi
+          for test_name in "${tests[@]}"; do
+            log="evidence/${test_name##*::}.log"
+            cargo test --manifest-path "$APP/Cargo.toml" --locked --release --target "$TARGET" --bin "$APP" "${features[@]}" "$test_name" -- --exact --nocapture 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+      - name: Retain the normal binary and qualification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.app }}-${{ matrix.platform.target }}
+          path: |
+            evidence/
+            target/${{ matrix.platform.target }}/release/${{ matrix.app }}${{ matrix.platform.suffix }}
+          if-no-files-found: error

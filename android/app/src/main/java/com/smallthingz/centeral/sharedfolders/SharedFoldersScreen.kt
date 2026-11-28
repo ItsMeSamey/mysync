@@ -99,8 +99,12 @@ internal class SharedFoldersWorkspaceView(
         @Suppress("UNCHECKED_CAST")
         val child = mounted.getOrPut(slot, create) as T
         if (parent.getChildAt(index) !== child) {
-            if (child.parent === parent && child.hasFocus()) {
-                // Move obsolete siblings past the focused control without disconnecting its input connection.
+            if (child.parent === parent && (child.hasFocus() || hasAccessibilityFocus(child))) {
+                if (parent is LinearLayout) {
+                    val params = child.layoutParams as LayoutParams
+                    params.topMargin = if (index == 0) 0 else (8 * resources.displayMetrics.density + 0.5f).toInt()
+                }
+                // Keep the focused subtree attached while moving preceding siblings past it.
                 while (parent.getChildAt(index) !== child) parent.bringChildToFront(parent.getChildAt(index))
             } else {
                 if (child.parent === parent) parent.removeView(child)
@@ -113,6 +117,16 @@ internal class SharedFoldersWorkspaceView(
         }
         cursors[parent] = index + 1
         return child
+    }
+
+    private fun hasAccessibilityFocus(view: View): Boolean {
+        if (view.isAccessibilityFocused) return true
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                if (hasAccessibilityFocus(view.getChildAt(index))) return true
+            }
+        }
+        return false
     }
 
     private fun finishRender() {

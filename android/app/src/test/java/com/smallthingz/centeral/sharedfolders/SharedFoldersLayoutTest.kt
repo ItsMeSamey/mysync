@@ -99,6 +99,10 @@ class SharedFoldersLayoutTest {
         val previousScale = RuntimeEnvironment.getFontScale()
         val previousPause = ShadowChoreographer.isPaused()
         val previousDelay = ShadowChoreographer.getFrameDelay()
+        val accessibility = RuntimeEnvironment.getApplication()
+            .getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        val previousAccessibility = accessibility.isEnabled
+        val previousExploration = accessibility.isTouchExplorationEnabled
         var ui: CenteralNativeUi? = null
         var workspace: SharedFoldersWorkspaceView? = null
         try {
@@ -158,6 +162,37 @@ class SharedFoldersLayoutTest {
             assertEquals(listOf(
                 SharedFoldersIntent.ListDirectory(context, export, "folder-1"),
                 SharedFoldersIntent.ChooseCopyDestination(context, export, "root", "file-1")), actions)
+
+            mounted.isFocusableInTouchMode = true
+            assertTrue(mounted.requestFocusFromTouch())
+            shadowOf(accessibility).setEnabled(true)
+            shadowOf(accessibility).setTouchExplorationEnabled(true)
+            assertTrue(file.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null))
+            assertTrue(file.createAccessibilityNodeInfo().isAccessibilityFocused)
+            assertFalse("Screen-reader focus must be independent of keyboard focus", file.hasFocus())
+            var detachments = 0
+            file.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(view: View) = Unit
+                override fun onViewDetachedFromWindow(view: View) { detachments++ }
+            })
+            val reordered = browse.copy(entries = SharedFolderListing.Ready(listOf(
+                SharedFolderEntry("file-1", "Project notes.txt", false, 512),
+                SharedFolderEntry("folder-1", "Design notes", true))))
+            mounted.bind(snapshot.copy(page = reordered), actions::add)
+            repeat(2) {
+                shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                val decor = controller.get().window.decorView
+                decor.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY))
+                decor.layout(0, 0, 960, 720)
+            }
+            assertSame(file, descendants(mounted).single { it.tag == "shared:item:file-1" })
+            assertTrue("The file action must actually move above the folder action",
+                file.boundsInRoot.top < folder.boundsInRoot.top)
+            assertTrue("Reordering must retain screen-reader focus on the same file action",
+                file.createAccessibilityNodeInfo().isAccessibilityFocused)
+            assertEquals("Retained rows must stay attached during reordering", 0, detachments)
+            assertEquals("A snapshot update must not activate a file action", 2, actions.size)
         } finally {
             workspace?.close()
             ui?.close()
@@ -165,6 +200,8 @@ class SharedFoldersLayoutTest {
             RuntimeEnvironment.setFontScale(previousScale)
             ShadowChoreographer.setFrameDelay(previousDelay)
             ShadowChoreographer.setPaused(previousPause)
+            shadowOf(accessibility).setTouchExplorationEnabled(previousExploration)
+            shadowOf(accessibility).setEnabled(previousAccessibility)
         }
     }
 

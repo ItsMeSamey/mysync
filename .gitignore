@@ -1,4 +1,5 @@
 /target/
+/HANDOFF.md
 /android/.gradle/
 /android/local.properties
 /android/app/build/

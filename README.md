@@ -40,8 +40,8 @@ Linux ARM64, native Windows and both macOS architectures remain unqualified.
 Historical Windows GNU cross-builds do not establish MSVC or native runtime
 behavior, and Windows ARM64 builds require an unavailable Windows host.
 Android uses a universal APK without native libraries, requires Android 9+,
-and has bounded JVM and API 36 phone evidence. See [HANDOFF.md](HANDOFF.md)
-for the current artifact identities and remaining checks. Intended target
+and has bounded JVM and API 36 phone evidence. See
+[Platform readiness](../centeral/docs/platform-readiness.md) for remaining checks. Intended target
 support is not a production-readiness claim.
 
 ## Implemented capabilities

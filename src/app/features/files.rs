@@ -60,6 +60,11 @@ pub(crate) fn name_field_fixture_target(state: &State) -> Option<SemanticFieldTa
     semantic_adapter::semantic_field_target(state, semantic_adapter::SemanticFieldId::Name)
 }
 
+#[cfg(test)]
+pub(crate) fn semantic_fixture_target(state: &State, message: &Message) -> Option<SemanticTarget> {
+    semantic_adapter::target(state, message)
+}
+
 #[derive(Default)]
 pub struct State {
     managed_admission: Option<managed_admission::Admission>,
@@ -562,7 +567,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
 }
 
 fn update_inner(state: &mut State, message: Message) -> Task<Message> {
-    let cancel_editable_draft = matches!(&message, Message::CancelDraft) && draft_editable(state);
+    let editable_draft_action = matches!(
+        &message,
+        Message::Add | Message::Attach(_) | Message::CancelDraft
+    ) && draft_editable(state);
     match message {
         Message::CompletedViews(message) => return completed_query::update(state, message),
         Message::SyncActivityChanged => return Task::none(),
@@ -927,7 +935,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
-        _ if !cancel_editable_draft && (state.pending.is_some() || state.context.is_none()) => {}
+        _ if !editable_draft_action && (state.pending.is_some() || state.context.is_none()) => {}
         Message::Refresh => return begin(state, "Refreshing folders", Operation::Load),
         Message::Tick => {
             return begin_background(state, "Checking saved folders", Operation::Poll);
@@ -1050,24 +1058,24 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                             .then(|| format!("attach:{}", available.id))
                     })
                 });
-            if let Some(origin) = origin {
-                return super::super::app_navigation::show_details_in(
-                    iced::widget::Id::new("files-content"),
-                    iced::widget::Id::from(control_id(
-                        state,
-                        &format!("available-context:{origin}"),
-                    )),
-                    iced::widget::Id::from(control_id(state, &origin)),
-                );
-            }
-            let origin = {
+            let region = origin.as_ref().map(|origin| {
+                iced::widget::Id::from(control_id(state, &format!("available-context:{origin}")))
+            });
+            let origin = origin.unwrap_or_else(|| {
                 if discovery_ready(state) {
                     "add"
                 } else {
                     "refresh"
                 }
-            };
-            return keyboard::focus_if_present(control_id(state, origin));
+                .into()
+            });
+            return super::super::app_navigation::return_to_control(
+                iced::widget::Id::new("files-content"),
+                iced::widget::Id::from(control_id(state, "cancel-return")),
+                iced::widget::Id::from(control_id(state, &origin)),
+                region,
+                iced::widget::Id::new("files-pane-sync"),
+            );
         }
         Message::Sync(id) => {
             if state.snapshot.as_ref().is_some_and(|snapshot| {
@@ -2011,8 +2019,10 @@ fn control_with_style(
     let available_while_pending = matches!(
         &message,
         Message::SetReviewFilter { .. } | Message::BackToFolderOverview { .. }
-    ) || (matches!(&message, Message::CancelDraft)
-        && draft_editable(state));
+    ) || (matches!(
+        &message,
+        Message::Add | Message::Attach(_) | Message::CancelDraft
+    ) && draft_editable(state));
     let action = (eligible
         && (available_while_pending || state.pending.is_none())
         && state.context.is_some())
@@ -2216,39 +2226,51 @@ fn view_at_width<'a>(
     } else {
         view_listing(state, owner, directory, compact)
     };
+    // Keep the cancellation anchor stable if completion changes the Save-result ID
+    // before a queued return operation reaches the rebuilt widget tree.
     let content = scrollable(
         container(
-            iced::widget::Column::from_vec(vec![
-                feedback_slot(progress, state.pending.is_some(), feedback_gap),
-                feedback_slot(error_panel(state, owner), has_error, feedback_gap),
-                feedback_slot(notice, state.notice.is_some(), feedback_gap),
-                feedback_slot(draft, state.draft.is_some(), feedback_gap),
-                feedback_slot(confirmation, has_confirmation, feedback_gap),
-                feedback_slot(
-                    sharing::view(state),
-                    state.sharing_review.is_some(),
-                    feedback_gap,
-                ),
-                feedback_slot(
-                    modes::view(state, owner),
-                    state.mode_review.is_some(),
-                    feedback_gap,
-                ),
-                feedback_slot(
-                    pending_setup::confirmation(state),
-                    state.pending_setup_action.is_some(),
-                    feedback_gap,
-                ),
-                listing,
-            ])
-            .width(Length::Fill),
+            container(
+                iced::widget::Column::from_vec(vec![
+                    feedback_slot(progress, state.pending.is_some(), feedback_gap),
+                    feedback_slot(error_panel(state, owner), has_error, feedback_gap),
+                    feedback_slot(notice, state.notice.is_some(), feedback_gap),
+                    feedback_slot(draft, state.draft.is_some(), feedback_gap),
+                    feedback_slot(confirmation, has_confirmation, feedback_gap),
+                    feedback_slot(
+                        sharing::view(state),
+                        state.sharing_review.is_some(),
+                        feedback_gap,
+                    ),
+                    feedback_slot(
+                        modes::view(state, owner),
+                        state.mode_review.is_some(),
+                        feedback_gap,
+                    ),
+                    feedback_slot(
+                        pending_setup::confirmation(state),
+                        state.pending_setup_action.is_some(),
+                        feedback_gap,
+                    ),
+                    listing,
+                ])
+                .width(Length::Fill),
+            )
+            .id(control_id(
+                state,
+                &if no_form(state) && state.pending.is_none() && state.notice.is_some() {
+                    format!("save-result:{}", state.sequence)
+                } else {
+                    "content-body".into()
+                },
+            )),
         )
         .id(control_id(
             state,
-            &if no_form(state) && state.pending.is_none() && state.notice.is_some() {
-                format!("save-result:{}", state.sequence)
+            if no_form(state) {
+                "cancel-return"
             } else {
-                "content-body".into()
+                "content-form"
             },
         )),
     )
@@ -4930,6 +4952,39 @@ pub(crate) fn operational_poll_render_reply(state: &mut State) -> Message {
             sync_runs: Vec::new(),
         }),
     )
+}
+
+/// Retain a prior notice while a local retry poll finishes before Cancel focus.
+#[cfg(test)]
+pub(crate) fn cancel_retry_render_reply(state: &mut State) -> Message {
+    // Multiline feedback guarantees overflow for the fixed-control scroll oracle.
+    state.notice = Some("Previous local result\n".repeat(80));
+    sharing_render_discovery_unavailable(state);
+    operational_poll_render_reply(state)
+}
+
+/// Change only the synthetic reply; Cancel must still observe ready discovery.
+#[cfg(test)]
+pub(crate) fn cancel_changed_poll_render_reply(state: &mut State, unavailable: bool) -> Message {
+    assert!(discovery_ready(state));
+    assert!(state.draft.is_some());
+    assert!(state.snapshot.as_ref().unwrap().sets.is_empty());
+    let mut reply = operational_poll_render_reply(state);
+    let Message::Completed(ticket, Ok(outcome)) = &mut reply else {
+        panic!("the existing poll fixture returns its admitted completion");
+    };
+    assert_eq!(&state.pending.as_ref().unwrap().ticket, &*ticket);
+    assert!(!state.pending.as_ref().unwrap().blocks_draft);
+    if unavailable {
+        outcome.snapshot.discovery_error = Some("Discovery changed before Cancel returned".into());
+    } else {
+        assert!(state.draft.as_ref().unwrap().attach.is_some());
+        outcome.snapshot.available.clear();
+    }
+    // Overflow at both tested widths exposes any unintended return-to-top.
+    outcome.notice = Some("Cancellation race poll completed\n".repeat(80));
+    assert!(discovery_ready(state));
+    reply
 }
 
 #[cfg(test)]

@@ -18,6 +18,89 @@ pub(super) fn show_details_in<Message: Send + 'static>(
     show_details_at(scroll, region, target, true)
 }
 
+/// Resolve an explicit return against the rebuilt page: a completion may remove
+/// its origin between the reducer and this operation. The scope must still name
+/// the same account/generation and must disappear while another form is open.
+pub(super) fn return_to_control<Message: Send + 'static>(
+    scroll: Id,
+    scope: Id,
+    preferred: Id,
+    region: Option<Id>,
+    fallback: Id,
+) -> Task<Message> {
+    iced::advanced::widget::operate(ReturnControl {
+        scroll,
+        scope,
+        preferred,
+        region,
+        fallback,
+        scope_present: false,
+        preferred_present: false,
+        region_present: false,
+        fallback_present: false,
+    })
+}
+
+struct ReturnControl {
+    scroll: Id,
+    scope: Id,
+    preferred: Id,
+    region: Option<Id>,
+    fallback: Id,
+    scope_present: bool,
+    preferred_present: bool,
+    region_present: bool,
+    fallback_present: bool,
+}
+
+impl<Message: Send + 'static> Operation<Message> for ReturnControl {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+        visit(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, _: Rectangle) {
+        self.scope_present |= id == Some(&self.scope);
+        self.region_present |= self
+            .region
+            .as_ref()
+            .is_some_and(|region| id == Some(region));
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, _: &mut dyn Focusable) {
+        self.preferred_present |= id == Some(&self.preferred);
+        self.fallback_present |= id == Some(&self.fallback);
+    }
+
+    fn finish(&self) -> Outcome<Message> {
+        if !self.scope_present {
+            return Outcome::None;
+        }
+        if self.preferred_present && (self.region.is_none() || self.region_present) {
+            if let Some(region) = &self.region {
+                return Outcome::Chain(Box::new(Measure {
+                    scroll: self.scroll.clone(),
+                    region: region.clone(),
+                    context: None,
+                    target: Some(self.preferred.clone()),
+                    bounds: None,
+                    viewport: None,
+                    target_bounds: None,
+                    keep_target_visible: true,
+                }));
+            }
+            return Outcome::Chain(Box::new(
+                iced::advanced::widget::operation::focusable::focus(self.preferred.clone()),
+            ));
+        }
+        if self.fallback_present {
+            return Outcome::Chain(Box::new(
+                iced::advanced::widget::operation::focusable::focus(self.fallback.clone()),
+            ));
+        }
+        Outcome::None
+    }
+}
+
 pub(super) fn reveal_region_in<Message: Send + 'static>(scroll: Id, region: Id) -> Task<Message> {
     reveal_region_with_context(scroll, region, None)
 }

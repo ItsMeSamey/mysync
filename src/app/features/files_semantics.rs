@@ -295,6 +295,20 @@ impl SemanticAction {
             }
             Self::DismissError if has_error => return Some(Message::DismissError),
             Self::ShowFeedback if has_error => return Some(Message::ShowFeedback),
+            Self::Add if draft_editable(state) && discovery_ready(state) && no_form(state) => {
+                return Some(Message::Add);
+            }
+            Self::Attach(id)
+                if draft_editable(state)
+                    && discovery_ready(state)
+                    && no_form(state)
+                    && state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.available.iter().any(|a| a.id == *id)) =>
+            {
+                return Some(Message::Attach(id.clone()));
+            }
             Self::CancelDraft if state.draft.is_some() && draft_editable(state) => {
                 return Some(Message::CancelDraft);
             }
@@ -434,17 +448,6 @@ impl SemanticAction {
                 Message::RefreshSharing(*id)
             }
             Self::Refresh => Message::Refresh,
-            Self::Add if discovery_ready(state) && no_form(state) => Message::Add,
-            Self::Attach(id)
-                if discovery_ready(state)
-                    && no_form(state)
-                    && state
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.available.iter().any(|a| a.id == *id)) =>
-            {
-                Message::Attach(id.clone())
-            }
             Self::ChooseFolder if state.draft.is_some() => Message::ChooseFolder,
             Self::Save if state.draft.is_some() && validate_draft(state).is_ok() => Message::Save,
             Self::Sync(id) if owned_set(state, id).is_some_and(|s| s.enabled) => {

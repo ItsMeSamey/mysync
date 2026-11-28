@@ -36191,6 +36191,210 @@ pub(crate) mod tests {
                     assert!(state.service_runtime.is_none() && state.swarm.is_none());
                 }
             }
+            struct EntrySemantics {
+                id: Id,
+                state: Option<(bool, bool)>,
+            }
+            impl Operation for EntrySemantics {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn custom(&mut self, id: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+                    if id == Some(&self.id)
+                        && let Some(control) =
+                            value.downcast_ref::<iced_winit::accessibility::SemanticRoleControl>()
+                    {
+                        assert!(self.state.is_none(), "one actual return control");
+                        self.state =
+                            Some((control.control.enabled, control.control.activate.is_some()));
+                    }
+                }
+            }
+            for size in [Size::new(520.0, 480.0), Size::new(1280.0, 720.0)] {
+                for attach in [false, true] {
+                    for escape in [false, true] {
+                        for unavailable in [false, true] {
+                            let mut state = files_render_state(F::Empty, ThemeMode::Light);
+                            state.files = features::files::cancel_focus_fixture(1, attach);
+                            let mut harness = Harness::with_bundled_font(size);
+                            harness.settle(&mut state);
+                            let origin = files_render_id(&if attach {
+                                format!("attach:{}", "e".repeat(32))
+                            } else {
+                                "add".into()
+                            });
+                            let open = if attach {
+                                FMessage::Attach("e".repeat(32))
+                            } else {
+                                FMessage::Add
+                            };
+                            harness.focus(&state, &origin);
+                            let mut messages = harness.key(&state, key::Named::Enter);
+                            if attach {
+                                assert!(
+                                    matches!(messages.as_slice(), [Message::Files(FMessage::Attach(id))] if id == &"e".repeat(32))
+                                );
+                            } else {
+                                assert!(matches!(
+                                    messages.as_slice(),
+                                    [Message::Files(FMessage::Add)]
+                                ));
+                            }
+                            harness.dispatch(&mut state, messages.remove(0));
+                            assert_draft_context(&harness.inspect(&state), attach);
+                            if unavailable {
+                                features::files::sharing_render_discovery_unavailable(
+                                    &mut state.files,
+                                );
+                            }
+                            // The existing helper records admission and drops its I/O future.
+                            // Retain the exact synthetic completion across cancel and reopen.
+                            let reply =
+                                features::files::operational_poll_render_reply(&mut state.files);
+                            harness.settle(&mut state);
+                            assert!(!features::files::is_quiescent(&state.files));
+                            assert!(
+                                features::files::semantic_fixture_target(&state.files, &open)
+                                    .is_none()
+                            );
+                            if escape {
+                                harness.dispatch(&mut state, Message::Escape);
+                            } else {
+                                harness.focus(&state, &files_render_id("draft-cancel"));
+                                let mut messages = harness.key(&state, key::Named::Enter);
+                                assert!(matches!(
+                                    messages.as_slice(),
+                                    [Message::Files(FMessage::CancelDraft)]
+                                ));
+                                harness.dispatch(&mut state, messages.remove(0));
+                            }
+                            // No Tab, reveal, or refocus between Cancel and this observation.
+                            let restored = harness.inspect(&state);
+                            let target = if unavailable {
+                                "files-pane-sync".to_owned()
+                            } else {
+                                origin.clone()
+                            };
+                            assert_eq!(restored.focused, [Id::from(target.clone())]);
+                            assert!(
+                                features::files::name_field_fixture_target(&state.files).is_none()
+                            );
+                            assert!(!features::files::is_quiescent(&state.files));
+                            let bounds = unified_control(&restored, &target);
+                            if attach && !unavailable {
+                                let (viewport, _, offset) = files_render_viewport(&restored);
+                                unified_visible(
+                                    Rectangle {
+                                        x: bounds.x - offset.x,
+                                        y: bounds.y - offset.y,
+                                        ..bounds
+                                    },
+                                    viewport,
+                                    "Attach return during poll",
+                                );
+                            } else {
+                                unified_visible(
+                                    bounds,
+                                    Rectangle::with_size(size),
+                                    "local return during poll",
+                                );
+                            }
+                            let semantics = harness.with_ui(&state, |ui, renderer| {
+                                let mut probe = EntrySemantics {
+                                    id: target.into(),
+                                    state: None,
+                                };
+                                ui.operate(renderer, &mut probe);
+                                probe
+                            });
+                            assert_eq!(semantics.state, Some((true, true)));
+                            assert!(
+                                features::files::semantic_fixture_target(
+                                    &state.files,
+                                    &FMessage::Refresh
+                                )
+                                .is_none()
+                            );
+                            if unavailable {
+                                assert!(!restored.has(&files_render_id("show-feedback")));
+                                assert!(
+                                    features::files::semantic_fixture_target(&state.files, &open)
+                                        .is_none()
+                                );
+                                assert!(!restored.has(&origin));
+                                harness.dispatch(&mut state, Message::Files(reply));
+                                assert!(features::files::is_quiescent(&state.files));
+                                assert_eq!(
+                                    harness.inspect(&state).focused,
+                                    [Id::new("files-pane-sync")]
+                                );
+                                assert!(
+                                    features::files::name_field_fixture_target(&state.files)
+                                        .is_none()
+                                );
+                                assert!(state.service_runtime.is_none() && state.swarm.is_none());
+                                continue;
+                            }
+                            let semantic_target =
+                                features::files::semantic_fixture_target(&state.files, &open)
+                                    .expect("local entry has a semantic action during the poll");
+                            let resolved = semantic_target.clone().resolve(&state.files);
+                            if attach {
+                                assert!(
+                                    matches!(resolved, Some(FMessage::Attach(id)) if id == "e".repeat(32))
+                                );
+                            } else {
+                                assert!(matches!(resolved, Some(FMessage::Add)));
+                            }
+                            let mut reopen = harness.key(&state, key::Named::Enter);
+                            if attach {
+                                assert!(
+                                    matches!(reopen.as_slice(), [Message::Files(FMessage::Attach(id))] if id == &"e".repeat(32))
+                                );
+                            } else {
+                                assert!(matches!(
+                                    reopen.as_slice(),
+                                    [Message::Files(FMessage::Add)]
+                                ));
+                            }
+                            harness.dispatch(&mut state, reopen.remove(0));
+                            assert!(semantic_target.resolve(&state.files).is_none());
+                            assert_draft_context(&harness.inspect(&state), attach);
+                            assert!(!features::files::is_quiescent(&state.files));
+                            for blocked in
+                                [FMessage::Save, FMessage::ChooseFolder, FMessage::Refresh]
+                            {
+                                assert!(
+                                    features::files::semantic_fixture_target(
+                                        &state.files,
+                                        &blocked
+                                    )
+                                    .is_none()
+                                );
+                            }
+                            harness.dispatch(
+                                &mut state,
+                                Message::Files(FMessage::NameChanged(
+                                    "Reopened during poll".into(),
+                                )),
+                            );
+                            harness.dispatch(&mut state, Message::Files(reply));
+                            assert!(features::files::is_quiescent(&state.files));
+                            assert_eq!(
+                                harness.inspect(&state).focused,
+                                [Id::from(files_render_id("folder-name"))]
+                            );
+                            let field =
+                                features::files::name_field_fixture_target(&state.files).unwrap();
+                            assert_eq!(
+                                features::files::semantic_field_value(&state.files, &field),
+                                Some("Reopened during poll")
+                            );
+                            assert!(state.service_runtime.is_none() && state.swarm.is_none());
+                        }
+                    }
+                }
+            }
             // Reproduce a bottom-of-draft cancellation with a long origin and
             // another row below it. The focused action alone is not its context.
             for (name, context_fits) in [
@@ -36362,6 +36566,273 @@ pub(crate) mod tests {
             assert_eq!(after.scrolls, before);
             assert!(features::files::is_quiescent(&state.files));
             assert!(state.service_runtime.is_none() && state.swarm.is_none());
+
+            for replacement_generation in [false, true] {
+                let mut state = files_render_state(F::Empty, ThemeMode::Light);
+                state.files = features::files::cancel_focus_fixture(1, false);
+                let mut harness = Harness::with_bundled_font(Size::new(520.0, 480.0));
+                harness.settle(&mut state);
+                harness.dispatch(&mut state, Message::Files(FMessage::Add));
+                let reply = features::files::cancel_retry_render_reply(&mut state.files);
+                harness.settle(&mut state);
+                let delayed = update(&mut state, Message::Files(FMessage::CancelDraft));
+                if replacement_generation {
+                    state.files = features::files::cancel_focus_fixture(2, false);
+                    harness.settle(&mut state);
+                    let before = harness.inspect(&state);
+                    assert!(before.focused.is_empty());
+                    harness.apply(&state, delayed);
+                    let after = harness.inspect(&state);
+                    assert!(
+                        after.focused.is_empty(),
+                        "old fallback cannot focus a replacement page"
+                    );
+                    assert_eq!(after.scrolls, before.scrolls);
+                } else {
+                    // Match a native batch: reduce Cancel and completion before
+                    // rebuilding the tree or applying either widget task.
+                    let completed = update(&mut state, Message::Files(reply));
+                    // Establish a nonzero offset on the completed tree before
+                    // delivering the queued return to the fixed Refresh toolbar.
+                    harness.apply(
+                        &state,
+                        iced::advanced::widget::operate(
+                            iced::advanced::widget::operation::scrollable::scroll_to(
+                                Id::new("files-content"),
+                                scrollable::AbsoluteOffset {
+                                    x: Some(0.0),
+                                    y: Some(300.0),
+                                },
+                            ),
+                        ),
+                    );
+                    harness.settle(&mut state);
+                    let before = harness.inspect(&state);
+                    assert!(files_render_viewport(&before).2.y > 0.0);
+                    harness.apply(&state, Task::batch([delayed, completed]));
+                    harness.settle(&mut state);
+                    let after = harness.inspect(&state);
+                    let refresh = files_render_id("refresh");
+                    assert_eq!(after.focused, [Id::from(refresh.clone())]);
+                    assert_eq!(
+                        files_render_viewport(&after).2,
+                        files_render_viewport(&before).2,
+                        "fixed Refresh return must preserve a nonzero Files offset"
+                    );
+                    let semantics = harness.with_ui(&state, |ui, renderer| {
+                        let mut probe = ReturnSemantics {
+                            id: refresh.into(),
+                            state: None,
+                        };
+                        ui.operate(renderer, &mut probe);
+                        probe
+                    });
+                    assert_eq!(semantics.state, Some((true, true)));
+                    assert!(
+                        after
+                            .texts
+                            .iter()
+                            .any(|(text, _)| text.starts_with("Previous local result"))
+                    );
+                    assert!(features::files::name_field_fixture_target(&state.files).is_none());
+                }
+                assert!(features::files::is_quiescent(&state.files));
+                assert!(state.service_runtime.is_none() && state.swarm.is_none());
+            }
+
+            struct ReturnSemantics {
+                id: Id,
+                state: Option<(bool, bool)>,
+            }
+            impl Operation for ReturnSemantics {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn custom(&mut self, id: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+                    if id == Some(&self.id)
+                        && let Some(control) =
+                            value.downcast_ref::<iced_winit::accessibility::SemanticRoleControl>()
+                    {
+                        assert!(self.state.is_none(), "one actual return control");
+                        self.state =
+                            Some((control.control.enabled, control.control.activate.is_some()));
+                    }
+                }
+            }
+            for size in [Size::new(520.0, 480.0), Size::new(1280.0, 720.0)] {
+                for (attach, unavailable) in [(false, true), (true, true), (true, false)] {
+                    for replacement_generation in [false, true] {
+                        let mut state = files_render_state(F::Empty, ThemeMode::Light);
+                        state.files = features::files::cancel_focus_fixture(1, attach);
+                        let mut harness = Harness::with_bundled_font(size);
+                        harness.settle(&mut state);
+                        let origin = files_render_id(&if attach {
+                            format!("attach:{}", "e".repeat(32))
+                        } else {
+                            "add".into()
+                        });
+                        harness.focus(&state, &origin);
+                        let mut open = harness.key(&state, key::Named::Enter);
+                        if attach {
+                            assert!(
+                                matches!(open.as_slice(), [Message::Files(FMessage::Attach(id))] if id == &"e".repeat(32))
+                            );
+                        } else {
+                            assert!(matches!(open.as_slice(), [Message::Files(FMessage::Add)]));
+                        }
+                        harness.dispatch(&mut state, open.remove(0));
+                        let reply = features::files::cancel_changed_poll_render_reply(
+                            &mut state.files,
+                            unavailable,
+                        );
+                        harness.settle(&mut state);
+                        harness.focus(&state, &files_render_id("draft-cancel"));
+                        let mut cancel = harness.key(&state, key::Named::Enter);
+                        assert!(matches!(
+                            cancel.as_slice(),
+                            [Message::Files(FMessage::CancelDraft)]
+                        ));
+                        let delayed = update_with_status_scroll(&mut state, cancel.remove(0));
+                        assert!(!features::files::is_quiescent(&state.files));
+                        assert!(features::files::name_field_fixture_target(&state.files).is_none());
+                        // The preferred Add/Attach was selected against ready discovery.
+                        // Deliver the changed snapshot before applying either widget task.
+                        let completed =
+                            update_with_status_scroll(&mut state, Message::Files(reply));
+                        assert!(features::files::is_quiescent(&state.files));
+                        let completed_view = harness.inspect(&state);
+                        assert!(
+                            completed_view
+                                .texts
+                                .iter()
+                                .any(|(text, _)| text
+                                    .starts_with("Cancellation race poll completed"))
+                        );
+                        assert!(!completed_view.has(&origin));
+                        let (target, before_scrolls) = if replacement_generation {
+                            state.files = features::files::cancel_focus_fixture(2, false);
+                            harness.settle(&mut state);
+                            let replacement = format!("files:{}:2:add", "a".repeat(64));
+                            harness.focus(&state, &replacement);
+                            (replacement, harness.inspect(&state).scrolls)
+                        } else {
+                            // Seed the rebuilt tree without focusing a return target.
+                            // Fixed tab focus must leave this nonzero offset intact.
+                            harness.apply(
+                                &state,
+                                iced::advanced::widget::operate(
+                                    iced::advanced::widget::operation::scrollable::scroll_to(
+                                        Id::new("files-content"),
+                                        scrollable::AbsoluteOffset {
+                                            x: Some(0.0),
+                                            y: Some(300.0),
+                                        },
+                                    ),
+                                ),
+                            );
+                            harness.settle(&mut state);
+                            let before = harness.inspect(&state);
+                            assert!(files_render_viewport(&before).2.y > 0.0);
+                            ("files-pane-sync".to_owned(), before.scrolls)
+                        };
+                        harness.apply(&state, Task::batch([delayed, completed]));
+                        harness.settle(&mut state);
+                        // No Tab or corrective focus follows application of the old return.
+                        let after = harness.inspect(&state);
+                        assert_eq!(after.focused, [Id::from(target.clone())]);
+                        unified_visible(
+                            unified_control(&after, &target),
+                            Rectangle::with_size(size),
+                            "enabled return after poll race",
+                        );
+                        assert_eq!(after.scrolls, before_scrolls);
+                        let semantics = harness.with_ui(&state, |ui, renderer| {
+                            let mut probe = ReturnSemantics {
+                                id: target.into(),
+                                state: None,
+                            };
+                            ui.operate(renderer, &mut probe);
+                            probe
+                        });
+                        assert_eq!(semantics.state, Some((true, true)));
+                        assert!(features::files::is_quiescent(&state.files));
+                        assert!(features::files::name_field_fixture_target(&state.files).is_none());
+                        assert!(state.service_runtime.is_none() && state.swarm.is_none());
+                    }
+                }
+                for attach in [false, true] {
+                    let mut state = files_render_state(F::Empty, ThemeMode::Light);
+                    state.files = features::files::cancel_focus_fixture(1, attach);
+                    let mut harness = Harness::with_bundled_font(size);
+                    harness.settle(&mut state);
+                    let origin = files_render_id(&if attach {
+                        format!("attach:{}", "e".repeat(32))
+                    } else {
+                        "add".into()
+                    });
+                    harness.focus(&state, &origin);
+                    let mut open = harness.key(&state, key::Named::Enter);
+                    if attach {
+                        assert!(
+                            matches!(open.as_slice(), [Message::Files(FMessage::Attach(id))] if id == &"e".repeat(32))
+                        );
+                    } else {
+                        assert!(matches!(open.as_slice(), [Message::Files(FMessage::Add)]));
+                    }
+                    harness.dispatch(&mut state, open.remove(0));
+                    let reply = features::files::operational_poll_render_reply(&mut state.files);
+                    harness.settle(&mut state);
+                    harness.focus(&state, &files_render_id("draft-cancel"));
+                    let mut cancel = harness.key(&state, key::Named::Enter);
+                    assert!(matches!(
+                        cancel.as_slice(),
+                        [Message::Files(FMessage::CancelDraft)]
+                    ));
+                    let delayed = update_with_status_scroll(&mut state, cancel.remove(0));
+                    harness.settle(&mut state);
+                    assert!(!features::files::is_quiescent(&state.files));
+                    // The user reopens a local form before the older Cancel task arrives.
+                    harness.focus(&state, &origin);
+                    let mut reopen = harness.key(&state, key::Named::Enter);
+                    if attach {
+                        assert!(
+                            matches!(reopen.as_slice(), [Message::Files(FMessage::Attach(id))] if id == &"e".repeat(32))
+                        );
+                    } else {
+                        assert!(matches!(reopen.as_slice(), [Message::Files(FMessage::Add)]));
+                    }
+                    harness.dispatch(&mut state, reopen.remove(0));
+                    harness.dispatch(
+                        &mut state,
+                        Message::Files(FMessage::NameChanged("New draft before old return".into())),
+                    );
+                    let before = harness.inspect(&state);
+                    assert_eq!(before.focused, [Id::from(files_render_id("folder-name"))]);
+                    harness.apply(&state, delayed);
+                    harness.settle(&mut state);
+                    let after = harness.inspect(&state);
+                    assert_eq!(after.focused, before.focused);
+                    assert_eq!(after.scrolls, before.scrolls);
+                    assert!(!features::files::is_quiescent(&state.files));
+                    let field = features::files::name_field_fixture_target(&state.files).unwrap();
+                    assert_eq!(
+                        features::files::semantic_field_value(&state.files, &field),
+                        Some("New draft before old return")
+                    );
+                    harness.dispatch(&mut state, Message::Files(reply));
+                    assert!(features::files::is_quiescent(&state.files));
+                    assert_eq!(
+                        harness.inspect(&state).focused,
+                        [Id::from(files_render_id("folder-name"))]
+                    );
+                    let field = features::files::name_field_fixture_target(&state.files).unwrap();
+                    assert_eq!(
+                        features::files::semantic_field_value(&state.files, &field),
+                        Some("New draft before old return")
+                    );
+                    assert!(state.service_runtime.is_none() && state.swarm.is_none());
+                }
+            }
         }
 
         #[test]

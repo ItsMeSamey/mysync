@@ -55,8 +55,9 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
             release(row)
         }
         val orderedRows = order.map(rows::getValue)
-        for (row in orderedRows) {
-            if (row.parent == null) addView(row, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        for ((index, row) in orderedRows.withIndex()) {
+            // Insert in place: a new status or folder must not move every retained row after it.
+            if (row.parent == null) addView(row, index, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = context.dp(4)
             })
         }

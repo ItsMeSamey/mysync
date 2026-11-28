@@ -2,7 +2,9 @@ package com.smallthingz.centeralsync
 
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.core.view.AccessibilityDelegateCompat
@@ -19,7 +21,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowViewGroup
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import smallthingz.ui.components.NativeMaterialButtonView
 
 @RunWith(RobolectricTestRunner::class)
@@ -66,6 +74,125 @@ class SyncSetupFocusInputTest : NativeSyncFrameTest() {
     private fun focusOutsideButton() {
         assertTrue(root.requestFocusFromTouch())
         assertFalse(button.hasFocus())
+    }
+
+    // Installed only by the two reconciliation tests. Keep the framework shadows and real
+    // child movement, observing only the particular LinearLayout selected by the test.
+    @Implements(ViewGroup::class)
+    open class RowMoveShadow : ShadowViewGroup() {
+        var observing = false
+        val movedChildren = mutableListOf<View>()
+
+        @Implementation
+        protected fun bringChildToFront(child: View) {
+            if (observing) movedChildren.add(child)
+            Shadow.directlyOn<Unit, ViewGroup>(realViewGroup, ViewGroup::class.java, "bringChildToFront",
+                ClassParameter.from(View::class.java, child))
+        }
+    }
+
+    @Implements(LinearLayout::class)
+    class RowLayoutShadow : RowMoveShadow() {
+        // Preserve ShadowLinearLayout's gravity accessor while observing its inherited moves.
+        @Implementation
+        protected fun getGravity(): Int = ReflectionHelpers.getField(realViewGroup, "mGravity")
+    }
+
+    private fun bindTestRows(keys: List<String>) {
+        rows.update {
+            for (key in keys) {
+                if (key == "draft") retain(key) {
+                    EditText(context).apply {
+                        setSingleLine()
+                        setText("Family notes")
+                    }
+                } else label(key, key)
+            }
+        }
+    }
+
+    private fun rowViews() = (0 until rows.childCount).map(rows::getChildAt)
+
+    private fun retainedRowEditor(): EditText {
+        bindTestRows(listOf("first", "draft", "last"))
+        val editor = rows.findViewWithTag<EditText>("draft")
+        await("Retained editor must attach and lay out before reconciliation") {
+            editor.isAttachedToWindow && editor.isLaidOut && !rows.isLayoutRequested && editor.height > 0
+        }
+        assertTrue(editor.requestFocusFromTouch())
+        editor.setSelection(3, 9)
+        assertRetainedEditor(editor)
+        return editor
+    }
+
+    private fun assertRetainedEditor(editor: EditText) {
+        assertSame(editor, rows.findViewWithTag<EditText>("draft"))
+        assertSame(editor, root.findFocus())
+        assertEquals("Family notes", editor.text.toString())
+        assertEquals(3, editor.selectionStart)
+        assertEquals(9, editor.selectionEnd)
+    }
+
+    @Test @Config(sdk = [28, 35], shadows = [RowMoveShadow::class, RowLayoutShadow::class])
+    fun insertingEarlyAndMiddleRowsKeepsSurvivorsInPlace() {
+        val editor = retainedRowEditor()
+        val survivors = rowViews()
+        val moves = Shadow.extract<RowMoveShadow>(rows).apply { observing = true }
+        // Calibrate the counter on each SDK without changing child order or editing state.
+        rows.bringChildToFront(survivors.last())
+        assertEquals(listOf(survivors.last()), moves.movedChildren)
+        moves.movedChildren.clear()
+        val hierarchyChanges = mutableListOf<View>()
+        rows.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View, child: View) {
+                if (child in survivors) hierarchyChanges.add(child)
+            }
+            override fun onChildViewRemoved(parent: View, child: View) {
+                if (child in survivors) hierarchyChanges.add(child)
+            }
+        })
+
+        bindTestRows(listOf("early", "first", "middle", "draft", "last"))
+        assertEquals(listOf("text:early", "text:first", "text:middle", "draft", "text:last"), rowViews().map { it.tag })
+        assertEquals(survivors, rowViews().filter { it in survivors })
+        await("Inserted rows must complete their natural layout") { !rows.isLayoutRequested && rows.isLaidOut }
+        assertRetainedEditor(editor)
+        assertTrue("Insertion must not remove or reattach a retained row", hierarchyChanges.isEmpty())
+        assertEquals("Insertion preserving survivor order must avoid retained-row moves",
+            emptyList<View>(), moves.movedChildren.filter { it in survivors })
+
+        moves.movedChildren.clear()
+        bindTestRows(listOf("first", "draft", "last"))
+        await("Removing the inserted rows must complete layout") { !rows.isLayoutRequested }
+        assertEquals(survivors, rowViews())
+        assertRetainedEditor(editor)
+        assertTrue("Removal must not remove or reattach a surviving row", hierarchyChanges.isEmpty())
+        assertTrue("Ordered survivors need no moves after removal", moves.movedChildren.isEmpty())
+    }
+
+    @Test @Config(sdk = [28, 35], shadows = [RowMoveShadow::class, RowLayoutShadow::class])
+    fun mixedRowInsertionRemovalAndPermutationKeepsEditor() {
+        val editor = retainedRowEditor()
+        val first = rows.getChildAt(0)
+        val last = rows.getChildAt(2)
+        val moves = Shadow.extract<RowMoveShadow>(rows).apply { observing = true }
+
+        bindTestRows(listOf("last", "new", "draft"))
+        assertEquals(listOf("text:last", "text:new", "draft"), rowViews().map { it.tag })
+        assertSame(last, rows.getChildAt(0))
+        assertSame(editor, rows.getChildAt(2))
+        assertNull(first.parent)
+        assertTrue("A genuine survivor permutation must exercise the real move path",
+            moves.movedChildren.any { it === editor || it === last })
+        await("The mixed update must finish natural layout") { !rows.isLayoutRequested && rows.isLaidOut }
+        assertRetainedEditor(editor)
+
+        val settled = rowViews()
+        moves.movedChildren.clear()
+        bindTestRows(listOf("last", "new", "draft"))
+        assertEquals(settled, rowViews())
+        assertTrue("An unchanged order must perform no moves", moves.movedChildren.isEmpty())
+        assertRetainedEditor(editor)
     }
 
     private data class Node(

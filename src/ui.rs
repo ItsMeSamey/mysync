@@ -140,6 +140,7 @@ pub enum Message {
     Add,
     CancelAdd,
     MoveFocus(bool),
+    PageSidebar(bool),
     PageConfirmation(bool),
     DraftName(String),
     ToggleGroup(String, bool),
@@ -738,6 +739,9 @@ fn update_inner(state: &mut State, message: Message, now: Instant) -> Task<Messa
         }
         Message::MoveFocus(backwards) => {
             return keyboard::focus_cycle(None, backwards);
+        }
+        Message::PageSidebar(down) => {
+            return keyboard::scroll_page("sync-sidebar-scroll", down);
         }
         Message::PageConfirmation(down) => {
             let id = if direction::active(state) {
@@ -2131,6 +2135,37 @@ impl Widget<Message, Theme, iced::Renderer> for SidebarRows<'_> {
             shell,
             viewport,
         );
+        // Leave page keys available to the detail pane when the sidebar fits.
+        if !shell.is_event_captured()
+            && let Some(down) = page_direction(event)
+            && layout.bounds().height > viewport.height
+        {
+            struct SidebarFocus(bool);
+
+            impl Operation for SidebarFocus {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    if !self.0 {
+                        visit(self);
+                    }
+                }
+
+                fn focusable(
+                    &mut self,
+                    _: Option<&iced::advanced::widget::Id>,
+                    _: Rectangle,
+                    state: &mut dyn iced::advanced::widget::operation::Focusable,
+                ) {
+                    self.0 |= state.is_focused();
+                }
+            }
+
+            let mut focus = SidebarFocus(false);
+            self.operate(tree, layout, renderer, &mut focus);
+            if focus.0 {
+                shell.publish(Message::PageSidebar(down));
+                shell.capture_event();
+            }
+        }
     }
 
     fn draw(
@@ -3803,27 +3838,34 @@ pub fn subscription(_state: &State) -> Subscription<Message> {
     ])
 }
 
+fn page_direction(event: &iced::Event) -> Option<bool> {
+    use iced::keyboard::{Event, Key, key::Named};
+
+    match event {
+        iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(key),
+            modifiers,
+            ..
+        }) if modifiers.is_empty() => match key {
+            Named::PageUp => Some(false),
+            Named::PageDown => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn key_event(
     event: iced::Event,
     status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
+    if status == iced::event::Status::Ignored
+        && let Some(down) = page_direction(&event)
+    {
+        return Some(Message::PageConfirmation(down));
+    }
     match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(key),
-            modifiers,
-            ..
-        }) if status == iced::event::Status::Ignored
-            && modifiers.is_empty()
-            && matches!(
-                key,
-                iced::keyboard::key::Named::PageUp | iced::keyboard::key::Named::PageDown
-            ) =>
-        {
-            Some(Message::PageConfirmation(
-                key == iced::keyboard::key::Named::PageDown,
-            ))
-        }
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
             modifiers,
@@ -7738,6 +7780,131 @@ mod tests {
             failures.is_empty(),
             "valid local 240-byte name layout failures: {failures:?}"
         );
+    }
+
+    #[test]
+    fn page_keys_scroll_the_focused_sidebar() {
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::Scrollable;
+        use iced::keyboard::Modifiers;
+
+        struct PaneOffsets<'a> {
+            detail_id: &'a Id,
+            sidebar: Option<(f32, bool)>,
+            detail: Option<f32>,
+        }
+
+        impl Operation for PaneOffsets<'_> {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                content: Rectangle,
+                translation: Vector,
+                _: &mut dyn Scrollable,
+            ) {
+                if id == Some(&Id::new("sync-sidebar-scroll")) {
+                    self.sidebar = Some((translation.y, content.height > bounds.height));
+                } else if id == Some(self.detail_id) {
+                    assert!(content.height > bounds.height);
+                    self.detail = Some(translation.y);
+                }
+            }
+        }
+
+        let (mut state, startup) = boot();
+        drop(startup);
+        let mut loaded = existing_space_outcome().loaded;
+        loaded.sets[0].name = "W".repeat(240);
+        drop(update(&mut state, Message::Loaded(Ok(loaded))));
+        state.notice = Some("A long folder diagnostic.\n".repeat(40));
+        let folder = selected_set(&state).expect("loaded folder");
+        let row_id = Id::from(format!("centeralsync-control-2:{}", folder.id));
+        let detail_id = Id::from(folder_detail_scroll_id(folder));
+        let selection = state.selected.clone();
+        let size = Size::new(560.0, 480.0);
+        let mut renderer = focus_test_renderer();
+        let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+        apply_focus_task(&mut ui, &renderer, keyboard::focus(row_id.clone()));
+
+        let offsets = |ui: &mut TestUi<'_>, renderer: &iced::Renderer| {
+            let mut probe = PaneOffsets {
+                detail_id: &detail_id,
+                sidebar: None,
+                detail: None,
+            };
+            ui.operate(renderer, &mut probe);
+            let (sidebar, sidebar_overflows) = probe.sidebar.unwrap();
+            (sidebar, probe.detail.unwrap(), sidebar_overflows)
+        };
+        let page_messages = |ui: &mut TestUi<'_>, renderer: &mut iced::Renderer, down, modifiers| {
+            let event = keyboard::tests::page_key(down, modifiers);
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&event),
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            messages.extend(key_event(event, statuses[0], iced::window::Id::unique()));
+            messages
+        };
+        for down in [true, false] {
+            assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+            let (sidebar_before, detail_before, sidebar_overflows) = offsets(&mut ui, &renderer);
+            assert!(sidebar_overflows);
+            let mut messages = page_messages(&mut ui, &mut renderer, down, Modifiers::empty());
+            assert_eq!(messages.len(), 1, "one page key must route to one pane");
+
+            let cache = ui.into_cache();
+            let task = update(&mut state, messages.remove(0));
+            assert_eq!(state.selected, selection);
+            ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, task);
+            let (sidebar_after, detail_after, _) = offsets(&mut ui, &renderer);
+            assert!(
+                if down {
+                    sidebar_after > sidebar_before
+                } else {
+                    sidebar_after < sidebar_before
+                },
+                "Page key must move the focused sidebar: down={down}, before={sidebar_before}, after={sidebar_after}"
+            );
+            assert_eq!(detail_after, detail_before);
+            assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+        }
+
+        let before = offsets(&mut ui, &renderer);
+        assert!(page_messages(&mut ui, &mut renderer, true, Modifiers::SHIFT).is_empty());
+        assert_eq!(offsets(&mut ui, &renderer), before);
+        assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+
+        for (size, focus, expect_sidebar_overflow) in [
+            (size, Id::new("sync-refresh"), true),
+            (Size::new(1180.0, 720.0), row_id, false),
+        ] {
+            ui = ui.relayout(size, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, keyboard::focus(focus.clone()));
+            assert_eq!(focused_ids(&mut ui, &renderer), [focus.clone()]);
+            let (sidebar_before, detail_before, sidebar_overflows) = offsets(&mut ui, &renderer);
+            assert_eq!(sidebar_overflows, expect_sidebar_overflow);
+            let messages = page_messages(&mut ui, &mut renderer, true, Modifiers::empty());
+            assert!(matches!(messages.as_slice(), [Message::PageConfirmation(true)]));
+            let cache = ui.into_cache();
+            let task = update(&mut state, messages.into_iter().next().unwrap());
+            assert_eq!(state.selected, selection);
+            ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, task);
+            let (sidebar_after, detail_after, _) = offsets(&mut ui, &renderer);
+            assert_eq!(sidebar_after, sidebar_before);
+            assert!(detail_after > detail_before);
+            assert_eq!(focused_ids(&mut ui, &renderer), [focus]);
+        }
     }
 
     #[test]

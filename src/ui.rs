@@ -1440,17 +1440,14 @@ pub fn take_completed_direction_close(state: &mut State) -> Option<iced::window:
     direction::take_completed_close(state)
 }
 
-pub fn view(state: &State) -> Element<'_, Message> {
-    if direction::active(state) {
-        return direction::view(state);
-    }
-    if sharing::active(state) {
-        return sharing::view(state);
-    }
-    if pending::active(state) {
-        return pending::view(state);
-    }
-    let current_theme = theme(state);
+const MAIN_VIEW_PADDING: f32 = 20.0;
+const COMPACT_WINDOW_WIDTH: f32 = 850.0;
+
+fn main_header<'a>(
+    state: &'a State,
+    current_theme: &Theme,
+    available_width: f32,
+) -> Element<'a, Message> {
     let identity = row![
         row![
             logo(state.accent),
@@ -1468,13 +1465,13 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .size(12)
         .color(if state.discovering {
             readable_neutral_text(
-                &current_theme,
+                current_theme,
                 current_theme.extended_palette().background.weak.text,
             )
         } else if state.online {
-            readable_neutral_text(&current_theme, state.accent)
+            readable_neutral_text(current_theme, state.accent)
         } else {
-            readable_neutral_text(&current_theme, current_theme.palette().danger)
+            readable_neutral_text(current_theme, current_theme.palette().danger)
         }),
     ]
     .align_y(iced::Alignment::Center)
@@ -1533,29 +1530,39 @@ pub fn view(state: &State) -> Element<'_, Message> {
     ]
     .align_y(iced::Alignment::Center)
     .spacing(12);
-    let header_content: Element<'_, Message> = if state.width < 850.0 {
-        column![identity, actions].spacing(12).into()
-    } else {
-        row![identity.width(Length::Fill), actions]
-            .spacing(12)
-            .align_y(iced::Alignment::Center)
-            .into()
-    };
-    let header = container(header_content)
+    // The canvas has already applied its horizontal insets. Keep the same
+    // children in both layouts so Iced can retain the toolbar's widget state.
+    let header_content: Element<'_, Message> =
+        if available_width < COMPACT_WINDOW_WIDTH - 2.0 * MAIN_VIEW_PADDING {
+            column![identity, actions].spacing(12).into()
+        } else {
+            row![identity.width(Length::Fill), actions]
+                .spacing(12)
+                .align_y(iced::Alignment::Center)
+                .into()
+        };
+    container(header_content)
         .padding([12, 16])
-        .style(floating_bar);
+        .style(floating_bar)
+        .into()
+}
 
+fn main_body<'a>(
+    state: &'a State,
+    current_theme: &Theme,
+    available_width: f32,
+) -> Element<'a, Message> {
+    let compact = available_width < COMPACT_WINDOW_WIDTH - 2.0 * MAIN_VIEW_PADDING;
     let detail = if let Some(review) = &state.account_review {
         account_review_view(state, review)
     } else if state.creating {
         create_view(state)
     } else if let Some(set) = selected_set(state) {
-        detail_view(state, set, &current_theme)
+        detail_view(state, set, current_theme, compact)
     } else {
-        empty_view(state, &current_theme)
+        empty_view(state, current_theme)
     };
-    let body: Element<'_, Message> = if ((state.creating || state.account_review.is_some())
-        && state.width < 850.0)
+    let body: Element<'_, Message> = if ((state.creating || state.account_review.is_some()) && compact)
         || (state.sets.is_empty() && state.available.is_empty())
     {
         // Keep detail at child 1 across responsive and discovery changes.
@@ -1564,21 +1571,21 @@ pub fn view(state: &State) -> Element<'_, Message> {
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
-    } else if state.width < 850.0 {
-        column![sidebar(state, &current_theme), detail]
+    } else if compact {
+        column![sidebar(state, current_theme, compact), detail]
             .spacing(16)
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
     } else {
-        row![sidebar(state, &current_theme), detail]
+        row![sidebar(state, current_theme, compact), detail]
             .spacing(24)
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
     };
 
-    let body = Element::new(BrowseViewportMemory {
+    Element::new(BrowseViewportMemory {
         phase: if state.account_review.is_some()
             || (state.creating && state.pending_attach.is_some())
         {
@@ -1595,7 +1602,25 @@ pub fn view(state: &State) -> Element<'_, Message> {
         cancel_epoch: state.add_cancel_epoch,
         sidebar_present: !state.sets.is_empty() || !state.available.is_empty(),
         content: body,
-    });
+    })
+}
+
+pub fn view(state: &State) -> Element<'_, Message> {
+    if direction::active(state) {
+        return direction::view(state);
+    }
+    if sharing::active(state) {
+        return sharing::view(state);
+    }
+    if pending::active(state) {
+        return pending::view(state);
+    }
+    let current_theme = theme(state);
+    let header_theme = current_theme.clone();
+    let header = iced::widget::responsive(move |size| main_header(state, &header_theme, size.width))
+        .height(Length::Shrink);
+    let body = iced::widget::responsive(move |size| main_body(state, &current_theme, size.width))
+        .height(Length::Fill);
     keyboard::navigation(
         None,
         container(
@@ -1608,7 +1633,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
             .spacing(if state.action_error.is_some() { 8 } else { 0 })
             .height(Length::Fill),
         )
-        .padding(20)
+        .padding(MAIN_VIEW_PADDING)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(canvas),
@@ -2164,7 +2189,7 @@ impl Widget<Message, Theme, iced::Renderer> for SidebarRows<'_> {
     }
 }
 
-fn sidebar<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> {
+fn sidebar<'a>(state: &'a State, current_theme: &Theme, compact: bool) -> Element<'a, Message> {
     let palette = current_theme.extended_palette();
     let muted = muted_color(state, current_theme, palette.background.base.color);
     let selected_muted = muted_color(state, current_theme, palette.background.strong.color);
@@ -2289,12 +2314,12 @@ fn sidebar<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> 
             .height(Length::Fill),
     )
     .id("sync-sidebar")
-    .width(if state.width < 850.0 {
+    .width(if compact {
         Length::Fill
     } else {
         300.into()
     })
-    .height(if state.width < 850.0 {
+    .height(if compact {
         120.into()
     } else {
         Length::Fill
@@ -2307,6 +2332,7 @@ fn detail_view<'a>(
     state: &'a State,
     set: &'a SyncSet,
     current_theme: &Theme,
+    compact: bool,
 ) -> Element<'a, Message> {
     let palette = current_theme.extended_palette();
     let muted = muted_color(state, current_theme, palette.background.weak.color);
@@ -2374,7 +2400,7 @@ fn detail_view<'a>(
                 .on_press_maybe(action),
         )
     };
-    let hero: Element<'_, Message> = if state.width < 850.0 {
+    let hero: Element<'_, Message> = if compact {
         column![heading, sync]
             .spacing(16)
             .width(Length::Fill)
@@ -2386,7 +2412,7 @@ fn detail_view<'a>(
             .width(Length::Fill)
             .into()
     };
-    let metrics: Element<'_, Message> = if state.width < 850.0 {
+    let metrics: Element<'_, Message> = if compact {
         column![
             metric("GROUPS SELECTED HERE", group_selection),
             metric("LAST SYNC", last_sync),
@@ -2451,7 +2477,7 @@ fn detail_view<'a>(
             .on_press_maybe(action),
         )
     };
-    let footer: Element<'_, Message> = if state.width < 850.0 {
+    let footer: Element<'_, Message> = if compact {
         column![guidance, remove]
             .spacing(12)
             .width(Length::Fill)
@@ -4768,7 +4794,11 @@ mod tests {
                         Message::DraftName("Keep my folder name".into()),
                         now,
                     ));
-                    state.draft_path = Some("unopened-ui-fixture-folder".into());
+                    // A retained path makes Retry save the Name field's primary
+                    // action. The Choose/Name-submit cases exercise a fresh draft.
+                    if action == "retry" {
+                        state.draft_path = Some("unopened-ui-fixture-folder".into());
+                    }
                     state.draft_groups.insert("captured-group".into());
                 }
                 let captured = (
@@ -5716,6 +5746,213 @@ mod tests {
             &mut messages,
         );
         messages
+    }
+
+    #[test]
+    fn startup_header_uses_actual_width_before_resize_message() {
+        use iced::advanced::widget::Id;
+
+        #[derive(Default)]
+        struct HeaderBounds {
+            status: Option<Rectangle>,
+            checking_button: Option<Rectangle>,
+            last_container: Option<Rectangle>,
+        }
+
+        impl Operation for HeaderBounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn container(&mut self, _: Option<&Id>, bounds: Rectangle) {
+                self.last_container = Some(bounds);
+            }
+
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, label: &str) {
+                if label == "Checking Centeral…" {
+                    // The header precedes the empty-page title in traversal.
+                    self.status.get_or_insert(bounds);
+                } else if label == "Checking…" {
+                    // The stock Button reports its bounds before visiting its label.
+                    let button = self.last_container.expect("toolbar button bounds");
+                    assert!(self.checking_button.replace(button).is_none());
+                }
+            }
+        }
+
+        fn assert_header(
+            ui: &mut TestUi<'_>,
+            renderer: &iced::Renderer,
+            width: f32,
+            stacked: bool,
+        ) {
+            let mut probe = HeaderBounds::default();
+            ui.operate(renderer, &mut probe);
+            let status = probe.status.expect("startup status in the live header");
+            let button = probe.checking_button.expect("first startup toolbar button");
+            if stacked {
+                assert!(
+                    status.y + status.height < button.y,
+                    "at {width}px the startup status must be above the first toolbar button: status={status:?}, button={button:?}",
+                );
+            } else {
+                assert!(
+                    status.y < button.y + button.height
+                        && button.y < status.y + status.height
+                        && status.x + status.width < button.x,
+                    "at {width}px the startup status and first toolbar button must share a non-overlapping row: status={status:?}, button={button:?}",
+                );
+            }
+            for bounds in [status, button] {
+                assert!(bounds.width > 0.0 && bounds.height > 0.0);
+                assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.5);
+            }
+        }
+
+        let (mut state, initial_load) = boot();
+        drop(initial_load);
+        assert!(state.discovering && state.busy);
+        assert_eq!(state.width, 1180.0);
+        let mut renderer = focus_test_renderer();
+
+        // Give the first Ready view its actual client size without sending a resize.
+        let mut ui = TestUi::build(
+            view(&state),
+            Size::new(560.0, 480.0),
+            Default::default(),
+            &mut renderer,
+        );
+        assert_header(&mut ui, &renderer, 560.0, true);
+        for (width, stacked) in [(520.0, true), (849.0, true), (850.0, false)] {
+            ui = ui.relayout(Size::new(width, 480.0), &mut renderer);
+            assert_header(&mut ui, &renderer, width, stacked);
+        }
+        let cache = ui.into_cache();
+        assert_eq!(state.width, 1180.0, "layout needs no resize message");
+
+        // Settle discovery with the existing local fixture, then focus one control.
+        let mut loaded = existing_space_outcome().loaded;
+        loaded.sets.clear();
+        drop(update(&mut state, Message::Loaded(Ok(loaded))));
+        assert!(!state.busy && !state.discovering);
+        let mut ui = TestUi::build(
+            view(&state),
+            Size::new(850.0, 480.0),
+            cache,
+            &mut renderer,
+        );
+        let refresh = Id::new("sync-refresh");
+        apply_focus_task(&mut ui, &renderer, keyboard::focus(refresh.clone()));
+        assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+        for width in [849.0, 850.0, 560.0, 520.0] {
+            let size = Size::new(width, 480.0);
+            // Native layout can arrive first. The later reducer message reveals
+            // the existing focus owner and must not have to restore it.
+            ui = ui.relayout(size, &mut renderer);
+            assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+            let cache = ui.into_cache();
+            let reveal = update(&mut state, Message::Resized(width));
+            ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, reveal);
+            assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+        }
+        assert!(matches!(
+            press_enter(&mut ui, &mut renderer).as_slice(),
+            [Message::Refresh]
+        ));
+    }
+
+    #[test]
+    fn loaded_folder_panes_use_actual_width_before_resize_message() {
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::Scrollable;
+
+        struct PaneBounds {
+            detail_id: Id,
+            sidebar: Option<Rectangle>,
+            detail: Option<Rectangle>,
+        }
+
+        impl Operation for PaneBounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+                if id == Some(&Id::new("sync-sidebar")) {
+                    self.sidebar = Some(bounds);
+                }
+            }
+
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _: Rectangle,
+                _: Vector,
+                _: &mut dyn Scrollable,
+            ) {
+                if id == Some(&self.detail_id) {
+                    self.detail = Some(bounds);
+                }
+            }
+        }
+
+        let (mut state, initial_load) = boot();
+        drop(initial_load);
+        let loaded = existing_space_outcome().loaded;
+        drop(update(&mut state, Message::Loaded(Ok(loaded))));
+        assert_eq!(state.width, 1180.0);
+        let folder = selected_set(&state).expect("the loaded folder is selected");
+        let detail_id = Id::from(folder_detail_scroll_id(folder));
+        let row_id = Id::from(format!("centeralsync-control-2:{}", folder.id));
+        let mut renderer = focus_test_renderer();
+        let mut ui = TestUi::build(
+            view(&state),
+            Size::new(520.0, 480.0),
+            Default::default(),
+            &mut renderer,
+        );
+        apply_focus_task(&mut ui, &renderer, keyboard::focus(row_id.clone()));
+
+        // Measure the visible panes before any resize message reaches the reducer.
+        let check_panes = |ui: &mut TestUi<'_>, renderer: &iced::Renderer, width, stacked| {
+            let mut probe = PaneBounds {
+                detail_id: detail_id.clone(),
+                sidebar: None,
+                detail: None,
+            };
+            ui.operate(renderer, &mut probe);
+            let sidebar = probe.sidebar.expect("folder sidebar container");
+            let detail = probe.detail.expect("selected folder detail viewport");
+            for pane in [sidebar, detail] {
+                assert!(pane.width > 0.0 && pane.height > 0.0);
+                assert!(pane.x >= 0.0 && pane.x + pane.width <= width + 0.5);
+                assert!(pane.y >= 0.0 && pane.y + pane.height <= 480.5);
+            }
+            if stacked {
+                assert!(
+                    sidebar.y + sidebar.height < detail.y,
+                    "{sidebar:?} {detail:?}"
+                );
+                assert!(sidebar.width > width * 0.75 && detail.width > width * 0.75);
+            } else {
+                assert!(
+                    sidebar.x + sidebar.width < detail.x,
+                    "{sidebar:?} {detail:?}"
+                );
+                assert!(
+                    sidebar.y < detail.y + detail.height && detail.y < sidebar.y + sidebar.height
+                );
+                assert!(detail.width > sidebar.width);
+            }
+            assert_eq!(focused_ids(ui, renderer), [row_id.clone()]);
+        };
+        check_panes(&mut ui, &renderer, 520.0, true);
+        for (width, stacked) in [(560.0, true), (849.0, true), (850.0, false), (520.0, true)] {
+            ui = ui.relayout(Size::new(width, 480.0), &mut renderer);
+            check_panes(&mut ui, &renderer, width, stacked);
+        }
     }
 
     #[test]
@@ -12527,6 +12764,14 @@ mod tests {
         type InputState = iced::widget::text_input::State<
             <iced::Renderer as iced::advanced::text::Renderer>::Paragraph,
         >;
+        fn diff_and_layout(state: &State, tree: &mut Tree, renderer: &iced::Renderer) {
+            let mut root = view(state);
+            tree.diff(root.as_widget());
+            // Responsive creates and reconciles its child tree during layout.
+            let limits = layout::Limits::new(Size::ZERO, Size::new(state.width, 480.0));
+            let _ = root.as_widget_mut().layout(tree, renderer, &limits);
+        }
+
         fn name_input(tree: &mut Tree) -> Option<&mut InputState> {
             if tree.tag == tree::Tag::of::<InputState>() {
                 return Some(tree.state.downcast_mut::<InputState>());
@@ -12534,10 +12779,12 @@ mod tests {
             tree.children.iter_mut().find_map(name_input)
         }
 
+        let renderer = focus_test_renderer();
         for attaching in [false, true] {
             let mut state = editing_space(attaching);
             let _ = update(&mut state, Message::Resized(849.0));
-            let mut tree = Tree::new(view(&state));
+            let mut tree = Tree::empty();
+            diff_and_layout(&state, &mut tree, &renderer);
             name_input(&mut tree).unwrap().focus();
             name_input(&mut tree).unwrap().select_range(1, 4);
             let selection = name_input(&mut tree).unwrap().cursor();
@@ -12545,7 +12792,7 @@ mod tests {
             // This isolates tree retention from Configured's intentional refocus operation.
             for error in [None, Some("New save failure"), None, Some("keep visible")] {
                 state.form_error = error.map(str::to_owned);
-                tree.diff(view(&state));
+                diff_and_layout(&state, &mut tree, &renderer);
                 let input = name_input(&mut tree).unwrap();
                 assert!(input.is_focused());
                 assert_eq!(input.cursor(), selection);
@@ -12592,7 +12839,7 @@ mod tests {
                         error: None,
                     })),
                 );
-                tree.diff(view(&state));
+                diff_and_layout(&state, &mut tree, &renderer);
                 assert!(
                     name_input(&mut tree).unwrap().is_focused(),
                     "form focus lost: attaching={attaching}, width={width}, attached={attached}, available={available}"
@@ -12602,7 +12849,7 @@ mod tests {
                 assert_eq!(state.pending_attach.is_some(), attaching);
             }
             let _ = update(&mut state, Message::CancelAdd);
-            tree.diff(view(&state));
+            diff_and_layout(&state, &mut tree, &renderer);
             assert!(!state.creating);
             assert!(name_input(&mut tree).is_none());
         }

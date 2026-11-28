@@ -382,9 +382,20 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         var onClick: () -> Unit,
         private val outline: GradientDrawable?,
     ) : Control {
+        private var outlineWidth = -1
+        private var outlineColor = 0
+
         override fun rebind(next: ReverbEnvironment) {
             val palette = next.palette
-            outline?.setStroke(dp(1f).coerceAtLeast(1), if (enabled) palette.outline else palette.outlineVariant)
+            if (outline != null) {
+                val width = dp(1f).coerceAtLeast(1)
+                val color = if (enabled) palette.outline else palette.outlineVariant
+                if (outlineWidth != width || outlineColor != color) {
+                    outline.setStroke(width, color)
+                    outlineWidth = width
+                    outlineColor = color
+                }
+            }
             view.bind(label, enabled, palette.buttonPalette) {
                 if (!closed && enabled && controls[view] === this) onClick()
             }

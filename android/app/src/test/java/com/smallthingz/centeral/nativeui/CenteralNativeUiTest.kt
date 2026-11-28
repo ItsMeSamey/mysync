@@ -1,9 +1,12 @@
 package com.smallthingz.centeral.nativeui
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.os.Looper
@@ -156,6 +159,126 @@ class CenteralNativeUiTest {
             assertEquals(1, outlinedClicks)
         } finally {
             controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun outlinedButtonRebindSkipsUnchangedStrokeAndKeepsActionsCurrent() {
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        val activity = controller.get()
+        val ui = CenteralNativeUi(activity, dark = false)
+        try {
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            val clicks = mutableListOf<Int>()
+            val button = ui.button("Open folder", tier = CenteralButtonTier.OUTLINED) { clicks += -1 }
+            val root = ui.column(button)
+            activity.setContentView(root)
+            val visibilityProperty = "robolectric.areWindowsMarkedVisible"
+            val previousVisibility = System.setProperty(visibilityProperty, "true")
+            try {
+                controller.start().resume().visible()
+            } finally {
+                if (previousVisibility == null) System.clearProperty(visibilityProperty)
+                else System.setProperty(visibilityProperty, previousVisibility)
+            }
+            awaitAttachment(root, attached = true)
+            for (frame in 0 until 60) {
+                if (root.windowVisibility == View.VISIBLE) break
+                shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(View.VISIBLE, root.windowVisibility)
+            root.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(96, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, 320, 96)
+            val outline = button.background as GradientDrawable
+            outline.setBounds(0, 0, button.width, button.height)
+            val originalCallback = checkNotNull(outline.callback)
+            var invalidations = 0
+            val countingCallback = object : Drawable.Callback {
+                override fun invalidateDrawable(who: Drawable) {
+                    assertSame(outline, who)
+                    invalidations++
+                    originalCallback.invalidateDrawable(who)
+                }
+                override fun scheduleDrawable(who: Drawable, what: Runnable, at: Long) =
+                    originalCallback.scheduleDrawable(who, what, at)
+                override fun unscheduleDrawable(who: Drawable, what: Runnable) =
+                    originalCallback.unscheduleDrawable(who, what)
+            }
+            val bitmap = Bitmap.createBitmap(button.width, button.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            fun assertStroke(color: Int) {
+                bitmap.eraseColor(Color.TRANSPARENT)
+                outline.draw(canvas)
+                assertEquals("Actual border color", color, bitmap.getPixel(0, bitmap.height / 2))
+                assertEquals("The border remains one pixel wide at mdpi",
+                    Color.TRANSPARENT, bitmap.getPixel(1, bitmap.height / 2))
+            }
+            outline.callback = countingCallback
+            try {
+                assertStroke(ui.environment.palette.outline)
+                invalidations = 0
+                repeat(3) { revision ->
+                    ui.bindButton(button, "Open folder") { clicks += revision }
+                }
+                assertEquals("Equal rebinds must not invalidate the outline", 0, invalidations)
+                assertTrue(button.performClick())
+                assertEquals(listOf(2), clicks)
+
+                invalidations = 0
+                ui.bindButton(button, "Choose folder") { clicks += 3 }
+                assertEquals(0, invalidations)
+                assertEquals("Choose folder", button.label.getText())
+                assertTrue(button.performClick())
+                assertEquals(listOf(2, 3), clicks)
+
+                invalidations = 0
+                ui.bindButton(button, "Choose folder", enabled = false) { clicks += 4 }
+                assertTrue("Disabling updates the border", invalidations > 0)
+                assertStroke(ui.environment.palette.outlineVariant)
+                assertFalse(button.performClick())
+                assertEquals(listOf(2, 3), clicks)
+                invalidations = 0
+                ui.bindButton(button, "Choose folder", enabled = false) { clicks += 5 }
+                assertEquals("An equal disabled rebind is also unchanged", 0, invalidations)
+
+                val lightOutline = ui.environment.palette.outlineVariant
+                invalidations = 0
+                ui.setDark(true)
+                assertNotEquals(lightOutline, ui.environment.palette.outlineVariant)
+                assertTrue("Theme changes update the border", invalidations > 0)
+                assertStroke(ui.environment.palette.outlineVariant)
+                invalidations = 0
+                ui.bindButton(button, "Choose folder", enabled = false) { clicks += 6 }
+                assertEquals("The new theme's equal stroke is retained", 0, invalidations)
+
+                invalidations = 0
+                ui.bindButton(button, "Choose folder") { clicks += 7 }
+                assertTrue("Re-enabling updates the border", invalidations > 0)
+                assertStroke(ui.environment.palette.outline)
+                assertTrue(button.performClick())
+                assertEquals(listOf(2, 3, 7), clicks)
+                // Drawable keeps its callback weakly; retain the counting delegate through the assertions.
+                assertSame(countingCallback, outline.callback)
+            } finally {
+                outline.callback = originalCallback
+                bitmap.recycle()
+            }
+        } finally {
+            try {
+                controller.pause().stop().destroy()
+            } finally {
+                try {
+                    ShadowChoreographer.setFrameDelay(previousDelay)
+                } finally {
+                    ShadowChoreographer.setPaused(previousPause)
+                }
+            }
         }
     }
 

@@ -17,10 +17,12 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
@@ -41,12 +43,15 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowViewRootImpl
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.reverb.ReverbSettingsTopBar
 import smallthingz.ui.reverb.ReverbToolbarActionView
+import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.view.ParagraphView
 import java.time.Duration
 import java.util.concurrent.TimeUnit
@@ -762,6 +767,71 @@ class WorkspaceChromeRailInsetsTest {
             assertTrue(nextSection.isFocused)
             assertSame(nextSection, root.button("Apps · Choose section"))
         }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h320dp-land-notnight-mdpi")
+    fun openCompactSectionChooserKeepsFocusAndScrollAcrossLightAndDark() = withScene(2f, automaticVsync = true) {
+        bind(MobileTab.People)
+        val hostDecor = activity.window.decorView
+        await("The short landscape window and workspace must share the display bounds") {
+            hostDecor.width == 360 && hostDecor.height == 320 && root.width == hostDecor.width && root.height == hostDecor.height
+        }
+        val opener = root.button("People · Choose section")
+        assertTarget(opener)
+        assertTrue(opener.requestFocusFromTouch())
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+        }
+        await("Compact chooser attaches") { dialogs().singleOrNull()?.window?.decorView?.isAttachedToWindow == true }
+        val dialog = dialogs().single()
+        val window = requireNotNull(dialog.window)
+        val decor = window.decorView
+        if (!decor.hasWindowFocus()) {
+            val viewRoot = requireNotNull(decor.parent)
+            Shadow.extract<ShadowViewRootImpl>(viewRoot).callWindowFocusChanged(true)
+        }
+        val apps = decor.button("Apps")
+        val cancel = decor.button("Cancel")
+        val viewport = decor.tree().filterIsInstance<NativeVerticalViewport>().single()
+        val bars = WindowCompat.getInsetsController(window, decor)
+        await("The focused light chooser exposes an overflowing body") {
+            decor.hasWindowFocus() && bars.isAppearanceLightNavigationBars && viewport.canScrollVertically(1) &&
+                viewport.createAccessibilityNodeInfo()?.actionList?.any {
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                } == true
+        }
+        assertEquals(0, viewport.saveScrollPosition())
+        assertTrue(viewport.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+        await("User scroll reveals the Apps choice in the body") {
+            val visible = Rect()
+            viewport.canScrollVertically(-1) && !viewport.canScrollVertically(1) &&
+                apps.height > 0 && apps.getLocalVisibleRect(visible) && visible.height() == apps.height
+        }
+        assertTrue(apps.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
+        assertSame(apps, decor.findFocus())
+        val offset = viewport.saveScrollPosition()
+        assertTrue(offset > 0)
+
+        for (dark in listOf(true, false)) {
+            ui.setDark(dark)
+            await("The existing chooser window adopts the new system bar appearance") {
+                bars.isAppearanceLightNavigationBars == !dark
+            }
+            assertSame(dialog, dialogs().single())
+            assertSame(apps, decor.findFocus())
+            assertEquals(offset, viewport.saveScrollPosition())
+            assertTarget(apps)
+            assertEquals(listOf(MobileTab.People), primary.filter { decor.button(it.label).isSelected })
+            assertSame(content, chrome.page.text("Chosen: People"))
+        }
+
+        assertTarget(cancel)
+        assertTrue(cancel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        await("Cancel dismisses the chooser and returns focus to its opener") { dialogs().isEmpty() && opener.isFocused }
+        assertEquals(MobileTab.People, selected)
+        assertSame(content, chrome.page.text("Chosen: People"))
+        assertTrue(selections.isEmpty())
     }
 
     @Test

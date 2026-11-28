@@ -104,7 +104,21 @@ fn current(state: &State, expected: &SyncSet) -> bool {
 }
 
 pub(super) fn control_id(set: &SyncSet) -> String {
-    format!("sync-direction:{set:?}")
+    // Completed-work bookkeeping must not replace the focused control. Keep
+    // configuration changes distinct; entry still carries the complete set.
+    format!(
+        "sync-direction:{:?}",
+        (
+            &set.id,
+            &set.name,
+            set.local_root.as_os_str().as_encoded_bytes(),
+            &set.account_id,
+            &set.group_ids,
+            set.enabled,
+            set.mode,
+            set.resource_creation_pending,
+        )
+    )
 }
 
 pub(super) fn entry<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {

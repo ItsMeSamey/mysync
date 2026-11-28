@@ -54,6 +54,163 @@ fn saving_fixture() -> State {
 }
 
 #[test]
+fn direction_button_retains_focus_across_bookkeeping_completion() {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Id, operation::Focusable};
+    use iced::keyboard::{self as keys, key};
+
+    #[derive(Default)]
+    struct FocusProbe(Vec<Id>);
+    impl Operation for FocusProbe {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused()
+                && let Some(id) = id
+            {
+                self.0.push(id.clone());
+            }
+        }
+    }
+
+    let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+        iced::Font::default(),
+        16.0.into(),
+        Some("tiny-skia"),
+    ))
+    .expect("the CPU renderer supports real widget tests");
+    let enter = iced::Event::Keyboard(keys::Event::KeyPressed {
+        key: keys::Key::Named(key::Named::Enter),
+        modified_key: keys::Key::Named(key::Named::Enter),
+        physical_key: key::Physical::Code(key::Code::Enter),
+        location: keys::Location::Standard,
+        modifiers: keys::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+
+    for case in [
+        "timestamp", "preserved", "both", "id", "name", "root", "account", "groups", "enabled",
+        "mode", "pending",
+    ] {
+        let bookkeeping = matches!(case, "timestamp" | "preserved" | "both");
+        let mut state = fixture_state();
+        let original = state.sets[0].clone();
+        let original_id = Id::from(control_id(&original));
+        let mut ui = iced_runtime::UserInterface::build(
+            super::super::view(&state),
+            Size::new(560.0, 480.0),
+            Default::default(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut iced::advanced::widget::operation::focusable::focus::<()>(original_id.clone()),
+        );
+        let mut focused = FocusProbe::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, [original_id.clone()], "initial {case}");
+        let cache = ui.into_cache();
+
+        // Model already-started background work without polling an external task.
+        state.busy = true;
+        state.syncing = true;
+        let mut ui = iced_runtime::UserInterface::build(
+            super::super::view(&state),
+            Size::new(560.0, 480.0),
+            cache,
+            &mut renderer,
+        );
+        let mut focused = FocusProbe::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, [original_id.clone()], "busy {case}");
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&enter),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert!(messages.is_empty(), "busy activation: {case}");
+        let cache = ui.into_cache();
+
+        let mut completed = original.clone();
+        match case {
+            "timestamp" => completed.last_sync_ms = Some(123),
+            "preserved" => completed.preserved_copies.push("prior-copy".into()),
+            "both" => {
+                completed.last_sync_ms = Some(456);
+                completed.preserved_copies.push("another-copy".into());
+            }
+            "id" => completed.id = "d4".repeat(16),
+            "name" => completed.name = "Renamed folder".into(),
+            "root" => completed.local_root = "/owned/other-folder".into(),
+            "account" => completed.account_id = Some("e5".repeat(32)),
+            "groups" => completed.group_ids.push("group-1".into()),
+            "enabled" => completed.enabled = false,
+            "mode" => completed.mode = SyncMode::SendOnly,
+            "pending" => completed.resource_creation_pending = true,
+            _ => unreachable!(),
+        }
+        let completion = super::super::update(
+            &mut state,
+            Message::Synced(Ok(SyncOutcome {
+                loaded: Loaded {
+                    pending: Ok(Vec::new()),
+                    account_id: completed.account_id.clone(),
+                    sets: vec![completed.clone()],
+                    groups: Vec::new(),
+                    available: Vec::new(),
+                    online: true,
+                    error: None,
+                },
+                report: SyncReport::default(),
+                error: None,
+            })),
+        );
+        // A changed sidebar identity may request a passive reveal. Leave it
+        // unpolled so this test cannot restore the focus it intends to measure.
+        drop(completion);
+        assert!(!state.busy && !state.syncing);
+        assert_eq!(state.selected.as_deref(), Some(completed.id.as_str()));
+        let mut ui = iced_runtime::UserInterface::build(
+            super::super::view(&state),
+            Size::new(560.0, 480.0),
+            cache,
+            &mut renderer,
+        );
+        let mut focused = FocusProbe::default();
+        ui.operate(&renderer, &mut focused);
+        if bookkeeping {
+            assert_eq!(focused.0, [original_id.clone()], "completed {case}");
+        } else {
+            assert_ne!(Id::from(control_id(&completed)), original_id, "{case}");
+            assert!(focused.0.is_empty(), "changed configuration: {case}");
+        }
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&enter),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        if bookkeeping {
+            assert!(
+                matches!(messages.as_slice(), [Message::Direction(DirectionMessage::Open(set))]
+                    if set == &completed && set != &original),
+                "activation must carry the complete updated snapshot: {case}"
+            );
+        } else {
+            assert!(messages.is_empty(), "changed configuration activated: {case}");
+        }
+        // Inspect only: dispatching Open would start the Provider review.
+    }
+}
+
+#[test]
 fn direction_read_cancel_retires_owner_before_late_completion() {
     let mut state = fixture_state();
     let expected = state.sets[0].clone();

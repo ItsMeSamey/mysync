@@ -3014,6 +3014,32 @@ impl Widget<Message, Theme, iced::Renderer> for ChooserNameInput<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            text: Some(text), ..
+        }) = event
+            && text.chars().nth(1).is_some()
+            && !text.chars().any(char::is_control)
+        {
+            // A dead-key fallback can produce several characters at once.
+            // Let the stock editor handle shortcuts before committing all text;
+            // its ordinary KeyPressed path inserts only the first character.
+            let mut key = event.clone();
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { text, .. }) = &mut key {
+                *text = None;
+            }
+            self.content.as_widget_mut().update(
+                tree, &key, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+            if !shell.is_event_captured() {
+                let commit = iced::Event::InputMethod(
+                    iced::advanced::input_method::Event::Commit(text.to_string()),
+                );
+                self.content.as_widget_mut().update(
+                    tree, &commit, layout, cursor, renderer, clipboard, shell, viewport,
+                );
+            }
+            return;
+        }
         self.content.as_widget_mut().update(
             tree, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
@@ -5996,6 +6022,82 @@ mod tests {
         for (width, stacked) in [(560.0, true), (849.0, true), (850.0, false), (520.0, true)] {
             ui = ui.relayout(Size::new(width, 480.0), &mut renderer);
             check_panes(&mut ui, &renderer, width, stacked);
+        }
+    }
+
+    #[test]
+    fn name_input_keeps_complete_composed_key_text() {
+        use iced::advanced::widget::{Id, operation};
+        use iced::keyboard::{self as keys, key};
+
+        let mut renderer = focus_test_renderer();
+        for (logical, text, modifiers, after_backspace) in [
+            ("b", "^b", keys::Modifiers::empty(), "^"),
+            ("B", "^B", keys::Modifiers::SHIFT, "^"),
+            ("e\u{301}", "e\u{301}", keys::Modifiers::empty(), ""),
+            ("👩‍💻", "👩‍💻", keys::Modifiers::empty(), ""),
+        ] {
+            let mut state = responsive_empty_state(Instant::now());
+            let focus = update(&mut state, Message::Add);
+            state.draft_name = "replace me".into();
+            let mut ui = test_ui(&state, Default::default(), &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            ui.operate(
+                &renderer,
+                &mut operation::text_input::select_all::<()>(Id::new("sync-name")),
+            );
+            let events = [
+                iced::Event::Keyboard(keys::Event::ModifiersChanged(modifiers)),
+                iced::Event::Keyboard(keys::Event::KeyPressed {
+                    key: keys::Key::Character(logical.into()),
+                    modified_key: keys::Key::Character(logical.into()),
+                    physical_key: key::Physical::Code(key::Code::KeyB),
+                    location: keys::Location::Standard,
+                    modifiers,
+                    text: Some(text.into()),
+                    repeat: false,
+                }),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &events,
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(statuses[1], iced::event::Status::Captured);
+            assert!(
+                matches!(messages.as_slice(), [Message::DraftName(value)] if value == text),
+                "one key event must preserve all produced text {text:?}: {messages:?}"
+            );
+            let cache = ui.into_cache();
+            drop(update(&mut state, messages.remove(0)));
+            let mut ui = test_ui(&state, cache, &mut renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    iced::Event::Keyboard(keys::Event::ModifiersChanged(keys::Modifiers::empty())),
+                    iced::Event::Keyboard(keys::Event::KeyPressed {
+                        key: keys::Key::Named(key::Named::Backspace),
+                        modified_key: keys::Key::Named(key::Named::Backspace),
+                        physical_key: key::Physical::Code(key::Code::Backspace),
+                        location: keys::Location::Standard,
+                        modifiers: keys::Modifiers::empty(),
+                        text: None,
+                        repeat: false,
+                    }),
+                ],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::DraftName(value)] if value == after_backspace),
+                "Backspace must remove the final complete grapheme: {messages:?}"
+            );
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
         }
     }
 

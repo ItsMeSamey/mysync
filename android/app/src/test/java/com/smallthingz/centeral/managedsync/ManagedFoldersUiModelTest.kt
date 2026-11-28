@@ -413,6 +413,178 @@ class ManagedFoldersUiModelTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h1200dp-port-mdpi")
+    @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun localDetailsSurviveTimestampUpdateAcrossRecreation() =
+        exerciseLocalDetailsRecreation(replaceAttachment = false)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w900dp-h1200dp-port-mdpi")
+    @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun localDetailsDoNotTransferToReplacementAttachment() =
+        exerciseLocalDetailsRecreation(replaceAttachment = true)
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w900dp-h1200dp-port-mdpi")
+    @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun legacyLocalDetailsRestoreHonorsExplicitEmptyNewState() {
+        for (emptyOverride in listOf(false, true))
+            exerciseLocalDetailsRecreation(replaceAttachment = false, legacyEmptyOverride = emptyOverride)
+    }
+
+    private fun exerciseLocalDetailsRecreation(replaceAttachment: Boolean, legacyEmptyOverride: Boolean? = null) = fixture { f ->
+        val completedAt = 1_700_000_000_000L
+        val original = activeRow().let { if (legacyEmptyOverride == null) it else it.copy(lastCompletedSyncMs = completedAt) }
+        val appFilter = original.request.appId
+        f.gateway.rows = listOf(original)
+        f.gateway.first = emptyList()
+        assertTrue(f.model.refresh()); f.queue.drain()
+        val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
+        val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
+        val scale = RuntimeEnvironment.getFontScale()
+        var controller: org.robolectric.android.controller.ActivityController<androidx.activity.ComponentActivity>? = null
+        var native: CenteralNativeUi? = null
+        var workspace: NativeManagedFoldersWorkspace? = null
+        fun closeHost() {
+            val oldController = controller.also { controller = null }
+            val oldNative = native.also { native = null }
+            val oldWorkspace = workspace.also { workspace = null }
+            try { oldWorkspace?.close() } finally {
+                try { oldNative?.close() } finally { oldController?.pause()?.stop()?.destroy() }
+            }
+        }
+        fun mount(saved: android.os.Bundle? = null) {
+            val host = org.robolectric.Robolectric.buildActivity(androidx.activity.ComponentActivity::class.java)
+            controller = host
+            val activity = host.create().get()
+            val ui = CenteralNativeUi(activity, dark = false).also { native = it }
+            val route = NativeManagedFoldersWorkspace(ui, f.model, saved).also { workspace = it }
+            activity.setContentView(route.view)
+            ui.bindWindow(route.view)
+            activity.window.setLayout(900, 1200)
+            route.bind(OWNER, appFilter)
+            val key = "robolectric.areWindowsMarkedVisible"
+            val previous = System.setProperty(key, "true")
+            try { host.start().postCreate(null).resume().visible().topActivityResumed(true) } finally {
+                if (previous == null) System.clearProperty(key) else System.setProperty(key, previous)
+            }
+        }
+        fun nodes() = checkNotNull(workspace).view.visibleDescendants().toList()
+        fun details(id: String) = nodes().filterIsInstance<smallthingz.ui.components.NativeMaterialButtonView>()
+            .single { it.tag == "$id/details" }
+        fun fullyVisible(view: View): Boolean {
+            val bounds = android.graphics.Rect()
+            return view.isAttachedToWindow && view.width > 0 && view.height > 0 &&
+                view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
+        }
+        fun frame(label: String, ready: () -> Boolean) {
+            val decor = checkNotNull(controller).get().window.decorView
+            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+            do {
+                f.queue.drain()
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
+                decor.measure(View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY))
+                decor.layout(0, 0, 900, 1200)
+                if (decor.isAttachedToWindow && !decor.isLayoutRequested && ready()) {
+                    val bitmap = android.graphics.Bitmap.createBitmap(900, 1200, android.graphics.Bitmap.Config.ARGB_8888)
+                    try { decor.draw(android.graphics.Canvas(bitmap)) } finally { bitmap.recycle() }
+                    return
+                }
+                Thread.sleep(2)
+            } while (System.nanoTime() < end)
+            fail("Managed local Details did not reach $label")
+        }
+        fun assertDisclosure(id: String, expanded: Boolean) {
+            val button = details(id)
+            assertTrue(fullyVisible(button))
+            assertEquals(if (expanded) "Hide details" else "Details and removal", button.label.getText())
+            val node = requireNotNull(button.createAccessibilityNodeInfo())
+            try {
+                assertTrue(node.isVisibleToUser && node.isEnabled && node.isClickable)
+                assertEquals(if (expanded) "Expanded" else "Collapsed",
+                    androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(node).stateDescription?.toString())
+            } finally { node.recycle() }
+            assertEquals(expanded, nodes().filterIsInstance<ParagraphView>().any {
+                it.getText().endsWith("\nConfiguration: $id")
+            })
+        }
+        try {
+            org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+            org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
+            RuntimeEnvironment.setFontScale(1f)
+            mount()
+            frame("initial Details") { nodes().any { it.tag == "$ID/details" && fullyVisible(it) } }
+            assertDisclosure(ID, expanded = false)
+            assertTrue(details(ID).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            frame("expanded original folder") { fullyVisible(details(ID)) }
+            assertDisclosure(ID, expanded = true)
+            val savedOwner = f.model.state.value.owner
+            val savedBinding = f.model.state.value.binding
+            assertEquals(OWNER, savedOwner)
+            assertEquals(BINDING, savedBinding)
+            assertEquals(listOf(original), f.model.state.value.folders)
+            val oldActivity = checkNotNull(controller).get()
+            val oldView = checkNotNull(workspace).view
+            val saved = checkNotNull(workspace).save()
+            closeHost()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                .idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
+            assertTrue(oldActivity.isDestroyed)
+            assertFalse(oldView.isAttachedToWindow)
+
+            val updated = original.copy(lastCompletedSyncMs = completedAt)
+            val replacementId = "e".repeat(32)
+            val displayed = if (replaceAttachment) updated.copy(attachmentId = replacementId,
+                request = ManagedSyncRequestRecord.fromJson(updated.request.toJson().put("attachment_id", replacementId))) else updated
+            if (!replaceAttachment) assertEquals(original,
+                displayed.copy(lastCompletedSyncMs = original.lastCompletedSyncMs))
+            assertEquals(appFilter, displayed.request.appId)
+            f.gateway.rows = listOf(displayed)
+            assertTrue(f.model.refresh()); f.queue.drain()
+            assertEquals(savedOwner, f.model.state.value.owner)
+            assertEquals(savedBinding, f.model.state.value.binding)
+            assertEquals(checkNotNull(savedBinding).nonce, checkNotNull(f.model.state.value.binding).nonce)
+            assertEquals(listOf(displayed), f.model.state.value.folders)
+            assertFalse(f.model.state.value.busy)
+            legacyEmptyOverride?.let { emptyOverride ->
+                assertEquals("Legacy restoration must use an unchanged record", original, displayed)
+                val draft = checkNotNull(saved.getBundle("draft"))
+                val identity = android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(original.toJson().toString().toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+                draft.remove("expandedAttachments")
+                draft.putStringArrayList("expanded", arrayListOf(identity))
+                if (emptyOverride) draft.putStringArrayList("expandedAttachments", arrayListOf<String>())
+            }
+            // Primary regressions replay the untouched production Bundle; only legacy cases translate expansion fields.
+            mount(saved)
+            assertNotSame(oldActivity, checkNotNull(controller).get())
+            val timestamp = "Last synced ${java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                java.text.DateFormat.SHORT).format(java.util.Date(completedAt))}"
+            frame("replacement host with the latest timestamp") {
+                nodes().any { it.tag == "${displayed.attachmentId}/details" && fullyVisible(it) } &&
+                    nodes().filterIsInstance<ParagraphView>().any { it.getText() == timestamp && fullyVisible(it) }
+            }
+            assertTrue(nodes().filterIsInstance<ParagraphView>().any { it.getText() == timestamp && fullyVisible(it) })
+            assertEquals(listOf(displayed), f.model.state.value.folders)
+            assertEquals(0, f.gateway.actions)
+            assertEquals(0, f.gateway.approvals)
+            assertEquals(0, f.gateway.starts)
+            assertDisclosure(displayed.attachmentId, expanded = !replaceAttachment && legacyEmptyOverride != true)
+        } finally {
+            try { closeHost() } finally {
+                RuntimeEnvironment.setFontScale(scale)
+                org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay)
+                org.robolectric.shadows.ShadowChoreographer.setPaused(paused)
+            }
+        }
+    }
+
+    @Test
     @Config(sdk = [35], application = Application::class, manifest = Config.NONE, qualifiers = "w900dp-h800dp-mdpi")
     @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)

@@ -208,8 +208,8 @@ internal class NativeManagedFoldersWorkspace(
                 putString("mode", direction.wire)
                 putBoolean("technical", technical)
                 putString("remove", removal?.toJson()?.savedIdentity())
-                putStringArrayList("expanded", ArrayList(state.folders.filter { it.attachmentId in details }
-                    .map { it.toJson().savedIdentity() }))
+                putStringArrayList("expandedAttachments", ArrayList(state.folders.filter { it.attachmentId in details }
+                    .map { it.attachmentId }))
                 sharingKey?.let { (access, review) ->
                     putString("access", access.folder.toJson().savedIdentity())
                     putString("group", review?.group?.id)
@@ -232,8 +232,14 @@ internal class NativeManagedFoldersWorkspace(
         if (state.owner != owner || state.binding == null) return
         pendingDraft = null
         if (!draft.matchesScope() || draft.getString("binding") != state.binding.nonce) return
-        val expanded = draft.getStringArrayList("expanded").orEmpty().toSet()
-        state.folders.filter { it.toJson().savedIdentity() in expanded }.forEach { details.add(it.attachmentId) }
+        val expanded = if (draft.containsKey("expandedAttachments")) {
+            val attachments = draft.getStringArrayList("expandedAttachments").orEmpty().toSet()
+            state.folders.filter { it.attachmentId in attachments }
+        } else {
+            val identities = draft.getStringArrayList("expanded").orEmpty().toSet()
+            state.folders.filter { it.toJson().savedIdentity() in identities }
+        }
+        expanded.forEach { details.add(it.attachmentId) }
         approval = state.requests.firstOrNull { it.toJson().savedIdentity() == draft.getString("request") &&
             managedReviewIsCurrent(owner, state, it) }
         if (approval != null) {

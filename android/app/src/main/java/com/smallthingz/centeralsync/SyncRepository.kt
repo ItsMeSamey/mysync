@@ -1525,9 +1525,11 @@ class SyncRepository internal constructor(
             val documents = scanTree(Uri.parse(set.treeUri)) { id, name, directory ->
                 recoveryDocuments += RecoveryDocument(id, name, directory)
             }
+            var fingerprintBuffer: ByteArray? = null
             val local = documents.associate { document ->
                 currentCoroutineContext().ensureActive()
-                val fingerprint = fingerprintScannedDocument(document)
+                val buffer = fingerprintBuffer ?: ByteArray(CHUNK_SIZE).also { fingerprintBuffer = it }
+                val fingerprint = fingerprintScannedDocument(document, buffer)
                 val hash = fingerprint.hash
                 val previous = base[document.path]
                 val observed = observedRevisions[document.path]?.entry
@@ -1918,14 +1920,14 @@ class SyncRepository internal constructor(
         throw IOException("Cannot $operation '${path.ifEmpty { "." }}'", failure)
     }
 
-    private suspend fun fingerprintScannedDocument(document: Document): Fingerprint {
+    private suspend fun fingerprintScannedDocument(document: Document, buffer: ByteArray): Fingerprint {
         val operationContext = currentCoroutineContext()
         operationContext.ensureActive()
         val input = scanAccess("open document", document.path) {
             context.contentResolver.openInputStream(document.uri)
         } ?: throw IOException("Cannot open document '${document.path}'")
         return scanAccess("read document", document.path) {
-            input.trackedUse { fingerprint(it) { operationContext.ensureActive() } }
+            input.trackedUse { fingerprint(it, buffer) { operationContext.ensureActive() } }
         }
     }
 
@@ -2103,6 +2105,7 @@ class SyncRepository internal constructor(
     private suspend fun verifyFinalLocalState(tree: Uri, expected: Map<String, Entry>) {
         currentCoroutineContext().ensureActive()
         val before = finalPathBindings(tree, expected.keys)
+        var fingerprintBuffer: ByteArray? = null
         for ((path, entry) in expected) {
             currentCoroutineContext().ensureActive()
             val uri = before.getValue(path).file
@@ -2110,7 +2113,8 @@ class SyncRepository internal constructor(
                 check(uri == null) { "Local file appeared during sync: $path" }
             } else {
                 check(uri != null) { "Local file disappeared during sync: $path" }
-                val actual = fingerprintScannedDocument(Document(uri, path, 0))
+                val buffer = fingerprintBuffer ?: ByteArray(CHUNK_SIZE).also { fingerprintBuffer = it }
+                val actual = fingerprintScannedDocument(Document(uri, path, 0), buffer)
                 check(actual == Fingerprint(entry.hash, entry.size)) { "Local file changed during sync: $path" }
             }
         }
@@ -2946,9 +2950,13 @@ internal fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-2
     .joinToString("") { "%02x".format(it) }
 
 // Only read-only preparation opts in; mutation and recovery fingerprints stay atomic.
-internal fun fingerprint(input: InputStream, checkActive: () -> Unit = {}): Fingerprint {
+internal fun fingerprint(input: InputStream, checkActive: () -> Unit = {}): Fingerprint =
+    fingerprint(input, ByteArray(CHUNK_SIZE), checkActive)
+
+// The caller owns this scratch buffer for one sequential pass; digest state stays per-file.
+internal fun fingerprint(input: InputStream, buffer: ByteArray, checkActive: () -> Unit = {}): Fingerprint {
+    require(buffer.size == CHUNK_SIZE) { "Fingerprint scratch must preserve the read size" }
     val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(CHUNK_SIZE)
     var size = 0L
     while (true) {
         checkActive()
@@ -2967,7 +2975,18 @@ internal fun fingerprint(input: InputStream, checkActive: () -> Unit = {}): Fing
             size += count
         }
     }
-    return Fingerprint(digest.digest().joinToString("") { "%02x".format(it) }, size)
+    return Fingerprint(fingerprintHex(digest.digest()), size)
+}
+
+private fun fingerprintHex(bytes: ByteArray): String {
+    val digits = "0123456789abcdef"
+    val chars = CharArray(bytes.size * 2)
+    for (index in bytes.indices) {
+        val byte = bytes[index].toInt() and 255
+        chars[index * 2] = digits[byte ushr 4]
+        chars[index * 2 + 1] = digits[byte and 15]
+    }
+    return String(chars)
 }
 
 private fun copySnapshot(input: InputStream, output: OutputStream, checkActive: () -> Unit) {

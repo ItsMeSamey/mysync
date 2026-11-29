@@ -929,6 +929,7 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
     @Test fun nullEnumerationFailsInsteadOfProducingAuthoritativeEmptyState() {
         provider.nullEnumeration = true
         val failure = assertThrows(IOException::class.java) { runBlocking { repository.scanTree(tree) } }
@@ -938,6 +939,102 @@ class DocumentSafetyTest {
         assertEquals(0, provider.deleteCalls)
     }
 
+    @Config(sdk = [28, 35])
+    @Test fun deepScanClosesListingsBeforeDescendingAndKeepsDepthFirstResults() {
+        provider.remove("original.txt")
+        val before = mutableListOf<String>()
+        val after = mutableListOf<String>()
+        val documentIds = mutableMapOf<String, String>()
+        var parent = "root"
+        var prefix = ""
+        repeat(128) {
+            documentIds["${prefix}before"] = provider.add("before", byteArrayOf(1), parent)
+            before += "${prefix}before"
+            val next = provider.addDirectory("d", parent)
+            documentIds["${prefix}after"] = provider.add("after", byteArrayOf(2), parent)
+            after += "${prefix}after"
+            parent = next
+            prefix += "d/"
+        }
+        val leaves = (0 until 4096).map { index ->
+            documentIds["${prefix}leaf-$index"] = provider.add("leaf-$index", byteArrayOf(3), parent)
+            "${prefix}leaf-$index"
+        }
+        val recoveryId = provider.add(".centeralsync-backup-owned", original, parent)
+        val recovery = mutableListOf<Triple<String, String, Boolean>>()
+        val scanned = runBlocking {
+            repository.scanTree(tree) { id, name, directory -> recovery += Triple(id, name, directory) }
+        }
+        val expectedPaths = before + leaves + after.asReversed()
+        assertEquals(expectedPaths.map { path ->
+            path to DocumentsContract.buildDocumentUriUsingTree(tree, documentIds.getValue(path))
+        }, scanned.map { it.path to it.uri })
+        assertTrue(scanned.all { it.modifiedMs == 123L })
+        assertEquals(scanned.size, scanned.map { it.uri }.toSet().size)
+        assertEquals(listOf(Triple(recoveryId, ".centeralsync-backup-owned", false)), recovery)
+        assertEquals(129, provider.queryCalls)
+        assertEquals(provider.queryCalls, provider.childCursorCloses)
+        assertEquals(0, provider.openChildCursors)
+        assertEquals(listOf(0, 0, 0, 0), provider.mutationCounts())
+        assertEquals("Traversal must not retain one provider cursor per ancestor", 1, provider.peakChildCursors)
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun deepScanFailureClosesListingsAndCanRetryWithoutPartialResults() {
+        provider.remove("original.txt")
+        val outer = provider.addDirectory("outer")
+        val inner = provider.addDirectory("inner", outer)
+        provider.add("item", original, inner)
+        provider.scanFailureParent = inner
+        provider.scanFailureBoundary = "cursor"
+        provider.scanFailure = IOException("Listing interrupted")
+        assertThrows(IOException::class.java) { runBlocking { repository.scanTree(tree) } }
+        assertEquals(0, provider.openChildCursors)
+        assertEquals(provider.queryCalls, provider.childCursorCloses)
+        provider.scanFailureBoundary = null
+        assertEquals(listOf("outer/inner/item"), runBlocking { repository.scanTree(tree) }.map { it.path })
+        assertEquals(0, provider.openChildCursors)
+        assertArrayEquals(original, provider.bytes("item"))
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun scanRejectsDuplicateFilePathsAcrossDifferentDirectoryDocuments() {
+        provider.remove("original.txt")
+        repeat(2) {
+            val folder = provider.addDirectory("same")
+            provider.add("item", original, folder)
+        }
+        val failure = assertThrows(IllegalStateException::class.java) { runBlocking { repository.scanTree(tree) } }
+        assertEquals("Folder contains duplicate document names", failure.message)
+        assertEquals(0, provider.openChildCursors)
+        assertEquals(provider.queryCalls, provider.childCursorCloses)
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun scanKeepsCycleAndDepthBoundsWithoutRetainingCursors() {
+        provider.remove("original.txt")
+        val loop = provider.addDirectory("loop")
+        provider.listedDocumentIds[loop] = "root"
+        val cycle = assertThrows(IllegalStateException::class.java) { runBlocking { repository.scanTree(tree) } }
+        assertEquals("Provider returned a cyclic or excessively deep folder", cycle.message)
+        assertEquals(1, provider.queryCalls)
+        assertEquals(0, provider.openChildCursors)
+        provider.remove("loop")
+        provider.listedDocumentIds.clear()
+        var parent = "root"
+        repeat(255) { parent = provider.addDirectory("d", parent) }
+        provider.add("leaf", original, parent)
+        assertEquals(listOf("d/".repeat(255) + "leaf"), runBlocking { repository.scanTree(tree) }.map { it.path })
+        provider.addDirectory("too-deep", parent)
+        val depth = assertThrows(IllegalStateException::class.java) { runBlocking { repository.scanTree(tree) } }
+        assertEquals(cycle.message, depth.message)
+        assertEquals(0, provider.openChildCursors)
+        assertEquals(provider.queryCalls, provider.childCursorCloses)
+        assertEquals(1, provider.peakChildCursors)
+        assertArrayEquals(original, provider.bytes("leaf"))
+    }
+
+    @Config(sdk = [28, 35])
     @Test fun scanAccessFailuresKeepRelativeContextAndCauseAcrossRetry() {
         for ((boundary, message) in listOf(
             "query" to "Cannot enumerate folder 'nested'",
@@ -954,6 +1051,7 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
     @Test fun cancelledScanKeepsCancellationAndPriorErrorAcrossRetry() {
         for (boundary in listOf("query", "cursor", "columns", "mime", "modified", "status", "close", "open", "read")) {
             checkScanAccessFailure(boundary, null, CancellationException("Stop this scan"))
@@ -967,6 +1065,7 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
     @Test fun unchangedFinalVerificationUsesLinearProviderRows() {
         val rows = mutableListOf<Int>()
         for (count in listOf(8, 32)) {
@@ -996,6 +1095,7 @@ class DocumentSafetyTest {
         assertTrue("Four times as many files must not approach quadratic provider rows", rows[1] <= rows[0] * 5)
     }
 
+    @Config(sdk = [28, 35])
     @Test fun sameLengthEditsWithUnchangedProviderMtimeUploadDownloadAndSettle() {
         val localEdit = "updated bytes!".toByteArray()
         val remoteEdit = "remote update!".toByteArray()
@@ -1421,6 +1521,7 @@ class DocumentSafetyTest {
         assertArrayEquals(original, provider.bytes("item.txt"))
     }
 
+    @Config(sdk = [28, 35])
     @Test fun incompleteEnumerationCannotPublishDeletionAndCompleteRetryPreservesFiles() {
         for (issue in listOf("loading", "error")) {
             for (afterIteration in listOf(false, true)) {
@@ -4705,6 +4806,9 @@ class DocumentSafetyTest {
         var queryCalls = 0
         var childRowsRead = 0
         var childCursorCloses = 0
+        var openChildCursors = 0
+        var peakChildCursors = 0
+        val listedDocumentIds = mutableMapOf<String, String>()
         var renameCalls = 0
         var stageWriteCalls = 0
         var addLateChildToDirectoryBackup = false
@@ -4767,6 +4871,10 @@ class DocumentSafetyTest {
                 childQuery && (enumerationIssueAtQuery == null || enumerationIssueAtQuery == queryCalls)
             }
             val delayedIssue = enumerationIssueAfterIteration
+            if (childQuery) {
+                openChildCursors++
+                peakChildCursors = maxOf(peakChildCursors, openChildCursors)
+            }
             val cursor = object : MatrixCursor(columns) {
                 override fun onMove(oldPosition: Int, newPosition: Int): Boolean {
                     if (childQuery && newPosition in 0 until count) childRowsRead++
@@ -4783,6 +4891,7 @@ class DocumentSafetyTest {
                     return super.getLong(column)
                 }
                 override fun close() {
+                    if (childQuery && !isClosed) openChildCursors--
                     super.close()
                     if (childQuery) childCursorCloses++
                     if (failedScan) {
@@ -4803,7 +4912,7 @@ class DocumentSafetyTest {
             val visible = if (issue != null) documents.take(enumerationLimit) else documents
             visible.forEach { node ->
                 cursor.addRow(columns.map { column -> when (column) {
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> node.id
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> listedDocumentIds[node.id] ?: node.id
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME -> node.name
                     DocumentsContract.Document.COLUMN_MIME_TYPE -> if (node.directory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED -> 123L

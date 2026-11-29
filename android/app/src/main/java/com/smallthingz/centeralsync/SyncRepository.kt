@@ -1820,14 +1820,45 @@ class SyncRepository internal constructor(
         onRecoveryDocument: ((id: String, name: String, directory: Boolean) -> Unit)? = null,
     ): List<Document> {
         val rootId = DocumentsContract.getTreeDocumentId(tree)
-        return scanChildren(tree, rootId, "", emptySet(), onRecoveryDocument)
+        val output = mutableListOf<Document>()
+        val paths = hashSetOf<String>()
+        val ancestors = hashSetOf(rootId)
+        val folders = ArrayDeque<ScanFolder>()
+        folders.addLast(ScanFolder(rootId, scanChildren(tree, rootId, "", onRecoveryDocument)))
+        // Retain only unvisited child descriptors. Each listing is closed before
+        // descending, and files enter the result once rather than being copied
+        // and checked again at every ancestor on the way back up the tree.
+        while (folders.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val folder = folders.last()
+            if (folder.children.isEmpty()) {
+                folders.removeLast()
+                ancestors.remove(folder.id)
+                continue
+            }
+            val child = folder.children.removeFirst()
+            if (child.directory) {
+                check(child.id !in ancestors && folders.size < 256) {
+                    "Provider returned a cyclic or excessively deep folder"
+                }
+                ancestors.add(child.id)
+                folders.addLast(ScanFolder(child.id, scanChildren(tree, child.id, child.path, onRecoveryDocument)))
+            } else {
+                check(paths.add(child.path)) { "Folder contains duplicate document names" }
+                output += Document(DocumentsContract.buildDocumentUriUsingTree(tree, child.id), child.path, child.modifiedMs)
+            }
+        }
+        return output
     }
 
-    private suspend fun scanChildren(tree: Uri, parentId: String, prefix: String, ancestors: Set<String>,
-        onRecoveryDocument: ((String, String, Boolean) -> Unit)?): List<Document> {
-        check(parentId !in ancestors && ancestors.size < 256) { "Provider returned a cyclic or excessively deep folder" }
+    private data class ScanChild(val id: String, val path: String, val modifiedMs: Long, val directory: Boolean)
+    private data class ScanFolder(val id: String, val children: ArrayDeque<ScanChild>)
+
+    private suspend fun scanChildren(tree: Uri, parentId: String, prefix: String,
+        onRecoveryDocument: ((String, String, Boolean) -> Unit)?): ArrayDeque<ScanChild> {
+        currentCoroutineContext().ensureActive()
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
-        val output = mutableListOf<Document>()
+        val output = ArrayDeque<ScanChild>()
         val cursor = scanAccess("enumerate folder", prefix) {
             context.contentResolver.query(
                 children,
@@ -1867,19 +1898,10 @@ class SyncRepository internal constructor(
                 val mime = scanAccess("read folder entry", path) { it.getString(2) }
                 val modified = scanAccess("read folder entry", path) { it.getLong(3) }
                 validatePath(path)
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    output += scanChildren(tree, id, path, ancestors + parentId, onRecoveryDocument)
-                } else {
-                    output += Document(
-                        DocumentsContract.buildDocumentUriUsingTree(tree, id),
-                        path,
-                        modified,
-                    )
-                }
+                output.addLast(ScanChild(id, path, modified, mime == DocumentsContract.Document.MIME_TYPE_DIR))
             }
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
         }
-        check(output.map { it.path }.toSet().size == output.size) { "Folder contains duplicate document names" }
         return output
     }
 

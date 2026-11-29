@@ -138,7 +138,7 @@ internal class RetryProgressStore private constructor(
             }
         }
 
-        private fun encoded(path: String, entry: Entry?) = entry?.let { manifestJson(mapOf(path to it)).toString() }
+        private fun encoded(path: String, entry: Entry?) = entry?.let { manifestText(mapOf(path to it)) }
         private fun decoded(path: String, raw: String?): Entry? = raw?.let {
             val entries = parseManifest(it)
             check(entries.keys == setOf(path)) { "Invalid sync retry entry path" }

@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONStringer
 import java.security.MessageDigest
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -1633,7 +1634,7 @@ class SyncRepository internal constructor(
         }
         validateLivePathLengths(merged)
         val outgoingRecords = if (set.mode.publishes) outgoingLogRecords(merged, remote) else emptyList()
-        val manifestJson = manifestJson(merged).toString()
+        val manifestJson = manifestText(merged)
         // This denominator describes only this reconciliation plan, not another
         // device's backlog or a count of bytes sent over the network.
         val plannedChanges = merged.entries.sumOf { (path, winner) ->
@@ -2862,16 +2863,34 @@ internal fun manifestJson(entries: Map<String, Entry>) = JSONObject().apply {
             validatePath(path)
             validateEntry(entry)
             put(path, JSONObject().apply {
-                put("content_hash", entry.hash)
-                put("size", entry.size)
-                put("modified_ms", entry.modifiedMs)
-                put("deleted", entry.deleted)
-                put("origin", entry.origin)
-                put("chunks", entry.chunks)
-                entry.objectKey?.let { put("object_key", it) }
+                manifestFields(entry) { name, value -> put(name, value) }
             })
         }
     })
+}
+
+internal fun manifestText(entries: Map<String, Entry>): String {
+    validateManifest(entries)
+    val text = JSONStringer().`object`().key("entries").`object`()
+    entries.forEach { (path, entry) ->
+        validatePath(path)
+        validateEntry(entry)
+        text.key(path).`object`()
+        manifestFields(entry) { name, value -> text.key(name).value(value) }
+        text.endObject()
+    }
+    return text.endObject().endObject().toString()
+}
+
+// Inline both sinks: preserve field order/types without a field collection or closure objects.
+private inline fun manifestFields(entry: Entry, write: (String, Any) -> Unit) {
+    write("content_hash", entry.hash)
+    write("size", entry.size)
+    write("modified_ms", entry.modifiedMs)
+    write("deleted", entry.deleted)
+    write("origin", entry.origin)
+    write("chunks", entry.chunks)
+    entry.objectKey?.let { write("object_key", it) }
 }
 
 internal fun mergeEntry(baseline: Entry?, local: Entry?, remote: Entry?): Pair<Entry?, Boolean> {
@@ -2999,6 +3018,11 @@ internal fun validSetId(id: String) = Regex("[0-9a-f]{32}").matches(id)
 internal fun reservedSegment(segment: String) =
     segment.lowercase().let { it == ".centeralsync" || it.startsWith(".centeralsync-") }
 
+private val reservedFileNamePattern =
+    Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])")
+private val manifestOriginPattern = Regex("[0-9a-fA-F-]{1,128}")
+private val manifestHashPattern = Regex("[0-9a-f]{64}")
+
 internal fun validatePath(path: String) {
     require(path.isNotEmpty() && path.toByteArray(Charsets.UTF_8).size <= 4096 &&
         path.none { it in "\\:<>\"|?*" } && '\u0000' !in path &&
@@ -3012,7 +3036,7 @@ internal fun validatePath(path: String) {
         path.none { Character.isISOControl(it) } && path.split('/').all { segment ->
             segment.isNotEmpty() && segment != "." && segment != ".." && !reservedSegment(segment) &&
                 !segment.endsWith('.') && !segment.endsWith(' ') &&
-                !Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])").matches(segment.substringBefore('.'))
+                !reservedFileNamePattern.matches(segment.substringBefore('.'))
         }) {
         "Unsafe sync path: $path"
     }
@@ -3029,13 +3053,13 @@ internal fun chunkCount(size: Long, chunkSize: Int): Int {
 
 internal fun validateEntry(entry: Entry) {
     require(entry.size >= 0 && entry.modifiedMs >= 0) { "Invalid manifest entry size or timestamp" }
-    require(Regex("[0-9a-fA-F-]{1,128}").matches(entry.origin)) { "Invalid manifest origin" }
+    require(manifestOriginPattern.matches(entry.origin)) { "Invalid manifest origin" }
     if (entry.deleted) {
         require(entry.hash.isEmpty() && entry.size == 0L && entry.chunks == 0 && entry.objectKey == null) {
             "Invalid deleted manifest entry"
         }
     } else {
-        require(Regex("[0-9a-f]{64}").matches(entry.hash)) { "Invalid manifest content hash" }
+        require(manifestHashPattern.matches(entry.hash)) { "Invalid manifest content hash" }
         val size = if (entry.objectKey == null) 512 * 1024 else {
             require(entry.objectKey == "${entry.hash}-32768" || entry.objectKey == "${entry.hash}-524288") {
                 "Invalid immutable object identity"

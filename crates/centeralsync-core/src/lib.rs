@@ -2790,12 +2790,12 @@ fn entry_chunk_size(entry: &ManifestEntry) -> Result<u64> {
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     recase::parent_spellings(manifest)?;
-    let mut folded = BTreeSet::new();
+    let mut live_names = BTreeSet::new();
     for (path, entry) in &manifest.entries {
         validate_path(path)?;
         // Rename history may retain several deleted spellings, but only one
         // live entry may own a portable filesystem identity.
-        if !entry.deleted && !folded.insert(portable_identity(path)) {
+        if !entry.deleted && !live_names.insert(portable_identity(path)) {
             return Err(Error::UnsafePath(format!("case-colliding paths: {path}")));
         }
         if entry.origin.is_empty()
@@ -2825,16 +2825,12 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
             return Err(Error::Centeral(format!("invalid file metadata for {path}")));
         }
     }
-    let live = manifest
-        .entries
-        .iter()
-        .filter(|(_, entry)| !entry.deleted)
-        .map(|(path, _)| portable_identity(path))
-        .collect::<BTreeSet<_>>();
-    for path in &live {
+    // All entries passed validation; reuse the complete normalized live-name
+    // index for hierarchy checks without changing their position in the order.
+    for path in &live_names {
         let mut prefix = path.as_str();
         while let Some((parent, _)) = prefix.rsplit_once('/') {
-            if live.contains(parent) {
+            if live_names.contains(parent) {
                 return Err(Error::UnsafePath(format!(
                     "file and directory collide: {path}"
                 )));
@@ -3322,6 +3318,350 @@ fn centeral_error(error: centeral_sdk::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod manifest_name_index {
+        use super::*;
+
+        type Validator = fn(&Manifest) -> Result<()>;
+
+        fn sample_entry(path: &str, revision: u64, deleted: bool) -> ManifestEntry {
+            let mut entry = valid_entry(path.as_bytes(), revision, "beef");
+            if deleted {
+                entry.content_hash.clear();
+                entry.size = 0;
+                entry.deleted = true;
+                entry.chunks = 0;
+                entry.object_key = None;
+            }
+            entry
+        }
+
+        fn named_entries(rows: &[(&str, bool)]) -> Manifest {
+            Manifest {
+                entries: rows
+                    .iter()
+                    .map(|(path, deleted)| ((*path).into(), sample_entry(path, 7, *deleted)))
+                    .collect(),
+            }
+        }
+
+        fn assert_validation(manifest: &Manifest, expected: std::result::Result<(), (&str, &str)>) {
+            for validate in [frozen_validate_manifest as Validator, validate_manifest] {
+                let actual = validate(manifest).map_err(|error| match error {
+                    Error::UnsafePath(message) => ("UnsafePath", message),
+                    Error::Centeral(message) => ("Centeral", message),
+                    other => panic!("unexpected validator error: {other}"),
+                });
+                assert_eq!(
+                    actual,
+                    expected.map_err(|(kind, message)| (kind, message.to_owned()))
+                );
+            }
+        }
+
+        #[test]
+        fn live_name_index_preserves_unicode_and_tombstone_semantics() {
+            for rows in [
+                &[][..],
+                &[("資料/本文.txt", false), ("notes/café.txt", false)][..],
+                &[("cafe\u{301}.txt", false), ("café.txt", true)][..],
+                &[
+                    ("Cafe\u{301}.txt", true),
+                    ("Café.txt", true),
+                    ("café.txt", false),
+                ][..],
+                &[("docs", true), ("docs/readme.txt", false)][..],
+                &[("docs", false), ("docs/old.txt", true)][..],
+                &[
+                    ("docs/notes/a.txt", false),
+                    ("docs/notes/b.txt", false),
+                    ("photos/2024/資料.txt", false),
+                ][..],
+            ] {
+                assert_validation(&named_entries(rows), Ok(()));
+            }
+            assert_validation(
+                &named_entries(&[("cafe\u{301}.txt", false), ("café.txt", false)]),
+                Err(("UnsafePath", "case-colliding paths: café.txt")),
+            );
+            assert_validation(
+                &named_entries(&[("Notes.txt", false), ("notes.txt", false)]),
+                Err(("UnsafePath", "case-colliding paths: notes.txt")),
+            );
+        }
+
+        #[test]
+        fn live_name_index_preserves_parent_collision_order() {
+            assert_validation(
+                &named_entries(&[("archive", false), ("archive/notes/todo.txt", false)]),
+                Err((
+                    "UnsafePath",
+                    "file and directory collide: archive/notes/todo.txt",
+                )),
+            );
+            assert_validation(
+                &named_entries(&[("Archive", false), ("archive/readme.txt", false)]),
+                Err((
+                    "UnsafePath",
+                    "file and directory collide: archive/readme.txt",
+                )),
+            );
+            // Raw BTreeMap order starts with Z, but the completed normalized
+            // name index must still report the a hierarchy's collision first.
+            assert_validation(
+                &named_entries(&[
+                    ("Z", false),
+                    ("Z/child.txt", false),
+                    ("a", false),
+                    ("a/child.txt", false),
+                ]),
+                Err(("UnsafePath", "file and directory collide: a/child.txt")),
+            );
+        }
+
+        #[test]
+        fn live_name_index_preserves_validation_error_precedence() {
+            let mut manifest = named_entries(&[("docs", false), ("docs/readme.txt", false)]);
+            manifest
+                .entries
+                .get_mut("docs/readme.txt")
+                .unwrap()
+                .origin
+                .clear();
+            assert_validation(
+                &manifest,
+                Err(("Centeral", "invalid metadata for docs/readme.txt")),
+            );
+
+            let mut manifest = named_entries(&[
+                ("A.txt", false),
+                ("cafe\u{301}.txt", false),
+                ("café.txt", false),
+            ]);
+            manifest.entries.get_mut("A.txt").unwrap().origin.clear();
+            assert_validation(&manifest, Err(("Centeral", "invalid metadata for A.txt")));
+
+            let mut manifest = named_entries(&[("cafe\u{301}.txt", false), ("café.txt", false)]);
+            manifest.entries.get_mut("café.txt").unwrap().origin.clear();
+            assert_validation(
+                &manifest,
+                Err(("UnsafePath", "case-colliding paths: café.txt")),
+            );
+
+            let mut manifest = named_entries(&[
+                ("a", false),
+                ("a/child.txt", false),
+                ("z-removed.txt", true),
+            ]);
+            manifest
+                .entries
+                .get_mut("z-removed.txt")
+                .unwrap()
+                .content_hash = "0".repeat(64);
+            assert_validation(
+                &manifest,
+                Err(("Centeral", "invalid deletion metadata for z-removed.txt")),
+            );
+
+            // Parent-spelling validation remains before per-entry metadata.
+            let mut manifest = named_entries(&[("Docs/a.txt", false), ("docs/b.txt", false)]);
+            manifest
+                .entries
+                .get_mut("Docs/a.txt")
+                .unwrap()
+                .origin
+                .clear();
+            assert_validation(
+                &manifest,
+                Err(("UnsafePath", "case-colliding directory paths: docs/b.txt")),
+            );
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R86_VALIDATOR=legacy|candidate selection per fresh release process"]
+        fn manifest_name_index_workload() {
+            let selection = std::env::var("R86_VALIDATOR").expect("legacy|candidate");
+            let validate: Validator = match selection.as_str() {
+                "legacy" => frozen_validate_manifest,
+                "candidate" => validate_manifest,
+                _ => panic!("R86_VALIDATOR must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R86_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let case = std::env::var("R86_CASE").unwrap_or_else(|_| "flat-live".into());
+            assert!(matches!(
+                case.as_str(),
+                "flat-live" | "mixed-tombstone" | "nested" | "single-entry"
+            ));
+            let path_for = |index: usize| {
+                if case == "nested" {
+                    format!(
+                        "documents/batch-{:06}/資料/notes-{index:012}.txt",
+                        index / 256
+                    )
+                } else if case == "single-entry" {
+                    format!("documents/file-{index:012}.txt")
+                } else {
+                    format!("file-{index:012}.txt")
+                }
+            };
+            let deleted = |index: usize| case == "mixed-tombstone" && index.is_multiple_of(4);
+            let manifest = Manifest {
+                entries: (0..count)
+                    .map(|index| {
+                        let path = path_for(index);
+                        let entry = sample_entry(&path, index as u64 + 1, deleted(index));
+                        (path, entry)
+                    })
+                    .collect(),
+            };
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let setup = std::fs::read_to_string("/proc/self/status").unwrap();
+            let setup_hwm = setup
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let mut validation_calls = 0;
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            let result = if case == "single-entry" {
+                // Match applied::validate_entry's owned singleton wrapper for
+                // both selectors. Wrapper clones are included in timing; this
+                // workload has no allocated-byte instrumentation.
+                manifest.entries.iter().try_for_each(|(path, entry)| {
+                    validation_calls += 1;
+                    validate(&Manifest {
+                        entries: BTreeMap::from([(path.clone(), entry.clone())]),
+                    })
+                })
+            } else {
+                validation_calls = 1;
+                validate(&manifest)
+            };
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let rss = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+
+            // Metrics precede the independent legacy result and complete input
+            // oracle. Regenerate one entry at a time, avoiding an expected-map
+            // clone or whole-manifest encoding during setup or measurement.
+            result.unwrap();
+            assert_eq!(
+                validation_calls,
+                if case == "single-entry" { count } else { 1 }
+            );
+            frozen_validate_manifest(&manifest).unwrap();
+            assert_eq!(manifest.entries.len(), count);
+            let mut entries = manifest.entries.iter();
+            let mut hasher = Sha256::new();
+            for index in 0..count {
+                let path = path_for(index);
+                let expected = sample_entry(&path, index as u64 + 1, deleted(index));
+                let (actual_path, actual_entry) = entries.next().unwrap();
+                assert_eq!(actual_path, &path);
+                assert_eq!(actual_entry, &expected);
+                // A deterministic length-framed entry fingerprint, not a new
+                // manifest wire encoding; this is outside all measured counters.
+                let encoded = serde_json::to_vec(&(actual_path, actual_entry)).unwrap();
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            }
+            assert!(entries.next().is_none());
+            let input_hash = hex::encode(hasher.finalize());
+            println!(
+                "validator={selection} case={case} entries={count} validation_calls={validation_calls} valid=true validation_us={} cpu_ticks={cpu} input_sha256={input_hash} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss}",
+                elapsed.as_micros()
+            );
+        }
+
+        // Frozen 3792692 validator; only its function name is changed.
+        fn frozen_validate_manifest(manifest: &Manifest) -> Result<()> {
+            recase::parent_spellings(manifest)?;
+            let mut folded = BTreeSet::new();
+            for (path, entry) in &manifest.entries {
+                validate_path(path)?;
+                // Rename history may retain several deleted spellings, but only one
+                // live entry may own a portable filesystem identity.
+                if !entry.deleted && !folded.insert(portable_identity(path)) {
+                    return Err(Error::UnsafePath(format!("case-colliding paths: {path}")));
+                }
+                if entry.origin.is_empty()
+                    || entry.origin.len() > 128
+                    || !entry
+                        .origin
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                    || entry.modified_ms > i64::MAX as u64
+                    || entry.size > i64::MAX as u64
+                {
+                    return Err(Error::Centeral(format!("invalid metadata for {path}")));
+                }
+                if entry.deleted {
+                    if !entry.content_hash.is_empty()
+                        || entry.size != 0
+                        || entry.chunks != 0
+                        || entry.object_key.is_some()
+                    {
+                        return Err(Error::Centeral(format!(
+                            "invalid deletion metadata for {path}"
+                        )));
+                    }
+                } else if !is_hex(&entry.content_hash, 64)
+                    || entry.chunks != chunk_count(entry.size, entry_chunk_size(entry)?)?
+                {
+                    return Err(Error::Centeral(format!("invalid file metadata for {path}")));
+                }
+            }
+            let live = manifest
+                .entries
+                .iter()
+                .filter(|(_, entry)| !entry.deleted)
+                .map(|(path, _)| portable_identity(path))
+                .collect::<BTreeSet<_>>();
+            for path in &live {
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    if live.contains(parent) {
+                        return Err(Error::UnsafePath(format!(
+                            "file and directory collide: {path}"
+                        )));
+                    }
+                    prefix = parent;
+                }
+            }
+            Ok(())
+        }
+    }
 
     mod directory_scanning {
         use super::*;

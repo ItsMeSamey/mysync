@@ -1898,69 +1898,99 @@ fn merge_manifests(
     local_origin: &str,
     now: u64,
 ) -> (Manifest, Vec<Action>, usize) {
-    let paths = base
-        .entries
-        .keys()
-        .chain(local_scan.entries.keys())
-        .chain(remote.entries.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    // Keep the established total order without cloning candidates to compare them.
+    fn newest_ref<'a>(
+        left: Option<&'a ManifestEntry>,
+        right: Option<&'a ManifestEntry>,
+    ) -> Option<&'a ManifestEntry> {
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                let key = |entry: &'a ManifestEntry| {
+                    (
+                        entry.modified_ms,
+                        &entry.origin,
+                        &entry.content_hash,
+                        entry.deleted,
+                        entry.size,
+                        entry.chunks,
+                        &entry.object_key,
+                    )
+                };
+                Some(if key(left) >= key(right) { left } else { right })
+            }
+            (left, right) => left.or(right),
+        }
+    }
+    let mut base_entries = base.entries.iter().peekable();
+    let mut local_entries = local_scan.entries.iter().peekable();
+    let mut remote_entries = remote.entries.iter().peekable();
     let mut merged = Manifest::default();
     let mut actions = Vec::new();
     let mut conflicts = 0;
-    for path in paths {
-        let baseline = base.entries.get(&path);
-        let mut local = local_scan.entries.get(&path).cloned();
-        if local.is_none() {
-            local = baseline.map(|entry| {
-                if entry.deleted {
-                    entry.clone()
-                } else {
-                    ManifestEntry {
-                        content_hash: String::new(),
-                        size: 0,
-                        modified_ms: now.max(entry.modified_ms.saturating_add(1)),
-                        deleted: true,
-                        origin: local_origin.into(),
-                        chunks: 0,
-                        object_key: None,
-                    }
-                }
+    while let Some(path) = [
+        base_entries.peek().map(|(path, _)| *path),
+        local_entries.peek().map(|(path, _)| *path),
+        remote_entries.peek().map(|(path, _)| *path),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    {
+        let baseline = base_entries
+            .next_if(|(key, _)| *key == path)
+            .map(|(_, entry)| entry);
+        let scanned = local_entries
+            .next_if(|(key, _)| *key == path)
+            .map(|(_, entry)| entry);
+        let remote_entry = remote_entries
+            .next_if(|(key, _)| *key == path)
+            .map(|(_, entry)| entry);
+        let deletion = baseline
+            .filter(|entry| scanned.is_none() && !entry.deleted)
+            .map(|entry| ManifestEntry {
+                content_hash: String::new(),
+                size: 0,
+                modified_ms: now.max(entry.modified_ms.saturating_add(1)),
+                deleted: true,
+                origin: local_origin.into(),
+                chunks: 0,
+                object_key: None,
             });
-        }
-        let remote_entry = remote.entries.get(&path).cloned();
-        let local_changed = local.as_ref() != baseline;
+        let local = scanned
+            .or(deletion.as_ref())
+            .or(baseline.filter(|entry| entry.deleted));
+        let local_changed = local != baseline;
         // A restored or incomplete Provider history must not undo an accepted revision.
         // Keep the actual remote entry below so the winning revision is republished.
-        let remote_changed = remote_entry.is_some()
-            && newest(remote_entry.clone(), baseline.cloned()).as_ref() != baseline;
+        let remote_changed =
+            remote_entry.is_some() && newest_ref(remote_entry, baseline) != baseline;
         let winner = match (local_changed, remote_changed) {
             (true, true) => {
                 if local != remote_entry {
                     conflicts += 1;
                 }
-                newest(local.clone(), remote_entry.clone())
+                newest_ref(local, remote_entry)
             }
-            (true, false) => local.clone(),
-            (false, true) => remote_entry.clone(),
-            (false, false) => local.clone().or_else(|| remote_entry.clone()),
+            (true, false) => local,
+            (false, true) => remote_entry,
+            (false, false) => local.or(remote_entry),
         };
         let Some(winner) = winner else { continue };
-        if Some(&winner) != remote_entry.as_ref() {
+        if Some(winner) != remote_entry {
             if winner.deleted {
                 actions.push(Action::DeleteRemote(path.clone()));
             } else {
                 actions.push(Action::Upload(path.clone()));
             }
         }
-        if Some(&winner) != local.as_ref() {
+        if Some(winner) != local {
             if winner.deleted {
                 // A tombstone for an absent spelling must not resolve and
                 // remove its live case alias on an insensitive filesystem.
-                if local.as_ref().is_some_and(|entry| !entry.deleted) {
+                if local.is_some_and(|entry| !entry.deleted) {
                     actions.push(Action::DeleteLocal(path.clone()));
                 }
-            } else if local.as_ref().is_some_and(|entry| {
+            } else if local.is_some_and(|entry| {
                 !entry.deleted
                     && entry.content_hash == winner.content_hash
                     && entry.size == winner.size
@@ -1972,7 +2002,7 @@ fn merge_manifests(
                 actions.push(Action::Download(path.clone(), winner.content_hash.clone()));
             }
         }
-        merged.entries.insert(path, winner);
+        merged.entries.insert(path.clone(), winner.clone());
     }
     (merged, actions, conflicts)
 }
@@ -3230,6 +3260,396 @@ fn centeral_error(error: centeral_sdk::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod manifest_merger {
+        use super::*;
+
+        fn sample(hash: char, revision: u64, origin: &str) -> ManifestEntry {
+            let mut value = entry(&hash.to_string().repeat(64), revision, origin);
+            value.size = 4096;
+            value.object_key = Some(format!("{}-{CHUNK_SIZE}", value.content_hash));
+            value
+        }
+
+        fn tombstone(revision: u64, origin: &str) -> ManifestEntry {
+            ManifestEntry {
+                content_hash: String::new(),
+                size: 0,
+                modified_ms: revision,
+                deleted: true,
+                origin: origin.into(),
+                chunks: 0,
+                object_key: None,
+            }
+        }
+
+        #[test]
+        fn borrowed_merge_matches_legacy_for_revision_cross_product() {
+            let original = sample('a', 10, "a");
+            let mut values = vec![None, Some(original.clone())];
+            // Isolate every field in the established tie order, including absence.
+            for field in 0..11 {
+                let mut value = original.clone();
+                match field {
+                    0 => value.modified_ms = 9,
+                    1 => value.modified_ms = 11,
+                    2 => value.origin = "b".into(),
+                    3 => value.content_hash = "b".repeat(64),
+                    4 => value.deleted = true,
+                    5 => value.size += 1,
+                    6 => value.chunks += 1,
+                    7 => value.object_key = None,
+                    8 => value.object_key = Some("z-layout".into()),
+                    9 => value.modified_ms = u64::MAX - 1,
+                    10 => value.modified_ms = u64::MAX,
+                    _ => unreachable!(),
+                }
+                values.push(Some(value));
+            }
+            values.push(Some(tombstone(10, "a")));
+            let manifests: Vec<Manifest> = values
+                .into_iter()
+                .map(|value| Manifest {
+                    entries: value
+                        .map(|value| ("note.txt".into(), value))
+                        .into_iter()
+                        .collect(),
+                })
+                .collect();
+            for (b, base) in manifests.iter().enumerate() {
+                for (l, local) in manifests.iter().enumerate() {
+                    for (r, remote) in manifests.iter().enumerate() {
+                        for now in [0, 10, u64::MAX] {
+                            assert_eq!(
+                                merge_manifests(base, local, remote, "local", now),
+                                legacy_merge_manifests(base, local, remote, "local", now),
+                                "base={b}, local={l}, remote={r}, now={now}",
+                            );
+                        }
+                    }
+                }
+            }
+
+            let base = Manifest {
+                entries: BTreeMap::from([("note.txt".into(), sample('a', u64::MAX, "a"))]),
+            };
+            let (merged, actions, conflicts) =
+                merge_manifests(&base, &Manifest::default(), &base, "local", 0);
+            assert_eq!(merged.entries["note.txt"], tombstone(u64::MAX, "local"));
+            assert_eq!(actions, vec![Action::DeleteRemote("note.txt".into())]);
+            assert_eq!(conflicts, 0);
+        }
+
+        #[test]
+        fn borrowed_merge_keeps_interleaved_keys_and_action_order() {
+            let base = Manifest {
+                entries: ["a", "d", "g"]
+                    .into_iter()
+                    .map(|path| (path.into(), sample('a', 10, "base")))
+                    .collect(),
+            };
+            let local = Manifest {
+                entries: ["b", "d", "f", "g", "雪"]
+                    .into_iter()
+                    .map(|path| {
+                        (
+                            path.into(),
+                            if path == "g" {
+                                sample('a', 10, "base")
+                            } else {
+                                sample('b', 20, "local")
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let remote = Manifest {
+                entries: ["c", "d", "e", "g", "é"]
+                    .into_iter()
+                    .map(|path| {
+                        (
+                            path.into(),
+                            if path == "g" {
+                                sample('a', 10, "base")
+                            } else {
+                                sample('c', 30, "remote")
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let actual = merge_manifests(&base, &local, &remote, "local", 40);
+            assert_eq!(
+                actual,
+                legacy_merge_manifests(&base, &local, &remote, "local", 40)
+            );
+            let (merged, actions, conflicts) = actual;
+            assert_eq!(
+                merged
+                    .entries
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["a", "b", "c", "d", "e", "f", "g", "é", "雪"]
+            );
+            assert_eq!(
+                actions,
+                vec![
+                    Action::DeleteRemote("a".into()),
+                    Action::Upload("b".into()),
+                    Action::Download("c".into(), "c".repeat(64)),
+                    Action::Download("d".into(), "c".repeat(64)),
+                    Action::Download("e".into(), "c".repeat(64)),
+                    Action::Upload("f".into()),
+                    Action::Download("é".into(), "c".repeat(64)),
+                    Action::Upload("雪".into()),
+                ]
+            );
+            assert_eq!(conflicts, 1);
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "run one R73_MERGER=legacy|candidate selection per fresh release process"]
+        fn manifest_merge_workload() {
+            type Merger =
+                fn(&Manifest, &Manifest, &Manifest, &str, u64) -> (Manifest, Vec<Action>, usize);
+            let selection = std::env::var("R73_MERGER").expect("set R73_MERGER=legacy|candidate");
+            let merge: Merger = match selection.as_str() {
+                "legacy" => legacy_merge_manifests,
+                "candidate" => merge_manifests,
+                _ => panic!("R73_MERGER must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R73_MANIFEST_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let case = std::env::var("R73_MANIFEST_CASE").unwrap_or_else(|_| "unchanged".into());
+            let mixed = match case.as_str() {
+                "unchanged" => false,
+                "mixed" => true,
+                _ => panic!("R73_MANIFEST_CASE must be unchanged or mixed"),
+            };
+            let path_for = |index| format!("files/item-{index:012}.txt");
+            let base = Manifest {
+                entries: (0..count)
+                    .map(|index| (path_for(index), sample('a', 10, "base")))
+                    .collect(),
+            };
+            let mut local = base.clone();
+            let mut remote = base.clone();
+            if mixed {
+                for index in 0..count {
+                    let path = path_for(index);
+                    match index % 64 {
+                        1 => {
+                            local.entries.insert(path, sample('b', 20, "local"));
+                        }
+                        2 => {
+                            remote.entries.insert(path, sample('c', 30, "remote"));
+                        }
+                        3 => {
+                            local.entries.remove(&path);
+                        }
+                        4 => {
+                            remote.entries.insert(path, tombstone(30, "remote"));
+                        }
+                        5 => {
+                            local.entries.insert(path.clone(), sample('b', 20, "local"));
+                            remote.entries.insert(path, sample('c', 30, "remote"));
+                        }
+                        6 => {
+                            local.entries.insert(path.clone(), sample('b', 20, "local"));
+                            remote.entries.insert(path, sample('b', 20, "local"));
+                        }
+                        7 => {
+                            remote.entries.insert(path, sample('a', 30, "remote"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn cpu_ticks() -> u64 {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            }
+            // Input setup is identical for both selections and outside measurement.
+            let before_cpu = cpu_ticks();
+            let start = std::time::Instant::now();
+            let (merged, actions, conflicts) = merge(&base, &local, &remote, "local", 40);
+            let elapsed = start.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap();
+
+            // Validate every entry and ordered action without running the other merger
+            // or allocating another whole output tree in this process.
+            assert_eq!(merged.entries.len(), count);
+            let local_deletion = tombstone(40, "local");
+            let mut expected_conflicts = 0;
+            let mut actual_actions = actions.iter();
+            for (index, (path, value)) in merged.entries.iter().enumerate() {
+                assert_eq!(path, &path_for(index));
+                let slot = if mixed { index % 64 } else { 0 };
+                let expected = match slot {
+                    1 | 6 => &local.entries[path],
+                    2 | 4 | 5 | 7 => &remote.entries[path],
+                    3 => &local_deletion,
+                    _ => &base.entries[path],
+                };
+                assert_eq!(value, expected, "{path}");
+                let action = match slot {
+                    1 => Some(Action::Upload(path.clone())),
+                    2 | 5 => Some(Action::Download(
+                        path.clone(),
+                        expected.content_hash.clone(),
+                    )),
+                    3 => Some(Action::DeleteRemote(path.clone())),
+                    4 => Some(Action::DeleteLocal(path.clone())),
+                    7 => Some(Action::VerifyLocal(path.clone())),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    assert_eq!(actual_actions.next(), Some(&action), "{path}");
+                }
+                expected_conflicts += usize::from(slot == 5);
+            }
+            assert!(actual_actions.next().is_none());
+            assert_eq!(conflicts, expected_conflicts);
+            println!(
+                "merger={selection} case={case} entries={count} actions={} conflicts={conflicts} merge_us={} cpu_ticks={cpu} {hwm}",
+                actions.len(),
+                elapsed.as_micros()
+            );
+        }
+
+        // Frozen pre-R73 logic: keep both the owned merge and its comparator independent.
+        fn legacy_merge_manifests(
+            base: &Manifest,
+            local_scan: &Manifest,
+            remote: &Manifest,
+            local_origin: &str,
+            now: u64,
+        ) -> (Manifest, Vec<Action>, usize) {
+            let paths = base
+                .entries
+                .keys()
+                .chain(local_scan.entries.keys())
+                .chain(remote.entries.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let mut merged = Manifest::default();
+            let mut actions = Vec::new();
+            let mut conflicts = 0;
+            for path in paths {
+                let baseline = base.entries.get(&path);
+                let mut local = local_scan.entries.get(&path).cloned();
+                if local.is_none() {
+                    local = baseline.map(|entry| {
+                        if entry.deleted {
+                            entry.clone()
+                        } else {
+                            ManifestEntry {
+                                content_hash: String::new(),
+                                size: 0,
+                                modified_ms: now.max(entry.modified_ms.saturating_add(1)),
+                                deleted: true,
+                                origin: local_origin.into(),
+                                chunks: 0,
+                                object_key: None,
+                            }
+                        }
+                    });
+                }
+                let remote_entry = remote.entries.get(&path).cloned();
+                let local_changed = local.as_ref() != baseline;
+                // A restored or incomplete Provider history must not undo an accepted revision.
+                // Keep the actual remote entry below so the winning revision is republished.
+                let remote_changed = remote_entry.is_some()
+                    && legacy_newest(remote_entry.clone(), baseline.cloned()).as_ref() != baseline;
+                let winner = match (local_changed, remote_changed) {
+                    (true, true) => {
+                        if local != remote_entry {
+                            conflicts += 1;
+                        }
+                        legacy_newest(local.clone(), remote_entry.clone())
+                    }
+                    (true, false) => local.clone(),
+                    (false, true) => remote_entry.clone(),
+                    (false, false) => local.clone().or_else(|| remote_entry.clone()),
+                };
+                let Some(winner) = winner else { continue };
+                if Some(&winner) != remote_entry.as_ref() {
+                    if winner.deleted {
+                        actions.push(Action::DeleteRemote(path.clone()));
+                    } else {
+                        actions.push(Action::Upload(path.clone()));
+                    }
+                }
+                if Some(&winner) != local.as_ref() {
+                    if winner.deleted {
+                        // A tombstone for an absent spelling must not resolve and
+                        // remove its live case alias on an insensitive filesystem.
+                        if local.as_ref().is_some_and(|entry| !entry.deleted) {
+                            actions.push(Action::DeleteLocal(path.clone()));
+                        }
+                    } else if local.as_ref().is_some_and(|entry| {
+                        !entry.deleted
+                            && entry.content_hash == winner.content_hash
+                            && entry.size == winner.size
+                    }) {
+                        // Metadata and chunk-layout changes do not need a replacement,
+                        // but recheck the bytes after network waits before saving state.
+                        actions.push(Action::VerifyLocal(path.clone()));
+                    } else {
+                        actions.push(Action::Download(path.clone(), winner.content_hash.clone()));
+                    }
+                }
+                merged.entries.insert(path, winner);
+            }
+            (merged, actions, conflicts)
+        }
+
+        fn legacy_newest(
+            left: Option<ManifestEntry>,
+            right: Option<ManifestEntry>,
+        ) -> Option<ManifestEntry> {
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    let left_key = (
+                        left.modified_ms,
+                        &left.origin,
+                        &left.content_hash,
+                        left.deleted,
+                        left.size,
+                        left.chunks,
+                        &left.object_key,
+                    );
+                    let right_key = (
+                        right.modified_ms,
+                        &right.origin,
+                        &right.content_hash,
+                        right.deleted,
+                        right.size,
+                        right.chunks,
+                        &right.object_key,
+                    );
+                    Some(if left_key >= right_key { left } else { right })
+                }
+                (left, right) => left.or(right),
+            }
+        }
+    }
 
     #[test]
     fn centeral_request_io_keeps_its_cause_separate_from_provider_denial() {

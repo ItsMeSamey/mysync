@@ -5,8 +5,11 @@ use super::{
 };
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::{Dir, Metadata};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, BufWriter, Read, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +97,8 @@ pub(crate) struct Progress {
 }
 
 fn hash(manifest: &Manifest) -> Result<String> {
-    Ok(digest(&serde_json::to_vec(manifest)?))
+    let (_, hash) = json_digest_to(std::io::sink(), manifest, u64::MAX)?;
+    Ok(hex::encode(hash))
 }
 fn validate_entry(path: &str, entry: &ManifestEntry) -> Result<()> {
     validate_manifest(&Manifest {
@@ -113,6 +117,7 @@ const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_LOG_BYTES: usize = 512 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"CSAPLOG2";
 const FRAME_HEADER: usize = 148;
+const STREAM_BUFFER: usize = 32 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -143,6 +148,231 @@ fn invalid(message: &str) -> Error {
 fn limit_error() -> Error {
     Error::Centeral("applied sync recovery metadata exceeds the 256 MiB frame or 512 MiB log limit; existing recovery file retained; reopen before continuing, as an earlier mutation may require recovery".into())
 }
+
+fn json_error(error: serde_json::Error) -> Error {
+    if error.is_io() {
+        Error::Io(error.into())
+    } else {
+        Error::State(error)
+    }
+}
+
+/// Measure and hash exactly serde's existing JSON encoding, with fixed scratch
+/// space. Buffer before hashing so tiny serializer writes do not each hash.
+fn json_digest_to(
+    writer: impl Write,
+    value: &impl Serialize,
+    limit: u64,
+) -> Result<(u64, [u8; 32])> {
+    struct HashWriter<W> {
+        inner: W,
+        hash: Sha256,
+        length: u64,
+        limit: u64,
+        exceeded: bool,
+    }
+    impl<W: Write> Write for HashWriter<W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() as u64 > self.limit - self.length {
+                self.exceeded = true;
+                return Err(std::io::Error::other(
+                    "serialized journal exceeds its measured limit",
+                ));
+            }
+            let written = self.inner.write(bytes)?;
+            self.hash.update(&bytes[..written]);
+            self.length += written as u64;
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let mut hashed = HashWriter {
+        inner: writer,
+        hash: Sha256::new(),
+        length: 0,
+        limit,
+        exceeded: false,
+    };
+    let mut buffered = BufWriter::with_capacity(STREAM_BUFFER, &mut hashed);
+    let result = serde_json::to_writer(&mut buffered, value)
+        .map_err(json_error)
+        .and_then(|()| buffered.flush().map_err(Error::from));
+    drop(buffered.into_parts());
+    if hashed.exceeded {
+        return Err(limit_error());
+    }
+    result?;
+    Ok((hashed.length, hashed.hash.finalize().into()))
+}
+
+fn reserve_bounded_buffer(buffer: &mut Vec<u8>, length: usize, limit: usize) {
+    debug_assert!(length <= limit);
+    if buffer.capacity() < length {
+        let capacity = length.max(buffer.capacity().saturating_mul(2)).min(limit);
+        buffer.reserve_exact(capacity - buffer.len());
+    }
+}
+
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+impl FrameBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "serialized journal exceeds its frame limit",
+            ));
+        }
+        let length = self.bytes.len() + bytes.len();
+        reserve_bounded_buffer(&mut self.bytes, length, self.limit);
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FramePlan {
+    header: [u8; FRAME_HEADER],
+    encoded: Vec<u8>,
+}
+impl FramePlan {
+    fn new(sequence: u64, value: &impl Serialize) -> Result<Self> {
+        let mut buffer = FrameBuffer::new(MAX_FRAME_BYTES);
+        let serialized = serde_json::to_writer(&mut buffer, value);
+        if buffer.exceeded {
+            return Err(limit_error());
+        }
+        serialized.map_err(json_error)?;
+        let encoded = buffer.bytes;
+        let mut header = [0; FRAME_HEADER];
+        header[..4].copy_from_slice(b"APF2");
+        header[4..12].copy_from_slice(&sequence.to_le_bytes());
+        header[12..20].copy_from_slice(&(encoded.len() as u64).to_le_bytes());
+        header[20..84].copy_from_slice(digest(&encoded).as_bytes());
+        let checksum = digest(&header[..84]);
+        header[84..].copy_from_slice(checksum.as_bytes());
+        Ok(Self { header, encoded })
+    }
+    fn bytes(&self) -> u64 {
+        FRAME_HEADER as u64 + self.encoded.len() as u64
+    }
+    fn write(&self, writer: &mut dyn Write) -> Result<()> {
+        writer.write_all(&self.header)?;
+        writer.write_all(&self.encoded)?;
+        Ok(())
+    }
+}
+
+fn write_checkpoint(writer: &mut dyn Write, plan: &FramePlan) -> Result<()> {
+    writer.write_all(MAGIC)?;
+    plan.write(writer)
+}
+
+fn read_frame<T: DeserializeOwned>(
+    reader: &mut impl Read,
+    remaining: &mut u64,
+    sequence: u64,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<T>> {
+    let mut header = [0; FRAME_HEADER];
+    let count = (*remaining).min(FRAME_HEADER as u64) as usize;
+    reader.read_exact(&mut header[..count])?;
+    *remaining -= count as u64;
+    if count < FRAME_HEADER {
+        let magic_len = count.min(4);
+        if header[..magic_len] != b"APF2"[..magic_len] {
+            return Err(invalid("frame magic"));
+        }
+        let sequence_len = count.saturating_sub(4).min(8);
+        if count > 4 && header[4..4 + sequence_len] != sequence.to_le_bytes()[..sequence_len] {
+            return Err(invalid("frame sequence"));
+        }
+        return Ok(None);
+    }
+    if &header[..4] != b"APF2"
+        || header[4..12] != sequence.to_le_bytes()
+        || &header[84..] != digest(&header[..84]).as_bytes()
+    {
+        return Err(invalid("frame header checksum or sequence"));
+    }
+    if !std::str::from_utf8(&header[20..84]).is_ok_and(|value| is_hex(value, 64)) {
+        return Err(invalid("frame payload digest encoding"));
+    }
+    let length = u64::from_le_bytes(header[12..20].try_into().expect("fixed header"));
+    if length > MAX_FRAME_BYTES as u64 {
+        return Err(limit_error());
+    }
+    if length > *remaining {
+        // Discard only the actual incomplete EOF tail, without allocating its
+        // declared size. The outer reader still checks the observed file length.
+        let consumed = std::io::copy(&mut reader.take(*remaining), &mut std::io::sink())?;
+        if consumed != *remaining {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        *remaining = 0;
+        return Ok(None);
+    }
+    reserve_bounded_buffer(scratch, length as usize, MAX_FRAME_BYTES);
+    scratch.resize(length as usize, 0);
+    reader.read_exact(scratch)?;
+    if &header[20..84] != digest(scratch).as_bytes() {
+        return Err(invalid("frame payload checksum"));
+    }
+    *remaining -= length;
+    Ok(Some(serde_json::from_slice(scratch).map_err(json_error)?))
+}
+
+fn decode_log_reader(mut reader: impl Read, length: u64) -> Result<Journal> {
+    if length > MAX_LOG_BYTES as u64 {
+        return Err(limit_error());
+    }
+    if length < MAGIC.len() as u64 {
+        return Err(invalid("missing framed checkpoint"));
+    }
+    let mut magic = [0; MAGIC.len()];
+    reader.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(invalid("missing framed checkpoint"));
+    }
+    let mut remaining = length - MAGIC.len() as u64;
+    let mut scratch = Vec::new();
+    let mut journal: Journal = read_frame(&mut reader, &mut remaining, 0, &mut scratch)?
+        .ok_or_else(|| invalid("incomplete atomic checkpoint"))?;
+    validate_journal(&journal)?;
+    let mut sequence = 1u64;
+    while remaining != 0 {
+        let Some(event) = read_frame(&mut reader, &mut remaining, sequence, &mut scratch)? else {
+            break;
+        };
+        validate_event(&journal, &event)?;
+        apply_event(&mut journal, event);
+        sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence overflow"))?;
+    }
+    // Replay storage is released before the caller encodes its checkpoint.
+    drop(scratch);
+    Ok(journal)
+}
+
+// Keep the pre-streaming codec as an independent byte/replay oracle in tests.
+#[cfg(test)]
 fn frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(limit_error());
@@ -157,6 +387,7 @@ fn frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
     bytes.extend_from_slice(payload);
     Ok(bytes)
 }
+#[cfg(test)]
 fn next_frame(bytes: &[u8], sequence: u64) -> Result<Option<(&[u8], usize)>> {
     if bytes.len() < FRAME_HEADER {
         // Only an actual EOF prefix of a frame is recoverable. Detect malformed
@@ -380,12 +611,14 @@ fn apply_event(journal: &mut Journal, event: Event) {
         }
     }
 }
+#[cfg(test)]
 fn checkpoint(journal: &Journal) -> Result<Vec<u8>> {
     let payload = serde_json::to_vec(journal)?;
     let mut bytes = MAGIC.to_vec();
     bytes.extend(frame(0, &payload)?);
     Ok(bytes)
 }
+#[cfg(test)]
 fn decode_log(bytes: &[u8]) -> Result<Journal> {
     if bytes.len() > MAX_LOG_BYTES {
         return Err(limit_error());
@@ -418,12 +651,15 @@ fn decode_log(bytes: &[u8]) -> Result<Journal> {
 /// synchronized root to remain accessible before its attachment can be removed.
 pub(crate) fn has_pending(state: &Dir, id: &str) -> Result<bool> {
     validate_id(id)?;
-    let Some((bytes, _)) =
-        storage::read_optional_bounded(state, &format!("applied-{id}.json"), MAX_LOG_BYTES)?
+    let Some((journal, _)) = storage::read_optional_bounded_with(
+        state,
+        &format!("applied-{id}.json"),
+        MAX_LOG_BYTES,
+        |reader, length| decode_log_reader(reader, length),
+    )?
     else {
         return Ok(false);
     };
-    let journal = decode_log(&bytes)?;
     if journal.set_id != id {
         return Err(invalid("pending mutation set identity"));
     }
@@ -439,12 +675,15 @@ pub(crate) fn validate_mode_change(
     base: &Manifest,
 ) -> Result<()> {
     validate_id(id)?;
-    let Some((bytes, _)) =
-        storage::read_optional_bounded(state, &format!("applied-{id}.json"), MAX_LOG_BYTES)?
+    let Some((journal, _)) = storage::read_optional_bounded_with(
+        state,
+        &format!("applied-{id}.json"),
+        MAX_LOG_BYTES,
+        |reader, length| decode_log_reader(reader, length),
+    )?
     else {
         return Ok(());
     };
-    let journal = decode_log(&bytes)?;
     let baseline_hash = hash(base)?;
     if journal.set_id != id
         || journal.root != Identity::of(root.dir_metadata()?)
@@ -464,7 +703,6 @@ pub(crate) fn validate_mode_change(
 /// Read committed listing metadata without opening or changing a synchronized root.
 /// This display-only prefix snapshot must never authorize filesystem mutations.
 pub(crate) fn preserved_for_listing(state: &Dir, id: &str) -> Result<Vec<String>> {
-    use std::io::Read;
     validate_id(id)?;
     let file = match storage::read_name(state, &format!("applied-{id}.json")) {
         Ok(file) => file,
@@ -480,12 +718,13 @@ pub(crate) fn preserved_for_listing(state: &Dir, id: &str) -> Result<Vec<String>
     // A concurrent append can extend this file. Decode only the observed prefix,
     // retaining the same incomplete-EOF rules as normal replay. Atomic replacement
     // or unlink leaves our opened regular-file snapshot available until this read ends.
-    let mut bytes = Vec::new();
-    file.take(length).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != length {
+    let mut reader = BufReader::with_capacity(STREAM_BUFFER, file.take(length));
+    let decoded = decode_log_reader(&mut reader, length);
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    if reader.get_ref().limit() != 0 {
         return Err(invalid("retained-copy listing changed during read"));
     }
-    let journal = decode_log(&bytes)?;
+    let journal = decoded?;
     if journal.set_id != id {
         return Err(invalid("retained-copy listing set identity"));
     }
@@ -503,20 +742,26 @@ impl Progress {
         let name = format!("applied-{id}.json");
         let root_identity = Identity::of(root.dir_metadata()?);
         let baseline_hash = hash(base)?;
-        let stored = storage::read_optional_bounded(state, &name, MAX_LOG_BYTES)?;
+        let stored =
+            storage::read_optional_bounded_with(state, &name, MAX_LOG_BYTES, |reader, length| {
+                decode_log_reader(reader, length)
+            })?;
         let mut record_may_exist = stored.is_some();
-        let mut journal = match &stored {
-            Some((bytes, _)) => decode_log(bytes)?,
-            None => Journal {
-                version: 2,
-                set_id: id.into(),
-                root: root_identity.clone(),
-                baseline_hash: baseline_hash.clone(),
-                applied: BTreeMap::new(),
-                observations: BTreeMap::new(),
-                pending: None,
-                finishing: None,
-            },
+        let (mut journal, stored_metadata) = match stored {
+            Some((journal, metadata)) => (journal, Some(metadata)),
+            None => (
+                Journal {
+                    version: 2,
+                    set_id: id.into(),
+                    root: root_identity.clone(),
+                    baseline_hash: baseline_hash.clone(),
+                    applied: BTreeMap::new(),
+                    observations: BTreeMap::new(),
+                    pending: None,
+                    finishing: None,
+                },
+                None,
+            ),
         };
         if journal.set_id != id || journal.root != root_identity {
             return Err(Error::Centeral(
@@ -556,7 +801,7 @@ impl Progress {
         let mut file_identity = None;
         let mut file_length = 0;
         if record_may_exist {
-            let (old_bytes, metadata) = stored.as_ref().expect("existing record");
+            let metadata = stored_metadata.as_ref().expect("existing record");
             // No retained file handle crosses replacement (including Windows).
             // This also resyncs a complete visible event whose old fsync failed.
             storage::append_sync(
@@ -564,13 +809,14 @@ impl Progress {
                 &name,
                 metadata.dev(),
                 metadata.ino(),
-                old_bytes.len() as u64,
+                metadata.len(),
                 &[],
             )?;
-            let bytes = checkpoint(&journal)?;
-            storage::atomic_write(state, &name, &bytes)?;
+            let plan = FramePlan::new(0, &journal)?;
+            let length = MAGIC.len() as u64 + plan.bytes();
+            storage::atomic_write_with(state, &name, |writer| write_checkpoint(writer, &plan))?;
             let metadata = storage::read_name(state, &name)?.metadata()?;
-            if metadata.len() != bytes.len() as u64 {
+            if metadata.len() != length {
                 return Err(invalid("checkpoint length changed"));
             }
             file_length = metadata.len();
@@ -598,25 +844,34 @@ impl Progress {
         Ok(())
     }
     fn completion_room(event: &Event) -> Result<u64> {
-        let size = |event: &Event| -> Result<u64> {
-            Ok((FRAME_HEADER + serde_json::to_vec(event)?.len()) as u64)
-        };
-        let finish = size(&Event::Finish("f".repeat(64)))?;
-        let commit = size(&Event::Commit)?.max(size(&Event::DiscardPending)?);
+        if matches!(event, Event::Finish(_)) {
+            return Ok(0);
+        }
+        // Only lengths are needed for these small, fixed completion templates.
+        // Measure once without frame hashing or per-append streaming buffers.
+        static LENGTHS: std::sync::LazyLock<(u64, u64, u64)> = std::sync::LazyLock::new(|| {
+            let size = |event: &Event| {
+                FRAME_HEADER as u64
+                    + serde_json::to_vec(event)
+                        .expect("fixed completion event serializes")
+                        .len() as u64
+            };
+            let finish = size(&Event::Finish("f".repeat(64)));
+            let commit = size(&Event::Commit).max(size(&Event::DiscardPending));
+            let backup = size(&Event::Backup(Backup {
+                name: format!(".centeralsync-preserved-{}", "f".repeat(32)),
+                directory: Identity {
+                    device: u64::MAX,
+                    inode: u64::MAX,
+                    directory: true,
+                },
+            }));
+            (finish, commit, backup)
+        });
+        let (finish, commit, backup) = *LENGTHS;
         let room = match event {
-            Event::Begin(_) => {
-                let backup = Event::Backup(Backup {
-                    name: format!(".centeralsync-preserved-{}", "f".repeat(32)),
-                    directory: Identity {
-                        device: u64::MAX,
-                        inode: u64::MAX,
-                        directory: true,
-                    },
-                });
-                size(&backup)? + commit + finish
-            }
+            Event::Begin(_) => backup + commit + finish,
             Event::Backup(_) => commit + finish,
-            Event::Finish(_) => 0,
             _ => finish,
         };
         Ok(room)
@@ -624,8 +879,7 @@ impl Progress {
     fn append(&mut self, event: Event) -> Result<()> {
         self.ensure_ready()?;
         validate_event(&self.journal, &event)?;
-        let payload = serde_json::to_vec(&event)?;
-        let framed = frame(self.next_sequence, &payload)?;
+        let framed = FramePlan::new(self.next_sequence, &event)?;
         let next_sequence = self
             .next_sequence
             .checked_add(1)
@@ -633,13 +887,13 @@ impl Progress {
         let initial = if self.record_may_exist {
             None
         } else {
-            Some(checkpoint(&self.journal)?)
+            Some(FramePlan::new(0, &self.journal)?)
         };
         let old_length = initial
             .as_ref()
-            .map_or(self.file_length, |bytes| bytes.len() as u64);
+            .map_or(self.file_length, |plan| MAGIC.len() as u64 + plan.bytes());
         let new_length = old_length
-            .checked_add(framed.len() as u64)
+            .checked_add(framed.bytes())
             .ok_or_else(limit_error)?;
         let required = new_length
             .checked_add(Self::completion_room(&event)?)
@@ -655,9 +909,11 @@ impl Progress {
         // Seal this object against another append until open replays/checkpoints.
         self.append_ready = false;
         self.record_may_exist = true;
-        if let Some(mut bytes) = initial {
-            bytes.extend_from_slice(&framed);
-            storage::atomic_write(&self.state, &self.name, &bytes)?;
+        if let Some(initial) = initial {
+            storage::atomic_write_with(&self.state, &self.name, |writer| {
+                write_checkpoint(writer, &initial)?;
+                framed.write(writer)
+            })?;
             let metadata = storage::read_name(&self.state, &self.name)?.metadata()?;
             if metadata.len() != new_length {
                 return Err(invalid("initial journal length changed"));
@@ -668,15 +924,17 @@ impl Progress {
                 .file_identity
                 .as_ref()
                 .ok_or_else(|| invalid("missing append identity"))?;
-            storage::append_sync(
+            storage::append_sync_with(
                 &self.state,
                 &self.name,
                 identity.device,
                 identity.inode,
                 self.file_length,
-                &framed,
+                framed.bytes(),
+                |writer| framed.write(writer),
             )?;
         }
+        drop(framed);
         apply_event(&mut self.journal, event);
         self.file_length = new_length;
         self.next_sequence = next_sequence;
@@ -962,6 +1220,69 @@ mod tests {
     use std::io::Write;
 
     const SET: &str = "0123456789abcdef0123456789abcdef";
+
+    // Stable baseline APIs keep this small-event workload identical before/after streaming.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "local Begin/Commit CPU workload; run one fresh process"]
+    fn small_mutation_journal_workload() {
+        let cpu_ticks = || {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let fields = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        };
+        let fixture = Fixture::new();
+        let base = Manifest::default();
+        let mut progress = fixture.open(&base);
+        let writes = storage::durability_writes::Recorder::start();
+        let started_cpu = cpu_ticks();
+        let started = std::time::Instant::now();
+        for index in 0..2048 {
+            let value = tombstone(20 + index);
+            progress
+                .begin(
+                    &fixture.root,
+                    "removed.txt",
+                    "removed.txt",
+                    None,
+                    &value,
+                    None,
+                )
+                .unwrap();
+            progress.commit().unwrap();
+        }
+        let elapsed = started.elapsed();
+        let cpu = cpu_ticks() - started_cpu;
+        let written = writes.bytes();
+        drop(writes);
+        let log_bytes = progress.file_length;
+        assert_eq!(written, log_bytes);
+        assert_eq!(progress.journal.applied.len(), 1);
+        assert_eq!(
+            progress.journal.applied["removed.txt"].applied,
+            tombstone(20 + 2047)
+        );
+        assert!(progress.journal.pending.is_none());
+        assert!(identity_at(&fixture.root, "removed.txt").unwrap().is_none());
+        drop(progress);
+        let reopened = fixture.open(&base);
+        assert_eq!(reopened.journal.applied.len(), 1);
+        assert_eq!(
+            reopened.journal.applied["removed.txt"].applied,
+            tombstone(20 + 2047)
+        );
+        assert!(reopened.journal.pending.is_none());
+        assert!(reopened.file_length < log_bytes);
+        println!(
+            "pairs=2048 retained_paths=1 log_bytes={log_bytes} append_written_bytes={written} append_elapsed_ms={} append_cpu_ticks={cpu}",
+            elapsed.as_millis()
+        );
+    }
 
     struct Fixture {
         root: Dir,
@@ -1746,5 +2067,604 @@ mod tests {
         let reopened = fixture.open(&baseline);
         assert!(reopened.append_ready);
         assert_eq!(fixture.root.read("a.txt").unwrap(), b"new");
+    }
+
+    #[test]
+    fn bounded_frame_buffer_limits_length_and_capacity_before_growth() {
+        for limit in [0, 1, 7, 63, 255, 1025] {
+            let mut buffer = FrameBuffer::new(limit);
+            for length in 1..=limit {
+                buffer.write_all(b"x").unwrap();
+                assert_eq!(buffer.bytes.len(), length);
+                assert!(buffer.bytes.capacity() <= limit);
+            }
+            let capacity = buffer.bytes.capacity();
+            assert!(buffer.write_all(b"overflow").is_err());
+            assert!(buffer.exceeded);
+            assert_eq!(buffer.bytes.len(), limit);
+            assert_eq!(buffer.bytes.capacity(), capacity);
+            assert!(buffer.bytes.iter().all(|byte| *byte == b'x'));
+        }
+        let value = "quoted \"name\"\\line\n café";
+        let legacy = serde_json::to_vec(&value).unwrap();
+        let mut exact = FrameBuffer::new(legacy.len());
+        serde_json::to_writer(&mut exact, &value).unwrap();
+        assert_eq!(exact.bytes, legacy);
+        assert!(exact.bytes.capacity() <= legacy.len());
+        let mut short = FrameBuffer::new(legacy.len() - 1);
+        assert!(serde_json::to_writer(&mut short, &value).is_err());
+        assert!(short.exceeded);
+        assert!(short.bytes.len() < legacy.len());
+        assert!(short.bytes.capacity() < legacy.len());
+    }
+
+    #[test]
+    fn declared_frame_limits_and_incomplete_tail_do_not_allocate_payload() {
+        for length in [MAX_FRAME_BYTES as u64, MAX_FRAME_BYTES as u64 + 1] {
+            let mut bytes = frame(1, b"{").unwrap();
+            bytes[12..20].copy_from_slice(&length.to_le_bytes());
+            let checksum = digest(&bytes[..84]);
+            bytes[84..FRAME_HEADER].copy_from_slice(checksum.as_bytes());
+            let mut reader = bytes.as_slice();
+            let mut remaining = bytes.len() as u64;
+            let mut scratch = Vec::new();
+            let result = read_frame::<Event>(&mut reader, &mut remaining, 1, &mut scratch);
+            if length == MAX_FRAME_BYTES as u64 {
+                assert!(result.unwrap().is_none());
+                assert_eq!(remaining, 0);
+                assert!(reader.is_empty());
+            } else {
+                assert_eq!(result.err().unwrap().to_string(), limit_error().to_string());
+            }
+            assert_eq!(scratch.len(), 0);
+            assert_eq!(scratch.capacity(), 0);
+        }
+        let oversized_log = decode_log_reader(&[][..], MAX_LOG_BYTES as u64 + 1);
+        assert_eq!(
+            oversized_log.err().unwrap().to_string(),
+            limit_error().to_string()
+        );
+    }
+
+    #[test]
+    fn frame_payloads_across_eight_mib_serialize_once_and_match_legacy_bytes() {
+        struct Counted<'a> {
+            value: &'a str,
+            calls: &'a std::cell::Cell<usize>,
+        }
+        impl Serialize for Counted<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                self.calls.set(self.calls.get() + 1);
+                self.value.serialize(serializer)
+            }
+        }
+        let boundary = 8 * 1024 * 1024;
+        for length in [boundary - 1, boundary, boundary + 1] {
+            let text = "x".repeat(length - 2); // JSON quotes supply the other two bytes.
+            let calls = std::cell::Cell::new(0);
+            let counted = Counted {
+                value: &text,
+                calls: &calls,
+            };
+            let plan = FramePlan::new(17, &counted).unwrap();
+            assert_eq!(calls.get(), 1);
+            assert_eq!(plan.encoded.len(), length);
+            assert!(plan.encoded.capacity() <= MAX_FRAME_BYTES);
+            let mut actual = Vec::new();
+            plan.write(&mut actual).unwrap();
+            assert_eq!(calls.get(), 1);
+            let legacy = frame(17, &serde_json::to_vec(&text).unwrap()).unwrap();
+            assert_eq!(actual, legacy);
+        }
+    }
+
+    #[test]
+    fn one_frame_replay_across_eight_mib_preserves_state_and_errors() {
+        let fixture = Fixture::new();
+        let progress = fixture.open(&Manifest::default());
+        let prefix = checkpoint(&progress.journal).unwrap();
+        let initial = serde_json::to_value(&progress.journal).unwrap();
+        let event = Event::Observe(BTreeMap::from([(
+            "note.txt".into(),
+            Observation {
+                before: None,
+                entry: entry(b"note", 20),
+            },
+        )]));
+        let payload = serde_json::to_vec(&event).unwrap();
+        let replay = |bytes: &[u8]| {
+            let legacy = decode_log(bytes)
+                .map(|journal| serde_json::to_value(journal).unwrap())
+                .map_err(|error| error.to_string());
+            let current = decode_log_reader(bytes, bytes.len() as u64)
+                .map(|journal| serde_json::to_value(journal).unwrap())
+                .map_err(|error| error.to_string());
+            assert_eq!(current, legacy);
+            current
+        };
+        let mut scratch = Vec::new();
+        let boundary = 8 * 1024 * 1024;
+        for length in [boundary - 1, boundary, boundary + 1] {
+            // Legal JSON whitespace controls encoded size without changing the
+            // event or adding oversized entries to the retained state.
+            let mut padded = payload.clone();
+            padded.resize(length, b' ');
+            let tail = frame(1, &padded).unwrap();
+            drop(padded);
+            let mut bytes = prefix.clone();
+            bytes.extend_from_slice(&tail);
+            let restored = replay(&bytes).unwrap();
+            assert_eq!(
+                restored["observations"]["note.txt"]["entry"],
+                serde_json::to_value(entry(b"note", 20)).unwrap()
+            );
+
+            scratch.clear();
+            let mut reader = tail.as_slice();
+            let mut remaining = tail.len() as u64;
+            let decoded: Event = read_frame(&mut reader, &mut remaining, 1, &mut scratch)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap(),
+                serde_json::to_value(&event).unwrap()
+            );
+            assert_eq!(remaining, 0);
+            assert!(reader.is_empty());
+            assert!(scratch.capacity() <= MAX_FRAME_BYTES);
+            assert_eq!(scratch.len(), length);
+            if length == boundary {
+                let allocation = scratch.as_ptr();
+                let mut reader = tail.as_slice();
+                let mut remaining = tail.len() as u64;
+                read_frame::<Event>(&mut reader, &mut remaining, 1, &mut scratch)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(scratch.as_ptr(), allocation, "reuse the same frame scratch");
+            }
+
+            for cut in [
+                FRAME_HEADER - 1,
+                FRAME_HEADER,
+                FRAME_HEADER + 17,
+                tail.len() - 1,
+            ] {
+                assert_eq!(replay(&bytes[..prefix.len() + cut]).unwrap(), initial);
+            }
+            let short_read = decode_log_reader(&bytes[..bytes.len() - 1], bytes.len() as u64);
+            assert!(matches!(short_read, Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof));
+
+            let mut corrupt = bytes.clone();
+            corrupt[prefix.len() + FRAME_HEADER] = b'!';
+            assert!(
+                replay(&corrupt)
+                    .unwrap_err()
+                    .contains("frame payload checksum")
+            );
+            // Rechecksum the malformed JSON: now decoding, rather than its
+            // checksum, must fail after consuming the complete frame.
+            let malformed = frame(1, &corrupt[prefix.len() + FRAME_HEADER..]).unwrap();
+            corrupt.truncate(prefix.len());
+            corrupt.extend_from_slice(&malformed);
+            let failure = replay(&corrupt).unwrap_err();
+            assert!(!failure.contains("frame payload checksum"));
+        }
+    }
+
+    #[test]
+    fn completion_reservations_and_all_event_frames_match_legacy_bytes() {
+        let max_backup = Event::Backup(Backup {
+            name: format!(".centeralsync-preserved-{}", "f".repeat(32)),
+            directory: Identity {
+                device: u64::MAX,
+                inode: u64::MAX,
+                directory: true,
+            },
+        });
+        let finish = Event::Finish("f".repeat(64));
+        let legacy_size =
+            |event: &Event| frame(0, &serde_json::to_vec(event).unwrap()).unwrap().len() as u64;
+        let finish_bytes = legacy_size(&finish);
+        let commit_bytes = legacy_size(&Event::Commit).max(legacy_size(&Event::DiscardPending));
+        let backup_bytes = legacy_size(&max_backup);
+        let begin = Event::Begin(Box::new(Pending {
+            path: "removed.txt".into(),
+            physical: "removed.txt".into(),
+            effect: Effect {
+                before: None,
+                applied: tombstone(20),
+                preserved: Vec::new(),
+            },
+            original: None,
+            publication: None,
+            backup: None,
+        }));
+        for (event, reserved) in [
+            (begin, backup_bytes + commit_bytes + finish_bytes),
+            (max_backup, commit_bytes + finish_bytes),
+            (Event::Commit, finish_bytes),
+            (Event::DiscardPending, finish_bytes),
+            (Event::Observe(BTreeMap::new()), finish_bytes),
+            (finish, 0),
+            (
+                Event::Rebase {
+                    old: "Docs".into(),
+                    temporary: format!(".centeralsync-recase-{}", "f".repeat(32)),
+                    new: "docs".into(),
+                },
+                finish_bytes,
+            ),
+        ] {
+            assert_eq!(Progress::completion_room(&event).unwrap(), reserved);
+            let legacy = frame(u64::MAX, &serde_json::to_vec(&event).unwrap()).unwrap();
+            let plan = FramePlan::new(u64::MAX, &event).unwrap();
+            let mut actual = Vec::new();
+            plan.write(&mut actual).unwrap();
+            assert_eq!(plan.bytes(), legacy.len() as u64);
+            assert_eq!(actual, legacy);
+        }
+    }
+
+    #[test]
+    fn failed_multibuffer_append_seals_progress_and_reopens_committed_prefix() {
+        assert_failed_append_recovers(512, STREAM_BUFFER * 2 + 71, false);
+    }
+
+    #[test]
+    fn failed_buffered_append_does_not_retry_flush_and_reopens_committed_prefix() {
+        assert_failed_append_recovers(2, FRAME_HEADER + 71, true);
+    }
+
+    fn assert_failed_append_recovers(entries: usize, cut: usize, buffered: bool) {
+        let fixture = Fixture::new();
+        let base = Manifest::default();
+        let mut progress = fixture.open(&base);
+        let value = entry(b"committed", 20);
+        let mut stage = storage::Temporary::new(&fixture.root).unwrap();
+        stage
+            .file
+            .as_mut()
+            .unwrap()
+            .write_all(b"committed")
+            .unwrap();
+        progress
+            .begin(
+                &fixture.root,
+                "prior.txt",
+                "prior.txt",
+                None,
+                &value,
+                Some(stage.file.as_ref().unwrap().metadata().unwrap()),
+            )
+            .unwrap();
+        stage.publish("prior.txt").unwrap();
+        progress.commit().unwrap();
+        let prefix = journal_bytes(&fixture);
+        let prior = serde_json::to_value(&progress.journal).unwrap();
+        let sequence = progress.next_sequence;
+        let event = Event::Observe(
+            (0..entries)
+                .map(|index| {
+                    (
+                        format!("documents/item-{index:04}.txt"),
+                        Observation {
+                            before: None,
+                            entry: value.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let suffix = frame(sequence, &serde_json::to_vec(&event).unwrap()).unwrap();
+        if buffered {
+            // Both writes fit the outer BufWriter. Failure then occurs during
+            // its final flush with unconsumed bytes still pending in the buffer.
+            assert!(suffix.len() < STREAM_BUFFER);
+            assert!(cut > FRAME_HEADER && cut < suffix.len());
+        } else {
+            assert!(suffix.len() > cut + STREAM_BUFFER);
+        }
+        let fault =
+            storage::append_write_fault::Failure::start(&fixture.state, &progress.name, cut)
+                .unwrap();
+        let writes = storage::durability_writes::Recorder::start();
+        let failure = progress.append(event).unwrap_err();
+        assert!(matches!(&failure, Error::Io(_)));
+        assert!(
+            failure
+                .to_string()
+                .contains(storage::append_write_fault::MESSAGE)
+        );
+        assert_eq!(writes.bytes(), cut as u64);
+        drop(writes);
+        let (successful_writes, failures) = fault.counts();
+        if buffered {
+            assert!(
+                successful_writes >= 1,
+                "part of the pending buffer reached the file"
+            );
+        } else {
+            assert!(
+                successful_writes >= 2,
+                "both header and partial payload reached the file"
+            );
+        }
+        assert_eq!(failures, 1, "buffer cleanup must not retry a failed write");
+        let partial = journal_bytes(&fixture);
+        assert_eq!(partial.len(), prefix.len() + cut);
+        assert_eq!(&partial[..prefix.len()], prefix.as_slice());
+        assert_eq!(&partial[prefix.len()..], &suffix[..cut]);
+        assert!(!progress.append_ready);
+        assert_eq!(progress.file_length, prefix.len() as u64);
+        assert_eq!(progress.next_sequence, sequence);
+        assert_eq!(serde_json::to_value(&progress.journal).unwrap(), prior);
+        assert!(
+            progress
+                .finish(&base)
+                .unwrap_err()
+                .to_string()
+                .contains("reopen")
+        );
+        assert_eq!(journal_bytes(&fixture), partial);
+        assert_eq!(fault.counts(), (successful_writes, 1));
+        drop(fault);
+        drop(progress);
+        let mut reopened = fixture.open(&base);
+        assert!(reopened.append_ready);
+        assert_eq!(serde_json::to_value(&reopened.journal).unwrap(), prior);
+        assert_eq!(
+            journal_bytes(&fixture),
+            checkpoint(&decode_log(&prefix).unwrap()).unwrap()
+        );
+        assert_eq!(fixture.root.read("prior.txt").unwrap(), b"committed");
+        reopened.append(Event::Observe(BTreeMap::new())).unwrap();
+        assert!(reopened.append_ready);
+    }
+
+    #[test]
+    fn streamed_journal_bytes_match_legacy_frames_and_reopen_checkpoint() {
+        let fixture = Fixture::new();
+        let base = manifest(entry(b"baseline", 10));
+        let mut progress = fixture.open(&base);
+        let mut expected = checkpoint(&progress.journal).unwrap();
+        let observed = BTreeMap::from([
+            (
+                "a.txt".into(),
+                Observation {
+                    before: base.entries.get("a.txt").cloned(),
+                    entry: entry(b"changed", 20),
+                },
+            ),
+            (
+                "café/notes.txt".into(),
+                Observation {
+                    before: None,
+                    entry: tombstone(30),
+                },
+            ),
+        ]);
+        let events = [
+            Event::Observe(observed),
+            Event::Finish(hash(&manifest(entry(b"later", 40))).unwrap()),
+        ];
+        let writes = storage::durability_writes::Recorder::start();
+        for event in events {
+            expected.extend(
+                frame(progress.next_sequence, &serde_json::to_vec(&event).unwrap()).unwrap(),
+            );
+            progress.append(event).unwrap();
+            assert_eq!(journal_bytes(&fixture), expected);
+        }
+        assert_eq!(writes.bytes(), expected.len() as u64);
+        drop(writes);
+        assert_eq!(
+            hash(&base).unwrap(),
+            digest(&serde_json::to_vec(&base).unwrap())
+        );
+        let decoded = decode_log(&expected).unwrap();
+        let expected_checkpoint = checkpoint(&decoded).unwrap();
+        drop(progress);
+        let reopened = fixture.open(&base);
+        assert_eq!(journal_bytes(&fixture), expected_checkpoint);
+        assert_eq!(
+            serde_json::to_value(&reopened.journal).unwrap(),
+            serde_json::to_value(decoded).unwrap()
+        );
+        assert_eq!(reopened.next_sequence, 1);
+        assert_eq!(reopened.file_length, expected_checkpoint.len() as u64);
+    }
+
+    #[test]
+    fn streamed_replay_matches_legacy_at_every_tail_boundary_and_corruption() {
+        struct ShortReads<'a> {
+            bytes: &'a [u8],
+            chunk: usize,
+            largest_request: usize,
+        }
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                self.largest_request = self.largest_request.max(output.len());
+                let count = output.len().min(self.chunk).min(self.bytes.len());
+                output[..count].copy_from_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                Ok(count)
+            }
+        }
+        let fixture = Fixture::new();
+        let base = Manifest::default();
+        let progress = fixture.open(&base);
+        let prefix = checkpoint(&progress.journal).unwrap();
+        let event = Event::Observe(BTreeMap::from([(
+            "note.txt".into(),
+            Observation {
+                before: None,
+                entry: entry(b"note", 20),
+            },
+        )]));
+        let tail = frame(1, &serde_json::to_vec(&event).unwrap()).unwrap();
+        let mut cases = Vec::new();
+        for length in 0..=tail.len() {
+            let mut bytes = prefix.clone();
+            bytes.extend_from_slice(&tail[..length]);
+            cases.push(bytes);
+        }
+        for offset in [0, 4, 12, 20, 84, FRAME_HEADER, tail.len() - 1] {
+            let mut bad = tail.clone();
+            bad[offset] ^= 1;
+            let mut bytes = prefix.clone();
+            bytes.extend(bad);
+            cases.push(bytes);
+        }
+        // Complete, checksummed JSON EOF is corruption, not a torn file tail.
+        let mut bytes = prefix.clone();
+        bytes.extend(frame(1, b"{").unwrap());
+        cases.push(bytes);
+        let mut oversized = tail[..FRAME_HEADER].to_vec();
+        oversized[12..20].copy_from_slice(&(MAX_FRAME_BYTES as u64 + 1).to_le_bytes());
+        let checksum = digest(&oversized[..84]);
+        oversized[84..].copy_from_slice(checksum.as_bytes());
+        let mut bytes = prefix.clone();
+        bytes.extend(oversized);
+        cases.push(bytes);
+        for bytes in cases {
+            let expected = decode_log(&bytes).map(|journal| serde_json::to_value(journal).unwrap());
+            for chunk in [1, 7, STREAM_BUFFER] {
+                let mut reader = ShortReads {
+                    bytes: &bytes,
+                    chunk,
+                    largest_request: 0,
+                };
+                let actual = decode_log_reader(&mut reader, bytes.len() as u64)
+                    .map(|journal| serde_json::to_value(journal).unwrap());
+                match (&expected, actual) {
+                    (Ok(expected), Ok(actual)) => assert_eq!(*expected, actual),
+                    (Err(expected), Err(actual)) => {
+                        assert_eq!(expected.to_string(), actual.to_string())
+                    }
+                    (_, actual) => panic!(
+                        "legacy/streamed replay differs at {} bytes: {actual:?}",
+                        bytes.len()
+                    ),
+                }
+                assert!(reader.largest_request <= MAX_FRAME_BYTES);
+            }
+        }
+        for length in 0..prefix.len() {
+            assert!(decode_log_reader(&prefix[..length], length as u64).is_err());
+        }
+    }
+
+    #[test]
+    fn streamed_json_limit_and_failed_write_preserve_existing_file() {
+        let escaped = "quoted \"name\"\\line\n café";
+        let (length, hash) = json_digest_to(std::io::sink(), &escaped, u64::MAX).unwrap();
+        let legacy = serde_json::to_vec(&escaped).unwrap();
+        assert_eq!(length, legacy.len() as u64);
+        assert_eq!(hex::encode(hash), digest(&legacy));
+        let value = "x".repeat(STREAM_BUFFER * 2);
+        assert!(json_digest_to(std::io::sink(), &value, 63).is_err());
+        let fixture = Fixture::new();
+        storage::atomic_write(&fixture.state, "existing", b"previous").unwrap();
+        let result = storage::atomic_write_with(&fixture.state, "existing", |writer| {
+            writer.write_all(value.as_bytes())?;
+            Err(Error::Centeral(
+                "injected serialization/write failure".into(),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(fixture.state.read("existing").unwrap(), b"previous");
+        assert_eq!(fixture.state.entries().unwrap().count(), 1);
+    }
+
+    // This workload deliberately uses only APIs present before streaming, so the
+    // exact same test body can be applied to the baseline for process RSS/CPU comparison.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "local memory/CPU workload; run one process with R72_HISTORY_FRAMES=1, 4 or 8"]
+    fn recovery_history_memory_workload() {
+        let frames: usize = std::env::var("R72_HISTORY_FRAMES")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        assert!([1, 4, 8].contains(&frames));
+        let entries: usize = std::env::var("R72_HISTORY_ENTRIES")
+            .unwrap_or_else(|_| "16000".into())
+            .parse()
+            .unwrap();
+        assert!([16_000, 32_000, 64_000].contains(&entries));
+        let cpu_ticks = || {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let fields = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        };
+        let started = std::time::Instant::now();
+        let started_cpu = cpu_ticks();
+        let fixture = Fixture::new();
+        let base = Manifest::default();
+        let value = entry(b"same representative local contents", 20);
+        let raw = Manifest {
+            entries: (0..entries)
+                .map(|index| (format!("documents/item-{index:05}.txt"), value.clone()))
+                .collect(),
+        };
+        let mut local = raw.clone();
+        let mut progress = fixture.open(&base);
+        for _ in 0..frames {
+            progress.observe(&mut local, &raw, &base, "a", 20).unwrap();
+        }
+        let name = format!("applied-{SET}.json");
+        let log_bytes = storage::read_name(&fixture.state, &name)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
+        drop(progress);
+        drop(local);
+        drop(raw);
+        let reopen_writes = storage::durability_writes::Recorder::start();
+        let reopen_started_cpu = cpu_ticks();
+        let reopen_started = std::time::Instant::now();
+        let reopened = fixture.open(&base);
+        let reopen_elapsed = reopen_started.elapsed();
+        let reopen_cpu = cpu_ticks() - reopen_started_cpu;
+        let reopen_written_bytes = reopen_writes.bytes();
+        drop(reopen_writes);
+        assert_eq!(reopened.journal.observations.len(), entries);
+        assert!(reopened.journal.applied.is_empty());
+        assert!(reopened.journal.pending.is_none());
+        assert!(reopened.journal.finishing.is_none());
+        for (index, (path, observed)) in reopened.journal.observations.iter().enumerate() {
+            assert_eq!(*path, format!("documents/item-{index:05}.txt"));
+            assert!(observed.before.is_none());
+            assert_eq!(observed.entry, value);
+        }
+        let checkpoint_bytes = storage::read_name(&fixture.state, &name)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
+        assert!(checkpoint_bytes < log_bytes);
+        drop(reopened);
+        let elapsed = started.elapsed();
+        let cpu = cpu_ticks() - started_cpu;
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let high_water = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap();
+        println!(
+            "entries={entries} frames={frames} log_bytes={log_bytes} checkpoint_bytes={checkpoint_bytes} elapsed_ms={} cpu_ticks={cpu} reopen_elapsed_ms={} reopen_cpu_ticks={reopen_cpu} reopen_written_bytes={reopen_written_bytes} {high_water}",
+            elapsed.as_millis(),
+            reopen_elapsed.as_millis()
+        );
     }
 }

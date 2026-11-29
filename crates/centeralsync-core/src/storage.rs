@@ -2,7 +2,7 @@
 use super::{Error, Result, validate_path};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn directory(path: &Path, create: bool) -> Result<Dir> {
@@ -153,6 +153,21 @@ pub(crate) fn read_optional_bounded(
     name: &str,
     limit: usize,
 ) -> Result<Option<(Vec<u8>, cap_std::fs::Metadata)>> {
+    read_optional_bounded_with(dir, name, limit, |reader, _| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+/// Decode without retaining the serialized file. Check the complete bounded
+/// read even after a decoding error, just as the byte-buffer API does.
+pub(crate) fn read_optional_bounded_with<T>(
+    dir: &Dir,
+    name: &str,
+    limit: usize,
+    decode: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
+) -> Result<Option<(T, cap_std::fs::Metadata)>> {
     let file = match read_name(dir, name) {
         Ok(file) => file,
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -164,14 +179,17 @@ pub(crate) fn read_optional_bounded(
             "stored sync record exceeds its bounded read limit; file retained".into(),
         ));
     }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit || bytes.len() as u64 != metadata.len() {
+    let bound = limit as u64 + 1;
+    let mut reader = BufReader::with_capacity(32 * 1024, file.take(bound));
+    let decoded = decode(&mut reader, metadata.len());
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    let length = bound - reader.get_ref().limit();
+    if length > limit as u64 || length != metadata.len() {
         return Err(Error::Centeral(
             "stored sync record length changed during read; file retained".into(),
         ));
     }
-    Ok(Some((bytes, metadata)))
+    Ok(Some((decoded?, metadata)))
 }
 /// The caller holds the existing sync lock. Never create a missing append target,
 /// and never retain this handle across atomic checkpoint replacement or removal.
@@ -182,6 +200,29 @@ pub(crate) fn append_sync(
     inode: u64,
     length: u64,
     bytes: &[u8],
+) -> Result<()> {
+    append_sync_with(
+        dir,
+        name,
+        device,
+        inode,
+        length,
+        bytes.len() as u64,
+        |writer| {
+            writer.write_all(bytes)?;
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn append_sync_with(
+    dir: &Dir,
+    name: &str,
+    device: u64,
+    inode: u64,
+    length: u64,
+    added: u64,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let mut options = OpenOptions::new();
     options.append(true).follow(FollowSymlinks::No);
@@ -197,13 +238,11 @@ pub(crate) fn append_sync(
             "applied sync journal identity or length changed; reopen required".into(),
         ));
     }
-    #[cfg(test)]
-    durability_writes::record(bytes.len());
-    file.write_all(bytes)?;
+    write_buffered(&mut file, write)?;
     file.flush()?;
     file.sync_all()?;
     let final_length = length
-        .checked_add(bytes.len() as u64)
+        .checked_add(added)
         .ok_or_else(|| Error::Centeral("journal length overflow".into()))?;
     if !matches(&file.metadata()?, final_length)
         || !matches(&dir.symlink_metadata(name)?, final_length)
@@ -487,15 +526,47 @@ impl Drop for Temporary {
 }
 
 pub(crate) fn atomic_write(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
-    #[cfg(test)]
-    durability_writes::record(bytes.len());
+    atomic_write_with(dir, name, |writer| {
+        writer.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn atomic_write_with(
+    dir: &Dir,
+    name: &str,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
     let mut temporary = Temporary::new(dir)?;
-    temporary
-        .file
-        .as_mut()
-        .expect("temporary file is open")
-        .write_all(bytes)?;
+    write_buffered(
+        temporary.file.as_mut().expect("temporary file is open"),
+        write,
+    )?;
     temporary.persist(name)
+}
+
+fn write_buffered(file: &mut File, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    struct Recorded<'a>(&'a mut File);
+    impl Write for Recorded<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            #[cfg(not(test))]
+            let written = self.0.write(bytes)?;
+            #[cfg(test)]
+            let written = append_write_fault::write(self.0, bytes)?;
+            #[cfg(test)]
+            durability_writes::record(written);
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let mut writer = BufWriter::with_capacity(32 * 1024, Recorded(file));
+    let result = write(&mut writer).and_then(|()| writer.flush().map_err(Error::from));
+    // Do not retry buffered writes from Drop after an error. The caller retains
+    // the original atomic target or seals a possibly partial append.
+    drop(writer.into_parts());
+    result
 }
 
 pub(crate) fn lock(dir: &Dir) -> Result<std::fs::File> {
@@ -542,6 +613,72 @@ pub(crate) mod durability_writes {
                 value.set(Some(total + length as u64));
             }
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod append_write_fault {
+    use super::*;
+    use std::cell::RefCell;
+
+    pub(crate) const MESSAGE: &str = "injected journal append write failure";
+    struct State {
+        identity: (u64, u64),
+        remaining: usize,
+        writes: usize,
+        failures: usize,
+    }
+    thread_local! {
+        static FAILURE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+    pub(crate) struct Failure;
+    impl Failure {
+        pub(crate) fn start(dir: &Dir, name: &str, after_bytes: usize) -> Result<Self> {
+            let metadata = read_name(dir, name)?.metadata()?;
+            FAILURE.with(|value| {
+                let mut value = value.borrow_mut();
+                assert!(value.is_none());
+                *value = Some(State {
+                    identity: (metadata.dev(), metadata.ino()),
+                    remaining: after_bytes,
+                    writes: 0,
+                    failures: 0,
+                });
+            });
+            Ok(Self)
+        }
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            FAILURE.with(|value| {
+                let value = value.borrow();
+                let active = value.as_ref().expect("active write failure");
+                (active.writes, active.failures)
+            })
+        }
+    }
+    impl Drop for Failure {
+        fn drop(&mut self) {
+            FAILURE.with(|value| *value.borrow_mut() = None);
+        }
+    }
+    pub(super) fn write(file: &mut File, bytes: &[u8]) -> std::io::Result<usize> {
+        FAILURE.with(|value| {
+            let mut value = value.borrow_mut();
+            let Some(active) = value.as_mut() else {
+                return file.write(bytes);
+            };
+            let metadata = file.metadata()?;
+            if active.identity != (metadata.dev(), metadata.ino()) || bytes.is_empty() {
+                return file.write(bytes);
+            }
+            if active.remaining == 0 {
+                active.failures += 1;
+                return Err(std::io::Error::other(MESSAGE));
+            }
+            let written = file.write(&bytes[..bytes.len().min(active.remaining)])?;
+            active.remaining -= written;
+            active.writes += usize::from(written != 0);
+            Ok(written)
+        })
     }
 }
 

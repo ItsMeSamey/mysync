@@ -16,10 +16,14 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.WindowCompat
+import com.smallthingz.centeral.MainPageRows
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
@@ -27,6 +31,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,9 +39,17 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowViewGroup
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import smallthingz.ui.components.NativeStatusBarProtection
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.controls.textSurfaceForeground
@@ -45,6 +58,247 @@ import smallthingz.ui.controls.textSurfaceRange
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE, application = Application::class)
 class CenteralNativeUiTest {
+    // Count calls on the selected column while keeping Android's actual child movement.
+    @Implements(ViewGroup::class)
+    open class PageRowMoveShadow : ShadowViewGroup() {
+        var observing = false
+        val movedChildren = mutableListOf<View>()
+
+        @Implementation
+        protected fun bringChildToFront(child: View) {
+            if (observing) movedChildren.add(child)
+            Shadow.directlyOn<Unit, ViewGroup>(realViewGroup, ViewGroup::class.java, "bringChildToFront",
+                ClassParameter.from(View::class.java, child))
+        }
+    }
+
+    @Implements(LinearLayout::class)
+    class PageRowLayoutShadow : PageRowMoveShadow() {
+        @Implementation
+        protected fun getGravity(): Int = ReflectionHelpers.getField(realViewGroup, "mGravity")
+    }
+
+    private inner class PageRowsFixture(
+        val controller: ActivityController<ComponentActivity>, val ui: CenteralNativeUi,
+        val grouped: Boolean, foreignChild: Boolean,
+    ) {
+        val foreign = TextView(ui.context).apply { text = "Caller-owned row" }
+        private val outer = MainPageRows(ui, ui.column().apply {
+            if (foreignChild) addView(foreign, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 13 })
+        })
+        val root get() = outer.column
+        lateinit var column: LinearLayout
+        lateinit var editor: EditText
+        lateinit var moves: PageRowMoveShadow
+        val hierarchyChanges = mutableListOf<View>()
+        private lateinit var editable: android.text.Editable
+
+        fun render(keys: List<String>) {
+            val content: MainPageRows.() -> Unit = {
+                this@PageRowsFixture.column = column
+                keys.forEach { key ->
+                    widget(key) {
+                        if (key == "editor") EditText(ui.context).apply {
+                            setSingleLine()
+                            setText("Family notes")
+                        } else TextView(ui.context).apply { text = key }
+                    }
+                }
+            }
+            if (grouped) outer.render { group("group", content) } else outer.render(content)
+        }
+
+        fun children() = (0 until column.childCount).map(column::getChildAt)
+
+        fun layout() {
+            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            val decor = controller.get().window.decorView
+            decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, 360, 640)
+            decor.viewTreeObserver.dispatchOnPreDraw()
+            assertTrue(column.isAttachedToWindow && column.width > 0 && column.height > 0)
+        }
+
+        fun attach() {
+            render(listOf("first", "editor", "last"))
+            controller.get().setContentView(root)
+            val previous = System.setProperty("robolectric.areWindowsMarkedVisible", "true")
+            try { controller.start().postCreate(null).resume().visible() } finally {
+                if (previous == null) System.clearProperty("robolectric.areWindowsMarkedVisible")
+                else System.setProperty("robolectric.areWindowsMarkedVisible", previous)
+            }
+            awaitAttachment(root, attached = true)
+            controller.windowFocusChanged(true)
+            layout()
+            editor = children().filterIsInstance<EditText>().single()
+            assertTrue(editor.requestFocusFromTouch())
+            editor.setSelection(3, 9)
+            editable = editor.text
+            layout()
+            assertEditor()
+            moves = Shadow.extract<PageRowMoveShadow>(column).apply { observing = true }
+            val last = children().last()
+            column.bringChildToFront(last)
+            assertEquals(listOf(last), moves.movedChildren)
+            moves.movedChildren.clear()
+            column.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+                override fun onChildViewAdded(parent: View, child: View) { hierarchyChanges.add(child) }
+                override fun onChildViewRemoved(parent: View, child: View) { hierarchyChanges.add(child) }
+            })
+        }
+
+        fun assertEditor() {
+            assertTrue(editor.isAttachedToWindow && editor.hasWindowFocus())
+            assertSame(editor, root.findFocus())
+            assertSame(editable, editor.text)
+            assertEquals("Family notes", editor.text.toString())
+            assertEquals(3, editor.selectionStart)
+            assertEquals(9, editor.selectionEnd)
+        }
+
+        fun assertOrder(expected: List<View>, tracked: List<View> = expected) {
+            assertEquals(expected, children())
+            val gap = if (grouped) 4 else 8 // These fixtures use mdpi.
+            tracked.forEachIndexed { index, view ->
+                assertEquals(if (index == 0) 0 else gap, (view.layoutParams as LinearLayout.LayoutParams).topMargin)
+            }
+            layout()
+            assertEditor()
+        }
+
+        fun assertUnchanged(keys: List<String>, expected: List<View>) {
+            moves.movedChildren.clear()
+            hierarchyChanges.clear()
+            layout()
+            render(keys)
+            assertTrue(moves.movedChildren.isEmpty())
+            assertTrue(hierarchyChanges.isEmpty())
+            assertFalse("Equal rows and margins must not request layout", column.isLayoutRequested)
+            assertOrder(expected)
+        }
+    }
+
+    private fun withPageRows(grouped: Boolean = false, foreignChild: Boolean = false, run: PageRowsFixture.() -> Unit) {
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        try {
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                controller.create()
+                CenteralNativeUi(controller.get(), false).use { ui ->
+                    PageRowsFixture(controller, ui, grouped, foreignChild).apply { attach(); run() }
+                }
+            }
+        } finally {
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPause)
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi", shadows = [PageRowMoveShadow::class, PageRowLayoutShadow::class])
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageRowsRotationMovesOnlyTheDisplacedRow() = withPageRows {
+        val first = children().first()
+        val last = children().last()
+        render(listOf("editor", "last", "first"))
+        val expected = listOf(editor, last, first)
+        assertOrder(expected)
+        assertTrue(hierarchyChanges.isEmpty())
+        assertEquals("Only the displaced first row needs to move", listOf(first), moves.movedChildren)
+        assertUnchanged(listOf("editor", "last", "first"), expected)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi", shadows = [PageRowMoveShadow::class, PageRowLayoutShadow::class])
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageRowsInsertionAndRemovalKeepSurvivorsAndMargins() = withPageRows {
+        val survivors = children()
+        render(listOf("early", "first", "middle", "editor", "last"))
+        val expanded = children()
+        assertEquals("early", (expanded[0] as TextView).text.toString())
+        assertEquals("middle", (expanded[2] as TextView).text.toString())
+        assertEquals(survivors, expanded.filter { it in survivors })
+        assertOrder(listOf(expanded[0], survivors[0], expanded[2], editor, survivors[2]))
+        assertTrue(hierarchyChanges.none { it in survivors })
+        assertTrue(moves.movedChildren.isEmpty())
+        render(listOf("first", "editor", "last"))
+        assertOrder(survivors)
+        assertTrue(hierarchyChanges.none { it in survivors })
+        assertTrue(moves.movedChildren.isEmpty())
+        assertUnchanged(listOf("first", "editor", "last"), survivors)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi", shadows = [PageRowMoveShadow::class, PageRowLayoutShadow::class])
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageRowsMixedChangesKeepTheEditorAndRequestedOrder() = withPageRows {
+        val first = children().first()
+        val last = children().last()
+        render(listOf("last", "new", "editor"))
+        assertEquals("new", (children()[1] as TextView).text.toString())
+        val expected = listOf(last, children()[1], editor)
+        assertOrder(expected)
+        assertNull(first.parent)
+        assertTrue(hierarchyChanges.none { it === editor || it === last })
+        assertTrue(moves.movedChildren.isNotEmpty())
+        assertUnchanged(listOf("last", "new", "editor"), expected)
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi", shadows = [PageRowMoveShadow::class, PageRowLayoutShadow::class])
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageRowsDuplicateKeysKeepDistinctOccurrencesInsideGroup() = withPageRows(grouped = true) {
+        val group = root.getChildAt(0)
+        render(listOf("same", "editor", "same"))
+        val first = children().first()
+        val second = children().last()
+        assertNotSame(first, second)
+        assertOrder(listOf(first, editor, second))
+        hierarchyChanges.clear()
+        render(listOf("editor", "same", "same"))
+        assertSame(group, root.getChildAt(0))
+        assertOrder(listOf(editor, first, second))
+        assertTrue(hierarchyChanges.isEmpty())
+        render(listOf("same", "editor"))
+        assertOrder(listOf(first, editor))
+        assertNull(second.parent)
+        render(listOf("same", "editor", "same"))
+        val replacement = children().last()
+        assertNotSame(first, replacement)
+        assertNotSame(second, replacement)
+        assertOrder(listOf(first, editor, replacement))
+        assertUnchanged(listOf("same", "editor", "same"), listOf(first, editor, replacement))
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi", shadows = [PageRowMoveShadow::class, PageRowLayoutShadow::class])
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageRowsCallerOwnedChildrenKeepExistingReconciliation() {
+        for (interleaved in listOf(false, true)) withPageRows(foreignChild = true) {
+            val first = children()[0]
+            val last = children()[2]
+            if (interleaved) {
+                column.removeView(foreign)
+                column.addView(foreign, 2)
+            }
+            hierarchyChanges.clear()
+            render(listOf("editor", "last", "first"))
+            val tracked = listOf(editor, last, first)
+            assertOrder(listOf(foreign) + tracked, tracked)
+            assertEquals(13, (foreign.layoutParams as LinearLayout.LayoutParams).topMargin)
+            assertTrue(hierarchyChanges.isEmpty())
+            assertEquals("Foreign children retain the old exact-position move path", tracked, moves.movedChildren)
+        }
+    }
+
     @Test
     @Config(qualifiers = "mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)

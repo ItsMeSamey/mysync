@@ -128,8 +128,15 @@ internal class MainPageRows(
                 }
             }
         }
-        val firstMove = order.indices.firstOrNull { column.getChildAt(it) !== order[it] } ?: return
-        // Keep the matching prefix in place and move the remaining children to the end in order.
+        var firstMove = order.indices.firstOrNull { column.getChildAt(it) !== order[it] } ?: return
+        // An exposed column may contain caller-owned children. Keep their existing ordering
+        // behavior; skip moves only when every direct child is a distinct tracked row.
+        if (column.childCount == order.size && retained.size == order.size) {
+            for (index in firstMove until column.childCount) {
+                if (firstMove < order.size && column.getChildAt(index) === order[firstMove]) firstMove++
+            }
+        }
+        // Keep the already ordered prefix in place and move only the remaining suffix.
         for (index in firstMove until order.size) {
             val child = order[index]
             if (column.getChildAt(column.childCount - 1) !== child) column.bringChildToFront(child)

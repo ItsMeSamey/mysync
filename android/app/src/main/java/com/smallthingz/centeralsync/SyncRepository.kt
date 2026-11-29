@@ -2843,22 +2843,21 @@ internal fun parseManifest(json: String): Map<String, Entry> {
     val root = if (document.has("entries")) document.getJSONObject("entries") else JSONObject()
     return root.keys().asSequence().associateWith { path ->
         validatePath(path)
-        val entry = root.getJSONObject(path)
-        val parsed = Entry(
-            strictString(entry, "content_hash"),
-            strictLong(entry, "size"),
-            strictLong(entry, "modified_ms"),
-            entry.get("deleted").let { require(it is Boolean) { "Invalid manifest deleted flag" }; it },
-            strictString(entry, "origin"),
-            (if (entry.has("chunks")) strictLong(entry, "chunks") else 1L).let {
-                require(it in 0..Int.MAX_VALUE.toLong()) { "Invalid manifest chunk count" }; it.toInt()
-            },
-            if (entry.has("object_key") && !entry.isNull("object_key")) strictString(entry, "object_key") else null,
-        )
-        validateEntry(parsed)
-        parsed
+        parseManifestEntry(root.getJSONObject(path))
     }.also { validateManifest(it) }
 }
+
+private fun parseManifestEntry(entry: JSONObject): Entry = Entry(
+    strictString(entry, "content_hash"),
+    strictLong(entry, "size"),
+    strictLong(entry, "modified_ms"),
+    entry.get("deleted").let { require(it is Boolean) { "Invalid manifest deleted flag" }; it },
+    strictString(entry, "origin"),
+    (if (entry.has("chunks")) strictLong(entry, "chunks") else 1L).let {
+        require(it in 0..Int.MAX_VALUE.toLong()) { "Invalid manifest chunk count" }; it.toInt()
+    },
+    if (entry.has("object_key") && !entry.isNull("object_key")) strictString(entry, "object_key") else null,
+).also(::validateEntry)
 
 internal fun manifestJson(entries: Map<String, Entry>) = JSONObject().apply {
     validateManifest(entries)
@@ -3138,8 +3137,22 @@ internal fun parseLogRecord(record: ByteArray): Pair<String, Entry> {
     require(record.size <= 16 * 1024) { "Sync log record exceeds the transfer limit" }
     val json = JSONObject(decodeUtf8(record))
     val path = strictString(json, "path")
-    val entries = parseManifest(JSONObject().put("entries", JSONObject().put(path, json.getJSONObject("entry"))).toString())
-    return path to entries.getValue(path)
+    val entry = json.getJSONObject("entry")
+    // Historical decoding serialized a synthetic manifest before reading it. Keep
+    // that normalization for decimal numbers and structured extension fields.
+    // Ordinary records contain only scalar fields that survive it unchanged.
+    for (name in entry.keys()) {
+        val value = entry.get(name)
+        if (value is JSONObject || value is JSONArray ||
+            (value is Number && value !is Int && value !is Long)) {
+            val entries = parseManifest(JSONObject().put("entries", JSONObject().put(path, entry)).toString())
+            return path to entries.getValue(path)
+        }
+    }
+    validatePath(path)
+    // A single validated path cannot alias another live path or its parents.
+    // readRemoteEntryLog still validates the complete merged manifest.
+    return path to parseManifestEntry(entry)
 }
 
 private fun decodeUtf8(bytes: ByteArray): String = Charsets.UTF_8.newDecoder()

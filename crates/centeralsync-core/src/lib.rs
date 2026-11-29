@@ -1715,11 +1715,29 @@ impl SyncEngine {
     fn save_manifest(&self, id: &str, manifest: &Manifest) -> Result<()> {
         validate_id(id)?;
         validate_manifest(manifest)?;
-        storage::atomic_write(
-            &self.state_dir()?,
-            &format!("{id}.json"),
-            &serde_json::to_vec_pretty(manifest)?,
-        )
+        storage::atomic_write_with(&self.state_dir()?, &format!("{id}.json"), |writer| {
+            Self::write_manifest(writer, manifest)
+        })
+    }
+
+    fn write_manifest(writer: &mut dyn Write, manifest: &Manifest) -> Result<()> {
+        // Batch serde's small writes before crossing the atomic writer's
+        // trait-object boundary, without retaining the encoded document.
+        let mut buffered = std::io::BufWriter::with_capacity(32 * 1024, writer);
+        let result = serde_json::to_writer_pretty(&mut buffered, manifest)
+            .map_err(Self::manifest_write_error)
+            .and_then(|()| buffered.flush().map_err(Error::from));
+        // A failed write must never be retried by BufWriter's destructor.
+        drop(buffered.into_parts());
+        result
+    }
+
+    fn manifest_write_error(error: serde_json::Error) -> Error {
+        if error.is_io() {
+            Error::Io(error.into())
+        } else {
+            Error::State(error)
+        }
     }
 
     // Call only after reloading under operation.lock. A stale UI or second
@@ -3276,6 +3294,345 @@ fn centeral_error(error: centeral_sdk::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod manifest_persistence {
+        use super::*;
+
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+
+        // Frozen pre-R82 implementation; only the method receiver is renamed.
+        fn legacy_save(engine: &SyncEngine, id: &str, manifest: &Manifest) -> Result<()> {
+            validate_id(id)?;
+            validate_manifest(manifest)?;
+            storage::atomic_write(
+                &engine.state_dir()?,
+                &format!("{id}.json"),
+                &serde_json::to_vec_pretty(manifest)?,
+            )
+        }
+
+        fn representative_manifest(count: usize) -> Manifest {
+            Manifest {
+                entries: (0..count)
+                    .map(|index| {
+                        let path = format!("documents/item-{index:012}.txt");
+                        let mut value = valid_entry(path.as_bytes(), index as u64 + 1, "beef");
+                        if index.is_multiple_of(17) {
+                            value.content_hash.clear();
+                            value.size = 0;
+                            value.deleted = true;
+                            value.chunks = 0;
+                            value.object_key = None;
+                        } else if index.is_multiple_of(11) {
+                            value.object_key = None;
+                        }
+                        (path, value)
+                    })
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn streamed_manifest_matches_legacy_pretty_bytes_and_round_trips() {
+            let owned = tempfile::tempdir().unwrap();
+            let engine = SyncEngine::open(owned.path().canonicalize().unwrap()).unwrap();
+            let state = engine.state_dir().unwrap();
+            let name = format!("{ID}.json");
+            let mut legacy = valid_entry(b"legacy", 20, "ab-cd");
+            legacy.object_key = None;
+            let mut deleted = valid_entry(b"deleted", i64::MAX as u64, "beef");
+            deleted.content_hash.clear();
+            deleted.size = 0;
+            deleted.deleted = true;
+            deleted.chunks = 0;
+            deleted.object_key = None;
+            let mixed = Manifest {
+                entries: BTreeMap::from([
+                    (
+                        "資料/é.txt".into(),
+                        valid_entry("本文".as_bytes(), 30, "cafe"),
+                    ),
+                    ("z-empty.txt".into(), valid_entry(b"", 10, "a")),
+                    ("a-legacy.txt".into(), legacy),
+                    ("removed.txt".into(), deleted),
+                ]),
+            };
+            for manifest in [Manifest::default(), mixed] {
+                legacy_save(&engine, ID, &manifest).unwrap();
+                let expected = state.read(&name).unwrap();
+                if manifest.entries.is_empty() {
+                    assert_eq!(expected, b"{\n  \"entries\": {}\n}");
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+                    assert!(json["entries"]["a-legacy.txt"].get("object_key").is_none());
+                    assert!(json["entries"]["removed.txt"].get("object_key").is_none());
+                    assert!(json["entries"]["資料/é.txt"]["object_key"].is_string());
+                }
+                let writes = storage::durability_writes::Recorder::start();
+                engine.save_manifest(ID, &manifest).unwrap();
+                assert_eq!(writes.bytes(), expected.len() as u64);
+                drop(writes);
+                let actual = state.read(&name).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    serde_json::from_slice::<Manifest>(&actual).unwrap(),
+                    manifest
+                );
+                assert_eq!(engine.load_manifest(ID).unwrap(), manifest);
+                assert_eq!(state.entries().unwrap().count(), 1, "no temporary remains");
+            }
+        }
+
+        #[test]
+        fn rejected_manifest_keeps_validation_order_and_existing_target() {
+            let owned = tempfile::tempdir().unwrap();
+            let engine = SyncEngine::open(owned.path().canonicalize().unwrap()).unwrap();
+            let state = engine.state_dir().unwrap();
+            let name = format!("{ID}.json");
+            let valid = representative_manifest(2);
+            legacy_save(&engine, ID, &valid).unwrap();
+            let old = state.read(&name).unwrap();
+            let mut bad = Manifest {
+                entries: BTreeMap::from([
+                    ("a.txt".into(), valid_entry(b"a", 10, "a")),
+                    ("z.txt".into(), valid_entry(b"z", 20, "b")),
+                ]),
+            };
+            bad.entries.get_mut("a.txt").unwrap().origin.clear();
+            bad.entries.get_mut("z.txt").unwrap().deleted = true;
+            for id in ["short", ID] {
+                let expected = legacy_save(&engine, id, &bad).unwrap_err();
+                let writes = storage::durability_writes::Recorder::start();
+                let actual = engine.save_manifest(id, &bad).unwrap_err();
+                assert_eq!(writes.bytes(), 0);
+                drop(writes);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                if id == ID {
+                    assert!(
+                        matches!(actual, Error::Centeral(message) if message == "invalid metadata for a.txt")
+                    );
+                }
+                assert_eq!(state.read(&name).unwrap(), old);
+                assert_eq!(state.entries().unwrap().count(), 1);
+            }
+            bad.entries.get_mut("a.txt").unwrap().origin = "a".into();
+            assert!(
+                matches!(engine.save_manifest(ID, &bad), Err(Error::Centeral(message))
+                if message == "invalid deletion metadata for z.txt")
+            );
+            assert_eq!(state.read(&name).unwrap(), old);
+            assert_eq!(state.entries().unwrap().count(), 1);
+        }
+
+        #[test]
+        fn streamed_manifest_preserves_original_io_cause_and_non_io_state_error() {
+            #[derive(Debug)]
+            struct Cause(u32);
+            impl std::fmt::Display for Cause {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "manifest writer failure {}", self.0)
+                }
+            }
+            impl std::error::Error for Cause {}
+            struct FailingWriter {
+                os_error: bool,
+            }
+            impl Write for FailingWriter {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(if self.os_error {
+                        std::io::Error::from_raw_os_error(28)
+                    } else {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, Cause(17))
+                    })
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            for os_error in [false, true] {
+                let result = SyncEngine::write_manifest(
+                    &mut FailingWriter { os_error },
+                    &Manifest::default(),
+                );
+                let Err(Error::Io(error)) = result else {
+                    panic!("expected original I/O failure")
+                };
+                if os_error {
+                    assert_eq!(error.raw_os_error(), Some(28));
+                    assert_eq!(error.kind(), std::io::Error::from_raw_os_error(28).kind());
+                } else {
+                    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+                    assert_eq!(
+                        error.get_ref().unwrap().downcast_ref::<Cause>().unwrap().0,
+                        17
+                    );
+                    assert_eq!(error.to_string(), "manifest writer failure 17");
+                }
+            }
+            let json_error =
+                <serde_json::Error as serde::ser::Error>::custom("serialization rejected");
+            assert!(
+                matches!(SyncEngine::manifest_write_error(json_error), Error::State(error)
+                if !error.is_io() && error.to_string() == "serialization rejected")
+            );
+        }
+
+        #[test]
+        fn streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries() {
+            let owned = tempfile::tempdir().unwrap();
+            let engine = SyncEngine::open(owned.path().canonicalize().unwrap()).unwrap();
+            let state = engine.state_dir().unwrap();
+            let name = format!("{ID}.json");
+            for (entries, cut) in [(1, 0), (512, 0), (512, 2 * 32 * 1024 + 71)] {
+                legacy_save(&engine, ID, &Manifest::default()).unwrap();
+                let old = state.read(&name).unwrap();
+                let manifest = representative_manifest(entries);
+                validate_manifest(&manifest).unwrap();
+                let expected = serde_json::to_vec_pretty(&manifest).unwrap();
+                if entries == 1 {
+                    assert!(expected.len() < 32 * 1024);
+                } else {
+                    assert!(expected.len() > cut + 32 * 1024);
+                }
+                let mut fault = None;
+                let writes = storage::durability_writes::Recorder::start();
+                let result = storage::atomic_write_with(&state, &name, |writer| {
+                    // The existing hook binds an inode. Arm it only once the
+                    // real atomic writer has created its owned temporary file.
+                    let temporary: Vec<_> = state
+                        .entries()
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .filter(|name| {
+                            name.to_string_lossy().starts_with(".centeralsync-")
+                                && name.to_string_lossy().ends_with(".tmp")
+                        })
+                        .collect();
+                    assert_eq!(temporary.len(), 1);
+                    let temporary = temporary[0].to_str().unwrap();
+                    fault = Some(storage::append_write_fault::Failure::start(
+                        &state, temporary, cut,
+                    )?);
+                    let result = SyncEngine::write_manifest(writer, &manifest);
+                    assert!(
+                        result.is_err(),
+                        "serializer flush reports the write failure"
+                    );
+                    assert_eq!(state.read(temporary)?, expected[..cut]);
+                    result
+                });
+                assert_eq!(writes.bytes(), cut as u64);
+                drop(writes);
+                let Err(Error::Io(error)) = result else {
+                    panic!("write failure must remain Io")
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::Other);
+                assert_eq!(
+                    error.get_ref().unwrap().to_string(),
+                    storage::append_write_fault::MESSAGE
+                );
+                let counts = fault.as_ref().unwrap().counts();
+                assert_eq!(counts.1, 1, "no buffered Drop retry");
+                if cut != 0 {
+                    assert!(counts.0 >= 2);
+                }
+                assert_eq!(state.read(&name).unwrap(), old);
+                assert_eq!(
+                    state.entries().unwrap().count(),
+                    1,
+                    "failed temp is removed"
+                );
+                drop(fault);
+                engine.save_manifest(ID, &manifest).unwrap();
+                assert_eq!(state.read(&name).unwrap(), expected);
+                assert_eq!(engine.load_manifest(ID).unwrap(), manifest);
+                assert_eq!(state.entries().unwrap().count(), 1);
+            }
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R82_SAVER=legacy|candidate selection per fresh release process"]
+        fn manifest_save_workload() {
+            type Saver = fn(&SyncEngine, &str, &Manifest) -> Result<()>;
+            let selection = std::env::var("R82_SAVER").expect("legacy|candidate");
+            let save: Saver = match selection.as_str() {
+                "legacy" => legacy_save,
+                "candidate" => SyncEngine::save_manifest,
+                _ => panic!("R82_SAVER must be legacy or candidate"),
+            };
+            let count = std::env::var("R82_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let manifest = representative_manifest(count);
+            let owned = tempfile::tempdir().unwrap();
+            let engine = SyncEngine::open(owned.path().canonicalize().unwrap()).unwrap();
+            let state = engine.state_dir().unwrap();
+            let name = format!("{ID}.json");
+            // A small valid prior target avoids allocating a full encoded
+            // manifest during setup, which would contaminate both HWM samples.
+            storage::atomic_write(&state, &name, b"{\"entries\":{}}").unwrap();
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let setup_status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let setup_hwm = setup_status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let writes = storage::durability_writes::Recorder::start();
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            save(&engine, ID, &manifest).unwrap();
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let written = writes.bytes();
+            drop(writes);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let rss = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            // Independent legacy encoding and semantic parsing only after all
+            // metrics. Never run the other save implementation in this process.
+            let expected = serde_json::to_vec_pretty(&manifest).unwrap();
+            let actual = state.read(&name).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                serde_json::from_slice::<Manifest>(&actual).unwrap(),
+                manifest
+            );
+            assert_eq!(written, expected.len() as u64);
+            assert_eq!(state.entries().unwrap().count(), 1);
+            println!(
+                "saver={selection} entries={count} save_us={} cpu_ticks={cpu} written_bytes={written} output_sha256={} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss}",
+                elapsed.as_micros(),
+                digest(&actual)
+            );
+        }
+    }
 
     mod manifest_merger {
         use super::*;

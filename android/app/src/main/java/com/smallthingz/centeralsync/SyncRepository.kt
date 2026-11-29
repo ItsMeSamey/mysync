@@ -1587,7 +1587,7 @@ class SyncRepository internal constructor(
         observe(SyncLocalProgress(SyncLocalPhase.Comparing))
         val report = SyncReport()
         val merged = linkedMapOf<String, Entry>()
-        val paths = (base.keys + local.keys + remote.keys + observedRevisions.keys).toSortedSet()
+        val paths = reconciliationPaths(base.keys, local.keys, remote.keys, observedRevisions.keys)
         val now = observationTimeMs()
         val localCandidates = paths.associateWith { path ->
             val candidate = local[path] ?: run {
@@ -2908,12 +2908,34 @@ internal fun mergeEntry(baseline: Entry?, local: Entry?, remote: Entry?): Pair<E
     return winner to conflict
 }
 
-internal fun newest(left: Entry?, right: Entry?): Entry? = when {
-    left == null -> right
-    right == null -> left
-    compareValuesBy(left, right, Entry::modifiedMs, Entry::origin, Entry::hash,
-        Entry::deleted, Entry::size, Entry::chunks, Entry::objectKey) >= 0 -> left
-    else -> right
+internal fun reconciliationPaths(
+    base: Set<String>, local: Set<String>, remote: Set<String>, observed: Set<String>,
+): java.util.SortedSet<String> {
+    val inputCount = base.size.toLong() + local.size + remote.size + observed.size
+    // Reserve for the default 0.75 load factor without overflowing the input-size sum.
+    val capacity = (inputCount * 4 / 3 + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    // Deduplicate once while retaining source traversal order for the final tree construction.
+    val paths = java.util.LinkedHashSet<String>(capacity).apply {
+        addAll(base)
+        addAll(local)
+        addAll(remote)
+        addAll(observed)
+    }
+    return java.util.TreeSet<String>(paths)
+}
+
+internal fun newest(left: Entry?, right: Entry?): Entry? {
+    if (left == null) return right
+    if (right == null) return left
+    if (left === right) return left
+    var order = left.modifiedMs.compareTo(right.modifiedMs)
+    if (order == 0) order = left.origin.compareTo(right.origin)
+    if (order == 0) order = left.hash.compareTo(right.hash)
+    if (order == 0) order = left.deleted.compareTo(right.deleted)
+    if (order == 0) order = left.size.compareTo(right.size)
+    if (order == 0) order = left.chunks.compareTo(right.chunks)
+    if (order == 0) order = compareValues(left.objectKey, right.objectKey)
+    return if (order >= 0) left else right
 }
 
 internal fun sameContent(left: Entry, right: Entry?): Boolean = right != null &&

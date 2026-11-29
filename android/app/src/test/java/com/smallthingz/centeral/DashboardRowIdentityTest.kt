@@ -2135,6 +2135,143 @@ class DashboardRowIdentityTest {
     }
 
     @Test
+    @Config(sdk = [28, 35], qualifiers = "w480dp-h1000dp-port-notnight-mdpi")
+    fun renameCancelKeepsNewerSearchFocusAfterWindowReturn() = verifyRenameCancelFocus(newerSearchChoice = true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w480dp-h1000dp-port-notnight-mdpi")
+    fun renameCancelReturnsFocusFromUnchangedUnderlyingSearch() = verifyRenameCancelFocus(newerSearchChoice = false)
+
+    private fun verifyRenameCancelFocus(newerSearchChoice: Boolean) {
+        check(!mainSyncNaturalFrames)
+        mainSyncNaturalFrames = true
+        val initial = JSONObject(snapshot()).put("devices", JSONArray().put(JSONObject()
+            .put("id", publicId("a")).put("name", "This phone").put("platform", "android")
+            .put("current", true).put("revoked", false))).toString()
+        try {
+            withDashboard(initial) { controller, owner ->
+                val decor = controller.get().window.decorView
+                fun details() = activityNodes(controller).singleOrNull { it.contentDescription == "Details for This phone" }
+                fun rename() = button(activityNodes(controller), "Rename device")
+                fun panel() = removeDialog("Rename device")
+                fun admittedClick(target: View?, root: View): Boolean {
+                    target ?: return false
+                    return target.rootView === root && root.isAttachedToWindow && root.hasWindowFocus() &&
+                        target.isAttachedToWindow && target.isShown && target.isEnabled && target.isClickable &&
+                        target.isLaidOut && !target.isLayoutRequested && target.nativeLocalFullyVisibleIn(root) &&
+                        ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) } &&
+                        target.createAccessibilityNodeInfo()?.let { info ->
+                            info.isVisibleToUser && info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+                        } == true
+                }
+                awaitFrame(controller, "public current-device Details action") { admittedClick(details(), decor) }
+                assertTrue(requireNotNull(details()).performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                awaitFrame(controller, "public Rename action and visible Search alternative") {
+                    admittedClick(rename(), decor) && activityNodes(controller).filterIsInstance<EditText>()
+                        .singleOrNull()?.nativeLocalFullyVisibleIn(decor) == true
+                }
+                val trigger = requireNotNull(rename())
+                val search = activityNodes(controller).filterIsInstance<EditText>().single()
+                val underlyingFocus = if (newerSearchChoice) trigger else search
+                focus(controller, underlyingFocus)
+                awaitFrame(controller, "Rename accepts an accessible click without moving the underlying focus") {
+                    decor.findFocus() === underlyingFocus && admittedClick(trigger, decor) &&
+                        search.nativeLocalFullyVisibleIn(decor)
+                }
+                assertTrue(trigger.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                awaitFrame(controller, "Rename sheet attaches with its current synthetic name") {
+                    panel()?.first?.window?.decorView?.isAttachedToWindow == true &&
+                        panel()?.second?.filterIsInstance<EditText>()?.singleOrNull()?.text?.toString() == "This phone"
+                }
+                val sheet = requireNotNull(panel()).first as smallthingz.ui.components.NativeActionSheet
+                val sheetDecor = requireNotNull(sheet.window).decorView
+                controller.windowFocusChanged(false)
+                val sheetRoot = requireNotNull(sheetDecor.parent)
+                check(sheetRoot.javaClass.name == "android.view.ViewRootImpl")
+                Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(sheetRoot).callWindowFocusChanged(true)
+                awaitFrame(controller, "Rename owns input and admits public Cancel") {
+                    !decor.hasWindowFocus() && sheet.acceptsContentActions &&
+                        admittedClick(button(panel()?.second.orEmpty(), "Cancel"), sheetDecor)
+                }
+                assertSame("Accessible opening must retain the previous Main focus owner", underlyingFocus, decor.findFocus())
+                assertTrue(NoNativeLibrary.requests.isEmpty())
+                assertNull(owner.snapshot().dashboard.operation)
+
+                var returnedWindowFocus = false
+                var acceptedNewChoice = false
+                val observer = decor.viewTreeObserver
+                val onReturn = object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+                    override fun onWindowFocusChanged(hasFocus: Boolean) {
+                        if (!hasFocus || returnedWindowFocus) return
+                        assertFalse("No Main input while the Rename sheet is attached", sheetDecor.isAttachedToWindow)
+                        assertFalse(sheet.isShowing)
+                        assertTrue(decor.hasWindowFocus())
+                        returnedWindowFocus = true
+                        if (newerSearchChoice) {
+                            assertNotSame("The competing choice must change the Main focus owner", search, decor.findFocus())
+                            assertTrue(search.isAttachedToWindow && search.isShown && search.isEnabled &&
+                                search.nativeLocalFullyVisibleIn(decor))
+                            val info = requireNotNull(search.createAccessibilityNodeInfo())
+                            assertTrue(info.isVisibleToUser)
+                            assertTrue("Search must advertise keyboard focus", info.actionList.any {
+                                it.id == AccessibilityNodeInfo.ACTION_FOCUS
+                            })
+                            assertTrue("Search must accept the public newer focus choice",
+                                search.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
+                            assertSame("The public action must focus Search immediately", search, decor.findFocus())
+                            acceptedNewChoice = true
+                        }
+                    }
+                }
+                val returnWindowFocus = Runnable {
+                    assertFalse(sheetDecor.isAttachedToWindow)
+                    assertFalse(sheet.isShowing)
+                    if (!decor.hasWindowFocus()) controller.windowFocusChanged(true)
+                }
+                val onDetach = object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(view: View) = Unit
+                    override fun onViewDetachedFromWindow(view: View) {
+                        // Window release precedes the owner's dismissal callback. Queue the normal
+                        // Main focus event here, without invoking or replacing that callback.
+                        assertTrue(decor.post(returnWindowFocus))
+                    }
+                }
+                observer.addOnWindowFocusChangeListener(onReturn)
+                sheetDecor.addOnAttachStateChangeListener(onDetach)
+                try {
+                    val cancel = requireNotNull(button(requireNotNull(panel()).second, "Cancel"))
+                    assertTrue(admittedClick(cancel, sheetDecor))
+                    assertTrue(cancel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                    awaitFrame(controller, "released Rename window and observed Main window-focus return") {
+                        !sheetDecor.isAttachedToWindow && !sheet.isShowing && returnedWindowFocus && decor.hasWindowFocus()
+                    }
+                    assertEquals(newerSearchChoice, acceptedNewChoice)
+                    // Drain the deferred return through natural frames; never wait for the expected focus.
+                    repeat(16) { awaitFrame(controller, "natural frames after Rename dismissal") { true } }
+                    assertTrue(NoNativeLibrary.requests.isEmpty())
+                    assertNull(owner.snapshot().dashboard.operation)
+                    assertSame(trigger, rename())
+                    val actual = decor.findFocus()
+                    val actualName = when (actual) {
+                        trigger -> "Rename device"
+                        search -> "Search devices"
+                        else -> actual?.javaClass?.simpleName ?: "none"
+                    }
+                    assertSame(if (newerSearchChoice) "Accepted Search focus must survive; actual=$actualName"
+                        else "Without a newer choice, Cancel must return from Search to Rename; actual=$actualName",
+                        if (newerSearchChoice) search else trigger, actual)
+                } finally {
+                    sheetDecor.removeOnAttachStateChangeListener(onDetach)
+                    decor.removeCallbacks(returnWindowFocus)
+                    if (observer.isAlive) observer.removeOnWindowFocusChangeListener(onReturn)
+                }
+            }
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h640dp-mdpi")
     fun renameDeviceEditorValidatesCancelsAndKeepsARejectedDraftAtLargeText() {
         val priorScale = org.robolectric.RuntimeEnvironment.getApplication().resources.configuration.fontScale

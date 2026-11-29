@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
@@ -236,6 +237,7 @@ internal class MainRootDevices(
     private val hostnames = mutableMapOf<String, InstalledOverviewRoute>()
     private val hiddenRequests = mutableSetOf<String>()
     private var renameFocusId: String? = null
+    private var renameFocusVersion = 0L
     private var revealSendId: String? = null
     private var searchField: NativeLabeledTextField? = null
     private var restoreSearch: Pair<Int, Int>? = null
@@ -244,6 +246,18 @@ internal class MainRootDevices(
     private var statusDeferred = false
     private var closed = false
     private var renderPage: (() -> Unit)? = null
+
+    private val renameFocusChanged = ViewTreeObserver.OnGlobalFocusChangeListener { _, focused ->
+        if (!closed && focused != null && activity.window.decorView.hasWindowFocus()) {
+            // A newer page focus choice retires both unbound and already posted returns.
+            renameFocusId = null
+            renameFocusVersion++
+        }
+    }
+
+    init {
+        activity.window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener(renameFocusChanged)
+    }
 
     fun bind(
         snapshot: JSONObject,
@@ -455,7 +469,11 @@ internal class MainRootDevices(
                             }
                             if (renameDeviceId == null && inventoryCurrent && renameFocusId == id) {
                                 renameFocusId = null
-                                rename.postOnAnimation { if (rename.isAttachedToWindow && rename.isShown && !closed) rename.requestFocus() }
+                                val focusVersion = renameFocusVersion
+                                rename.postOnAnimation {
+                                    if (rename.isAttachedToWindow && rename.isShown && !closed &&
+                                        renameFocusVersion == focusVersion) rename.requestFocus()
+                                }
                             }
                             label("deviceIdLabel", "Device ID", NativeTypographyRole.LABEL_SMALL)
                             selectedText("deviceId", id)
@@ -552,6 +570,7 @@ internal class MainRootDevices(
     override fun close() {
         if (closed) return
         closed = true
+        activity.window.decorView.viewTreeObserver.removeOnGlobalFocusChangeListener(renameFocusChanged)
         renderPage = null
         searchField = null
         statusView = null

@@ -1393,16 +1393,18 @@ impl SyncEngine {
         let mut raw_local = scan_directory(&root, &self.config.device_id)?;
         reconcile_baseline_spellings(&root, &mut raw_local, &base)?;
         run_observation.phase(SyncPhase::Comparing);
-        let mut local = raw_local.clone();
+        let retained_raw = progress.raw_observations(&raw_local, &base);
+        let mut local = raw_local;
         preserve_unchanged_metadata(&mut local, &base)?;
         let first_observations = first_observation_paths(&base, &local, &progress);
         progress.observe(
             &mut local,
-            &raw_local,
+            &retained_raw,
             &base,
             &self.config.device_id,
             unix_millis(),
         )?;
+        drop(retained_raw);
         run_observation.phase(SyncPhase::CheckingChanges);
         let remote =
             read_remote_manifest(&client, &manifest_id, &entries_id, &self.config_root).await?;
@@ -7475,7 +7477,7 @@ mod tests {
                     assert!(message.contains("original directory (device "));
                     assert!(message.contains("its current path is unverified"));
                 }
-                assert_eq!(progress.overlay(&baseline), baseline);
+                assert_eq!(*progress.overlay(&baseline), baseline);
                 assert_eq!(
                     storage::read_optional(&state, &manifest_name).unwrap(),
                     Some(saved.clone())
@@ -7570,7 +7572,7 @@ mod tests {
                                 .unwrap()
                                 .is_none()
                         );
-                        assert_eq!(progress.overlay(&baseline), baseline);
+                        assert_eq!(*progress.overlay(&baseline), baseline);
                     }
                 }
                 let pending = boundary != "before_begin";
@@ -7595,7 +7597,7 @@ mod tests {
                         storage::read_optional(&state, &journal_name).unwrap(),
                         recovery_before
                     );
-                    assert_eq!(reopened.overlay(&baseline), baseline);
+                    assert_eq!(*reopened.overlay(&baseline), baseline);
                     assert_eq!(
                         storage::read_optional(&state, &manifest_name).unwrap(),
                         Some(saved.clone())
@@ -7678,7 +7680,7 @@ mod tests {
                 Error::Io(error) if error.kind() == std::io::ErrorKind::Other
                     && error.to_string() == "injected publication content sync failure"
             ));
-            assert_eq!(progress.overlay(&baseline), baseline);
+            assert_eq!(*progress.overlay(&baseline), baseline);
             assert_eq!(
                 storage::read_optional(&root, "note.txt").unwrap(),
                 original.map(<[u8]>::to_vec)
@@ -7702,7 +7704,7 @@ mod tests {
             for _ in 0..2 {
                 let mut reopened = applied::Progress::open(&state, SET, &root, &baseline).unwrap();
                 reopened.recover(&root).unwrap();
-                assert_eq!(reopened.overlay(&baseline), baseline);
+                assert_eq!(*reopened.overlay(&baseline), baseline);
             }
             let mut retry = applied::Progress::open(&state, SET, &root, &baseline).unwrap();
             let mut stage = storage::Temporary::new(&root).unwrap();
@@ -7730,11 +7732,11 @@ mod tests {
             let merged = Manifest {
                 entries: BTreeMap::from([("note.txt".into(), incoming)]),
             };
-            assert_eq!(retry.overlay(&baseline), merged);
+            assert_eq!(*retry.overlay(&baseline), merged);
             drop(retry);
             let mut reopened = applied::Progress::open(&state, SET, &root, &baseline).unwrap();
             reopened.recover(&root).unwrap();
-            assert_eq!(reopened.overlay(&baseline), merged);
+            assert_eq!(*reopened.overlay(&baseline), merged);
             assert_eq!(
                 reopened.preserved(),
                 preserved.into_iter().collect::<Vec<_>>()

@@ -8,6 +8,7 @@ use cap_std::fs::{Dir, Metadata};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 
@@ -1011,14 +1012,34 @@ impl Progress {
         }
         self.append(Event::DiscardPending)
     }
-    pub(crate) fn overlay(&self, base: &Manifest) -> Manifest {
+    pub(crate) fn overlay<'a>(&self, base: &'a Manifest) -> Cow<'a, Manifest> {
+        if self.journal.applied.is_empty() {
+            return Cow::Borrowed(base);
+        }
         let mut effective = base.clone();
         for (path, effect) in &self.journal.applied {
             effective
                 .entries
                 .insert(path.clone(), effect.applied.clone());
         }
-        effective
+        Cow::Owned(effective)
+    }
+    /// Preserve only raw entries that observe will read after normalization.
+    /// Missing entries remain absent, including retained local deletions.
+    pub(crate) fn raw_observations(&self, raw: &Manifest, base: &Manifest) -> Manifest {
+        Manifest {
+            entries: self
+                .journal
+                .observations
+                .iter()
+                .filter(|(path, observed)| observed.before.as_ref() == base.entries.get(*path))
+                .filter_map(|(path, _)| {
+                    raw.entries
+                        .get(path)
+                        .map(|entry| (path.clone(), entry.clone()))
+                })
+                .collect(),
+        }
     }
     pub(crate) fn has_observation(&self, path: &str) -> bool {
         self.journal.observations.contains_key(path)
@@ -1224,6 +1245,627 @@ mod tests {
 
     mod observation_borrowing {
         use super::*;
+        use crate::{
+            Action, SyncMode, adopt_first_remote_metadata, first_observation_paths, plan_manifests,
+            preserve_unchanged_metadata,
+        };
+
+        type Plan = (Manifest, Vec<Action>, usize);
+        type Prepare =
+            for<'a> fn(&mut Progress, &'a Manifest, Manifest, &Manifest, SyncMode) -> Prepared<'a>;
+
+        struct Prepared<'a> {
+            base: Cow<'a, Manifest>,
+            local: Manifest,
+            plan: Result<Plan>,
+        }
+
+        // Frozen pre-R80 caller preparation and overlay, starting with an already
+        // scanned/reconciled manifest. Observation and planning deliberately use
+        // the same current implementation for both selectors.
+        fn legacy_prepare<'a>(
+            progress: &mut Progress,
+            saved: &'a Manifest,
+            raw: Manifest,
+            remote: &Manifest,
+            mode: SyncMode,
+        ) -> Prepared<'a> {
+            let mut base = saved.clone();
+            for (path, effect) in &progress.journal.applied {
+                base.entries.insert(path.clone(), effect.applied.clone());
+            }
+            let mut local = raw.clone();
+            let plan = (|| {
+                preserve_unchanged_metadata(&mut local, &base)?;
+                let first = first_observation_paths(&base, &local, progress);
+                progress.observe(&mut local, &raw, &base, "b", 40)?;
+                finish_plan(&base, &mut local, remote, &first, mode)
+            })();
+            Prepared {
+                base: Cow::Owned(base),
+                local,
+                plan,
+            }
+        }
+
+        fn borrowed_prepare<'a>(
+            progress: &mut Progress,
+            saved: &'a Manifest,
+            raw: Manifest,
+            remote: &Manifest,
+            mode: SyncMode,
+        ) -> Prepared<'a> {
+            let base = progress.overlay(saved);
+            let retained_raw = progress.raw_observations(&raw, &base);
+            let mut local = raw;
+            let plan = (|| {
+                preserve_unchanged_metadata(&mut local, &base)?;
+                let first = first_observation_paths(&base, &local, progress);
+                progress.observe(&mut local, &retained_raw, &base, "b", 40)?;
+                drop(retained_raw);
+                finish_plan(&base, &mut local, remote, &first, mode)
+            })();
+            Prepared { base, local, plan }
+        }
+
+        fn finish_plan(
+            base: &Manifest,
+            local: &mut Manifest,
+            remote: &Manifest,
+            first: &BTreeSet<String>,
+            mode: SyncMode,
+        ) -> Result<Plan> {
+            let checks = adopt_first_remote_metadata(local, remote, first);
+            let (merged, mut actions, conflicts) =
+                plan_manifests(mode, base, local, remote, "b", 40)?;
+            actions.extend(checks);
+            actions.sort_by_key(|action| {
+                !matches!(action, Action::DeleteLocal(_) | Action::DeleteRemote(_))
+            });
+            Ok((merged, actions, conflicts))
+        }
+
+        #[test]
+        fn preparation_borrows_only_empty_overlay_and_snapshots_retained_raw_entries() {
+            let fixture = Fixture::new();
+            let base = Manifest {
+                entries: ["kept", "missing", "stale"]
+                    .into_iter()
+                    .map(|path| (path.into(), entry(b"original", 10)))
+                    .collect(),
+            };
+            let mut progress = fixture.open(&base);
+            let raw = Manifest {
+                entries: ["kept", "stale", "new", "unobserved"]
+                    .into_iter()
+                    .map(|path| (path.into(), entry(b"scan", 90)))
+                    .collect(),
+            };
+            assert!(progress.raw_observations(&raw, &base).entries.is_empty());
+            let borrowed = progress.overlay(&base);
+            assert!(matches!(borrowed, Cow::Borrowed(_)));
+            assert!(std::ptr::eq(borrowed.as_ref(), &base));
+            // The returned borrow must not retain an immutable borrow of Progress.
+            progress
+                .append(Event::Observe(
+                    ["kept", "missing", "stale", "new"]
+                        .into_iter()
+                        .map(|path| {
+                            (
+                                path.into(),
+                                Observation {
+                                    before: if path == "stale" {
+                                        Some(entry(b"older", 9))
+                                    } else {
+                                        base.entries.get(path).cloned()
+                                    },
+                                    entry: entry(b"observed", 20),
+                                },
+                            )
+                        })
+                        .collect(),
+                ))
+                .unwrap();
+            assert_eq!(*borrowed, base);
+            let snapshot = progress.raw_observations(&raw, &base);
+            assert_eq!(
+                snapshot
+                    .entries
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["kept", "new"]
+            );
+            for (path, value) in &snapshot.entries {
+                assert_eq!(Some(value), raw.entries.get(path));
+            }
+            progress.journal.applied.insert(
+                "kept".into(),
+                Effect {
+                    before: base.entries.get("kept").cloned(),
+                    applied: tombstone(30),
+                    preserved: Vec::new(),
+                },
+            );
+            let owned = progress.overlay(&base);
+            assert!(matches!(owned, Cow::Owned(_)));
+            assert_eq!(owned.entries["kept"], tombstone(30));
+            assert_eq!(base.entries["kept"], entry(b"original", 10));
+            // The overlay is a snapshot, not a live view into later journal effects.
+            progress.journal.applied.clear();
+            assert_eq!(owned.entries["kept"], tombstone(30));
+        }
+
+        #[test]
+        fn preparation_keeps_idle_record_behavior_and_owned_plan() {
+            let fixture = Fixture::new();
+            for base in [Manifest::default(), manifest(entry(b"unchanged", 10))] {
+                for existing in [false, true] {
+                    let mut expected = None;
+                    for prepare in [legacy_prepare as Prepare, borrowed_prepare] {
+                        let empty = BTreeMap::new();
+                        let mut progress =
+                            reset_progress(&fixture, &base, existing.then_some(&empty));
+                        let mut raw = base.clone();
+                        for value in raw.entries.values_mut() {
+                            value.modified_ms = 99;
+                        }
+                        let writes = storage::durability_writes::Recorder::start();
+                        let prepared =
+                            prepare(&mut progress, &base, raw, &base, SyncMode::SendReceive);
+                        let written = writes.bytes();
+                        drop(writes);
+                        assert_eq!(*prepared.base, base);
+                        assert_eq!(prepared.local, base);
+                        let (mut merged, actions, conflicts) = prepared.plan.unwrap();
+                        assert_eq!(merged, base);
+                        assert!(actions.is_empty());
+                        assert_eq!(conflicts, 0);
+                        merged.entries.insert("new.txt".into(), tombstone(40));
+                        assert!(!base.entries.contains_key("new.txt"));
+                        assert_eq!(*prepared.base, base);
+                        assert_eq!(written != 0, existing);
+                        let actual = outcome(&fixture, &progress, prepared.local, Ok(()), written);
+                        assert_eq!(actual.bytes.is_some(), existing);
+                        if let Some(expected) = &expected {
+                            assert_eq!(&actual, expected);
+                        } else {
+                            expected = Some(actual);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn preparation_matches_legacy_retry_selection_plans_and_journal_bytes() {
+            let fixture = Fixture::new();
+            let original = entry(b"original", 10);
+            let observed = entry(b"observed", 20);
+            let base = Manifest {
+                entries: [
+                    "same",
+                    "retained",
+                    "reverted",
+                    "recreated",
+                    "stale",
+                    "missing",
+                    "already-deleted",
+                    "base-deletion",
+                    "applied-live",
+                    "applied-deleted",
+                ]
+                .into_iter()
+                .map(|path| (path.into(), original.clone()))
+                .chain([("base-tombstone".into(), tombstone(10))])
+                .collect(),
+            };
+            let raw = Manifest {
+                entries: BTreeMap::from([
+                    ("same".into(), entry(b"original", 99)),
+                    ("retained".into(), entry(b"observed", 99)),
+                    ("reverted".into(), entry(b"original", 9)),
+                    ("recreated".into(), entry(b"original", 9)),
+                    ("stale".into(), entry(b"changed", 5)),
+                    ("orphan".into(), entry(b"observed", 99)),
+                    ("new".into(), entry(b"new", 5)),
+                    ("applied-live".into(), entry(b"applied", 99)),
+                ]),
+            };
+            let previous = [
+                "retained",
+                "reverted",
+                "recreated",
+                "stale",
+                "missing",
+                "already-deleted",
+                "orphan",
+            ]
+            .into_iter()
+            .map(|path| {
+                (
+                    path.into(),
+                    Observation {
+                        before: if path == "stale" {
+                            Some(entry(b"older", 9))
+                        } else {
+                            base.entries.get(path).cloned()
+                        },
+                        entry: if matches!(path, "recreated" | "already-deleted") {
+                            tombstone(20)
+                        } else {
+                            observed.clone()
+                        },
+                    },
+                )
+            })
+            .collect();
+            let mut remote = base.clone();
+            remote.entries.insert("new".into(), entry(b"new", 80));
+            for effects in [false, true] {
+                for mode in [
+                    SyncMode::SendReceive,
+                    SyncMode::SendOnly,
+                    SyncMode::ReceiveOnly,
+                ] {
+                    let mut expected = None;
+                    for prepare in [legacy_prepare as Prepare, borrowed_prepare] {
+                        let mut progress = reset_progress(&fixture, &base, Some(&previous));
+                        if effects {
+                            for (path, applied) in [
+                                ("applied-live", entry(b"applied", 30)),
+                                ("applied-deleted", tombstone(30)),
+                            ] {
+                                progress.journal.applied.insert(
+                                    path.into(),
+                                    Effect {
+                                        before: base.entries.get(path).cloned(),
+                                        applied,
+                                        preserved: Vec::new(),
+                                    },
+                                );
+                            }
+                            storage::atomic_write(
+                                &fixture.state,
+                                &progress.name,
+                                &checkpoint(&progress.journal).unwrap(),
+                            )
+                            .unwrap();
+                            drop(progress);
+                            progress = fixture.open(&base);
+                        }
+                        let writes = storage::durability_writes::Recorder::start();
+                        let prepared = prepare(&mut progress, &base, raw.clone(), &remote, mode);
+                        let written = writes.bytes();
+                        drop(writes);
+                        assert_eq!(prepared.local.entries["same"], original);
+                        assert_eq!(prepared.local.entries["retained"], observed);
+                        for path in ["reverted", "recreated"] {
+                            let mut recreated = original.clone();
+                            recreated.modified_ms = 21;
+                            assert_eq!(prepared.local.entries[path], recreated);
+                        }
+                        assert_eq!(prepared.local.entries["missing"], tombstone(40));
+                        assert_eq!(prepared.local.entries["already-deleted"], tombstone(20));
+                        assert_eq!(prepared.local.entries["new"], remote.entries["new"]);
+                        if mode == SyncMode::SendReceive {
+                            assert!(prepared.plan.is_ok());
+                        }
+                        let plan = prepared
+                            .plan
+                            .as_ref()
+                            .cloned()
+                            .map_err(|e| format!("{e:?}"));
+                        let actual = (
+                            prepared.base.into_owned(),
+                            plan,
+                            outcome(
+                                &fixture,
+                                &progress,
+                                prepared.local,
+                                prepared.plan.map(|_| ()),
+                                written,
+                            ),
+                        );
+                        assert_eq!(
+                            serde_json::to_value(
+                                decode_log(actual.2.bytes.as_ref().unwrap()).unwrap()
+                            )
+                            .unwrap(),
+                            actual.2.journal
+                        );
+                        if let Some(expected) = &expected {
+                            assert_eq!(&actual, expected);
+                        } else {
+                            expected = Some(actual);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn preparation_matches_legacy_failure_prefix_and_append_sealing() {
+            let fixture = Fixture::new();
+            for failure in ["normalization", "observation", "log-limit", "write"] {
+                let mut base = Manifest {
+                    entries: ["a", "z", "zz"]
+                        .into_iter()
+                        .map(|path| (path.into(), entry(b"original", 10)))
+                        .collect(),
+                };
+                if failure == "normalization" {
+                    base.entries.get_mut("z").unwrap().modified_ms = i64::MAX as u64;
+                }
+                let previous = base
+                    .entries
+                    .iter()
+                    .map(|(path, value)| {
+                        let mut observed = entry(b"observed", 20);
+                        if failure == "observation" && path == "z" {
+                            observed.modified_ms = i64::MAX as u64;
+                        }
+                        (
+                            path.clone(),
+                            Observation {
+                                before: Some(value.clone()),
+                                entry: observed,
+                            },
+                        )
+                    })
+                    .collect();
+                let raw = Manifest {
+                    entries: BTreeMap::from([
+                        ("a".into(), entry(b"observed", 99)),
+                        ("z".into(), entry(b"changed", 5)),
+                        ("zz".into(), entry(b"later", 30)),
+                    ]),
+                };
+                let mut expected = None;
+                for prepare in [legacy_prepare as Prepare, borrowed_prepare] {
+                    let mut progress = reset_progress(&fixture, &base, Some(&previous));
+                    let prefix = journal_bytes(&fixture);
+                    let prior = serde_json::to_value(&progress.journal).unwrap();
+                    if failure == "log-limit" {
+                        progress.log_limit = progress.file_length;
+                    }
+                    let fault = (failure == "write").then(|| {
+                        storage::append_write_fault::Failure::start(
+                            &fixture.state,
+                            &progress.name,
+                            FRAME_HEADER + 71,
+                        )
+                        .unwrap()
+                    });
+                    let writes = storage::durability_writes::Recorder::start();
+                    let prepared = prepare(
+                        &mut progress,
+                        &base,
+                        raw.clone(),
+                        &base,
+                        SyncMode::SendReceive,
+                    );
+                    let written = writes.bytes();
+                    drop(writes);
+                    assert!(prepared.plan.is_err(), "{failure}");
+                    let (first_revision, stopped_revision) = match failure {
+                        "normalization" => {
+                            assert!(matches!(&prepared.plan, Err(Error::Centeral(message))
+                                if message == "timestamp cannot advance for z"));
+                            (99, 5)
+                        }
+                        "observation" => {
+                            assert!(matches!(&prepared.plan, Err(Error::Centeral(message))
+                                if message == "sync revision cannot advance"));
+                            (20, 11)
+                        }
+                        _ => (20, 21),
+                    };
+                    assert_eq!(
+                        prepared.local.entries["a"],
+                        entry(b"observed", first_revision)
+                    );
+                    assert_eq!(
+                        prepared.local.entries["z"],
+                        entry(b"changed", stopped_revision)
+                    );
+                    assert_eq!(prepared.local.entries["zz"], entry(b"later", 30));
+                    assert_eq!(serde_json::to_value(&progress.journal).unwrap(), prior);
+                    assert_eq!(progress.append_ready, failure != "write");
+                    if let Some(fault) = &fault {
+                        assert!(matches!(&prepared.plan, Err(Error::Io(_))));
+                        assert_eq!(fault.counts().1, 1);
+                        assert_eq!(written, (FRAME_HEADER + 71) as u64);
+                        assert_eq!(&journal_bytes(&fixture)[..prefix.len()], prefix);
+                        assert!(progress.finish(&base).is_err());
+                        assert_eq!(fault.counts().1, 1);
+                    } else {
+                        assert_eq!(written, 0);
+                        assert_eq!(journal_bytes(&fixture), prefix);
+                    }
+                    drop(fault);
+                    let error = format!("{:?}", prepared.plan.as_ref().unwrap_err());
+                    let actual = (
+                        prepared.base.into_owned(),
+                        error,
+                        outcome(
+                            &fixture,
+                            &progress,
+                            prepared.local,
+                            prepared.plan.map(|_| ()),
+                            written,
+                        ),
+                    );
+                    drop(progress);
+                    let reopened = fixture.open(&base);
+                    assert_eq!(serde_json::to_value(&reopened.journal).unwrap(), prior);
+                    if let Some(expected) = &expected {
+                        assert_eq!(&actual, expected, "{failure}");
+                    } else {
+                        expected = Some(actual);
+                    }
+                }
+            }
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R80_PREPARATION=legacy|candidate selection per fresh release process"]
+        fn manifest_preparation_workload() {
+            let selection = std::env::var("R80_PREPARATION").expect("legacy|candidate");
+            let prepare: Prepare = match selection.as_str() {
+                "legacy" => legacy_prepare,
+                "candidate" => borrowed_prepare,
+                _ => panic!("R80_PREPARATION must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R80_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let case = std::env::var("R80_RETRY").unwrap_or_else(|_| "empty".into());
+            assert!(matches!(case.as_str(), "empty" | "sparse" | "dense"));
+            let retained =
+                |index: usize| case == "dense" || (case == "sparse" && index.is_multiple_of(64));
+            let path_for = |index| format!("documents/item-{index:012}.txt");
+            let base = Manifest {
+                entries: (0..count)
+                    .map(|index| {
+                        let path = path_for(index);
+                        let value = entry(path.as_bytes(), 10);
+                        (path, value)
+                    })
+                    .collect(),
+            };
+            let raw = Manifest {
+                entries: base
+                    .entries
+                    .iter()
+                    .map(|(path, value)| {
+                        let mut scan = value.clone();
+                        scan.modified_ms = 99;
+                        scan.origin = "beef".into();
+                        scan.object_key = None;
+                        (path.clone(), scan)
+                    })
+                    .collect(),
+            };
+            crate::validate_manifest(&raw).unwrap();
+            let mut remote = base.clone();
+            for (index, value) in remote.entries.values_mut().enumerate() {
+                if retained(index) {
+                    value.modified_ms = 20;
+                }
+            }
+            let fixture = Fixture::new();
+            let mut progress = fixture.open(&base);
+            let observations = || {
+                base.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| retained(*index))
+                    .map(|(_, (path, value))| {
+                        (
+                            path.clone(),
+                            Observation {
+                                before: Some(value.clone()),
+                                entry: remote.entries[path].clone(),
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let retry_count = (0..count).filter(|index| retained(*index)).count();
+            if retry_count != 0 {
+                progress.append(Event::Observe(observations())).unwrap();
+            }
+            let initial_length = progress.file_length;
+            let sequence = progress.next_sequence;
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let writes = storage::durability_writes::Recorder::start();
+            let setup_status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let setup_hwm_kib = setup_status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            let prepared = prepare(&mut progress, &base, raw, &remote, SyncMode::SendReceive);
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let written = writes.bytes();
+            drop(writes);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap();
+            let rss_kib = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+
+            // No other selector is run. All output/byte verification follows the
+            // measurement; setup and progress opening precede it for both paths.
+            assert_eq!(*prepared.base, base);
+            assert_eq!(prepared.local, remote);
+            let (merged, actions, conflicts) = prepared.plan.unwrap();
+            assert_eq!(merged, remote);
+            assert!(actions.is_empty());
+            assert_eq!(conflicts, 0);
+            assert!(progress.journal.applied.is_empty());
+            assert!(progress.journal.pending.is_none());
+            assert!(progress.journal.finishing.is_none());
+            assert!(progress.append_ready);
+            assert_eq!(progress.journal.observations.len(), retry_count);
+            let expected = observations();
+            assert_eq!(
+                serde_json::to_value(&progress.journal.observations).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            let suffix = if retry_count == 0 {
+                assert!(
+                    storage::read_optional(&fixture.state, &progress.name)
+                        .unwrap()
+                        .is_none()
+                );
+                Vec::new()
+            } else {
+                let suffix = frame(
+                    sequence,
+                    &serde_json::to_vec(&Event::Observe(expected)).unwrap(),
+                )
+                .unwrap();
+                let actual = journal_bytes(&fixture);
+                assert_eq!(&actual[initial_length as usize..], suffix);
+                assert_eq!(actual.len() as u64, progress.file_length);
+                suffix
+            };
+            assert_eq!(written, suffix.len() as u64);
+            assert_eq!(progress.file_length, initial_length + written);
+            let (_, output_hash) = json_digest_to(std::io::sink(), &merged, u64::MAX).unwrap();
+            println!(
+                "preparation={selection} retry={case} entries={count} retry_entries={retry_count} preparation_us={} cpu_ticks={cpu} append_written_bytes={written} output_sha256={} append_sha256={} setup_hwm_kib={setup_hwm_kib} rss_kib={rss_kib} {hwm}",
+                elapsed.as_micros(),
+                hex::encode(output_hash),
+                digest(&suffix)
+            );
+        }
 
         type Observer =
             fn(&mut Progress, &mut Manifest, &Manifest, &Manifest, &str, u64) -> Result<()>;
@@ -2005,7 +2647,7 @@ mod tests {
                 preserved: vec!["new".into(), "shared".into(), "new".into()],
             },
         );
-        assert_eq!(progress.overlay(&baseline), manifest(latest));
+        assert_eq!(*progress.overlay(&baseline), manifest(latest));
         assert_eq!(progress.journal.applied["a.txt"].before, before);
         assert_eq!(
             progress.preserved(),
@@ -2027,7 +2669,7 @@ mod tests {
         assert!(deleted.deleted);
         assert_eq!(deleted.modified_ms, 20);
         assert_eq!(
-            first.overlay(&baseline),
+            *first.overlay(&baseline),
             baseline,
             "observation is not publication"
         );
@@ -2064,7 +2706,7 @@ mod tests {
             .observe(&mut deleted_again, &absent, &baseline, "b", 60)
             .unwrap();
         assert_eq!(deleted_again.entries["a.txt"].modified_ms, 60);
-        assert_eq!(reopened.overlay(&baseline), baseline);
+        assert_eq!(*reopened.overlay(&baseline), baseline);
     }
 
     #[test]
@@ -2091,7 +2733,7 @@ mod tests {
         drop(progress); // Interruption after the actual rename, before commit.
         let mut recovered = fixture.open(&baseline);
         recovered.recover(&fixture.root).unwrap();
-        assert_eq!(recovered.overlay(&baseline), manifest(applied));
+        assert_eq!(*recovered.overlay(&baseline), manifest(applied));
         assert_eq!(recovered.preserved(), vec![claim.location.clone()]);
         assert_eq!(
             storage::read_optional(&claim.dir, "a.txt")
@@ -2118,7 +2760,7 @@ mod tests {
         )
         .unwrap();
         let reopened = fixture.open(&saved);
-        assert_eq!(reopened.overlay(&saved), committed);
+        assert_eq!(*reopened.overlay(&saved), committed);
         assert!(
             storage::read_optional(&fixture.state, &format!("applied-{SET}.json"))
                 .unwrap()
@@ -2167,7 +2809,7 @@ mod tests {
         fixture.root.write("a.txt", b"later local edit").unwrap();
         let mut recovered = fixture.open(&baseline);
         recovered.recover(&fixture.root).unwrap();
-        assert_eq!(recovered.overlay(&baseline), manifest(applied.clone()));
+        assert_eq!(*recovered.overlay(&baseline), manifest(applied.clone()));
         assert_eq!(
             storage::read_optional(&fixture.root, "a.txt")
                 .unwrap()
@@ -2217,7 +2859,7 @@ mod tests {
                 .unwrap(),
             normalized
         );
-        assert_eq!(ambiguous.overlay(&baseline), baseline);
+        assert_eq!(*ambiguous.overlay(&baseline), baseline);
         assert!(
             storage::read_optional(&fixture.root, "a.txt")
                 .unwrap()
@@ -2294,7 +2936,7 @@ mod tests {
             progress.finish(&expected).unwrap();
             drop(progress);
             let recovered = fixture.open(&base);
-            assert_eq!(recovered.overlay(&base), expected);
+            assert_eq!(*recovered.overlay(&base), expected);
             for path in expected.entries.keys() {
                 assert_eq!(fixture.root.read(path).unwrap(), vec![7; 64]);
             }
@@ -2374,7 +3016,7 @@ mod tests {
             let mut recovered = fixture.open(&baseline);
             recovered.recover(&fixture.root).unwrap();
             let expected = if phase == "commit" { next } else { first };
-            assert_eq!(recovered.overlay(&baseline), manifest(expected));
+            assert_eq!(*recovered.overlay(&baseline), manifest(expected));
             assert_eq!(
                 fixture.root.read("a.txt").unwrap(),
                 if phase == "commit" {
@@ -2490,7 +3132,7 @@ mod tests {
         )
         .unwrap();
         let reopened = fixture.open(&saved);
-        assert_eq!(reopened.overlay(&saved), committed);
+        assert_eq!(*reopened.overlay(&saved), committed);
         assert_eq!(fixture.root.read("a.txt").unwrap(), b"second");
         assert!(
             storage::read_optional(&fixture.state, &format!("applied-{SET}.json"))

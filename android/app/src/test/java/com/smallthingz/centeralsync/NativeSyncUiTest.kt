@@ -2075,10 +2075,30 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertTrue(sendOnly.isChecked)
         assertEquals(error, labeled.supportingView.text.toString())
         assertFalse(choose.isEnabled)
+
+        val validName = "Family notes"
+        val recoveryInput = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+        assertTrue(recoveryInput.setSelection(0, name.length()))
+        assertTrue(recoveryInput.commitText(validName, 1))
+        await("Public replacement input must correct the retained Name") { name.text.toString() == validName }
+        settleKeyboardScroll()
+        assertSame(name, editor(panel))
+        assertCaretUsable("corrected-name")
+        assertEquals(validName.length, name.selectionStart)
+        assertEquals(validName.length, name.selectionEnd)
+        assertFalse("Correcting the name must remove its supporting error", labeled.supportingView.isShown)
+        assertNull(text(panel.decor, error))
+        assertSame(choose, button(panel.decor, "Choose folder"))
+        assertTrue("A valid correction must reenable Choose folder without submitting", choose.isEnabled)
+        assertSame(sendOnly, mode(panel, SyncMode.SendOnly))
+        assertTrue(sendOnly.isChecked)
+        assertFalse(sendReceive.isChecked)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+
         tabTo(cancel)
         assertSame(cancel, button(panel.decor, "Cancel"))
         key(android.view.KeyEvent.KEYCODE_SPACE)
-        await("Keyboard Cancel must discard the oversized invalid draft") { !panel.isShowing }
+        await("Keyboard Cancel must discard the corrected draft") { !panel.isShowing }
         host.focusAttachedWindow()
         emptyWorkspace()
         click(root, "Add folder")

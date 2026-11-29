@@ -2538,27 +2538,38 @@ fn apply_record(manifest: &mut Manifest, bytes: &[u8]) -> Result<()> {
 }
 
 fn outgoing_records(merged: &Manifest, remote: &Manifest) -> Result<Vec<Vec<u8>>> {
-    let mut changed = merged
-        .entries
-        .iter()
-        .filter(|(path, entry)| remote.entries.get(*path) != Some(*entry))
-        .collect::<Vec<_>>();
+    #[derive(Serialize)]
+    struct OutgoingRecord<'a> {
+        path: &'a str,
+        entry: &'a ManifestEntry,
+    }
+
+    fn encode(path: &str, entry: &ManifestEntry) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&OutgoingRecord { path, entry })?;
+        if bytes.len() > MAX_ENTRY_RECORD_BYTES {
+            return Err(Error::Centeral("manifest entry record is too large".into()));
+        }
+        Ok(bytes)
+    }
+
+    let mut records = Vec::new();
+    let mut live = Vec::new();
     // Publish old-spelling tombstones before a case-only replacement. Every
     // completed log prefix then remains valid if publication is interrupted.
-    changed.sort_by_key(|(_, entry)| !entry.deleted);
-    changed
-        .into_iter()
-        .map(|(path, entry)| {
-            let record = serde_json::to_vec(&EntryRecord {
-                path: path.clone(),
-                entry: entry.clone(),
-            })?;
-            if record.len() > MAX_ENTRY_RECORD_BYTES {
-                return Err(Error::Centeral("manifest entry record is too large".into()));
-            }
-            Ok(record)
-        })
-        .collect()
+    for (path, entry) in &merged.entries {
+        if remote.entries.get(path) == Some(entry) {
+            continue;
+        }
+        if entry.deleted {
+            records.push(encode(path, entry)?);
+        } else {
+            live.push((path, entry));
+        }
+    }
+    for (path, entry) in live {
+        records.push(encode(path, entry)?);
+    }
+    Ok(records)
 }
 
 fn resource_metadata(set: &SyncSet) -> BTreeMap<String, String> {
@@ -7211,6 +7222,287 @@ mod tests {
         let (merged, actions, _) = merge_manifests(&state, &Manifest::default(), &state, "a", 10);
         assert_eq!(merged.entries["old.txt"], tombstone);
         assert!(actions.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "one R94_IMPL and fixture per fresh process"]
+    fn outgoing_records_workload() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Frozen 623abe6c implementation; only the function name is changed.
+        fn frozen_outgoing_records(merged: &Manifest, remote: &Manifest) -> Result<Vec<Vec<u8>>> {
+            let mut changed = merged
+                .entries
+                .iter()
+                .filter(|(path, entry)| remote.entries.get(*path) != Some(*entry))
+                .collect::<Vec<_>>();
+            // Publish old-spelling tombstones before a case-only replacement. Every
+            // completed log prefix then remains valid if publication is interrupted.
+            changed.sort_by_key(|(_, entry)| !entry.deleted);
+            changed
+                .into_iter()
+                .map(|(path, entry)| {
+                    let record = serde_json::to_vec(&EntryRecord {
+                        path: path.clone(),
+                        entry: entry.clone(),
+                    })?;
+                    if record.len() > MAX_ENTRY_RECORD_BYTES {
+                        return Err(Error::Centeral("manifest entry record is too large".into()));
+                    }
+                    Ok(record)
+                })
+                .collect()
+        }
+
+        fn cpu_ticks() -> (u64, u64) {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let mut fields = stat.rsplit_once(") ").unwrap().1.split_whitespace();
+            // The suffix starts at field 3. utime and stime are fields 14 and 15.
+            let user = fields.nth(11).unwrap().parse().unwrap();
+            let system = fields.next().unwrap().parse().unwrap();
+            (user, system)
+        }
+
+        fn memory_kib() -> (u64, u64) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kib = |key: &str| {
+                let value = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap();
+                value.split_whitespace().next().unwrap().parse().unwrap()
+            };
+            (kib("VmHWM:"), kib("VmRSS:"))
+        }
+
+        let selection = std::env::var("R94_IMPL").expect("set R94_IMPL");
+        let encode: fn(&Manifest, &Manifest) -> Result<Vec<Vec<u8>>> = match selection.as_str() {
+            "legacy" => frozen_outgoing_records,
+            "candidate" => outgoing_records,
+            _ => panic!("R94_IMPL must be legacy or candidate"),
+        };
+        let count: usize = std::env::var("R94_ENTRIES")
+            .expect("set R94_ENTRIES")
+            .parse()
+            .unwrap();
+        assert!(matches!(count, 32_000 | 128_000));
+        let repeats: usize = std::env::var("R94_REPEATS")
+            .expect("set R94_REPEATS")
+            .parse()
+            .unwrap();
+        assert!(repeats > 0);
+        let case = std::env::var("R94_CASE").expect("set R94_CASE");
+        let (expected_count, expected_tombstones, expected_live) = match (case.as_str(), count) {
+            ("unchanged", _) => (0, 0, 0),
+            ("sparse", 32_000) => (320, 160, 160),
+            ("sparse", 128_000) => (1280, 640, 640),
+            ("all-changed", _) => (count, count / 2, count / 2),
+            _ => panic!("R94_CASE must be unchanged, sparse or all-changed"),
+        };
+
+        let keyed = valid_entry(b"x", 1, "a");
+        let live = ManifestEntry {
+            object_key: None,
+            ..keyed.clone()
+        };
+        let tombstone = ManifestEntry {
+            content_hash: String::new(),
+            size: 0,
+            modified_ms: 1,
+            deleted: true,
+            origin: "a".into(),
+            chunks: 0,
+            object_key: None,
+        };
+        let row = |index: usize, merged: bool| {
+            let changed_ordinal = match case.as_str() {
+                "sparse" if index.is_multiple_of(100) => Some(index / 100),
+                "all-changed" => Some(index),
+                _ => None,
+            };
+            // Delete even-numbered changes and restore odd-numbered changes.
+            let ordinal = changed_ordinal.unwrap_or(index);
+            let remote_deleted = ordinal % 2 == 1;
+            let updated = merged && changed_ordinal.is_some();
+            let deleted = if updated {
+                !remote_deleted
+            } else {
+                remote_deleted
+            };
+            let mut entry = if deleted {
+                tombstone.clone()
+            } else if (ordinal / 2).is_multiple_of(16) {
+                keyed.clone()
+            } else {
+                live.clone()
+            };
+            entry.modified_ms = index as u64 + 1 + u64::from(updated);
+            (format!("f{index:06}"), entry)
+        };
+        let build = |merged| Manifest {
+            entries: (0..count).map(|index| row(index, merged)).collect(),
+        };
+        let merged = build(true);
+        let remote = build(false);
+        validate_manifest(&merged).unwrap();
+        validate_manifest(&remote).unwrap();
+
+        let call = || {
+            let records = black_box(encode(black_box(&merged), black_box(&remote)).unwrap());
+            assert_eq!(records.len(), expected_count);
+            records
+        };
+        for _ in 0..4 {
+            drop(call());
+        }
+        let (before_hwm, before_rss) = memory_kib();
+        let (before_user, before_sys) = cpu_ticks();
+        let start = Instant::now();
+        for _ in 1..repeats {
+            drop(call());
+        }
+        let actual = call();
+        let elapsed = start.elapsed();
+        let (after_user, after_sys) = cpu_ticks();
+        let (after_hwm, after_rss) = memory_kib();
+        let user_ticks = after_user - before_user;
+        let sys_ticks = after_sys - before_sys;
+
+        // Regenerate input metadata one row at a time, outside all measurements.
+        let mut changed_tombstones = 0;
+        let mut changed_live = 0;
+        assert_eq!(merged.entries.len(), count);
+        assert_eq!(remote.entries.len(), count);
+        for (index, (local, old)) in merged.entries.iter().zip(&remote.entries).enumerate() {
+            let (path, entry) = row(index, true);
+            assert_eq!(local, (&path, &entry));
+            let (path, entry) = row(index, false);
+            assert_eq!(old, (&path, &entry));
+            if local.1 != old.1 {
+                if local.1.deleted {
+                    changed_tombstones += 1;
+                } else {
+                    changed_live += 1;
+                }
+            }
+        }
+        assert_eq!(changed_tombstones + changed_live, expected_count);
+        assert_eq!(changed_tombstones, expected_tombstones);
+        assert_eq!(changed_live, expected_live);
+
+        // Every call uses the same immutable inputs and checks its record count.
+        // Only the final measured batch receives a full ordered byte comparison.
+        let expected = frozen_outgoing_records(&merged, &remote).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let mut output_bytes = 0usize;
+        for (index, (record, reference)) in actual.into_iter().zip(expected).enumerate() {
+            assert_eq!(record, reference, "record {index}");
+            output_bytes += record.len();
+        }
+        println!(
+            "impl={selection} case={case} entries={count} repeats={repeats} records={expected_count} output_bytes={output_bytes} elapsed_us={} user_ticks={user_ticks} sys_ticks={sys_ticks} cpu_ticks={} before_hwm_kib={before_hwm} before_rss_kib={before_rss} after_hwm_kib={after_hwm} after_rss_kib={after_rss}",
+            elapsed.as_micros(),
+            user_ticks + sys_ticks
+        );
+    }
+
+    #[test]
+    fn outgoing_records_match_frozen_order_and_bytes() {
+        let live = entry("abc", 17, "peer\"é");
+        let keyed = ManifestEntry {
+            size: 42,
+            chunks: 3,
+            object_key: Some("abc-16".into()),
+            ..live.clone()
+        };
+        let removed = ManifestEntry {
+            content_hash: String::new(),
+            size: 0,
+            modified_ms: 23,
+            deleted: true,
+            origin: "old".into(),
+            chunks: 0,
+            object_key: None,
+        };
+        let merged = Manifest {
+            entries: BTreeMap::from([
+                ("a-old".into(), removed.clone()),
+                ("é.txt".into(), live.clone()),
+                ("README".into(), keyed.clone()),
+                ("Z-old".into(), removed.clone()),
+                ("same".into(), live.clone()),
+                ("same-old".into(), removed.clone()),
+            ]),
+        };
+        let remote = Manifest {
+            entries: BTreeMap::from([
+                (
+                    "README".into(),
+                    ManifestEntry {
+                        object_key: None,
+                        ..keyed
+                    },
+                ),
+                ("a-old".into(), live.clone()),
+                ("remote-only".into(), live.clone()),
+                ("same".into(), live),
+                ("same-old".into(), removed),
+            ]),
+        };
+
+        // Wire bytes from the owned EntryRecord format, in stable deletion-first order.
+        let expected = [
+            r#"{"path":"Z-old","entry":{"content_hash":"","size":0,"modified_ms":23,"deleted":true,"origin":"old","chunks":0}}"#,
+            r#"{"path":"a-old","entry":{"content_hash":"","size":0,"modified_ms":23,"deleted":true,"origin":"old","chunks":0}}"#,
+            r#"{"path":"README","entry":{"content_hash":"abc","size":42,"modified_ms":17,"deleted":false,"origin":"peer\"é","chunks":3,"object_key":"abc-16"}}"#,
+            r#"{"path":"é.txt","entry":{"content_hash":"abc","size":1,"modified_ms":17,"deleted":false,"origin":"peer\"é","chunks":1}}"#,
+        ];
+        let records = outgoing_records(&merged, &remote).unwrap();
+        assert_eq!(
+            records.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            expected.map(str::as_bytes)
+        );
+    }
+
+    #[test]
+    fn outgoing_records_check_serialized_size_only_for_changes() {
+        for deleted in [true, false] {
+            let mut record = EntryRecord {
+                path: "é".into(),
+                entry: ManifestEntry {
+                    deleted,
+                    ..entry("abc", 1, "\"")
+                },
+            };
+            let padding = MAX_ENTRY_RECORD_BYTES - serde_json::to_vec(&record).unwrap().len();
+            record.entry.origin.push_str(&"x".repeat(padding));
+            let expected = serde_json::to_vec(&record).unwrap();
+            assert_eq!(expected.len(), MAX_ENTRY_RECORD_BYTES);
+            let mut merged = Manifest {
+                entries: BTreeMap::from([(record.path.clone(), record.entry)]),
+            };
+            assert_eq!(
+                outgoing_records(&merged, &Manifest::default()).unwrap(),
+                vec![expected]
+            );
+
+            merged
+                .entries
+                .get_mut(&record.path)
+                .unwrap()
+                .origin
+                .push('x');
+            let mut earlier = entry("short", 2, "other");
+            earlier.deleted = deleted;
+            merged.entries.insert("A".into(), earlier);
+            assert!(matches!(
+                outgoing_records(&merged, &Manifest::default()),
+                Err(Error::Centeral(message)) if message == "manifest entry record is too large"
+            ));
+            assert!(outgoing_records(&merged, &merged).unwrap().is_empty());
+        }
     }
 
     #[test]

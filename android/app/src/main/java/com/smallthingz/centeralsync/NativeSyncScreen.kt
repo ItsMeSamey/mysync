@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.ViewModelProvider
 import com.smallthingz.centeralsync.ui.theme.SyncAppearancePreference
 import com.smallthingz.centeralsync.ui.theme.SyncTheme
 import smallthingz.ui.components.NativeThemeMode
@@ -98,7 +99,11 @@ internal class NativeSyncScreen(
         }
     }
 
-    val backup = SyncBackupPresentation(repository, scope, saved, ::invalidate)
+    private val backupState = ViewModelProvider(activity).get(
+        if (embedded) "centeral.embedded.files.backup" else "centeralsync.backup",
+        SyncBackupState::class.java,
+    )
+    val backup = SyncBackupPresentation(repository, backupState, saved, ::invalidate)
     private var recoveryJob: Job? = null
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "pending_folder_picker" || key == PICKER_ERROR_KEY) pickerChanged()
@@ -188,6 +193,7 @@ internal class NativeSyncScreen(
         view.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         view.addView(bottom)
         prefs.registerOnSharedPreferenceChangeListener(listener)
+        scope.launch { backupState.changes.collect { invalidate() } }
         scope.launch { repository.recoveryChanges.collect { loadRecovery() } }
         scope.launch { owner.state.collect { invalidate() } }
         scope.launch { repository.busy.collect { invalidate() } }
@@ -681,6 +687,7 @@ internal class NativeSyncScreen(
         handler.removeCallbacks(renderTask)
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
         scope.cancel()
+        if (!activity.isChangingConfigurations) backupState.clearDetails()
         tree.unregister()
         gate?.close()
         retireDialog()

@@ -3365,11 +3365,15 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
     }
 
-    @Test fun expandedBackupAtNormalText() = expandedBackup(1f)
+    @Test @Config(sdk = [28, 35])
+    fun expandedBackupAtNormalText() = expandedBackup(1f)
 
-    @Test fun expandedBackupAtLargeText() = expandedBackup(2f)
+    @Test @Config(sdk = [28, 35])
+    fun expandedBackupAtLargeText() = expandedBackup(2f)
 
     private fun expandedBackup(scale: Float) {
+        check(fontScaleToRestore == null)
+        fontScaleToRestore = app.resources.configuration.fontScale
         RuntimeEnvironment.setFontScale(scale)
         val backups = JSONArray().apply {
             repeat(8) { i -> put(JSONObject().put("path", "notes/project-$i/review-and-restoration-details.txt")
@@ -3385,11 +3389,15 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
             for (index in 0 until backups.length()) catalog.retain(backups.getJSONObject(index).toString())
         }
         val host = standalone()
-        val root = host.get().window.decorView
+        var root = host.get().window.decorView
         click(root, "Show backup details")
         await("Full backup snapshot did not load") { text(root, "8 backups in this snapshot") != null }
+        val originalDetails = requireNotNull(root.findViewWithTag<TextView>("text:backup-text")).text.toString()
         val scroll = root.findViewWithTag<View>("card:empty")
         await("Expanded backup panel disappeared") { button(root, "Hide backup details") != null }
+        await("Folder creation actions did not become ready") {
+            button(root, "Add a folder") != null && button(root, "Add folder") != null
+        }
         val add = requireNotNull(button(root, "Add a folder"))
         add.requestRectangleOnScreen(android.graphics.Rect(0, 0, add.width, add.height), true)
         val pinned = requireNotNull(button(root, "Add folder"))
@@ -3408,8 +3416,32 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
             text(root, "New backup details are available. Refresh to view them.") != null &&
                 text(root, "8 backups in this snapshot") != null
         }
+        val originalActivity = host.get()
+        rotate(host)
+        assertNotSame(originalActivity, host.get())
+        root = host.get().window.decorView
+        await("Replacement backup panel did not finish binding its snapshot") {
+            button(root, "Hide backup details") != null && button(root, "Refresh details") != null &&
+                root.findViewWithTag<TextView>("text:backup-count") != null
+        }
+        assertEquals("Configuration recreation must not refresh the displayed backup snapshot",
+            "8 backups in this snapshot", requireNotNull(root.findViewWithTag<TextView>("text:backup-count")).text.toString())
+        assertEquals(originalDetails, requireNotNull(root.findViewWithTag<TextView>("text:backup-text")).text.toString())
+        assertNotNull(text(root, "New backup details are available. Refresh to view them."))
         click(root, "Refresh details")
         await("Refresh did not replace the retained catalog snapshot") { text(root, "9 backups in this snapshot") != null }
+        assertNull(text(root, "New backup details are available. Refresh to view them."))
+
+        click(root, "Hide backup details")
+        await("Backup details did not collapse") { button(root, "Show backup details") != null }
+        val collapsedActivity = host.get()
+        rotate(host)
+        assertNotSame(collapsedActivity, host.get())
+        root = host.get().window.decorView
+        await("Replacement backup summary did not bind") { button(root, "Show backup details") != null }
+        assertNull(button(root, "Hide backup details"))
+        assertNull(root.findViewWithTag<TextView>("text:backup-count"))
+        assertNull(root.findViewWithTag<TextView>("text:backup-text"))
     }
 
     private fun owner(host: ActivityController<MainActivity>) =

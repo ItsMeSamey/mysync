@@ -2675,6 +2675,19 @@ impl Hyperdrive {
         key_prefix: Option<&str>,
         max_entries: Option<usize>,
     ) -> Result<Vec<Entry>> {
+        self.projected_entries_under_matching(folder, key_prefix, max_entries, |entry| entry)
+            .await
+    }
+
+    // Project only after decoding each complete entry, so collectors retain the
+    // same traversal, limits and error order without retaining unwanted values.
+    async fn projected_entries_under_matching<T>(
+        &self,
+        folder: &str,
+        key_prefix: Option<&str>,
+        max_entries: Option<usize>,
+        mut project: impl FnMut(Entry) -> T,
+    ) -> Result<Vec<T>> {
         let folder_prefix = format!("{folder}/");
         let traversal_prefix = key_prefix
             .filter(|prefix| prefix.starts_with(&folder_prefix))
@@ -2708,11 +2721,11 @@ impl Hyperdrive {
                     "file list exceeds {limit} entries"
                 )));
             }
-            entries.push(Entry {
+            entries.push(project(Entry {
                 seq: item.seq,
                 key,
                 value: serde_json::from_slice(&value)?,
-            });
+            }));
         }
         Ok(entries)
     }
@@ -3390,9 +3403,20 @@ async fn mirror_candidate_keys(
     let mut keys = Vec::new();
     for prefix in prefixes {
         let folder = if prefix == "/" { "" } else { prefix.as_str() };
-        for entry in drive.list(folder, ListOptions::default()).await? {
-            if !mirror_ignored(&entry.key, ignored) {
-                keys.push(entry.key);
+        // Match list's default read view and normalization before traversal.
+        let listed = {
+            let db = drive
+                .db
+                .with_read_options(core_read_options(ReadOptions::default()))
+                .await?;
+            let view = drive.with_db(db);
+            let folder = path::normalize(folder, true)?;
+            view.projected_entries_under_matching(&folder, None, None, |entry| entry.key)
+                .await?
+        };
+        for key in listed {
+            if !mirror_ignored(&key, ignored) {
+                keys.push(key);
             }
         }
         // `mirror-drive` checks an exact non-root prefix after the ignored list
@@ -4091,6 +4115,452 @@ async fn open_manifest_core(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod mirror_key_collection {
+        use super::*;
+
+        fn strings(values: &[&str]) -> Vec<String> {
+            values.iter().map(|value| (*value).into()).collect()
+        }
+
+        #[tokio::test]
+        async fn projected_keys_preserve_complete_order_duplicates_and_selection() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            for name in [
+                "/docs",
+                "/docs/a",
+                "/docs/sub",
+                "/docs/sub/b",
+                "/other/c",
+                "/gone",
+            ] {
+                drive
+                    .put(
+                        name,
+                        name.as_bytes(),
+                        PutOptions {
+                            metadata: Some(json!({"label": name, "note": "Café 資料"})),
+                            ..PutOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            drive.delete("/gone").await.unwrap();
+            let cases = [
+                (
+                    strings(&["/"]),
+                    vec![],
+                    None,
+                    strings(&["/docs", "/docs/a", "/docs/sub", "/docs/sub/b", "/other/c"]),
+                ),
+                (
+                    strings(&["/docs", "/docs/sub", "/missing"]),
+                    vec![],
+                    None,
+                    strings(&[
+                        "/docs/a",
+                        "/docs/sub",
+                        "/docs/sub/b",
+                        "/docs",
+                        "/docs/sub/b",
+                        "/docs/sub",
+                    ]),
+                ),
+                (
+                    strings(&["/docs", "/docs/sub"]),
+                    strings(&["/docs/sub"]),
+                    None,
+                    strings(&["/docs/a", "/docs", "/docs/sub"]),
+                ),
+                (
+                    strings(&["/docs", "/docs/sub"]),
+                    strings(&["/docs"]),
+                    None,
+                    strings(&["/docs", "/docs/sub"]),
+                ),
+                (
+                    strings(&["/"]),
+                    strings(&["/"]),
+                    Some(strings(&["/docs/sub/b", "/missing", "/docs/sub/b"])),
+                    strings(&["/docs/sub/b", "/missing", "/docs/sub/b"]),
+                ),
+                (strings(&["/missing"]), vec![], None, vec![]),
+            ];
+            let version = drive.version().await.unwrap();
+            for (prefixes, ignored, explicit, expected) in cases {
+                assert_eq!(
+                    legacy_keys(&drive, &prefixes, explicit.as_deref(), &ignored)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    mirror_candidate_keys(&drive, &prefixes, explicit.as_deref(), &ignored)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+            let empty = Hyperdrive::memory().await.unwrap();
+            assert!(
+                mirror_candidate_keys(&empty, &strings(&["/"]), None, &[])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(drive.version().await.unwrap(), version);
+        }
+
+        #[tokio::test]
+        async fn projection_keeps_metadata_decoding_bounds_and_error_precedence() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            let first = drive
+                .put(
+                    "/docs/a",
+                    b"a",
+                    PutOptions {
+                        executable: true,
+                        metadata: Some(json!({"name": "a", "note": "Café"})),
+                    },
+                )
+                .await
+                .unwrap();
+            // Ordinary damaged metadata: the exact-prefix entry is read after
+            // the walk, and an ignored descendant must still be decoded.
+            drive.files().put(b"/docs", Some(b"[]")).await.unwrap();
+            drive.files().put(b"/docs/b", Some(b"{")).await.unwrap();
+            drive
+                .files()
+                .put(b"/elsewhere/a", Some(b"{"))
+                .await
+                .unwrap();
+            let expected = format!(
+                "JSON error: {}",
+                serde_json::from_slice::<FileValue>(b"{").unwrap_err()
+            );
+            let prefixes = strings(&["/docs"]);
+            let ignored = strings(&["/docs/b"]);
+            for error in [
+                legacy_keys(&drive, &prefixes, None, &ignored)
+                    .await
+                    .unwrap_err(),
+                mirror_candidate_keys(&drive, &prefixes, None, &ignored)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(&error, Error::Json(_)));
+                assert_eq!(error.to_string(), expected);
+            }
+            // Bounds exclude the damaged sibling; public Entry collection must
+            // preserve seq, key and every FileValue field, not just the key.
+            assert_eq!(
+                drive
+                    .entries_under_matching("/docs", Some("/docs/a"), None)
+                    .await
+                    .unwrap(),
+                vec![first]
+            );
+            assert_eq!(
+                drive
+                    .projected_entries_under_matching("/docs", Some("/docs/a"), None, |entry| entry
+                        .key)
+                    .await
+                    .unwrap(),
+                strings(&["/docs/a"])
+            );
+            for error in [
+                drive
+                    .entries_under_matching("/docs", None, Some(1))
+                    .await
+                    .unwrap_err(),
+                drive
+                    .projected_entries_under_matching("/docs", None, Some(1), |entry| entry.key)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(&error, Error::ResourceLimit(_)));
+                assert_eq!(
+                    error.to_string(),
+                    "resource limit exceeded: file list exceeds 1 entries"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn projected_mirror_keeps_dry_run_content_metadata_and_prune() {
+            let src = Hyperdrive::memory().await.unwrap();
+            let dst = Hyperdrive::memory().await.unwrap();
+            for (name, bytes) in [
+                ("/docs/same", "same"),
+                ("/docs/change", "new"),
+                ("/docs/new", "added"),
+                ("/docs/ignored", "ignored-new"),
+            ] {
+                src.put(name, bytes.as_bytes(), PutOptions::default())
+                    .await
+                    .unwrap();
+            }
+            for (name, bytes) in [
+                ("/docs/same", "same"),
+                ("/docs/change", "old"),
+                ("/docs/remove", "removed"),
+                ("/docs/ignored", "ignored-old"),
+                ("/outside", "outside"),
+            ] {
+                dst.put(name, bytes.as_bytes(), PutOptions::default())
+                    .await
+                    .unwrap();
+            }
+            src.put(
+                "/docs/meta",
+                b"payload",
+                PutOptions {
+                    executable: true,
+                    metadata: Some(json!({"revision": 2})),
+                },
+            )
+            .await
+            .unwrap();
+            let old_meta = dst
+                .put(
+                    "/docs/meta",
+                    b"payload",
+                    PutOptions {
+                        metadata: Some(json!({"revision": 1})),
+                        ..PutOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let before = dst.entries(EntriesOptions::default()).await.unwrap();
+            let before_version = dst.version().await.unwrap();
+            let source_before = src.entries(EntriesOptions::default()).await.unwrap();
+            for dry_run in [true, false] {
+                let report = src
+                    .mirror(
+                        &dst,
+                        MirrorOptions {
+                            prefixes: strings(&["/docs"]),
+                            ignore: strings(&["/docs/ignored"]),
+                            batch: true,
+                            preload: false,
+                            dry_run,
+                            ..MirrorOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    report.count,
+                    MirrorCounts {
+                        files: 4,
+                        add: 1,
+                        remove: 1,
+                        change: 2
+                    }
+                );
+                if dry_run {
+                    assert_eq!(
+                        dst.entries(EntriesOptions::default()).await.unwrap(),
+                        before
+                    );
+                    assert_eq!(dst.version().await.unwrap(), before_version);
+                }
+            }
+            for (name, expected) in [
+                ("/docs/same", "same"),
+                ("/docs/change", "new"),
+                ("/docs/new", "added"),
+                ("/docs/meta", "payload"),
+                ("/docs/ignored", "ignored-old"),
+                ("/outside", "outside"),
+            ] {
+                assert_eq!(dst.get(name).await.unwrap().unwrap(), expected.as_bytes());
+            }
+            assert!(dst.entry("/docs/remove", false).await.unwrap().is_none());
+            let meta = dst.entry("/docs/meta", false).await.unwrap().unwrap();
+            assert!(meta.value.executable);
+            assert_eq!(meta.value.metadata, Some(json!({"revision": 2})));
+            assert_eq!(meta.value.blob, old_meta.value.blob);
+            assert_eq!(
+                src.entries(EntriesOptions::default()).await.unwrap(),
+                source_before
+            );
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[tokio::test]
+        #[ignore = "R88_PHASE=prepare once, then legacy|candidate in fresh processes on the same local fixture"]
+        async fn mirror_key_collection_workload() {
+            fn name(index: usize) -> String {
+                format!("/files/group-{:06}/item-{index:012}.txt", index / 256)
+            }
+            fn value(index: usize, rich: bool) -> FileValue {
+                // Empty files keep this an index/metadata workload; ordinary
+                // content copying is covered by the integration test above.
+                let metadata = rich.then(
+                    || json!({"index": index, "note": format!("{index:012}:{}", "m".repeat(1024))}),
+                );
+                FileValue::file(
+                    BlobId {
+                        block_offset: 0,
+                        block_length: 0,
+                        byte_offset: 0,
+                        byte_length: 0,
+                        block_map: None,
+                    },
+                    index.is_multiple_of(2),
+                    metadata,
+                )
+            }
+            fn cpu_ticks() -> u64 {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            }
+            fn kib(status: &str, field: &str) -> u64 {
+                status
+                    .lines()
+                    .find(|line| line.starts_with(field))
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            }
+
+            let phase = std::env::var("R88_PHASE").expect("prepare|measure");
+            let directory = std::path::PathBuf::from(
+                std::env::var_os("R88_FIXTURE").expect("owned local fixture path"),
+            );
+            let count: usize = std::env::var("R88_ENTRIES")
+                .expect("entry count")
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let metadata = std::env::var("R88_METADATA").expect("compact|rich");
+            let rich = match metadata.as_str() {
+                "compact" => false,
+                "rich" => true,
+                _ => panic!("R88_METADATA must be compact or rich"),
+            };
+            if phase == "prepare" {
+                // Refuse to replace an existing fixture. Prepare each size/regime
+                // once, outside all measured processes, with bounded write batches.
+                std::fs::create_dir(&directory).unwrap();
+                let drive = Hyperdrive::create(&directory).await.unwrap();
+                for first in (0..count).step_by(1024) {
+                    let batch = drive.batch().await.unwrap();
+                    for index in first..(first + 1024).min(count) {
+                        batch
+                            .put_entry(&name(index), value(index, rich))
+                            .await
+                            .unwrap();
+                    }
+                    batch.flush().await.unwrap();
+                }
+                drive.close().await.unwrap();
+                println!("phase=prepare metadata={metadata} entries={count}");
+                return;
+            }
+            assert_eq!(phase, "measure");
+            assert!(directory.join("db").is_dir());
+            assert!(directory.join("content").is_dir());
+            let selection = std::env::var("R88_COLLECTOR").expect("legacy|candidate");
+            let legacy = match selection.as_str() {
+                "legacy" => true,
+                "candidate" => false,
+                _ => panic!("R88_COLLECTOR must be legacy or candidate"),
+            };
+            let drive = Hyperdrive::create(&directory).await.unwrap();
+            let version = drive.version().await.unwrap();
+            let prefixes = strings(&["/"]);
+            let setup_hwm = kib(
+                &std::fs::read_to_string("/proc/self/status").unwrap(),
+                "VmHWM:",
+            );
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            let keys = if legacy {
+                legacy_keys(&drive, &prefixes, None, &[]).await.unwrap()
+            } else {
+                mirror_candidate_keys(&drive, &prefixes, None, &[])
+                    .await
+                    .unwrap()
+            };
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = kib(&status, "VmHWM:");
+            let rss = kib(&status, "VmRSS:");
+
+            // Complete ordered output and input metadata oracles follow metrics.
+            // No fixture clone, full metadata list or validation pass warms setup.
+            assert_eq!(keys.len(), count);
+            for (index, key) in keys.iter().enumerate() {
+                assert_eq!(key, &name(index));
+            }
+            assert_eq!(
+                keys,
+                legacy_keys(&drive, &prefixes, None, &[]).await.unwrap()
+            );
+            let mut entries = drive
+                .entries_stream(EntriesOptions::default())
+                .await
+                .unwrap();
+            let mut seen = 0;
+            while let Some(entry) = entries.next().await {
+                let entry = entry.unwrap();
+                assert_eq!(entry.key, name(seen));
+                assert_eq!(entry.value, value(seen, rich));
+                seen += 1;
+            }
+            assert_eq!(seen, count);
+            assert_eq!(drive.version().await.unwrap(), version);
+            let key_bytes: usize = keys.iter().map(String::len).sum();
+            drive.close().await.unwrap();
+            println!(
+                "collector={selection} metadata={metadata} entries={count} keys={} key_bytes={key_bytes} collect_us={} cpu_ticks={cpu} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss} version={version}",
+                keys.len(),
+                elapsed.as_micros(),
+            );
+        }
+
+        // Frozen 0bbc26ce helper; only its function name is changed.
+        async fn legacy_keys(
+            drive: &Hyperdrive,
+            prefixes: &[String],
+            explicit: Option<&[String]>,
+            ignored: &[String],
+        ) -> Result<Vec<String>> {
+            if let Some(explicit) = explicit {
+                // `mirror-drive`'s explicit `entries` option bypasses list-level ignore.
+                return Ok(explicit.to_vec());
+            }
+            let mut keys = Vec::new();
+            for prefix in prefixes {
+                let folder = if prefix == "/" { "" } else { prefix.as_str() };
+                for entry in drive.list(folder, ListOptions::default()).await? {
+                    if !mirror_ignored(&entry.key, ignored) {
+                        keys.push(entry.key);
+                    }
+                }
+                // `mirror-drive` checks an exact non-root prefix after the ignored list
+                // traversal, so the prefix entry itself is not filtered by `ignore`.
+                if prefix != "/" && drive.entry(prefix, false).await?.is_some() {
+                    keys.push(prefix.clone());
+                }
+            }
+            Ok(keys)
+        }
+    }
 
     #[tokio::test]
     async fn put_get_and_metadata_round_trip() {

@@ -61,7 +61,13 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
                 topMargin = context.dp(4)
             })
         }
-        val firstMove = orderedRows.indices.firstOrNull { getChildAt(it) !== orderedRows[it] } ?: return
+        // The desired prefix can stay in place even when displaced rows precede it.
+        // Moving only the remaining suffix to the end puts that prefix at the front.
+        var firstMove = 0
+        for (index in 0 until childCount) {
+            if (firstMove < orderedRows.size && getChildAt(index) === orderedRows[firstMove]) firstMove++
+        }
+        if (firstMove == orderedRows.size) return
         // Reorder the tail in place so focus and input connections stay on their existing views.
         for (index in firstMove until orderedRows.size) {
             val row = orderedRows[index]

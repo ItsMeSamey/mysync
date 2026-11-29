@@ -76,7 +76,7 @@ class SyncSetupFocusInputTest : NativeSyncFrameTest() {
         assertFalse(button.hasFocus())
     }
 
-    // Installed only by the two reconciliation tests. Keep the framework shadows and real
+    // Installed only by the reconciliation tests. Keep the framework shadows and real
     // child movement, observing only the particular LinearLayout selected by the test.
     @Implements(ViewGroup::class)
     open class RowMoveShadow : ShadowViewGroup() {
@@ -168,6 +168,35 @@ class SyncSetupFocusInputTest : NativeSyncFrameTest() {
         assertRetainedEditor(editor)
         assertTrue("Removal must not remove or reattach a surviving row", hierarchyChanges.isEmpty())
         assertTrue("Ordered survivors need no moves after removal", moves.movedChildren.isEmpty())
+    }
+
+    @Test @Config(sdk = [28, 35], shadows = [RowMoveShadow::class, RowLayoutShadow::class])
+    fun movingFirstRowToEndDoesNotMoveTheRetainedEditorOrFollowingRow() {
+        val editor = retainedRowEditor()
+        val first = rows.getChildAt(0)
+        val last = rows.getChildAt(2)
+        val moves = Shadow.extract<RowMoveShadow>(rows).apply { observing = true }
+        rows.bringChildToFront(last)
+        assertEquals(listOf(last), moves.movedChildren)
+        moves.movedChildren.clear()
+        val hierarchyChanges = mutableListOf<View>()
+        rows.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View, child: View) { hierarchyChanges.add(child) }
+            override fun onChildViewRemoved(parent: View, child: View) { hierarchyChanges.add(child) }
+        })
+
+        bindTestRows(listOf("draft", "last", "first"))
+        assertEquals(listOf(editor, last, first), rowViews())
+        await("The rotated rows must finish natural layout") { !rows.isLayoutRequested && rows.isLaidOut }
+        assertRetainedEditor(editor)
+        assertTrue("Reordering must keep every surviving row attached", hierarchyChanges.isEmpty())
+        assertEquals("Only the displaced first row needs to move", listOf(first), moves.movedChildren)
+
+        moves.movedChildren.clear()
+        bindTestRows(listOf("draft", "last", "first"))
+        assertEquals(listOf(editor, last, first), rowViews())
+        assertTrue("An unchanged order must perform no moves", moves.movedChildren.isEmpty())
+        assertRetainedEditor(editor)
     }
 
     @Test @Config(sdk = [28, 35], shadows = [RowMoveShadow::class, RowLayoutShadow::class])

@@ -858,6 +858,26 @@ fn owned_response_json(
     provider_generation: Option<&str>,
     compact_files_wait: bool,
 ) -> Result<String, String> {
+    if matches!(
+        response,
+        Response::Value(_) | Response::ValueRange(_) | Response::Blocks(_)
+    ) {
+        // Compact encoding only changes event replies. These byte replies keep
+        // the derived wire shape and append generation in the same order as the
+        // legacy DOM (Main enables serde_json/preserve_order via Hyperdrive).
+        #[derive(serde::Serialize)]
+        struct ByteResponse<'a> {
+            #[serde(flatten)]
+            response: &'a Response,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider_generation: Option<&'a str>,
+        }
+        return serde_json::to_string(&ByteResponse {
+            response,
+            provider_generation,
+        })
+        .map_err(|error| error.to_string());
+    }
     let mut value = if compact_files_wait {
         serde_json::to_value(centeral_sdk::compact_event_reply(response))
     } else {
@@ -1468,6 +1488,243 @@ pub fn account_path(files_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod byte_response_codec {
+        use super::*;
+        use centeral_sdk::protocol::ValueRange;
+        use sha2::{Digest, Sha256};
+        use std::time::{Duration, Instant};
+
+        // Freeze the existing byte-only DOM codec as an independent wire oracle.
+        fn legacy_json(response: &Response, generation: Option<&str>, compact: bool) -> String {
+            assert!(matches!(
+                response,
+                Response::Value(_) | Response::ValueRange(_) | Response::Blocks(_)
+            ));
+            let mut value = if compact {
+                serde_json::to_value(centeral_sdk::compact_event_reply(response))
+            } else {
+                serde_json::to_value(response)
+            }
+            .unwrap();
+            if let Some(generation) = generation {
+                value.as_object_mut().unwrap().insert(
+                    "provider_generation".into(),
+                    serde_json::Value::String(generation.into()),
+                );
+            }
+            serde_json::to_string(&value).unwrap()
+        }
+
+        fn assert_wire(response: &Response) {
+            for generation in [None, Some(""), Some("quoted\"\\\n\t café/雪")] {
+                for compact in [false, true] {
+                    let expected = legacy_json(response, generation, compact);
+                    let actual = owned_response_json(response, generation, compact).unwrap();
+                    assert_eq!(actual, expected);
+                    let parsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
+                    assert_eq!(
+                        parsed,
+                        serde_json::from_str::<serde_json::Value>(&expected).unwrap()
+                    );
+                    assert_eq!(
+                        parsed
+                            .get("provider_generation")
+                            .and_then(serde_json::Value::as_str),
+                        generation
+                    );
+                    assert_eq!(
+                        actual,
+                        owned_response_json(response, generation, !compact).unwrap()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn wire_contract_preserves_bytes_null_empty_metadata_and_compact_flag() {
+            assert_wire(&Response::Value(None));
+            assert_wire(&Response::Value(Some(vec![])));
+            assert_wire(&Response::Blocks(vec![]));
+            assert_wire(&Response::Blocks(vec![vec![], vec![]]));
+            for byte in 0..=255u8 {
+                assert_wire(&Response::Value(Some(vec![byte])));
+            }
+            let all_bytes: Vec<u8> = (0..=255).collect();
+            assert_wire(&Response::Value(Some(all_bytes.clone())));
+            assert_wire(&Response::Blocks(vec![
+                all_bytes.clone(),
+                vec![],
+                vec![255, 0],
+            ]));
+            for value in [None, Some(vec![]), Some(all_bytes)] {
+                for content_hash in [None, Some(String::new()), Some("hash\"\\\n雪".into())] {
+                    for total_size in [0, 9_007_199_254_740_993, u64::MAX] {
+                        assert_wire(&Response::ValueRange(ValueRange {
+                            value: value.clone(),
+                            content_hash: content_hash.clone(),
+                            total_size,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Independent SHA-256 fixtures for the current insertion-ordered JSON,
+        // including the envelope. Workloads never construct a reference Value DOM:
+        // doing so would contaminate the candidate's process memory high-water mark.
+        fn workload_fixture(
+            kind: &str,
+            generation: bool,
+        ) -> (Response, usize, usize, &'static str) {
+            let size = if kind == "blocks" {
+                16 * 1024
+            } else {
+                32 * 1024
+            };
+            let bytes = (0..=255u8).cycle().take(size).collect();
+            let (response, wire_bytes, digest) = match (kind, generation) {
+                ("value", false) => (
+                    Response::Value(Some(bytes)),
+                    117019,
+                    "291aea9c82fe935dcaf69564fac37baaef58a308e683cbb284520ff397d5da00",
+                ),
+                ("value", true) => (
+                    Response::Value(Some(bytes)),
+                    117058,
+                    "0002bb06264ed5198f4e5af58ddd50173e6a177c57c353548744e97c3c7b7fdc",
+                ),
+                ("value_range", false) => (
+                    Response::ValueRange(ValueRange {
+                        value: Some(bytes),
+                        content_hash: Some("fixture-hash".into()),
+                        total_size: 67_108_881,
+                    }),
+                    117087,
+                    "4e08e61ce9707459642047a6e5b739e3c5c957b62f800fe1f748af8564e14f7b",
+                ),
+                ("value_range", true) => (
+                    Response::ValueRange(ValueRange {
+                        value: Some(bytes),
+                        content_hash: Some("fixture-hash".into()),
+                        total_size: 67_108_881,
+                    }),
+                    117126,
+                    "cb212db67f6845b367c137010d74e6ae4814954d62af19786eedeb7f09b4357c",
+                ),
+                ("blocks", false) => (
+                    Response::Blocks(vec![bytes]),
+                    58526,
+                    "c942cc386ec0756c3bf8438426516f614a994656c55f6d09e0e70d470ca7a74d",
+                ),
+                ("blocks", true) => (
+                    Response::Blocks(vec![bytes]),
+                    58565,
+                    "6a713545032dfe73ab76b1b17b699b185fc2e33f66b3f1df78dc1b8f4090bec0",
+                ),
+                _ => panic!("unknown byte codec workload"),
+            };
+            (response, size, wire_bytes, digest)
+        }
+
+        #[test]
+        fn workload_fixtures_match_legacy_wire_and_payload() {
+            for kind in ["value", "value_range", "blocks"] {
+                for generation in [false, true] {
+                    let (response, size, wire_bytes, digest) = workload_fixture(kind, generation);
+                    let generation = generation.then_some("codec-workload");
+                    for compact in [false, true] {
+                        let expected = legacy_json(&response, generation, compact);
+                        assert_eq!(expected.len(), wire_bytes);
+                        assert_eq!(hex::encode(Sha256::digest(expected.as_bytes())), digest);
+                        let actual = owned_response_json(&response, generation, compact).unwrap();
+                        assert_eq!(actual, expected);
+                        let parsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
+                        let data = match kind {
+                            "value" => &parsed["data"],
+                            "value_range" => &parsed["data"]["value"],
+                            "blocks" => &parsed["data"][0],
+                            _ => unreachable!(),
+                        };
+                        let bytes = data.as_array().unwrap();
+                        assert_eq!(bytes.len(), size);
+                        for (index, byte) in bytes.iter().enumerate() {
+                            assert_eq!(byte.as_u64(), Some((index % 256) as u64));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn memory_kib() -> (Option<u64>, Option<u64>) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let field = |name| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix(name)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+            };
+            (field("VmRSS:"), field("VmHWM:"))
+        }
+
+        fn workload(kind: &str) {
+            assert!(!cfg!(debug_assertions), "run this workload with --release");
+            for generation in [false, true] {
+                let (response, size, wire_bytes, digest) = workload_fixture(kind, generation);
+                let expected_digest = hex::decode(digest).unwrap();
+                let generation = generation.then_some("codec-workload");
+                let iterations = 64 * 1024 * 1024 / size;
+                for trial in 1..=3 {
+                    let before = memory_kib();
+                    let wall_start = Instant::now();
+                    let mut serialization = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let start = Instant::now();
+                        let wire =
+                            owned_response_json(std::hint::black_box(&response), generation, false)
+                                .unwrap();
+                        serialization += start.elapsed();
+                        assert_eq!(wire.len(), wire_bytes);
+                        assert_eq!(Sha256::digest(wire.as_bytes())[..], expected_digest[..]);
+                    }
+                    let wall = wall_start.elapsed();
+                    let after = memory_kib();
+                    println!(
+                        "byte_codec kind={kind} generation={} trial={trial} payload_mib=64 replies={iterations} wire_bytes={wire_bytes} serialize_seconds={:.6} serialize_mib_s={:.3} wall_seconds={:.6} rss_before_kib={:?} rss_after_kib={:?} hwm_before_kib={:?} hwm_after_kib={:?} sha256={digest}",
+                        generation.is_some(),
+                        serialization.as_secs_f64(),
+                        64.0 / serialization.as_secs_f64(),
+                        wall.as_secs_f64(),
+                        before.0,
+                        after.0,
+                        before.1,
+                        after.1,
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "64 MiB per trial; run alone in a fresh release test process with --nocapture"]
+        fn workload_value_32_kib() {
+            workload("value");
+        }
+
+        #[test]
+        #[ignore = "64 MiB per trial; run alone in a fresh release test process with --nocapture"]
+        fn workload_value_range_32_kib() {
+            workload("value_range");
+        }
+
+        #[test]
+        #[ignore = "64 MiB per trial; run alone in a fresh release test process with --nocapture"]
+        fn workload_blocks_16_kib() {
+            workload("blocks");
+        }
+    }
 
     #[test]
     fn files_compact_wait_opt_in_is_scoped_to_the_exact_files_read() {

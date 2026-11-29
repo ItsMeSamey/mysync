@@ -25,10 +25,14 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.WindowCompat
+import androidx.core.view.descendants
 import com.smallthingz.centeral.MainPageRows
+import com.smallthingz.centeral.MainRootPeople
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -54,8 +58,10 @@ import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import smallthingz.ui.components.NativeStatusBarProtection
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
+import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.controls.textSurfaceForeground
 import smallthingz.ui.controls.textSurfaceRange
+import smallthingz.ui.text.view.ParagraphView
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE, application = Application::class)
@@ -670,6 +676,129 @@ class CenteralNativeUiTest {
                     editor.text.append("!")
                     assertEquals(listOf("Updated draft!"), changedValueChanges)
                     assertEquals(listOf("Family notes edited"), latestChanges)
+                }
+            }
+        } finally {
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPause)
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w480dp-h1000dp-mdpi")
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun peopleGroupCountReadsDoNotGrowWithPeopleAndKeepRetainedCounts() {
+        class CountingMembers : JSONArray() {
+            var reads = 0
+            override fun optJSONObject(index: Int): JSONObject? {
+                reads++
+                return super.optJSONObject(index)
+            }
+        }
+        fun member(key: Any) = JSONObject().put("public_key", key)
+        val alpha = member("alpha")
+        val members = listOf(
+            CountingMembers().apply { put(alpha); put(member("alpha")); put(JSONObject()) },
+            CountingMembers().apply { put(member("alpha")); put(member("")); put(member("Case")) },
+            CountingMembers().apply { put(member("beta")); put(member(7)) },
+            CountingMembers().apply { put("not an object"); put(JSONObject.NULL); put(JSONArray()) },
+        )
+        val groups = JSONArray().apply {
+            members.forEachIndexed { index, entries ->
+                put(JSONObject().put("id", if (index < 2) "repeated" else "group-$index")
+                    .put("name", "Group $index").put("members", entries))
+            }
+        }
+        val keys = listOf("alpha", "beta", "zero", "", null, "ALPHA", "Case", "7")
+        fun snapshot(count: Int) = JSONObject().put("local_public_key", "local").put("groups", groups)
+            .put("people", JSONArray().apply {
+                repeat(count) { index ->
+                    put(JSONObject().put("display_name", "Person $index").put("status", "offline").apply {
+                        (if (index < keys.size) keys[index] else "extra-$index")?.let { put("public_key", it) }
+                    })
+                }
+            }).put("connection_requests", JSONArray().put(JSONObject()
+                .put("id", "display-only-request").put("public_key", "pending").put("incoming", true)))
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        try {
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                controller.create()
+                val activity = controller.get()
+                CenteralNativeUi(activity, dark = false).use { ui ->
+                    MainRootPeople(activity, ui).use { people ->
+                        fun bind(count: Int) = people.bind(snapshot(count), "local", 1L, 1L, null,
+                            onPermissionChange = { error("Unexpected mutation") },
+                            onCreateGroup = { error("Unexpected create") },
+                            onRefresh = { error("Unexpected refresh callback") },
+                            mutationsEnabled = false, responsesEnabled = false, connectionReviewOpen = false,
+                            onConnect = { error("Unexpected connect") },
+                            onRespond = { _, _ -> error("Unexpected response") },
+                            onDisconnect = { error("Unexpected disconnect") },
+                            onCancelRequest = { _, _ -> error("Unexpected cancel request") },
+                            onDeleteGroup = { error("Unexpected delete") })
+                        val root = people.view as ViewGroup
+                        fun row(index: Int) = root.descendants.single { it.contentDescription == "View Person $index" }
+                        fun assertCounts(expected: List<Int>) {
+                            expected.forEachIndexed { index, count ->
+                                val card = row(index) as ViewGroup
+                                assertTrue(card.isAttachedToWindow && card.isShown)
+                                val label = if (count == 1) "1 configured group" else "$count configured groups"
+                                assertEquals(label, card.descendants.filterIsInstance<ParagraphView>()
+                                    .single { it.getText().endsWith("configured group") || it.getText().endsWith("configured groups") }.getText())
+                            }
+                        }
+                        fun measuredBind(count: Int): Int {
+                            members.forEach { it.reads = 0 }
+                            bind(count)
+                            // Snapshot the synchronous bind only, before assertions or queued framework work.
+                            return members.sumOf { it.reads }
+                        }
+                        bind(8)
+                        activity.setContentView(ScrollView(ui.context).apply { addView(root) })
+                        val previous = System.setProperty("robolectric.areWindowsMarkedVisible", "true")
+                        try { controller.start().postCreate(null).resume().visible() } finally {
+                            if (previous == null) System.clearProperty("robolectric.areWindowsMarkedVisible")
+                            else System.setProperty("robolectric.areWindowsMarkedVisible", previous)
+                        }
+                        awaitAttachment(root, attached = true)
+                        controller.windowFocusChanged(true)
+                        shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                        val decor = activity.window.decorView
+                        decor.measure(View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY))
+                        decor.layout(0, 0, 480, 1000)
+                        decor.viewTreeObserver.dispatchOnPreDraw()
+                        val beforeCalibration = members[0].reads
+                        assertSame(alpha, members[0].optJSONObject(0))
+                        assertEquals("The real array read must be counted", beforeCalibration + 1, members[0].reads)
+                        val eightReads = measuredBind(8)
+                        val retained = (0 until 8).map(::row)
+                        val expected = listOf(2, 1, 0, 2, 2, 0, 1, 1)
+                        assertCounts(expected)
+                        val sixteenReads = measuredBind(16)
+                        assertCounts(expected + List(8) { 0 })
+                        retained.forEachIndexed { index, view -> assertSame(view, row(index)) }
+                        val disclosure = root.descendants.filterIsInstance<NativeMaterialButtonView>()
+                            .single { it.label.getText() == "Hide identity" }
+                        assertTrue(disclosure.performClick())
+                        assertEquals("Identity details", disclosure.label.getText())
+                        assertCounts(expected + List(8) { 0 })
+                        retained.forEachIndexed { index, view -> assertSame(view, row(index)) }
+
+                        // The same input arrays now carry a new snapshot's membership values.
+                        members[0].put(0, member("beta"))
+                        members[0].put(1, member("zero"))
+                        bind(16)
+                        assertCounts(listOf(1, 2, 1, 2, 2, 0, 1, 1) + List(8) { 0 })
+                        retained.forEachIndexed { index, view -> assertSame(view, row(index)) }
+                        assertTrue("Existing group rendering still reads member objects", eightReads > 0)
+                        assertEquals("Doubling people must not repeat traversal of the fixed group member arrays",
+                            eightReads, sixteenReads)
+                    }
                 }
             }
         } finally {

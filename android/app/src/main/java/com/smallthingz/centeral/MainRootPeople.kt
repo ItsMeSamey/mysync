@@ -123,6 +123,19 @@ internal class MainRootPeople(
         val labels = connectionListLabels(people)
         val (incoming, outgoing) = snapshot.array("connection_requests").partition { it.optBoolean("incoming") }
         val keys = people.groupingBy { it.optString("public_key") }.eachCount()
+        val membershipsByPerson = mutableMapOf<String, Int>()
+        if (people.isNotEmpty()) {
+            val counted = HashSet<String>()
+            for (group in groups) {
+                counted.clear()
+                for (member in group.array("members")) {
+                    val key = member.optString("public_key")
+                    if (key in keys && counted.add(key)) {
+                        membershipsByPerson[key] = (membershipsByPerson[key] ?: 0) + 1
+                    }
+                }
+            }
+        }
         val groupIds = groups.groupingBy { it.optString("id") }.eachCount()
         fun requestIdentity(request: JSONObject): String {
             val id = request.optString("id")
@@ -162,7 +175,7 @@ internal class MainRootPeople(
                 }
                 people.forEachIndexed { index, person ->
                     val key = person.optString("public_key")
-                    val memberships = groups.count { group -> group.array("members").any { it.optString("public_key") == key } }
+                    val memberships = membershipsByPerson[key] ?: 0
                     val memberLabel = if (memberships == 1) "1 configured group" else "$memberships configured groups"
                     val title = labels[index]
                     val enabled = key.isNotBlank() && keys[key] == 1

@@ -52,7 +52,7 @@ internal class MainRootDashboard(
     private val devices = MainRootDevices(activity, ui, saved?.getBundle("devices"))
     private val people = MainRootPeople(activity, ui, saved?.getBundle("people"))
     private val settings = MainRootSettings(ui, saved, debugLogout, canChangeTheme)
-    private val savedApps = MainRootSavedApps(ui)
+    private val savedApps = MainRootSavedApps(ui, saved?.getBundle("apps"))
     private val appAccess = NativeLocalIntegrationAccessSection(ui)
     private val network by lazy { NetworkWorkspace(ui, tunnels, internet,
         { navigate(MobileTab.Overview) }, { navigate(MobileTab.People) }, saved?.getBundle("network")) }
@@ -536,6 +536,7 @@ internal class MainRootDashboard(
         putString("recipient", requestRecipient?.toJson()?.toString())
         putBundle("devices", devices.saveState())
         putBundle("people", people.saveState())
+        putBundle("apps", savedApps.saveState())
         putBundle("network", if (networkUsed) network.saveState() else saved?.getBundle("network"))
         for (route in mobileDestinations) putInt("scroll." + route.name,
             pages[route]?.saveScrollPosition() ?: saved?.getInt("scroll." + route.name) ?: 0)

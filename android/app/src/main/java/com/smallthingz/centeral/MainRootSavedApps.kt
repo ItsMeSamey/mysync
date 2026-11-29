@@ -1,16 +1,17 @@
 package com.smallthingz.centeral
 
 import android.graphics.Typeface
+import android.os.Bundle
 import android.view.View
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
 import org.json.JSONObject
 import smallthingz.ui.text.NativeTypographyRole
 
-internal class MainRootSavedApps(private val ui: CenteralNativeUi) : AutoCloseable {
+internal class MainRootSavedApps(private val ui: CenteralNativeUi, saved: Bundle?) : AutoCloseable {
     private val rows = MainPageRows(ui)
     val view: View get() = rows.column
-    private val expanded = mutableSetOf<String>()
+    private val expanded = saved?.getStringArrayList("expanded")?.toMutableSet() ?: mutableSetOf()
     private var renderPage: (() -> Unit)? = null
     private var closed = false
 
@@ -121,6 +122,10 @@ internal class MainRootSavedApps(private val ui: CenteralNativeUi) : AutoCloseab
             }
         }.ifBlank { "No external access" }
         return "${optString("transport").uppercase()} · ${optString("host")}:${optInt("port")}\nAccess: $allowed"
+    }
+
+    fun saveState() = Bundle().apply {
+        putStringArrayList("expanded", ArrayList(expanded))
     }
 
     override fun close() {

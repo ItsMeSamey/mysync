@@ -3439,13 +3439,28 @@ class DashboardRowIdentityTest {
     }
 
     @Test
-    fun appResourcesStaySubordinateAndFollowTheirCurrentRegistration() {
+    @Config(sdk = [28, 35])
+    fun appResourcesStaySubordinateAndFollowTheirCurrentRegistration() = verifyAppResources(recreateExpanded = false)
+
+    @Test
+    @Config(sdk = [28, 35])
+    fun appResourceExpansionSurvivesVisibleAndHiddenActivityRecreation() {
+        check(!mainSyncNaturalFrames)
+        mainSyncNaturalFrames = true
+        try {
+            verifyAppResources(recreateExpanded = true)
+        } finally {
+            mainSyncNaturalFrames = false
+        }
+    }
+
+    private fun verifyAppResources(recreateExpanded: Boolean) {
         val alpha = "fixture.alpha"
         val beta = "fixture.beta"
         val firstId = "resource-alpha-" + "a".repeat(64)
         val secondId = "resource-alpha-" + "b".repeat(64)
         val betaId = "resource-beta-" + "c".repeat(64)
-        fun appSnapshot(includeAlpha: Boolean = true): String = JSONObject(snapshot()).apply {
+        fun appSnapshot(includeAlpha: Boolean = true, alphaResourceName: String = "Alpha files"): String = JSONObject(snapshot()).apply {
             put("apps", JSONArray().apply {
                 if (includeAlpha) put(JSONObject().put("id", alpha).put("display_name", "Alpha integration"))
                 put(JSONObject().put("id", beta).put("display_name", "Beta integration"))
@@ -3455,7 +3470,7 @@ class DashboardRowIdentityTest {
                     .put("key", JSONObject().put("app_id", app).put("resource_id", id))
                     .put("display_name", name).put("kind", "key_value")
                 if (includeAlpha) {
-                    put(resource(alpha, firstId, "Alpha files"))
+                    put(resource(alpha, firstId, alphaResourceName))
                     put(resource(alpha, secondId, "Alpha manifest"))
                 }
                 put(resource(beta, betaId, "Beta data"))
@@ -3465,13 +3480,30 @@ class DashboardRowIdentityTest {
             it.actionable && it.contentDescription != null && it.contentDescription == "Details for $title"
         }
         withDashboard(appSnapshot()) { controller, owner ->
-            openPrimary(controller, "Apps")
-            awaitFrame(controller, "saved integrations with collapsed resource disclosures") {
-                detailsAction(activityNodes(controller), "Alpha integration") != null &&
-                    detailsAction(activityNodes(controller), "Beta integration") != null
+            fun awaitRegistrations() {
+                // Wait for current registration controls, never for the expansion under test.
+                awaitFrame(controller, "current Alpha and Beta registration controls") {
+                    listOf("Alpha integration", "Beta integration").all { title ->
+                        detailsAction(activityNodes(controller), title)?.let {
+                            it.isAttachedToWindow && it.isShown && it.isLaidOut && !it.isLayoutRequested
+                        } == true
+                    }
+                }
             }
+            fun reveal(node: View) {
+                awaitFrame(controller, "measured saved-app control or resource") {
+                    node.isLaidOut && !node.isLayoutRequested && node.width > 0 && node.height > 0
+                }
+                node.requestRectangleOnScreen(android.graphics.Rect(0, 0, node.width, node.height), true)
+                awaitFrame(controller, "complete saved-app control or resource in the current window") {
+                    node.isShown && node.nativeLocalFullyVisibleIn(controller.get().window.decorView)
+                }
+            }
+            if (recreateExpanded) openMeasuredPrimary(controller, "Apps") else openPrimary(controller, "Apps")
+            awaitRegistrations()
             assertFalse(activityNodes(controller).any { hasText(it, "Alpha files") || hasText(it, "Beta data") })
             val toggle = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
+            reveal(toggle)
             assertEquals("Collapsed", toggle.nativeStateDescription)
             assertTrue("Details retains a 48dp visible target in the mdpi fixture", toggle.boundsInRoot.height >= 48f)
             assertTrue(activityNodes(controller).any { hasText(it, "1 resource") })
@@ -3494,11 +3526,47 @@ class DashboardRowIdentityTest {
             val measured = textGeometry(identity)
             assertEquals(firstId, measured.source)
             assertFalse(measured.didOverflowWidth)
-            click(expanded)
+            if (recreateExpanded) {
+                for (hideApps in listOf(false, true)) {
+                    if (hideApps) openMeasuredPrimary(controller, "People")
+                    // The second hidden recreation saves a dashboard whose Apps page has never bound.
+                    repeat(if (hideApps) 2 else 1) {
+                        if (hideApps) awaitFrame(controller, "People route keeps Apps unbound") {
+                            button(activityNodes(controller), "Connect another account") != null &&
+                                detailsAction(activityNodes(controller), "Alpha integration") == null
+                        }
+                        recreateDashboard(controller)
+                    }
+                    if (hideApps) openMeasuredPrimary(controller, "Apps")
+                    awaitRegistrations()
+                    val restored = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
+                    assertNotSame(toggle, restored)
+                    assertEquals("Activity recreation must retain the chosen Apps disclosure", "Expanded",
+                        restored.nativeStateDescription)
+                    assertEquals("Collapsed", requireNotNull(detailsAction(activityNodes(controller), "Beta integration"))
+                        .nativeStateDescription)
+                    assertTrue(activityNodes(controller).any { hasText(it, secondId) })
+                    assertFalse(activityNodes(controller).any { hasText(it, betaId) || hasText(it, "Beta data") })
+                    val restoredIdentity = activityNodes(controller).first { hasText(it, firstId) && hasTextLayout(it) }
+                    assertNotSame(identity, restoredIdentity)
+                    reveal(restored)
+                    reveal(restoredIdentity)
+                }
+            }
+            val collapse = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
+            reveal(collapse)
+            click(collapse)
             awaitFrame(controller, "resource details collapse without changing saved data") {
                 detailsAction(activityNodes(controller), "Alpha integration") != null &&
                     activityNodes(controller).none { hasText(it, firstId) }
             }
+            recreateDashboard(controller)
+            awaitRegistrations()
+            for (title in listOf("Alpha integration", "Beta integration")) {
+                assertEquals("Explicitly collapsed details must stay collapsed", "Collapsed",
+                    requireNotNull(detailsAction(activityNodes(controller), title)).nativeStateDescription)
+            }
+            assertFalse(activityNodes(controller).any { hasText(it, firstId) || hasText(it, betaId) })
             click(requireNotNull(detailsAction(activityNodes(controller), "Alpha integration")))
             awaitFrame(controller, "Alpha details reopened") { activityNodes(controller).any { hasText(it, firstId) } }
             NoNativeLibrary.snapshot.set(appSnapshot(includeAlpha = false))
@@ -3507,6 +3575,26 @@ class DashboardRowIdentityTest {
                     detailsAction(activityNodes(controller), "Beta integration") != null
             }
             assertFalse(activityNodes(controller).any { hasText(it, betaId) })
+            recreateDashboard(controller)
+            awaitFrame(controller, "replacement dashboard observes the removed registration") {
+                detailsAction(activityNodes(controller), "Beta integration") != null &&
+                    detailsAction(activityNodes(controller), "Alpha integration") == null
+            }
+            NoNativeLibrary.snapshot.set(appSnapshot(alphaResourceName = "Current Alpha files"))
+            awaitRegistrations()
+            for (title in listOf("Alpha integration", "Beta integration")) {
+                assertEquals("A removed registration must not recover stale expansion", "Collapsed",
+                    requireNotNull(detailsAction(activityNodes(controller), title)).nativeStateDescription)
+            }
+            assertFalse(activityNodes(controller).any { hasText(it, firstId) || hasText(it, betaId) })
+            val readded = requireNotNull(detailsAction(activityNodes(controller), "Alpha integration"))
+            reveal(readded)
+            click(readded)
+            awaitFrame(controller, "readded registration shows its current synthetic resource") {
+                activityNodes(controller).any { hasText(it, "Current Alpha files") }
+            }
+            reveal(activityNodes(controller).first { hasText(it, "Current Alpha files") && hasTextLayout(it) })
+            assertFalse(activityNodes(controller).any { hasText(it, "Alpha files") || hasText(it, "Beta data") })
             assertTrue(NoNativeLibrary.requests.isEmpty())
             assertNull(owner.snapshot().dashboard.operation)
         }

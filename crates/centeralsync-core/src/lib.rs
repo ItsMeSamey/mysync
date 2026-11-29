@@ -2140,7 +2140,7 @@ fn reconcile_baseline_spellings_with(
     // Each raw directory gets one chosen spelling, reused by every descendant.
     // The flag blocks deeper overrides after an ambiguous or missing alias.
     let mut parents: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    let mut projected = BTreeMap::new();
+    let mut projected: Option<BTreeMap<String, ManifestEntry>> = None;
     for (path, entry) in &scanned.entries {
         let (raw_parent, raw_name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut prefix = String::new();
@@ -2203,17 +2203,31 @@ fn reconcile_baseline_spellings_with(
         if chosen_name != raw_name && !same_file(path, &requested)? {
             requested = joined(&chosen_parent, raw_name);
         }
-        if projected.insert(requested.clone(), entry.clone()).is_some() {
+        if projected.is_none() && requested != *path {
+            // Earlier paths kept their spelling. Materialize only that prefix
+            // once a change actually requires an owned replacement manifest.
+            let mut prefix = BTreeMap::new();
+            for (path, entry) in scanned.entries.range(..path.clone()) {
+                prefix.insert(path.clone(), entry.clone());
+            }
+            projected = Some(prefix);
+        }
+        if let Some(projected) = &mut projected
+            && projected.insert(requested.clone(), entry.clone()).is_some()
+        {
             return Err(Error::UnsafePath(format!(
                 "ambiguous normalized baseline spelling: {requested}"
             )));
         }
     }
-    let projected = Manifest { entries: projected };
-    validate_manifest(&projected)?;
-    // Commit only after the entire parent plan and all identities agree.
-    // Content metadata, baseline tombstones and journal state remain intact.
-    *scanned = projected;
+    if let Some(entries) = projected {
+        let projected = Manifest { entries };
+        validate_manifest(&projected)?;
+        // Commit only after the entire parent plan and all identities agree.
+        // Content metadata, baseline tombstones and journal state remain intact.
+        *scanned = projected;
+    }
+    // With no spelling changes, scanned is still the validated original.
     Ok(())
 }
 
@@ -2586,11 +2600,19 @@ fn scan_error(operation: &'static str, path: &str, error: impl Into<Error>) -> E
 
 fn scan_directory(root: &Dir, origin: &str) -> Result<Manifest> {
     let mut manifest = Manifest::default();
-    scan_children(root, "", origin, &mut manifest)?;
+    // Lazily allocate at the first file; empty directory trees need no buffer.
+    let mut buffer = Vec::new();
+    scan_children(root, "", origin, &mut manifest, &mut buffer)?;
     Ok(manifest)
 }
 
-fn scan_children(dir: &Dir, prefix: &str, origin: &str, manifest: &mut Manifest) -> Result<()> {
+fn scan_children(
+    dir: &Dir,
+    prefix: &str,
+    origin: &str,
+    manifest: &mut Manifest,
+    buffer: &mut Vec<u8>,
+) -> Result<()> {
     use cap_fs_ext::DirExt;
     let entries = dir
         .entries()
@@ -2621,7 +2643,7 @@ fn scan_children(dir: &Dir, prefix: &str, origin: &str, manifest: &mut Manifest)
             let child = dir
                 .open_dir_nofollow(name)
                 .map_err(|error| scan_error("open folder", &path, error))?;
-            scan_children(&child, &path, origin, manifest)?;
+            scan_children(&child, &path, origin, manifest, buffer)?;
             continue;
         }
         if !kind.is_file() {
@@ -2632,8 +2654,11 @@ fn scan_children(dir: &Dir, prefix: &str, origin: &str, manifest: &mut Manifest)
         let metadata = file
             .metadata()
             .map_err(|error| scan_error("read file information", &path, error))?;
-        let (hash, size) =
-            digest_reader(&mut file).map_err(|error| scan_error("read file", &path, error))?;
+        if buffer.is_empty() {
+            buffer.resize(CHUNK_SIZE, 0);
+        }
+        let (hash, size) = digest_reader_with_buffer(&mut file, buffer)
+            .map_err(|error| scan_error("read file", &path, error))?;
         let modified_ms = metadata
             .modified()
             .ok()
@@ -2838,11 +2863,14 @@ fn validate_live_path_lengths(manifest: &Manifest) -> Result<()> {
 }
 
 fn digest_reader(reader: &mut impl Read) -> Result<(String, u64)> {
+    digest_reader_with_buffer(reader, &mut vec![0; CHUNK_SIZE])
+}
+
+fn digest_reader_with_buffer(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    let mut buffer = vec![0; CHUNK_SIZE];
     loop {
-        let count = reader.read(&mut buffer)?;
+        let count = reader.read(buffer)?;
         if count == 0 {
             break;
         }
@@ -3294,6 +3322,924 @@ fn centeral_error(error: centeral_sdk::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod directory_scanning {
+        use super::*;
+
+        fn fixture_bytes(index: usize, size: usize) -> Vec<u8> {
+            let mut bytes: Vec<_> = (0..size)
+                .map(|offset| (offset as u8).wrapping_mul(17))
+                .collect();
+            let prefix = index.to_le_bytes();
+            let count = bytes.len().min(prefix.len());
+            bytes[..count].copy_from_slice(&prefix[..count]);
+            bytes
+        }
+
+        fn write_fixture(root: &std::path::Path, path: &str, bytes: &[u8], seconds: u64) {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+            .unwrap();
+        }
+
+        fn expected_entry(bytes: &[u8], seconds: u64, origin: &str) -> ManifestEntry {
+            let hash = hex::encode(Sha256::digest(bytes));
+            ManifestEntry {
+                object_key: Some(format!("{hash}-{FILE_CHUNK_SIZE}")),
+                content_hash: hash,
+                size: bytes.len() as u64,
+                modified_ms: seconds * 1000,
+                deleted: false,
+                origin: origin.into(),
+                chunks: (1 + bytes.len().saturating_sub(1) / FILE_CHUNK_SIZE) as u32,
+            }
+        }
+
+        #[test]
+        fn scan_owned_buffer_matches_nested_fixture_and_frozen_scanner() {
+            let owned = tempfile::tempdir().unwrap();
+            let root = storage::directory(owned.path(), false).unwrap();
+            std::fs::create_dir_all(owned.path().join("empty/deep")).unwrap();
+            assert_eq!(scan_directory(&root, "beef").unwrap(), Manifest::default());
+            assert_eq!(
+                legacy_scan_directory(&root, "beef").unwrap(),
+                Manifest::default()
+            );
+            let mut expected = Manifest::default();
+            for (index, (path, size)) in [
+                ("a-large.bin", FILE_CHUNK_SIZE + 17),
+                ("b-empty.bin", 0),
+                ("nested/c-tiny.bin", 1),
+                ("nested/deep/資料.bin", 2 * CHUNK_SIZE + 19),
+                ("nested/deep/empty.bin", 0),
+                ("z-short.bin", 7),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bytes = fixture_bytes(index, size);
+                let seconds = 1_700_000_000 + index as u64;
+                write_fixture(owned.path(), path, &bytes, seconds);
+                expected
+                    .entries
+                    .insert(path.into(), expected_entry(&bytes, seconds, "beef"));
+            }
+            let scanned = scan_directory(&root, "beef").unwrap();
+            assert_eq!(scanned, expected);
+            assert_eq!(scanned, legacy_scan_directory(&root, "beef").unwrap());
+            // A later traversal must see fresh bytes and origin, with no digest
+            // state or trailing bytes retained from the formerly large file.
+            write_fixture(owned.path(), "a-large.bin", b"short now", 1_700_000_100);
+            expected.entries.insert(
+                "a-large.bin".into(),
+                expected_entry(b"short now", 1_700_000_100, "cafe"),
+            );
+            for value in expected.entries.values_mut() {
+                value.origin = "cafe".into();
+            }
+            assert_eq!(scan_directory(&root, "cafe").unwrap(), expected);
+            assert_eq!(legacy_scan_directory(&root, "cafe").unwrap(), expected);
+        }
+
+        #[test]
+        fn reused_digest_buffer_preserves_short_reads_eof_errors_and_reuse() {
+            struct Reader<'a> {
+                remaining: &'a [u8],
+                width: usize,
+                fail: bool,
+                requests: Vec<(usize, usize)>,
+            }
+            impl Read for Reader<'_> {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    self.requests.push((buffer.as_ptr() as usize, buffer.len()));
+                    if self.remaining.is_empty() && self.fail {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "ordinary read interruption",
+                        ));
+                    }
+                    let count = self.remaining.len().min(self.width).min(buffer.len());
+                    buffer[..count].copy_from_slice(&self.remaining[..count]);
+                    self.remaining = &self.remaining[count..];
+                    Ok(count)
+                }
+            }
+            let mut buffer = vec![0xa5; CHUNK_SIZE];
+            let address = buffer.as_ptr() as usize;
+            for (index, (size, width)) in [
+                (2 * CHUNK_SIZE + 17, 997),
+                (0, 11),
+                (7, 2),
+                (CHUNK_SIZE + 3, CHUNK_SIZE),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bytes = fixture_bytes(index, size);
+                let mut actual = Reader {
+                    remaining: &bytes,
+                    width,
+                    fail: false,
+                    requests: Vec::new(),
+                };
+                let mut legacy = Reader {
+                    remaining: &bytes,
+                    width,
+                    fail: false,
+                    requests: Vec::new(),
+                };
+                let result = digest_reader_with_buffer(&mut actual, &mut buffer).unwrap();
+                assert_eq!(result, (hex::encode(Sha256::digest(&bytes)), size as u64));
+                assert_eq!(result, legacy_digest_reader(&mut legacy).unwrap());
+                assert_eq!(result, digest_reader(&mut bytes.as_slice()).unwrap());
+                assert!(actual.remaining.is_empty());
+                assert_eq!(actual.requests.len(), legacy.requests.len());
+                assert!(
+                    actual
+                        .requests
+                        .iter()
+                        .all(|request| *request == (address, CHUNK_SIZE))
+                );
+                assert!(legacy.requests.iter().all(|(_, size)| *size == CHUNK_SIZE));
+            }
+            let bytes = fixture_bytes(9, CHUNK_SIZE + 19);
+            let mut failed = Reader {
+                remaining: &bytes,
+                width: 997,
+                fail: true,
+                requests: Vec::new(),
+            };
+            let mut legacy = Reader {
+                remaining: &bytes,
+                width: 997,
+                fail: true,
+                requests: Vec::new(),
+            };
+            let Error::Io(error) = digest_reader_with_buffer(&mut failed, &mut buffer).unwrap_err()
+            else {
+                panic!("read error must retain its I/O classification");
+            };
+            let Error::Io(expected) = legacy_digest_reader(&mut legacy).unwrap_err() else {
+                panic!("legacy I/O error");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+            assert!(failed.requests.len() > 1);
+            assert_eq!(
+                failed.requests.len(),
+                legacy.requests.len(),
+                "no retry after an error"
+            );
+            assert!(
+                failed
+                    .requests
+                    .iter()
+                    .all(|request| *request == (address, CHUNK_SIZE))
+            );
+            let Error::ScanIo {
+                operation,
+                path,
+                source,
+            } = scan_error("read file", "nested/file.bin", error)
+            else {
+                panic!("scan context must retain the original read error");
+            };
+            assert_eq!((operation, path.as_str()), ("read file", "nested/file.bin"));
+            assert_eq!(source.kind(), expected.kind());
+            assert_eq!(source.to_string(), expected.to_string());
+
+            // A zero read remains EOF even with unread input. Reusing the same
+            // buffer after either EOF or an error must start a fresh digest.
+            let mut zero = Reader {
+                remaining: &bytes,
+                width: 0,
+                fail: false,
+                requests: Vec::new(),
+            };
+            assert_eq!(
+                digest_reader_with_buffer(&mut zero, &mut buffer).unwrap(),
+                (hex::encode(Sha256::digest(b"")), 0)
+            );
+            assert_eq!(zero.requests, [(address, CHUNK_SIZE)]);
+            assert_eq!(zero.remaining, bytes);
+            assert_eq!(
+                digest_reader_with_buffer(&mut b"ok".as_slice(), &mut buffer).unwrap(),
+                (hex::encode(Sha256::digest(b"ok")), 2)
+            );
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R84_SCANNER=legacy|candidate selection per fresh release process"]
+        fn directory_scan_buffer_workload() {
+            type Scanner = fn(&Dir, &str) -> Result<Manifest>;
+            let selection = std::env::var("R84_SCANNER").expect("legacy|candidate");
+            let scan: Scanner = match selection.as_str() {
+                "legacy" => legacy_scan_directory,
+                "candidate" => scan_directory,
+                _ => panic!("R84_SCANNER must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R84_FILES")
+                .unwrap_or_else(|_| "8000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let case = std::env::var("R84_CASE").unwrap_or_else(|_| "small".into());
+            assert!(matches!(case.as_str(), "small" | "mixed"));
+            let path_for = |index| {
+                format!(
+                    "batch-{:04}/nested/group-{:02}/file-{index:08}.bin",
+                    index / 512,
+                    index / 64 % 8
+                )
+            };
+            let size_for = |index: usize| {
+                if case == "mixed" && index.is_multiple_of(64) {
+                    2 * CHUNK_SIZE + 17
+                } else {
+                    [0, 1024, 4096][index % 3]
+                }
+            };
+            let owned = tempfile::tempdir().unwrap();
+            let root = storage::directory(owned.path(), false).unwrap();
+            let mut fixture_bytes_total = 0u64;
+            for index in 0..count {
+                let bytes = fixture_bytes(index, size_for(index));
+                fixture_bytes_total += bytes.len() as u64;
+                write_fixture(
+                    owned.path(),
+                    &path_for(index),
+                    &bytes,
+                    1_700_000_000 + index as u64,
+                );
+            }
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let io_counts = || {
+                let status = std::fs::read_to_string("/proc/self/io").unwrap();
+                let field = |name: &str| {
+                    status
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix(name)
+                                .map(|value| value.trim().parse::<u64>().unwrap())
+                        })
+                        .unwrap()
+                };
+                (field("rchar:"), field("syscr:"), field("read_bytes:"))
+            };
+            let setup = std::fs::read_to_string("/proc/self/status").unwrap();
+            let setup_hwm = setup
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let before_io = io_counts();
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            let manifest = scan(&root, "beef").unwrap();
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let after_io = io_counts();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let rss = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+
+            // Capture all counters before any output oracle or second scan.
+            // Only one payload is generated at a time, both in setup and here.
+            assert_eq!(manifest.entries.len(), count);
+            for index in 0..count {
+                let bytes = fixture_bytes(index, size_for(index));
+                assert_eq!(
+                    manifest.entries[&path_for(index)],
+                    expected_entry(&bytes, 1_700_000_000 + index as u64, "beef")
+                );
+            }
+            assert_eq!(manifest, legacy_scan_directory(&root, "beef").unwrap());
+            let output_hash = digest(&serde_json::to_vec(&manifest).unwrap());
+            println!(
+                "scanner={selection} case={case} files={count} fixture_bytes={fixture_bytes_total} scan_us={} cpu_ticks={cpu} process_rchar={} process_syscr={} process_read_bytes={} output_sha256={output_hash} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss}",
+                elapsed.as_micros(),
+                after_io.0 - before_io.0,
+                after_io.1 - before_io.1,
+                after_io.2 - before_io.2
+            );
+        }
+
+        // Frozen d775efa scanner and digest implementation. Only function names
+        // and their internal calls are changed for the independent selector.
+        fn legacy_scan_directory(root: &Dir, origin: &str) -> Result<Manifest> {
+            let mut manifest = Manifest::default();
+            legacy_scan_children(root, "", origin, &mut manifest)?;
+            Ok(manifest)
+        }
+
+        fn legacy_scan_children(
+            dir: &Dir,
+            prefix: &str,
+            origin: &str,
+            manifest: &mut Manifest,
+        ) -> Result<()> {
+            use cap_fs_ext::DirExt;
+            let entries = dir
+                .entries()
+                .map_err(|error| scan_error("read folder", prefix, error))?;
+            for item in entries {
+                // An iterator failure has no known child name, so identify its parent.
+                let item = item.map_err(|error| scan_error("read folder", prefix, error))?;
+                let raw_name = item.file_name();
+                let name = raw_name
+                    .to_str()
+                    .ok_or_else(|| Error::UnsafePath("non-UTF-8 filename".into()))?;
+                if reserved_name(name) {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                validate_path(&path)?;
+                let kind = item
+                    .file_type()
+                    .map_err(|error| scan_error("inspect entry", &path, error))?;
+                if kind.is_symlink() {
+                    return Err(Error::UnsafePath(path));
+                }
+                if kind.is_dir() {
+                    let child = dir
+                        .open_dir_nofollow(name)
+                        .map_err(|error| scan_error("open folder", &path, error))?;
+                    legacy_scan_children(&child, &path, origin, manifest)?;
+                    continue;
+                }
+                if !kind.is_file() {
+                    return Err(Error::UnsafePath(path));
+                }
+                let mut file = storage::read_name(dir, name)
+                    .map_err(|error| scan_error("read file", &path, error))?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| scan_error("read file information", &path, error))?;
+                let (hash, size) = legacy_digest_reader(&mut file)
+                    .map_err(|error| scan_error("read file", &path, error))?;
+                let modified_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.into_std().duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| {
+                        duration
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(i64::MAX as u64)
+                            .min(i64::MAX as u64)
+                    })
+                    .unwrap_or_default();
+                manifest.entries.insert(
+                    path,
+                    ManifestEntry {
+                        object_key: Some(format!("{hash}-{FILE_CHUNK_SIZE}")),
+                        content_hash: hash,
+                        size,
+                        modified_ms,
+                        deleted: false,
+                        origin: origin.into(),
+                        chunks: chunk_count(size, FILE_CHUNK_SIZE as u64)?,
+                    },
+                );
+            }
+            Ok(())
+        }
+
+        fn legacy_digest_reader(reader: &mut impl Read) -> Result<(String, u64)> {
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut buffer = vec![0; CHUNK_SIZE];
+            loop {
+                let count = reader.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+                size = size
+                    .checked_add(count as u64)
+                    .ok_or_else(|| Error::Centeral("file is too large".into()))?;
+            }
+            Ok((hex::encode(hasher.finalize()), size))
+        }
+    }
+
+    mod spelling_projection {
+        use super::*;
+        use std::cell::RefCell;
+
+        type Probe = (char, String, String);
+
+        fn reconcile(
+            legacy: bool,
+            scanned: &mut Manifest,
+            baseline: &Manifest,
+            same_file: impl FnMut(&str, &str) -> Result<bool>,
+            same_directory: impl FnMut(&str, &str) -> Result<bool>,
+        ) -> Result<()> {
+            if legacy {
+                frozen_reconcile(scanned, baseline, same_file, same_directory)
+            } else {
+                reconcile_baseline_spellings_with(scanned, baseline, same_file, same_directory)
+            }
+        }
+
+        fn fixture(count: usize, change: &str) -> (Manifest, Manifest) {
+            assert!(count > 0);
+            let changed = match change {
+                "stable" => None,
+                "early" => Some(0),
+                "late" => Some(count - 1),
+                _ => panic!("change must be stable, early or late"),
+            };
+            let mut scanned = Manifest::default();
+            let mut baseline = Manifest::default();
+            for index in 0..count {
+                let (raw, saved) = if changed == Some(index) {
+                    (
+                        format!("documents/item-{index:012}-cafe\u{301}.txt"),
+                        format!("documents/item-{index:012}-café.txt"),
+                    )
+                } else {
+                    let path = format!("documents/item-{index:012}.txt");
+                    (path.clone(), path)
+                };
+                let entry = valid_entry(raw.as_bytes(), index as u64 + 1, "beef");
+                scanned.entries.insert(raw, entry.clone());
+                baseline.entries.insert(saved, entry);
+            }
+            (scanned, baseline)
+        }
+
+        fn expected_probes(count: usize, change: &str) -> Vec<Probe> {
+            let index = match change {
+                "stable" => return Vec::new(),
+                "early" => 0,
+                "late" => count - 1,
+                _ => unreachable!(),
+            };
+            vec![(
+                'f',
+                format!("documents/item-{index:012}-cafe\u{301}.txt"),
+                format!("documents/item-{index:012}-café.txt"),
+            )]
+        }
+
+        #[test]
+        fn unchanged_and_declined_aliases_keep_entries_and_probe_order() {
+            for (raw, saved, expected) in [
+                ("", "", Vec::<Probe>::new()),
+                ("Docs/note.txt", "Docs/note.txt", Vec::<Probe>::new()),
+                (
+                    "Docs/cafe\u{301}.txt",
+                    "Docs/café.txt",
+                    vec![('f', "Docs/cafe\u{301}.txt".into(), "Docs/café.txt".into())],
+                ),
+                (
+                    "Cafe\u{301}/note.txt",
+                    "Café/note.txt",
+                    vec![('d', "Cafe\u{301}".into(), "Café".into())],
+                ),
+            ] {
+                for legacy in [true, false] {
+                    let mut scanned = Manifest::default();
+                    let mut baseline = Manifest::default();
+                    if !raw.is_empty() {
+                        scanned
+                            .entries
+                            .insert(raw.into(), valid_entry(b"local", 20, "b"));
+                        baseline
+                            .entries
+                            .insert(saved.into(), valid_entry(b"saved", 10, "a"));
+                    }
+                    let original = scanned.clone();
+                    let address = scanned.entries.values().next().map(std::ptr::from_ref);
+                    let probes = RefCell::new(Vec::<Probe>::new());
+                    reconcile(
+                        legacy,
+                        &mut scanned,
+                        &baseline,
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('f', actual.into(), requested.into()));
+                            Ok(false)
+                        },
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('d', actual.into(), requested.into()));
+                            Ok(false)
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(scanned, original);
+                    assert_eq!(probes.into_inner(), expected);
+                    if !legacy {
+                        assert_eq!(
+                            scanned.entries.values().next().map(std::ptr::from_ref),
+                            address,
+                            "an unchanged result keeps the original entry allocation"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn early_and_late_projection_keep_metadata_and_frozen_probe_trace() {
+            for change in ["early", "late"] {
+                for legacy in [true, false] {
+                    let (mut scanned, baseline) = fixture(5, change);
+                    let original = scanned.clone();
+                    let probes = RefCell::new(Vec::<Probe>::new());
+                    reconcile(
+                        legacy,
+                        &mut scanned,
+                        &baseline,
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('f', actual.into(), requested.into()));
+                            Ok(true)
+                        },
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('d', actual.into(), requested.into()));
+                            Ok(true)
+                        },
+                    )
+                    .unwrap();
+                    assert_ne!(original, baseline);
+                    assert_eq!(scanned, baseline);
+                    assert_eq!(probes.into_inner(), expected_probes(5, change));
+                    validate_manifest(&scanned).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn later_probe_errors_and_projection_collision_keep_original_map() {
+            for directory_failure in [false, true] {
+                for legacy in [true, false] {
+                    let (last_raw, last_saved) = if directory_failure {
+                        ("z/Cafe\u{301}/note.txt", "z/Café/note.txt")
+                    } else {
+                        ("z/e\u{301}.txt", "z/é.txt")
+                    };
+                    let mut scanned = Manifest {
+                        entries: BTreeMap::from([
+                            ("a/e\u{301}.txt".into(), valid_entry(b"first", 20, "b")),
+                            (last_raw.into(), valid_entry(b"last", 30, "b")),
+                        ]),
+                    };
+                    let baseline = Manifest {
+                        entries: BTreeMap::from([
+                            ("a/é.txt".into(), valid_entry(b"old first", 10, "a")),
+                            (last_saved.into(), valid_entry(b"old last", 10, "a")),
+                        ]),
+                    };
+                    let original = scanned.clone();
+                    let probes = RefCell::new(Vec::<Probe>::new());
+                    let failure = || {
+                        Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "modeled later identity failure",
+                        ))
+                    };
+                    let result = reconcile(
+                        legacy,
+                        &mut scanned,
+                        &baseline,
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('f', actual.into(), requested.into()));
+                            if actual.starts_with("z/") {
+                                Err(failure())
+                            } else {
+                                Ok(true)
+                            }
+                        },
+                        |actual, requested| {
+                            probes
+                                .borrow_mut()
+                                .push(('d', actual.into(), requested.into()));
+                            Err(failure())
+                        },
+                    );
+                    let Err(Error::Io(error)) = result else {
+                        panic!("expected the original identity I/O error");
+                    };
+                    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                    assert_eq!(error.to_string(), "modeled later identity failure");
+                    assert_eq!(scanned, original);
+                    let last_probe: Probe = if directory_failure {
+                        ('d', "z/Cafe\u{301}".into(), "z/Café".into())
+                    } else {
+                        ('f', last_raw.into(), last_saved.into())
+                    };
+                    assert_eq!(
+                        probes.into_inner(),
+                        vec![('f', "a/e\u{301}.txt".into(), "a/é.txt".into()), last_probe]
+                    );
+                }
+            }
+
+            // A valid historical tombstone can share a normalized identity with
+            // a live row. Projecting it must still detect an exact-key collision.
+            for legacy in [true, false] {
+                let mut deleted = valid_entry(b"removed", 10, "a");
+                deleted.content_hash.clear();
+                deleted.size = 0;
+                deleted.deleted = true;
+                deleted.chunks = 0;
+                deleted.object_key = None;
+                let mut scanned = Manifest {
+                    entries: BTreeMap::from([
+                        ("a/e\u{301}.txt".into(), valid_entry(b"first", 20, "b")),
+                        ("z/e\u{301}.txt".into(), deleted),
+                        ("z/é.txt".into(), valid_entry(b"live", 30, "b")),
+                    ]),
+                };
+                validate_manifest(&scanned).unwrap();
+                let baseline = Manifest {
+                    entries: BTreeMap::from([
+                        ("a/é.txt".into(), valid_entry(b"old first", 10, "a")),
+                        ("z/é.txt".into(), valid_entry(b"old last", 10, "a")),
+                    ]),
+                };
+                let original = scanned.clone();
+                let probes = RefCell::new(Vec::<Probe>::new());
+                let result = reconcile(
+                    legacy,
+                    &mut scanned,
+                    &baseline,
+                    |actual, requested| {
+                        probes
+                            .borrow_mut()
+                            .push(('f', actual.into(), requested.into()));
+                        Ok(true)
+                    },
+                    |_, _| panic!("exact parent spellings need no directory probe"),
+                );
+                assert!(matches!(result, Err(Error::UnsafePath(message))
+                    if message == "ambiguous normalized baseline spelling: z/é.txt"));
+                assert_eq!(scanned, original);
+                assert_eq!(
+                    probes.into_inner(),
+                    vec![
+                        ('f', "a/e\u{301}.txt".to_owned(), "a/é.txt".to_owned()),
+                        ('f', "z/e\u{301}.txt".to_owned(), "z/é.txt".to_owned()),
+                    ]
+                );
+            }
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R85_PROJECTOR=legacy|candidate selection per fresh release process"]
+        fn spelling_projection_workload() {
+            let selection = std::env::var("R85_PROJECTOR").expect("legacy|candidate");
+            let legacy = match selection.as_str() {
+                "legacy" => true,
+                "candidate" => false,
+                _ => panic!("R85_PROJECTOR must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R85_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            let change = std::env::var("R85_CHANGE").unwrap_or_else(|_| "stable".into());
+            let (mut scanned, baseline) = fixture(count, &change);
+            let probes = RefCell::new(Vec::<Probe>::new());
+            // No reconciliation, full expected clone or encoded output in setup.
+            // These callbacks model identity answers; no filesystem is consulted.
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let setup_status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let setup_hwm = setup_status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            reconcile(
+                legacy,
+                &mut scanned,
+                &baseline,
+                |actual, requested| {
+                    probes
+                        .borrow_mut()
+                        .push(('f', actual.into(), requested.into()));
+                    Ok(true)
+                },
+                |actual, requested| {
+                    probes
+                        .borrow_mut()
+                        .push(('d', actual.into(), requested.into()));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let rss = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+
+            // Full semantic, metadata and callback-order oracles follow metrics.
+            assert_eq!(scanned, baseline);
+            validate_manifest(&scanned).unwrap();
+            let probes = probes.into_inner();
+            assert_eq!(probes, expected_probes(count, &change));
+            let output_hash = digest(&serde_json::to_vec(&scanned).unwrap());
+            println!(
+                "projector={selection} change={change} entries={count} projection_us={} cpu_ticks={cpu} callbacks={} output_sha256={output_hash} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss}",
+                elapsed.as_micros(),
+                probes.len(),
+            );
+        }
+
+        // Frozen d775efa implementation; only the function name is changed.
+        fn frozen_reconcile(
+            scanned: &mut Manifest,
+            baseline: &Manifest,
+            mut same_file: impl FnMut(&str, &str) -> Result<bool>,
+            mut same_directory: impl FnMut(&str, &str) -> Result<bool>,
+        ) -> Result<()> {
+            fn index_spelling<'a>(index: &mut BTreeMap<String, Option<&'a str>>, path: &'a str) {
+                index
+                    .entry(path.nfc().collect::<String>())
+                    .and_modify(|candidate| {
+                        if candidate.is_some_and(|existing| existing != path) {
+                            *candidate = None;
+                        }
+                    })
+                    .or_insert(Some(path));
+            }
+            fn joined(parent: &str, name: &str) -> String {
+                if parent.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent}/{name}")
+                }
+            }
+
+            // The actual scan must be unambiguous. A recovery overlay may temporarily
+            // contain old and newly committed live aliases before observe restores a
+            // recorded deletion, so it is not validated as a final merged manifest.
+            validate_manifest(scanned)?;
+            let mut live = BTreeMap::new();
+            let mut directories = BTreeMap::new();
+            for (path, entry) in &baseline.entries {
+                if !entry.deleted {
+                    index_spelling(&mut live, path);
+                    let mut prefix = path.as_str();
+                    while let Some((parent, _)) = prefix.rsplit_once('/') {
+                        index_spelling(&mut directories, parent);
+                        prefix = parent;
+                    }
+                }
+            }
+            // Each raw directory gets one chosen spelling, reused by every descendant.
+            // The flag blocks deeper overrides after an ambiguous or missing alias.
+            let mut parents: BTreeMap<String, (String, bool)> = BTreeMap::new();
+            let mut projected = BTreeMap::new();
+            for (path, entry) in &scanned.entries {
+                let (raw_parent, raw_name) = path.rsplit_once('/').unwrap_or(("", path));
+                let mut prefix = String::new();
+                let mut chosen_parent = String::new();
+                let mut blocked = false;
+                for component in raw_parent.split('/').filter(|part| !part.is_empty()) {
+                    prefix = joined(&prefix, component);
+                    if let Some((chosen, inherited)) = parents.get(&prefix) {
+                        chosen_parent = chosen.clone();
+                        blocked = *inherited;
+                        continue;
+                    }
+                    let fallback = joined(&chosen_parent, component);
+                    let candidate = directories.get(&prefix.nfc().collect::<String>());
+                    blocked |= matches!(candidate, Some(None));
+                    let mut requested = fallback.clone();
+                    if !blocked && let Some(Some(candidate)) = candidate {
+                        requested = joined(
+                            &chosen_parent,
+                            candidate
+                                .rsplit_once('/')
+                                .map_or(*candidate, |(_, name)| name),
+                        );
+                    }
+                    if requested != prefix && !same_directory(&prefix, &requested)? {
+                        // A missing requested name is a real rename on a filesystem
+                        // where normalization spellings are distinct. Preserve it.
+                        blocked = true;
+                        if requested == fallback {
+                            return Err(Error::Centeral(
+                                "local directory changed while reconciling its parent; retry synchronization"
+                                    .into(),
+                            ));
+                        }
+                        requested = fallback;
+                        if requested != prefix && !same_directory(&prefix, &requested)? {
+                            return Err(Error::Centeral(
+                                "local directory changed while reconciling its parent; retry synchronization"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    parents.insert(prefix.clone(), (requested.clone(), blocked));
+                    chosen_parent = requested;
+                }
+
+                let mut chosen_name = raw_name;
+                if !blocked
+                    && !baseline
+                        .entries
+                        .get(path)
+                        .is_some_and(|entry| !entry.deleted)
+                    && let Some(Some(candidate)) = live.get(&path.nfc().collect::<String>())
+                {
+                    chosen_name = candidate
+                        .rsplit_once('/')
+                        .map_or(*candidate, |(_, name)| name);
+                }
+                let mut requested = joined(&chosen_parent, chosen_name);
+                if chosen_name != raw_name && !same_file(path, &requested)? {
+                    requested = joined(&chosen_parent, raw_name);
+                }
+                if projected.insert(requested.clone(), entry.clone()).is_some() {
+                    return Err(Error::UnsafePath(format!(
+                        "ambiguous normalized baseline spelling: {requested}"
+                    )));
+                }
+            }
+            let projected = Manifest { entries: projected };
+            validate_manifest(&projected)?;
+            // Commit only after the entire parent plan and all identities agree.
+            // Content metadata, baseline tombstones and journal state remain intact.
+            *scanned = projected;
+            Ok(())
+        }
+    }
 
     mod manifest_persistence {
         use super::*;

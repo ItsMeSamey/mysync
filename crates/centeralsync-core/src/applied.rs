@@ -1032,7 +1032,7 @@ impl Progress {
         now: u64,
     ) -> Result<()> {
         self.ensure_ready()?;
-        let previous = self.journal.observations.clone();
+        let previous = &self.journal.observations;
         let mut observations = BTreeMap::new();
         for path in base
             .entries
@@ -1047,20 +1047,21 @@ impl Progress {
                 .get(&path)
                 .filter(|observed| observed.before.as_ref() == before);
             let scanned = if retained.is_some() {
-                raw.entries.get(&path).cloned()
+                raw.entries.get(&path)
             } else {
-                local.entries.get(&path).cloned()
+                local.entries.get(&path)
             };
             let entry = match (scanned, retained) {
                 // An outgoing entry can be published before the final baseline
                 // is saved. Retain that local intent so a later deletion or
                 // reversion is not mistaken for an unchanged/remote-only path.
                 // Stable content was normalized to the baseline before observe.
-                (Some(current), None) if before != Some(&current) => current,
-                (Some(current), Some(observed)) if same_content(&current, &observed.entry) => {
+                (Some(current), None) if before != Some(current) => current.clone(),
+                (Some(current), Some(observed)) if same_content(current, &observed.entry) => {
                     observed.entry.clone()
                 }
-                (Some(mut current), Some(observed)) => {
+                (Some(current), Some(observed)) => {
+                    let mut current = current.clone();
                     current.modified_ms = current
                         .modified_ms
                         .max(next_revision(observed.entry.modified_ms)?);
@@ -1220,6 +1221,559 @@ mod tests {
     use std::io::Write;
 
     const SET: &str = "0123456789abcdef0123456789abcdef";
+
+    mod observation_borrowing {
+        use super::*;
+
+        type Observer =
+            fn(&mut Progress, &mut Manifest, &Manifest, &Manifest, &str, u64) -> Result<()>;
+
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            local: Manifest,
+            journal: serde_json::Value,
+            bytes: Option<Vec<u8>>,
+            error: Option<String>,
+            append_ready: bool,
+            record_may_exist: bool,
+            file_length: u64,
+            next_sequence: u64,
+            written_bytes: u64,
+        }
+
+        fn outcome(
+            fixture: &Fixture,
+            progress: &Progress,
+            local: Manifest,
+            result: Result<()>,
+            written_bytes: u64,
+        ) -> Outcome {
+            Outcome {
+                local,
+                journal: serde_json::to_value(&progress.journal).unwrap(),
+                bytes: storage::read_optional(&fixture.state, &progress.name).unwrap(),
+                error: result.err().map(|error| error.to_string()),
+                append_ready: progress.append_ready,
+                record_may_exist: progress.record_may_exist,
+                file_length: progress.file_length,
+                next_sequence: progress.next_sequence,
+                written_bytes,
+            }
+        }
+
+        fn reset_progress(
+            fixture: &Fixture,
+            base: &Manifest,
+            previous: Option<&BTreeMap<String, Observation>>,
+        ) -> Progress {
+            storage::remove(&fixture.state, &format!("applied-{SET}.json")).unwrap();
+            let mut progress = fixture.open(base);
+            if let Some(previous) = previous {
+                progress.append(Event::Observe(previous.clone())).unwrap();
+            }
+            progress
+        }
+
+        #[test]
+        fn borrowed_observe_matches_legacy_selection_and_empty_record_behavior() {
+            let fixture = Fixture::new();
+            let original = entry(b"original", 10);
+            let observed = entry(b"observed", 20);
+            let changed = entry(b"changed", 5);
+            let base = Manifest {
+                entries: [
+                    "same",
+                    "retained",
+                    "changed",
+                    "deleted",
+                    "already-deleted",
+                    "recreated",
+                    "base-deletion",
+                    "stale",
+                ]
+                .into_iter()
+                .map(|path| (path.into(), original.clone()))
+                .chain([("base-tombstone".into(), tombstone(10))])
+                .collect(),
+            };
+            let local = Manifest {
+                entries: ["same", "retained", "changed", "recreated"]
+                    .into_iter()
+                    .map(|path| (path.into(), original.clone()))
+                    .chain([
+                        ("new".into(), changed.clone()),
+                        ("stale".into(), changed.clone()),
+                    ])
+                    .collect(),
+            };
+            let raw = Manifest {
+                entries: BTreeMap::from([
+                    ("same".into(), changed.clone()),
+                    ("retained".into(), entry(b"observed", 99)),
+                    ("changed".into(), changed.clone()),
+                    ("recreated".into(), original.clone()),
+                    ("new".into(), observed.clone()),
+                    ("stale".into(), observed.clone()),
+                    ("raw-only".into(), observed.clone()),
+                ]),
+            };
+            let previous = [
+                "retained",
+                "changed",
+                "deleted",
+                "already-deleted",
+                "recreated",
+                "stale",
+                "orphan",
+                "stale-orphan",
+            ]
+            .into_iter()
+            .map(|path| {
+                let before = match path {
+                    "orphan" => None,
+                    "stale" => Some(entry(b"older baseline", 9)),
+                    _ => Some(original.clone()),
+                };
+                let value = if matches!(path, "already-deleted" | "recreated") {
+                    tombstone(20)
+                } else {
+                    observed.clone()
+                };
+                (
+                    path.into(),
+                    Observation {
+                        before,
+                        entry: value,
+                    },
+                )
+            })
+            .collect();
+            let mut expected = None;
+            for observe in [legacy_observe as Observer, Progress::observe] {
+                let mut progress = reset_progress(&fixture, &base, Some(&previous));
+                let mut normalized = local.clone();
+                let writes = storage::durability_writes::Recorder::start();
+                let result = observe(&mut progress, &mut normalized, &raw, &base, "b", 40);
+                let written = writes.bytes();
+                drop(writes);
+                assert!(result.is_ok());
+                let mut revised = changed.clone();
+                revised.modified_ms = 21;
+                let mut recreated = original.clone();
+                recreated.modified_ms = 21;
+                let wanted = Manifest {
+                    entries: BTreeMap::from([
+                        ("same".into(), original.clone()),
+                        ("retained".into(), observed.clone()),
+                        ("changed".into(), revised),
+                        ("deleted".into(), tombstone(40)),
+                        ("already-deleted".into(), tombstone(20)),
+                        ("recreated".into(), recreated),
+                        ("base-deletion".into(), tombstone(40)),
+                        ("new".into(), changed.clone()),
+                        ("stale".into(), changed.clone()),
+                        ("orphan".into(), tombstone(40)),
+                    ]),
+                };
+                assert_eq!(normalized, wanted);
+                assert_eq!(
+                    progress.journal.observations.len(),
+                    wanted.entries.len() - 1
+                );
+                assert!(!progress.journal.observations.contains_key("same"));
+                let actual = outcome(&fixture, &progress, normalized, result, written);
+                assert_eq!(
+                    serde_json::to_value(decode_log(actual.bytes.as_ref().unwrap()).unwrap())
+                        .unwrap(),
+                    actual.journal
+                );
+                if let Some(expected) = &expected {
+                    assert_eq!(&actual, expected);
+                } else {
+                    expected = Some(actual);
+                }
+            }
+
+            // An existing empty record still appends Observe, while a never-used
+            // journal and unchanged scan stay absent. Raw-only keys are ignored.
+            for existing in [false, true] {
+                for changed_scan in [false, true] {
+                    let mut expected = None;
+                    for observe in [legacy_observe as Observer, Progress::observe] {
+                        let empty = BTreeMap::new();
+                        let mut progress =
+                            reset_progress(&fixture, &base, existing.then_some(&empty));
+                        let mut local = base.clone();
+                        if changed_scan {
+                            local.entries.insert("same".into(), changed.clone());
+                        }
+                        let expected_local = local.clone();
+                        let writes = storage::durability_writes::Recorder::start();
+                        let result = observe(&mut progress, &mut local, &raw, &base, "b", 40);
+                        let written = writes.bytes();
+                        drop(writes);
+                        assert!(result.is_ok());
+                        assert_eq!(local, expected_local);
+                        assert_eq!(
+                            progress.journal.observations.len(),
+                            usize::from(changed_scan)
+                        );
+                        assert_eq!(written != 0, existing || changed_scan);
+                        let actual = outcome(&fixture, &progress, local, result, written);
+                        assert_eq!(actual.bytes.is_some(), existing || changed_scan);
+                        if let Some(expected) = &expected {
+                            assert_eq!(&actual, expected);
+                        } else {
+                            expected = Some(actual);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn borrowed_observe_preserves_error_prefix_and_failed_append_state() {
+            let fixture = Fixture::new();
+            for failure in [
+                "retained-revision",
+                "baseline-revision",
+                "invalid-entry",
+                "log-limit",
+                "write",
+            ] {
+                let mut base = Manifest {
+                    entries: ["a", "z", "zz"]
+                        .into_iter()
+                        .map(|path| (path.into(), entry(b"original", 10)))
+                        .collect(),
+                };
+                let mut previous: BTreeMap<String, Observation> = base
+                    .entries
+                    .iter()
+                    .map(|(path, value)| {
+                        (
+                            path.clone(),
+                            Observation {
+                                before: Some(value.clone()),
+                                entry: entry(b"observed", 20),
+                            },
+                        )
+                    })
+                    .collect();
+                let mut local = base.clone();
+                let mut raw = Manifest {
+                    entries: BTreeMap::from([
+                        ("a".into(), entry(b"observed", 99)),
+                        ("z".into(), entry(b"changed", 5)),
+                        ("zz".into(), entry(b"later", 30)),
+                    ]),
+                };
+                match failure {
+                    "retained-revision" => {
+                        previous.get_mut("z").unwrap().entry.modified_ms = i64::MAX as u64;
+                    }
+                    "baseline-revision" => {
+                        base.entries.get_mut("z").unwrap().modified_ms = i64::MAX as u64;
+                        previous.remove("z");
+                        local.entries.remove("z");
+                        raw.entries.remove("z");
+                    }
+                    "invalid-entry" => {
+                        previous.remove("z");
+                        local.entries.get_mut("z").unwrap().origin.clear();
+                    }
+                    _ => {}
+                }
+                let mut expected = None;
+                for observe in [legacy_observe as Observer, Progress::observe] {
+                    let mut progress = reset_progress(&fixture, &base, Some(&previous));
+                    let prefix = journal_bytes(&fixture);
+                    let prior = serde_json::to_value(&progress.journal).unwrap();
+                    let sequence = progress.next_sequence;
+                    if failure == "log-limit" {
+                        progress.log_limit = progress.file_length;
+                    }
+                    let fault = (failure == "write").then(|| {
+                        storage::append_write_fault::Failure::start(
+                            &fixture.state,
+                            &progress.name,
+                            FRAME_HEADER + 71,
+                        )
+                        .unwrap()
+                    });
+                    let mut normalized = local.clone();
+                    let writes = storage::durability_writes::Recorder::start();
+                    let result = observe(&mut progress, &mut normalized, &raw, &base, "b", 40);
+                    let written = writes.bytes();
+                    drop(writes);
+                    assert!(result.is_err(), "{failure}");
+                    assert_eq!(normalized.entries["a"], entry(b"observed", 20));
+                    let preparation_failed = matches!(
+                        failure,
+                        "retained-revision" | "baseline-revision" | "invalid-entry"
+                    );
+                    if preparation_failed {
+                        assert_eq!(normalized.entries.get("z"), local.entries.get("z"));
+                        assert_eq!(normalized.entries["zz"], local.entries["zz"]);
+                    } else {
+                        assert_eq!(normalized.entries["z"], entry(b"changed", 21));
+                        assert_eq!(normalized.entries["zz"], entry(b"later", 30));
+                    }
+                    if failure.ends_with("revision") {
+                        assert!(matches!(&result, Err(Error::Centeral(message))
+                            if message == "sync revision cannot advance"));
+                    }
+                    assert_eq!(serde_json::to_value(&progress.journal).unwrap(), prior);
+                    assert_eq!(progress.file_length, prefix.len() as u64);
+                    assert_eq!(progress.next_sequence, sequence);
+                    assert_eq!(progress.append_ready, failure != "write");
+                    if let Some(fault) = &fault {
+                        assert!(matches!(&result, Err(Error::Io(_))));
+                        assert_eq!(fault.counts().1, 1);
+                        assert_eq!(written, (FRAME_HEADER + 71) as u64);
+                        let partial = journal_bytes(&fixture);
+                        assert_eq!(&partial[..prefix.len()], prefix.as_slice());
+                        assert_eq!(partial.len(), prefix.len() + FRAME_HEADER + 71);
+                        assert!(
+                            progress
+                                .observe(&mut normalized, &raw, &base, "b", 50)
+                                .is_err()
+                        );
+                        assert_eq!(journal_bytes(&fixture), partial);
+                        assert_eq!(fault.counts().1, 1);
+                    } else {
+                        assert_eq!(written, 0);
+                        assert_eq!(journal_bytes(&fixture), prefix);
+                    }
+                    drop(fault);
+                    let actual = outcome(&fixture, &progress, normalized, result, written);
+                    drop(progress);
+                    let reopened = fixture.open(&base);
+                    assert!(reopened.append_ready);
+                    assert_eq!(serde_json::to_value(&reopened.journal).unwrap(), prior);
+                    assert_eq!(
+                        journal_bytes(&fixture),
+                        checkpoint(&decode_log(&prefix).unwrap()).unwrap()
+                    );
+                    if let Some(expected) = &expected {
+                        assert_eq!(&actual, expected, "{failure}");
+                    } else {
+                        expected = Some(actual);
+                    }
+                }
+            }
+        }
+
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        #[test]
+        #[ignore = "one R74_OBSERVER=legacy|candidate selection per fresh release process"]
+        fn repeated_observation_workload() {
+            let selection =
+                std::env::var("R74_OBSERVER").expect("set R74_OBSERVER=legacy|candidate");
+            let observe: Observer = match selection.as_str() {
+                "legacy" => legacy_observe,
+                "candidate" => Progress::observe,
+                _ => panic!("R74_OBSERVER must be legacy or candidate"),
+            };
+            let count: usize = std::env::var("R74_OBSERVE_ENTRIES")
+                .unwrap_or_else(|_| "32000".into())
+                .parse()
+                .unwrap();
+            assert!(count > 0);
+            let case = std::env::var("R74_OBSERVE_CASE").unwrap_or_else(|_| "stable".into());
+            assert!(matches!(case.as_str(), "stable" | "mixed"));
+            let fixture = Fixture::new();
+            let original = entry(b"original", 10);
+            let observed = entry(b"observed", 20);
+            let changed = entry(b"changed", 30);
+            let path_for = |index| format!("documents/item-{index:012}.txt");
+            let base = Manifest {
+                entries: (0..count)
+                    .map(|index| (path_for(index), original.clone()))
+                    .collect(),
+            };
+            let mut progress = fixture.open(&base);
+            // Both selectors start with the same durable observations and use
+            // the same production append, serialization and filesystem code.
+            progress
+                .append(Event::Observe(
+                    base.entries
+                        .iter()
+                        .map(|(path, value)| {
+                            (
+                                path.clone(),
+                                Observation {
+                                    before: Some(value.clone()),
+                                    entry: observed.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                ))
+                .unwrap();
+            let raw = Manifest {
+                entries: (0..count)
+                    .filter_map(|index| {
+                        let value = match (case.as_str(), index % 16) {
+                            ("mixed", 1) => return None,
+                            ("mixed", 2) => &changed,
+                            ("mixed", 3) => &original,
+                            _ => &observed,
+                        };
+                        Some((path_for(index), value.clone()))
+                    })
+                    .collect(),
+            };
+            let mut local = raw.clone();
+            let cpu_ticks = || {
+                let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+                let fields: Vec<_> = stat
+                    .rsplit_once(") ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect();
+                fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            };
+            let initial_length = progress.file_length;
+            let writes = storage::durability_writes::Recorder::start();
+            let before_cpu = cpu_ticks();
+            let started = std::time::Instant::now();
+            observe(&mut progress, &mut local, &raw, &base, "b", 40).unwrap();
+            let elapsed = started.elapsed();
+            let cpu = cpu_ticks() - before_cpu;
+            let written = writes.bytes();
+            drop(writes);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let hwm = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap();
+
+            // Validate after measuring, without running the other observer or
+            // materializing a second serialized journal in this process.
+            assert_eq!(local.entries.len(), count);
+            assert_eq!(progress.journal.observations.len(), count);
+            assert!(progress.journal.applied.is_empty());
+            assert!(progress.journal.pending.is_none());
+            assert!(progress.journal.finishing.is_none());
+            assert!(progress.append_ready);
+            assert_eq!(written, progress.file_length - initial_length);
+            assert_eq!(
+                progress.file_length,
+                storage::read_name(&fixture.state, &progress.name)
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .len()
+            );
+            let deleted = tombstone(40);
+            let mut reverted = original.clone();
+            reverted.modified_ms = 21;
+            for (index, (path, value)) in progress.journal.observations.iter().enumerate() {
+                assert_eq!(path, &path_for(index));
+                assert_eq!(value.before.as_ref(), Some(&original));
+                let expected = match (case.as_str(), index % 16) {
+                    ("mixed", 1) => &deleted,
+                    ("mixed", 2) => &changed,
+                    ("mixed", 3) => &reverted,
+                    _ => &observed,
+                };
+                assert_eq!(&value.entry, expected);
+                assert_eq!(local.entries.get(path), Some(expected));
+            }
+            let (json_bytes, json_hash) =
+                json_digest_to(std::io::sink(), &progress.journal.observations, u64::MAX).unwrap();
+            println!(
+                "observer={selection} case={case} entries={count} measured_observations=1 observe_us={} cpu_ticks={cpu} append_written_bytes={written} observations_json_bytes={json_bytes} observations_sha256={} {hwm}",
+                elapsed.as_micros(),
+                hex::encode(json_hash)
+            );
+        }
+
+        // Frozen pre-R74 selection logic; append and its durable I/O are shared.
+        fn legacy_observe(
+            progress: &mut Progress,
+            local: &mut Manifest,
+            raw: &Manifest,
+            base: &Manifest,
+            origin: &str,
+            now: u64,
+        ) -> Result<()> {
+            progress.ensure_ready()?;
+            let previous = progress.journal.observations.clone();
+            let mut observations = BTreeMap::new();
+            for path in base
+                .entries
+                .keys()
+                .chain(local.entries.keys())
+                .chain(previous.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let before = base.entries.get(&path);
+                let retained = previous
+                    .get(&path)
+                    .filter(|observed| observed.before.as_ref() == before);
+                let scanned = if retained.is_some() {
+                    raw.entries.get(&path).cloned()
+                } else {
+                    local.entries.get(&path).cloned()
+                };
+                let entry = match (scanned, retained) {
+                    // An outgoing entry can be published before the final baseline
+                    // is saved. Retain that local intent so a later deletion or
+                    // reversion is not mistaken for an unchanged/remote-only path.
+                    // Stable content was normalized to the baseline before observe.
+                    (Some(current), None) if before != Some(&current) => current,
+                    (Some(current), Some(observed)) if same_content(&current, &observed.entry) => {
+                        observed.entry.clone()
+                    }
+                    (Some(mut current), Some(observed)) => {
+                        current.modified_ms = current
+                            .modified_ms
+                            .max(next_revision(observed.entry.modified_ms)?);
+                        current
+                    }
+                    (None, Some(observed)) if observed.entry.deleted => observed.entry.clone(),
+                    (None, Some(observed)) => ManifestEntry {
+                        content_hash: String::new(),
+                        size: 0,
+                        modified_ms: now.max(next_revision(observed.entry.modified_ms)?),
+                        deleted: true,
+                        origin: origin.into(),
+                        chunks: 0,
+                        object_key: None,
+                    },
+                    (None, None) if before.is_some_and(|entry| !entry.deleted) => ManifestEntry {
+                        content_hash: String::new(),
+                        size: 0,
+                        modified_ms: now.max(next_revision(
+                            before.expect("checked predecessor").modified_ms,
+                        )?),
+                        deleted: true,
+                        origin: origin.into(),
+                        chunks: 0,
+                        object_key: None,
+                    },
+                    _ => continue,
+                };
+                validate_entry(&path, &entry)?;
+                local.entries.insert(path.clone(), entry.clone());
+                observations.insert(
+                    path,
+                    Observation {
+                        before: before.cloned(),
+                        entry,
+                    },
+                );
+            }
+            if progress.record_may_exist || !observations.is_empty() {
+                progress.append(Event::Observe(observations))?;
+            }
+            Ok(())
+        }
+    }
 
     // Stable baseline APIs keep this small-event workload identical before/after streaming.
     #[cfg(target_os = "linux")]

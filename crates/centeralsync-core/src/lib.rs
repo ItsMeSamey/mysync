@@ -1891,6 +1891,63 @@ enum Action {
     DeleteLocal(String),
 }
 
+// Yield every input key exactly once in String order, borrowing all entries.
+fn manifest_rows<'a>(
+    base: &'a Manifest,
+    local: &'a Manifest,
+    remote: &'a Manifest,
+) -> impl Iterator<Item = (&'a String, [Option<&'a ManifestEntry>; 3])> {
+    let mut base_entries = base.entries.iter().peekable();
+    let mut local_entries = local.entries.iter().peekable();
+    let mut remote_entries = remote.entries.iter().peekable();
+    std::iter::from_fn(move || {
+        let path = [
+            base_entries.peek().map(|(path, _)| *path),
+            local_entries.peek().map(|(path, _)| *path),
+            remote_entries.peek().map(|(path, _)| *path),
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
+        let entries = [
+            base_entries
+                .next_if(|(key, _)| *key == path)
+                .map(|(_, entry)| entry),
+            local_entries
+                .next_if(|(key, _)| *key == path)
+                .map(|(_, entry)| entry),
+            remote_entries
+                .next_if(|(key, _)| *key == path)
+                .map(|(_, entry)| entry),
+        ];
+        Some((path, entries))
+    })
+}
+
+// Keep the established total order without cloning candidates to compare them.
+fn newest_ref<'a>(
+    left: Option<&'a ManifestEntry>,
+    right: Option<&'a ManifestEntry>,
+) -> Option<&'a ManifestEntry> {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let key = |entry: &'a ManifestEntry| {
+                (
+                    entry.modified_ms,
+                    &entry.origin,
+                    &entry.content_hash,
+                    entry.deleted,
+                    entry.size,
+                    entry.chunks,
+                    &entry.object_key,
+                )
+            };
+            Some(if key(left) >= key(right) { left } else { right })
+        }
+        (left, right) => left.or(right),
+    }
+}
+
 fn merge_manifests(
     base: &Manifest,
     local_scan: &Manifest,
@@ -1898,53 +1955,10 @@ fn merge_manifests(
     local_origin: &str,
     now: u64,
 ) -> (Manifest, Vec<Action>, usize) {
-    // Keep the established total order without cloning candidates to compare them.
-    fn newest_ref<'a>(
-        left: Option<&'a ManifestEntry>,
-        right: Option<&'a ManifestEntry>,
-    ) -> Option<&'a ManifestEntry> {
-        match (left, right) {
-            (Some(left), Some(right)) => {
-                let key = |entry: &'a ManifestEntry| {
-                    (
-                        entry.modified_ms,
-                        &entry.origin,
-                        &entry.content_hash,
-                        entry.deleted,
-                        entry.size,
-                        entry.chunks,
-                        &entry.object_key,
-                    )
-                };
-                Some(if key(left) >= key(right) { left } else { right })
-            }
-            (left, right) => left.or(right),
-        }
-    }
-    let mut base_entries = base.entries.iter().peekable();
-    let mut local_entries = local_scan.entries.iter().peekable();
-    let mut remote_entries = remote.entries.iter().peekable();
     let mut merged = Manifest::default();
     let mut actions = Vec::new();
     let mut conflicts = 0;
-    while let Some(path) = [
-        base_entries.peek().map(|(path, _)| *path),
-        local_entries.peek().map(|(path, _)| *path),
-        remote_entries.peek().map(|(path, _)| *path),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-    {
-        let baseline = base_entries
-            .next_if(|(key, _)| *key == path)
-            .map(|(_, entry)| entry);
-        let scanned = local_entries
-            .next_if(|(key, _)| *key == path)
-            .map(|(_, entry)| entry);
-        let remote_entry = remote_entries
-            .next_if(|(key, _)| *key == path)
-            .map(|(_, entry)| entry);
+    for (path, [baseline, scanned, remote_entry]) in manifest_rows(base, local_scan, remote) {
         let deletion = baseline
             .filter(|entry| scanned.is_none() && !entry.deleted)
             .map(|entry| ManifestEntry {

@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.reverb.onboarding.ReverbOnboardingScreenLayout
+import smallthingz.ui.scroll.NativeVerticalViewport
 
 internal class MainRootDashboardDialogs(
     private val activity: ComponentActivity,
@@ -137,6 +138,7 @@ internal class MainRootDashboardDialogs(
                 putString("original", it.target.name)
                 putString("draft", it.draft)
                 putString("error", it.error)
+                sheet?.discardRenamePlacementAfterAccessibilityScroll()
                 putBundle("renameWindow", pendingRenameWindow ?: sheet?.saveRenameWindow())
                 // A recreated editor cannot prove the result of an accepted save.
                 putBoolean("unknown", it.unknown || it.submitting)
@@ -338,6 +340,7 @@ internal class MainRootDashboardDialogs(
         private var displayedConsent: Any? = null
         private var requestedConsent: Any? = null
         private var cancelRenamePlacement: (() -> Unit)? = null
+        private var renameScrollOrigin: Pair<NativeVerticalViewport, Long>? = null
         private var renameScrollRestore: MainRootDialogScrollRestore? = null
 
         // This route owns the review even if its launching page closes a person-detail sheet.
@@ -391,6 +394,9 @@ internal class MainRootDashboardDialogs(
             val editor = checkNotNull(field).editor
             val body = handle.body
             val observer = body.viewTreeObserver
+            renameScrollOrigin = generateSequence(body.parent as? View) { it.parent as? View }
+                .filterIsInstance<NativeVerticalViewport>().firstOrNull()
+                ?.let { it to it.accessibilityScrollGeneration }
             // Initial layout can precede window focus. Restore the editor's focus and range
             // after the dialog owns input, so initial focus dispatch cannot replace them.
             val onFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -398,6 +404,7 @@ internal class MainRootDashboardDialogs(
             }
             val onDraw = ViewTreeObserver.OnPreDrawListener {
                 if (!body.hasWindowFocus()) return@OnPreDrawListener true
+                discardRenamePlacementAfterAccessibilityScroll()
                 cancelRenamePlacement?.invoke()
                 if (sheet !== this || pendingRenameWindow !== state || !current()) return@OnPreDrawListener true
                 when (state.getString("focus")) {
@@ -423,6 +430,7 @@ internal class MainRootDashboardDialogs(
                     renameScrollRestore = handle.body.restoreMainRootDialogScroll(state.getInt("scroll"))
                 }
                 pendingRenameWindow = null
+                renameScrollOrigin = null
                 true
             }
             cancelRenamePlacement = {
@@ -439,8 +447,17 @@ internal class MainRootDashboardDialogs(
             body.invalidate()
         }
 
+        fun discardRenamePlacementAfterAccessibilityScroll() {
+            val (viewport, generation) = renameScrollOrigin ?: return
+            if (sheet !== this || viewport.accessibilityScrollGeneration == generation) return
+            // Accepted paging owns placement; focus-induced movement alone does not.
+            pendingRenameWindow = null
+            releaseRenameRestore()
+        }
+
         fun releaseRenameRestore() {
             cancelRenamePlacement?.invoke()
+            renameScrollOrigin = null
             renameScrollRestore?.close()
             renameScrollRestore = null
         }

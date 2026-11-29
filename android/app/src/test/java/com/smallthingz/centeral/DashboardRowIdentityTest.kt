@@ -1862,8 +1862,26 @@ class DashboardRowIdentityTest {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h480dp-mdpi")
-    fun renameEditorRestoresSelectionFocusAndBodyScrollInReplacementActivity() {
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h480dp-mdpi")
+    fun renameEditorRestoresSelectionFocusAndBodyScrollInReplacementActivity() =
+        verifyRenameWindowRecreation()
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h480dp-mdpi")
+    fun acceptedAccessibilityPagePreemptsRestoredRenamePlacement() =
+        verifyRenameWindowRecreation(pageForward = true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h480dp-mdpi")
+    fun immediateSaveAfterAcceptedRenamePagePreservesNewPosition() =
+        verifyRenameWindowRecreation(pageForward = true, saveBeforeFocus = true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h480dp-mdpi")
+    fun rejectedAccessibilityPageKeepsRestoredRenamePlacement() =
+        verifyRenameWindowRecreation(pageForward = false)
+
+    private fun verifyRenameWindowRecreation(pageForward: Boolean? = null, saveBeforeFocus: Boolean = false) {
         val id = publicId("a")
         val initial = JSONObject(snapshot()).put("devices", JSONArray().put(JSONObject()
             .put("id", id).put("name", "This phone").put("platform", "android")
@@ -1919,6 +1937,23 @@ class DashboardRowIdentityTest {
                 val submitted = NoNativeLibrary.requests.toList()
                 assertEquals("rename_device", JSONObject(submitted.single()).getString("operation"))
 
+                var newerScroll: Int? = null
+                var immediateState: Bundle? = null
+                var drewWithFocus = false
+                fun captureLiveRename(): Bundle = Bundle().also { saved ->
+                    InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(controller.get(), saved)
+                    val route = requireNotNull(saved.getBundle("main.dashboard")
+                        ?.getBundle("main.root.dashboard.dialogs"))
+                    assertEquals(id, route.getString("renameId"))
+                    assertEquals(draft, route.getString("draft"))
+                    assertEquals(rejection, route.getString("error"))
+                    assertEquals(generation, route.getLong("generation", -1L))
+                    assertEquals(session, route.getLong("session", -1L))
+                    assertEquals("Saving must retain the newer accepted page", checkNotNull(newerScroll).toInt(),
+                        requireNotNull(route.getBundle("renameWindow")).getInt("scroll", -1))
+                    assertEquals(submitted, NoNativeLibrary.requests.toList())
+                }
+
                 fun recreateRename(retired: EditText, start: Int, end: Int, scroll: Int): EditText {
                     val previous = controller.get()
                     var saved: Bundle? = null
@@ -1934,9 +1969,61 @@ class DashboardRowIdentityTest {
                         override fun onActivityStopped(a: Activity) = Unit
                         override fun onActivityDestroyed(a: Activity) = Unit
                     }
-                    previous.registerActivityLifecycleCallbacks(recorder)
+                    previous.application.registerActivityLifecycleCallbacks(recorder)
                     try {
-                        recreateDashboard(controller, expectedSheet = "Rename device")
+                        val beforePlacement: ((Dialog, () -> Unit) -> Unit)? =
+                            if (retired !== original || pageForward == null) null else { restored, focusSheetWindow ->
+                                val decor = requireNotNull(restored.window).decorView
+                                val field = requireNotNull(editor())
+                                val replacementViewport = bodyViewport(field)
+                                assertFalse(decor.hasWindowFocus())
+                                fun witnessFocusedDraw() {
+                                    decor.doOnPreDraw {
+                                        if (decor.hasWindowFocus()) drewWithFocus = true else witnessFocusedDraw()
+                                    }
+                                }
+                                witnessFocusedDraw()
+                                awaitFrame(controller, "visible overflowing Rename before pending focused placement") {
+                                    val node = replacementViewport.createAccessibilityNodeInfo()
+                                    (restored as smallthingz.ui.components.NativeActionSheet).acceptsContentActions &&
+                                        replacementViewport.isAttachedToWindow && replacementViewport.isShown &&
+                                        replacementViewport.isLaidOut && !replacementViewport.isLayoutRequested &&
+                                        replacementViewport.height > offset && replacementViewport.state.maxValue > offset &&
+                                        node?.isVisibleToUser == true && node.actionList.any {
+                                            it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                                        }
+                                }
+                                assertFalse(decor.hasWindowFocus())
+                                assertFalse(drewWithFocus)
+                                assertEquals(0, replacementViewport.saveScrollPosition())
+                                val initialGeneration = replacementViewport.accessibilityScrollGeneration
+                                val action = if (pageForward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                                    else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                                assertEquals("Only forward paging is accepted at the top", pageForward,
+                                    replacementViewport.performAccessibilityAction(action, null))
+                                assertEquals(initialGeneration + if (pageForward) 1L else 0L,
+                                    replacementViewport.accessibilityScrollGeneration)
+                                if (pageForward) {
+                                    awaitFrame(controller, "accepted Rename page actually moves before focused placement") {
+                                        replacementViewport.state.value > offset &&
+                                            !replacementViewport.state.isScrollInProgress
+                                    }
+                                    newerScroll = replacementViewport.saveScrollPosition()
+                                    assertFalse(decor.hasWindowFocus())
+                                    assertFalse(drewWithFocus)
+                                    assertEquals(draft, field.text.toString())
+                                    assertEquals(submitted, NoNativeLibrary.requests.toList())
+                                    if (saveBeforeFocus) {
+                                        immediateState = captureLiveRename()
+                                        captureLiveRename() // A second save must not resurrect the old placement.
+                                        assertFalse(drewWithFocus)
+                                        assertEquals(checkNotNull(newerScroll).toInt(), replacementViewport.saveScrollPosition())
+                                    }
+                                }
+                                focusSheetWindow()
+                            }
+                        recreateDashboard(controller, expectedSheet = "Rename device",
+                            beforeFirstFocusedSheetFrame = beforePlacement)
                         val route = requireNotNull(saved) { "Rename route was absent from onSaveInstanceState" }
                         assertEquals(id, route.getString("renameId"))
                         assertEquals(draft, route.getString("draft"))
@@ -1949,12 +2036,33 @@ class DashboardRowIdentityTest {
                         assertEquals(end, window.getInt("end", -1))
                         assertEquals(scroll, window.getInt("scroll", -1))
 
+                        if (newerScroll != null && retired === original) {
+                            awaitFrame(controller, "Rename draws after the accepted page") { drewWithFocus }
+                            val field = requireNotNull(editor())
+                            assertNotSame(retired, field)
+                            assertTrue(field.isAttachedToWindow && field.hasWindowFocus())
+                            assertEquals(draft, field.text.toString())
+                            repeat(3) {
+                                awaitFrame(controller, "later Rename frame after accepted paging") { true }
+                                assertEquals("Pending placement must not overwrite accepted paging",
+                                    checkNotNull(newerScroll).toInt(), bodyViewport(field).saveScrollPosition())
+                            }
+                            return field
+                        }
                         awaitFrame(controller, "replacement Rename window restores editor, range and body offset") {
                             val field = editor() ?: return@awaitFrame false
                             field !== retired && field.isAttachedToWindow && field.hasWindowFocus() &&
                                 field.rootView.findFocus() === field && field.text.toString() == draft &&
                                 field.selectionStart == start && field.selectionEnd == end &&
                                 bodyViewport(field).saveScrollPosition() == scroll
+                        }
+                        repeat(3) {
+                            awaitFrame(controller, "later ordinary Rename restoration frame") { true }
+                            val field = requireNotNull(editor())
+                            assertSame(field, field.rootView.findFocus())
+                            assertEquals(start, field.selectionStart)
+                            assertEquals(end, field.selectionEnd)
+                            assertEquals(scroll, bodyViewport(field).saveScrollPosition())
                         }
                         return requireNotNull(editor())
                     } catch (failure: AssertionError) {
@@ -1970,7 +2078,7 @@ class DashboardRowIdentityTest {
                             "selection=${field?.selectionStart}..${field?.selectionEnd}, fieldBounds=${field?.boundsInWindow}, " +
                             "scroll=${viewport?.state?.value}/${viewport?.state?.maxValue}, height=${viewport?.height}", failure)
                     } finally {
-                        previous.unregisterActivityLifecycleCallbacks(recorder)
+                        previous.application.unregisterActivityLifecycleCallbacks(recorder)
                     }
                 }
 
@@ -1983,6 +2091,38 @@ class DashboardRowIdentityTest {
                 assertEquals(generation, owner.snapshot().accountGeneration)
                 assertEquals(session, owner.snapshot().sessionGeneration)
                 assertEquals(submitted, NoNativeLibrary.requests.toList())
+
+                if (newerScroll != null) {
+                    val afterPlacement = captureLiveRename()
+                    captureLiveRename()
+                    val roundTrip = immediateState ?: afterPlacement
+                    val retiredViewport = bodyViewport(replacement)
+                    retireLauncher(controller)
+                    assertFalse(replacementDialog.first.isShowing)
+                    assertFalse(retiredViewport.isAttachedToWindow)
+                    val next = Robolectric.buildActivity(MainActivity::class.java)
+                    AutoCloseable { retireLauncher(next) }.use {
+                        next.create(roundTrip).start().restoreInstanceState(roundTrip).postCreate(roundTrip)
+                            .resume().visible().topActivityResumed(true)
+                        awaitFrame(next, "Activity restored only from the captured Rename save attaches") {
+                            next.get().window.decorView.isAttachedToWindow
+                        }
+                        focusRestoredDashboardWindow(next, "Rename device")
+                        awaitFrame(next, "captured Rename page survives recreation") {
+                            val field = editor() ?: return@awaitFrame false
+                            field !== replacement && field.hasWindowFocus() && field.text.toString() == draft &&
+                                bodyViewport(field).saveScrollPosition() == newerScroll
+                        }
+                        val nextField = requireNotNull(editor())
+                        assertNotSame(retiredViewport, bodyViewport(nextField))
+                        repeat(3) {
+                            awaitFrame(next, "later frame of the captured Rename page") { true }
+                            assertEquals(checkNotNull(newerScroll).toInt(), bodyViewport(nextField).saveScrollPosition())
+                        }
+                        assertEquals(submitted, NoNativeLibrary.requests.toList())
+                    }
+                    return@withDashboard
+                }
 
                 // A later recreation must capture the live caret and its current body position.
                 replacement.setSelection(5)

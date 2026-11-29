@@ -6,6 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -417,7 +418,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
 
         fun bind(value: String, onChanged: (String) -> Unit) {
             this.onChanged = onChanged
-            if (view.editor.text.toString() == value) return
+            if (TextUtils.equals(view.editor.text, value)) return
             ownerUpdate = true
             try {
                 view.editor.setTextKeepState(value)

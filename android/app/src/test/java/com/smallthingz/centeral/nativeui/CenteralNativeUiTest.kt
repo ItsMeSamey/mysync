@@ -11,6 +11,8 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Editable
+import android.text.SpannableStringBuilder
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -574,6 +576,105 @@ class CenteralNativeUiTest {
             assertEquals(listOf("Draft edit"), changes)
         } finally {
             controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-mdpi")
+    @LooperMode(LooperMode.Mode.PAUSED)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun unchangedFieldBindAvoidsStringConversionAndKeepsCurrentCallback() {
+        class CountingEditable(source: CharSequence) : SpannableStringBuilder(source) {
+            var conversions = 0
+
+            override fun toString(): String {
+                conversions++
+                return super.toString()
+            }
+        }
+
+        val previousPause = ShadowChoreographer.isPaused()
+        val previousDelay = ShadowChoreographer.getFrameDelay()
+        try {
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                controller.create()
+                val activity = controller.get()
+                CenteralNativeUi(activity, dark = false).use { ui ->
+                    val originalChanges = mutableListOf<String>()
+                    val latestChanges = mutableListOf<String>()
+                    val changedValueChanges = mutableListOf<String>()
+                    val value = "Family notes"
+                    val field = ui.field("Name", value, originalChanges::add)
+                    val editor = field.editor
+                    editor.setEditableFactory(object : Editable.Factory() {
+                        override fun newEditable(source: CharSequence): Editable = CountingEditable(source)
+                    })
+                    val root = ui.column(field)
+                    activity.setContentView(root)
+                    val previous = System.setProperty("robolectric.areWindowsMarkedVisible", "true")
+                    try { controller.start().postCreate(null).resume().visible() } finally {
+                        if (previous == null) System.clearProperty("robolectric.areWindowsMarkedVisible")
+                        else System.setProperty("robolectric.areWindowsMarkedVisible", previous)
+                    }
+                    awaitAttachment(root, attached = true)
+                    controller.windowFocusChanged(true)
+                    assertTrue(editor.requestFocusFromTouch())
+                    editor.setSelection(3, 9)
+                    shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+                    val decor = activity.window.decorView
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY))
+                    decor.layout(0, 0, 360, 640)
+                    decor.viewTreeObserver.dispatchOnPreDraw()
+                    assertTrue(editor.isAttachedToWindow && editor.hasWindowFocus())
+                    assertSame(editor, root.findFocus())
+                    assertEquals(3, editor.selectionStart)
+                    assertEquals(9, editor.selectionEnd)
+
+                    val editable = editor.text as CountingEditable
+                    val beforeCalibration = editable.conversions
+                    assertEquals(value, editable.toString())
+                    assertEquals("The installed Editable counts a real conversion",
+                        beforeCalibration + 1, editable.conversions)
+                    // Factory installation may notify TextWatchers; it is fixture setup.
+                    originalChanges.clear()
+                    // Measure only the synchronous bind, before assertions or later framework work.
+                    editable.conversions = 0
+                    ui.bindField(field, value, latestChanges::add)
+                    val bindConversions = editable.conversions
+                    assertEquals("An unchanged bind must not materialize the Editable", 0, bindConversions)
+
+                    assertSame(editor, field.editor)
+                    assertSame(editable, editor.text)
+                    assertEquals(value, editor.text.toString())
+                    assertTrue(editor.isAttachedToWindow && editor.hasWindowFocus())
+                    assertSame(editor, root.findFocus())
+                    assertEquals(3, editor.selectionStart)
+                    assertEquals(9, editor.selectionEnd)
+                    assertTrue(originalChanges.isEmpty())
+                    assertTrue(latestChanges.isEmpty())
+
+                    editor.text.append(" edited")
+                    assertTrue(originalChanges.isEmpty())
+                    assertEquals(listOf("Family notes edited"), latestChanges)
+
+                    ui.bindField(field, "Updated draft", changedValueChanges::add)
+                    assertEquals("Updated draft", editor.text.toString())
+                    assertSame(editor, field.editor)
+                    assertSame(editor, root.findFocus())
+                    assertTrue(originalChanges.isEmpty())
+                    assertEquals(listOf("Family notes edited"), latestChanges)
+                    assertTrue("Changed owner values must update silently", changedValueChanges.isEmpty())
+                    editor.text.append("!")
+                    assertEquals(listOf("Updated draft!"), changedValueChanges)
+                    assertEquals(listOf("Family notes edited"), latestChanges)
+                }
+            }
+        } finally {
+            ShadowChoreographer.setFrameDelay(previousDelay)
+            ShadowChoreographer.setPaused(previousPause)
         }
     }
 

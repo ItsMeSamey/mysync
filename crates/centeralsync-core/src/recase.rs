@@ -397,20 +397,49 @@ pub(super) fn rebase_local(local: &mut Manifest, old: &str, new: &str) -> Result
 }
 
 pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, &str>> {
+    use std::collections::btree_map::Entry;
+
     let mut parents = BTreeMap::new();
     for (path, entry) in &manifest.entries {
         if entry.deleted {
             continue;
         }
-        let mut current = path.as_str();
-        while let Some((parent, _)) = current.rsplit_once('/') {
-            let key = portable_identity(parent);
-            if parents.insert(key, parent).is_some_and(|old| old != parent) {
-                return Err(Error::UnsafePath(format!(
-                    "case-colliding directory paths: {path}"
-                )));
+        let Some((mut parent, _)) = path.rsplit_once('/') else {
+            continue;
+        };
+        // '/' is a stable NFC boundary, and portable_identity removes the
+        // contextual capital-sigma case before lowercasing. Its ancestor keys
+        // are therefore slash-delimited prefixes of this one normalized key.
+        let mut key = portable_identity(parent);
+        loop {
+            match parents.entry(key) {
+                Entry::Occupied(slot) => {
+                    if *slot.get() != parent {
+                        return Err(Error::UnsafePath(format!(
+                            "case-colliding directory paths: {path}"
+                        )));
+                    }
+                    // This exact spelling already established all ancestors.
+                    break;
+                }
+                Entry::Vacant(slot) => {
+                    let next = parent.rsplit_once('/').map(|(ancestor, _)| {
+                        // Normalization/casing can change UTF-8 byte lengths;
+                        // split the raw and normalized paths independently.
+                        let (normalized, _) = slot
+                            .key()
+                            .rsplit_once('/')
+                            .expect("portable identity preserves separators");
+                        (ancestor, normalized.to_owned())
+                    });
+                    slot.insert(parent);
+                    let Some((ancestor, ancestor_key)) = next else {
+                        break;
+                    };
+                    parent = ancestor;
+                    key = ancestor_key;
+                }
             }
-            current = parent;
         }
     }
     Ok(parents)
@@ -500,6 +529,116 @@ mod tests {
         }
         fn contents(&self, path: &str) -> Vec<u8> {
             std::fs::read(self.root.path().join(path)).unwrap()
+        }
+    }
+
+    #[test]
+    fn parent_spellings_shared_ancestors_match_full_walk() {
+        // Frozen full walk: compare complete maps, ordering and first collision.
+        // Separate slash boundaries must survive NFC composition, lowercase
+        // expansion and length changes in both ancestor and child components.
+        fn full_walk(manifest: &Manifest) -> Result<BTreeMap<String, &str>> {
+            let mut parents = BTreeMap::new();
+            for (path, entry) in &manifest.entries {
+                if entry.deleted {
+                    continue;
+                }
+                let mut current = path.as_str();
+                while let Some((parent, _)) = current.rsplit_once('/') {
+                    let key = portable_identity(parent);
+                    if parents.insert(key, parent).is_some_and(|old| old != parent) {
+                        return Err(Error::UnsafePath(format!(
+                            "case-colliding directory paths: {path}"
+                        )));
+                    }
+                    current = parent;
+                }
+            }
+            Ok(parents)
+        }
+        let live = crate::ManifestEntry {
+            content_hash: "0".repeat(64),
+            size: 1,
+            modified_ms: 1,
+            deleted: false,
+            origin: "a".into(),
+            chunks: 1,
+            object_key: None,
+        };
+        let deleted = crate::ManifestEntry {
+            content_hash: String::new(),
+            size: 0,
+            deleted: true,
+            chunks: 0,
+            ..live.clone()
+        };
+        let mut shared = Manifest::default();
+        for directory in [
+            "Tree/A/B/C/D/E/F",
+            "Tree/A/B/C/D/E/G",
+            "Treehouse/A/B",
+            "Nfc/Cafe\u{301}/İ",
+            "Boundary/A/\u{301}leaf/İ",
+            "Boundary/\u{1100}/\u{1161}/Tail",
+            "Hangul/\u{1100}\u{1161}\u{11a8}/İ",
+            "Greek/ΟΣ/Σ\u{301}/ς",
+            "Greek/Ος/ς",
+            "Length/İ/Cafe\u{301}/\u{1100}\u{1161}",
+        ] {
+            for index in 0..16 {
+                shared
+                    .entries
+                    .insert(format!("{directory}/file{index:02}"), live.clone());
+            }
+        }
+        for index in 0..8 {
+            shared.entries.insert(
+                format!("Disjoint{index:02}/Cafe\u{301}/İ/\u{1100}\u{1161}\u{11a8}/E/F/G/H/file"),
+                live.clone(),
+            );
+        }
+        shared.entries.insert("Tree/a/old".into(), deleted.clone());
+        assert!(full_walk(&shared).is_ok());
+        for (left, right) in [
+            ("Docs/Sub", "docs/Other"),
+            ("Docs/Sub", "Docs/sub"),
+            ("Café/Sub", "Cafe\u{301}/Other"),
+            ("Σ/Sub", "σ/Other"),
+            ("ΟΣ/Sub", "οσ/Other"),
+            ("σ/Sub", "ς/Other"),
+            ("Expand/İ/Leaf", "Expand/i\u{307}/Other"),
+            ("Marks/A/\u{301}leaf", "Marks/Á/leaf"),
+            ("Korean/\u{1100}\u{1161}\u{11a8}/Sub", "Korean/각/Other"),
+            ("Separated/\u{1100}/\u{1161}", "Separated/가/Other"),
+            ("Child/Root/Cafe\u{301}", "Child/Root/CAFÉ"),
+        ] {
+            for tombstones in 0..4 {
+                let mut manifest = shared.clone();
+                for (side, directory) in [left, right].into_iter().enumerate() {
+                    let entry = if tombstones & (1 << side) == 0 {
+                        &live
+                    } else {
+                        &deleted
+                    };
+                    for name in ["first", "second", "nested/third"] {
+                        manifest
+                            .entries
+                            .insert(format!("{directory}/{name}"), entry.clone());
+                    }
+                }
+                let collision = |error| match error {
+                    Error::UnsafePath(message) => message,
+                    other => panic!("unexpected parent-planning error: {other}"),
+                };
+                let expected = full_walk(&manifest).map_err(collision);
+                assert_eq!(parent_spellings(&manifest).map_err(collision), expected);
+                let expected = expected.map(|parents| {
+                    let mut wanted = parents.into_values().collect::<Vec<_>>();
+                    wanted.sort_by_key(|path| (path.matches('/').count(), *path));
+                    wanted
+                });
+                assert_eq!(ordered_parents(&manifest).map_err(collision), expected);
+            }
         }
     }
 

@@ -2904,12 +2904,13 @@ fn digest_reader_with_buffer(reader: &mut impl Read, buffer: &mut [u8]) -> Resul
 }
 
 fn portable_identity(path: &str) -> String {
-    // Avoid contextual final-sigma lowercase for capital sigma while preserving
-    // a literal final sigma as a distinct portable spelling.
-    path.nfc()
-        .map(|character| if character == 'Σ' { 'σ' } else { character })
-        .collect::<String>()
-        .to_lowercase()
+    // ASCII is already NFC and can be lowercased without normalization.
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
+    // Per-character lowercase maps capital sigma to sigma in every context,
+    // preserving a literal final sigma as a distinct portable spelling.
+    path.nfc().flat_map(char::to_lowercase).collect::<String>()
 }
 
 fn reserved_name(name: &str) -> bool {
@@ -3343,6 +3344,141 @@ fn centeral_error(error: centeral_sdk::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod portable_identity_equivalence {
+        use super::*;
+
+        // Frozen pre-R122 helper: independent of the production implementation.
+        fn frozen_portable_identity(path: &str) -> String {
+            // Avoid contextual final-sigma lowercase for capital sigma while preserving
+            // a literal final sigma as a distinct portable spelling.
+            path.nfc()
+                .map(|character| if character == 'Σ' { 'σ' } else { character })
+                .collect::<String>()
+                .to_lowercase()
+        }
+
+        #[test]
+        fn every_unicode_scalar_matches_frozen_identity() {
+            let mut bytes = [0; 4];
+            for scalar in 0..=u32::from(char::MAX) {
+                let Some(character) = char::from_u32(scalar) else {
+                    continue;
+                };
+                let path = character.encode_utf8(&mut bytes);
+                assert_eq!(
+                    portable_identity(path),
+                    frozen_portable_identity(path),
+                    "U+{scalar:04X}"
+                );
+            }
+        }
+
+        #[test]
+        fn contextual_sequences_match_frozen_identity() {
+            // Include cased/uncased neighbors, case-ignorable marks, reordered
+            // combining sequences, Hangul composition and non-path scalar data.
+            let pieces = [
+                "",
+                "A",
+                "a",
+                "Σ",
+                "σ",
+                "ς",
+                "İ",
+                "I",
+                "ı",
+                "\u{301}",
+                "\u{307}",
+                "\u{323}",
+                "\u{345}",
+                "\u{200d}",
+                "'",
+                "\u{1100}",
+                "\u{1161}",
+                "\u{11a8}",
+                "가",
+                "\0",
+                "/",
+                "\\",
+                "\u{2044}",
+                "\u{2215}",
+                "\u{ff0f}",
+                "ß",
+                "ẞ",
+                "\u{10400}",
+                "K",
+            ];
+            for first in pieces {
+                for middle in pieces {
+                    for last in pieces {
+                        let path = format!("{first}{middle}{last}");
+                        assert_eq!(
+                            portable_identity(&path),
+                            frozen_portable_identity(&path),
+                            "{path:?}"
+                        );
+                    }
+                }
+            }
+            for path in [
+                "AΣ\u{301}\u{200d}'",
+                "AΣ\u{301}\u{200d}'A",
+                "A\u{301}\u{200d}'Σ",
+                "A\u{301}\u{200d}'ΣA",
+                "Σ\u{323}\u{301}/İ\u{323}\u{301}/J\u{30c}",
+                "Cafe\u{301}/\u{1100}\u{1161}\u{11a8}/ΟΣ\0ς",
+            ] {
+                assert_eq!(
+                    portable_identity(path),
+                    frozen_portable_identity(path),
+                    "{path:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn normalization_expansions_and_distinct_spellings_are_preserved() {
+            for (path, expected) in [
+                ("", ""),
+                (
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ/0123456789._-",
+                    "abcdefghijklmnopqrstuvwxyz/0123456789._-",
+                ),
+                ("ΟΣ", "οσ"),
+                ("ος", "ος"),
+                ("οσ", "οσ"),
+                ("AΣ\u{301}", "aσ\u{301}"),
+                ("AΣ\u{301}A", "aσ\u{301}a"),
+                ("İ", "i\u{307}"),
+                ("I\u{307}", "i\u{307}"),
+                ("I/ı", "i/ı"),
+                ("CAFÉ/Cafe\u{301}.TXT", "café/café.txt"),
+                // Uppercase J + caron has no NFC composition. Lowercase j +
+                // caron does: normalization must precede casing, not follow it.
+                ("J\u{30c}", "j\u{30c}"),
+                ("\u{1100}\u{1161}\u{11a8}/A", "각/a"),
+                ("K/Å", "k/å"),
+                ("ẞ/ß/SS", "ß/ß/ss"),
+                ("Ａ/／", "ａ/／"),
+                ("A\0B/Σ\0ς", "a\0b/σ\0ς"),
+                ("A/B\\C∕D⁄E／F", "a/b\\c∕d⁄e／f"),
+            ] {
+                assert_eq!(frozen_portable_identity(path), expected, "{path:?}");
+                assert_eq!(portable_identity(path), expected, "{path:?}");
+            }
+            for (first, second) in [
+                ("οσ", "ος"),
+                ("ß", "ss"),
+                ("A/B", "A∕B"),
+                ("A/B", "A⁄B"),
+                ("A/B", "A／B"),
+                ("A", "Ａ"),
+            ] {
+                assert_ne!(portable_identity(first), portable_identity(second));
+            }
+        }
+    }
 
     mod manifest_name_index {
         use super::*;

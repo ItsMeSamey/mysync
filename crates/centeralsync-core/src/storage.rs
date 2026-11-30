@@ -201,20 +201,23 @@ pub(crate) fn append_sync(
     length: u64,
     bytes: &[u8],
 ) -> Result<()> {
-    append_sync_with(
+    append_sync_impl(
         dir,
         name,
         device,
         inode,
         length,
         bytes.len() as u64,
-        |writer| {
+        |file| {
+            let mut writer = Recorded(file);
             writer.write_all(bytes)?;
+            writer.flush()?;
             Ok(())
         },
     )
 }
 
+#[cfg(test)]
 pub(crate) fn append_sync_with(
     dir: &Dir,
     name: &str,
@@ -223,6 +226,20 @@ pub(crate) fn append_sync_with(
     length: u64,
     added: u64,
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    append_sync_impl(dir, name, device, inode, length, added, |file| {
+        write_buffered(file, write)
+    })
+}
+
+fn append_sync_impl(
+    dir: &Dir,
+    name: &str,
+    device: u64,
+    inode: u64,
+    length: u64,
+    added: u64,
+    write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let mut options = OpenOptions::new();
     options.append(true).follow(FollowSymlinks::No);
@@ -238,7 +255,7 @@ pub(crate) fn append_sync_with(
             "applied sync journal identity or length changed; reopen required".into(),
         ));
     }
-    write_buffered(&mut file, write)?;
+    write(&mut file)?;
     file.flush()?;
     file.sync_all()?;
     let final_length = length
@@ -545,28 +562,176 @@ pub(crate) fn atomic_write_with(
     temporary.persist(name)
 }
 
-fn write_buffered(file: &mut File, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
-    struct Recorded<'a>(&'a mut File);
-    impl Write for Recorded<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            #[cfg(not(test))]
-            let written = self.0.write(bytes)?;
-            #[cfg(test)]
-            let written = append_write_fault::write(self.0, bytes)?;
-            #[cfg(test)]
-            durability_writes::record(written);
-            Ok(written)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
-        }
+struct Recorded<'a>(&'a mut File);
+impl Write for Recorded<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(not(test))]
+        let written = self.0.write(bytes)?;
+        #[cfg(test)]
+        let written = append_write_fault::write(self.0, bytes)?;
+        #[cfg(test)]
+        durability_writes::record(written);
+        Ok(written)
     }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn write_buffered(file: &mut File, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
     let mut writer = BufWriter::with_capacity(32 * 1024, Recorded(file));
     let result = write(&mut writer).and_then(|()| writer.flush().map_err(Error::from));
     // Do not retry buffered writes from Drop after an error. The caller retains
     // the original atomic target or seals a possibly partial append.
     drop(writer.into_parts());
     result
+}
+
+#[cfg(test)]
+mod direct_append_tests {
+    use super::*;
+
+    #[test]
+    fn direct_append_preserves_bytes_and_empty_length_checks() {
+        let owned = tempfile::tempdir().unwrap();
+        let dir = directory(&owned.path().canonicalize().unwrap(), false).unwrap();
+        for size in [0usize, 1, 148, 32_767, 32_768, 32_769, 65_537] {
+            atomic_write(&dir, "journal", b"retained").unwrap();
+            let before = read_name(&dir, "journal").unwrap().metadata().unwrap();
+            let payload = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            let writes = durability_writes::Recorder::start();
+            append_sync(
+                &dir,
+                "journal",
+                before.dev(),
+                before.ino(),
+                before.len(),
+                &payload,
+            )
+            .unwrap();
+            assert_eq!(writes.bytes(), size as u64);
+            drop(writes);
+            assert_eq!(
+                read_optional(&dir, "journal").unwrap().unwrap(),
+                [b"retained".as_slice(), payload.as_slice()].concat()
+            );
+            let after = read_name(&dir, "journal").unwrap().metadata().unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert_eq!(after.len(), before.len() + size as u64);
+        }
+
+        let before = read_name(&dir, "journal").unwrap().metadata().unwrap();
+        let retained = read_optional(&dir, "journal").unwrap().unwrap();
+        let writes = durability_writes::Recorder::start();
+        let result = append_sync(
+            &dir,
+            "journal",
+            before.dev(),
+            before.ino(),
+            before.len() + 1,
+            &[],
+        );
+        assert!(matches!(result, Err(Error::Centeral(message))
+            if message == "applied sync journal identity or length changed; reopen required"));
+        assert_eq!(writes.bytes(), 0);
+        assert_eq!(read_optional(&dir, "journal").unwrap().unwrap(), retained);
+    }
+
+    #[test]
+    fn direct_append_fault_retains_exact_prefix_without_retry() {
+        let owned = tempfile::tempdir().unwrap();
+        let dir = directory(&owned.path().canonicalize().unwrap(), false).unwrap();
+        for size in [1024usize, 32_768, 65_537] {
+            let payload = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            for cut in [0, 148, size - 1] {
+                atomic_write(&dir, "journal", b"retained").unwrap();
+                let before = read_name(&dir, "journal").unwrap().metadata().unwrap();
+                let fault = append_write_fault::Failure::start(&dir, "journal", cut).unwrap();
+                let writes = durability_writes::Recorder::start();
+                let result = append_sync(
+                    &dir,
+                    "journal",
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    &payload,
+                );
+                assert!(matches!(result, Err(Error::Io(error))
+                    if error.to_string() == append_write_fault::MESSAGE));
+                assert_eq!(writes.bytes(), cut as u64);
+                let (successful, failures) = fault.counts();
+                assert_eq!(failures, 1, "cleanup must not retry a failed suffix");
+                assert_eq!(successful == 0, cut == 0);
+                assert_eq!(
+                    read_optional(&dir, "journal").unwrap().unwrap(),
+                    [b"retained".as_slice(), &payload[..cut]].concat()
+                );
+                if cut != 0 {
+                    let retry = append_sync(
+                        &dir,
+                        "journal",
+                        before.dev(),
+                        before.ino(),
+                        before.len(),
+                        &payload,
+                    );
+                    assert!(matches!(retry, Err(Error::Centeral(message))
+                        if message == "applied sync journal identity or length changed; reopen required"));
+                    assert_eq!(fault.counts(), (successful, failures));
+                    assert_eq!(writes.bytes(), cut as u64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn callback_and_atomic_errors_keep_original_buffering() {
+        let owned = tempfile::tempdir().unwrap();
+        let dir = directory(&owned.path().canonicalize().unwrap(), false).unwrap();
+        const STOP: &str = "injected callback stop";
+        for (size, split) in [(32_767usize, false), (32_768, false), (32_768, true)] {
+            atomic_write(&dir, "journal", b"retained").unwrap();
+            let before = read_name(&dir, "journal").unwrap().metadata().unwrap();
+            let payload = vec![b'x'; size];
+            let writes = durability_writes::Recorder::start();
+            let result = append_sync_with(
+                &dir,
+                "journal",
+                before.dev(),
+                before.ino(),
+                before.len(),
+                size as u64,
+                |writer| {
+                    if split {
+                        writer.write_all(&payload[..148])?;
+                        writer.write_all(&payload[148..])?;
+                    } else {
+                        writer.write_all(&payload)?;
+                    }
+                    Err(Error::Centeral(STOP.into()))
+                },
+            );
+            assert!(matches!(result, Err(Error::Centeral(message)) if message == STOP));
+            let visible = if size == 32_768 && !split { size } else { 0 };
+            assert_eq!(writes.bytes(), visible as u64);
+            assert_eq!(
+                read_optional(&dir, "journal").unwrap().unwrap(),
+                [b"retained".as_slice(), &payload[..visible]].concat()
+            );
+        }
+
+        let writes = durability_writes::Recorder::start();
+        let result = atomic_write_with(&dir, "journal", |writer| {
+            writer.write_all(&[b'x'; 1024])?;
+            Err(Error::Centeral(STOP.into()))
+        });
+        assert!(matches!(result, Err(Error::Centeral(message)) if message == STOP));
+        assert_eq!(writes.bytes(), 0);
+        assert_eq!(
+            read_optional(&dir, "journal").unwrap().unwrap(),
+            b"retained"
+        );
+    }
 }
 
 pub(crate) fn lock(dir: &Dir) -> Result<std::fs::File> {

@@ -1,7 +1,7 @@
 //! Retry metadata records observed actions, never a planned whole-manifest commit.
 use super::{
-    Error, Manifest, ManifestEntry, Result, digest, is_hex, next_revision, storage, validate_id,
-    validate_manifest, validate_path,
+    Error, Manifest, ManifestEntry, Result, digest, is_hex, next_revision, storage,
+    validate_entry_metadata, validate_id, validate_path,
 };
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::{Dir, Metadata};
@@ -102,9 +102,8 @@ fn hash(manifest: &Manifest) -> Result<String> {
     Ok(hex::encode(hash))
 }
 fn validate_entry(path: &str, entry: &ManifestEntry) -> Result<()> {
-    validate_manifest(&Manifest {
-        entries: BTreeMap::from([(path.into(), entry.clone())]),
-    })
+    validate_path(path)?;
+    validate_entry_metadata(path, entry)
 }
 pub(crate) fn same_content(left: &ManifestEntry, right: &ManifestEntry) -> bool {
     left.deleted == right.deleted
@@ -222,6 +221,7 @@ struct FrameBuffer {
     exceeded: bool,
 }
 impl FrameBuffer {
+    #[cfg(test)]
     fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
@@ -249,33 +249,38 @@ impl Write for FrameBuffer {
 }
 
 struct FramePlan {
-    header: [u8; FRAME_HEADER],
-    encoded: Vec<u8>,
+    frame: Vec<u8>,
 }
 impl FramePlan {
     fn new(sequence: u64, value: &impl Serialize) -> Result<Self> {
-        let mut buffer = FrameBuffer::new(MAX_FRAME_BYTES);
+        // Serialize directly after the reserved header so a prepared frame can
+        // be appended with one write, without a second buffer or payload copy.
+        let mut buffer = FrameBuffer {
+            bytes: vec![0; FRAME_HEADER],
+            limit: FRAME_HEADER + MAX_FRAME_BYTES,
+            exceeded: false,
+        };
         let serialized = serde_json::to_writer(&mut buffer, value);
         if buffer.exceeded {
             return Err(limit_error());
         }
         serialized.map_err(json_error)?;
-        let encoded = buffer.bytes;
-        let mut header = [0; FRAME_HEADER];
+        let (header, encoded) = buffer.bytes.split_at_mut(FRAME_HEADER);
         header[..4].copy_from_slice(b"APF2");
         header[4..12].copy_from_slice(&sequence.to_le_bytes());
         header[12..20].copy_from_slice(&(encoded.len() as u64).to_le_bytes());
-        header[20..84].copy_from_slice(digest(&encoded).as_bytes());
+        header[20..84].copy_from_slice(digest(encoded).as_bytes());
         let checksum = digest(&header[..84]);
         header[84..].copy_from_slice(checksum.as_bytes());
-        Ok(Self { header, encoded })
+        Ok(Self {
+            frame: buffer.bytes,
+        })
     }
     fn bytes(&self) -> u64 {
-        FRAME_HEADER as u64 + self.encoded.len() as u64
+        self.frame.len() as u64
     }
     fn write(&self, writer: &mut dyn Write) -> Result<()> {
-        writer.write_all(&self.header)?;
-        writer.write_all(&self.encoded)?;
+        writer.write_all(&self.frame)?;
         Ok(())
     }
 }
@@ -925,14 +930,13 @@ impl Progress {
                 .file_identity
                 .as_ref()
                 .ok_or_else(|| invalid("missing append identity"))?;
-            storage::append_sync_with(
+            storage::append_sync(
                 &self.state,
                 &self.name,
                 identity.device,
                 identity.inode,
                 self.file_length,
-                framed.bytes(),
-                |writer| framed.write(writer),
+                &framed.frame,
             )?;
         }
         drop(framed);
@@ -1281,6 +1285,260 @@ mod tests {
     use std::io::Write;
 
     const SET: &str = "0123456789abcdef0123456789abcdef";
+
+    mod entry_validation {
+        use super::*;
+
+        // Frozen pre-R117 singleton validator. Do not call validate_entry here.
+        fn old_singleton(path: &str, entry: &ManifestEntry) -> Result<()> {
+            crate::validate_manifest(&Manifest {
+                entries: BTreeMap::from([(path.into(), entry.clone())]),
+            })
+        }
+
+        fn error(result: Result<()>) -> Option<String> {
+            result.err().map(|error| format!("{error:?}"))
+        }
+
+        #[test]
+        fn borrowed_entry_matches_singleton_metadata_and_path_precedence() {
+            type Mutation = fn(&mut ManifestEntry);
+            let current = entry(b"x", 10);
+            let mut legacy = current.clone();
+            legacy.object_key = None;
+            legacy.size = crate::LEGACY_CHUNK_SIZE + 1;
+            legacy.chunks = 2;
+            let mut keyed_small = current.clone();
+            keyed_small.size = 32_769;
+            keyed_small.chunks = 2;
+            let mut keyed_large = current.clone();
+            keyed_large.object_key = Some(format!("{}-524288", current.content_hash));
+            keyed_large.size = 524_289;
+            keyed_large.chunks = 2;
+            let mut limits = current.clone();
+            limits.origin = "A".repeat(128);
+            limits.modified_ms = i64::MAX as u64;
+            let mut cases = vec![
+                ("current", current.clone(), true),
+                ("legacy", legacy, true),
+                ("keyed 32KiB", keyed_small, true),
+                ("keyed 512KiB", keyed_large, true),
+                ("empty file", entry(b"", 10), true),
+                ("deleted", tombstone(20), true),
+                ("metadata limits", limits, true),
+            ];
+            let mutations: [(&str, Mutation); 13] = [
+                ("empty origin", |e| e.origin.clear()),
+                ("long origin", |e| e.origin = "a".repeat(129)),
+                ("bad origin", |e| e.origin = "g".into()),
+                ("large revision", |e| e.modified_ms = i64::MAX as u64 + 1),
+                ("large size", |e| e.size = i64::MAX as u64 + 1),
+                ("bad hash before bad key", |e| {
+                    e.content_hash = "bad".into();
+                    e.object_key = Some("bad".into());
+                }),
+                ("bad object key", |e| e.object_key = Some("bad".into())),
+                ("unsupported chunk size", |e| {
+                    e.object_key = Some(format!("{}-65536", e.content_hash));
+                }),
+                ("wrong chunk count", |e| e.chunks = 2),
+                ("chunk count overflow", |e| {
+                    e.size = 32_768 * i32::MAX as u64 + 1;
+                }),
+                ("deleted content", |e| e.deleted = true),
+                ("deleted object key", |e| {
+                    *e = tombstone(20);
+                    e.object_key = Some("bad".into());
+                }),
+                ("metadata before deletion", |e| {
+                    e.deleted = true;
+                    e.origin.clear();
+                }),
+            ];
+            for (name, mutate) in mutations {
+                let mut value = current.clone();
+                mutate(&mut value);
+                cases.push((name, value, false));
+            }
+            let paths = [
+                "a".to_owned(),
+                "A/a/A/file".into(),
+                "É/e\u{301}/é/file".into(),
+                "İ/i\u{307}/file".into(),
+                "ΟΣ/οσ/ος/file".into(),
+                "A/\u{301}/file".into(),
+                "\u{1100}/\u{1161}/file".into(),
+                "x\u{ff0f}y/∕/⁄/file".into(),
+                format!("{}/f", "é".repeat(2047)),
+                "".into(),
+                "/a".into(),
+                "a/".into(),
+                "a//b".into(),
+                "a/../b".into(),
+                "a\\b".into(),
+                "a\0b".into(),
+                "name.".into(),
+                format!("{}/fx", "é".repeat(2047)),
+            ];
+            for (name, value, valid) in cases {
+                assert_eq!(old_singleton("a", &value).is_ok(), valid, "{name}");
+                for path in &paths {
+                    let expected = old_singleton(path, &value);
+                    let actual = validate_entry(path, &value);
+                    if validate_path(path).is_err() {
+                        assert!(
+                            matches!(&expected, Err(Error::UnsafePath(found)) if found == path)
+                        );
+                    } else {
+                        assert_eq!(expected.is_ok(), valid, "{name}: {path:?}");
+                    }
+                    assert_eq!(error(actual), error(expected), "{name}: {path:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn invalid_journal_entries_keep_error_order_and_recover_after_repair() {
+            const APPLIED: &str = "a.txt";
+            const OBSERVED: &str = "É/e\u{301}/observed";
+            const PENDING: &str = "İ/i\u{307}/pending";
+            let fixture = Fixture::new();
+            storage::atomic_write(&fixture.root, "untouched.txt", b"keep").unwrap();
+            let (parent, name) = storage::parent(&fixture.root, PENDING, true).unwrap();
+            storage::atomic_write(&parent, &name, b"pending").unwrap();
+            let original = identity_at(&fixture.root, PENDING).unwrap();
+            assert!(original.is_some());
+            let mut baseline = manifest(entry(b"old", 10));
+            baseline
+                .entries
+                .insert(PENDING.into(), entry(b"pending", 10));
+            let mut legacy = entry(b"observed", 11);
+            legacy.object_key = None;
+            let mut journal = Journal {
+                version: 2,
+                set_id: SET.into(),
+                root: Identity::of(fixture.root.dir_metadata().unwrap()),
+                baseline_hash: hash(&baseline).unwrap(),
+                applied: BTreeMap::from([(
+                    APPLIED.into(),
+                    Effect {
+                        before: baseline.entries.get(APPLIED).cloned(),
+                        applied: tombstone(20),
+                        preserved: Vec::new(),
+                    },
+                )]),
+                observations: BTreeMap::from([(
+                    OBSERVED.into(),
+                    Observation {
+                        before: Some(legacy.clone()),
+                        entry: legacy,
+                    },
+                )]),
+                pending: Some(Pending {
+                    path: PENDING.into(),
+                    physical: PENDING.into(),
+                    effect: Effect {
+                        before: baseline.entries.get(PENDING).cloned(),
+                        applied: tombstone(20),
+                        preserved: Vec::new(),
+                    },
+                    original,
+                    publication: None,
+                    backup: None,
+                }),
+                finishing: None,
+            };
+            validate_journal(&journal).unwrap();
+            let slots: [fn(&mut Journal) -> &mut ManifestEntry; 6] = [
+                |j| &mut j.applied.get_mut(APPLIED).unwrap().applied,
+                |j| j.applied.get_mut(APPLIED).unwrap().before.as_mut().unwrap(),
+                |j| &mut j.observations.get_mut(OBSERVED).unwrap().entry,
+                |j| {
+                    j.observations
+                        .get_mut(OBSERVED)
+                        .unwrap()
+                        .before
+                        .as_mut()
+                        .unwrap()
+                },
+                |j| &mut j.pending.as_mut().unwrap().effect.applied,
+                |j| j.pending.as_mut().unwrap().effect.before.as_mut().unwrap(),
+            ];
+            let originals = slots.map(|slot| slot(&mut journal).clone());
+            slots[0](&mut journal).size = 1;
+            slots[1](&mut journal).origin.clear();
+            slots[2](&mut journal).content_hash = "bad".into();
+            slots[3](&mut journal).object_key = Some("bad".into());
+            slots[4](&mut journal).origin.clear();
+            slots[5](&mut journal).chunks = 2;
+            let paths = [APPLIED, APPLIED, OBSERVED, OBSERVED, PENDING, PENDING];
+            for index in 0..slots.len() {
+                let expected = error(old_singleton(paths[index], slots[index](&mut journal)));
+                assert!(expected.is_some());
+                assert_eq!(error(validate_journal(&journal)), expected);
+                // Valid framing/checksums: the failure must be entry validation.
+                let mut bytes = MAGIC.to_vec();
+                bytes.extend(frame(0, &serde_json::to_vec(&journal).unwrap()).unwrap());
+                replace_journal(&fixture, &bytes);
+                assert_eq!(
+                    error(
+                        Progress::open(&fixture.state, SET, &fixture.root, &baseline).map(|_| ())
+                    ),
+                    expected
+                );
+                assert_eq!(journal_bytes(&fixture), bytes);
+                assert_eq!(fixture.root.read("untouched.txt").unwrap(), b"keep");
+                *slots[index](&mut journal) = originals[index].clone();
+            }
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend(frame(0, &serde_json::to_vec(&journal).unwrap()).unwrap());
+            replace_journal(&fixture, &bytes);
+            let mut reopened = fixture.open(&baseline);
+            assert_eq!(
+                serde_json::to_value(&reopened.journal).unwrap(),
+                serde_json::to_value(&journal).unwrap()
+            );
+            // Nothing was moved or published; reopening can discard this Begin.
+            reopened.recover(&fixture.root).unwrap();
+            assert!(reopened.journal.pending.is_none());
+            let committed = reopened.overlay(&baseline).into_owned();
+            reopened.finish(&committed).unwrap();
+            let finished_bytes = journal_bytes(&fixture);
+            drop(reopened);
+
+            // Even a matching Finish must not hide an invalid retained entry.
+            let mut finished = decode_log(&finished_bytes).unwrap();
+            let invalid = &mut finished.applied.get_mut(APPLIED).unwrap().applied;
+            invalid.origin.clear();
+            let expected = error(old_singleton(APPLIED, invalid));
+            let mut corrupt = MAGIC.to_vec();
+            corrupt.extend(frame(0, &serde_json::to_vec(&finished).unwrap()).unwrap());
+            replace_journal(&fixture, &corrupt);
+            assert_eq!(
+                error(Progress::open(&fixture.state, SET, &fixture.root, &committed).map(|_| ())),
+                expected
+            );
+            assert_eq!(journal_bytes(&fixture), corrupt);
+            replace_journal(&fixture, &finished_bytes);
+            let reopened = fixture.open(&committed);
+            assert!(reopened.journal.applied.is_empty());
+            assert!(reopened.journal.observations.is_empty());
+            assert!(reopened.journal.pending.is_none());
+            assert!(!reopened.record_may_exist);
+            assert!(
+                storage::read_optional(&fixture.state, &format!("applied-{SET}.json"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(fixture.root.read("untouched.txt").unwrap(), b"keep");
+            assert_eq!(
+                storage::read_optional(&fixture.root, PENDING)
+                    .unwrap()
+                    .unwrap(),
+                b"pending"
+            );
+        }
+    }
 
     mod observation_borrowing {
         use super::*;
@@ -3112,8 +3370,9 @@ mod tests {
         assert!(reopened.journal.pending.is_none());
         assert!(reopened.file_length < log_bytes);
         println!(
-            "pairs=2048 retained_paths=1 log_bytes={log_bytes} append_written_bytes={written} append_elapsed_ms={} append_cpu_ticks={cpu}",
-            elapsed.as_millis()
+            "pairs=2048 retained_paths=1 log_bytes={log_bytes} append_written_bytes={written} append_elapsed_ms={} append_cpu_ticks={cpu} append_elapsed_ns={}",
+            elapsed.as_millis(),
+            elapsed.as_nanos()
         );
     }
 
@@ -3932,6 +4191,59 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_frame_buffer_keeps_payload_limits_and_header_bytes() {
+        for limit in [0, 1, 7, 255, 1025] {
+            let mut buffer = FrameBuffer {
+                bytes: vec![b'h'; FRAME_HEADER],
+                limit: FRAME_HEADER + limit,
+                exceeded: false,
+            };
+            for length in 1..=limit {
+                buffer.write_all(b"x").unwrap();
+                assert_eq!(buffer.bytes.len(), FRAME_HEADER + length);
+                assert!(buffer.bytes.capacity() <= FRAME_HEADER + limit);
+            }
+            let capacity = buffer.bytes.capacity();
+            assert!(buffer.write_all(b"x").is_err());
+            assert!(buffer.exceeded);
+            assert_eq!(buffer.bytes.len(), FRAME_HEADER + limit);
+            assert_eq!(buffer.bytes.capacity(), capacity);
+            assert!(
+                buffer.bytes[..FRAME_HEADER]
+                    .iter()
+                    .all(|byte| *byte == b'h')
+            );
+            assert!(
+                buffer.bytes[FRAME_HEADER..]
+                    .iter()
+                    .all(|byte| *byte == b'x')
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_frames_keep_exact_bytes_across_small_write_boundaries() {
+        for length in [
+            0, 1, 147, 148, 149, 255, 256, 32_767, 32_768, 32_769, 65_537,
+        ] {
+            let value = format!("é\\\"\n{}", "x".repeat(length));
+            let encoded = serde_json::to_vec(&value).unwrap();
+            for sequence in [0, 17, u64::MAX] {
+                let expected = frame(sequence, &encoded).unwrap();
+                let plan = FramePlan::new(sequence, &value).unwrap();
+                assert_eq!(plan.bytes(), expected.len() as u64);
+                let mut actual = Vec::new();
+                plan.write(&mut actual).unwrap();
+                assert_eq!(actual, expected);
+                actual.clear();
+                write_checkpoint(&mut actual, &plan).unwrap();
+                assert_eq!(&actual[..MAGIC.len()], MAGIC);
+                assert_eq!(&actual[MAGIC.len()..], expected);
+            }
+        }
+    }
+
+    #[test]
     fn declared_frame_limits_and_incomplete_tail_do_not_allocate_payload() {
         for length in [MAX_FRAME_BYTES as u64, MAX_FRAME_BYTES as u64 + 1] {
             let mut bytes = frame(1, b"{").unwrap();
@@ -3984,8 +4296,7 @@ mod tests {
             };
             let plan = FramePlan::new(17, &counted).unwrap();
             assert_eq!(calls.get(), 1);
-            assert_eq!(plan.encoded.len(), length);
-            assert!(plan.encoded.capacity() <= MAX_FRAME_BYTES);
+            assert_eq!(plan.bytes(), (FRAME_HEADER + length) as u64);
             let mut actual = Vec::new();
             plan.write(&mut actual).unwrap();
             assert_eq!(calls.get(), 1);
@@ -4194,8 +4505,8 @@ mod tests {
         );
         let suffix = frame(sequence, &serde_json::to_vec(&event).unwrap()).unwrap();
         if buffered {
-            // Both writes fit the outer BufWriter. Failure then occurs during
-            // its final flush with unconsumed bytes still pending in the buffer.
+            // Cover a frame below the old buffering threshold as well as a
+            // larger frame; both must retain exactly the same partial suffix.
             assert!(suffix.len() < STREAM_BUFFER);
             assert!(cut > FRAME_HEADER && cut < suffix.len());
         } else {
@@ -4215,17 +4526,10 @@ mod tests {
         assert_eq!(writes.bytes(), cut as u64);
         drop(writes);
         let (successful_writes, failures) = fault.counts();
-        if buffered {
-            assert!(
-                successful_writes >= 1,
-                "part of the pending buffer reached the file"
-            );
-        } else {
-            assert!(
-                successful_writes >= 2,
-                "both header and partial payload reached the file"
-            );
-        }
+        assert!(
+            successful_writes >= 1,
+            "the partial suffix reached the file"
+        );
         assert_eq!(failures, 1, "buffer cleanup must not retry a failed write");
         let partial = journal_bytes(&fixture);
         assert_eq!(partial.len(), prefix.len() + cut);
@@ -4495,9 +4799,11 @@ mod tests {
             .find(|line| line.starts_with("VmHWM:"))
             .unwrap();
         println!(
-            "entries={entries} frames={frames} log_bytes={log_bytes} checkpoint_bytes={checkpoint_bytes} elapsed_ms={} cpu_ticks={cpu} reopen_elapsed_ms={} reopen_cpu_ticks={reopen_cpu} reopen_written_bytes={reopen_written_bytes} {high_water}",
+            "entries={entries} frames={frames} log_bytes={log_bytes} checkpoint_bytes={checkpoint_bytes} elapsed_ms={} cpu_ticks={cpu} reopen_elapsed_ms={} reopen_cpu_ticks={reopen_cpu} reopen_written_bytes={reopen_written_bytes} {high_water} elapsed_ns={} reopen_elapsed_ns={}",
             elapsed.as_millis(),
-            reopen_elapsed.as_millis()
+            reopen_elapsed.as_millis(),
+            elapsed.as_nanos(),
+            reopen_elapsed.as_nanos()
         );
     }
 }

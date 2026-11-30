@@ -1,0 +1,266 @@
+# Reviewed native qualification, isolated from the normal application branches.
+# Runs only from the branch and workflow path declared below.
+# Pins below identify the reviewed, published Main and companion source revisions.
+# Main's declared companion commit/tree pins match these immutable checkouts.
+# No default-branch merge, workflow_dispatch API call, or ci.yml change is needed.
+name: Native desktop build and local storage qualification
+
+'on':
+  push:
+    branches:
+      - qualification/native-desktop-20261130
+    paths:
+      - .github/workflows/native-ui-qualification.yml
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.platform.name }}
+    strategy:
+      fail-fast: false
+      # Five native hosts, not an app x host matrix. Both apps run sequentially.
+      # Labels: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+      matrix:
+        platform:
+          - {name: windowsX64, runner: windows-2025, arch: X64, target: x86_64-pc-windows-msvc, suffix: .exe}
+          - {name: windowsARM64, runner: windows-11-arm, arch: ARM64, target: aarch64-pc-windows-msvc, suffix: .exe}
+          - {name: macIntel, runner: macos-15-intel, arch: X64, target: x86_64-apple-darwin, suffix: ''}
+          - {name: macARM64, runner: macos-15, arch: ARM64, target: aarch64-apple-darwin, suffix: ''}
+          - {name: linuxARM64, runner: ubuntu-24.04-arm, arch: ARM64, target: aarch64-unknown-linux-gnu, suffix: ''}
+    runs-on: ${{ matrix.platform.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MAIN_REVISION: 3f698678f3441e4e215c067e1c880a3f705fc1f4
+      SYNC_REVISION: c84f12e672aecf9c766f5e238138b64c276fdac2
+      COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
+      TARGET: ${{ matrix.platform.target }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      BINARY_SUFFIX: ${{ matrix.platform.suffix }}
+      # Reuse compatible dependencies within each host. Different workspace
+      # lockfiles, feature graphs and profiles can still require recompilation.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Require immutable pins and a native host
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/notices
+          for revision in "$MAIN_REVISION" "$SYNC_REVISION" "$COMPANION_REVISION"; do
+            [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          printf 'workflow_sha=%s\nworkflow_ref=%s\nrunner_os=%s\nrunner_arch=%s\ntarget=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_WORKFLOW_REF" "$RUNNER_OS" "$RUNNER_ARCH" "$TARGET" \
+            | tee evidence/workflow-host.log
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.MAIN_REVISION }}
+          path: centeral
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SYNC_REVISION }}
+          path: centeralsync
+          persist-credentials: false
+      # Same-remote snapshot for Cargo manifest/path-patch resolution only.
+      # Never select a companion package, binary or test target.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.COMPANION_REVISION }}
+          path: centeralssh
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Verify checkout identity and declared sibling pins
+        run: |
+          set -euo pipefail
+          python - <<'PY' | tee evidence/source-identity.log
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          def git(directory, revision):
+              return subprocess.check_output(
+                  ["git", "-C", directory, "rev-parse", revision], text=True).strip()
+          expected = {
+              "centeral": os.environ["MAIN_REVISION"],
+              "centeralsync": os.environ["SYNC_REVISION"],
+              "centeralssh": os.environ["COMPANION_REVISION"],
+          }
+          for directory, revision in expected.items():
+              actual = git(directory, "HEAD")
+              assert actual == revision, (directory, actual, revision)
+              print(directory, actual, git(directory, "HEAD^{tree}"))
+          pins = {entry["directory"]: entry for entry in json.loads(
+              Path("centeral/handoff-sources.json").read_text())["companions"]}
+          for directory in ("centeralsync", "centeralssh"):
+              assert pins[directory]["commit"] == expected[directory]
+              assert pins[directory]["tree"] == git(directory, "HEAD^{tree}")
+          for directory in ("centeral", "centeralsync"):
+              lock = Path(directory, "Cargo.lock")
+              print(lock, hashlib.sha256(lock.read_bytes()).hexdigest())
+          PY
+      - name: Select and record native stable Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "stable-$TARGET" --profile minimal --no-self-update \
+            2>&1 | tee evidence/toolchain-install.log
+          rustup default "stable-$TARGET" 2>&1 | tee -a evidence/toolchain-install.log
+          rustc -vV | tee evidence/rustc.log
+          grep -Fx "host: $TARGET" evidence/rustc.log
+          cargo -V | tee evidence/cargo.log
+      - name: Install native Linux desktop build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = arm64
+          # Native C/C++ dependencies use the standard compiler/CMake toolchain.
+          # Iced's retained Wayland/clipboard stack uses pkg-config, XKB and
+          # Wayland libraries. rfd keeps its normal portal backend, not GTK.
+          packages=(build-essential cmake pkg-config libxkbcommon-dev libwayland-dev)
+          sudo apt-get update 2>&1 | tee evidence/linux-package-index.log
+          sudo apt-get install -y --no-install-recommends "${packages[@]}" \
+            2>&1 | tee evidence/linux-build-packages.log
+          dpkg-query --show "${packages[@]}" | tee evidence/linux-build-package-versions.log
+          pkg-config --modversion xkbcommon wayland-client \
+            | tee evidence/linux-desktop-library-versions.log
+      - name: Restore the verified font and preserve first-party notices
+        run: |
+          set -euo pipefail
+          python -m venv font-prep
+          prep=font-prep/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then prep=font-prep/Scripts/python.exe; fi
+          "$prep" -m pip install fonttools==4.67.0 2>&1 | tee evidence/font-tools.log
+          "$prep" centeral/scripts/prepare-source.py font 2>&1 | tee evidence/font-prepare.log
+          python - <<'PY' | tee evidence/first-party-notices.log
+          import hashlib, runpy
+          from pathlib import Path
+          def retain(source, destination):
+              data = source.read_bytes()
+              assert data, source
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              destination.write_bytes(data)
+              assert destination.read_bytes() == data
+              print(destination, len(data), hashlib.sha256(data).hexdigest())
+          for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "LICENSE-MIT", "LICENSE-APACHE"):
+              retain(Path("centeral", name), Path("evidence/notices/centeral", name))
+          sync = runpy.run_path("centeralsync/scripts/package-sync-notices.py")
+          for name in sync["approved_notices"](Path("centeralsync")):
+              retain(Path("centeralsync", name), Path("evidence/notices/centeralsync", name))
+          retain(Path("centeralsync/distribution/first-party-notices.txt"),
+                 Path("evidence/notices/centeralsync/first-party-notices.txt"))
+          retain(Path("centeral/assets/OFL-SpaceGrotesk.txt"),
+                 Path("evidence/notices/fonts/OFL-SpaceGrotesk.txt"))
+          PY
+      - name: Build normal Main desktop release
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path centeral/Cargo.toml --locked --release \
+            --target "$TARGET" --no-default-features --features desktop --bin centeral \
+            2>&1 | tee evidence/centeral-release.log
+          test -s "target/$TARGET/release/centeral$BINARY_SUFFIX"
+          binary="target/$TARGET/release/centeral$BINARY_SUFFIX"
+          wc -c "$binary" | tee evidence/centeral-binary-size.log
+          if command -v sha256sum >/dev/null; then sha256sum "$binary"; else shasum -a 256 "$binary"; fi \
+            | tee evidence/centeral-binary-sha256.log
+          # Existing portable collector; never a companion build.
+          python centeral/distribution_notices.py "target/$TARGET/release/centeral$BINARY_SUFFIX" \
+            2>&1 | tee evidence/centeral-fixed-notices.log
+      - name: Build normal standalone Sync desktop release
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path centeralsync/Cargo.toml --locked --release \
+            --target "$TARGET" --bin centeralsync \
+            2>&1 | tee evidence/centeralsync-release.log
+          test -s "target/$TARGET/release/centeralsync$BINARY_SUFFIX"
+          binary="target/$TARGET/release/centeralsync$BINARY_SUFFIX"
+          wc -c "$binary" | tee evidence/centeralsync-binary-size.log
+          if command -v sha256sum >/dev/null; then sha256sum "$binary"; else shasum -a 256 "$binary"; fi \
+            | tee evidence/centeralsync-binary-sha256.log
+      - name: Run exact local storage and reconciliation regressions
+        run: |
+          set -euo pipefail
+          run_exact() {
+            local project="$1" package="$2" test_name="$3"
+            local log="evidence/$package-${test_name##*::}.log"
+            # No ignored workloads, broad feature/target selectors or external-service tests.
+            # Cargo reuses each library test executable for subsequent exact selectors.
+            if cargo test --manifest-path "$project/Cargo.toml" -p "$package" --lib \
+                --locked --release --target "$TARGET" --no-default-features \
+                "$test_name" -- --exact 2>&1 | tee "$log"; then
+              printf 'command_exit=0\n' >> "$log"
+            else
+              local status=$?
+              printf 'pipeline_exit=%s\n' "$status" >> "$log"
+              return "$status"
+            fi
+            grep -Fqx "test $test_name ... ok" "$log"
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" = 1
+            printf '%s %s PASS\n' "$package" "$test_name" | tee -a evidence/exact-tests.log
+          }
+          # Portable ordinary R90 key-search regressions.
+          for test_name in \
+            key_search_tests::key_projection_preserves_search_at_every_tree_level \
+            key_search_tests::key_search_retains_full_values_for_reads_snapshots_and_cas; do
+            run_exact centeral hyperbee "$test_name"
+          done
+          # Portable ordinary R88 key-collection regressions and local mirror/list controls.
+          for test_name in \
+            tests::mirror_key_collection::projected_keys_preserve_complete_order_duplicates_and_selection \
+            tests::mirror_key_collection::projection_keeps_metadata_decoding_bounds_and_error_precedence \
+            tests::mirror_key_collection::projected_mirror_keeps_dry_run_content_metadata_and_prune \
+            tests::bounded_path_listing_avoids_unrelated_prefix_budget \
+            tests::bounded_path_listing_enforces_cumulative_path_bytes \
+            tests::list_supports_shallow_and_recursive_modes \
+            tests::shallow_listing_matches_javascript_dash_order \
+            tests::shallow_listing_matches_javascript_prefix_bump_collision \
+            tests::default_list_is_recursive_like_javascript \
+            tests::list_read_options_apply_recursive_ignore \
+            tests::mirror_dedup_reuses_unchanged_rabin_chunks_and_reports_preload \
+            tests::mirror_matches_add_change_remove_equal_and_metadata_only_semantics \
+            tests::mirror_transformers_stream_into_destination_and_dry_run_is_non_mutating; do
+            run_exact centeral hyperdrive-rs "$test_name"
+          done
+          # Portable ordinary R94 wire bytes, size limits and case-rename prefix validity.
+          # Other selectors cover manifest/reconciliation and temporary local persistence.
+          # These compute plans/local state; none execute provider/sync sessions.
+          for test_name in \
+            tests::outgoing_records_match_frozen_order_and_bytes \
+            tests::outgoing_records_check_serialized_size_only_for_changes \
+            tests::case_only_rename_records_are_valid_after_every_published_prefix \
+            tests::manifest_merger::borrowed_merge_matches_legacy_for_revision_cross_product \
+            tests::manifest_merger::borrowed_merge_keeps_interleaved_keys_and_action_order \
+            sync_mode::tests::borrowed_directional_plans_match_legacy_cross_product \
+            sync_mode::tests::borrowed_directional_plans_keep_union_coverage_and_first_conflict \
+            tests::spelling_projection::unchanged_and_declined_aliases_keep_entries_and_probe_order \
+            tests::spelling_projection::early_and_late_projection_keep_metadata_and_frozen_probe_trace \
+            tests::spelling_projection::later_probe_errors_and_projection_collision_keep_original_map \
+            tests::manifest_persistence::streamed_manifest_matches_legacy_pretty_bytes_and_round_trips \
+            tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
+            run_exact centeralsync centeralsync-core "$test_name"
+          done
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 27
+      - name: Verify unchanged lockfiles and record qualification completion
+        run: |
+          set -euo pipefail
+          git -C centeral diff --exit-code -- Cargo.lock
+          git -C centeralsync diff --exit-code -- Cargo.lock
+          printf 'qualification=normal-native-build-and-27-exact-local-tests\n' \
+            | tee evidence/qualification-complete.log
+      # Qualification executables + fixed/first-party notices, not signed installers.
+      # GUI startup, installation, platform integration and complete redistribution
+      # packaging still require separate native qualification.
+      - name: Retain both binaries, notices and all available evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-desktop-${{ matrix.platform.target }}-${{ github.run_id }}
+          path: |
+            evidence/
+            target/${{ matrix.platform.target }}/release/centeral${{ matrix.platform.suffix }}
+            target/${{ matrix.platform.target }}/release/centeral${{ matrix.platform.suffix }}.notices/
+            target/${{ matrix.platform.target }}/release/centeralsync${{ matrix.platform.suffix }}
+          if-no-files-found: error

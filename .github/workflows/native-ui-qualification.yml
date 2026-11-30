@@ -34,8 +34,8 @@ jobs:
       run:
         shell: bash
     env:
-      MAIN_REVISION: a73a0c4766e082c056e362a9104e8420252a70aa
-      SYNC_REVISION: 6ce90a8021bd77f470877986bf7017547df49d2a
+      MAIN_REVISION: 0c8a0401757f741968ade15d4178e8afadf82caa
+      SYNC_REVISION: 1969fded7534825e0c00ce85b6815f5c911e4ba1
       COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
       TARGET: ${{ matrix.platform.target }}
       EXPECTED_ARCH: ${{ matrix.platform.arch }}
@@ -226,6 +226,7 @@ jobs:
           done
           # Portable ordinary R94 wire bytes, size limits and case-rename prefix validity.
           # R96 reuses desired parent spellings while rechecking the live filesystem.
+          # R98 rebases affected metadata and keeps completed moves durable on collision.
           # Cover changing siblings, journal recovery and validation error order.
           # Other selectors cover manifest/reconciliation and temporary local persistence.
           # These compute plans/local state; none execute provider/sync sessions.
@@ -235,6 +236,10 @@ jobs:
             tests::case_only_rename_records_are_valid_after_every_published_prefix \
             tests::stale_remote_revisions_cannot_undo_an_accepted_baseline \
             tests::manifest_name_index::live_name_index_preserves_validation_error_precedence \
+            tests::local_rebase::complete_manifest_matches_after_each_move \
+            tests::local_rebase::rebases_preserve_complete_metadata_across_directory_densities \
+            tests::local_rebase::first_colliding_move_matches_for_exact_keys_and_descendants \
+            tests::local_rebase::collision_leaves_first_move_durable_and_second_move_pending \
             recase::tests::ordered_parents_rechecks_earlier_siblings_when_the_tree_changes \
             recase::tests::legacy_interrupted_recase_retains_its_record_and_actual_files \
             recase::tests::recovery_completes_every_recorded_transition_and_keeps_late_open_file_bytes \
@@ -249,13 +254,13 @@ jobs:
             tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
             run_exact centeralsync centeralsync-core "$test_name"
           done
-          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 32
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 36
       - name: Verify unchanged lockfiles and record qualification completion
         run: |
           set -euo pipefail
           git -C centeral diff --exit-code -- Cargo.lock
           git -C centeralsync diff --exit-code -- Cargo.lock
-          printf 'qualification=normal-native-build-and-32-exact-local-tests\n' \
+          printf 'qualification=normal-native-build-and-36-exact-local-tests\n' \
             | tee evidence/qualification-complete.log
       # Qualification executables + fixed/first-party notices, not signed installers.
       # GUI startup, installation, platform integration and complete redistribution

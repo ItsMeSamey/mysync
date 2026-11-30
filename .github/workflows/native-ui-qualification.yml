@@ -34,7 +34,7 @@ jobs:
       run:
         shell: bash
     env:
-      MAIN_REVISION: 00aff3cb69b946118a58ac626e0a778f53c4e54c
+      MAIN_REVISION: 564d0f2e40643d383ec696bdab524d5ff7d45fd5
       SYNC_REVISION: 806ddf5a7c313cb518e948011e2bf851a828a149
       COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
       TARGET: ${{ matrix.platform.target }}
@@ -234,7 +234,9 @@ jobs:
             tests::rabin_chunker_matches_holepunch_boundaries_across_stream_chunks \
             tests::rabin_chunker_preserves_minimum_and_maximum_cut_boundaries \
             tests::rabin_chunker_bulk_slices_preserve_boundaries_and_capacity \
-            tests::mirror_dedup_bulk_transformer_slices_preserve_data_and_errors; do
+            tests::mirror_dedup_bulk_transformer_slices_preserve_data_and_errors \
+            tests::write_stream_accounting::failed_write_does_not_publish_rejected_bytes \
+            tests::write_stream_accounting::mapped_and_deduplicated_writes_count_only_successful_input; do
             run_exact centeral hyperdrive-rs "$test_name"
           done
           # Exercise listing hashes and the filesystem-backed mirror/rollback/reopen
@@ -285,13 +287,13 @@ jobs:
             tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
             run_exact centeralsync centeralsync-core "$test_name"
           done
-          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 55
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 57
       - name: Verify unchanged lockfiles and record qualification completion
         run: |
           set -euo pipefail
           git -C centeral diff --exit-code -- Cargo.lock
           git -C centeralsync diff --exit-code -- Cargo.lock
-          printf 'qualification=normal-native-build-and-55-exact-local-tests\n' \
+          printf 'qualification=normal-native-build-and-57-exact-local-tests\n' \
             | tee evidence/qualification-complete.log
       # Qualification executables + fixed/first-party notices, not signed installers.
       # GUI startup, installation, platform integration and complete redistribution

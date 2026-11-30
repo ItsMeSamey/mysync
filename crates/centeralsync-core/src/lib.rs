@@ -2524,7 +2524,9 @@ fn decode_manifest_snapshot(
         ));
     }
     file.seek(SeekFrom::Start(0))?;
-    let manifest = serde_json::from_reader(file)?;
+    // The decoder requests individual bytes; refill from disk in fixed-size chunks.
+    let reader = std::io::BufReader::with_capacity(CHUNK_SIZE, file);
+    let manifest = serde_json::from_reader(reader)?;
     validate_manifest(&manifest)?;
     Ok(manifest)
 }
@@ -8874,6 +8876,56 @@ mod tests {
                 result.is_ok(),
                 expected_hash == digest(bytes) && expected_size == bytes.len() as u64
             );
+        }
+    }
+
+    fn decode_test_snapshot(bytes: &[u8], hash: &str, size: u64) -> Result<Manifest> {
+        let folder = tempfile::tempdir().unwrap();
+        let root = storage::directory(folder.path(), false).unwrap();
+        let mut snapshot = storage::Temporary::new(&root).unwrap();
+        snapshot.file.as_mut().unwrap().write_all(bytes).unwrap();
+        let result = decode_manifest_snapshot(snapshot, hash, size);
+        assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+        result
+    }
+
+    #[test]
+    fn snapshot_decodes_split_utf8_key_and_checks_trailing_input() {
+        let expected = Manifest {
+            entries: BTreeMap::from([("é.txt".into(), valid_entry(b"hello", 1, "ab"))]),
+        };
+        let json = serde_json::to_vec(&expected).unwrap();
+        let key_start = json.iter().position(|byte| !byte.is_ascii()).unwrap();
+        let mut bytes = vec![b' '; CHUNK_SIZE - 1 - key_start];
+        bytes.extend_from_slice(&json);
+        assert_eq!(&bytes[CHUNK_SIZE - 1..=CHUNK_SIZE], "é".as_bytes());
+        bytes.extend_from_slice(b" \t\r\n");
+
+        let verified =
+            |bytes: &[u8]| decode_test_snapshot(bytes, &digest(bytes), bytes.len() as u64);
+        assert_eq!(verified(&bytes).unwrap(), expected);
+
+        let mut extra_value = bytes.clone();
+        extra_value.extend_from_slice(b"{}");
+        assert!(matches!(verified(&extra_value), Err(Error::State(e)) if e.is_syntax()));
+
+        bytes[CHUNK_SIZE] = 0xff;
+        assert!(matches!(verified(&bytes), Err(Error::State(e)) if e.is_syntax()));
+    }
+
+    #[test]
+    fn snapshot_verification_errors_take_precedence_over_malformed_json() {
+        let bytes = b"{";
+        let size = bytes.len() as u64;
+        let hash = digest(bytes);
+        assert!(
+            matches!(decode_test_snapshot(bytes, &hash, size), Err(Error::State(e)) if e.is_eof())
+        );
+        for (expected_hash, expected_size) in [(digest(b"}"), size), (hash, size + 1)] {
+            assert!(matches!(
+                decode_test_snapshot(bytes, &expected_hash, expected_size),
+                Err(Error::Centeral(message)) if message == "legacy manifest snapshot failed content verification"
+            ));
         }
     }
 

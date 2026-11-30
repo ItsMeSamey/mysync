@@ -31,7 +31,9 @@ import java.io.DataInputStream
 import java.io.InputStreamReader
 import java.util.UUID
 import java.util.Locale
-import java.text.Normalizer
+import com.ibm.icu.lang.UCharacter
+import com.ibm.icu.text.Normalizer2
+import com.ibm.icu.util.VersionInfo
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -3025,10 +3027,29 @@ internal fun validateLivePathLengths(entries: Map<String, Entry>) {
     }
 }
 
+// Bundled data must match Rust's compile-time Unicode guards. Lazy initialization
+// keeps ASCII filenames independent of ICU data loading and normalization.
+private object PortableFilenameUnicode17 {
+    init {
+        check(UCharacter.getUnicodeVersion() == VersionInfo.getInstance(17, 0, 0, 0)) {
+            "Portable filename identity requires Unicode 17.0.0"
+        }
+    }
+    private val nfc = Normalizer2.getNFCInstance()
+
+    fun canonical(path: String): String = UCharacter.toLowerCase(
+        Locale.ROOT,
+        // Full root lowercase expands characters; pre-map only capital sigma
+        // to avoid contextual final sigma while preserving literal final sigma.
+        nfc.normalize(path).replace('\u03A3', '\u03C3'),
+    )
+}
+
 internal fun validateManifest(entries: Map<String, Entry>) {
-    // Lower capital sigma independently of word position; retain literal final sigma.
-    fun canonical(path: String) = Normalizer.normalize(path, Normalizer.Form.NFC)
-        .replace('\u03A3', '\u03C3').lowercase(Locale.ROOT)
+    fun canonical(path: String): String {
+        if (path.all { it <= '\u007F' }) return path.lowercase(Locale.ROOT)
+        return PortableFilenameUnicode17.canonical(path)
+    }
     val livePaths = entries.filterValues { !it.deleted }.keys
     val folded = livePaths.map { canonical(it) }
     val live = folded.toSet()

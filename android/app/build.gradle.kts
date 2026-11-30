@@ -48,6 +48,7 @@ android {
         buildConfig = true
     }
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -61,6 +62,14 @@ android {
 }
 
 dependencies {
+    // ICU4J 78 uses Java 11 APIs; supply the supported backport for API 28.
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5") {
+        version { strictly("2.1.5") }
+    }
+    // Pin filename normalization and full lowercase to Unicode 17 on every OS.
+    implementation("com.ibm.icu:icu4j:78.3") {
+        version { strictly("78.3") }
+    }
     implementation(project(":native-ui"))
     implementation("androidx.activity:activity-ktx:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")

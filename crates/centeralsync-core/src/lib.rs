@@ -32,6 +32,7 @@ mod receive_only_integration_tests;
 #[cfg(test)]
 mod staged_creation_integration_tests;
 mod storage;
+mod unicode17_lowercase;
 
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
@@ -2903,6 +2904,16 @@ fn digest_reader_with_buffer(reader: &mut impl Read, buffer: &mut [u8]) -> Resul
     Ok((hex::encode(hasher.finalize()), size))
 }
 
+// Filename identities must agree with the pinned Android ICU data.
+// Casing is bundled; normalization-table updates require cross-platform review.
+const _: () = {
+    let (major, minor, patch) = unicode_normalization::UNICODE_VERSION;
+    assert!(
+        major == 17 && minor == 0 && patch == 0,
+        "portable filename normalization requires Unicode 17.0.0"
+    );
+};
+
 fn portable_identity(path: &str) -> String {
     // ASCII is already NFC and can be lowercased without normalization.
     if path.is_ascii() {
@@ -2910,7 +2921,11 @@ fn portable_identity(path: &str) -> String {
     }
     // Per-character lowercase maps capital sigma to sigma in every context,
     // preserving a literal final sigma as a distinct portable spelling.
-    path.nfc().flat_map(char::to_lowercase).collect::<String>()
+    let mut identity = String::with_capacity(path.len());
+    for character in path.nfc() {
+        unicode17_lowercase::push_lowercase(character, &mut identity);
+    }
+    identity
 }
 
 fn reserved_name(name: &str) -> bool {
@@ -3348,8 +3363,9 @@ mod tests {
     mod portable_identity_equivalence {
         use super::*;
 
-        // Frozen pre-R122 helper: independent of the production implementation.
-        fn frozen_portable_identity(path: &str) -> String {
+        // Pre-R122 algorithm using the running compiler's Unicode data.
+        // This is a differential control, not the Unicode 17 oracle.
+        fn compiler_portable_identity(path: &str) -> String {
             // Avoid contextual final-sigma lowercase for capital sigma while preserving
             // a literal final sigma as a distinct portable spelling.
             path.nfc()
@@ -3359,23 +3375,290 @@ mod tests {
         }
 
         #[test]
-        fn every_unicode_scalar_matches_frozen_identity() {
-            let mut bytes = [0; 4];
-            for scalar in 0..=u32::from(char::MAX) {
-                let Some(character) = char::from_u32(scalar) else {
-                    continue;
+        fn unicode17_aliases_match_android_contract() {
+            for (first, second, identity) in [
+                ("\u{1c89}", "\u{1c8a}", "\u{1c8a}"),
+                ("\u{105d2}\u{307}", "\u{105c9}", "\u{105c9}"),
+            ] {
+                validate_path(first).unwrap();
+                validate_path(second).unwrap();
+                assert_eq!(portable_identity(first), identity);
+                assert_eq!(portable_identity(second), identity);
+                let entry = valid_entry(b"content", 1, "beef");
+                for (left, right) in [
+                    (first.into(), second.into()),
+                    (format!("{first}/a"), format!("{second}/b")),
+                    (first.into(), format!("{second}/child")),
+                ] {
+                    let manifest = Manifest {
+                        entries: BTreeMap::from([(left, entry.clone()), (right, entry.clone())]),
+                    };
+                    assert!(matches!(
+                        validate_manifest(&manifest),
+                        Err(Error::UnsafePath(_))
+                    ));
+                }
+                let mut deleted = entry.clone();
+                deleted.deleted = true;
+                deleted.content_hash.clear();
+                deleted.size = 0;
+                deleted.chunks = 0;
+                deleted.object_key = None;
+                for (old, live) in [(first, second), (second, first)] {
+                    let history = Manifest {
+                        entries: BTreeMap::from([
+                            (old.into(), deleted.clone()),
+                            (live.into(), entry.clone()),
+                        ]),
+                    };
+                    validate_manifest(&history).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn unicode17_collision_checks_preserve_validation_order() {
+            for (first, second) in [("\u{1c89}", "\u{1c8a}"), ("\u{105d2}\u{307}", "\u{105c9}")] {
+                let entry = valid_entry(b"content", 1, "beef");
+                let mut manifest = Manifest {
+                    entries: BTreeMap::from([
+                        (first.into(), entry.clone()),
+                        (second.into(), entry.clone()),
+                    ]),
                 };
-                let path = character.encode_utf8(&mut bytes);
-                assert_eq!(
-                    portable_identity(path),
-                    frozen_portable_identity(path),
-                    "U+{scalar:04X}"
+                // On the later key, the duplicate identity wins over invalid metadata.
+                let (last, malformed) = manifest.entries.last_key_value().unwrap();
+                let last = last.clone();
+                let mut malformed = malformed.clone();
+                malformed.content_hash.clear();
+                manifest.entries.insert(last.clone(), malformed);
+                assert!(
+                    matches!(validate_manifest(&manifest), Err(Error::UnsafePath(path))
+                    if path == format!("case-colliding paths: {last}"))
+                );
+                // Parent spelling checks still precede even the first entry's metadata.
+                manifest.entries.clear();
+                let mut malformed = entry.clone();
+                malformed.content_hash.clear();
+                manifest.entries.insert("A".into(), malformed);
+                manifest.entries.insert(format!("{first}/a"), entry.clone());
+                manifest.entries.insert(format!("{second}/b"), entry);
+                assert!(
+                    matches!(validate_manifest(&manifest), Err(Error::UnsafePath(path))
+                    if path.starts_with("case-colliding directory paths:"))
                 );
             }
         }
 
         #[test]
-        fn contextual_sequences_match_frozen_identity() {
+        fn every_unicode_scalar_matches_unicode17_lowercase_digest() {
+            // Independently derived from the two pinned UCD files. Each scalar in order
+            // contributes input u32be, output UTF-8 byte length u32be, then output bytes.
+            let mut digest = Sha256::new();
+            let mut output = String::new();
+            for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+                output.clear();
+                unicode17_lowercase::push_lowercase(character, &mut output);
+                digest.update(u32::from(character).to_be_bytes());
+                digest.update(u32::try_from(output.len()).unwrap().to_be_bytes());
+                digest.update(output.as_bytes());
+            }
+            assert_eq!(
+                hex::encode(digest.finalize()),
+                "70cddf5bab4897f1feafa7e59e0a58d2b04c19e59704fad9a6c857ed14a3a104"
+            );
+        }
+
+        #[test]
+        #[ignore = "set CENTERALSYNC_ANDROID_UNICODE17_ORACLE to the qualified Android output"]
+        fn android_unicode17_production_oracle_matches() {
+            // Actual ICU 78.3 production output for every scalar, 35^3 contextual
+            // combinations, and six combining/context boundary cases.
+            let bytes = std::fs::read(
+                std::env::var_os("CENTERALSYNC_ANDROID_UNICODE17_ORACLE")
+                    .expect("qualified Android Unicode 17 output"),
+            )
+            .unwrap();
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes)),
+                "3eb380666e4e30ef0483a56f79f1a436b57db033d1a02750adf4fb4ec9c1f0f8"
+            );
+            let mut remaining = bytes
+                .strip_prefix(b"CENTERAL-UNICODE17-ORACLE-1\n")
+                .unwrap();
+            fn field<'a>(remaining: &mut &'a [u8]) -> &'a str {
+                let (length, tail) = remaining.split_at(4);
+                let length = u32::from_be_bytes(length.try_into().unwrap()) as usize;
+                let (value, tail) = tail.split_at(length);
+                *remaining = tail;
+                std::str::from_utf8(value).unwrap()
+            }
+            let mut count = 0;
+            while !remaining.is_empty() {
+                let input = field(&mut remaining);
+                let expected = field(&mut remaining);
+                assert_eq!(portable_identity(input), expected, "{input:?}");
+                count += 1;
+            }
+            assert_eq!(count, 1_154_945);
+        }
+
+        // Rust 1.100's Unicode 18 additions, compared with the pinned UCD 17 files.
+        // https://raw.githubusercontent.com/rust-lang/rust/1.100.0/library/core/src/unicode/unicode_data.rs
+        // Source SHA-256 9692ec169af342bf65627e1140be0e06475c9bd9e2f02828cbdbae161a08c3fe
+        const UNICODE18_ADDITIONS: &[(char, char)] = &[
+            ('\u{a7dd}', '\u{277}'),
+            ('\u{a7e2}', '\u{27c}'),
+            ('\u{ab6c}', '\u{ab4b}'),
+            ('\u{ab6d}', '\u{ab4c}'),
+            ('\u{1df40}', '\u{1df41}'),
+            ('\u{1df48}', '\u{1df49}'),
+            ('\u{1df4a}', '\u{1df4b}'),
+            ('\u{1df4d}', '\u{1df4e}'),
+            ('\u{1df51}', '\u{1df52}'),
+            ('\u{1df68}', '\u{1df69}'),
+            ('\u{1df6a}', '\u{1df6b}'),
+            ('\u{1df6c}', '\u{1df6d}'),
+            ('\u{1df6e}', '\u{1df6f}'),
+            ('\u{1df72}', '\u{1df73}'),
+            ('\u{1df74}', '\u{1df75}'),
+            ('\u{1df76}', '\u{1df77}'),
+            ('\u{1df78}', '\u{1df79}'),
+            ('\u{1df7a}', '\u{1df7b}'),
+            ('\u{1df7c}', '\u{1df7d}'),
+            ('\u{1df7e}', '\u{1df7f}'),
+        ];
+
+        #[test]
+        fn unicode18_additions_remain_distinct_in_unicode17_manifests() {
+            let entry = valid_entry(b"content", 1, "beef");
+            for &(upper, lower) in UNICODE18_ADDITIONS {
+                assert_eq!(portable_identity(&upper.to_string()), upper.to_string());
+                assert_eq!(portable_identity(&lower.to_string()), lower.to_string());
+                assert_eq!(
+                    portable_identity(&format!("{upper}/ΟΣ/İ")),
+                    format!("{upper}/οσ/i\u{307}")
+                );
+                for (first, second) in [
+                    (upper.to_string(), lower.to_string()),
+                    (format!("{upper}/a"), format!("{lower}/b")),
+                    (upper.to_string(), format!("{lower}/child")),
+                ] {
+                    validate_manifest(&Manifest {
+                        entries: BTreeMap::from([(first, entry.clone()), (second, entry.clone())]),
+                    })
+                    .unwrap();
+                }
+            }
+        }
+
+        // Qualification oracle parses the original records, independently of the compressed table.
+        fn unicode17_ucd_lowercase() -> BTreeMap<char, String> {
+            let directory = PathBuf::from(
+                std::env::var_os("CENTERALSYNC_UNICODE17_UCD")
+                    .expect("directory containing pinned UCD files"),
+            );
+            let mut mappings = BTreeMap::new();
+            for (name, checksum) in [
+                (
+                    "UnicodeData.txt",
+                    "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
+                ),
+                (
+                    "SpecialCasing.txt",
+                    "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
+                ),
+            ] {
+                let text = std::fs::read_to_string(directory.join(name)).unwrap();
+                assert_eq!(
+                    hex::encode(Sha256::digest(text.as_bytes())),
+                    checksum,
+                    "{name}"
+                );
+                for line in text.lines() {
+                    let line = line.split('#').next().unwrap().trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let fields: Vec<_> = line.split(';').map(str::trim).collect();
+                    let lower = if name == "UnicodeData.txt" {
+                        fields[13]
+                    } else if fields[4].is_empty() {
+                        fields[1]
+                    } else {
+                        continue; // Locale rules and Final_Sigma are inapplicable after the pre-map.
+                    };
+                    if lower.is_empty() {
+                        continue;
+                    }
+                    let character =
+                        char::from_u32(u32::from_str_radix(fields[0], 16).unwrap()).unwrap();
+                    let lower = lower
+                        .split_whitespace()
+                        .map(|scalar| {
+                            char::from_u32(u32::from_str_radix(scalar, 16).unwrap()).unwrap()
+                        })
+                        .collect::<String>();
+                    mappings.insert(character, lower);
+                }
+            }
+            mappings.retain(|character, lower| lower != &character.to_string());
+            assert_eq!(mappings.len(), 1488);
+            mappings
+        }
+
+        #[test]
+        #[ignore = "set CENTERALSYNC_UNICODE17_UCD to the pinned Unicode 17 source directory"]
+        fn unicode17_ucd_qualifies_all_scalars_and_compiler_delta() {
+            let mappings = unicode17_ucd_lowercase();
+            let mut compiler_delta = Vec::new();
+            let mut identity_digest = Sha256::new();
+            for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+                let input = character.to_string();
+                let expected = mappings.get(&character).unwrap_or(&input);
+                let mut lowercase = String::new();
+                unicode17_lowercase::push_lowercase(character, &mut lowercase);
+                assert_eq!(&lowercase, expected, "U+{:04X}", u32::from(character));
+
+                let mut identity = String::new();
+                for normalized in input.nfc() {
+                    if let Some(lower) = mappings.get(&normalized) {
+                        identity.push_str(lower);
+                    } else {
+                        identity.push(normalized);
+                    }
+                }
+                let actual = portable_identity(&input);
+                assert_eq!(
+                    actual,
+                    identity,
+                    "NFC identity U+{:04X}",
+                    u32::from(character)
+                );
+                identity_digest.update(u32::from(character).to_be_bytes());
+                identity_digest.update(u32::try_from(actual.len()).unwrap().to_be_bytes());
+                identity_digest.update(actual.as_bytes());
+                let compiler = compiler_portable_identity(&input);
+                if compiler != identity {
+                    compiler_delta.push((character, identity, compiler));
+                }
+            }
+            println!(
+                "unicode17_identity_scalar_sha256={} compiler_unicode_version={:?} delta={compiler_delta:?}",
+                hex::encode(identity_digest.finalize()),
+                char::UNICODE_VERSION
+            );
+            if char::UNICODE_VERSION == (18, 0, 0) {
+                let expected: Vec<_> = UNICODE18_ADDITIONS
+                    .iter()
+                    .map(|&(upper, lower)| (upper, upper.to_string(), lower.to_string()))
+                    .collect();
+                assert_eq!(compiler_delta, expected);
+            }
+        }
+
+        #[test]
+        fn established_sequences_match_compiler_identity() {
             // Include cased/uncased neighbors, case-ignorable marks, reordered
             // combining sequences, Hangul composition and non-path scalar data.
             let pieces = [
@@ -3415,7 +3698,7 @@ mod tests {
                         let path = format!("{first}{middle}{last}");
                         assert_eq!(
                             portable_identity(&path),
-                            frozen_portable_identity(&path),
+                            compiler_portable_identity(&path),
                             "{path:?}"
                         );
                     }
@@ -3431,7 +3714,7 @@ mod tests {
             ] {
                 assert_eq!(
                     portable_identity(path),
-                    frozen_portable_identity(path),
+                    compiler_portable_identity(path),
                     "{path:?}"
                 );
             }
@@ -3464,7 +3747,7 @@ mod tests {
                 ("A\0B/Σ\0ς", "a\0b/σ\0ς"),
                 ("A/B\\C∕D⁄E／F", "a/b\\c∕d⁄e／f"),
             ] {
-                assert_eq!(frozen_portable_identity(path), expected, "{path:?}");
+                assert_eq!(compiler_portable_identity(path), expected, "{path:?}");
                 assert_eq!(portable_identity(path), expected, "{path:?}");
             }
             for (first, second) in [

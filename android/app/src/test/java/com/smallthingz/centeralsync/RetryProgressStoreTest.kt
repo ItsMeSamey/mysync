@@ -13,6 +13,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.SQLiteMode
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
@@ -191,6 +192,64 @@ class RetryProgressStoreTest {
         store(previousRaw).use { assertTrue(it.hasReceipt(second)) }
     }
 
+    @Test
+    @Config(sdk = [28, 35])
+    @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun largeFinishingRowResumesBeforeCommitAndRetiresAfterCommit() {
+        val before = entry(10)
+        val after = entry(20)
+        val path = "café.txt"
+        val entries = (0 until 8192).associateTo(linkedMapOf()) { "file-$it" to before }
+        entries[path] = before
+        val previous = manifestText(entries)
+        entries[path] = after
+        val target = manifestText(entries)
+        val applied = receipt(1, path, before, after)
+
+        store(previous).use { it.recordApplied(applied, before); it.beginFinish(target) }
+        // Measure the actual stored row without transferring the two strings to a cursor.
+        assertTrue(scalar("SELECT length(CAST(finishing_before AS BLOB)) + " +
+            "length(CAST(finishing_target AS BLOB)) FROM retry_sets") > 2L * 1024 * 1024)
+        // The first reopen uses the exact predecessor. Let any platform cursor failure
+        // escape directly so the baseline XML records its class, message and stack.
+        store(previous).use {
+            assertTrue(it.hasReceipt(applied))
+            assertEquals(after, it.applied.getValue(path).entry)
+            assertEquals(0, scalar("SELECT count(*) FROM retry_sets WHERE finishing_target IS NOT NULL"))
+            it.beginFinish(target)
+        }
+        val mismatch = assertThrows(IllegalStateException::class.java) { store(previous + "\n").close() }
+        assertEquals("Sync manifest changed during retry checkpoint recovery", mismatch.message)
+        assertEquals(1, scalar("SELECT count(*) FROM retry_sets WHERE finishing_target IS NOT NULL"))
+        store(target).use { assertFalse(it.hasState); assertFalse(it.hasReceipt(applied)) }
+        assertEquals(0, scalar("SELECT count(*) FROM retry_sets"))
+        assertEquals(0, scalar("SELECT count(*) FROM retry_receipts"))
+        assertEquals(0, scalar("SELECT count(*) FROM retry_revisions"))
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun finishingDistinguishesAbsentBaselineAndPrefersAnIdenticalTarget() {
+        val applied = receipt(1, "café.txt", null, entry(20))
+        val target = manifestText(mapOf(applied.path to applied.applied))
+        store(null).use { it.recordApplied(applied, null); it.beginFinish(target) }
+        assertThrows(IllegalStateException::class.java) { store("").close() }
+        for (alias in listOf("CAFÉ.txt", "cafe\u0301.txt")) {
+            val spelling = manifestText(mapOf(alias to applied.applied))
+            val mismatch = assertThrows(IllegalStateException::class.java) { store(spelling).close() }
+            assertEquals("Sync manifest changed during retry checkpoint recovery", mismatch.message)
+        }
+        store(null).use { assertTrue(it.hasReceipt(applied)); it.beginFinish(target) }
+        store(target).use { assertFalse(it.hasState) }
+
+        store(target).use {
+            it.saveObserved(mapOf(applied.path to RetryRevision(null, applied.applied)))
+            it.beginFinish(target)
+        }
+        store(target).use { assertFalse(it.hasState); assertTrue(it.observed.isEmpty()) }
+    }
+
     @Test fun retirementFailureRetainsFinishingUntilSuccessfulTargetReopen() {
         val applied = receipt(1, "a.txt", null, entry(20))
         val target = manifestJson(mapOf("a.txt" to applied.applied)).toString()
@@ -252,5 +311,117 @@ class RetryProgressStoreTest {
             assertEquals(1, scalar("SELECT count(*) FROM retry_receipts"))
             // Counts describe application-submitted row text, not SQLite page or physical writes.
         }
+    }
+
+    // Small rows deliberately isolate rollback from the large CursorWindow regression.
+    private fun finishingRecoveryRows(): List<List<String?>> = inspect { db ->
+        db.rawQuery(
+            """
+            SELECT 'set',set_id,authority,tree_id,finishing_before,finishing_target FROM retry_sets
+            UNION ALL
+            SELECT kind,set_id,path,before_json,entry_json,NULL FROM retry_revisions
+            UNION ALL
+            SELECT 'receipt',set_id,transaction_id,path,before_json,applied_json FROM retry_receipts
+            ORDER BY 1,2,3
+            """.trimIndent(),
+            null,
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add((0 until cursor.columnCount).map { column ->
+                        if (cursor.isNull(column)) null else cursor.getString(column)
+                    })
+                }
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun loadPredecessorUpdateAbortPreservesCheckpointAndAllowsReopen() {
+        val path = "café.txt"
+        val before = entry(10)
+        val after = entry(20)
+        val previous = " ${manifestText(mapOf(path to before))}\n"
+        val target = manifestText(mapOf(path to after))
+        val applied = receipt(1, path, before, after)
+        val observed = mapOf("later.txt" to RetryRevision(null, entry(30)))
+        store(previous).use {
+            it.recordApplied(applied, before)
+            it.saveObserved(observed)
+            it.beginFinish(target)
+        }
+        val saved = finishingRecoveryRows()
+        assertEquals(4, saved.size)
+        inspect { db ->
+            db.execSQL("""
+                CREATE TRIGGER reject_load_resume
+                AFTER UPDATE OF finishing_before,finishing_target ON retry_sets
+                WHEN OLD.finishing_target IS NOT NULL AND NEW.finishing_target IS NULL
+                BEGIN SELECT RAISE(ABORT, 'injected load resume failure'); END
+            """.trimIndent())
+        }
+        val failure = assertThrows(SQLiteException::class.java) { store(previous).close() }
+        assertTrue(failure.message.orEmpty().contains("injected load resume failure"))
+        // Compare exact text and NULLs in the set, both revisions, and the receipt.
+        assertEquals(saved, finishingRecoveryRows())
+        assertEquals(1, scalar("SELECT count(*) FROM retry_sets WHERE finishing_target IS NOT NULL"))
+
+        inspect { it.execSQL("DROP TRIGGER reject_load_resume") }
+        store(previous).use {
+            assertTrue(it.hasState)
+            assertTrue(it.hasReceipt(applied))
+            assertEquals(mapOf(path to RetryRevision(before, after)), it.applied)
+            assertEquals(observed, it.observed)
+            assertEquals(1, scalar("SELECT count(*) FROM retry_sets " +
+                "WHERE finishing_before IS NULL AND finishing_target IS NULL"))
+            // Recovery must clear the operation-local finishing guard as well.
+            it.saveObserved(observed)
+        }
+        assertEquals(saved.filter { it[0] != "set" }, finishingRecoveryRows().filter { it[0] != "set" })
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun loadTargetDeleteAbortPreservesCheckpointAndAllowsReopen() {
+        val path = "café.txt"
+        val before = entry(10)
+        val after = entry(20)
+        val previous = manifestText(mapOf(path to before))
+        val target = manifestText(mapOf(path to after))
+        val applied = receipt(1, path, before, after)
+        val observed = mapOf("later.txt" to RetryRevision(null, entry(30)))
+        store(previous).use {
+            it.recordApplied(applied, before)
+            it.saveObserved(observed)
+            it.beginFinish(target)
+        }
+        val saved = finishingRecoveryRows()
+        assertEquals(4, saved.size)
+        inspect { db ->
+            // Abort after deletion so the parent row and cascaded children must roll back.
+            db.execSQL("""
+                CREATE TRIGGER reject_load_retirement AFTER DELETE ON retry_sets
+                BEGIN SELECT RAISE(ABORT, 'injected load retirement failure'); END
+            """.trimIndent())
+        }
+        val failure = assertThrows(SQLiteException::class.java) { store(target).close() }
+        assertTrue(failure.message.orEmpty().contains("injected load retirement failure"))
+        assertEquals(saved, finishingRecoveryRows())
+        assertEquals(1, scalar("SELECT count(*) FROM retry_sets WHERE finishing_target IS NOT NULL"))
+
+        inspect { it.execSQL("DROP TRIGGER reject_load_retirement") }
+        store(target).use {
+            assertFalse(it.hasState)
+            assertTrue(it.applied.isEmpty())
+            assertTrue(it.observed.isEmpty())
+            assertFalse(it.hasReceipt(applied))
+        }
+        assertTrue(finishingRecoveryRows().isEmpty())
+        assertEquals(0, scalar("SELECT count(*) FROM retry_sets"))
+        assertEquals(0, scalar("SELECT count(*) FROM retry_receipts"))
+        assertEquals(0, scalar("SELECT count(*) FROM retry_revisions"))
     }
 }

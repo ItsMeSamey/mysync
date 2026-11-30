@@ -200,30 +200,39 @@ internal class RetryProgressStore private constructor(
     private fun load() {
         database = connect(databaseFile, false)
         val db = checkNotNull(database)
-        db.rawQuery("SELECT authority,tree_id,finishing_before,finishing_target FROM $SETS_TABLE WHERE set_id=?", arrayOf(identity.setId)).use {
+        val finishing = db.rawQuery(
+            "SELECT authority,tree_id,finishing_target IS NOT NULL FROM $SETS_TABLE WHERE set_id=?",
+            arrayOf(identity.setId),
+        ).use {
             if (!it.moveToFirst()) return
             check(it.getString(0) == identity.authority && it.getString(1) == identity.treeId) {
                 "Sync retry state belongs to a different folder"
             }
             present = true
-            finishingBefore = if (it.isNull(2)) null else it.getString(2)
-            finishingTarget = if (it.isNull(3)) null else it.getString(3)
+            it.getInt(2) != 0
         }
-        finishingTarget?.let { target ->
-            when (rawManifest) {
-                target -> {
-                    write { it.delete(SETS_TABLE, "set_id=?", arrayOf(identity.setId)) }
-                    present = false; finishingTarget = null; finishingBefore = null
-                    return
+        if (finishing) {
+            // Both manifests can fit in SQLite yet exceed one CursorWindow row.
+            // Compare the exact stored text in SQLite, giving the committed target precedence.
+            val raw = rawManifest
+            val retired = write { writable ->
+                if (raw != null && writable.delete(SETS_TABLE, "set_id=? AND finishing_target=?",
+                        arrayOf(identity.setId, raw)) == 1) return@write true
+
+                val resumed = writable.compileStatement(
+                    "UPDATE $SETS_TABLE SET finishing_before=NULL, finishing_target=NULL " +
+                        "WHERE set_id=? AND finishing_target IS NOT NULL AND finishing_before IS ?"
+                ).use { statement ->
+                    statement.bindString(1, identity.setId)
+                    if (raw == null) statement.bindNull(2) else statement.bindString(2, raw)
+                    statement.executeUpdateDelete()
                 }
-                finishingBefore -> {
-                    write {
-                        val values = ContentValues().apply { putNull("finishing_before"); putNull("finishing_target") }
-                        check(it.update(SETS_TABLE, values, "set_id=?", arrayOf(identity.setId)) == 1)
-                    }
-                    finishingTarget = null; finishingBefore = null
-                }
-                else -> error("Sync manifest changed during retry checkpoint recovery")
+                check(resumed == 1) { "Sync manifest changed during retry checkpoint recovery" }
+                false
+            }
+            if (retired) {
+                present = false
+                return
             }
         }
         db.rawQuery("SELECT kind,path,before_json,entry_json FROM $REVISIONS_TABLE WHERE set_id=? ORDER BY kind,path", arrayOf(identity.setId)).use {

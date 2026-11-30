@@ -1037,23 +1037,34 @@ async fn list_files(
         if files.len() >= max_entries {
             return Err(format!("file list exceeds {max_entries} entries"));
         }
-        if let Some(bytes) = drive
-            .get_limited(&path, BACKEND_FILE_RESPONSE_BYTES)
+        if let Some((hash, size)) = drive
+            .fold_limited(
+                &path,
+                BACKEND_FILE_RESPONSE_BYTES,
+                (Sha256::new(), 0usize),
+                |(hash, size), bytes| {
+                    *size = size.saturating_add(bytes.len());
+                    // Keep reading after the budget is crossed so a later read
+                    // error retains precedence. The rejected digest is unused.
+                    if hashed_bytes.saturating_add(*size) <= BACKEND_FILE_LIST_HASH_BYTES {
+                        hash.update(bytes);
+                    }
+                },
+            )
             .await
             .map_err(|error| error.to_string())?
         {
-            if hashed_bytes.saturating_add(bytes.len()) > BACKEND_FILE_LIST_HASH_BYTES {
+            // Finish the file read before checking the cumulative budget, so
+            // its read errors keep their precedence over the listing limit.
+            if hashed_bytes.saturating_add(size) > BACKEND_FILE_LIST_HASH_BYTES {
                 return Err(format!(
                     "file list hashing exceeds {BACKEND_FILE_LIST_HASH_BYTES} bytes"
                 ));
             }
-            hashed_bytes = hashed_bytes.saturating_add(bytes.len());
-            let size = bytes.len() as u64;
-            let mut hash = Sha256::new();
-            hash.update(&bytes);
+            hashed_bytes = hashed_bytes.saturating_add(size);
             files.push(FileEntry {
                 path,
-                size,
+                size: size as u64,
                 content_hash: hex::encode(hash.finalize()),
             });
         }
@@ -1671,6 +1682,225 @@ mod tests {
                 centeral_core::log::CoreLog::memory().await.unwrap(),
             )),
             last_used,
+        }
+    }
+
+    mod file_list_fold {
+        use super::*;
+
+        #[tokio::test]
+        async fn listing_matches_buffered_hashes_for_empty_ordinary_and_mapped_files() {
+            let (mut pool, path) = memory_drive_pool().await;
+            assert!(
+                list_files(&mut pool, path.clone(), "", 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let drive = match pool
+                .ensure(path.clone(), ResourceKind::Hyperdrive)
+                .await
+                .unwrap()
+            {
+                Backend::Drive(drive) => drive.as_ref().clone(),
+                _ => panic!("expected drive"),
+            };
+            drive
+                .put("/empty", b"", PutOptions::default())
+                .await
+                .unwrap();
+            let bytes = (0..2 * hyperdrive_rs::BLOB_BLOCK_SIZE + 17)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            drive
+                .put("/資料/file", &bytes, PutOptions::default())
+                .await
+                .unwrap();
+            drive.symlink("/link", "/empty", None).await.unwrap();
+            let mut writer = drive
+                .create_write_stream_with_options(
+                    "/mapped",
+                    hyperdrive_rs::WriteOptions {
+                        block_map: true,
+                        dedup: true,
+                        ..hyperdrive_rs::WriteOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            for chunk in [b"ab".as_slice(), b"CDE", b"ab"] {
+                writer.write(chunk).await.unwrap();
+            }
+            writer.finish().await.unwrap();
+            for (prefix, max_entries) in [
+                ("", 10),
+                ("/mapped", 1),
+                ("/missing", 0),
+                ("/資料", 1),
+                ("", 2),
+            ] {
+                let expected =
+                    frozen_list_files(&mut pool, path.clone(), prefix, max_entries).await;
+                let actual = list_files(&mut pool, path.clone(), prefix, max_entries).await;
+                assert_eq!(actual, expected);
+            }
+            let files = list_files(&mut pool, path, "", 10).await.unwrap();
+            assert_eq!(
+                files,
+                [
+                    FileEntry {
+                        path: "/empty".into(),
+                        size: 0,
+                        content_hash: hex::encode(Sha256::digest(b""))
+                    },
+                    FileEntry {
+                        path: "/mapped".into(),
+                        size: 7,
+                        content_hash: hex::encode(Sha256::digest(b"abCDEab"))
+                    },
+                    FileEntry {
+                        path: "/資料/file".into(),
+                        size: bytes.len() as u64,
+                        content_hash: hex::encode(Sha256::digest(&bytes))
+                    },
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn cumulative_limit_follows_complete_read_and_keeps_file_error_precedence() {
+            let (mut pool, path) = memory_drive_pool().await;
+            let drive = match pool
+                .ensure(path.clone(), ResourceKind::Hyperdrive)
+                .await
+                .unwrap()
+            {
+                Backend::Drive(drive) => drive.as_ref().clone(),
+                _ => panic!("expected drive"),
+            };
+            let repeated = drive
+                .put(
+                    "/f00",
+                    &vec![b'a'; BACKEND_FILE_RESPONSE_BYTES],
+                    PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let full_files = BACKEND_FILE_LIST_HASH_BYTES / BACKEND_FILE_RESPONSE_BYTES;
+            for index in 1..full_files {
+                drive
+                    .put_entry(&format!("/f{index:02}"), repeated.value.clone())
+                    .await
+                    .unwrap();
+            }
+            let remainder = BACKEND_FILE_LIST_HASH_BYTES % BACKEND_FILE_RESPONSE_BYTES;
+            drive
+                .put(
+                    &format!("/f{full_files:02}"),
+                    &vec![b'b'; remainder],
+                    PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let expected = frozen_list_files(&mut pool, path.clone(), "", 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                list_files(&mut pool, path.clone(), "", 100).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                expected.iter().map(|file| file.size).sum::<u64>(),
+                BACKEND_FILE_LIST_HASH_BYTES as u64
+            );
+
+            let final_name = format!("/f{:02}", full_files + 1);
+            let last = drive
+                .put(&final_name, b"x", PutOptions::default())
+                .await
+                .unwrap();
+            for (declared, expected_error) in [
+                (
+                    2,
+                    "invalid Hyperblobs block map: blob contains 1 bytes but metadata declares 2"
+                        .to_owned(),
+                ),
+                (
+                    1,
+                    format!("file list hashing exceeds {BACKEND_FILE_LIST_HASH_BYTES} bytes"),
+                ),
+                (
+                    BACKEND_FILE_RESPONSE_BYTES as u64 + 1,
+                    format!(
+                        "resource limit exceeded: blob byteLength {} exceeds {BACKEND_FILE_RESPONSE_BYTES} bytes",
+                        BACKEND_FILE_RESPONSE_BYTES + 1
+                    ),
+                ),
+            ] {
+                let mut value = last.value.clone();
+                value.blob.as_mut().unwrap().byte_length = declared;
+                drive.put_entry(&final_name, value).await.unwrap();
+                let expected = frozen_list_files(&mut pool, path.clone(), "", 100)
+                    .await
+                    .unwrap_err();
+                assert_eq!(expected, expected_error);
+                let actual = list_files(&mut pool, path.clone(), "", 100)
+                    .await
+                    .unwrap_err();
+                assert_eq!(actual, expected);
+            }
+        }
+
+        // Frozen read behavior from a73a0c47.
+        async fn frozen_list_files(
+            backends: &mut BackendPool,
+            path: PathBuf,
+            prefix: &str,
+            max_entries: usize,
+        ) -> Result<Files, String> {
+            let Backend::Drive(drive) =
+                ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
+            else {
+                return Err("resource is not a drive".into());
+            };
+            let entries = match drive
+                .paths_prefix_limited_bytes("/", prefix, max_entries, BACKEND_FILE_PATH_BYTES)
+                .await
+            {
+                Ok(entries) => entries,
+                // A newly created Hyperdrive has a header but its `files` sub-tree has
+                // no root until the first write. Its observable directory is empty.
+                Err(error) if error.to_string().contains("tree has no root") => Vec::new(),
+                Err(error) => return Err(error.to_string()),
+            };
+            let mut files = Vec::new();
+            let mut hashed_bytes = 0usize;
+            for path in entries {
+                if files.len() >= max_entries {
+                    return Err(format!("file list exceeds {max_entries} entries"));
+                }
+                if let Some(bytes) = drive
+                    .get_limited(&path, BACKEND_FILE_RESPONSE_BYTES)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    if hashed_bytes.saturating_add(bytes.len()) > BACKEND_FILE_LIST_HASH_BYTES {
+                        return Err(format!(
+                            "file list hashing exceeds {BACKEND_FILE_LIST_HASH_BYTES} bytes"
+                        ));
+                    }
+                    hashed_bytes = hashed_bytes.saturating_add(bytes.len());
+                    let size = bytes.len() as u64;
+                    let mut hash = Sha256::new();
+                    hash.update(&bytes);
+                    files.push(FileEntry {
+                        path,
+                        size,
+                        content_hash: hex::encode(hash.finalize()),
+                    });
+                }
+            }
+            Ok(files)
         }
     }
 

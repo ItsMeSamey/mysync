@@ -1743,6 +1743,48 @@ impl Hyperdrive {
             .await
     }
 
+    /// Accumulate a file's bytes with the read order, preflight limits and
+    /// default wait policy of `get_limited`, without a whole-file buffer.
+    ///
+    /// Missing entries and entries without a blob return `None`. The synchronous
+    /// callback receives each logical byte slice in order, including empty slices
+    /// and repeated block-map references.
+    /// A later read can still fail after earlier callbacks have run, so keep
+    /// partial work in the accumulator when it must be discarded on failure.
+    pub async fn fold_limited<T>(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        initial: T,
+        fold: impl FnMut(&mut T, &[u8]),
+    ) -> Result<Option<T>> {
+        let options = ReadOptions::default();
+        let Some(entry) = self
+            .entry_with_options(
+                name,
+                EntryOptions {
+                    follow: false,
+                    read: options,
+                },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(blob) = entry.value.blob else {
+            return Ok(None);
+        };
+        self.fold_blob_limited(
+            &blob,
+            max_bytes,
+            core_read_options(options),
+            |_| initial,
+            fold,
+        )
+        .await
+        .map(Some)
+    }
+
     pub async fn get_limited_with_options(
         &self,
         name: &str,
@@ -2287,6 +2329,27 @@ impl Hyperdrive {
         max_bytes: usize,
         read_options: CoreReadOptions,
     ) -> Result<Vec<u8>> {
+        self.fold_blob_limited(
+            id,
+            max_bytes,
+            read_options,
+            |capacity| {
+                let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
+                Vec::with_capacity(capacity.min(eager_capacity))
+            },
+            |output, bytes| output.extend_from_slice(bytes),
+        )
+        .await
+    }
+
+    async fn fold_blob_limited<T>(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+        read_options: CoreReadOptions,
+        initialize: impl FnOnce(usize) -> T,
+        mut fold: impl FnMut(&mut T, &[u8]),
+    ) -> Result<T> {
         validate_blob_id(id)?;
         let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if !id.is_block_map() && id.byte_length > max_bytes_u64 {
@@ -2338,8 +2401,9 @@ impl Hyperdrive {
             let capacity = usize::try_from(mapped_length).map_err(|_| {
                 Error::InvalidBlockMap("logical blob length overflows usize".into())
             })?;
-            let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
-            let mut output = Vec::with_capacity(capacity.min(eager_capacity));
+            let mut output = initialize(capacity);
+            // Reread map blocks in the established order. Their live contents
+            // and any second-read errors remain observable after preflight.
             for map_index in id.block_offset..map_end {
                 let buffer = self
                     .content
@@ -2364,7 +2428,7 @@ impl Hyperdrive {
                             "mapped block is shorter than its byteLength".into(),
                         ));
                     }
-                    output.extend_from_slice(&block[..length]);
+                    fold(&mut output, &block[..length]);
                 }
             }
             return Ok(output);
@@ -2372,14 +2436,14 @@ impl Hyperdrive {
 
         let expected = usize::try_from(id.byte_length)
             .map_err(|_| Error::InvalidBlockMap("blob byteLength overflows usize".into()))?;
-        let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
-        let mut output = Vec::with_capacity(expected.min(eager_capacity));
+        let mut output = initialize(expected);
+        let mut length = 0usize;
         let end = id
             .block_offset
             .checked_add(id.block_length)
             .ok_or_else(|| Error::InvalidBlockMap("blob block range overflows u64".into()))?;
         for index in id.block_offset..end {
-            if output.len() == expected {
+            if length == expected {
                 break;
             }
             let block = self
@@ -2387,13 +2451,14 @@ impl Hyperdrive {
                 .get_with_options(index, read_options.clone())
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
-            let remaining = expected - output.len();
-            output.extend_from_slice(&block[..remaining.min(block.len())]);
+            let remaining = expected - length;
+            let bytes = &block[..remaining.min(block.len())];
+            fold(&mut output, bytes);
+            length += bytes.len();
         }
-        if output.len() != expected {
+        if length != expected {
             return Err(Error::InvalidBlockMap(format!(
-                "blob contains {} bytes but metadata declares {expected}",
-                output.len()
+                "blob contains {length} bytes but metadata declares {expected}"
             )));
         }
         Ok(output)
@@ -4727,6 +4792,494 @@ mod tests {
             drive.entry("/a", true).await,
             Err(Error::SymlinkLoop)
         ));
+    }
+
+    mod limited_fold {
+        use super::*;
+        use hypercore::replication::{SessionHook, ValueEncoding};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn read_blob(
+            drive: &Hyperdrive,
+            id: &BlobId,
+            limit: usize,
+            reader: usize,
+        ) -> Result<Vec<u8>> {
+            match reader {
+                0 => frozen_get_blob_limited(drive, id, limit, nowait()).await,
+                1 => drive.get_blob_limited(id, limit, nowait()).await,
+                2 => {
+                    drive
+                        .fold_blob_limited(
+                            id,
+                            limit,
+                            nowait(),
+                            |_| Vec::new(),
+                            |bytes, chunk| bytes.extend_from_slice(chunk),
+                        )
+                        .await
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        async fn compare_blob(
+            drive: &Hyperdrive,
+            id: &BlobId,
+            limit: usize,
+            expected_reads: &[u64],
+        ) -> std::result::Result<Vec<u8>, String> {
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let observed = reads.clone();
+            drive.content.set_onseq(Some(SessionHook::new(move |index| {
+                observed.lock().unwrap().push(index);
+            })));
+            let baseline = read_blob(drive, id, limit, 0)
+                .await
+                .map_err(|error| format!("{error:?}"));
+            assert_eq!(*reads.lock().unwrap(), expected_reads);
+            for reader in 1..=2 {
+                reads.lock().unwrap().clear();
+                let actual = read_blob(drive, id, limit, reader)
+                    .await
+                    .map_err(|error| format!("{error:?}"));
+                assert_eq!(actual, baseline);
+                assert_eq!(*reads.lock().unwrap(), expected_reads);
+            }
+            drive.content.set_onseq(None);
+            baseline
+        }
+
+        #[tokio::test]
+        async fn ordinary_reads_keep_limits_truncation_missing_blocks_and_error_order() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            drive.content.append(b"abc").await.unwrap();
+            drive.content.append(b"defgh").await.unwrap();
+            let mut id = BlobId {
+                block_offset: 0,
+                block_length: 2,
+                byte_offset: 999, // Whole-file get uses the block range.
+                byte_length: 6,
+                block_map: None,
+            };
+            assert_eq!(
+                compare_blob(&drive, &id, 6, &[0, 1]).await.unwrap(),
+                b"abcdef"
+            );
+            id.byte_length = 2;
+            assert_eq!(compare_blob(&drive, &id, 2, &[0]).await.unwrap(), b"ab");
+            id.byte_length = 9;
+            assert_eq!(
+                compare_blob(&drive, &id, 9, &[0, 1]).await.unwrap_err(),
+                "InvalidBlockMap(\"blob contains 8 bytes but metadata declares 9\")"
+            );
+            drive.content.clear(0, 1).await.unwrap();
+            assert_eq!(
+                compare_blob(&drive, &id, 8, &[]).await.unwrap_err(),
+                "ResourceLimit(\"blob byteLength 9 exceeds 8 bytes\")"
+            );
+            assert_eq!(
+                compare_blob(&drive, &id, 9, &[0]).await.unwrap_err(),
+                "BlockNotAvailable"
+            );
+            id.byte_length = 0;
+            assert!(
+                compare_blob(&drive, &id, 0, &[])
+                    .await
+                    .unwrap_err()
+                    .starts_with("InvalidBlockMap")
+            );
+            id.block_length = 0;
+            assert!(compare_blob(&drive, &id, 0, &[]).await.unwrap().is_empty());
+            id.block_offset = u64::MAX;
+            id.block_length = 2;
+            id.byte_length = 1;
+            assert_eq!(
+                compare_blob(&drive, &id, 0, &[]).await.unwrap_err(),
+                "ResourceLimit(\"blob byteLength 1 exceeds 0 bytes\")"
+            );
+            assert_eq!(
+                compare_blob(&drive, &id, 1, &[]).await.unwrap_err(),
+                "InvalidBlockMap(\"blob block range overflows u64\")"
+            );
+        }
+
+        #[tokio::test]
+        async fn mapped_reads_keep_two_pass_order_references_and_preflight_errors() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            for block in [
+                b"abc".as_slice(),
+                b"defgh",
+                &[0, 3, 1, 2, 0, 3, 1, 0],
+                &[0, 2, 0, 1, 1, 3],
+                &[1],
+                &[0, 1, 1, 6],
+            ] {
+                drive.content.append(block).await.unwrap();
+            }
+            let mut id = BlobId {
+                block_offset: 2,
+                block_length: 2,
+                byte_offset: 999,
+                byte_length: 14,
+                block_map: Some(true),
+            };
+            assert_eq!(
+                compare_blob(&drive, &id, 9, &[2, 3, 2, 1, 0, 1, 3, 0, 1])
+                    .await
+                    .unwrap(),
+                b"deabcadef"
+            );
+            let slices = drive
+                .fold_blob_limited(
+                    &id,
+                    9,
+                    nowait(),
+                    |_| Vec::new(),
+                    |slices, chunk| slices.push(chunk.to_vec()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                slices,
+                [
+                    b"de".to_vec(),
+                    b"abc".to_vec(),
+                    Vec::new(),
+                    b"a".to_vec(),
+                    b"def".to_vec(),
+                ]
+            );
+            assert_eq!(
+                compare_blob(&drive, &id, 8, &[2, 3]).await.unwrap_err(),
+                "ResourceLimit(\"mapped blob length exceeds 8 bytes\")"
+            );
+            // The malformed second map wins before an unavailable mapped block.
+            drive.content.clear(0, 1).await.unwrap();
+            id.block_offset = 3;
+            assert!(
+                compare_blob(&drive, &id, 9, &[3, 4])
+                    .await
+                    .unwrap_err()
+                    .starts_with("InvalidBlockMap")
+            );
+            id.block_offset = 2;
+            assert_eq!(
+                compare_blob(&drive, &id, 9, &[2, 3, 2, 1, 0])
+                    .await
+                    .unwrap_err(),
+                "BlockNotAvailable"
+            );
+            id.block_offset = 5;
+            id.block_length = 1;
+            assert_eq!(
+                compare_blob(&drive, &id, 6, &[5, 5, 1]).await.unwrap_err(),
+                "InvalidBlockMap(\"mapped block is shorter than its byteLength\")"
+            );
+            id.block_length = 65;
+            assert_eq!(
+                compare_blob(&drive, &id, 0, &[]).await.unwrap_err(),
+                "InvalidBlockMap(\"block map is too large\")"
+            );
+            id.block_offset = u64::MAX;
+            id.block_length = 2;
+            assert_eq!(
+                compare_blob(&drive, &id, 0, &[]).await.unwrap_err(),
+                "InvalidBlockMap(\"block-map range overflows u64\")"
+            );
+        }
+
+        #[derive(Debug)]
+        struct SecondMapRead {
+            reads: AtomicUsize,
+            fail: bool,
+        }
+
+        impl ValueEncoding for SecondMapRead {
+            fn encode(
+                &self,
+                value: &[u8],
+            ) -> std::result::Result<Vec<u8>, hypercore::HypercoreError> {
+                Ok(value.to_vec())
+            }
+            fn decode(
+                &self,
+                value: &[u8],
+            ) -> std::result::Result<Vec<u8>, hypercore::HypercoreError> {
+                if value == [0, 1, 1, 1] && self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if self.fail {
+                        return Err(hypercore::HypercoreError::InvalidOperation {
+                            context: "second map read failed".into(),
+                        });
+                    }
+                    // Model a live second read with a larger logical length.
+                    return Ok(vec![0, 1, 1, 3]);
+                }
+                Ok(value.to_vec())
+            }
+        }
+
+        #[tokio::test]
+        async fn second_map_read_remains_live_and_can_fail_after_prior_output() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            for block in [b"A".as_slice(), b"BBB", &[0, 1, 0, 1], &[0, 1, 1, 1]] {
+                drive.content.append(block).await.unwrap();
+            }
+            let id = BlobId {
+                block_offset: 2,
+                block_length: 2,
+                byte_offset: 4,
+                byte_length: 8,
+                block_map: Some(true),
+            };
+            for fail in [false, true] {
+                let mut baseline = None;
+                for reader in 0..=2 {
+                    drive
+                        .content
+                        .set_value_encoding(Some(Arc::new(SecondMapRead {
+                            reads: AtomicUsize::new(0),
+                            fail,
+                        })))
+                        .unwrap();
+                    let reads = Arc::new(Mutex::new(Vec::new()));
+                    let observed = reads.clone();
+                    drive.content.set_onseq(Some(SessionHook::new(move |index| {
+                        observed.lock().unwrap().push(index);
+                    })));
+                    let mut callbacks = Vec::new();
+                    let actual = if reader == 2 {
+                        drive
+                            .fold_blob_limited(
+                                &id,
+                                2,
+                                nowait(),
+                                |_| Vec::new(),
+                                |bytes, chunk| {
+                                    callbacks.push(chunk.to_vec());
+                                    bytes.extend_from_slice(chunk);
+                                },
+                            )
+                            .await
+                    } else {
+                        read_blob(&drive, &id, 2, reader).await
+                    }
+                    .map_err(|error| format!("{error:?}"));
+                    if fail {
+                        assert!(
+                            actual
+                                .as_ref()
+                                .unwrap_err()
+                                .contains("second map read failed")
+                        );
+                        assert_eq!(*reads.lock().unwrap(), [2, 3, 2, 0, 3]);
+                        if reader == 2 {
+                            assert_eq!(callbacks, [b"A".to_vec()]);
+                        }
+                    } else {
+                        assert_eq!(actual.as_ref().unwrap(), b"ABBB");
+                        assert_eq!(*reads.lock().unwrap(), [2, 3, 2, 0, 3, 1]);
+                        if reader == 2 {
+                            assert_eq!(callbacks, [b"A".to_vec(), b"BBB".to_vec()]);
+                        }
+                    }
+                    if let Some(expected) = &baseline {
+                        assert_eq!(&actual, expected);
+                    } else {
+                        baseline = Some(actual);
+                    }
+                }
+            }
+            drive.content.set_onseq(None);
+            drive.content.set_value_encoding(None).unwrap();
+        }
+
+        #[tokio::test]
+        async fn public_fold_keeps_empty_missing_link_and_default_wait_behavior() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            drive
+                .put("/empty", b"", PutOptions::default())
+                .await
+                .unwrap();
+            drive.symlink("/link", "/empty", None).await.unwrap();
+            assert_eq!(
+                drive
+                    .fold_limited("/empty", 0, 17, |_, _| panic!("zero-block file"))
+                    .await
+                    .unwrap(),
+                Some(17)
+            );
+            for name in ["/empty", "/missing", "/link", "/"] {
+                let expected = drive
+                    .get_limited(name, 0)
+                    .await
+                    .map_err(|error| format!("{error:?}"));
+                let actual = drive
+                    .fold_limited(name, 0, Vec::new(), |bytes, chunk| {
+                        bytes.extend_from_slice(chunk)
+                    })
+                    .await
+                    .map_err(|error| format!("{error:?}"));
+                assert_eq!(actual, expected);
+            }
+            let payload = vec![b'x'; BLOB_BLOCK_SIZE + 1];
+            drive
+                .put("/file", &payload, PutOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                drive
+                    .fold_limited("/file", payload.len(), Vec::new(), |bytes, chunk| bytes
+                        .extend_from_slice(chunk))
+                    .await
+                    .unwrap(),
+                Some(payload)
+            );
+            drive.clear("/file").await.unwrap();
+            let (waited, observed) = tokio::sync::oneshot::channel();
+            let waited = Mutex::new(Some(waited));
+            drive.content.set_onwait(Some(SessionHook::new(move |_| {
+                if let Some(waited) = waited.lock().unwrap().take() {
+                    waited.send(()).unwrap();
+                }
+            })));
+            let pending = drive.fold_limited("/file", BLOB_BLOCK_SIZE + 1, (), |_, _| {
+                panic!("cleared content")
+            });
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("default read returned before content was available: {result:?}"),
+                result = observed => result.unwrap(),
+            }
+            drive.content.set_onwait(None);
+        }
+
+        // Frozen read behavior from a73a0c47.
+        async fn frozen_get_blob_limited(
+            drive: &Hyperdrive,
+            id: &BlobId,
+            max_bytes: usize,
+            read_options: CoreReadOptions,
+        ) -> Result<Vec<u8>> {
+            validate_blob_id(id)?;
+            let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            if !id.is_block_map() && id.byte_length > max_bytes_u64 {
+                return Err(Error::ResourceLimit(format!(
+                    "blob byteLength {} exceeds {max_bytes} bytes",
+                    id.byte_length
+                )));
+            }
+            if id.is_block_map() {
+                if id.block_length > 64 {
+                    return Err(Error::InvalidBlockMap("block map is too large".into()));
+                }
+                let map_end = id
+                    .block_offset
+                    .checked_add(id.block_length)
+                    .ok_or_else(|| {
+                        Error::InvalidBlockMap("block-map range overflows u64".into())
+                    })?;
+                let mut mapped_length = 0u64;
+                let mut entry_count = 0u64;
+                for map_index in id.block_offset..map_end {
+                    let buffer = drive
+                        .content
+                        .get_with_options(map_index, read_options.clone())
+                        .await?
+                        .ok_or(Error::BlockNotAvailable)?;
+                    let mut cursor = 0usize;
+                    let count = decode_block_map_header(&buffer, &mut cursor)?;
+                    entry_count = entry_count.checked_add(count).ok_or_else(|| {
+                        Error::InvalidBlockMap("combined block map count overflows u64".into())
+                    })?;
+                    if entry_count > 0x10_0000 {
+                        return Err(Error::InvalidBlockMap(
+                            "combined block map is too large".into(),
+                        ));
+                    }
+                    for _ in 0..count {
+                        let _index = decode_compact_uint(&buffer, &mut cursor)?;
+                        let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                        mapped_length =
+                            mapped_length.checked_add(byte_length).ok_or_else(|| {
+                                Error::InvalidBlockMap(
+                                    "mapped blob byteLength overflows u64".into(),
+                                )
+                            })?;
+                        if mapped_length > max_bytes_u64 {
+                            return Err(Error::ResourceLimit(format!(
+                                "mapped blob length exceeds {max_bytes} bytes"
+                            )));
+                        }
+                    }
+                }
+
+                let capacity = usize::try_from(mapped_length).map_err(|_| {
+                    Error::InvalidBlockMap("logical blob length overflows usize".into())
+                })?;
+                let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
+                let mut output = Vec::with_capacity(capacity.min(eager_capacity));
+                for map_index in id.block_offset..map_end {
+                    let buffer = drive
+                        .content
+                        .get_with_options(map_index, read_options.clone())
+                        .await?
+                        .ok_or(Error::BlockNotAvailable)?;
+                    let mut cursor = 0usize;
+                    let count = decode_block_map_header(&buffer, &mut cursor)?;
+                    for _ in 0..count {
+                        let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+                        let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                        let block = drive
+                            .content
+                            .get_with_options(mapped_index, read_options.clone())
+                            .await?
+                            .ok_or(Error::BlockNotAvailable)?;
+                        let length = usize::try_from(byte_length).map_err(|_| {
+                            Error::InvalidBlockMap("block byteLength overflows usize".into())
+                        })?;
+                        if block.len() < length {
+                            return Err(Error::InvalidBlockMap(
+                                "mapped block is shorter than its byteLength".into(),
+                            ));
+                        }
+                        output.extend_from_slice(&block[..length]);
+                    }
+                }
+                return Ok(output);
+            }
+
+            let expected = usize::try_from(id.byte_length)
+                .map_err(|_| Error::InvalidBlockMap("blob byteLength overflows usize".into()))?;
+            let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
+            let mut output = Vec::with_capacity(expected.min(eager_capacity));
+            let end = id
+                .block_offset
+                .checked_add(id.block_length)
+                .ok_or_else(|| Error::InvalidBlockMap("blob block range overflows u64".into()))?;
+            for index in id.block_offset..end {
+                if output.len() == expected {
+                    break;
+                }
+                let block = drive
+                    .content
+                    .get_with_options(index, read_options.clone())
+                    .await?
+                    .ok_or(Error::BlockNotAvailable)?;
+                let remaining = expected - output.len();
+                output.extend_from_slice(&block[..remaining.min(block.len())]);
+            }
+            if output.len() != expected {
+                return Err(Error::InvalidBlockMap(format!(
+                    "blob contains {} bytes but metadata declares {expected}",
+                    output.len()
+                )));
+            }
+            Ok(output)
+        }
     }
 
     #[tokio::test]

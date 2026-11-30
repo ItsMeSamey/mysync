@@ -34,8 +34,8 @@ jobs:
       run:
         shell: bash
     env:
-      MAIN_REVISION: 72e9d3f4fab597910330a9a074eaf47e41596b75
-      SYNC_REVISION: 1969fded7534825e0c00ce85b6815f5c911e4ba1
+      MAIN_REVISION: 02a670a3e0a8013565969a6deea7eb54d2cf71ad
+      SYNC_REVISION: 5ab5d2d8e4e0f9ba7bc47a4129e281a159feb79f
       COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
       TARGET: ${{ matrix.platform.target }}
       EXPECTED_ARCH: ${{ matrix.platform.arch }}
@@ -248,6 +248,7 @@ jobs:
           # Portable ordinary R94 wire bytes, size limits and case-rename prefix validity.
           # R96 reuses desired parent spellings while rechecking the live filesystem.
           # R98 rebases affected metadata and keeps completed moves durable on collision.
+          # R105 derives normalized ancestors once while preserving Unicode and ordering.
           # Cover changing siblings, journal recovery and validation error order.
           # Other selectors cover manifest/reconciliation and temporary local persistence.
           # These compute plans/local state; none execute provider/sync sessions.
@@ -257,11 +258,16 @@ jobs:
             tests::case_only_rename_records_are_valid_after_every_published_prefix \
             tests::stale_remote_revisions_cannot_undo_an_accepted_baseline \
             tests::manifest_name_index::live_name_index_preserves_validation_error_precedence \
+            tests::manifest_name_index::live_name_index_preserves_unicode_and_tombstone_semantics \
+            tests::manifest_name_index::live_name_index_preserves_parent_collision_order \
+            tests::live_parent_spelling_must_be_unambiguous_but_tombstones_do_not_own_it \
+            tests::baseline_spelling_reconciliation_keeps_new_descendants_consistent \
             tests::local_rebase::complete_manifest_matches_after_each_move \
             tests::local_rebase::rebases_preserve_complete_metadata_across_directory_densities \
             tests::local_rebase::first_colliding_move_matches_for_exact_keys_and_descendants \
             tests::local_rebase::collision_leaves_first_move_durable_and_second_move_pending \
             recase::tests::ordered_parents_rechecks_earlier_siblings_when_the_tree_changes \
+            recase::tests::parent_spellings_shared_ancestors_match_full_walk \
             recase::tests::legacy_interrupted_recase_retains_its_record_and_actual_files \
             recase::tests::recovery_completes_every_recorded_transition_and_keeps_late_open_file_bytes \
             tests::manifest_merger::borrowed_merge_matches_legacy_for_revision_cross_product \
@@ -275,13 +281,13 @@ jobs:
             tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
             run_exact centeralsync centeralsync-core "$test_name"
           done
-          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 47
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 52
       - name: Verify unchanged lockfiles and record qualification completion
         run: |
           set -euo pipefail
           git -C centeral diff --exit-code -- Cargo.lock
           git -C centeralsync diff --exit-code -- Cargo.lock
-          printf 'qualification=normal-native-build-and-47-exact-local-tests\n' \
+          printf 'qualification=normal-native-build-and-52-exact-local-tests\n' \
             | tee evidence/qualification-complete.log
       # Qualification executables + fixed/first-party notices, not signed installers.
       # GUI startup, installation, platform integration and complete redistribution

@@ -3312,9 +3312,58 @@ const RABIN_MIN_SIZE: usize = 512 * 1024;
 const RABIN_MAX_SIZE: usize = 8 * 1024 * 1024;
 const RABIN_FINGERPRINT_MASK: u64 = (1 << 20) - 1;
 
-struct RabinChunker {
+static RABIN_TABLES: RabinTables = RabinTables::new();
+
+struct RabinTables {
     mod_table: [u64; 256],
     out_table: [u64; 256],
+}
+
+impl RabinTables {
+    const fn degree(value: u64) -> i32 {
+        if value == 0 {
+            -1
+        } else {
+            63 - value.leading_zeros() as i32
+        }
+    }
+
+    const fn modulo(mut value: u64) -> u64 {
+        let polynomial_degree = Self::degree(RABIN_POLYNOMIAL);
+        while Self::degree(value) >= polynomial_degree {
+            let shift = (Self::degree(value) - polynomial_degree) as u32;
+            value ^= RABIN_POLYNOMIAL << shift;
+        }
+        value
+    }
+
+    const fn append_byte_slow(hash: u64, byte: u8) -> u64 {
+        Self::modulo((hash << 8) | byte as u64)
+    }
+
+    const fn new() -> Self {
+        let mut tables = Self {
+            mod_table: [0; 256],
+            out_table: [0; 256],
+        };
+        let mut byte = 0;
+        while byte < tables.out_table.len() {
+            let mut hash = Self::append_byte_slow(0, byte as u8);
+            let mut remaining = RABIN_WINDOW_SIZE - 1;
+            while remaining > 0 {
+                hash = Self::append_byte_slow(hash, 0);
+                remaining -= 1;
+            }
+            tables.out_table[byte] = hash;
+            let high = (byte as u64) << 53;
+            tables.mod_table[byte] = Self::modulo(high) | high;
+            byte += 1;
+        }
+        tables
+    }
+}
+
+struct RabinChunker {
     window: [u8; RABIN_WINDOW_SIZE],
     wpos: usize,
     digest: u64,
@@ -3324,63 +3373,25 @@ struct RabinChunker {
 impl RabinChunker {
     fn new() -> Self {
         let mut chunker = Self {
-            mod_table: [0; 256],
-            out_table: [0; 256],
             window: [0; RABIN_WINDOW_SIZE],
             wpos: 0,
             digest: 0,
             count: 0,
         };
-        chunker.precompute_tables();
         chunker.reset();
         chunker
-    }
-
-    fn degree(value: u64) -> i32 {
-        if value == 0 {
-            -1
-        } else {
-            63 - value.leading_zeros() as i32
-        }
-    }
-
-    fn modulo(mut value: u64) -> u64 {
-        let polynomial_degree = Self::degree(RABIN_POLYNOMIAL);
-        while Self::degree(value) >= polynomial_degree {
-            let shift = (Self::degree(value) - polynomial_degree) as u32;
-            value ^= RABIN_POLYNOMIAL << shift;
-        }
-        value
-    }
-
-    fn append_byte_slow(hash: u64, byte: u8) -> u64 {
-        Self::modulo((hash << 8) | u64::from(byte))
-    }
-
-    fn precompute_tables(&mut self) {
-        for byte in 0..256usize {
-            let mut hash = Self::append_byte_slow(0, byte as u8);
-            for _ in 0..RABIN_WINDOW_SIZE - 1 {
-                hash = Self::append_byte_slow(hash, 0);
-            }
-            self.out_table[byte] = hash;
-        }
-        for byte in 0..256usize {
-            let high = (byte as u64) << 53;
-            self.mod_table[byte] = Self::modulo(high) | high;
-        }
     }
 
     fn append(&mut self, byte: u8) {
         let index = (self.digest >> RABIN_POLYNOMIAL_SHIFT) as u8;
         self.digest = (self.digest << 8) | u64::from(byte);
-        self.digest ^= self.mod_table[index as usize];
+        self.digest ^= RABIN_TABLES.mod_table[index as usize];
     }
 
     fn slide(&mut self, byte: u8) {
         let outgoing = self.window[self.wpos];
         self.window[self.wpos] = byte;
-        self.digest ^= self.out_table[outgoing as usize];
+        self.digest ^= RABIN_TABLES.out_table[outgoing as usize];
         self.wpos = (self.wpos + 1) % RABIN_WINDOW_SIZE;
         self.append(byte);
     }
@@ -3393,16 +3404,29 @@ impl RabinChunker {
         self.slide(1);
     }
 
-    fn push_byte(&mut self, byte: u8) -> bool {
-        self.slide(byte);
-        self.count += 1;
-        let boundary = (self.count >= RABIN_MIN_SIZE
-            && (self.digest & RABIN_FINGERPRINT_MASK) == 0)
-            || self.count >= RABIN_MAX_SIZE;
-        if boundary {
-            self.reset();
+    fn scan_until_boundary(&mut self, bytes: &[u8]) -> (usize, bool) {
+        // Only the final window of bytes contributes to the first eligible fingerprint.
+        let skipped = bytes
+            .len()
+            .min((RABIN_MIN_SIZE - RABIN_WINDOW_SIZE).saturating_sub(self.count));
+        self.count += skipped;
+        for (index, &byte) in bytes[skipped..].iter().enumerate() {
+            self.count += 1;
+            self.slide(byte);
+            let boundary = (self.count >= RABIN_MIN_SIZE
+                && (self.digest & RABIN_FINGERPRINT_MASK) == 0)
+                || self.count >= RABIN_MAX_SIZE;
+            if boundary {
+                self.reset();
+                return (skipped + index + 1, true);
+            }
         }
-        boundary
+        (bytes.len(), false)
+    }
+
+    #[cfg(test)]
+    fn push_byte(&mut self, byte: u8) -> bool {
+        self.scan_until_boundary(std::slice::from_ref(&byte)).1
     }
 }
 
@@ -3630,12 +3654,14 @@ async fn mirror_stream_to_blob(
     let mut next_block_index = info.length;
     let mut map_entries = Vec::new();
     let mut rabin = RabinChunker::new();
-    let mut pending = Vec::with_capacity(RABIN_MIN_SIZE);
+    let mut pending = Vec::new();
     while let Some(chunk) = input.next().await {
         let bytes = chunk?;
-        for byte in bytes {
-            pending.push(byte);
-            if rabin.push_byte(byte) {
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            let (consumed, boundary) = rabin.scan_until_boundary(remaining);
+            extend_rabin_chunk(&mut pending, &remaining[..consumed]);
+            if boundary {
                 mirror_append_dedup_chunk(
                     drive,
                     &pending,
@@ -3646,6 +3672,7 @@ async fn mirror_stream_to_blob(
                 .await?;
                 pending.clear();
             }
+            remaining = &remaining[consumed..];
         }
     }
     if !pending.is_empty() {
@@ -3679,6 +3706,16 @@ async fn mirror_stream_to_blob(
         byte_length,
         block_map: Some(true),
     })
+}
+
+fn extend_rabin_chunk(pending: &mut Vec<u8>, bytes: &[u8]) {
+    let next_len = pending.len() + bytes.len();
+    if next_len > pending.capacity() {
+        // Retain bytewise push's power-of-two growth even for large input slices.
+        let capacity = RABIN_MIN_SIZE.max(next_len.next_power_of_two());
+        pending.reserve(capacity - pending.len());
+    }
+    pending.extend_from_slice(bytes);
 }
 
 async fn mirror_append_dedup_chunk(
@@ -5965,6 +6002,135 @@ mod tests {
 
         assert_eq!(boundaries, vec![1_417_111, 1_565_065, 1_139_142]);
         assert_eq!(chunk_len, 72_986);
+    }
+
+    #[test]
+    fn rabin_chunker_preserves_minimum_and_maximum_cut_boundaries() {
+        let min = RABIN_MIN_SIZE;
+        let max = RABIN_MAX_SIZE;
+        let zeros = std::iter::repeat_n(0, 2 * min);
+        // The 1 is the oldest byte at the first eligible cut and leaves one byte later.
+        let delayed = (0..=min).map(|i| u8::from(i == min - RABIN_WINDOW_SIZE));
+        let capped = std::iter::repeat_n(0xa5, max + 65);
+
+        let mut chunker = RabinChunker::new();
+        let mut expected = [min, min, min + 1, max].into_iter();
+        let mut chunk_len = 0;
+        for byte in zeros.chain(delayed).chain(capped) {
+            chunk_len += 1;
+            if chunker.push_byte(byte) {
+                assert_eq!(Some(chunk_len), expected.next());
+                chunk_len = 0;
+            }
+        }
+        assert_eq!(expected.next(), None);
+        assert_eq!(chunk_len, 65);
+    }
+
+    #[test]
+    fn rabin_chunker_bulk_slices_preserve_boundaries_and_capacity() {
+        let min = RABIN_MIN_SIZE;
+        let max = RABIN_MAX_SIZE;
+        let mut payload = vec![0; 3 * min + 1];
+        payload[3 * min - RABIN_WINDOW_SIZE] = 1;
+        payload.resize(payload.len() + max + 65, 0xa5);
+
+        for piece_len in [
+            min - RABIN_WINDOW_SIZE - 1,
+            min + 1,
+            4 * min + 17,
+            payload.len(),
+        ] {
+            let mut chunker = RabinChunker::new();
+            let mut pending = Vec::new();
+            extend_rabin_chunk(&mut pending, &[]);
+            assert_eq!(pending.capacity(), 0);
+            let mut expected = [min, min, min + 1, max].into_iter();
+            for piece in payload.chunks(piece_len) {
+                assert_eq!(chunker.scan_until_boundary(&[]), (0, false));
+                let mut remaining = piece;
+                while !remaining.is_empty() {
+                    let (consumed, boundary) = chunker.scan_until_boundary(remaining);
+                    assert!(consumed > 0 && consumed <= remaining.len());
+                    assert!(boundary || consumed == remaining.len());
+                    let old_len = pending.len();
+                    extend_rabin_chunk(&mut pending, &remaining[..consumed]);
+                    assert_eq!(&pending[old_len..], &remaining[..consumed]);
+                    assert!(pending.capacity().is_power_of_two());
+                    assert!((min..=max).contains(&pending.capacity()));
+                    if boundary {
+                        assert_eq!(Some(pending.len()), expected.next());
+                        pending.clear();
+                    }
+                    remaining = &remaining[consumed..];
+                }
+            }
+            assert_eq!(expected.next(), None);
+            assert_eq!(pending, [0xa5; 65]);
+            assert_eq!(pending.capacity(), max);
+        }
+    }
+
+    #[tokio::test]
+    async fn mirror_dedup_bulk_transformer_slices_preserve_data_and_errors() {
+        let src = Hyperdrive::memory().await.unwrap();
+        src.put("/x", b"source", PutOptions::default())
+            .await
+            .unwrap();
+
+        for fail in [false, true] {
+            let dst = Hyperdrive::memory().await.unwrap();
+            let transformer: MirrorTransformer = std::sync::Arc::new(move |_, _| {
+                let mut pieces = vec![
+                    Ok(Vec::new()),
+                    Ok(vec![0; RABIN_MIN_SIZE - 1]),
+                    Ok(Vec::new()),
+                    // Finish two chunks in this slice, leaving an uncommitted tail.
+                    Ok(vec![0; RABIN_MIN_SIZE + 66]),
+                ];
+                if fail {
+                    pieces.push(Err(Error::Io(std::io::Error::other(
+                        "transform input failed",
+                    ))));
+                }
+                pieces.push(Ok(Vec::new()));
+                Ok(stream::iter(pieces).boxed())
+            });
+            let result = src
+                .mirror(
+                    &dst,
+                    MirrorOptions {
+                        dedup: true,
+                        transformers: vec![transformer],
+                        ..MirrorOptions::default()
+                    },
+                )
+                .await;
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(Error::Io(error)) if error.to_string() == "transform input failed"
+                ));
+                assert!(dst.entry("/x", false).await.unwrap().is_none());
+                // The repeated full chunk was appended once. No tail or map was written.
+                assert_eq!(dst.content_core().length().await.unwrap(), 1);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    dst.get("/x").await.unwrap().unwrap(),
+                    vec![0; 2 * RABIN_MIN_SIZE + 65]
+                );
+                assert_eq!(dst.content_core().length().await.unwrap(), 3);
+                assert_eq!(
+                    dst.content_core().get(1).await.unwrap().unwrap(),
+                    vec![0; 65]
+                );
+            }
+            assert_eq!(
+                dst.content_core().get(0).await.unwrap().unwrap(),
+                vec![0; RABIN_MIN_SIZE]
+            );
+        }
     }
 
     #[tokio::test]

@@ -2297,6 +2297,7 @@ fn preserve_unchanged_metadata(local: &mut Manifest, baseline: &Manifest) -> Res
     Ok(())
 }
 
+#[cfg(test)]
 fn newest(left: Option<ManifestEntry>, right: Option<ManifestEntry>) -> Option<ManifestEntry> {
     match (left, right) {
         (Some(left), Some(right)) => {
@@ -2532,16 +2533,16 @@ fn decode_manifest_snapshot(
 }
 
 fn apply_record(manifest: &mut Manifest, bytes: &[u8]) -> Result<()> {
-    let record: EntryRecord = serde_json::from_slice(bytes)?;
-    validate_manifest(&Manifest {
-        entries: BTreeMap::from([(record.path.clone(), record.entry.clone())]),
-    })?;
-    let winner = newest(
-        manifest.entries.get(&record.path).cloned(),
-        Some(record.entry),
-    )
-    .expect("entry record always has a winner");
-    manifest.entries.insert(record.path, winner);
+    let EntryRecord { path, entry } = serde_json::from_slice(bytes)?;
+    // A singleton has no cross-entry collisions. Even invalid paths have
+    // distinct ancestor keys: normalization preserves '/', and each ancestor
+    // loses one separator. Validate before considering an obsolete revision.
+    validate_path(&path)?;
+    validate_entry_metadata(&path, &entry)?;
+    let existing = manifest.entries.get(&path);
+    if newest_ref(existing, Some(&entry)) != existing {
+        manifest.entries.insert(path, entry);
+    }
     Ok(())
 }
 
@@ -2807,6 +2808,36 @@ fn entry_chunk_size(entry: &ManifestEntry) -> Result<u64> {
     }
 }
 
+fn validate_entry_metadata(path: &str, entry: &ManifestEntry) -> Result<()> {
+    if entry.origin.is_empty()
+        || entry.origin.len() > 128
+        || !entry
+            .origin
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        || entry.modified_ms > i64::MAX as u64
+        || entry.size > i64::MAX as u64
+    {
+        return Err(Error::Centeral(format!("invalid metadata for {path}")));
+    }
+    if entry.deleted {
+        if !entry.content_hash.is_empty()
+            || entry.size != 0
+            || entry.chunks != 0
+            || entry.object_key.is_some()
+        {
+            return Err(Error::Centeral(format!(
+                "invalid deletion metadata for {path}"
+            )));
+        }
+    } else if !is_hex(&entry.content_hash, 64)
+        || entry.chunks != chunk_count(entry.size, entry_chunk_size(entry)?)?
+    {
+        return Err(Error::Centeral(format!("invalid file metadata for {path}")));
+    }
+    Ok(())
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     recase::parent_spellings(manifest)?;
     let mut live_names = BTreeSet::new();
@@ -2817,32 +2848,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         if !entry.deleted && !live_names.insert(portable_identity(path)) {
             return Err(Error::UnsafePath(format!("case-colliding paths: {path}")));
         }
-        if entry.origin.is_empty()
-            || entry.origin.len() > 128
-            || !entry
-                .origin
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-            || entry.modified_ms > i64::MAX as u64
-            || entry.size > i64::MAX as u64
-        {
-            return Err(Error::Centeral(format!("invalid metadata for {path}")));
-        }
-        if entry.deleted {
-            if !entry.content_hash.is_empty()
-                || entry.size != 0
-                || entry.chunks != 0
-                || entry.object_key.is_some()
-            {
-                return Err(Error::Centeral(format!(
-                    "invalid deletion metadata for {path}"
-                )));
-            }
-        } else if !is_hex(&entry.content_hash, 64)
-            || entry.chunks != chunk_count(entry.size, entry_chunk_size(entry)?)?
-        {
-            return Err(Error::Centeral(format!("invalid file metadata for {path}")));
-        }
+        validate_entry_metadata(path, entry)?;
     }
     // All entries passed validation; reuse the complete normalized live-name
     // index for hierarchy checks without changing their position in the order.
@@ -11643,5 +11649,670 @@ mod tests {
         assert!(old_path.join("Docs").is_dir());
         assert!(!new_path.join("Docs").exists());
         assert!(!old_path.join(&journal.temporary).exists());
+    }
+}
+
+#[cfg(test)]
+mod entry_record_validation {
+    use super::*;
+
+    // Frozen from primary lib.rs SHA-256
+    // 1bf5552c9cf91062eee0af0fec6ea68e65d2163174945900e1b1a29b453819c4.
+    // Keep the original metadata checks inline, independent of the candidate helper.
+    fn original_validate_manifest(manifest: &Manifest) -> Result<()> {
+        recase::parent_spellings(manifest)?;
+        let mut live_names = BTreeSet::new();
+        for (path, entry) in &manifest.entries {
+            validate_path(path)?;
+            // Rename history may retain several deleted spellings, but only one
+            // live entry may own a portable filesystem identity.
+            if !entry.deleted && !live_names.insert(portable_identity(path)) {
+                return Err(Error::UnsafePath(format!("case-colliding paths: {path}")));
+            }
+            if entry.origin.is_empty()
+                || entry.origin.len() > 128
+                || !entry
+                    .origin
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                || entry.modified_ms > i64::MAX as u64
+                || entry.size > i64::MAX as u64
+            {
+                return Err(Error::Centeral(format!("invalid metadata for {path}")));
+            }
+            if entry.deleted {
+                if !entry.content_hash.is_empty()
+                    || entry.size != 0
+                    || entry.chunks != 0
+                    || entry.object_key.is_some()
+                {
+                    return Err(Error::Centeral(format!(
+                        "invalid deletion metadata for {path}"
+                    )));
+                }
+            } else if !is_hex(&entry.content_hash, 64)
+                || entry.chunks != chunk_count(entry.size, entry_chunk_size(entry)?)?
+            {
+                return Err(Error::Centeral(format!("invalid file metadata for {path}")));
+            }
+        }
+        // All entries passed validation; reuse the complete normalized live-name
+        // index for hierarchy checks without changing their position in the order.
+        for path in &live_names {
+            let mut prefix = path.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                if live_names.contains(parent) {
+                    return Err(Error::UnsafePath(format!(
+                        "file and directory collide: {path}"
+                    )));
+                }
+                prefix = parent;
+            }
+        }
+        Ok(())
+    }
+
+    fn original_apply_record(manifest: &mut Manifest, bytes: &[u8]) -> Result<()> {
+        let record: EntryRecord = serde_json::from_slice(bytes)?;
+        original_validate_manifest(&Manifest {
+            entries: BTreeMap::from([(record.path.clone(), record.entry.clone())]),
+        })?;
+        let winner = newest(
+            manifest.entries.get(&record.path).cloned(),
+            Some(record.entry),
+        )
+        .expect("entry record always has a winner");
+        manifest.entries.insert(record.path, winner);
+        Ok(())
+    }
+
+    fn live() -> ManifestEntry {
+        ManifestEntry {
+            content_hash: "a".repeat(64),
+            size: CHUNK_SIZE as u64 + 1,
+            modified_ms: 10,
+            deleted: false,
+            origin: "a".into(),
+            chunks: 2,
+            object_key: Some(format!("{}-{CHUNK_SIZE}", "a".repeat(64))),
+        }
+    }
+
+    fn deleted() -> ManifestEntry {
+        ManifestEntry {
+            content_hash: String::new(),
+            size: 0,
+            deleted: true,
+            chunks: 0,
+            object_key: None,
+            ..live()
+        }
+    }
+
+    fn manifest(rows: &[(&str, ManifestEntry)]) -> Manifest {
+        Manifest {
+            entries: rows
+                .iter()
+                .map(|(path, entry)| ((*path).into(), entry.clone()))
+                .collect(),
+        }
+    }
+
+    fn record(path: &str, entry: &ManifestEntry) -> Vec<u8> {
+        serde_json::to_vec(&EntryRecord {
+            path: path.into(),
+            entry: entry.clone(),
+        })
+        .unwrap()
+    }
+
+    fn same_result(actual: &Result<()>, expected: &Result<()>) {
+        assert_eq!(
+            actual.is_ok(),
+            expected.is_ok(),
+            "{actual:?} / {expected:?}"
+        );
+        if let (Err(actual), Err(expected)) = (actual, expected) {
+            assert_eq!(
+                std::mem::discriminant(actual),
+                std::mem::discriminant(expected)
+            );
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
+
+    fn compare_record(current: &mut Manifest, bytes: &[u8]) -> Result<()> {
+        let before = current.clone();
+        let mut reference = before.clone();
+        let actual = apply_record(current, bytes);
+        let expected = original_apply_record(&mut reference, bytes);
+        same_result(&actual, &expected);
+        assert_eq!(*current, reference);
+        if actual.is_err() {
+            assert_eq!(*current, before);
+        }
+        actual
+    }
+
+    fn paths() -> Vec<String> {
+        let mut paths: Vec<_> = [
+            "note.txt",
+            "Docs/a/b.txt",
+            "Café/Cafe\u{301}/note",
+            "Σ/ΟΣ/ς/σ",
+            "İ/ı/I/i",
+            "\u{212b}/\u{212a}/Å/Å",
+            "\u{0340}/\u{0300}/a",
+            "한/한/한글",
+            "x\u{ff0f}y/∕/⁄/a",
+            "a/\u{200d}/\u{feff}/b",
+            "",
+            "/",
+            "//",
+            "///",
+            "/note",
+            "note/",
+            "a//b",
+            "a///b//",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            "a./b",
+            "a /b",
+            "a\u{0000}/b",
+            "a/\u{0085}/b",
+            "a\\b/c",
+            "a:b/c",
+            "CON/a",
+            "x/LPT²/a",
+            "x/.centeralsync-state/a",
+            "x/.CENTERALSYNC/a",
+            "a?/b",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        paths.extend([
+            "x".repeat(256),
+            "x".repeat(4096),
+            "x".repeat(4097),
+            format!("{}/a", "é".repeat(2047)),
+            format!("{}/a", "é".repeat(2048)),
+            format!("{}leaf", "a/".repeat(64)),
+        ]);
+        paths
+    }
+
+    fn entries() -> Vec<ManifestEntry> {
+        let live = live();
+        let deleted = deleted();
+        let mut entries = vec![
+            live.clone(),
+            deleted.clone(),
+            ManifestEntry {
+                size: 0,
+                chunks: 1,
+                ..live.clone()
+            },
+            ManifestEntry {
+                chunks: 1,
+                object_key: None,
+                ..live.clone()
+            },
+            ManifestEntry {
+                chunks: 1,
+                object_key: Some(format!("{}-524288", live.content_hash)),
+                ..live.clone()
+            },
+        ];
+        for origin in [
+            "".into(),
+            "-".into(),
+            "A-F".into(),
+            "a".repeat(128),
+            "a".repeat(129),
+            "g".into(),
+            "é".into(),
+        ] {
+            entries.push(ManifestEntry {
+                origin: origin.clone(),
+                ..live.clone()
+            });
+            entries.push(ManifestEntry {
+                origin,
+                ..deleted.clone()
+            });
+        }
+        for modified_ms in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            entries.push(ManifestEntry {
+                modified_ms,
+                ..live.clone()
+            });
+            entries.push(ManifestEntry {
+                modified_ms,
+                ..deleted.clone()
+            });
+        }
+        for hash in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "z".repeat(64),
+        ] {
+            entries.push(ManifestEntry {
+                content_hash: hash,
+                ..live.clone()
+            });
+        }
+        for object_key in [
+            "",
+            "invalid",
+            "a-32768",
+            &format!("{}-0", live.content_hash),
+            &format!("{}-32768-extra", live.content_hash),
+            &format!("{}-32768", "b".repeat(64)),
+        ] {
+            entries.push(ManifestEntry {
+                object_key: Some(object_key.into()),
+                ..live.clone()
+            });
+        }
+        for chunks in [0, 1, 3, i32::MAX as u32, u32::MAX] {
+            entries.push(ManifestEntry {
+                chunks,
+                ..live.clone()
+            });
+        }
+        for size in [
+            i32::MAX as u64 * CHUNK_SIZE as u64,
+            i32::MAX as u64 * CHUNK_SIZE as u64 + 1,
+            i64::MAX as u64,
+            i64::MAX as u64 + 1,
+        ] {
+            entries.push(ManifestEntry {
+                size,
+                chunks: i32::MAX as u32,
+                ..live.clone()
+            });
+        }
+        entries.extend([
+            ManifestEntry {
+                content_hash: "a".repeat(64),
+                ..deleted.clone()
+            },
+            ManifestEntry {
+                size: 1,
+                ..deleted.clone()
+            },
+            ManifestEntry {
+                chunks: 1,
+                ..deleted.clone()
+            },
+            ManifestEntry {
+                object_key: Some("invalid".into()),
+                ..deleted
+            },
+        ]);
+        entries
+    }
+
+    #[test]
+    fn singleton_ancestor_checks_are_vacuous_including_invalid_paths() {
+        for path in paths() {
+            let one = manifest(&[(&path, live())]);
+            let parents = recase::parent_spellings(&one).unwrap();
+            let mut expected = BTreeMap::new();
+            let mut prefix = path.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                let key = portable_identity(parent);
+                assert_eq!(
+                    key.matches('/').count(),
+                    parent.matches('/').count(),
+                    "{path:?}"
+                );
+                assert!(expected.insert(key, parent).is_none(), "{path:?}");
+                prefix = parent;
+            }
+            assert_eq!(parents, expected, "{path:?}");
+            let live_name = portable_identity(&path);
+            let mut prefix = live_name.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                assert_ne!(parent, live_name, "{path:?}");
+                prefix = parent;
+            }
+            assert!(
+                recase::parent_spellings(&manifest(&[(&path, deleted())]))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn singleton_records_match_original_across_paths_metadata_and_obsolete_revisions() {
+        for path in paths() {
+            for entry in entries() {
+                let singleton = manifest(&[(&path, entry.clone())]);
+                same_result(
+                    &validate_manifest(&singleton),
+                    &original_validate_manifest(&singleton),
+                );
+                for old_revision in [0, i64::MAX as u64] {
+                    let mut current = manifest(&[
+                        ("untouched.txt", live()),
+                        (
+                            &path,
+                            ManifestEntry {
+                                modified_ms: old_revision,
+                                ..live()
+                            },
+                        ),
+                    ]);
+                    let expected = original_validate_manifest(&singleton);
+                    let actual = compare_record(&mut current, &record(&path, &entry));
+                    same_result(&actual, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_record_error_precedence_is_preserved_before_winner_selection() {
+        let bad = ManifestEntry {
+            origin: String::new(),
+            object_key: Some("bad".into()),
+            ..live()
+        };
+        let cases = [
+            ("a//b", bad.clone(), Error::UnsafePath("a//b".into())),
+            (
+                "file",
+                bad,
+                Error::Centeral("invalid metadata for file".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    modified_ms: i64::MAX as u64 + 1,
+                    content_hash: String::new(),
+                    ..live()
+                },
+                Error::Centeral("invalid metadata for file".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    content_hash: "z".repeat(64),
+                    object_key: Some("bad".into()),
+                    ..live()
+                },
+                Error::Centeral("invalid file metadata for file".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    chunks: 0,
+                    object_key: Some("bad".into()),
+                    ..live()
+                },
+                Error::Centeral("invalid object key".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    size: i32::MAX as u64 * CHUNK_SIZE as u64 + 1,
+                    ..live()
+                },
+                Error::Centeral("file exceeds supported chunk count".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    chunks: 0,
+                    ..live()
+                },
+                Error::Centeral("invalid file metadata for file".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    origin: String::new(),
+                    deleted: true,
+                    ..live()
+                },
+                Error::Centeral("invalid metadata for file".into()),
+            ),
+            (
+                "file",
+                ManifestEntry {
+                    object_key: Some("bad".into()),
+                    ..deleted()
+                },
+                Error::Centeral("invalid deletion metadata for file".into()),
+            ),
+        ];
+        for (path, incoming, expected) in cases {
+            let mut current = manifest(&[
+                ("untouched.txt", deleted()),
+                (
+                    path,
+                    ManifestEntry {
+                        modified_ms: i64::MAX as u64,
+                        ..live()
+                    },
+                ),
+            ]);
+            same_result(
+                &compare_record(&mut current, &record(path, &incoming)),
+                &Err(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn full_manifest_collision_errors_keep_their_original_order() {
+        let bad = ManifestEntry {
+            origin: String::new(),
+            ..live()
+        };
+        let cases = [
+            (
+                manifest(&[
+                    ("0?", bad.clone()),
+                    ("Docs/a", live()),
+                    ("docs/b", bad.clone()),
+                ]),
+                "case-colliding directory paths: docs/b",
+                true,
+            ),
+            (
+                manifest(&[("Cafe\u{301}/a", live()), ("Café/b", bad.clone())]),
+                "case-colliding directory paths: Café/b",
+                true,
+            ),
+            (
+                manifest(&[("A", live()), ("a", bad.clone())]),
+                "case-colliding paths: a",
+                true,
+            ),
+            (
+                manifest(&[("Cafe\u{301}.txt", live()), ("Café.txt", bad.clone())]),
+                "case-colliding paths: Café.txt",
+                true,
+            ),
+            (
+                manifest(&[("A", bad.clone()), ("a", live())]),
+                "invalid metadata for A",
+                false,
+            ),
+            (
+                manifest(&[("a", live()), ("a/child", live()), ("z", bad.clone())]),
+                "invalid metadata for z",
+                false,
+            ),
+            (
+                manifest(&[("a", live()), ("a/child", live())]),
+                "file and directory collide: a/child",
+                true,
+            ),
+            (
+                manifest(&[("İ", live()), ("i\u{307}/child", live())]),
+                "file and directory collide: i\u{307}/child",
+                true,
+            ),
+            (
+                manifest(&[("Σ", live()), ("σ/child", live())]),
+                "file and directory collide: σ/child",
+                true,
+            ),
+            (manifest(&[("a?", bad)]), "a?", true),
+        ];
+        for (manifest, message, unsafe_path) in cases {
+            let actual = validate_manifest(&manifest);
+            same_result(&actual, &original_validate_manifest(&manifest));
+            let expected = if unsafe_path {
+                Error::UnsafePath(message.into())
+            } else {
+                Error::Centeral(message.into())
+            };
+            same_result(&actual, &Err(expected));
+        }
+        for manifest in [
+            manifest(&[("Docs/a", deleted()), ("docs/b", live())]),
+            manifest(&[("A", deleted()), ("a", live())]),
+            manifest(&[("a", live()), ("a/child", deleted())]),
+            manifest(&[("A", deleted()), ("a", deleted())]),
+            manifest(&[("Σ/İ/a", live()), ("Σ/İ/b", live())]),
+            manifest(&[("Σ", live()), ("ς/child", live())]),
+        ] {
+            same_result(
+                &validate_manifest(&manifest),
+                &original_validate_manifest(&manifest),
+            );
+            validate_manifest(&manifest).unwrap();
+        }
+    }
+
+    #[test]
+    fn winner_order_replays_and_legacy_defaults_match_original() {
+        let variants = [
+            live(),
+            deleted(),
+            ManifestEntry {
+                modified_ms: 9,
+                ..live()
+            },
+            ManifestEntry {
+                modified_ms: 11,
+                ..live()
+            },
+            ManifestEntry {
+                origin: "b".into(),
+                ..live()
+            },
+            ManifestEntry {
+                content_hash: "b".repeat(64),
+                object_key: Some(format!("{}-{CHUNK_SIZE}", "b".repeat(64))),
+                ..live()
+            },
+            ManifestEntry {
+                size: CHUNK_SIZE as u64 + 2,
+                ..live()
+            },
+            ManifestEntry {
+                chunks: 1,
+                object_key: None,
+                ..live()
+            },
+            ManifestEntry {
+                chunks: 1,
+                object_key: Some(format!("{}-524288", "a".repeat(64))),
+                ..live()
+            },
+        ];
+        for first in &variants {
+            for second in &variants {
+                let mut current = manifest(&[("untouched", live())]);
+                for incoming in [first, second, first, second] {
+                    compare_record(&mut current, &record("Σ/Cafe\u{301}/note", incoming)).unwrap();
+                }
+                assert_eq!(
+                    current.entries["Σ/Cafe\u{301}/note"],
+                    newest(Some(first.clone()), Some(second.clone())).unwrap()
+                );
+            }
+        }
+        let mut legacy = serde_json::to_value(EntryRecord {
+            path: "legacy".into(),
+            entry: ManifestEntry {
+                chunks: 1,
+                object_key: None,
+                ..live()
+            },
+        })
+        .unwrap();
+        let fields = legacy["entry"].as_object_mut().unwrap();
+        fields.remove("chunks");
+        fields.remove("object_key");
+        let mut current = Manifest::default();
+        compare_record(&mut current, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(current.entries["legacy"].chunks, 1);
+        assert_eq!(current.entries["legacy"].object_key, None);
+    }
+
+    #[test]
+    fn record_history_keeps_transient_collisions_and_long_names() {
+        let live = live();
+        let tombstone = ManifestEntry {
+            modified_ms: 11,
+            ..deleted()
+        };
+        let mut current = Manifest::default();
+        for (path, entry, valid_prefix) in [
+            ("Docs/a", &live, true),
+            ("docs/b", &live, false),
+            ("Docs/a", &tombstone, true),
+            ("branch", &live, true),
+            ("branch/child", &live, false),
+            ("branch", &tombstone, true),
+            ("Name", &live, true),
+            ("name", &live, false),
+            ("Name", &tombstone, true),
+        ] {
+            compare_record(&mut current, &record(path, entry)).unwrap();
+            let actual = validate_manifest(&current);
+            same_result(&actual, &original_validate_manifest(&current));
+            assert_eq!(actual.is_ok(), valid_prefix, "{path}");
+        }
+        let long = "é".repeat(128);
+        compare_record(&mut current, &record(&long, &live)).unwrap();
+        validate_manifest(&current).unwrap();
+        assert!(matches!(
+            validate_live_path_lengths(&current),
+            Err(Error::NameTooLong { .. })
+        ));
+        compare_record(&mut current, &record(&long, &tombstone)).unwrap();
+        validate_manifest(&current).unwrap();
+        validate_live_path_lengths(&current).unwrap();
+    }
+
+    #[test]
+    fn malformed_record_errors_leave_the_manifest_unchanged() {
+        let mut trailing = record("file", &live());
+        trailing.extend_from_slice(b"{}");
+        for bytes in [
+            b"{".to_vec(),
+            br#"{"path":"file"}"#.to_vec(),
+            b"{\"path\":\"\xff\"}".to_vec(),
+            trailing,
+        ] {
+            let mut current = manifest(&[("file", live()), ("untouched", deleted())]);
+            assert!(matches!(
+                compare_record(&mut current, &bytes),
+                Err(Error::State(_))
+            ));
+        }
     }
 }

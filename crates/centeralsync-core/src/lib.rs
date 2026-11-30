@@ -1658,8 +1658,9 @@ impl SyncEngine {
     ) -> Result<()> {
         let state = self.state_dir()?;
         let name = format!("recase-{}.json", self.config.sets[index].id);
-        let mut remaining = recase::parent_spellings(merged)?.len();
-        while let Some((old, new)) = recase::next(root, merged)? {
+        let wanted = recase::ordered_parents(merged)?;
+        let mut remaining = wanted.len();
+        while let Some((old, new)) = recase::next(root, &wanted)? {
             if remaining == 0 {
                 return Err(Error::Centeral(
                     "directory spellings kept changing; retry synchronization".into(),

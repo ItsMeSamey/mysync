@@ -351,7 +351,7 @@ fn rewrite_prefix(path: &str, old: &str, new: &str) -> String {
         .map_or_else(|| path.into(), |suffix| format!("{new}/{suffix}"))
 }
 
-pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, String>> {
+pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, &str>> {
     let mut parents = BTreeMap::new();
     for (path, entry) in &manifest.entries {
         if entry.deleted {
@@ -360,10 +360,7 @@ pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, S
         let mut current = path.as_str();
         while let Some((parent, _)) = current.rsplit_once('/') {
             let key = portable_identity(parent);
-            if parents
-                .insert(key, parent.to_owned())
-                .is_some_and(|old| old != parent)
-            {
+            if parents.insert(key, parent).is_some_and(|old| old != parent) {
                 return Err(Error::UnsafePath(format!(
                     "case-colliding directory paths: {path}"
                 )));
@@ -374,13 +371,19 @@ pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, S
     Ok(parents)
 }
 
-pub(crate) fn next(root: &Dir, manifest: &Manifest) -> Result<Option<(String, String)>> {
+pub(crate) fn ordered_parents(manifest: &Manifest) -> Result<Vec<&str>> {
     let mut wanted = parent_spellings(manifest)?
         .into_values()
         .collect::<Vec<_>>();
-    wanted.sort_by_key(|path| (path.matches('/').count(), path.clone()));
-    for path in wanted {
-        let (parent, name) = match storage::parent(root, &path, false) {
+    wanted.sort_by_cached_key(|&path| (path.matches('/').count(), path));
+    Ok(wanted)
+}
+
+// Only the requested spellings are fixed. Recheck the tree from the first
+// parent after every move so concurrent changes and newly reachable children surface.
+pub(crate) fn next(root: &Dir, wanted: &[&str]) -> Result<Option<(String, String)>> {
+    for &path in wanted {
+        let (parent, name) = match storage::parent(root, path, false) {
             Ok(value) => value,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -406,7 +409,7 @@ pub(crate) fn next(root: &Dir, manifest: &Manifest) -> Result<Option<(String, St
             alias = Some(candidate.to_owned());
         }
         if let Some(alias) = alias {
-            return Ok(Some((joined(components(&path).0, &alias), path)));
+            return Ok(Some((joined(components(path).0, &alias), path.to_owned())));
         }
     }
     Ok(None)
@@ -453,6 +456,54 @@ mod tests {
         fn contents(&self, path: &str) -> Vec<u8> {
             std::fs::read(self.root.path().join(path)).unwrap()
         }
+    }
+
+    #[test]
+    fn ordered_parents_rechecks_earlier_siblings_when_the_tree_changes() {
+        let f = Fixture::new();
+        let live = crate::ManifestEntry {
+            content_hash: "0".repeat(64),
+            size: 1,
+            modified_ms: 1,
+            deleted: false,
+            origin: "a".into(),
+            chunks: 1,
+            object_key: None,
+        };
+        let deleted = crate::ManifestEntry {
+            deleted: true,
+            content_hash: String::new(),
+            size: 0,
+            chunks: 0,
+            ..live.clone()
+        };
+        let manifest = Manifest {
+            entries: BTreeMap::from([
+                ("Zoo/nested/note".into(), live.clone()),
+                ("Zoo/nested/other".into(), live.clone()),
+                ("docs/note".into(), live),
+                ("gone/note".into(), deleted),
+            ]),
+        };
+        let wanted = ordered_parents(&manifest).unwrap();
+        assert_eq!(wanted, ["Zoo", "docs", "Zoo/nested"]);
+        assert_eq!(
+            next(&f.root_dir, &wanted).unwrap(),
+            Some(("Docs".into(), "docs".into()))
+        );
+        std::fs::create_dir_all(f.root.path().join("zoo/Nested")).unwrap();
+        for expected in [
+            ("zoo", "Zoo"),
+            ("Docs", "docs"),
+            ("Zoo/Nested", "Zoo/nested"),
+        ] {
+            let (old, new) = next(&f.root_dir, &wanted).unwrap().unwrap();
+            assert_eq!((old.as_str(), new.as_str()), expected);
+            let journal = Journal::begin(&f.root_dir, &f.state_dir, "case.json", old, new).unwrap();
+            journal.complete(&f.root_dir).unwrap();
+            clear(&f.state_dir, "case.json").unwrap();
+        }
+        assert_eq!(next(&f.root_dir, &wanted).unwrap(), None);
     }
 
     #[test]
@@ -610,7 +661,8 @@ mod tests {
                     },
                 )]),
             };
-            let planned = next(&f.root_dir, &manifest).unwrap();
+            let wanted = ordered_parents(&manifest).unwrap();
+            let planned = next(&f.root_dir, &wanted).unwrap();
             if !old.nfc().eq(new.nfc()) {
                 assert!(planned.is_some(), "a true case change still needs a move");
             } else if f.root_dir.open_dir_nofollow(new).is_err() {
@@ -640,7 +692,7 @@ mod tests {
             recovered.complete(&f.root_dir).unwrap();
             assert_eq!(f.contents(&format!("{new}/note")), b"unicode original");
             assert_eq!(exact_directory(&f.root_dir, new).unwrap(), Some(directory));
-            assert!(next(&f.root_dir, &manifest).unwrap().is_none());
+            assert!(next(&f.root_dir, &wanted).unwrap().is_none());
             assert_eq!(f.contents("Docs/note"), b"original");
         }
     }

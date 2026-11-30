@@ -34,8 +34,8 @@ jobs:
       run:
         shell: bash
     env:
-      MAIN_REVISION: 02a670a3e0a8013565969a6deea7eb54d2cf71ad
-      SYNC_REVISION: 5ab5d2d8e4e0f9ba7bc47a4129e281a159feb79f
+      MAIN_REVISION: 00aff3cb69b946118a58ac626e0a778f53c4e54c
+      SYNC_REVISION: 806ddf5a7c313cb518e948011e2bf851a828a149
       COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
       TARGET: ${{ matrix.platform.target }}
       EXPECTED_ARCH: ${{ matrix.platform.arch }}
@@ -249,6 +249,7 @@ jobs:
           # R96 reuses desired parent spellings while rechecking the live filesystem.
           # R98 rebases affected metadata and keeps completed moves durable on collision.
           # R105 derives normalized ancestors once while preserving Unicode and ordering.
+          # Complete parent-cache reuse preserves probe order and failure atomicity.
           # Cover changing siblings, journal recovery and validation error order.
           # Other selectors cover manifest/reconciliation and temporary local persistence.
           # These compute plans/local state; none execute provider/sync sessions.
@@ -262,6 +263,8 @@ jobs:
             tests::manifest_name_index::live_name_index_preserves_parent_collision_order \
             tests::live_parent_spelling_must_be_unambiguous_but_tombstones_do_not_own_it \
             tests::baseline_spelling_reconciliation_keeps_new_descendants_consistent \
+            tests::baseline_spelling_reconciliation_preserves_renames_tombstones_and_collisions \
+            tests::baseline_spelling_reconciliation_retries_partial_rename_download \
             tests::local_rebase::complete_manifest_matches_after_each_move \
             tests::local_rebase::rebases_preserve_complete_metadata_across_directory_densities \
             tests::local_rebase::first_colliding_move_matches_for_exact_keys_and_descendants \
@@ -277,17 +280,18 @@ jobs:
             tests::spelling_projection::unchanged_and_declined_aliases_keep_entries_and_probe_order \
             tests::spelling_projection::early_and_late_projection_keep_metadata_and_frozen_probe_trace \
             tests::spelling_projection::later_probe_errors_and_projection_collision_keep_original_map \
+            tests::spelling_projection::cached_complete_parents_match_full_walk_and_failure_atomicity \
             tests::manifest_persistence::streamed_manifest_matches_legacy_pretty_bytes_and_round_trips \
             tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
             run_exact centeralsync centeralsync-core "$test_name"
           done
-          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 52
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 55
       - name: Verify unchanged lockfiles and record qualification completion
         run: |
           set -euo pipefail
           git -C centeral diff --exit-code -- Cargo.lock
           git -C centeralsync diff --exit-code -- Cargo.lock
-          printf 'qualification=normal-native-build-and-52-exact-local-tests\n' \
+          printf 'qualification=normal-native-build-and-55-exact-local-tests\n' \
             | tee evidence/qualification-complete.log
       # Qualification executables + fixed/first-party notices, not signed installers.
       # GUI startup, installation, platform integration and complete redistribution

@@ -110,7 +110,11 @@ fn direction_button_retains_focus_across_bookkeeping_completion() {
         );
         let mut focused = FocusProbe::default();
         ui.operate(&renderer, &mut focused);
-        assert_eq!(focused.0, [original_id.clone()], "initial {case}");
+        assert_eq!(
+            focused.0,
+            std::slice::from_ref(&original_id),
+            "initial {case}"
+        );
         let cache = ui.into_cache();
 
         // Model already-started background work without polling an external task.
@@ -124,7 +128,7 @@ fn direction_button_retains_focus_across_bookkeeping_completion() {
         );
         let mut focused = FocusProbe::default();
         ui.operate(&renderer, &mut focused);
-        assert_eq!(focused.0, [original_id.clone()], "busy {case}");
+        assert_eq!(focused.0, std::slice::from_ref(&original_id), "busy {case}");
         let mut messages = Vec::new();
         let _ = ui.update(
             std::slice::from_ref(&enter),
@@ -184,7 +188,11 @@ fn direction_button_retains_focus_across_bookkeeping_completion() {
         let mut focused = FocusProbe::default();
         ui.operate(&renderer, &mut focused);
         if bookkeeping {
-            assert_eq!(focused.0, [original_id.clone()], "completed {case}");
+            assert_eq!(
+                focused.0,
+                std::slice::from_ref(&original_id),
+                "completed {case}"
+            );
         } else {
             assert_ne!(Id::from(control_id(&completed)), original_id, "{case}");
             assert!(focused.0.is_empty(), "changed configuration: {case}");

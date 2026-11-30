@@ -5915,18 +5915,18 @@ mod tests {
         );
         let refresh = Id::new("sync-refresh");
         apply_focus_task(&mut ui, &renderer, keyboard::focus(refresh.clone()));
-        assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+        assert_eq!(focused_ids(&mut ui, &renderer), std::slice::from_ref(&refresh));
         for width in [849.0, 850.0, 560.0, 520.0] {
             let size = Size::new(width, 480.0);
             // Native layout can arrive first. The later reducer message reveals
             // the existing focus owner and must not have to restore it.
             ui = ui.relayout(size, &mut renderer);
-            assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+            assert_eq!(focused_ids(&mut ui, &renderer), std::slice::from_ref(&refresh));
             let cache = ui.into_cache();
             let reveal = update(&mut state, Message::Resized(width));
             ui = TestUi::build(view(&state), size, cache, &mut renderer);
             apply_focus_task(&mut ui, &renderer, reveal);
-            assert_eq!(focused_ids(&mut ui, &renderer), [refresh.clone()]);
+            assert_eq!(focused_ids(&mut ui, &renderer), std::slice::from_ref(&refresh));
         }
         assert!(matches!(
             press_enter(&mut ui, &mut renderer).as_slice(),
@@ -6018,7 +6018,7 @@ mod tests {
                 );
                 assert!(detail.width > sidebar.width);
             }
-            assert_eq!(focused_ids(ui, renderer), [row_id.clone()]);
+            assert_eq!(focused_ids(ui, renderer), std::slice::from_ref(&row_id));
         };
         check_panes(&mut ui, &renderer, 520.0, true);
         for (width, stacked) in [(560.0, true), (849.0, true), (850.0, false), (520.0, true)] {
@@ -8211,7 +8211,10 @@ mod tests {
             messages
         };
         for down in [true, false] {
-            assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+            assert_eq!(
+                focused_ids(&mut ui, &renderer),
+                std::slice::from_ref(&row_id)
+            );
             let (sidebar_before, detail_before, sidebar_overflows) = offsets(&mut ui, &renderer);
             assert!(sidebar_overflows);
             let mut messages = page_messages(&mut ui, &mut renderer, down, Modifiers::empty());
@@ -8232,13 +8235,19 @@ mod tests {
                 "Page key must move the focused sidebar: down={down}, before={sidebar_before}, after={sidebar_after}"
             );
             assert_eq!(detail_after, detail_before);
-            assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+            assert_eq!(
+                focused_ids(&mut ui, &renderer),
+                std::slice::from_ref(&row_id)
+            );
         }
 
         let before = offsets(&mut ui, &renderer);
         assert!(page_messages(&mut ui, &mut renderer, true, Modifiers::SHIFT).is_empty());
         assert_eq!(offsets(&mut ui, &renderer), before);
-        assert_eq!(focused_ids(&mut ui, &renderer), [row_id.clone()]);
+        assert_eq!(
+            focused_ids(&mut ui, &renderer),
+            std::slice::from_ref(&row_id)
+        );
 
         for (size, focus, expect_sidebar_overflow) in [
             (size, Id::new("sync-refresh"), true),
@@ -8246,7 +8255,10 @@ mod tests {
         ] {
             ui = ui.relayout(size, &mut renderer);
             apply_focus_task(&mut ui, &renderer, keyboard::focus(focus.clone()));
-            assert_eq!(focused_ids(&mut ui, &renderer), [focus.clone()]);
+            assert_eq!(
+                focused_ids(&mut ui, &renderer),
+                std::slice::from_ref(&focus)
+            );
             let (sidebar_before, detail_before, sidebar_overflows) = offsets(&mut ui, &renderer);
             assert_eq!(sidebar_overflows, expect_sidebar_overflow);
             let messages = page_messages(&mut ui, &mut renderer, true, Modifiers::empty());

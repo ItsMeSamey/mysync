@@ -1677,15 +1677,7 @@ impl SyncEngine {
             progress.rewrite_preserved(&journal)?;
             journal.rewrite_preserved(preserved);
             recase::clear(&state, &name)?;
-            let previous = std::mem::take(&mut local.entries);
-            for (path, entry) in previous {
-                let rewritten = journal.rewrite(&path);
-                if local.entries.insert(rewritten, entry).is_some() {
-                    return Err(Error::Centeral(
-                        "local paths collided after directory case change".into(),
-                    ));
-                }
-            }
+            recase::rebase_local(local, &journal.old, &journal.new)?;
         }
         Ok(())
     }
@@ -8188,6 +8180,254 @@ mod tests {
                 storage::read_optional(&state, &format!("applied-{}.json", missing.id))
                     .unwrap()
                     .is_none()
+            );
+        }
+    }
+
+    mod local_rebase {
+        use super::*;
+
+        fn tombstone(revision: u64) -> ManifestEntry {
+            ManifestEntry {
+                content_hash: String::new(),
+                size: 0,
+                modified_ms: revision,
+                deleted: true,
+                origin: "b".into(),
+                chunks: 0,
+                object_key: None,
+            }
+        }
+
+        // The complete per-move map projection at 6ce90a80.
+        fn frozen_rebase(local: &mut Manifest, old: &str, new: &str) -> Result<()> {
+            for (path, entry) in std::mem::take(&mut local.entries) {
+                let rewritten = if path == old {
+                    new.into()
+                } else {
+                    path.strip_prefix(old)
+                        .and_then(|suffix| suffix.strip_prefix('/'))
+                        .map_or_else(|| path.to_owned(), |suffix| format!("{new}/{suffix}"))
+                };
+                if local.entries.insert(rewritten, entry).is_some() {
+                    return Err(Error::Centeral(
+                        "local paths collided after directory case change".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn complete_manifest_matches_after_each_move() {
+            let mut legacy = valid_entry(b"legacy", 72, "a");
+            legacy.object_key = None;
+            let mut chunked = valid_entry(b"chunked", 73, "c");
+            chunked.size = CHUNK_SIZE as u64 + 1;
+            chunked.chunks = 2;
+            let initial = Manifest {
+                entries: BTreeMap::from([
+                    ("Docs".into(), tombstone(8)),
+                    ("Docs/Café".into(), tombstone(9)),
+                    ("Docs/Café/Ω".into(), chunked),
+                    ("Docs/Café/gone".into(), tombstone(i64::MAX as u64)),
+                    ("Docs/Cafe\u{301}/distinct".into(), tombstone(15)),
+                    ("Docs/Café-old/file".into(), legacy.clone()),
+                    ("Docs/other".into(), legacy),
+                    ("Docs-old/x".into(), tombstone(10)),
+                    ("Docs.1".into(), tombstone(11)),
+                    ("Docs0/x".into(), tombstone(12)),
+                    ("DOCS/case-alias".into(), tombstone(16)),
+                    ("docs/already".into(), tombstone(13)),
+                    ("tail".into(), tombstone(14)),
+                ]),
+            };
+            validate_manifest(&initial).unwrap();
+            for original in [Manifest::default(), initial] {
+                let mut candidate = original.clone();
+                let mut baseline = original.clone();
+                for (old, new) in [
+                    ("Missing", "missing"),
+                    ("Docs", "docs"),
+                    ("docs/Café", "docs/cafe\u{301}"),
+                    ("docs/cafe\u{301}", "docs/Café"),
+                    ("docs", "Docs"),
+                ] {
+                    frozen_rebase(&mut baseline, old, new).unwrap();
+                    recase::rebase_local(&mut candidate, old, new).unwrap();
+                    assert_eq!(candidate, baseline, "{old} -> {new}");
+                }
+            }
+        }
+
+        #[test]
+        fn rebases_preserve_complete_metadata_across_directory_densities() {
+            for affected in [0, 1, 7, 16, 31, 32] {
+                for collision in [false, true] {
+                    if collision && affected == 0 {
+                        continue;
+                    }
+                    let mut candidate = Manifest::default();
+                    for index in 0..32 {
+                        let parent = if index < affected {
+                            "Docs/Sub"
+                        } else if index % 2 == 0 {
+                            "Before"
+                        } else {
+                            "Tail"
+                        };
+                        let entry = if index % 3 == 0 {
+                            tombstone(index + 1)
+                        } else {
+                            valid_entry(b"retained bytes", index + 1, "a")
+                        };
+                        candidate.entries.insert(format!("{parent}/{index}"), entry);
+                    }
+                    if collision {
+                        candidate.entries.insert("docs/Sub/0".into(), tombstone(99));
+                    }
+                    let mut baseline = candidate.clone();
+                    for (old, new) in [("Docs", "docs"), ("docs/Sub", "docs/sub")] {
+                        let expected = frozen_rebase(&mut baseline, old, new);
+                        let actual = recase::rebase_local(&mut candidate, old, new);
+                        assert_eq!(
+                            actual.as_ref().map_err(ToString::to_string),
+                            expected.as_ref().map_err(ToString::to_string)
+                        );
+                        if expected.is_err() {
+                            break;
+                        }
+                        assert_eq!(candidate, baseline);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn first_colliding_move_matches_for_exact_keys_and_descendants() {
+            let live = valid_entry(b"x", 3, "a");
+            let dead = tombstone(5);
+            for (old, new) in [("Docs", "docs"), ("docs", "Docs")] {
+                for suffix in ["", "/筆記/file"] {
+                    for (left, right) in [
+                        (&live, &live),
+                        (&live, &dead),
+                        (&dead, &live),
+                        (&dead, &dead),
+                    ] {
+                        let mut candidate = Manifest {
+                            entries: BTreeMap::from([
+                                ("First/a".into(), live.clone()),
+                                (format!("{old}{suffix}"), left.clone()),
+                                (format!("{new}{suffix}"), right.clone()),
+                            ]),
+                        };
+                        let mut baseline = candidate.clone();
+                        frozen_rebase(&mut baseline, "First", "first").unwrap();
+                        recase::rebase_local(&mut candidate, "First", "first").unwrap();
+                        assert_eq!(candidate, baseline);
+                        for result in [
+                            frozen_rebase(&mut baseline, old, new),
+                            recase::rebase_local(&mut candidate, old, new),
+                        ] {
+                            assert!(matches!(result, Err(Error::Centeral(message))
+                                if message == "local paths collided after directory case change"));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn collision_leaves_first_move_durable_and_second_move_pending() {
+            let config = tempfile::tempdir().unwrap();
+            let tree = tempfile::tempdir().unwrap();
+            let root_path = tree.path().canonicalize().unwrap();
+            let root = storage::directory(&root_path, false).unwrap();
+            root.create_dir("Docs").unwrap();
+            root.create_dir("Zoo").unwrap();
+            root.write("Docs/prior", b"original").unwrap();
+            let mut engine = SyncEngine::open(config.path().canonicalize().unwrap()).unwrap();
+            let set = engine
+                .attach_set("a".repeat(32), "recase", root_path, vec![])
+                .unwrap();
+            let state = engine.state_dir().unwrap();
+            let base = Manifest {
+                entries: BTreeMap::from([("Docs/prior".into(), valid_entry(b"original", 1, "a"))]),
+            };
+            engine.save_manifest(&set.id, &base).unwrap();
+            let dead = tombstone(2);
+            let mut progress = applied::Progress::open(&state, &set.id, &root, &base).unwrap();
+            progress
+                .begin(
+                    &root,
+                    "Docs/prior",
+                    "Docs/prior",
+                    base.entries.get("Docs/prior"),
+                    &dead,
+                    None,
+                )
+                .unwrap();
+            let (parent, name) = storage::parent(&root, "Docs/prior", false).unwrap();
+            let claim = storage::claim_with(&parent, &name, "Docs", false, |claim| {
+                progress.backup(claim)
+            })
+            .unwrap();
+            progress.commit().unwrap();
+            let mut report = vec![claim.location.clone()];
+            let moved_backup = claim.location.replacen("Docs/", "docs/", 1);
+            drop(claim);
+            drop(parent);
+            engine.config.sets[0].preserved_copies = report.clone();
+            engine.persist_config().unwrap();
+
+            let mut local = Manifest {
+                entries: BTreeMap::from([
+                    ("Docs/history".into(), dead.clone()),
+                    ("docs/history".into(), dead.clone()),
+                ]),
+            };
+            let merged = Manifest {
+                entries: BTreeMap::from([
+                    ("docs/incoming".into(), valid_entry(b"x", 3, "a")),
+                    ("zoo/incoming".into(), valid_entry(b"y", 4, "b")),
+                ]),
+            };
+            let result = engine.apply_directory_recases(
+                0,
+                &root,
+                &merged,
+                &mut local,
+                &mut progress,
+                &mut report,
+            );
+            assert!(matches!(result, Err(Error::Centeral(message))
+                if message == "local paths collided after directory case change"));
+            assert_eq!(report, [moved_backup.as_str()]);
+            let saved: Config =
+                serde_json::from_slice(&engine.config_root.read("config.json").unwrap()).unwrap();
+            assert_eq!(saved.sets[0].preserved_copies, report);
+            assert!(
+                recase::Journal::load(&state, &format!("recase-{}.json", set.id))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(root.read(&moved_backup).unwrap(), b"original");
+            let mut names = root
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["Zoo", "docs"]);
+            drop(progress);
+            let saved_base = engine.load_manifest(&set.id).unwrap();
+            assert_eq!(saved_base, base);
+            let reopened = applied::Progress::open(&state, &set.id, &root, &saved_base).unwrap();
+            assert_eq!(reopened.preserved(), report);
+            assert_eq!(
+                reopened.overlay(&saved_base).entries,
+                BTreeMap::from([("Docs/prior".into(), dead)])
             );
         }
     }

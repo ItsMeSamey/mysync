@@ -4,6 +4,7 @@ use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included};
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_JOURNAL_BYTES: usize = 32 * 1024;
@@ -319,10 +320,6 @@ impl Journal {
         Ok(owned[0])
     }
 
-    pub(crate) fn rewrite(&self, path: &str) -> String {
-        rewrite_prefix(path, &self.old, &self.new)
-    }
-
     pub(crate) fn rewrite_preserved(&self, paths: &mut Vec<String>) {
         paths.retain(|path| path != &self.temporary && path != &self.old && path != &self.new);
         for path in paths {
@@ -349,6 +346,54 @@ fn rewrite_prefix(path: &str, old: &str, new: &str) -> String {
     path.strip_prefix(old)
         .and_then(|suffix| suffix.strip_prefix('/'))
         .map_or_else(|| path.into(), |suffix| format!("{new}/{suffix}"))
+}
+
+/// Move only the completed directory's keys, retaining their owned path buffers.
+/// On collision the caller discards this run's local manifest, including any
+/// entries already moved.
+pub(super) fn rebase_local(local: &mut Manifest, old: &str, new: &str) -> Result<()> {
+    // '/' and '0' are consecutive bytes. These bounds cover every descendant
+    // and exclude siblings even when their names start with the old spelling.
+    let start = format!("{old}/");
+    let end = format!("{old}0");
+    let descendants = (Included(&start), Excluded(&end));
+    let exact = local.entries.remove_entry(old);
+    // Reserve only affected entries, then extract the range without restarting
+    // its tree search for each key. The exact count avoids copying a growing
+    // staging buffer for large directories.
+    let count =
+        usize::from(exact.is_some()) + local.entries.range::<String, _>(descendants).count();
+    let mut moved = Vec::with_capacity(count);
+    moved.extend(exact);
+    moved.extend(local.entries.extract_if(descendants, |_, _| true));
+    let bulk = moved.len() >= local.entries.len();
+    let rewritten = moved.into_iter().map(|(mut path, entry)| {
+        path.replace_range(..old.len(), new);
+        (path, entry)
+    });
+    if bulk {
+        // When most entries moved, a sorted rebuild avoids one insertion per
+        // key. It visits no more unaffected entries than affected entries.
+        let mut rebased = rewritten.collect::<BTreeMap<_, _>>();
+        if local.entries.keys().any(|path| rebased.contains_key(path)) {
+            return Err(Error::Centeral(
+                "local paths collided after directory case change".into(),
+            ));
+        }
+        // Keep the larger rebuilt tree and insert the smaller remainder.
+        rebased.append(&mut local.entries);
+        local.entries = rebased;
+    } else {
+        // Small directory changes leave the rest of the tree in place.
+        for (path, entry) in rewritten {
+            if local.entries.insert(path, entry).is_some() {
+                return Err(Error::Centeral(
+                    "local paths collided after directory case change".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parent_spellings(manifest: &Manifest) -> Result<BTreeMap<String, &str>> {

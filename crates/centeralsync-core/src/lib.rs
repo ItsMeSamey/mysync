@@ -2136,48 +2136,61 @@ fn reconcile_baseline_spellings_with(
     let mut projected: Option<BTreeMap<String, ManifestEntry>> = None;
     for (path, entry) in &scanned.entries {
         let (raw_parent, raw_name) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut prefix = String::new();
         let mut chosen_parent = String::new();
         let mut blocked = false;
-        for component in raw_parent.split('/').filter(|part| !part.is_empty()) {
-            prefix = joined(&prefix, component);
-            if let Some((chosen, inherited)) = parents.get(&prefix) {
-                chosen_parent = chosen.clone();
-                blocked = *inherited;
-                continue;
-            }
-            let fallback = joined(&chosen_parent, component);
-            let candidate = directories.get(&prefix.nfc().collect::<String>());
-            blocked |= matches!(candidate, Some(None));
-            let mut requested = fallback.clone();
-            if !blocked && let Some(Some(candidate)) = candidate {
-                requested = joined(
-                    &chosen_parent,
-                    candidate
-                        .rsplit_once('/')
-                        .map_or(*candidate, |(_, name)| name),
-                );
-            }
-            if requested != prefix && !same_directory(&prefix, &requested)? {
-                // A missing requested name is a real rename on a filesystem
-                // where normalization spellings are distinct. Preserve it.
-                blocked = true;
-                if requested == fallback {
-                    return Err(Error::Centeral(
-                        "local directory changed while reconciling its parent; retry synchronization"
-                            .into(),
-                    ));
+        if !raw_parent.is_empty()
+            && let Some((chosen, inherited)) = parents.get(raw_parent)
+        {
+            // A complete cached parent already resolved every ancestor. Reuse
+            // its final state; the full walk would make no directory probes.
+            chosen_parent = chosen.clone();
+            blocked = *inherited;
+        } else {
+            let mut prefix = String::new();
+            for component in raw_parent.split('/').filter(|part| !part.is_empty()) {
+                prefix = joined(&prefix, component);
+                // The full raw parent was absent above; preceding insertions
+                // are strictly shorter raw prefixes, so it is still absent.
+                if prefix.len() < raw_parent.len()
+                    && let Some((chosen, inherited)) = parents.get(&prefix)
+                {
+                    chosen_parent = chosen.clone();
+                    blocked = *inherited;
+                    continue;
                 }
-                requested = fallback;
+                let fallback = joined(&chosen_parent, component);
+                let candidate = directories.get(&prefix.nfc().collect::<String>());
+                blocked |= matches!(candidate, Some(None));
+                let mut requested = fallback.clone();
+                if !blocked && let Some(Some(candidate)) = candidate {
+                    requested = joined(
+                        &chosen_parent,
+                        candidate
+                            .rsplit_once('/')
+                            .map_or(*candidate, |(_, name)| name),
+                    );
+                }
                 if requested != prefix && !same_directory(&prefix, &requested)? {
-                    return Err(Error::Centeral(
-                        "local directory changed while reconciling its parent; retry synchronization"
-                            .into(),
-                    ));
+                    // A missing requested name is a real rename on a filesystem
+                    // where normalization spellings are distinct. Preserve it.
+                    blocked = true;
+                    if requested == fallback {
+                        return Err(Error::Centeral(
+                            "local directory changed while reconciling its parent; retry synchronization"
+                                .into(),
+                        ));
+                    }
+                    requested = fallback;
+                    if requested != prefix && !same_directory(&prefix, &requested)? {
+                        return Err(Error::Centeral(
+                            "local directory changed while reconciling its parent; retry synchronization"
+                                .into(),
+                        ));
+                    }
                 }
+                parents.insert(prefix.clone(), (requested.clone(), blocked));
+                chosen_parent = requested;
             }
-            parents.insert(prefix.clone(), (requested.clone(), blocked));
-            chosen_parent = requested;
         }
 
         let mut chosen_name = raw_name;
@@ -4161,6 +4174,178 @@ mod tests {
                 format!("documents/item-{index:012}-cafe\u{301}.txt"),
                 format!("documents/item-{index:012}-café.txt"),
             )]
+        }
+
+        #[test]
+        fn cached_complete_parents_match_full_walk_and_failure_atomicity() {
+            // The existing frozen_reconcile below always walks every ancestor.
+            // Explicit outputs/traces keep an accidental fixture error from
+            // making both implementations agree without exercising the cache.
+            let paths = [
+                ("Ambig/Cafe\u{301}/a", "Ambig/Cafe\u{301}/a"),
+                ("Ambig/Cafe\u{301}/b", "Ambig/Cafe\u{301}/b"),
+                (
+                    "Ambig/Cafe\u{301}/e\u{301}.txt",
+                    "Ambig/Cafe\u{301}/e\u{301}.txt",
+                ),
+                (
+                    "Ambig/Cafe\u{301}/nested/e\u{301}.txt",
+                    "Ambig/Cafe\u{301}/nested/e\u{301}.txt",
+                ),
+                ("Ambig/Cafe\u{301}/nested/z", "Ambig/Cafe\u{301}/nested/z"),
+                ("Cafe\u{301}/Dept/a", "Café/Dept/a"),
+                ("Cafe\u{301}/Dept/b", "Café/Dept/b"),
+                ("Cafe\u{301}/Dept/e\u{301}.txt", "Café/Dept/é.txt"),
+                ("Cafe\u{301}/Dept/nested/c", "Café/Dept/nested/c"),
+                ("Cafe\u{301}/Dept/nested/d", "Café/Dept/nested/d"),
+                ("Missing/De\u{301}pt/a", "Missing/De\u{301}pt/a"),
+                ("Missing/De\u{301}pt/b", "Missing/De\u{301}pt/b"),
+                (
+                    "Missing/De\u{301}pt/e\u{301}.txt",
+                    "Missing/De\u{301}pt/e\u{301}.txt",
+                ),
+                (
+                    "Missing/De\u{301}pt/nested/e\u{301}.txt",
+                    "Missing/De\u{301}pt/nested/e\u{301}.txt",
+                ),
+                (
+                    "Missing/De\u{301}pt/nested/z",
+                    "Missing/De\u{301}pt/nested/z",
+                ),
+                ("Stable/A/B/a", "Stable/A/B/a"),
+                ("Stable/A/B/b", "Stable/A/B/b"),
+                ("Stable/A/B/c", "Stable/A/B/c"),
+                ("flat", "flat"),
+            ];
+            let mut original = Manifest::default();
+            let mut expected = Manifest::default();
+            for (index, (raw, wanted)) in paths.into_iter().enumerate() {
+                let entry = valid_entry(raw.as_bytes(), index as u64 + 20, "b");
+                original.entries.insert(raw.into(), entry.clone());
+                expected.entries.insert(wanted.into(), entry);
+            }
+            validate_manifest(&original).unwrap();
+            validate_manifest(&expected).unwrap();
+            let baseline = Manifest {
+                entries: [
+                    // Recovery overlays can retain ambiguous parent spellings.
+                    "Ambig/Cafe\u{301}/a",
+                    "Ambig/Café/b",
+                    "Ambig/Café/é.txt",
+                    "Ambig/Café/nested/é.txt",
+                    "Café/Dept/a",
+                    "Café/Dept/é.txt",
+                    "Missing/Dépt/a",
+                    "Missing/Dépt/é.txt",
+                    "Missing/Dépt/nested/é.txt",
+                ]
+                .into_iter()
+                .map(|path| (path.into(), valid_entry(b"saved", 1, "a")))
+                .collect(),
+            };
+            let expected_probes: Vec<Probe> = [
+                ('d', "Cafe\u{301}", "Café"),
+                ('d', "Cafe\u{301}/Dept", "Café/Dept"),
+                ('f', "Cafe\u{301}/Dept/e\u{301}.txt", "Café/Dept/é.txt"),
+                ('d', "Cafe\u{301}/Dept/nested", "Café/Dept/nested"),
+                ('d', "Missing/De\u{301}pt", "Missing/Dépt"),
+            ]
+            .into_iter()
+            .map(|(kind, raw, wanted)| (kind, raw.into(), wanted.into()))
+            .collect();
+
+            for reject_nested in [false, true] {
+                let probe_count = if reject_nested { 4 } else { 5 };
+                // Fail each callback, including a file below a repeated full
+                // parent and new descendants after earlier successful changes.
+                for fail_at in 0..=probe_count {
+                    let run = |legacy| {
+                        let mut actual = original.clone();
+                        let probes = RefCell::new(Vec::<Probe>::new());
+                        let probe = |kind, raw: &str, wanted: &str| {
+                            let mut probes = probes.borrow_mut();
+                            probes.push((kind, raw.into(), wanted.into()));
+                            if probes.len() == fail_at {
+                                return Err(Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "modeled cached-parent callback failure",
+                                )));
+                            }
+                            Ok(!(kind == 'd'
+                                && (raw == "Missing/De\u{301}pt"
+                                    || (reject_nested && raw == "Cafe\u{301}/Dept/nested"))))
+                        };
+                        let result = reconcile(
+                            legacy,
+                            &mut actual,
+                            &baseline,
+                            |raw, wanted| probe('f', raw, wanted),
+                            |raw, wanted| probe('d', raw, wanted),
+                        )
+                        .map_err(|error| match error {
+                            Error::Io(error) => ("io", Some(error.kind()), error.to_string()),
+                            Error::Centeral(message) => ("centeral", None, message),
+                            Error::UnsafePath(message) => ("path", None, message),
+                            other => panic!("unexpected reconciliation error: {other}"),
+                        });
+                        (result, actual, probes.into_inner())
+                    };
+                    let reference = run(true);
+                    let candidate = run(false);
+                    assert_eq!(candidate, reference);
+                    let (result, actual, probes) = candidate;
+                    let expected_error = if fail_at != 0 {
+                        Some((
+                            "io",
+                            Some(std::io::ErrorKind::Interrupted),
+                            "modeled cached-parent callback failure".to_owned(),
+                        ))
+                    } else if reject_nested {
+                        Some((
+                            "centeral",
+                            None,
+                            "local directory changed while reconciling its parent; retry synchronization".to_owned(),
+                        ))
+                    } else {
+                        None
+                    };
+                    assert_eq!(result.as_ref().err(), expected_error.as_ref());
+                    assert_eq!(&actual, if result.is_ok() { &expected } else { &original });
+                    assert_eq!(
+                        probes,
+                        expected_probes[..if fail_at == 0 { probe_count } else { fail_at }]
+                    );
+                }
+            }
+
+            // A fully unchanged call must also retain the original entry map.
+            let stable = Manifest {
+                entries: original
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| path.starts_with("Stable/") || path.as_str() == "flat")
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect(),
+            };
+            for legacy in [true, false] {
+                let mut actual = stable.clone();
+                let address = actual.entries.values().next().map(std::ptr::from_ref);
+                reconcile(
+                    legacy,
+                    &mut actual,
+                    &stable,
+                    |_, _| panic!("unchanged files need no probe"),
+                    |_, _| panic!("unchanged parents need no probe"),
+                )
+                .unwrap();
+                assert_eq!(actual, stable);
+                if !legacy {
+                    assert_eq!(
+                        actual.entries.values().next().map(std::ptr::from_ref),
+                        address
+                    );
+                }
+            }
         }
 
         #[test]

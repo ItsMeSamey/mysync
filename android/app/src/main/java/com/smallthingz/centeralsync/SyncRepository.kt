@@ -3027,7 +3027,7 @@ internal fun validateLivePathLengths(entries: Map<String, Entry>) {
     }
 }
 
-// Bundled data must match Rust's compile-time Unicode guards. Lazy initialization
+// Bundled data must match Rust's Unicode 17 filename identity. Lazy initialization
 // keeps ASCII filenames independent of ICU data loading and normalization.
 private object PortableFilenameUnicode17 {
     init {
@@ -3037,12 +3037,32 @@ private object PortableFilenameUnicode17 {
     }
     private val nfc = Normalizer2.getNFCInstance()
 
-    fun canonical(path: String): String = UCharacter.toLowerCase(
-        Locale.ROOT,
-        // Full root lowercase expands characters; pre-map only capital sigma
-        // to avoid contextual final sigma while preserving literal final sigma.
-        nfc.normalize(path).replace('\u03A3', '\u03C3'),
-    )
+    fun canonical(path: String): String {
+        val normalized = nfc.normalize(path)
+        var lowercase: StringBuilder? = null
+        var offset = 0
+        while (offset < normalized.length) {
+            val codePoint = Character.codePointAt(normalized, offset)
+            val lower = when (codePoint) {
+                in 0x41..0x5A -> codePoint + 0x20
+                in 0..0x7F -> codePoint
+                else -> UCharacter.toLowerCase(codePoint)
+            }
+            // Unicode 17 simple lowercase differs from unconditional full lowercase
+            // only for dotted I. Simple sigma lowercase already avoids final-sigma context.
+            if (lowercase == null && lower != codePoint) {
+                // Reuse already-canonical Unicode strings; copy the unchanged prefix once.
+                lowercase = StringBuilder(normalized.length).append(normalized, 0, offset)
+            }
+            val output = lowercase
+            if (output != null) {
+                if (codePoint == 0x0130) output.append("i\u0307")
+                else output.appendCodePoint(lower)
+            }
+            offset += Character.charCount(codePoint)
+        }
+        return lowercase?.toString() ?: normalized
+    }
 }
 
 internal fun validateManifest(entries: Map<String, Entry>) {
@@ -3050,19 +3070,32 @@ internal fun validateManifest(entries: Map<String, Entry>) {
         if (path.all { it <= '\u007F' }) return path.lowercase(Locale.ROOT)
         return PortableFilenameUnicode17.canonical(path)
     }
-    val livePaths = entries.filterValues { !it.deleted }.keys
-    val folded = livePaths.map { canonical(it) }
-    val live = folded.toSet()
-    require(live.size == folded.size) { "Manifest contains paths that alias on another platform" }
-    val parentSpellings = mutableMapOf<String, String>()
-    for (path in livePaths) {
-        val parts = path.split('/')
-        for (length in 1 until parts.size) {
-            val parent = parts.take(length).joinToString("/")
-            val identity = canonical(parent)
-            require(identity !in live) { "Manifest contains a file and its descendant: $path" }
-            val previous = parentSpellings.put(identity, parent)
-            require(previous == null || previous == parent) { "Manifest contains aliased parent folders: $parent" }
+    val live = LinkedHashMap<String, String>()
+    var liveCount = 0
+    for (item in entries) {
+        if (item.value.deleted) continue
+        val path = item.key
+        live[canonical(path)] = path
+        liveCount++
+    }
+    if (liveCount == 0) return
+    require(live.size == liveCount) { "Manifest contains paths that alias on another platform" }
+    val firstChildByParent = HashMap<String, String>()
+    for ((identity, path) in live) {
+        var rawSlash = path.indexOf('/')
+        var identitySlash = -1
+        while (rawSlash >= 0) {
+            // '/' is NFC-inert in Unicode 17. Scalar lowercase preserves slash
+            // boundaries, but normalization and expansion can change their offsets.
+            identitySlash = identity.indexOf('/', identitySlash + 1)
+            val parent = identity.substring(0, identitySlash)
+            require(parent !in live) { "Manifest contains a file and its descendant: $path" }
+            // The first child's spelling through this slash is the raw parent spelling.
+            val previous = firstChildByParent.putIfAbsent(parent, path)
+            require(previous == null || path.regionMatches(0, previous, 0, rawSlash + 1)) {
+                "Manifest contains aliased parent folders: ${path.substring(0, rawSlash)}"
+            }
+            rawSlash = path.indexOf('/', rawSlash + 1)
         }
     }
 }

@@ -506,6 +506,48 @@
         "sha256": "147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682"
       }
     },
+    "com.android.tools:desugar_jdk_libs:2.1.5": {
+      "desugar_jdk_libs-2.1.5.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.android.tools:desugar_jdk_libs:2.1.5",
+            "declared_licenses": [
+              "GPL-2.0-with-classpath-exception"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "2e195880f15d4545c8d60b2d2cac52201ccf98db7a29db2577ad5826a930fcca",
+            "url": "https://dl.google.com/dl/android/maven2/com/android/tools/desugar_jdk_libs/2.1.5/desugar_jdk_libs-2.1.5.pom"
+          },
+          {
+            "kind": "published artifact SHA256",
+            "sha256": "3f68e517f65a978222f38fbdc3f841a4060f30bc41f1dc0f6eef2e094fe53939",
+            "url": "https://dl.google.com/dl/android/maven2/com/android/tools/desugar_jdk_libs/2.1.5/desugar_jdk_libs-2.1.5.jar.sha256"
+          },
+          {
+            "kind": "upstream source release version",
+            "sha256": "b7a8eda0fbec0ddb0559f399347247da67dc8d36424c946e355b758813563cfc",
+            "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/VERSION_JDK11.txt"
+          },
+          {
+            "kind": "bundled Android libcore subset",
+            "sha256": "e1d8f03fcf244b839de4ac6530dddb9f7012911d8dfda8c0b5bb769d9ea70d67",
+            "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/jdk11/src/libcore/BUILD"
+          },
+          {
+            "kind": "bundled compatibility implementation",
+            "sha256": "79d177ac234b1af3bc643f6c000390196a8cf9fe4c8e3bf0eb4c3794c52bcf8a",
+            "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/jdk11/src/addon/BUILD"
+          }
+        ],
+        "files": [
+          "desugar-jdk-libs-2.1.5-LICENSE.txt",
+          "desugar-jdk-libs-2.1.5-ADDITIONAL_LICENSE_INFO.txt",
+          "desugar-jdk-libs-2.1.5-ASSEMBLY_EXCEPTION.txt",
+          "apache-2.0.txt"
+        ],
+        "sha256": "d8044befae095781b9a80bf1faa92edc30382d75d437476784c1bf991598a976"
+      }
+    },
     "com.github.markusfisch:zxing-cpp:v3.1.1.3": {
       "zxing-cpp-v3.1.1.3.aar": {
         "evidence": [
@@ -774,6 +816,40 @@
         "sha256": "71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13"
       }
     },
+    "com.ibm.icu:icu4j:78.3": {
+      "icu4j-78.3.jar": {
+        "evidence": [
+          {
+            "coordinate": "com.ibm.icu:icu4j:78.3",
+            "declared_licenses": [
+              "Unicode-3.0"
+            ],
+            "kind": "published dependency POM",
+            "sha256": "3b5940df133c35ab1d511a4b34e271d152e1a51609bc5cad2ee22829fae6adca",
+            "url": "https://repo.maven.apache.org/maven2/com/ibm/icu/icu4j/78.3/icu4j-78.3.pom"
+          },
+          {
+            "kind": "official release checksum inventory; Maven artifact MD5 matches",
+            "sha256": "f201a8eb4e3ba7973c349d1b538ade11a2b7704efc518f1035c23777c97f9f7a",
+            "url": "https://github.com/unicode-org/icu/releases/download/release-78.3/icu4j-78.3.md5"
+          },
+          {
+            "kind": "published Maven artifact checksum",
+            "sha256": "8ada32861f68c2c48d9078ef6b55f14de9d79404c1878bc2e912d6891a3da80e",
+            "url": "https://repo.maven.apache.org/maven2/com/ibm/icu/icu4j/78.3/icu4j-78.3.jar.md5"
+          },
+          {
+            "kind": "official release SHA512 inventory",
+            "sha256": "9d2729ced0bc33ebe2de5748c718de73e9db7688c60b0f3b58288efdbd36c964",
+            "url": "https://github.com/unicode-org/icu/releases/download/release-78.3/SHASUM512.txt"
+          }
+        ],
+        "files": [
+          "icu4j-78.3-LICENSE.txt"
+        ],
+        "sha256": "e962c1758d9659ea1e1fbab99c58683f654d304e1126ace19aaabfe39e0edb25"
+      }
+    },
     "javax.inject:javax.inject:1": {
       "javax.inject-1.jar": {
         "evidence": [
@@ -942,6 +1018,26 @@
       "path": "texts/apache-2.0.txt",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    },
+    "desugar-jdk-libs-2.1.5-ADDITIONAL_LICENSE_INFO.txt": {
+      "path": "texts/desugar-jdk-libs-2.1.5-ADDITIONAL_LICENSE_INFO.txt",
+      "sha256": "a69bce275ba7a3570af6579cb0f55682cd75fedfcd49e0e8e9022270c447c916",
+      "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/ADDITIONAL_LICENSE_INFO"
+    },
+    "desugar-jdk-libs-2.1.5-ASSEMBLY_EXCEPTION.txt": {
+      "path": "texts/desugar-jdk-libs-2.1.5-ASSEMBLY_EXCEPTION.txt",
+      "sha256": "a44eb7b5caf5534c6ef536b21edb40b4d6babf91bf97d9d45596868618b2c6fb",
+      "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/ASSEMBLY_EXCEPTION"
+    },
+    "desugar-jdk-libs-2.1.5-LICENSE.txt": {
+      "path": "texts/desugar-jdk-libs-2.1.5-LICENSE.txt",
+      "sha256": "4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726",
+      "url": "https://raw.githubusercontent.com/google/desugar_jdk_libs/ec1741f99ecc2c6595cd91e8f2c0f8298af03eed/LICENSE"
+    },
+    "icu4j-78.3-LICENSE.txt": {
+      "path": "texts/icu4j-78.3-LICENSE.txt",
+      "sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
+      "url": "https://raw.githubusercontent.com/unicode-org/icu/release-78.3/LICENSE"
     },
     "jetbrains-annotations-LICENSE.txt": {
       "path": "texts/jetbrains-annotations-LICENSE.txt",

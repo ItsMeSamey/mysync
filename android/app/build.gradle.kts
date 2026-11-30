@@ -89,6 +89,7 @@ android {
     )
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -136,6 +137,10 @@ tasks.matching { it.name == "preQaBuild" }.configureEach { dependsOn(buildRustQa
 apply(from = "../rust-jni-notices.gradle")
 
 dependencies {
+    // ICU4J 78 uses Java 11 APIs; supply the supported backport for API 28.
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5") {
+        version { strictly("2.1.5") }
+    }
     implementation(project(":native-ui"))
     implementation(project(":folder-sync-feature"))
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")

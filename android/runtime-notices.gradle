@@ -74,7 +74,16 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def archives = variant.runtimeConfiguration.incoming.artifactView {
         componentFilter { !(it instanceof ProjectComponentIdentifier) }
     }.artifacts
-    def identities = archives.resolvedArtifacts.map { resolved ->
+    // Desugared Java implementation code can also enter the APK. Its compiler
+    // configuration artifact is tooling, so attribute only the runtime library.
+    def desugared = configurations.named("coreLibraryDesugaring").get().incoming.artifactView {
+        componentFilter { id ->
+            id instanceof ModuleComponentIdentifier &&
+                id.group == "com.android.tools" && id.module == "desugar_jdk_libs"
+        }
+    }.artifacts
+    def identities = archives.resolvedArtifacts.zip(desugared.resolvedArtifacts) { runtime, backport ->
+        def resolved = runtime + backport
         def records = resolved.collect { artifact ->
             def id = artifact.id.componentIdentifier
             if (!(id instanceof ModuleComponentIdentifier)) {
@@ -87,7 +96,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def output = layout.buildDirectory.dir("generated/androidRuntimeNotices/${variant.name}")
     def task = tasks.register("stage${variant.name.capitalize()}AndroidRuntimeNotices", StageAndroidRuntimeNotices) {
         assetsDirectory.set(output)
-        runtimeArchives.from(archives.artifactFiles)
+        runtimeArchives.from(archives.artifactFiles, desugared.artifactFiles)
         runtimeIdentities.set(identities)
         variantName.set(variant.name)
         applicationIdentifier.set(variant.applicationId)

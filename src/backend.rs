@@ -2083,7 +2083,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let blob = entry.value.blob.unwrap();
+        let blob = entry.value.blob.as_ref().unwrap();
         assert!(blob.is_block_map());
         assert!(blob.byte_length < expected.len() as u64);
         assert_eq!(drive.get("mapped").await.unwrap().unwrap(), expected);
@@ -2109,11 +2109,153 @@ mod tests {
         assert!(
             file_operation(
                 &mut pool,
-                path,
+                path.clone(),
                 FileOperation::GetRange("mapped".into(), expected.len() as u64 + 1, 1)
             )
             .await
             .is_err()
         );
+
+        let source = Hyperdrive::create(temp.path().join("source"))
+            .await
+            .unwrap();
+        let mut mirrored = vec![0; 512 * 1024];
+        mirrored.extend_from_slice(&[0xA5; 17]);
+        let metadata = serde_json::json!({"revision": 1});
+        source
+            .put(
+                "/mirrored",
+                &mirrored,
+                PutOptions {
+                    executable: true,
+                    metadata: Some(metadata.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let Backend::Drive(drive) = pool
+            .ensure(path.clone(), ResourceKind::Hyperdrive)
+            .await
+            .unwrap()
+        else {
+            panic!("expected drive backend");
+        };
+        let before = drive.content_core().length().await.unwrap();
+        let (report, progress) = source
+            .mirror_with_progress(
+                drive,
+                hyperdrive_rs::MirrorOptions {
+                    dedup: true,
+                    prune: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                report.count.files,
+                report.count.add,
+                report.count.change,
+                report.count.remove
+            ),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(
+            (report.bytes_added, report.bytes_removed),
+            (mirrored.len() as u64, 0)
+        );
+        assert!(progress.preloaded && progress.finished);
+        assert_eq!(progress.download_progress, 1.0);
+        let version = drive.version().await.unwrap();
+        let blocks = drive.content_core().length().await.unwrap();
+        assert_eq!(blocks, before + 3);
+        source.close().await.unwrap();
+        drop(source);
+
+        let listing = [
+            ("/mapped", expected.as_slice()),
+            ("/mirrored", mirrored.as_slice()),
+        ]
+        .map(|(path, bytes)| FileEntry {
+            path: path.into(),
+            size: bytes.len() as u64,
+            content_hash: hex::encode(Sha256::digest(bytes)),
+        });
+        assert_eq!(
+            list_files(&mut pool, path.clone(), "", 2).await.unwrap(),
+            listing
+        );
+        let short = b"short";
+        file_operation(
+            &mut pool,
+            path.clone(),
+            FileOperation::Put("/mirrored".into(), Arc::new(short.to_vec())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list_files(&mut pool, path.clone(), "/mirrored", 1)
+                .await
+                .unwrap(),
+            [FileEntry {
+                path: "/mirrored".into(),
+                size: short.len() as u64,
+                content_hash: hex::encode(Sha256::digest(short)),
+            }]
+        );
+
+        let Backend::Drive(drive) = pool
+            .ensure(path.clone(), ResourceKind::Hyperdrive)
+            .await
+            .unwrap()
+        else {
+            panic!("expected drive backend");
+        };
+        assert_eq!(drive.content_core().length().await.unwrap(), blocks + 1);
+        drive.truncate(version, None).await.unwrap();
+        drive.close().await.unwrap();
+        drop(pool);
+
+        let mut reopened = BackendPool::default();
+        assert_eq!(
+            list_files(&mut reopened, path.clone(), "", 2)
+                .await
+                .unwrap(),
+            listing
+        );
+        let Backend::Drive(drive) = reopened
+            .ensure(path, ResourceKind::Hyperdrive)
+            .await
+            .unwrap()
+        else {
+            panic!("expected drive backend");
+        };
+        assert_eq!(drive.version().await.unwrap(), version);
+        assert_eq!(drive.content_core().length().await.unwrap(), blocks);
+        assert_eq!(drive.entry("/mapped", false).await.unwrap().unwrap(), entry);
+        assert_eq!(drive.get("/mapped").await.unwrap().unwrap(), expected);
+        let value = drive
+            .entry("/mirrored", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        assert!(value.executable);
+        assert_eq!(value.metadata, Some(metadata));
+        let map = value.blob.unwrap();
+        assert!(map.is_block_map());
+        assert_eq!((map.block_offset, map.block_length), (before + 2, 1));
+        // /mapped occupies blocks 0..3. The v0 map references (3, 524288) and (4, 17).
+        let map_bytes = drive
+            .content_core()
+            .get(map.block_offset)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(map.byte_length, map_bytes.len() as u64);
+        assert_eq!(map_bytes, [0, 2, 3, 0xfe, 0, 0, 8, 0, 4, 17]);
+        assert_eq!(drive.get("/mirrored").await.unwrap().unwrap(), mirrored);
+        drive.close().await.unwrap();
     }
 }

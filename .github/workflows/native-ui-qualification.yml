@@ -34,7 +34,7 @@ jobs:
       run:
         shell: bash
     env:
-      MAIN_REVISION: 0c8a0401757f741968ade15d4178e8afadf82caa
+      MAIN_REVISION: 72e9d3f4fab597910330a9a074eaf47e41596b75
       SYNC_REVISION: 1969fded7534825e0c00ce85b6815f5c911e4ba1
       COMPANION_REVISION: 68b4091dbd9588dddabf4e59bb10928c56fd3235
       TARGET: ${{ matrix.platform.target }}
@@ -224,6 +224,27 @@ jobs:
             tests::mirror_transformers_stream_into_destination_and_dry_run_is_non_mutating; do
             run_exact centeral hyperdrive-rs "$test_name"
           done
+          # Incremental reads preserve live map/error ordering; bulk mirrors retain
+          # the same cut boundaries, buffer growth and interrupted-input behavior.
+          for test_name in \
+            tests::limited_fold::ordinary_reads_keep_limits_truncation_missing_blocks_and_error_order \
+            tests::limited_fold::mapped_reads_keep_two_pass_order_references_and_preflight_errors \
+            tests::limited_fold::second_map_read_remains_live_and_can_fail_after_prior_output \
+            tests::limited_fold::public_fold_keeps_empty_missing_link_and_default_wait_behavior \
+            tests::rabin_chunker_matches_holepunch_boundaries_across_stream_chunks \
+            tests::rabin_chunker_preserves_minimum_and_maximum_cut_boundaries \
+            tests::rabin_chunker_bulk_slices_preserve_boundaries_and_capacity \
+            tests::mirror_dedup_bulk_transformer_slices_preserve_data_and_errors; do
+            run_exact centeral hyperdrive-rs "$test_name"
+          done
+          # Exercise listing hashes and the filesystem-backed mirror/rollback/reopen
+          # lifecycle through the application backend on each native host.
+          for test_name in \
+            backend::tests::file_list_fold::listing_matches_buffered_hashes_for_empty_ordinary_and_mapped_files \
+            backend::tests::file_list_fold::cumulative_limit_follows_complete_read_and_keeps_file_error_precedence \
+            backend::tests::file_ranges_use_logical_lengths_for_deduplicated_block_maps; do
+            run_exact centeral centeral "$test_name"
+          done
           # Portable ordinary R94 wire bytes, size limits and case-rename prefix validity.
           # R96 reuses desired parent spellings while rechecking the live filesystem.
           # R98 rebases affected metadata and keeps completed moves durable on collision.
@@ -254,13 +275,13 @@ jobs:
             tests::manifest_persistence::streamed_manifest_failed_flush_keeps_old_bytes_cleans_temp_and_retries; do
             run_exact centeralsync centeralsync-core "$test_name"
           done
-          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 36
+          test "$(wc -l < evidence/exact-tests.log | tr -d '[:space:]')" = 47
       - name: Verify unchanged lockfiles and record qualification completion
         run: |
           set -euo pipefail
           git -C centeral diff --exit-code -- Cargo.lock
           git -C centeralsync diff --exit-code -- Cargo.lock
-          printf 'qualification=normal-native-build-and-36-exact-local-tests\n' \
+          printf 'qualification=normal-native-build-and-47-exact-local-tests\n' \
             | tee evidence/qualification-complete.log
       # Qualification executables + fixed/first-party notices, not signed installers.
       # GUI startup, installation, platform integration and complete redistribution

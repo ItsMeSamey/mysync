@@ -2805,7 +2805,7 @@ impl HyperdriveWriteStream {
     /// non-empty `write(data)` as one logical block. With block maps enabled,
     /// duplicate blocks can point at an existing content index instead.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.byte_length = self
+        let next_byte_length = self
             .byte_length
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| Error::ResourceLimit("streamed file length overflows u64".into()))?;
@@ -2820,6 +2820,7 @@ impl HyperdriveWriteStream {
                 && let Some(&(index, existing_length)) = self.hashes.get(&hash)
             {
                 self.map_entries.push((index, existing_length));
+                self.byte_length = next_byte_length;
                 return Ok(());
             }
 
@@ -2833,6 +2834,7 @@ impl HyperdriveWriteStream {
             if self.dedup {
                 self.hashes.insert(hash, (index, byte_length));
             }
+            self.byte_length = next_byte_length;
             return Ok(());
         }
 
@@ -2845,6 +2847,7 @@ impl HyperdriveWriteStream {
             .next_block_index
             .checked_add(1)
             .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
+        self.byte_length = next_byte_length;
         Ok(())
     }
 
@@ -6739,5 +6742,134 @@ mod tests {
     fn files_sub_database_prefix_matches_sub_encoder() {
         let key = [FILES_PREFIX, b"\0", b"/file"].concat();
         assert_eq!(key, b"files\0/file");
+    }
+
+    mod write_stream_accounting {
+        use super::*;
+        use hypercore::replication::ValueEncoding;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        #[derive(Debug, Default)]
+        struct RejectNextWrite(AtomicBool);
+
+        impl ValueEncoding for RejectNextWrite {
+            fn encode(
+                &self,
+                value: &[u8],
+            ) -> std::result::Result<Vec<u8>, hypercore::HypercoreError> {
+                if self.0.swap(false, Ordering::SeqCst) {
+                    return Err(hypercore::HypercoreError::InvalidOperation {
+                        context: "injected append rejection".into(),
+                    });
+                }
+                Ok(value.to_vec())
+            }
+
+            fn decode(
+                &self,
+                value: &[u8],
+            ) -> std::result::Result<Vec<u8>, hypercore::HypercoreError> {
+                Ok(value.to_vec())
+            }
+        }
+
+        #[tokio::test]
+        async fn mapped_and_deduplicated_writes_count_only_successful_input() {
+            for dedup in [false, true] {
+                let drive = Hyperdrive::memory().await.unwrap();
+                let codec = Arc::new(RejectNextWrite::default());
+                drive
+                    .content
+                    .set_value_encoding(Some(codec.clone()))
+                    .unwrap();
+                let mut writer = drive
+                    .create_write_stream_with_options(
+                        "/mapped",
+                        WriteOptions {
+                            block_map: true,
+                            dedup,
+                            ..WriteOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                writer.write(b"kept").await.unwrap();
+                assert_eq!(writer.byte_length, 4);
+                codec.0.store(true, Ordering::SeqCst);
+                assert!(matches!(writer.write(b"retry-me").await,
+                    Err(Error::Hypercore(hypercore::HypercoreError::InvalidOperation { context }))
+                    if context == "injected append rejection"));
+                assert_eq!(writer.byte_length, 4);
+                assert_eq!(writer.map_entries, [(0, 4)]);
+                assert_eq!(writer.next_block_index, 1);
+                assert_eq!(drive.content.length().await.unwrap(), 1);
+
+                writer.write(b"kept").await.unwrap();
+                assert_eq!(writer.byte_length, 8);
+                let second = u64::from(!dedup);
+                assert_eq!(writer.map_entries, [(0, 4), (second, 4)]);
+                assert_eq!(drive.content.length().await.unwrap(), 1 + second);
+                writer.write(b"retry-me").await.unwrap();
+                writer.write(b"").await.unwrap();
+                assert_eq!(writer.byte_length, 16);
+                let expected = [(0, 4), (second, 4), (second + 1, 8)];
+                assert_eq!(writer.map_entries, expected);
+                let blob = writer.finish().await.unwrap().value.blob.unwrap();
+                assert!(blob.is_block_map());
+                assert_eq!(
+                    drive.blob_block_entries(&blob, nowait()).await.unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    drive.get("/mapped").await.unwrap().unwrap(),
+                    b"keptkeptretry-me"
+                );
+                assert_eq!(drive.content.length().await.unwrap(), 3 + second);
+                drive.close().await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_write_does_not_publish_rejected_bytes() {
+            for prefix in [b"".as_slice(), b"prefix-"] {
+                for retry in [false, true] {
+                    let drive = Hyperdrive::memory().await.unwrap();
+                    let codec = Arc::new(RejectNextWrite::default());
+                    drive
+                        .content
+                        .set_value_encoding(Some(codec.clone()))
+                        .unwrap();
+                    let mut writer = drive
+                        .create_write_stream("/file", PutOptions::default())
+                        .await
+                        .unwrap();
+                    writer.write(prefix).await.unwrap();
+                    let accepted_blocks = u64::from(!prefix.is_empty());
+                    assert_eq!(drive.content.length().await.unwrap(), accepted_blocks);
+                    codec.0.store(true, Ordering::SeqCst);
+                    assert!(matches!(writer.write(b"retry-me").await,
+                        Err(Error::Hypercore(hypercore::HypercoreError::InvalidOperation { context }))
+                        if context == "injected append rejection"));
+                    assert_eq!(drive.content.length().await.unwrap(), accepted_blocks);
+                    assert!(drive.entry("/file", false).await.unwrap().is_none());
+                    let mut expected = prefix.to_vec();
+                    if retry {
+                        writer.write(b"retry-me").await.unwrap();
+                        expected.extend_from_slice(b"retry-me");
+                    }
+                    writer.write(b"").await.unwrap();
+                    let entry = writer.finish().await.unwrap();
+                    let blob = entry.value.blob.unwrap();
+                    assert_eq!(blob.block_length, accepted_blocks + u64::from(retry));
+                    assert_eq!(blob.byte_length, expected.len() as u64);
+                    assert_eq!(drive.get("/file").await.unwrap().unwrap(), expected);
+                    assert_eq!(drive.content.length().await.unwrap(), blob.block_length);
+                    drive.close().await.unwrap();
+                }
+            }
+        }
     }
 }

@@ -3060,8 +3060,6 @@ internal fun reservedSegment(segment: String) =
 
 private val reservedFileNamePattern =
     Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])")
-private val manifestOriginPattern = Regex("[0-9a-fA-F-]{1,128}")
-private val manifestHashPattern = Regex("[0-9a-f]{64}")
 
 internal fun validatePath(path: String) {
     require(path.isNotEmpty() && path.toByteArray(Charsets.UTF_8).size <= 4096 &&
@@ -3093,18 +3091,33 @@ internal fun chunkCount(size: Long, chunkSize: Int): Int {
 
 internal fun validateEntry(entry: Entry) {
     require(entry.size >= 0 && entry.modifiedMs >= 0) { "Invalid manifest entry size or timestamp" }
-    require(manifestOriginPattern.matches(entry.origin)) { "Invalid manifest origin" }
+    require(entry.origin.length in 1..128) { "Invalid manifest origin" }
+    for (char in entry.origin) {
+        require(char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F' || char == '-') {
+            "Invalid manifest origin"
+        }
+    }
     if (entry.deleted) {
         require(entry.hash.isEmpty() && entry.size == 0L && entry.chunks == 0 && entry.objectKey == null) {
             "Invalid deleted manifest entry"
         }
     } else {
-        require(manifestHashPattern.matches(entry.hash)) { "Invalid manifest content hash" }
-        val size = if (entry.objectKey == null) 512 * 1024 else {
-            require(entry.objectKey == "${entry.hash}-32768" || entry.objectKey == "${entry.hash}-524288") {
+        require(entry.hash.length == 64) { "Invalid manifest content hash" }
+        for (char in entry.hash) {
+            require(char in '0'..'9' || char in 'a'..'f') { "Invalid manifest content hash" }
+        }
+        val key = entry.objectKey
+        val size = if (key == null) 512 * 1024 else {
+            // The validated hash has 64 characters. Length and suffix fix the boundary.
+            val chunkSize = when {
+                key.length == 70 && key.endsWith("-32768") -> 32768
+                key.length == 71 && key.endsWith("-524288") -> 524288
+                else -> 0
+            }
+            require(chunkSize != 0 && key.startsWith(entry.hash)) {
                 "Invalid immutable object identity"
             }
-            objectChunkSize(entry.objectKey)!!
+            chunkSize
         }
         require(entry.chunks == chunkCount(entry.size, size)) { "Manifest chunk count does not match size" }
     }

@@ -1650,7 +1650,7 @@ class SyncRepository internal constructor(
             observe(SyncLocalProgress(phase, completedChanges, plannedChanges, file))
         progress(SyncLocalPhase.Comparing)
         if (set.mode.publishes) reconcileGroups(set, listOf(filesId, manifestId, entriesId))
-        for ((path, winner) in merged.entries.sortedBy { !it.value.deleted }) {
+        forEachDeletionFirst(merged.entries) { (path, winner) ->
             currentCoroutineContext().ensureActive()
             val remoteEntry = remote[path]
             val localEntry = localCandidates[path]
@@ -3016,6 +3016,16 @@ private fun copySnapshot(input: InputStream, output: OutputStream, checkActive: 
             output.write(buffer, 0, count)
         }
     }
+}
+
+// Stable deletion-first traversal keeps interrupted case-only renames valid.
+// Callers retain the entry collection unchanged for both passes.
+internal inline fun forEachDeletionFirst(
+    entries: Collection<Map.Entry<String, Entry>>,
+    action: (Map.Entry<String, Entry>) -> Unit,
+) {
+    for (entry in entries) if (entry.value.deleted) action(entry)
+    for (entry in entries) if (!entry.value.deleted) action(entry)
 }
 
 internal fun outgoingLogRecords(entries: Map<String, Entry>, remote: Map<String, Entry>): List<ByteArray> =

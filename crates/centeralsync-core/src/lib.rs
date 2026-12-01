@@ -2561,6 +2561,32 @@ fn apply_upload_layouts(merged: &mut Manifest, remote: &Manifest) -> Result<()> 
 }
 
 fn outgoing_records(merged: &Manifest, remote: &Manifest) -> Result<Vec<Vec<u8>>> {
+    // Select the diff strategy once. Separate iterators keep the cursor-mode
+    // branch out of the point-lookup loop used for small or sparse inputs.
+    if merged.entries.len() >= 64 && merged.entries.len() >= remote.entries.len() {
+        let mut remote_rows = remote.entries.iter().peekable();
+        encode_outgoing_records(merged.entries.iter().filter(|(path, entry)| {
+            while remote_rows.peek().is_some_and(|(other, _)| *other < *path) {
+                remote_rows.next();
+            }
+            remote_rows
+                .next_if(|(other, _)| *other == *path)
+                .map(|(_, previous)| previous)
+                != Some(*entry)
+        }))
+    } else {
+        encode_outgoing_records(
+            merged
+                .entries
+                .iter()
+                .filter(|(path, entry)| remote.entries.get(*path) != Some(*entry)),
+        )
+    }
+}
+
+fn encode_outgoing_records<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a ManifestEntry)>,
+) -> Result<Vec<Vec<u8>>> {
     #[derive(Serialize)]
     struct OutgoingRecord<'a> {
         path: &'a str,
@@ -2579,10 +2605,7 @@ fn outgoing_records(merged: &Manifest, remote: &Manifest) -> Result<Vec<Vec<u8>>
     let mut live = Vec::new();
     // Publish old-spelling tombstones before a case-only replacement. Every
     // completed log prefix then remains valid if publication is interrupted.
-    for (path, entry) in &merged.entries {
-        if remote.entries.get(path) == Some(entry) {
-            continue;
-        }
+    for (path, entry) in entries {
         if entry.deleted {
             records.push(encode(path, entry)?);
         } else {
@@ -8159,6 +8182,73 @@ mod tests {
         assert_eq!(merged.entries["b"].object_key, key);
         assert_eq!(merged.entries["b"].chunks, original.chunks);
         assert_eq!(merged.entries["c"], original);
+    }
+
+    #[test]
+    fn outgoing_records_ordered_diff_matches_lookup_across_map_shapes() {
+        let row = |index: usize| {
+            let mut value = valid_entry(b"content", index as u64 + 1, "peer-\"é");
+            if index.is_multiple_of(7) {
+                value.content_hash.clear();
+                value.size = 0;
+                value.deleted = true;
+                value.chunks = 0;
+                value.object_key = None;
+            }
+            value
+        };
+        for count in [0, 1, 63, 64, 65, 129, 1024] {
+            for remote_count in [0, count / 2, count, count * 2, count * 2 + 1, count * 8] {
+                for offset in [0, 1, count * 4] {
+                    let merged = Manifest {
+                        entries: (0..count)
+                            .map(|index| (format!("é/雪/{:06}", index * 2), row(index)))
+                            .collect(),
+                    };
+                    let remote = Manifest {
+                        entries: (0..remote_count)
+                            .map(|index| {
+                                let mut value = row(index);
+                                match index % 9 {
+                                    0 => value.modified_ms += 1,
+                                    1 => value.origin.push('b'),
+                                    2 => value.content_hash.push('c'),
+                                    3 => value.size += 1,
+                                    4 => value.deleted = !value.deleted,
+                                    5 => value.chunks += 1,
+                                    6 => value.object_key = Some("different-layout".into()),
+                                    _ => {}
+                                }
+                                (format!("é/雪/{:06}", index * 2 + offset), value)
+                            })
+                            .collect(),
+                    };
+                    // The frozen lookup rule and owned wire type are independent
+                    // of the ordered cursor and the borrowed production encoder.
+                    let mut expected = merged
+                        .entries
+                        .iter()
+                        .filter(|(path, entry)| remote.entries.get(*path) != Some(*entry))
+                        .collect::<Vec<_>>();
+                    expected.sort_by_key(|(_, entry)| !entry.deleted);
+                    let expected = expected
+                        .into_iter()
+                        .map(|(path, entry)| {
+                            serde_json::to_vec(&EntryRecord {
+                                path: path.clone(),
+                                entry: entry.clone(),
+                            })
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        outgoing_records(&merged, &remote).unwrap(),
+                        expected,
+                        "count={count}, remote_count={remote_count}, offset={offset}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]

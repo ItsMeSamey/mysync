@@ -4940,6 +4940,200 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
+    @Test fun uploadsPreserveEachSerializedChunkAcrossFullTailExactAndEmptyFiles() {
+        val chunk = 32768
+        for (size in listOf(3 * chunk + 1, 3 * chunk, 0)) {
+            prepareProvider()
+            val (set, _) = prepareRetrySync(emptyMap())
+            val endpoint = installBatchEndpoint()
+            val path = "chunk-shapes.bin"
+            val source = ByteArray(size) { i -> (i / chunk * 59 + (i % chunk) * 13 + 193).toByte() }
+            provider.add(path, source)
+            val hash = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
+                .digest(source)).toString(16).padStart(64, '0')
+            val count = maxOf(1, (size + chunk - 1) / chunk)
+            fun snapshots() = context.cacheDir.listFiles().orEmpty().filter {
+                it.name.startsWith("sync-upload-") && it.name.endsWith(".snapshot")
+            }.toSet()
+            val before = snapshots()
+            val progress = mutableListOf<Pair<Long, Int>>()
+            val report = runBlocking {
+                val observer = launch(kotlinx.coroutines.Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    repository.folderSyncChanges.collect {
+                        val file = repository.folderActivity(repository.sets(), set.accountId,
+                            TEST_SYNC_PROVIDER_GENERATION)?.progress?.currentFile
+                        if (file?.relativePath == path && progress.lastOrNull()?.first != file.observedBytes) {
+                            assertEquals(SyncFileDirection.Sending, file.direction)
+                            assertEquals(size.toLong(), file.expectedSize)
+                            progress += file.observedBytes to endpoint.uploads.size
+                        }
+                    }
+                }
+                try { repository.sync(set) } finally { observer.cancel(); observer.join() }
+            }
+            assertEquals(SyncReport(uploaded = 1), report)
+            assertEquals(if (size == 0) listOf(0L to 0) else listOf(0L to 0, size.toLong() to count), progress)
+            val puts = endpoint.requests.filter { it.getString("operation") == "file_put" }
+            assertEquals(count, puts.size)
+            assertEquals(count, endpoint.uploads.size)
+            val reconstructed = java.io.ByteArrayOutputStream()
+            for ((index, request) in puts.withIndex()) {
+                val start = index * chunk
+                val expected = source.copyOfRange(start, minOf(start + chunk, size))
+                val suffix = ("00000000" + index).takeLast(8)
+                assertEquals("sync/${set.id}/files", request.getString("resource_id"))
+                assertEquals(".centeralsync/objects/$hash-32768/$suffix", request.getString("path"))
+                val wire = request.getJSONArray("bytes")
+                assertEquals(expected.size, wire.length())
+                val actual = ByteArray(wire.length()) { i ->
+                    val value = wire.getInt(i)
+                    require(value in 0..255)
+                    value.toByte()
+                }
+                assertArrayEquals(expected, actual)
+                assertArrayEquals(actual, endpoint.uploads[index])
+                reconstructed.write(actual)
+            }
+            assertArrayEquals(source, reconstructed.toByteArray())
+            val (publishedPath, published) = endpoint.records.single()
+            assertEquals(path, publishedPath)
+            assertEquals(hash, published.hash)
+            assertEquals(size.toLong(), published.size)
+            assertEquals(count, published.chunks)
+            assertEquals("$hash-32768", published.objectKey)
+            assertEquals(mapOf(path to published), savedManifest(set))
+            assertEquals(before, snapshots())
+        }
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun interruptedUploadsRetainOnlyAcceptedChunksAndRetryFromIndexZero() {
+        val chunk = 32768
+        for (interruption in listOf("reject", "cancel", "truncate")) {
+            prepareProvider()
+            val (set, _) = prepareRetrySync(emptyMap())
+            val endpoint = installBatchEndpoint()
+            val path = "interrupted.bin"
+            val source = ByteArray(8 * chunk + 1) { i -> (i / chunk * 43 + (i % chunk) * 17 + 181).toByte() }
+            provider.add(path, source)
+            val hash = java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256")
+                .digest(source)).toString(16).padStart(64, '0')
+            fun puts() = endpoint.requests.filter { it.getString("operation") == "file_put" }
+            fun snapshots() = context.cacheDir.listFiles().orEmpty().filter {
+                it.name.startsWith("sync-upload-") && it.name.endsWith(".snapshot")
+            }.toSet()
+            val before = snapshots()
+            fun checkWrites(writes: List<JSONObject>, accepted: List<ByteArray>, count: Int) {
+                assertEquals(count, writes.size)
+                for ((index, request) in writes.withIndex()) {
+                    val start = index * chunk
+                    val expected = source.copyOfRange(start, minOf(start + chunk, source.size))
+                    assertEquals("sync/${set.id}/files", request.getString("resource_id"))
+                    assertEquals(".centeralsync/objects/$hash-32768/" + ("00000000" + index).takeLast(8),
+                        request.getString("path"))
+                    val wire = request.getJSONArray("bytes")
+                    assertEquals(expected.size, wire.length())
+                    for (i in expected.indices) {
+                        assertEquals(expected[i].toInt() and 255, wire.getInt(i))
+                    }
+                    if (index < accepted.size) assertArrayEquals(expected, accepted[index])
+                }
+            }
+            val progress = mutableListOf<Pair<Long, Int>>()
+            var caught: Throwable? = null
+            var result: SyncReport? = null
+            fun attempt(retry: Boolean) = runBlocking {
+                val acceptedAtStart = endpoint.uploads.size
+                lateinit var operation: Job
+                val observer = launch(kotlinx.coroutines.Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    repository.folderSyncChanges.collect {
+                        val file = repository.folderActivity(repository.sets(), set.accountId,
+                            TEST_SYNC_PROVIDER_GENERATION)?.progress?.currentFile
+                        if (file?.relativePath == path && progress.lastOrNull()?.first != file.observedBytes) {
+                            progress += file.observedBytes to (endpoint.uploads.size - acceptedAtStart)
+                            if (!retry && interruption == "cancel" && file.observedBytes == 262144L) {
+                                operation.cancel(CancellationException("Stop before the tail chunk"))
+                            }
+                        }
+                    }
+                }
+                operation = launch(start = CoroutineStart.LAZY) {
+                    try { result = repository.sync(set) }
+                    catch (failure: IOException) { caught = failure }
+                    catch (failure: CancellationException) { caught = failure; throw failure }
+                }
+                try { operation.start(); operation.join() }
+                finally { observer.cancel(); observer.join() }
+            }
+            endpoint.beforeOperation = { op ->
+                if (op == "file_put") {
+                    val snapshot = (snapshots() - before).single()
+                    assertEquals(source.size.toLong(), snapshot.length())
+                    if (interruption == "reject" && endpoint.uploads.size == 1) {
+                        throw IOException("Reject second upload before acceptance")
+                    }
+                    if (interruption == "truncate") {
+                        // Chunk zero is already serialized. Let this put succeed, leaving
+                        // just three readable bytes for the next full-chunk readFully.
+                        assertTrue(endpoint.uploads.isEmpty())
+                        java.io.RandomAccessFile(snapshot, "rw").use { it.setLength(chunk.toLong() + 3) }
+                        assertEquals(chunk.toLong() + 3, snapshot.length())
+                    }
+                }
+            }
+            try { attempt(retry = false) } finally { endpoint.beforeOperation = null }
+            assertNull(result)
+            val failure = checkNotNull(caught)
+            val acceptedCount = if (interruption == "cancel") 8 else 1
+            if (interruption == "cancel") {
+                assertTrue(failure is CancellationException)
+                assertEquals("Stop before the tail chunk", failure.message)
+                assertEquals(listOf(0L to 0, 262144L to 8), progress)
+            } else {
+                if (interruption == "truncate") {
+                    assertTrue("Expected EOF from the incomplete second chunk, got $failure",
+                        failure is java.io.EOFException)
+                } else {
+                    assertTrue(failure is IOException)
+                    assertEquals("Reject second upload before acceptance", failure.message)
+                }
+                assertEquals(listOf(0L to 0), progress)
+            }
+            val attemptedCount = if (interruption == "reject") acceptedCount + 1 else acceptedCount
+            assertEquals(acceptedCount, endpoint.uploads.size)
+            checkWrites(puts(), endpoint.uploads, attemptedCount)
+            assertFalse(endpoint.operations.contains("log_append"))
+            assertTrue(endpoint.records.isEmpty())
+            assertTrue(savedManifest(set).isEmpty())
+            assertArrayEquals(source, provider.bytes(path))
+            assertEquals(before, snapshots())
+            assertNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION))
+
+            repository = retryRepository()
+            caught = null
+            progress.clear()
+            attempt(retry = true)
+            assertNull(caught)
+            assertEquals(SyncReport(uploaded = 1), result)
+            assertEquals(listOf(0L to 0, 262144L to 8, source.size.toLong() to 9), progress)
+            val acceptedRetry = endpoint.uploads.drop(acceptedCount)
+            assertEquals(9, acceptedRetry.size)
+            checkWrites(puts().drop(attemptedCount), acceptedRetry, 9)
+            val reconstructed = java.io.ByteArrayOutputStream()
+            acceptedRetry.forEach { reconstructed.write(it) }
+            assertArrayEquals(source, reconstructed.toByteArray())
+            val (publishedPath, published) = endpoint.records.single()
+            assertEquals(path, publishedPath)
+            assertEquals(hash, published.hash)
+            assertEquals(source.size.toLong(), published.size)
+            assertEquals(9, published.chunks)
+            assertEquals("$hash-32768", published.objectKey)
+            assertEquals(mapOf(path to published), savedManifest(set))
+            assertEquals(before, snapshots())
+        }
+    }
+
     private class SimulatedSyncCrash : Error("Injected sync checkpoint interruption")
 
     private class SimulatedStageCrash : Error("Injected interruption after a nonempty partial write")

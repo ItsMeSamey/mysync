@@ -1961,10 +1961,16 @@ class SyncRepository internal constructor(
             var publishedBytes = 0L
             onPayload(0)
             DataInputStream(snapshot.inputStream().buffered(CHUNK_SIZE)).trackedUse { input ->
+                // filePut serializes the bytes before returning, so full chunks can reuse storage.
+                var chunkBuffer: ByteArray? = null
                 for (index in 0 until entry.chunks) {
                     currentCoroutineContext().ensureActive()
                     val length = minOf(CHUNK_SIZE.toLong(), entry.size - index.toLong() * CHUNK_SIZE).toInt()
-                    val bytes = ByteArray(length)
+                    val bytes = if (length == CHUNK_SIZE) {
+                        chunkBuffer ?: ByteArray(length).also { chunkBuffer = it }
+                    } else {
+                        ByteArray(length)
+                    }
                     input.readFully(bytes)
                     client.filePut(resourceId, chunkPath(path, entry, index), bytes)
                     observedBytes += bytes.size

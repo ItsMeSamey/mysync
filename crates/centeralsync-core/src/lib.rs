@@ -25,6 +25,8 @@ mod applied_integration_tests;
 #[cfg(test)]
 mod bundle_creation_integration_tests;
 #[cfg(test)]
+mod file_verification_tests;
+#[cfg(test)]
 mod metadata_normalization_tests;
 #[cfg(test)]
 mod mode_integration_tests;
@@ -1456,6 +1458,7 @@ impl SyncEngine {
             ..SyncReport::default()
         };
         let mut listings_changed = false;
+        let mut verification = FileVerification::default();
         for path in deletions {
             run_observation.phase(SyncPhase::Applying);
             let expected = &merged.entries[&path];
@@ -1467,9 +1470,12 @@ impl SyncEngine {
                 expected,
                 None,
             )?;
-            let result = preserve_current_with(&root, &path, local.entries.get(&path), |claim| {
-                progress.backup(claim)
-            });
+            let result = verification.preserve_current_with(
+                &root,
+                &path,
+                local.entries.get(&path),
+                |claim| progress.backup(claim),
+            );
             let claim = match result {
                 Ok(value) => value,
                 Err(error) => return Err(self.record_preservation_error(index, error)),
@@ -1528,8 +1534,12 @@ impl SyncEngine {
                 Action::Upload(path) => {
                     run_observation.phase(SyncPhase::Uploading);
                     let expected = &merged.entries[&path];
-                    let mut snapshot =
-                        verified_snapshot(&root, &path, expected, &self.config_root)?;
+                    let mut snapshot = verification.verified_snapshot(
+                        &root,
+                        &path,
+                        expected,
+                        &self.config_root,
+                    )?;
                     upload_file(
                         &client,
                         &files_id,
@@ -1556,6 +1566,7 @@ impl SyncEngine {
                             local: local.entries.get(&path),
                             baseline: saved_base.entries.get(&path),
                             journal: &mut progress,
+                            verification: &mut verification,
                         },
                         &mut run_observation,
                     )
@@ -1593,8 +1604,9 @@ impl SyncEngine {
         }
         client.check_local().await.map_err(centeral_error)?;
         for path in metadata_checks {
-            verify_current(&root, &path, Some(&merged.entries[&path]))?;
+            verification.verify_current(&root, &path, Some(&merged.entries[&path]))?;
         }
+        drop(verification);
         if listings_changed {
             // A matching Finish may retire the retry log on the next operation.
             // Its committed backup listing must already be independently durable.
@@ -3031,42 +3043,137 @@ fn reserved_name(name: &str) -> bool {
     name == ".centeralsync" || name.starts_with(".centeralsync-")
 }
 
-fn verify_current(root: &Dir, path: &str, expected: Option<&ManifestEntry>) -> Result<()> {
-    let current = match storage::read(root, path) {
-        Ok(mut file) => Some(digest_reader(&mut file)?),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let expected = expected
-        .filter(|entry| !entry.deleted)
-        .map(|entry| (entry.content_hash.clone(), entry.size));
-    if current != expected {
-        return Err(Error::Centeral(format!(
-            "local file changed during synchronization: {path}; retry to reconcile"
-        )));
-    }
-    Ok(())
+// Verification scratch belongs to one sync run. Allocate only when a file is
+// actually hashed; reuse it for snapshots, metadata checks and claimed originals.
+#[derive(Default)]
+struct FileVerification {
+    buffer: Vec<u8>,
 }
 
-fn verified_snapshot(
-    root: &Dir,
-    path: &str,
-    expected: &ManifestEntry,
-    temporary_dir: &Dir,
-) -> Result<storage::Temporary> {
-    let mut source = storage::read(root, path)?;
-    let mut temporary = storage::Temporary::new(temporary_dir)?;
-    let file = temporary.file.as_mut().expect("snapshot is open");
-    std::io::copy(&mut source, file)?;
-    file.seek(SeekFrom::Start(0))?;
-    let (hash, size) = digest_reader(file)?;
-    if hash != expected.content_hash || size != expected.size {
-        return Err(Error::Centeral(format!(
-            "local file changed during synchronization: {path}; retry to reconcile"
-        )));
+impl FileVerification {
+    fn digest_reader(&mut self, reader: &mut impl Read) -> Result<(String, u64)> {
+        if self.buffer.is_empty() {
+            self.buffer.resize(CHUNK_SIZE, 0);
+        }
+        digest_reader_with_buffer(reader, &mut self.buffer)
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(temporary)
+
+    fn verify_current(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        expected: Option<&ManifestEntry>,
+    ) -> Result<()> {
+        let current = match storage::read(root, path) {
+            Ok(mut file) => Some(self.digest_reader(&mut file)?),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let expected = expected
+            .filter(|entry| !entry.deleted)
+            .map(|entry| (entry.content_hash.clone(), entry.size));
+        if current != expected {
+            return Err(Error::Centeral(format!(
+                "local file changed during synchronization: {path}; retry to reconcile"
+            )));
+        }
+        Ok(())
+    }
+
+    fn verified_snapshot(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        expected: &ManifestEntry,
+        temporary_dir: &Dir,
+    ) -> Result<storage::Temporary> {
+        let mut source = storage::read(root, path)?;
+        let mut temporary = storage::Temporary::new(temporary_dir)?;
+        let file = temporary.file.as_mut().expect("snapshot is open");
+        std::io::copy(&mut source, file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let (hash, size) = self.digest_reader(file)?;
+        if hash != expected.content_hash || size != expected.size {
+            return Err(Error::Centeral(format!(
+                "local file changed during synchronization: {path}; retry to reconcile"
+            )));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(temporary)
+    }
+
+    fn preserve_current_with(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        expected: Option<&ManifestEntry>,
+        before_move: impl FnOnce(&storage::Claim) -> Result<()>,
+    ) -> Result<Option<storage::Claim>> {
+        self.verify_current(root, path, expected)?;
+        let Some(expected) = expected.filter(|entry| !entry.deleted) else {
+            return Ok(None);
+        };
+        let (parent, name) = storage::parent(root, path, false)?;
+        let prefix = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let claim = storage::claim_with(&parent, &name, prefix, false, before_move)?;
+        let verified = storage::read_name(&claim.dir, &name)
+            .and_then(|mut file| self.digest_reader(&mut file));
+        if verified
+            .as_ref()
+            .is_ok_and(|(hash, size)| hash == &expected.content_hash && *size == expected.size)
+        {
+            return Ok(Some(claim));
+        }
+        let restored = claim.restore(&parent);
+        Err(Error::Preserved {
+            message: format!(
+                "local file changed while claiming {path} (restore: {:?})",
+                restored.err()
+            ),
+            location: claim.location,
+        })
+    }
+
+    fn prepare_target_with(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        expected: Option<&ManifestEntry>,
+        before_move: impl FnOnce(&storage::Claim) -> Result<()>,
+    ) -> Result<Option<storage::Claim>> {
+        use cap_fs_ext::DirExt;
+        if expected.is_none_or(|entry| entry.deleted) {
+            let (parent, name) = storage::parent(root, path, false)?;
+            match parent.symlink_metadata(&name) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let dir = parent.open_dir_nofollow(&name)?;
+                    require_recovery_only(&dir, path)?;
+                    drop(dir);
+                    let prefix = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    let claim = storage::claim_with(&parent, &name, prefix, true, before_move)?;
+                    let claimed =
+                        claim
+                            .dir
+                            .open_dir_nofollow(&name)
+                            .map_err(|error| Error::Preserved {
+                                message: format!("cannot inspect claimed directory: {error}"),
+                                location: claim.location.clone(),
+                            })?;
+                    if let Err(error) = require_recovery_only(&claimed, path) {
+                        return Err(Error::Preserved {
+                            message: format!("directory changed during synchronization: {error}"),
+                            location: claim.location,
+                        });
+                    }
+                    return Ok(Some(claim));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.preserve_current_with(root, path, expected, before_move)
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -3106,6 +3213,7 @@ struct DownloadProgress<'a> {
     local: Option<&'a ManifestEntry>,
     baseline: Option<&'a ManifestEntry>,
     journal: &'a mut applied::Progress,
+    verification: &'a mut FileVerification,
 }
 
 async fn download_file_recorded(
@@ -3240,9 +3348,11 @@ fn publish_download_recorded(
         return Err(binding_error(error, temporary.retain()));
     }
     // Claim and publication must use the same held parent, even if its name moves.
-    let claim = prepare_target_with(parent, name, progress.local, |claim| {
-        progress.journal.backup(claim)
-    });
+    let claim = progress
+        .verification
+        .prepare_target_with(parent, name, progress.local, |claim| {
+            progress.journal.backup(claim)
+        });
     // Check both success and error paths before attributing a recovery location.
     if let Err(error) = check_download_binding(root, path, parent, None) {
         return Err(binding_error(error, temporary.retain()));
@@ -3313,38 +3423,7 @@ fn preserve_current(
     path: &str,
     expected: Option<&ManifestEntry>,
 ) -> Result<Option<storage::Claim>> {
-    preserve_current_with(root, path, expected, |_| Ok(()))
-}
-
-fn preserve_current_with(
-    root: &Dir,
-    path: &str,
-    expected: Option<&ManifestEntry>,
-    before_move: impl FnOnce(&storage::Claim) -> Result<()>,
-) -> Result<Option<storage::Claim>> {
-    verify_current(root, path, expected)?;
-    let Some(expected) = expected.filter(|entry| !entry.deleted) else {
-        return Ok(None);
-    };
-    let (parent, name) = storage::parent(root, path, false)?;
-    let prefix = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-    let claim = storage::claim_with(&parent, &name, prefix, false, before_move)?;
-    let verified =
-        storage::read_name(&claim.dir, &name).and_then(|mut file| digest_reader(&mut file));
-    if verified
-        .as_ref()
-        .is_ok_and(|(hash, size)| hash == &expected.content_hash && *size == expected.size)
-    {
-        return Ok(Some(claim));
-    }
-    let restored = claim.restore(&parent);
-    Err(Error::Preserved {
-        message: format!(
-            "local file changed while claiming {path} (restore: {:?})",
-            restored.err()
-        ),
-        location: claim.location,
-    })
+    FileVerification::default().preserve_current_with(root, path, expected, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -3353,47 +3432,7 @@ fn prepare_target(
     path: &str,
     expected: Option<&ManifestEntry>,
 ) -> Result<Option<storage::Claim>> {
-    prepare_target_with(root, path, expected, |_| Ok(()))
-}
-
-fn prepare_target_with(
-    root: &Dir,
-    path: &str,
-    expected: Option<&ManifestEntry>,
-    before_move: impl FnOnce(&storage::Claim) -> Result<()>,
-) -> Result<Option<storage::Claim>> {
-    use cap_fs_ext::DirExt;
-    if expected.is_none_or(|entry| entry.deleted) {
-        let (parent, name) = storage::parent(root, path, false)?;
-        match parent.symlink_metadata(&name) {
-            Ok(metadata) if metadata.is_dir() => {
-                let dir = parent.open_dir_nofollow(&name)?;
-                require_recovery_only(&dir, path)?;
-                drop(dir);
-                let prefix = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-                let claim = storage::claim_with(&parent, &name, prefix, true, before_move)?;
-                let claimed =
-                    claim
-                        .dir
-                        .open_dir_nofollow(&name)
-                        .map_err(|error| Error::Preserved {
-                            message: format!("cannot inspect claimed directory: {error}"),
-                            location: claim.location.clone(),
-                        })?;
-                if let Err(error) = require_recovery_only(&claimed, path) {
-                    return Err(Error::Preserved {
-                        message: format!("directory changed during synchronization: {error}"),
-                        location: claim.location,
-                    });
-                }
-                return Ok(Some(claim));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    preserve_current_with(root, path, expected, before_move)
+    FileVerification::default().prepare_target_with(root, path, expected, |_| Ok(()))
 }
 
 fn require_recovery_only(dir: &Dir, path: &str) -> Result<()> {
@@ -7811,13 +7850,21 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("note.txt"), &bytes).unwrap();
         let root = storage::directory(folder.path(), false).unwrap();
-        assert!(verify_current(&root, "note.txt", Some(&new)).is_ok());
+        assert!(
+            FileVerification::default()
+                .verify_current(&root, "note.txt", Some(&new))
+                .is_ok()
+        );
         std::fs::write(
             folder.path().join("note.txt"),
             b"edited during network wait",
         )
         .unwrap();
-        assert!(verify_current(&root, "note.txt", Some(&new)).is_err());
+        assert!(
+            FileVerification::default()
+                .verify_current(&root, "note.txt", Some(&new))
+                .is_err()
+        );
 
         let config = tempfile::tempdir().unwrap();
         let state_dir = storage::directory(config.path(), false).unwrap();
@@ -8875,15 +8922,16 @@ mod tests {
                 None
             } else {
                 Some(
-                    prepare_target_with(
-                        &root,
-                        "note.txt",
-                        baseline.entries.get("note.txt"),
-                        |claim| progress.backup(claim),
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .location,
+                    FileVerification::default()
+                        .prepare_target_with(
+                            &root,
+                            "note.txt",
+                            baseline.entries.get("note.txt"),
+                            |claim| progress.backup(claim),
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .location,
                 )
             };
             if boundary == "after_publication" {
@@ -10544,6 +10592,7 @@ mod tests {
                         local: baseline.entries.get(PATH),
                         baseline: baseline.entries.get(PATH),
                         journal: &mut progress,
+                        verification: &mut FileVerification::default(),
                     },
                 )
                 .unwrap_err();
@@ -10634,6 +10683,7 @@ mod tests {
                                 local: baseline.entries.get(PATH),
                                 baseline: baseline.entries.get(PATH),
                                 journal: &mut progress,
+                                verification: &mut FileVerification::default(),
                             },
                         )
                         .unwrap_err();
@@ -10752,6 +10802,7 @@ mod tests {
                     local: baseline.entries.get("note.txt"),
                     baseline: baseline.entries.get("note.txt"),
                     journal: &mut progress,
+                    verification: &mut FileVerification::default(),
                 },
             )
             .unwrap_err();
@@ -10800,6 +10851,7 @@ mod tests {
                     local: baseline.entries.get("note.txt"),
                     baseline: baseline.entries.get("note.txt"),
                     journal: &mut retry,
+                    verification: &mut FileVerification::default(),
                 },
             )
             .unwrap();
@@ -11065,15 +11117,20 @@ mod tests {
         let scanned = scan_directory(&root, "a").unwrap();
         std::fs::write(folder.path().join("note.txt"), b"after").unwrap();
         assert!(
-            verified_snapshot(
-                &root,
-                "note.txt",
-                &scanned.entries["note.txt"],
-                &config_root
-            )
-            .is_err()
+            FileVerification::default()
+                .verified_snapshot(
+                    &root,
+                    "note.txt",
+                    &scanned.entries["note.txt"],
+                    &config_root
+                )
+                .is_err()
         );
-        assert!(verify_current(&root, "note.txt", Some(&scanned.entries["note.txt"])).is_err());
+        assert!(
+            FileVerification::default()
+                .verify_current(&root, "note.txt", Some(&scanned.entries["note.txt"]))
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(folder.path().join("note.txt")).unwrap(),
             b"after"

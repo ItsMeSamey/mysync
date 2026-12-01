@@ -133,13 +133,14 @@ fn size_mismatch_preserves_scanned_content_and_retry_intent_across_modes() {
                     assert_eq!(conflicts, 0);
                     apply_upload_layouts(&mut merged, &remote).unwrap();
                     assert_eq!(merged, expected);
-                    let mut snapshot = verified_snapshot(
-                        &fixture.root,
-                        PATH,
-                        &merged.entries[PATH],
-                        &fixture.snapshots,
-                    )
-                    .unwrap();
+                    let mut snapshot = FileVerification::default()
+                        .verified_snapshot(
+                            &fixture.root,
+                            PATH,
+                            &merged.entries[PATH],
+                            &fixture.snapshots,
+                        )
+                        .unwrap();
                     let mut bytes = Vec::new();
                     snapshot
                         .file

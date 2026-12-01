@@ -25,6 +25,8 @@ mod applied_integration_tests;
 #[cfg(test)]
 mod bundle_creation_integration_tests;
 #[cfg(test)]
+mod metadata_normalization_tests;
+#[cfg(test)]
 mod mode_integration_tests;
 mod recase;
 #[cfg(test)]
@@ -2280,7 +2282,10 @@ fn adopt_first_remote_metadata(
 fn preserve_unchanged_metadata(local: &mut Manifest, baseline: &Manifest) -> Result<()> {
     for (path, entry) in &mut local.entries {
         if let Some(previous) = baseline.entries.get(path) {
-            if !previous.deleted && previous.content_hash == entry.content_hash {
+            if !previous.deleted
+                && previous.content_hash == entry.content_hash
+                && previous.size == entry.size
+            {
                 *entry = previous.clone();
             } else {
                 let next = previous

@@ -1059,72 +1059,111 @@ impl Progress {
         self.ensure_ready()?;
         let previous = &self.journal.observations;
         let mut observations = BTreeMap::new();
-        for path in base
-            .entries
-            .keys()
-            .chain(local.entries.keys())
-            .chain(previous.keys())
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            let before = base.entries.get(&path);
-            let retained = previous
-                .get(&path)
-                .filter(|observed| observed.before.as_ref() == before);
-            let scanned = if retained.is_some() {
-                raw.entries.get(&path)
-            } else {
-                local.entries.get(&path)
-            };
-            let entry = match (scanned, retained) {
-                // An outgoing entry can be published before the final baseline
-                // is saved. Retain that local intent so a later deletion or
-                // reversion is not mistaken for an unchanged/remote-only path.
-                // Stable content was normalized to the baseline before observe.
-                (Some(current), None) if before != Some(current) => current.clone(),
-                (Some(current), Some(observed)) if same_content(current, &observed.entry) => {
-                    observed.entry.clone()
+        // Walk the same raw-key union without cloning every input key. Each
+        // path is visited once, so later reads cannot see an earlier update.
+        let prepared = (|| -> Result<()> {
+            let mut base_entries = base.entries.iter().peekable();
+            let mut local_entries = local.entries.iter_mut().peekable();
+            let mut previous_entries = previous.iter().peekable();
+            // Production raw observations are a subset of the retained paths.
+            // Keep point lookups for callers supplying a larger raw snapshot.
+            let mut raw_entries =
+                (raw.entries.len() <= previous.len()).then(|| raw.entries.iter().peekable());
+            while let Some(path) = [
+                base_entries.peek().map(|(path, _)| *path),
+                local_entries.peek().map(|(path, _)| *path),
+                previous_entries.peek().map(|(path, _)| *path),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            {
+                let before = base_entries
+                    .next_if(|(key, _)| *key == path)
+                    .map(|(_, entry)| entry);
+                let slot = local_entries
+                    .next_if(|(key, _)| *key == path)
+                    .map(|(_, entry)| entry);
+                let retained = previous_entries
+                    .next_if(|(key, _)| *key == path)
+                    .map(|(_, observed)| observed)
+                    .filter(|observed| observed.before.as_ref() == before);
+                let scanned = if retained.is_some() {
+                    if let Some(rows) = &mut raw_entries {
+                        while rows.peek().is_some_and(|(key, _)| *key < path) {
+                            rows.next();
+                        }
+                        rows.next_if(|(key, _)| *key == path)
+                            .map(|(_, entry)| entry)
+                    } else {
+                        raw.entries.get(path)
+                    }
+                } else {
+                    slot.as_deref()
+                };
+                let entry = match (scanned, retained) {
+                    // An outgoing entry can be published before the final baseline
+                    // is saved. Retain that local intent so a later deletion or
+                    // reversion is not mistaken for an unchanged/remote-only path.
+                    // Stable content was normalized to the baseline before observe.
+                    (Some(current), None) if before != Some(current) => current.clone(),
+                    (Some(current), Some(observed)) if same_content(current, &observed.entry) => {
+                        observed.entry.clone()
+                    }
+                    (Some(current), Some(observed)) => {
+                        let mut current = current.clone();
+                        current.modified_ms = current
+                            .modified_ms
+                            .max(next_revision(observed.entry.modified_ms)?);
+                        current
+                    }
+                    (None, Some(observed)) if observed.entry.deleted => observed.entry.clone(),
+                    (None, Some(observed)) => ManifestEntry {
+                        content_hash: String::new(),
+                        size: 0,
+                        modified_ms: now.max(next_revision(observed.entry.modified_ms)?),
+                        deleted: true,
+                        origin: origin.into(),
+                        chunks: 0,
+                        object_key: None,
+                    },
+                    (None, None) if before.is_some_and(|entry| !entry.deleted) => ManifestEntry {
+                        content_hash: String::new(),
+                        size: 0,
+                        modified_ms: now.max(next_revision(
+                            before.expect("checked predecessor").modified_ms,
+                        )?),
+                        deleted: true,
+                        origin: origin.into(),
+                        chunks: 0,
+                        object_key: None,
+                    },
+                    _ => continue,
+                };
+                validate_entry(path, &entry)?;
+                if let Some(slot) = slot {
+                    *slot = entry.clone();
                 }
-                (Some(current), Some(observed)) => {
-                    let mut current = current.clone();
-                    current.modified_ms = current
-                        .modified_ms
-                        .max(next_revision(observed.entry.modified_ms)?);
-                    current
-                }
-                (None, Some(observed)) if observed.entry.deleted => observed.entry.clone(),
-                (None, Some(observed)) => ManifestEntry {
-                    content_hash: String::new(),
-                    size: 0,
-                    modified_ms: now.max(next_revision(observed.entry.modified_ms)?),
-                    deleted: true,
-                    origin: origin.into(),
-                    chunks: 0,
-                    object_key: None,
-                },
-                (None, None) if before.is_some_and(|entry| !entry.deleted) => ManifestEntry {
-                    content_hash: String::new(),
-                    size: 0,
-                    modified_ms: now.max(next_revision(
-                        before.expect("checked predecessor").modified_ms,
-                    )?),
-                    deleted: true,
-                    origin: origin.into(),
-                    chunks: 0,
-                    object_key: None,
-                },
-                _ => continue,
-            };
-            validate_entry(&path, &entry)?;
-            local.entries.insert(path.clone(), entry.clone());
-            observations.insert(
-                path,
-                Observation {
-                    before: before.cloned(),
-                    entry,
-                },
-            );
+                observations.insert(
+                    path.clone(),
+                    Observation {
+                        before: before.cloned(),
+                        entry,
+                    },
+                );
+            }
+            Ok(())
+        })();
+        // Existing entries were replaced in place, releasing their old strings
+        // promptly. Insert missing keys after the iterator releases its borrow,
+        // including the successful prefix when a later entry failed. Append must
+        // still see all local updates, including when its own write fails.
+        for (path, observed) in &observations {
+            if !local.entries.contains_key(path) {
+                local.entries.insert(path.clone(), observed.entry.clone());
+            }
         }
+        prepared?;
         if self.record_may_exist || !observations.is_empty() {
             self.append_observations(observations)?;
         }
@@ -2969,15 +3008,96 @@ mod tests {
         }
 
         #[test]
+        fn ordered_observations_preserve_interleaved_keys_and_durable_bytes() {
+            let fixture = Fixture::new();
+            let paths = ["a", "b", "d", "e", "m", "n", "é", "Ω", "雪"];
+            for rotation in 0..7 {
+                for stale in [false, true] {
+                    let mut base = Manifest::default();
+                    let mut local = Manifest::default();
+                    let mut raw = Manifest::default();
+                    let mut previous = BTreeMap::new();
+                    for (index, path) in paths.iter().enumerate() {
+                        let membership = (index + rotation) % 7 + 1;
+                        if membership & 1 != 0 {
+                            base.entries.insert((*path).into(), entry(b"baseline", 10));
+                        }
+                        if membership & 2 != 0 {
+                            let value = match index % 3 {
+                                0 => entry(b"baseline", 10),
+                                1 => entry(b"local edit", 20),
+                                _ => tombstone(20),
+                            };
+                            local.entries.insert((*path).into(), value);
+                        }
+                        if membership & 4 != 0 {
+                            let before = if stale && index % 2 == 0 {
+                                Some(entry(b"older predecessor", 1))
+                            } else {
+                                base.entries.get(*path).cloned()
+                            };
+                            previous.insert(
+                                (*path).into(),
+                                Observation {
+                                    before,
+                                    entry: entry(b"observed", 30),
+                                },
+                            );
+                        }
+                        if index % 3 != 0 {
+                            let bytes: &[u8] = if index % 2 == 0 {
+                                b"observed"
+                            } else {
+                                b"changed after observation"
+                            };
+                            raw.entries.insert((*path).into(), entry(bytes, 5));
+                        }
+                    }
+                    raw.entries.insert("raw-only".into(), entry(b"ignored", 99));
+                    // Force a changed observation map so both selectors append;
+                    // dedicated dedup tests cover the no-write case separately.
+                    local.entries.insert("new-marker".into(), entry(b"new", 20));
+                    let mut expected = None;
+                    for observe in [legacy_observe as Observer, Progress::observe] {
+                        let mut progress = reset_progress(&fixture, &base, Some(&previous));
+                        let mut normalized = local.clone();
+                        let writes = storage::durability_writes::Recorder::start();
+                        let result = observe(&mut progress, &mut normalized, &raw, &base, "b", 40);
+                        let written = writes.bytes();
+                        drop(writes);
+                        assert!(result.is_ok());
+                        assert!(!progress.journal.observations.contains_key("raw-only"));
+                        let actual = outcome(&fixture, &progress, normalized, result, written);
+                        assert_eq!(
+                            serde_json::to_value(
+                                decode_log(actual.bytes.as_ref().unwrap()).unwrap()
+                            )
+                            .unwrap(),
+                            actual.journal,
+                        );
+                        if let Some(expected) = &expected {
+                            assert_eq!(&actual, expected, "rotation={rotation}, stale={stale}");
+                        } else {
+                            expected = Some(actual);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn borrowed_observe_preserves_error_prefix_and_failed_append_state() {
             let fixture = Fixture::new();
-            for failure in [
+            for (failure, missing_prefix) in [
                 "retained-revision",
                 "baseline-revision",
                 "invalid-entry",
                 "log-limit",
                 "write",
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|failure| [false, true].map(move |missing| (failure, missing)))
+            {
                 let mut base = Manifest {
                     entries: ["a", "z", "zz"]
                         .into_iter()
@@ -2998,6 +3118,9 @@ mod tests {
                     })
                     .collect();
                 let mut local = base.clone();
+                if missing_prefix {
+                    local.entries.remove("a");
+                }
                 let mut raw = Manifest {
                     entries: BTreeMap::from([
                         ("a".into(), entry(b"observed", 99)),

@@ -1419,20 +1419,16 @@ impl SyncEngine {
             &self.config.device_id,
             unix_millis(),
         )?;
+        // The plan owns its winners. Keep the durable baseline and journal for
+        // recovery, but release temporary comparison data before applying it.
+        drop(base);
+        drop(first_observations);
         actions.extend(metadata_checks);
         actions.sort_by_key(|action| {
             !matches!(action, Action::DeleteLocal(_) | Action::DeleteRemote(_))
         });
-        for (path, entry) in &mut merged.entries {
-            let object_key = format!("{}-{FILE_CHUNK_SIZE}", entry.content_hash);
-            if set.mode.publishes()
-                && !entry.deleted
-                && remote.entries.get(path) != Some(&*entry)
-                && entry.object_key.as_ref() != Some(&object_key)
-            {
-                entry.object_key = Some(object_key);
-                entry.chunks = chunk_count(entry.size, FILE_CHUNK_SIZE as u64)?;
-            }
+        if set.mode.publishes() {
+            apply_upload_layouts(&mut merged, &remote)?;
         }
         validate_manifest(&merged)?;
         validate_live_path_lengths(&merged)?;
@@ -1520,6 +1516,9 @@ impl SyncEngine {
         } else {
             Vec::new()
         };
+        // The owned record batch and merged winners no longer borrow this snapshot.
+        // Release it before payload operations can suspend the run.
+        drop(remote);
         let mut metadata_checks = Vec::new();
         for action in actions {
             client.check_local().await.map_err(centeral_error)?;
@@ -2543,6 +2542,20 @@ fn apply_record(manifest: &mut Manifest, bytes: &[u8]) -> Result<()> {
     let existing = manifest.entries.get(&path);
     if newest_ref(existing, Some(&entry)) != existing {
         manifest.entries.insert(path, entry);
+    }
+    Ok(())
+}
+
+fn apply_upload_layouts(merged: &mut Manifest, remote: &Manifest) -> Result<()> {
+    for (path, entry) in &mut merged.entries {
+        if entry.deleted || remote.entries.get(path) == Some(&*entry) {
+            continue;
+        }
+        let object_key = format!("{}-{FILE_CHUNK_SIZE}", entry.content_hash);
+        if entry.object_key.as_ref() != Some(&object_key) {
+            entry.object_key = Some(object_key);
+            entry.chunks = chunk_count(entry.size, FILE_CHUNK_SIZE as u64)?;
+        }
     }
     Ok(())
 }
@@ -8069,6 +8082,83 @@ mod tests {
             records.iter().map(Vec::as_slice).collect::<Vec<_>>(),
             expected.map(str::as_bytes)
         );
+    }
+
+    #[test]
+    fn upload_layouts_preserve_unchanged_and_deleted_entries() {
+        let hash = digest(b"content");
+        let old = ManifestEntry {
+            content_hash: hash.clone(),
+            size: FILE_CHUNK_SIZE as u64 + 1,
+            modified_ms: 1,
+            deleted: false,
+            origin: "beef".into(),
+            chunks: (FILE_CHUNK_SIZE / CHUNK_SIZE + 1) as u32,
+            object_key: Some(format!("{hash}-{CHUNK_SIZE}")),
+        };
+        let removed = ManifestEntry {
+            content_hash: String::new(),
+            size: 0,
+            modified_ms: 2,
+            deleted: true,
+            origin: "beef".into(),
+            chunks: 0,
+            object_key: None,
+        };
+        let mut selected = old.clone();
+        selected.modified_ms = 2;
+        let current = ManifestEntry {
+            chunks: 2,
+            object_key: Some(format!("{hash}-{FILE_CHUNK_SIZE}")),
+            ..selected.clone()
+        };
+        let remote = Manifest {
+            entries: ["a-unchanged", "b-updated", "d-deleted", "e-current"]
+                .map(|path| (path.into(), old.clone()))
+                .into(),
+        };
+        let mut merged = Manifest {
+            entries: BTreeMap::from([
+                ("a-unchanged".into(), old.clone()),
+                ("b-updated".into(), selected.clone()),
+                ("c-new".into(), selected),
+                ("d-deleted".into(), removed.clone()),
+                ("e-current".into(), current.clone()),
+            ]),
+        };
+        apply_upload_layouts(&mut merged, &remote).unwrap();
+        assert_eq!(merged.entries["a-unchanged"], old);
+        assert_eq!(merged.entries["d-deleted"], removed);
+        for path in ["b-updated", "c-new", "e-current"] {
+            assert_eq!(merged.entries[path], current);
+        }
+    }
+
+    #[test]
+    fn upload_layout_error_keeps_first_failure_and_unchanged_large_entries() {
+        let original = valid_entry(b"content", 1, "beef");
+        let mut excessive = original.clone();
+        excessive.size = u64::MAX;
+        let mut merged = Manifest {
+            entries: BTreeMap::from([
+                ("a".into(), original.clone()),
+                ("b".into(), excessive),
+                ("c".into(), original.clone()),
+            ]),
+        };
+        let unchanged = merged.clone();
+        apply_upload_layouts(&mut merged, &unchanged).unwrap();
+        assert_eq!(merged, unchanged);
+        assert!(matches!(
+            apply_upload_layouts(&mut merged, &Manifest::default()),
+            Err(Error::Centeral(message)) if message == "file exceeds supported chunk count"
+        ));
+        let key = Some(format!("{}-{FILE_CHUNK_SIZE}", original.content_hash));
+        assert_eq!(merged.entries["a"].object_key, key);
+        // Preserve the original assignment-before-counting behavior on failure.
+        assert_eq!(merged.entries["b"].object_key, key);
+        assert_eq!(merged.entries["b"].chunks, original.chunks);
+        assert_eq!(merged.entries["c"], original);
     }
 
     #[test]

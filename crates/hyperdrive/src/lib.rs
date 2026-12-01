@@ -110,7 +110,7 @@ pub struct HyperdriveWriteStream {
     block_map: bool,
     dedup: bool,
     map_entries: Vec<(u64, u64)>,
-    hashes: HashMap<[u8; 32], (u64, u64)>,
+    hashes: HashMap<[u8; 32], u64>,
     next_block_index: u64,
 }
 
@@ -2143,7 +2143,7 @@ impl Hyperdrive {
         &self,
         id: &BlobId,
         read_options: CoreReadOptions,
-    ) -> Result<HashMap<[u8; 32], (u64, u64)>> {
+    ) -> Result<HashMap<[u8; 32], u64>> {
         let mut hashes = HashMap::new();
         for (index, byte_length) in self.blob_block_entries(id, read_options.clone()).await? {
             let block = self
@@ -2158,7 +2158,8 @@ impl Hyperdrive {
                     "mapped block is shorter than its byteLength".into(),
                 ));
             }
-            hashes.insert(crypto::hash_parts(&[&block]), (index, byte_length));
+            // The hash identifies the whole stored block, not a mapped prefix of it.
+            hashes.insert(crypto::hash_parts(&[&block]), index);
         }
         Ok(hashes)
     }
@@ -2820,9 +2821,9 @@ impl HyperdriveWriteStream {
             let byte_length = bytes.len() as u64;
             let hash = crypto::hash_parts(&[bytes]);
             if self.dedup
-                && let Some(&(index, existing_length)) = self.hashes.get(&hash)
+                && let Some(&index) = self.hashes.get(&hash)
             {
-                self.map_entries.push((index, existing_length));
+                self.map_entries.push((index, byte_length));
                 self.byte_length = next_byte_length;
                 return Ok(());
             }
@@ -2835,7 +2836,7 @@ impl HyperdriveWriteStream {
                 .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
             self.map_entries.push((index, byte_length));
             if self.dedup {
-                self.hashes.insert(hash, (index, byte_length));
+                self.hashes.insert(hash, index);
             }
             self.byte_length = next_byte_length;
             return Ok(());
@@ -3727,15 +3728,16 @@ fn extend_rabin_chunk(pending: &mut Vec<u8>, bytes: &[u8]) {
 async fn mirror_append_dedup_chunk(
     drive: &Hyperdrive,
     chunk: &[u8],
-    hashes: &mut HashMap<[u8; 32], (u64, u64)>,
+    hashes: &mut HashMap<[u8; 32], u64>,
     map_entries: &mut Vec<(u64, u64)>,
     next_block_index: &mut u64,
 ) -> Result<()> {
     if chunk.is_empty() {
         return Ok(());
     }
+    let byte_length = chunk.len() as u64;
     let hash = crypto::hash_parts(&[chunk]);
-    if let Some(&(index, byte_length)) = hashes.get(&hash) {
+    if let Some(&index) = hashes.get(&hash) {
         map_entries.push((index, byte_length));
         return Ok(());
     }
@@ -3744,8 +3746,7 @@ async fn mirror_append_dedup_chunk(
     *next_block_index = next_block_index
         .checked_add(1)
         .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
-    let byte_length = chunk.len() as u64;
-    hashes.insert(hash, (index, byte_length));
+    hashes.insert(hash, index);
     map_entries.push((index, byte_length));
     Ok(())
 }
@@ -7048,6 +7049,111 @@ mod tests {
                     assert_eq!(drive.content.length().await.unwrap(), blob.block_length);
                     drive.close().await.unwrap();
                 }
+            }
+        }
+    }
+
+    mod dedup_hit_length {
+        use super::*;
+
+        async fn destination_with_prefix(length: u8) -> Hyperdrive {
+            let drive = Hyperdrive::memory().await.unwrap();
+            let core = drive.content_core();
+            core.append(b"abcdef").await.unwrap();
+            core.append(&[0, 1, 0, length]).await.unwrap();
+            drive
+                .put_entry(
+                    "/x",
+                    FileValue::file(
+                        BlobId {
+                            block_offset: 1,
+                            block_length: 1,
+                            byte_offset: 6,
+                            byte_length: 4,
+                            block_map: Some(true),
+                        },
+                        false,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                drive.get("/x").await.unwrap().unwrap(),
+                &b"abcdef"[..usize::from(length)]
+            );
+            assert_eq!(core.length().await.unwrap(), 2);
+            drive
+        }
+
+        async fn assert_published_map(drive: &Hyperdrive, payload: &[u8], map: &[u8]) {
+            assert_eq!(drive.get("/x").await.unwrap().unwrap(), payload);
+            let entry = drive.entry("/x", false).await.unwrap().unwrap();
+            let blob = entry.value.blob.unwrap();
+            assert!(blob.is_block_map());
+            assert_eq!((blob.block_offset, blob.block_length), (2, 1));
+            assert_eq!(blob.byte_length, map.len() as u64);
+            let core = drive.content_core();
+            assert_eq!(core.get(2).await.unwrap().unwrap(), map);
+            assert_eq!(core.length().await.unwrap(), 3);
+        }
+
+        #[tokio::test]
+        async fn writer_overwrites_prefix_with_entire_existing_block() {
+            let drive = destination_with_prefix(3).await;
+            drive
+                .put_with_write_options(
+                    "/x",
+                    b"abcdef",
+                    WriteOptions {
+                        dedup: true,
+                        ..WriteOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_published_map(&drive, b"abcdef", &[0, 1, 0, 6]).await;
+        }
+
+        #[tokio::test]
+        async fn mirror_overwrites_prefix_with_entire_existing_block() {
+            let destination = destination_with_prefix(3).await;
+            let source = Hyperdrive::memory().await.unwrap();
+            source
+                .put("/x", b"abcdef", PutOptions::default())
+                .await
+                .unwrap();
+            source
+                .mirror(
+                    &destination,
+                    MirrorOptions {
+                        dedup: true,
+                        ..MirrorOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_published_map(&destination, b"abcdef", &[0, 1, 0, 6]).await;
+        }
+
+        #[tokio::test]
+        async fn repeated_writes_reuse_full_and_zero_length_references() {
+            for length in [6, 0] {
+                let drive = destination_with_prefix(length).await;
+                let mut writer = drive
+                    .create_write_stream_with_options(
+                        "/x",
+                        WriteOptions {
+                            dedup: true,
+                            ..WriteOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                writer.write(b"abcdef").await.unwrap();
+                writer.write(b"abcdef").await.unwrap();
+                writer.finish().await.unwrap();
+                assert_published_map(&drive, b"abcdefabcdef", &[0, 2, 0, 6, 0, 6]).await;
             }
         }
     }

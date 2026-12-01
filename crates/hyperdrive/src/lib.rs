@@ -2257,7 +2257,10 @@ impl Hyperdrive {
                     let effective_end = requested_end.unwrap_or(u64::MAX);
                     let to = usize::try_from((effective_end - logical_offset).min(byte_length))
                         .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
-                    output.extend_from_slice(&block[from..to]);
+                    // Reversed ranges are empty; keep later map validation in order.
+                    if from < to {
+                        output.extend_from_slice(&block[from..to]);
+                    }
                     logical_offset = block_end;
                 }
             }
@@ -5727,6 +5730,182 @@ mod tests {
                 .await,
             Err(Error::BlockNotAvailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn range_reads_match_for_owned_ordinary_and_mapped_files() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        for (name, block_map) in [("/ordinary-range", false), ("/mapped-range", true)] {
+            // The public writer preserves these two small logical block boundaries.
+            let mut writer = drive
+                .create_write_stream_with_options(
+                    name,
+                    WriteOptions {
+                        put: PutOptions::default(),
+                        dedup: false,
+                        block_map,
+                    },
+                )
+                .await
+                .unwrap();
+            writer.write(b"abcde").await.unwrap();
+            writer.write(b"FGHIJ").await.unwrap();
+            let entry = writer.finish().await.unwrap();
+            assert_eq!(entry.value.blob.as_ref().unwrap().is_block_map(), block_map);
+            assert_eq!(drive.get(name).await.unwrap(), Some(b"abcdeFGHIJ".to_vec()));
+        }
+
+        let ranges: &[(u64, Option<u64>, &[u8])] = &[
+            (4, Some(1), b""), // Non-adjacent reversal inside the first block.
+            (3, Some(2), b""), // Adjacent reversal already represents an empty slice.
+            (9, Some(6), b""), // Non-adjacent reversal inside the second block.
+            (8, Some(7), b""),
+            (8, Some(1), b""), // Reversal across logical block boundaries.
+            (0, Some(0), b"a"),
+            (2, Some(2), b"c"), // Inclusive equal endpoints still select one byte.
+            (6, Some(6), b"G"),
+            (4, Some(6), b"eFG"),
+            (3, None, b"deFGHIJ"),
+            (8, Some(u64::MAX), b"IJ"),
+            (0, None, b"abcdeFGHIJ"),
+            (10, Some(10), b""),
+            (10, None, b""),
+            (11, None, b""),
+        ];
+        for name in ["/ordinary-range", "/mapped-range"] {
+            for &(start, end, wanted) in ranges {
+                assert_eq!(
+                    drive.get_range(name, start, end).await.unwrap(),
+                    Some(wanted.to_vec()),
+                    "{name}: start={start}, end={end:?}"
+                );
+                assert_eq!(
+                    drive
+                        .get_range_with_options(
+                            name,
+                            start,
+                            end,
+                            ReadOptions {
+                                wait: false,
+                                timeout_ms: 0,
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    Some(wanted.to_vec()),
+                    "explicit read options: {name}, start={start}, end={end:?}"
+                );
+            }
+        }
+        drive
+            .symlink("/range-link", "/mapped-range", None)
+            .await
+            .unwrap();
+        for name in ["/missing-range", "/range-link"] {
+            // An empty requested interval must not manufacture a present file.
+            assert_eq!(drive.get_range(name, 4, Some(1)).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_empty_ranges_preserve_validation_and_first_error_order() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let good_map = encode_block_map(&[(0, 5)]);
+        let short_map = encode_block_map(&[(0, 6)]);
+        let missing_map = encode_block_map(&[(5, 5)]);
+        assert_eq!(
+            (good_map.len(), short_map.len(), missing_map.len()),
+            (1, 1, 1)
+        );
+        let blocks: [&[u8]; 6] = [
+            b"abcde",
+            &good_map[0],
+            &[1], // Unsupported map version immediately after the valid map.
+            &short_map[0],
+            &missing_map[0],
+            b"abcde",
+        ];
+        for block in blocks {
+            drive.content.append(block).await.unwrap();
+        }
+        // Model an unavailable owned payload while keeping every map available.
+        drive.content.clear(5, 6).await.unwrap();
+        let map_id = |first: usize, count: usize| BlobId {
+            block_offset: first as u64,
+            block_length: count as u64,
+            byte_offset: blocks[..first].iter().map(|block| block.len() as u64).sum(),
+            byte_length: blocks[first..first + count]
+                .iter()
+                .map(|block| block.len() as u64)
+                .sum(),
+            block_map: Some(true),
+        };
+        let mut no_maps = map_id(1, 1);
+        no_maps.block_length = 0;
+        let mut too_many_maps = map_id(1, 1);
+        too_many_maps.block_offset = u64::MAX;
+        too_many_maps.block_length = 65;
+        let mut overflowing_maps = map_id(1, 1);
+        overflowing_maps.block_offset = u64::MAX;
+        overflowing_maps.block_length = 2;
+        let cases = [
+            (
+                "blob validation before map reads",
+                no_maps,
+                "InvalidBlockMap(\"non-empty block-map blob has no map blocks\")",
+            ),
+            (
+                "map-count check before map-range overflow",
+                too_many_maps,
+                "InvalidBlockMap(\"block map is too large\")",
+            ),
+            (
+                "map-range overflow before map reads",
+                overflowing_maps,
+                "InvalidBlockMap(\"block-map range overflows u64\")",
+            ),
+            (
+                "first map header before empty-interval handling",
+                map_id(2, 1),
+                "InvalidBlockMap(\"unsupported block map version 1\")",
+            ),
+            (
+                "unavailable payload before slicing",
+                map_id(4, 1),
+                "BlockNotAvailable",
+            ),
+            (
+                "declared payload length before slicing",
+                map_id(3, 1),
+                "InvalidBlockMap(\"mapped block is shorter than its byteLength\")",
+            ),
+            (
+                // After an empty slice in the last entry of a map, the existing
+                // loop still fetches and validates the following map's header.
+                "following map validation after empty slice",
+                map_id(1, 2),
+                "InvalidBlockMap(\"unsupported block map version 1\")",
+            ),
+        ];
+        for (label, id, wanted) in cases {
+            for (start, end) in [(3, 2), (4, 1)] {
+                let error = drive
+                    .get_blob_range(&id, start, Some(end), nowait())
+                    .await
+                    .unwrap_err();
+                assert_eq!(format!("{error:?}"), wanted, "{label}: {start}..={end}");
+            }
+        }
+        // The missing first payload must continue to win over the bad later map.
+        drive.content.clear(0, 1).await.unwrap();
+        for (start, end) in [(3, 2), (4, 1)] {
+            assert!(matches!(
+                drive
+                    .get_blob_range(&map_id(1, 2), start, Some(end), nowait())
+                    .await,
+                Err(Error::BlockNotAvailable)
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1995,11 +1995,14 @@ class SyncRepository internal constructor(
             snapshot.outputStream().trackedUse { output ->
                 for (index in 0 until entry.chunks) {
                     val expected = minOf(chunkSize.toLong(), entry.size - index.toLong() * chunkSize).toInt()
+                    var objectPath: String? = null
                     var offset = 0
                     do {
                         currentCoroutineContext().ensureActive()
                         val length = minOf(CHUNK_SIZE, expected - offset)
-                        val bytes = client.fileGetRange(resourceId, chunkPath(path, entry, index), offset, maxOf(1, length))
+                        val bytes = client.fileGetRange(resourceId,
+                            objectPath ?: chunkPath(path, entry, index).also { objectPath = it },
+                            offset, maxOf(1, length))
                             ?: throw FolderContentUnavailable(path)
                         check(bytes.size == length) { "Remote file chunk size does not match manifest: $path" }
                         output.write(bytes)

@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -3931,6 +3932,239 @@ class DocumentSafetyTest {
         assertEquals(0L, attempts.first().progress.currentFile!!.observedBytes)
         assertNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION))
         assertArrayEquals(bytes, remote.bytes(path, remote.reduced().getValue(path)))
+    }
+
+    @Test fun legacyUnicodeDownloadUsesExactChunkRangesAndPreservesKeyedAndEmptyControls() {
+        val path = "café-資料-🚀.bin"
+        for (shape in listOf("legacy", "keyed", "empty")) {
+            prepareProvider()
+            val size = when (shape) { "legacy" -> 2 * 512 * 1024 + 17; "keyed" -> 32 * 1024 + 17; else -> 0 }
+            val bytes = ByteArray(size) { (it % 251).toByte() }
+            val hash = when (shape) {
+                "legacy" -> "f4bf9b8dec6e3e28b2ec33266145d244fe97a6bce1ec054ace053bab67d2ef9a"
+                "keyed" -> "7a2a211ee90ff953599f9990fbc893c1ec99e6513631ca131d6cfb0d7348e19d"
+                else -> "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            }
+            val value = Entry(hash, size.toLong(), 12, false, origin,
+                when (shape) { "legacy" -> 3; "keyed" -> 2; else -> 1 },
+                if (shape == "legacy") null else "$hash-32768")
+            validateManifest(mapOf(path to value))
+            val expectedRanges = when (shape) {
+                "legacy" -> listOf(
+                    ".centeralsync/objects/68c80ddc6a00473444cfdc45a379e6b4209211902afa8730fe585f1e1634d8cb/00000000",
+                    ".centeralsync/objects/68c80ddc6a00473444cfdc45a379e6b4209211902afa8730fe585f1e1634d8cb/00000001",
+                ).flatMap { key -> (0 until 16).map { Triple(key, it * 32768, 32768) } } +
+                    Triple(".centeralsync/objects/68c80ddc6a00473444cfdc45a379e6b4209211902afa8730fe585f1e1634d8cb/00000002", 0, 17)
+                "keyed" -> listOf(
+                    Triple(".centeralsync/objects/7a2a211ee90ff953599f9990fbc893c1ec99e6513631ca131d6cfb0d7348e19d-32768/00000000", 0, 32768),
+                    Triple(".centeralsync/objects/7a2a211ee90ff953599f9990fbc893c1ec99e6513631ca131d6cfb0d7348e19d-32768/00000001", 0, 17),
+                )
+                else -> listOf(Triple(".centeralsync/objects/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-32768/00000000", 0, 1))
+            }
+            val (set, remote) = prepareRetrySync(emptyMap())
+            remote.publish(path, value, bytes)
+            fun snapshots() = context.cacheDir.listFiles().orEmpty().filter {
+                it.name.startsWith("sync-download-") && it.name.endsWith(".snapshot")
+            }.toSet()
+            val beforeSnapshots = snapshots()
+            val publishedBytes = mutableListOf<Long>()
+            remote.beforeFileRead = {
+                val delivered = remote.fileReads * 32768
+                assertEquals(expectedRanges.take(remote.fileReads), remote.fileReadRanges)
+                assertArrayEquals(bytes.copyOfRange(0, delivered), (snapshots() - beforeSnapshots).single().readBytes())
+                val activity = checkNotNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION))
+                assertEquals(SyncLocalPhase.Downloading, activity.progress.phase)
+                val file = checkNotNull(activity.progress.currentFile)
+                assertEquals(path, file.relativePath)
+                assertEquals(size.toLong(), file.expectedSize)
+                assertEquals(SyncFileDirection.Receiving, file.direction)
+                assertEquals((delivered.toLong() / 262144) * 262144, file.observedBytes)
+            }
+            var staged = false
+            provider.beforeStageCreate = {
+                val activity = checkNotNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION))
+                assertEquals(SyncLocalPhase.Applying, activity.progress.phase)
+                assertNull(activity.progress.currentFile)
+                assertArrayEquals(bytes, (snapshots() - beforeSnapshots).single().readBytes())
+                staged = true
+            }
+            try {
+                val report = runBlocking {
+                    val observer = launch(kotlinx.coroutines.Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        repository.folderSyncChanges.collect {
+                            val file = repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION)?.progress?.currentFile
+                            if (file?.relativePath == path) {
+                                if (publishedBytes.lastOrNull() != file.observedBytes) publishedBytes += file.observedBytes
+                                if (file.observedBytes > 0) {
+                                    assertArrayEquals(bytes.copyOf(file.observedBytes.toInt()), (snapshots() - beforeSnapshots).single().readBytes())
+                                }
+                            }
+                        }
+                    }
+                    try { repository.sync(set) }
+                    finally { observer.cancel(); observer.join() }
+                }
+                assertEquals(SyncReport(downloaded = 1), report)
+            } finally { remote.beforeFileRead = null; provider.beforeStageCreate = null }
+            assertTrue(staged)
+            assertEquals(expectedRanges, remote.fileReadRanges)
+            assertEquals(expectedRanges.size, remote.fileReads)
+            assertEquals(when (shape) {
+                "legacy" -> listOf(0L, 262144L, 524288L, 786432L, 1048576L, 1048593L)
+                "keyed" -> listOf(0L, 32785L)
+                else -> listOf(0L)
+            }, publishedBytes)
+            assertArrayEquals(bytes, provider.bytes(path))
+            assertEquals(mapOf(path to value), savedManifest(set))
+            assertEquals(mapOf(path to value), remote.reduced())
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertEquals(0, remote.fileWrites)
+            assertEquals(beforeSnapshots, snapshots())
+            assertNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION))
+        }
+    }
+
+    @Test fun cancellingAfterFirstReturnedRangeStopsNextReadAndPreservesFinalRangeProgressOrder() {
+        val path = "cancel.bin"
+        val objectPath = ".centeralsync/objects/bcc43be2616bb0d19fafbe070a38b05451f537febc935428f2c1b908d6971748/00000000"
+        // The second shape exposes the existing write -> payload -> staged ->
+        // readback cancellation order without adding a production callback.
+        for (size in listOf(32768 + 17, 32768)) {
+            prepareProvider()
+            val bytes = ByteArray(size) { (it % 251).toByte() }
+            val hash = if (size == 32768)
+                "09fed9cbfb98b6ab0f3e8ff63b7b1f9b0e07d58b225295c78fdc023cc4985a72"
+                else "7a2a211ee90ff953599f9990fbc893c1ec99e6513631ca131d6cfb0d7348e19d"
+            val value = Entry(hash, size.toLong(), 12, false, origin, 1)
+            validateManifest(mapOf(path to value))
+            val (set, remote) = prepareRetrySync(emptyMap())
+            remote.publish(path, value, bytes)
+            fun snapshots() = context.cacheDir.listFiles().orEmpty().filter {
+                it.name.startsWith("sync-download-") && it.name.endsWith(".snapshot")
+            }.toSet()
+            val beforeSnapshots = snapshots()
+            val reportedBytes = mutableListOf<Long>()
+            var stagedAfterCancellation = false
+            lateinit var operation: Job
+            var caught: CancellationException? = null
+            var returnedNormally = false
+            remote.beforeFileRead = {
+                assertEquals("No second provider read may start", 0, remote.fileReads)
+                assertEquals(0L, (snapshots() - beforeSnapshots).single().length())
+            }
+            remote.transformFileRead = { read ->
+                assertEquals(1, remote.fileReads)
+                assertArrayEquals(bytes.copyOf(32768), read)
+                operation.cancel(CancellationException("Stop after first returned range"))
+                read
+            }
+            try {
+                runBlocking {
+                    // Only this non-suspending observer is Unconfined. The normal
+                    // runBlocking/LAZY producer lets it observe publication inline;
+                    // a dispatched collector could conflate these intermediate states.
+                    val observer = launch(kotlinx.coroutines.Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        repository.folderSyncChanges.collect {
+                            val progress = repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION)?.progress
+                            val file = progress?.currentFile
+                            if (file?.relativePath == path) {
+                                if (reportedBytes.lastOrNull() != file.observedBytes) reportedBytes += file.observedBytes
+                                if (file.observedBytes > 0) {
+                                    assertTrue(operation.isCancelled)
+                                    assertArrayEquals(bytes, (snapshots() - beforeSnapshots).single().readBytes())
+                                }
+                            }
+                            if (progress?.phase == SyncLocalPhase.Applying && remote.fileReads > 0) {
+                                assertTrue(operation.isCancelled)
+                                stagedAfterCancellation = true
+                            }
+                        }
+                    }
+                    operation = launch(start = CoroutineStart.LAZY) {
+                        try { repository.sync(set); returnedNormally = true }
+                        catch (failure: CancellationException) { caught = failure; throw failure }
+                    }
+                    try { operation.start(); operation.join() }
+                    finally { observer.cancel(); observer.join() }
+                }
+            } finally { remote.beforeFileRead = null; remote.transformFileRead = null }
+            assertTrue(operation.isCancelled)
+            assertFalse(returnedNormally)
+            assertEquals("Stop after first returned range", checkNotNull(caught).message)
+            assertEquals(1, remote.fileReads)
+            assertEquals(listOf(Triple(objectPath, 0, 32768)), remote.fileReadRanges)
+            assertEquals(if (size == 32768) listOf(0L, 32768L) else listOf(0L), reportedBytes)
+            assertEquals(size == 32768, stagedAfterCancellation)
+            assertEquals(beforeSnapshots, snapshots())
+            assertTrue(savedManifest(set).isEmpty())
+            assertFalse(provider.names().contains(path))
+            assertEquals(0, provider.stageWriteCalls)
+            assertEquals(0, remote.fileWrites)
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertFalse(repository.busy.value)
+            assertFalse(context.getSharedPreferences("sync", Context.MODE_PRIVATE).contains("replacement"))
+            repository = retryRepository()
+            remote.fileReads = 0; remote.fileReadRanges.clear()
+            assertEquals(SyncReport(downloaded = 1), runBlocking { repository.sync(set) })
+            assertEquals(listOf(Triple(objectPath, 0, 32768)) +
+                if (size > 32768) listOf(Triple(objectPath, 32768, 17)) else emptyList(), remote.fileReadRanges)
+            assertArrayEquals(bytes, provider.bytes(path))
+            assertEquals(mapOf(path to value), savedManifest(set))
+            assertEquals(beforeSnapshots, snapshots())
+        }
+    }
+
+    @Test fun shortOrMissingSecondRangeCleansSnapshotAndRetriesFromOffsetZero() {
+        val path = "range.bin"
+        val objectPath = ".centeralsync/objects/59e4392a8eabe465e2a7e411aadc8a1e6a3bb8c6cf41dcfd9ac71471b4bfd75d/00000000"
+        val bytes = ByteArray(2 * 32768 + 17) { (it % 251).toByte() }
+        val value = Entry("db321256cd80da245f26f881e6b51650d0c95881f47d47e0e8c51a455b66af34",
+            bytes.size.toLong(), 12, false, origin, 1)
+        validateManifest(mapOf(path to value))
+        for (fault in listOf("short", "missing")) {
+            prepareProvider()
+            val (set, remote) = prepareRetrySync(emptyMap())
+            remote.publish(path, value, bytes)
+            fun snapshots() = context.cacheDir.listFiles().orEmpty().filter {
+                it.name.startsWith("sync-download-") && it.name.endsWith(".snapshot")
+            }.toSet()
+            val beforeSnapshots = snapshots()
+            remote.beforeFileRead = {
+                assertTrue("No read after the failed second range", remote.fileReads < 2)
+                assertArrayEquals(bytes.copyOf(remote.fileReads * 32768), (snapshots() - beforeSnapshots).single().readBytes())
+                val progress = checkNotNull(repository.folderActivity(repository.sets(), set.accountId, TEST_SYNC_PROVIDER_GENERATION)).progress
+                assertEquals(SyncLocalPhase.Downloading, progress.phase)
+                assertEquals(0L, checkNotNull(progress.currentFile).observedBytes)
+                if (fault == "missing" && remote.fileReads == 1) remote.unavailableObject = objectPath
+            }
+            remote.transformFileRead = { read ->
+                if (fault == "short" && remote.fileReads == 2) read.copyOf(read.size - 1) else read
+            }
+            val failure = try {
+                assertThrows(IllegalStateException::class.java) { runBlocking { repository.sync(set) } }
+            } finally { remote.beforeFileRead = null; remote.transformFileRead = null; remote.unavailableObject = null }
+            assertEquals(if (fault == "short") "Remote file chunk size does not match manifest: $path"
+                else "The folder lists $path, but its contents aren't available on this device. Sync again later.", failure.message)
+            assertEquals(2, remote.fileReads)
+            assertEquals(listOf(Triple(objectPath, 0, 32768)) +
+                if (fault == "short") listOf(Triple(objectPath, 32768, 32768)) else emptyList(), remote.fileReadRanges)
+            assertEquals(beforeSnapshots, snapshots())
+            assertTrue(savedManifest(set).isEmpty())
+            assertFalse(provider.names().contains(path))
+            assertEquals(0, provider.stageWriteCalls)
+            assertEquals(0, remote.fileWrites)
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertFalse(repository.busy.value)
+            assertFalse(context.getSharedPreferences("sync", Context.MODE_PRIVATE).contains("replacement"))
+            repository = retryRepository()
+            remote.fileReads = 0; remote.fileReadRanges.clear()
+            assertEquals(SyncReport(downloaded = 1), runBlocking { repository.sync(set) })
+            assertEquals(listOf(Triple(objectPath, 0, 32768), Triple(objectPath, 32768, 32768), Triple(objectPath, 65536, 17)), remote.fileReadRanges)
+            assertEquals(3, remote.fileReads)
+            assertArrayEquals(bytes, provider.bytes(path))
+            assertEquals(mapOf(path to value), savedManifest(set))
+            assertEquals(beforeSnapshots, snapshots())
+        }
     }
 
     @Test fun desktopImmutableChunksDownloadInBoundedRangesAndLocalEditsUseAndroidLayout() {

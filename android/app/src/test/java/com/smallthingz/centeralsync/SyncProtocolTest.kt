@@ -5,12 +5,71 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.InputStream
+import java.util.Locale
 
 class SyncProtocolTest {
     private val hash = "a".repeat(64)
     private val origin = "0123456789abcdef0123456789abcdef"
     private fun live(size: Long = 32_769, chunkSize: Int = CHUNK_SIZE) =
         Entry(hash, size, 123, false, origin, chunkCount(size, chunkSize), "$hash-$chunkSize")
+
+    @Test fun sha256MatchesIndependentLiteralVectorsWithoutChangingInput() {
+        // Literal SHA-256 vectors independently checked with Python hashlib.
+        assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            sha256(byteArrayOf()))
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            sha256("abc".toByteArray(Charsets.UTF_8)))
+        val allBytes = ByteArray(256) { it.toByte() }
+        val unchanged = allBytes.copyOf()
+        assertEquals("40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+            sha256(allBytes))
+        assertArrayEquals(unchanged, allBytes)
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            sha256("abc".toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test fun legacyChunkPathMatchesPinnedUtf8IdentityAndEightDigitIndex() {
+        val path = "caf\u00e9/\u8cc7\u6599-\uD83D\uDE00.bin"
+        // Metadata only: 12,345,679 legacy 512KiB chunks; no payload allocation.
+        val legacy = Entry(hash, 6_472_691_351_552L, 123, false, origin, 12_345_679)
+        validateEntry(legacy)
+        assertEquals(
+            ".centeralsync/objects/621c87d7637c08de0cd1348687d01e7845b8928df7cfcb772c9d4ca6a9c36c39/12345678",
+            chunkPath(path, legacy, 12_345_678))
+        val keyed = legacy.copy(size = 404_543_209_472L, objectKey = "$hash-32768")
+        validateEntry(keyed)
+        val keyedPath =
+            ".centeralsync/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-32768/12345678"
+        assertEquals(keyedPath, chunkPath(path, keyed, 12_345_678))
+        assertEquals(keyedPath, chunkPath("renamed.bin", keyed, 12_345_678))
+    }
+
+    @Test fun sha256AndObjectPathsRemainAsciiUnderNonEnglishLocale() {
+        val previous = Locale.getDefault()
+        val previousDisplay = Locale.getDefault(Locale.Category.DISPLAY)
+        val previousFormat = Locale.getDefault(Locale.Category.FORMAT)
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+            // Starts with a zero byte and includes high-bit bytes such as 8c/e5/bc.
+            assertEquals("00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60",
+                sha256("286".toByteArray(Charsets.UTF_8)))
+            assertEquals("40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+                sha256(ByteArray(256) { it.toByte() }))
+            val path = "caf\u00e9/\u8cc7\u6599-\uD83D\uDE00.bin"
+            val legacy = Entry(hash, 4_194_304L, 123, false, origin, 8)
+            validateEntry(legacy)
+            assertEquals(
+                ".centeralsync/objects/621c87d7637c08de0cd1348687d01e7845b8928df7cfcb772c9d4ca6a9c36c39/00000007",
+                chunkPath(path, legacy, 7))
+            assertEquals(
+                ".centeralsync/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-32768/00000001",
+                chunkPath(path, live(), 1))
+        } finally {
+            Locale.setDefault(previous)
+            Locale.setDefault(Locale.Category.DISPLAY, previousDisplay)
+            Locale.setDefault(Locale.Category.FORMAT, previousFormat)
+        }
+    }
 
     @Test fun roundTripKeepsImmutableLayoutAndLegacyReads() {
         val current = live()

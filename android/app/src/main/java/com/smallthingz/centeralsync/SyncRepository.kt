@@ -2924,18 +2924,18 @@ internal fun mergeEntry(baseline: Entry?, local: Entry?, remote: Entry?): Pair<E
 
 internal fun reconciliationPaths(
     base: Set<String>, local: Set<String>, remote: Set<String>, observed: Set<String>,
-): java.util.SortedSet<String> {
+): List<String> {
     val inputCount = base.size.toLong() + local.size + remote.size + observed.size
     // Reserve for the default 0.75 load factor without overflowing the input-size sum.
     val capacity = (inputCount * 4 / 3 + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    // Deduplicate once while retaining source traversal order for the final tree construction.
+    // Keep source traversal runs for the snapshot sort, without allocating a second tree of nodes.
     val paths = java.util.LinkedHashSet<String>(capacity).apply {
         addAll(base)
         addAll(local)
         addAll(remote)
         addAll(observed)
     }
-    return java.util.TreeSet<String>(paths)
+    return paths.sorted()
 }
 
 internal fun newest(left: Entry?, right: Entry?): Entry? {

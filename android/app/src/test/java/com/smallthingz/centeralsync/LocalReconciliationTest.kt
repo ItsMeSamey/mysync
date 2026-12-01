@@ -14,6 +14,134 @@ class LocalReconciliationTest {
         }
     }
 
+    @Test fun reconciliationPathsKeepRawNaturalOrderAndFirstSourceIdentity() {
+        // Explicit raw UTF-16 order: no case folding, normalization, or code-point sorting.
+        // U+10000 and U+1F600 sort before U+E000 because their leading surrogates do.
+        val expected = listOf(
+            "A", "Aa", "BB", "I", "Z", "a", "a/a", "e\u0301", "i",
+            "\u00e9", "\u0130", "\u0131", "\uD800\uDC00", "\uD83D\uDE00", "\uE000",
+        )
+        val representatives = expected.map { String(it.toCharArray()) }
+        val sources = listOf<MutableSet<String>>(
+            java.util.TreeSet<String>(reverseOrder<String>()),
+            linkedSetOf(),
+            java.util.TreeSet<String>(reverseOrder<String>()),
+            linkedSetOf(),
+        )
+        // Some keys first occur in each of the four sources. Later equal objects must not win.
+        for (source in sources.indices) for (index in expected.indices.reversed()) {
+            val firstSource = index % sources.size
+            if (source >= firstSource) {
+                val key = if (source == firstSource) representatives[index]
+                    else String(expected[index].toCharArray()).also { assertNotSame(representatives[index], it) }
+                sources[source].add(key)
+            }
+        }
+        val before = sources.map { it.toList() }
+        val actual = reconciliationPaths(sources[0], sources[1], sources[2], sources[3])
+        assertEquals(expected, actual.toList())
+        actual.forEachIndexed { index, key -> assertSame(expected[index], representatives[index], key) }
+        assertEquals(before, sources.map { it.toList() })
+
+        // Reordering the source arguments changes representative priority, never value order.
+        val reversed = reconciliationPaths(sources[3], sources[2], sources[1], sources[0])
+        assertEquals(expected, reversed.toList())
+        reversed.forEachIndexed { index, key ->
+            assertSame(expected[index], sources[3].single { it == expected[index] }, key)
+        }
+        assertEquals(before, sources.map { it.toList() })
+    }
+
+    @Test fun reconciliationPathsHandleLargeOverlapDisjointAndCollidingKeys() {
+        fun checkUnion(sources: List<Set<String>>, expected: List<String>) {
+            val before = sources.map { it.toList() }
+            val actual = reconciliationPaths(sources[0], sources[1], sources[2], sources[3])
+            assertEquals(expected, actual.toList())
+            assertEquals(before, sources.map { it.toList() })
+        }
+        fun numbered(index: Int) = "documents/item-${index.toString().padStart(6, '0')}.txt"
+        val perSource = 4096
+        for (overlap in listOf(true, false)) {
+            val sources = List(4) { source ->
+                linkedSetOf<String>().apply {
+                    for (index in perSource - 1 downTo 0) {
+                        add(numbered(if (overlap) index + source * 17 else index * 4 + source))
+                    }
+                }
+            }
+            // The shifted windows form one interval; the disjoint residues cover every integer.
+            val uniqueCount = if (overlap) perSource + 3 * 17 else perSource * 4
+            checkUnion(sources, List(uniqueCount) { numbered(it) })
+            val shuffled = sources.mapIndexed { source, keys ->
+                keys.shuffled(kotlin.random.Random(source)).toCollection(linkedSetOf())
+            }
+            checkUnion(shuffled, List(uniqueCount) { numbered(it) })
+        }
+
+        // Equal-length Aa/BB compositions have the same String hash. MSB-first construction
+        // enumerates their raw lexical order independently of either collection algorithm.
+        val collisions = List(512) { index ->
+            buildString {
+                append("\u885d\u7a81/")
+                for (bit in 8 downTo 0) append(if ((index and (1 shl bit)) == 0) "Aa" else "BB")
+                append("/e\u0301.txt")
+            }
+        }
+        assertEquals(512, collisions.toSet().size)
+        assertEquals(1, collisions.map { it.hashCode() }.toSet().size)
+        val sources = List(4) { source ->
+            linkedSetOf<String>().apply {
+                for (index in collisions.indices.reversed()) {
+                    if (index % 4 == source || index % 7 == 0) {
+                        add(String(collisions[index].toCharArray()))
+                    }
+                }
+            }
+        }
+        checkUnion(sources, collisions)
+    }
+
+    @Test fun reconciliationPathsSnapshotAllMapKeysBeforeObservationMutation() {
+        val baseRepresentative = String("same".toCharArray())
+        val localDuplicate = String("same".toCharArray())
+        assertNotSame(baseRepresentative, localDuplicate)
+        val base = linkedMapOf("z" to 1, baseRepresentative to 2)
+        val local = linkedMapOf(localDuplicate to 3, "a" to 4)
+        val remote = linkedMapOf("\u00e9" to 5)
+        val observed = linkedMapOf("old-observation" to 6)
+        val captured = reconciliationPaths(base.keys, local.keys, remote.keys, observed.keys)
+        val expected = listOf("a", "old-observation", "same", "z", "\u00e9")
+        assertEquals(expected, captured.toList())
+        assertSame(baseRepresentative, captured.single { it == "same" })
+
+        // All four arguments were live map-key views. Mutate every backing map after capture.
+        val maps = listOf(base, local, remote, observed)
+        maps.forEachIndexed { source, map ->
+            map.clear()
+            map["later-$source"] = source
+        }
+        assertEquals(expected, captured.toList())
+        val later = reconciliationPaths(base.keys, local.keys, remote.keys, observed.keys)
+        val laterExpected = listOf("later-0", "later-1", "later-2", "later-3")
+        assertEquals(laterExpected, later.toList())
+
+        // Mirror production's associateWith pass, which can update observations while iterating.
+        val visits = mutableListOf<String>()
+        val planned = captured.associateWith { path ->
+            visits += path
+            observed.clear()
+            observed["during-${visits.size}"] = visits.size
+            path.length
+        }
+        assertEquals(expected, visits)
+        assertEquals(expected, planned.keys.toList())
+        assertEquals(expected.map { it.length }, planned.values.toList())
+        assertSame(baseRepresentative, planned.keys.single { it == "same" })
+        assertEquals(expected, captured.toList())
+        assertEquals(laterExpected, later.toList())
+        assertEquals(listOf("during-${expected.size}"), observed.keys.toList())
+    }
+
     @Test fun reconciliationPathsPreserveSortedUnionAndInputs() {
         val choices = listOf(
             emptySet(),
@@ -98,7 +226,7 @@ class LocalReconciliationTest {
                 run = { union(inputs[0], inputs[1], inputs[2], inputs[3]) }
                 verify = { result ->
                     assertEquals(legacyPaths(inputs[0], inputs[1], inputs[2], inputs[3]).toList(),
-                        (result as Set<*>).toList())
+                        (result as Iterable<*>).toList())
                 }
             }
             "newest-early", "newest-late" -> {

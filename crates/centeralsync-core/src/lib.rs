@@ -2280,26 +2280,83 @@ fn adopt_first_remote_metadata(
 }
 
 fn preserve_unchanged_metadata(local: &mut Manifest, baseline: &Manifest) -> Result<()> {
-    for (path, entry) in &mut local.entries {
-        if let Some(previous) = baseline.entries.get(path) {
-            if !previous.deleted
-                && previous.content_hash == entry.content_hash
-                && previous.size == entry.size
-            {
-                *entry = previous.clone();
-            } else {
-                let next = previous
-                    .modified_ms
-                    .checked_add(1)
-                    .filter(|time| *time <= i64::MAX as u64)
-                    .ok_or_else(|| {
-                        Error::Centeral(format!("timestamp cannot advance for {path}"))
-                    })?;
-                entry.modified_ms = entry.modified_ms.max(next);
+    if local.entries.is_empty() || baseline.entries.is_empty() {
+        return Ok(());
+    }
+    // Walk similarly sized ordered maps once. A small scan against a much
+    // larger saved manifest keeps point lookups instead of walking its tail.
+    if local.entries.len() >= 64 && local.entries.len() >= baseline.entries.len() {
+        let mut saved = baseline.entries.iter().peekable();
+        preserve_matching_metadata(local.entries.iter_mut().filter_map(|(path, entry)| {
+            while saved.peek().is_some_and(|(key, _)| *key < path) {
+                saved.next();
             }
+            if saved.peek().is_some_and(|(key, _)| *key == path) {
+                saved.next().map(|(_, previous)| (path, entry, previous))
+            } else {
+                None
+            }
+        }))
+    } else {
+        preserve_matching_metadata(local.entries.iter_mut().filter_map(|(path, entry)| {
+            baseline
+                .entries
+                .get(path)
+                .map(|previous| (path, entry, previous))
+        }))
+    }
+}
+
+fn preserve_matching_metadata<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a mut ManifestEntry, &'a ManifestEntry)>,
+) -> Result<()> {
+    for (path, entry, previous) in entries {
+        if !previous.deleted
+            && previous.content_hash == entry.content_hash
+            && previous.size == entry.size
+        {
+            // The scan already owns equal content. Reuse exact-sized
+            // strings without retaining larger buffers for saved fields.
+            // Name every field so new metadata requires an explicit choice.
+            let ManifestEntry {
+                content_hash,
+                size: _,
+                modified_ms,
+                deleted,
+                origin,
+                chunks,
+                object_key,
+            } = previous;
+            if entry.content_hash.capacity() != content_hash.len() {
+                entry.content_hash = content_hash.clone();
+            }
+            entry.modified_ms = *modified_ms;
+            entry.deleted = *deleted;
+            copy_metadata_string(&mut entry.origin, origin);
+            entry.chunks = *chunks;
+            match (&mut entry.object_key, object_key) {
+                (Some(current), Some(saved)) => copy_metadata_string(current, saved),
+                (current, saved) => *current = saved.clone(),
+            }
+        } else {
+            let next = previous
+                .modified_ms
+                .checked_add(1)
+                .filter(|time| *time <= i64::MAX as u64)
+                .ok_or_else(|| Error::Centeral(format!("timestamp cannot advance for {path}")))?;
+            entry.modified_ms = entry.modified_ms.max(next);
         }
     }
     Ok(())
+}
+
+fn copy_metadata_string(current: &mut String, saved: &str) {
+    if current.capacity() == saved.len() {
+        current.clear();
+        current.push_str(saved);
+    } else {
+        *current = saved.to_owned();
+    }
 }
 
 #[cfg(test)]

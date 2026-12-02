@@ -45,6 +45,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const BLOB_BLOCK_SIZE: usize = 64 * 1024;
+const MAX_MAP_BLOCKS: u64 = 64;
+const ENTRIES_PER_MAP_BLOCK: usize = 8192;
 const FILES_PREFIX: &[u8] = b"files";
 
 /// A writable Hyperdrive backed by a metadata Hyperbee and content Hypercore.
@@ -2108,7 +2110,7 @@ impl Hyperdrive {
             return Ok(entries);
         }
 
-        if id.block_length > 64 {
+        if id.block_length > MAX_MAP_BLOCKS {
             return Err(Error::InvalidBlockMap("block map is too large".into()));
         }
         let map_end = id
@@ -2195,7 +2197,7 @@ impl Hyperdrive {
     ) -> Result<Vec<u8>> {
         validate_blob_id(id)?;
         if id.is_block_map() {
-            if id.block_length > 64 {
+            if id.block_length > MAX_MAP_BLOCKS {
                 return Err(Error::InvalidBlockMap("block map is too large".into()));
             }
             let requested_end = end_inclusive.map(|end| end.saturating_add(1));
@@ -2363,7 +2365,7 @@ impl Hyperdrive {
             )));
         }
         if id.is_block_map() {
-            if id.block_length > 64 {
+            if id.block_length > MAX_MAP_BLOCKS {
                 return Err(Error::InvalidBlockMap("block map is too large".into()));
             }
             let map_end = id
@@ -2862,7 +2864,7 @@ impl HyperdriveWriteStream {
             let block_offset = info.length;
             let byte_offset = u64::try_from(info.byte_length)
                 .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
-            let map_blocks = encode_block_map(&self.map_entries);
+            let map_blocks = encode_block_map(&self.map_entries)?;
             if !map_blocks.is_empty() {
                 self.drive.content.append_batch(&map_blocks).await?;
             }
@@ -2986,7 +2988,7 @@ impl HyperdriveDownload {
                 .await;
         }
 
-        if blob.block_length > 64 {
+        if blob.block_length > MAX_MAP_BLOCKS {
             return Err(Error::InvalidBlockMap("block map is too large".into()));
         }
         if !self
@@ -3697,7 +3699,7 @@ async fn mirror_stream_to_blob(
     let block_offset = map_info.length;
     let byte_offset = u64::try_from(map_info.byte_length)
         .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
-    let map_blocks = encode_block_map(&map_entries);
+    let map_blocks = encode_block_map(&map_entries)?;
     if !map_blocks.is_empty() {
         drive.content.append_batch(&map_blocks).await?;
     }
@@ -3954,7 +3956,7 @@ async fn has_blob(content: &SharedCore, id: &BlobId) -> Result<bool> {
         return Ok(content.has_range(id.block_offset, end).await?);
     }
 
-    if id.block_length > 64 {
+    if id.block_length > MAX_MAP_BLOCKS {
         return Err(Error::InvalidBlockMap("block map is too large".into()));
     }
     let map_end = id
@@ -4013,7 +4015,7 @@ fn lexicographic_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn validate_block_map_available(content: &SharedCore, id: &BlobId) -> Result<bool> {
-    if id.block_length > 64 {
+    if id.block_length > MAX_MAP_BLOCKS {
         return Err(Error::InvalidBlockMap("block map is too large".into()));
     }
 
@@ -4126,9 +4128,13 @@ fn nowait() -> CoreReadOptions {
     }
 }
 
-fn encode_block_map(entries: &[(u64, u64)]) -> Vec<Vec<u8>> {
-    let mut maps = Vec::new();
-    for chunk in entries.chunks(8192) {
+fn encode_block_map(entries: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+    let chunks = entries.chunks(ENTRIES_PER_MAP_BLOCK);
+    if chunks.len() > MAX_MAP_BLOCKS as usize {
+        return Err(Error::InvalidBlockMap("block map is too large".into()));
+    }
+    let mut maps = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
         let mut buffer = Vec::with_capacity(chunk.len().saturating_mul(6).saturating_add(8));
         encode_compact_uint(&mut buffer, 0);
         encode_compact_uint(&mut buffer, chunk.len() as u64);
@@ -4138,7 +4144,7 @@ fn encode_block_map(entries: &[(u64, u64)]) -> Vec<Vec<u8>> {
         }
         maps.push(buffer);
     }
-    maps
+    Ok(maps)
 }
 
 fn encode_compact_uint(buffer: &mut Vec<u8>, value: u64) {
@@ -5811,9 +5817,9 @@ mod tests {
     #[tokio::test]
     async fn mapped_empty_ranges_preserve_validation_and_first_error_order() {
         let drive = Hyperdrive::memory().await.unwrap();
-        let good_map = encode_block_map(&[(0, 5)]);
-        let short_map = encode_block_map(&[(0, 6)]);
-        let missing_map = encode_block_map(&[(5, 5)]);
+        let good_map = encode_block_map(&[(0, 5)]).unwrap();
+        let short_map = encode_block_map(&[(0, 6)]).unwrap();
+        let missing_map = encode_block_map(&[(5, 5)]).unwrap();
         assert_eq!(
             (good_map.len(), short_map.len(), missing_map.len()),
             (1, 1, 1)
@@ -7154,6 +7160,158 @@ mod tests {
                 writer.write(b"abcdef").await.unwrap();
                 writer.finish().await.unwrap();
                 assert_published_map(&drive, b"abcdefabcdef", &[0, 2, 0, 6, 0, 6]).await;
+            }
+        }
+    }
+
+    mod map_publication {
+        use super::*;
+
+        #[tokio::test]
+        async fn dedup_writer_publishes_exactly_sixty_four_map_blocks() {
+            let drive = Hyperdrive::memory().await.unwrap();
+            drive.put("/x", b"x", PutOptions::default()).await.unwrap();
+            let mut writer = drive
+                .create_write_stream_with_options(
+                    "/x",
+                    WriteOptions {
+                        dedup: true,
+                        ..WriteOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            for _ in 0..524_288 {
+                writer.write(b"x").await.unwrap();
+            }
+            assert_eq!(drive.content_core().length().await.unwrap(), 1);
+            let published = writer.finish().await.unwrap();
+            assert_eq!(
+                published.value.blob.as_ref(),
+                Some(&BlobId {
+                    block_offset: 1,
+                    block_length: 64,
+                    byte_offset: 1,
+                    byte_length: 1_048_832,
+                    block_map: Some(true),
+                })
+            );
+            assert_eq!(drive.entry("/x", false).await.unwrap(), Some(published));
+
+            // Each v0 map has a literal compact count of 8192 and references
+            // the original one-byte block 8192 times.
+            let mut expected_map = vec![0, 0xfd, 0, 0x20];
+            for _ in 0..8192 {
+                expected_map.extend_from_slice(&[0, 1]);
+            }
+            let core = drive.content_core();
+            assert_eq!(core.get(0).await.unwrap().unwrap(), b"x");
+            for index in 1..65 {
+                assert_eq!(core.get(index).await.unwrap().unwrap(), expected_map);
+            }
+            let info = core.info().await.unwrap();
+            assert_eq!(info.length, 65);
+            assert_eq!(info.byte_length, 1_048_833);
+            assert_eq!(
+                drive.get_range("/x", 0, Some(1)).await.unwrap().unwrap(),
+                b"xx"
+            );
+            assert_eq!(
+                drive
+                    .get_range("/x", 524_286, Some(524_288))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b"xx"
+            );
+            assert_eq!(
+                drive.get_range("/x", 524_288, None).await.unwrap().unwrap(),
+                b""
+            );
+            drive.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn dedup_writer_rejects_sixty_fifth_map_without_publishing_and_can_retry() {
+            for (last_write, content_length) in [(b"x".as_slice(), 1u64), (b"y".as_slice(), 2)] {
+                let drive = Hyperdrive::memory().await.unwrap();
+                let original = drive.put("/x", b"x", PutOptions::default()).await.unwrap();
+                assert_eq!(
+                    original.value.blob.as_ref(),
+                    Some(&BlobId {
+                        block_offset: 0,
+                        block_length: 1,
+                        byte_offset: 0,
+                        byte_length: 1,
+                        block_map: None,
+                    })
+                );
+                let original_version = drive.version().await.unwrap();
+                let mut writer = drive
+                    .create_write_stream_with_options(
+                        "/x",
+                        WriteOptions {
+                            dedup: true,
+                            ..WriteOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                for _ in 0..524_288 {
+                    writer.write(b"x").await.unwrap();
+                }
+                writer.write(last_write).await.unwrap();
+                let core = drive.content_core();
+                assert_eq!(core.length().await.unwrap(), content_length);
+
+                let result = writer.finish().await;
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidBlockMap(message)) if message == "block map is too large"
+                ));
+                assert_eq!(drive.version().await.unwrap(), original_version);
+                assert_eq!(drive.entry("/x", false).await.unwrap(), Some(original));
+                assert_eq!(drive.get("/x").await.unwrap().unwrap(), b"x");
+                assert_eq!(core.get(0).await.unwrap().unwrap(), b"x");
+                let info = core.info().await.unwrap();
+                assert_eq!(info.length, content_length);
+                assert_eq!(info.byte_length, content_length as i64);
+                if last_write == b"y" {
+                    // The successful write appended this block before finish.
+                    assert_eq!(core.get(1).await.unwrap().unwrap(), b"y");
+                }
+
+                let retried = drive
+                    .put_with_write_options(
+                        "/x",
+                        b"x",
+                        WriteOptions {
+                            dedup: true,
+                            ..WriteOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    retried.value.blob.as_ref(),
+                    Some(&BlobId {
+                        block_offset: content_length,
+                        block_length: 1,
+                        byte_offset: content_length,
+                        byte_length: 4,
+                        block_map: Some(true),
+                    })
+                );
+                assert_eq!(drive.entry("/x", false).await.unwrap(), Some(retried));
+                assert_eq!(drive.get("/x").await.unwrap().unwrap(), b"x");
+                assert_eq!(
+                    core.get(content_length).await.unwrap().unwrap(),
+                    [0, 1, 0, 1]
+                );
+                let info = core.info().await.unwrap();
+                assert_eq!(info.length, content_length + 1);
+                assert_eq!(info.byte_length, content_length as i64 + 4);
+                drive.close().await.unwrap();
             }
         }
     }

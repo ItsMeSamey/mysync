@@ -216,15 +216,14 @@ fn snapshots_verify_content_rewind_and_reuse_after_mismatch() {
         let mut snapshot = verification
             .verified_snapshot(&fixture.root, "note.txt", &expected, &fixture.snapshots)
             .unwrap();
-        let file = snapshot.file.as_mut().unwrap();
-        assert_eq!(file.stream_position().unwrap(), 0);
+        assert_eq!(snapshot.stream_position().unwrap(), 0);
         // The returned reader owns the copied bytes, even after the source changes.
         fixture
             .root
             .write("note.txt", b"edited after copy")
             .unwrap();
         let mut copied = Vec::new();
-        file.read_to_end(&mut copied).unwrap();
+        snapshot.read_to_end(&mut copied).unwrap();
         assert_eq!(copied, bytes);
         assert_eq!(hex::encode(Sha256::digest(&copied)), expected.content_hash);
         assert_eq!(copied.len() as u64, expected.size);
@@ -254,9 +253,8 @@ fn snapshots_verify_content_rewind_and_reuse_after_mismatch() {
                 .verified_snapshot(&fixture.root, "note.txt", &expected, &fixture.snapshots)
                 .unwrap();
             let mut copied = Vec::new();
-            let file = retry.file.as_mut().unwrap();
-            assert_eq!(file.stream_position().unwrap(), 0);
-            file.read_to_end(&mut copied).unwrap();
+            assert_eq!(retry.stream_position().unwrap(), 0);
+            retry.read_to_end(&mut copied).unwrap();
             assert_eq!(copied, bytes);
             drop(retry);
             assert_eq!(fixture.snapshots.entries().unwrap().count(), 0);
@@ -264,6 +262,88 @@ fn snapshots_verify_content_rewind_and_reuse_after_mismatch() {
             assert_eq!(verification.buffer.capacity(), capacity);
         }
     }
+}
+
+#[test]
+fn upload_snapshot_is_released_on_process_exit_before_reopen() {
+    const CHILD_ROOT: &str = "CENTERALSYNC_TEST_UPLOAD_SNAPSHOT_CHILD_ROOT";
+    const SNAPSHOT_HELD: i32 = 73;
+    const PRIOR_TEMP: &str = ".centeralsync-00000000000000000000000000000000.tmp";
+
+    if let Some(owned) = std::env::var_os(CHILD_ROOT) {
+        let owned = PathBuf::from(owned);
+        let engine = SyncEngine::open(owned.join("config")).unwrap();
+        let _lock = storage::lock(&engine.config_root).unwrap();
+        let root = storage::directory(&owned.join("folder"), false).unwrap();
+        let _snapshot = FileVerification::default()
+            .verified_snapshot(
+                &root,
+                "note.txt",
+                &live_entry(b"first"),
+                &engine.config_root,
+            )
+            .unwrap();
+        root.write("note.txt", b"later").unwrap();
+        // Terminate with the upload handle live. No Rust destructors run.
+        std::process::exit(SNAPSHOT_HELD);
+    }
+
+    let owned = tempfile::tempdir().unwrap();
+    let path = owned.path().canonicalize().unwrap();
+    let config = path.join("config");
+    let root = storage::directory(&path.join("folder"), true).unwrap();
+    root.write("note.txt", b"first").unwrap();
+    drop(root);
+    let engine = SyncEngine::open(config.clone()).unwrap();
+    engine
+        .config_root
+        .write(PRIOR_TEMP, b"keep this file")
+        .unwrap();
+    let saved_config = engine.config_root.read("config.json").unwrap();
+    drop(engine);
+    let config_names = || {
+        std::fs::read_dir(&config)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = config_names();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "file_verification_tests::upload_snapshot_is_released_on_process_exit_before_reopen",
+        ])
+        .env(CHILD_ROOT, &path)
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(SNAPSHOT_HELD), "{child:?}");
+
+    let after_exit = config_names();
+    let reopened = SyncEngine::open(config.clone()).unwrap();
+    let _lock = storage::lock(&reopened.config_root).unwrap();
+    let root = storage::directory(&path.join("folder"), false).unwrap();
+    let mut snapshot = FileVerification::default()
+        .verified_snapshot(
+            &root,
+            "note.txt",
+            &live_entry(b"later"),
+            &reopened.config_root,
+        )
+        .unwrap();
+    let mut copied = Vec::new();
+    snapshot.read_to_end(&mut copied).unwrap();
+    assert_eq!(copied, b"later");
+    drop(snapshot);
+    assert_eq!(
+        reopened.config_root.read("config.json").unwrap(),
+        saved_config
+    );
+    assert_eq!(
+        reopened.config_root.read(PRIOR_TEMP).unwrap(),
+        b"keep this file"
+    );
+    assert_eq!(after_exit, before);
+    assert_eq!(config_names(), before);
 }
 
 #[test]

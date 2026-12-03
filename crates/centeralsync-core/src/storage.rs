@@ -294,6 +294,96 @@ fn check_target(dir: &Dir, name: &str) -> Result<()> {
     }
 }
 
+/// Upload snapshots are private scratch. Arrange for OS cleanup before copying any bytes.
+pub(crate) fn upload_snapshot_file(dir: &Dir) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        use rustix::io::Errno;
+
+        match openat(
+            dir,
+            ".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => return Ok(File::from(fd)),
+            // Older kernels and some filesystems do not support O_TMPFILE.
+            Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::NOENT) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+    named_upload_snapshot_file(dir)
+}
+
+fn named_upload_snapshot_file(dir: &Dir) -> Result<File> {
+    let name = format!(
+        ".centeralsync-{}.tmp",
+        hex::encode(rand::random::<[u8; 16]>())
+    );
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options
+            .share_mode(0)
+            .custom_flags(winx::file::Flags::FILE_FLAG_DELETE_ON_CLOSE.bits());
+    }
+    let file = dir.open_with(&name, &options)?;
+    #[cfg(not(windows))]
+    {
+        // Engine operations share the operation lock in this private config directory.
+        // Check the directory entry against the open handle immediately before unlink.
+        let opened = file.metadata()?;
+        let named = dir.symlink_metadata(&name)?;
+        if !opened.is_file()
+            || !named.is_file()
+            || (opened.dev(), opened.ino()) != (named.dev(), named.ino())
+            || named.nlink() != 1
+        {
+            return Err(Error::Centeral(
+                "upload snapshot identity or link count changed before unlink".into(),
+            ));
+        }
+        dir.remove_file(&name)?;
+        if file.metadata()?.nlink() != 0 {
+            return Err(Error::Centeral("upload snapshot is still linked".into()));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+#[test]
+fn named_upload_snapshot_keeps_bytes_on_the_handle_only() {
+    use std::io::Seek;
+
+    let owned = tempfile::tempdir().unwrap();
+    let dir = directory(&owned.path().canonicalize().unwrap(), false).unwrap();
+    dir.write("previous", b"keep").unwrap();
+    let mut snapshot = named_upload_snapshot_file(&dir).unwrap();
+    #[cfg(unix)]
+    assert_eq!(snapshot.metadata().unwrap().nlink(), 0);
+    snapshot.write_all(b"transfer").unwrap();
+    snapshot.rewind().unwrap();
+    let mut bytes = Vec::new();
+    snapshot.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"transfer");
+    drop(snapshot);
+    assert_eq!(dir.entries().unwrap().count(), 1);
+    assert_eq!(dir.read("previous").unwrap(), b"keep");
+}
+
 pub(crate) struct Temporary {
     pub(crate) file: Option<File>,
     dir: Dir,

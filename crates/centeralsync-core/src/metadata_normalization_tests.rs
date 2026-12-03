@@ -142,12 +142,7 @@ fn size_mismatch_preserves_scanned_content_and_retry_intent_across_modes() {
                         )
                         .unwrap();
                     let mut bytes = Vec::new();
-                    snapshot
-                        .file
-                        .as_mut()
-                        .unwrap()
-                        .read_to_end(&mut bytes)
-                        .unwrap();
+                    snapshot.read_to_end(&mut bytes).unwrap();
                     assert_eq!(bytes, b"abc");
                 } else {
                     assert!(matches!(

@@ -1537,7 +1537,7 @@ impl SyncEngine {
                         &client,
                         &files_id,
                         &path,
-                        snapshot.file.as_mut().expect("snapshot is open"),
+                        &mut snapshot,
                         expected,
                         &mut run_observation,
                     )
@@ -3079,20 +3079,19 @@ impl FileVerification {
         path: &str,
         expected: &ManifestEntry,
         temporary_dir: &Dir,
-    ) -> Result<storage::Temporary> {
+    ) -> Result<cap_std::fs::File> {
         let mut source = storage::read(root, path)?;
-        let mut temporary = storage::Temporary::new(temporary_dir)?;
-        let file = temporary.file.as_mut().expect("snapshot is open");
-        std::io::copy(&mut source, file)?;
+        let mut file = storage::upload_snapshot_file(temporary_dir)?;
+        std::io::copy(&mut source, &mut file)?;
         file.seek(SeekFrom::Start(0))?;
-        let (hash, size) = self.digest_reader(file)?;
+        let (hash, size) = self.digest_reader(&mut file)?;
         if hash != expected.content_hash || size != expected.size {
             return Err(Error::Centeral(format!(
                 "local file changed during synchronization: {path}; retry to reconcile"
             )));
         }
         file.seek(SeekFrom::Start(0))?;
-        Ok(temporary)
+        Ok(file)
     }
 
     fn preserve_current_with(

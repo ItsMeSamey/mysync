@@ -930,33 +930,13 @@ async fn file_operation(
             let Some(blob) = entry.value.blob else {
                 return Ok(FileResult::Value(None));
             };
-            // Mapped blobs store the map's size, so a logical range probe is
-            // required to distinguish exact EOF from a start past EOF.
-            let past_end = if blob.is_block_map() {
-                offset > 0
-                    && drive
-                        .get_range(&name, offset - 1, Some(offset - 1))
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .is_some_and(|bytes| bytes.is_empty())
-            } else {
-                offset > blob.byte_length
-            };
-            if past_end {
-                return Err("file range starts past the end of the file".into());
-            }
-            if length == 0 {
-                return Ok(FileResult::Value(Some(Vec::new())));
-            }
-            let end = offset
-                .checked_add(u64::from(length))
-                .ok_or_else(|| "file read range overflowed".to_string())?
-                - 1;
-            drive
-                .get_range(&name, offset, Some(end))
+            let bytes = drive
+                .get_blobs()
+                .read_at(&blob, offset, length)
                 .await
-                .map(FileResult::Value)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "file range starts past the end of the file".to_string())?;
+            Ok(FileResult::Value(Some(bytes)))
         }
         FileOperation::Delete(name) => drive
             .with_metadata_read_options(hyperdrive_rs::ReadOptions {
@@ -2057,6 +2037,65 @@ mod tests {
         assert!(!pool.entries.contains_key(&PathBuf::from("oldest")));
         assert!(pool.entries.contains_key(&PathBuf::from("middle")));
         assert!(pool.entries.contains_key(&PathBuf::from("recent")));
+    }
+
+    #[tokio::test]
+    async fn mapped_file_ranges_do_not_wait_for_missing_predecessor_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let resource = temp.path().join("resource");
+        let drive = Hyperdrive::create(resource.join("drive")).await.unwrap();
+        let first = drive.content_core().length().await.unwrap();
+        let mut writer = drive
+            .create_write_stream_with_options(
+                "mapped",
+                hyperdrive_rs::WriteOptions {
+                    block_map: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        writer.write(b"A").await.unwrap();
+        writer.write(b"B").await.unwrap();
+        writer.write(b"C").await.unwrap();
+        let blob = writer.finish().await.unwrap().value.blob.unwrap();
+        assert!(blob.is_block_map());
+
+        // Keep the map and B. A precedes the interior read; C precedes exact EOF.
+        let content = drive.content_core();
+        content.clear(first, first + 1).await.unwrap();
+        content.clear(first + 2, first + 3).await.unwrap();
+        assert!(!content.has(first).await.unwrap());
+        assert!(content.has(first + 1).await.unwrap());
+        assert!(!content.has(first + 2).await.unwrap());
+        assert!(content.has(blob.block_offset).await.unwrap());
+        drive.close().await.unwrap();
+        drop(drive);
+
+        let worker = BackendWorker::start().unwrap();
+        let read = |offset, length| {
+            worker.file(
+                resource.clone(),
+                FileOperation::GetRange("mapped".into(), offset, length),
+            )
+        };
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let interior = read(1, 1).await.unwrap();
+            assert!(matches!(interior, FileResult::Value(Some(bytes)) if bytes == b"B"));
+            for (offset, length) in [(1, 0), (3, 0), (3, 1)] {
+                let result = read(offset, length).await.unwrap();
+                assert!(matches!(result, FileResult::Value(Some(bytes)) if bytes.is_empty()));
+            }
+            for length in [0, 1] {
+                assert_eq!(
+                    read(4, length).await.err().as_deref(),
+                    Some("file range starts past the end of the file")
+                );
+            }
+        })
+        .await;
+        worker.shutdown().await.unwrap();
+        completed.expect("mapped range and EOF checks must finish using the local map and B");
     }
 
     #[tokio::test]

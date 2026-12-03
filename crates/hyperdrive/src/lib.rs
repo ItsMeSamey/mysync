@@ -143,6 +143,19 @@ impl Hyperblobs {
             .await
     }
 
+    /// Read up to `length` bytes from this blob. Exact EOF returns an empty
+    /// buffer; an offset beyond EOF returns `None`.
+    pub async fn read_at(&self, id: &BlobId, offset: u64, length: u32) -> Result<Option<Vec<u8>>> {
+        self.drive
+            .read_blob_range(
+                id,
+                offset,
+                BlobRangeEnd::Length(length),
+                core_read_options(ReadOptions::default()),
+            )
+            .await
+    }
+
     pub async fn has(&self, id: &BlobId) -> Result<bool> {
         has_blob(&self.drive.content, id).await
     }
@@ -157,6 +170,12 @@ enum DownloadPlan {
     Metadata(DownloadOptions),
     Content(DownloadOptions),
     Blob(BlobId),
+}
+
+#[derive(Clone, Copy)]
+enum BlobRangeEnd {
+    Inclusive(Option<u64>),
+    Length(u32),
 }
 
 /// Cancellable Hyperdrive download spanning metadata and Hyperblobs ranges.
@@ -2195,12 +2214,45 @@ impl Hyperdrive {
         end_inclusive: Option<u64>,
         read_options: CoreReadOptions,
     ) -> Result<Vec<u8>> {
+        Ok(self
+            .read_blob_range(
+                id,
+                start,
+                BlobRangeEnd::Inclusive(end_inclusive),
+                read_options,
+            )
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn read_blob_range(
+        &self,
+        id: &BlobId,
+        start: u64,
+        end: BlobRangeEnd,
+        read_options: CoreReadOptions,
+    ) -> Result<Option<Vec<u8>>> {
+        let requested_end = match end {
+            BlobRangeEnd::Inclusive(value) => value.map(|last| last.saturating_add(1)),
+            BlobRangeEnd::Length(length) => Some(
+                start
+                    .checked_add(u64::from(length))
+                    .ok_or_else(|| Error::ResourceLimit("file read range overflowed".into()))?,
+            ),
+        };
+        let position_only = matches!(end, BlobRangeEnd::Length(0));
+        let bounded = matches!(end, BlobRangeEnd::Length(_));
+        if bounded && !id.is_block_map() && start > id.byte_length {
+            return Ok(None);
+        }
+        if position_only && (start == 0 || !id.is_block_map()) {
+            return Ok(Some(Vec::new()));
+        }
         validate_blob_id(id)?;
         if id.is_block_map() {
             if id.block_length > MAX_MAP_BLOCKS {
                 return Err(Error::InvalidBlockMap("block map is too large".into()));
             }
-            let requested_end = end_inclusive.map(|end| end.saturating_add(1));
             let eager_capacity = requested_end
                 .map(|end| end.saturating_sub(start))
                 .and_then(|length| usize::try_from(length).ok())
@@ -2214,6 +2266,11 @@ impl Hyperdrive {
                 .checked_add(id.block_length)
                 .ok_or_else(|| Error::InvalidBlockMap("block-map range overflows u64".into()))?;
             'map_blocks: for map_index in id.block_offset..map_end {
+                // A length-bounded read is satisfied at the end of a map as
+                // well as inside it. A following map can be unavailable locally.
+                if bounded && requested_end.is_some_and(|limit| logical_offset >= limit) {
+                    break;
+                }
                 let buffer = self
                     .content
                     .get_with_options(map_index, read_options.clone())
@@ -2238,7 +2295,10 @@ impl Hyperdrive {
                     let block_end = logical_offset.checked_add(byte_length).ok_or_else(|| {
                         Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
                     })?;
-                    if block_end <= start {
+                    if position_only && block_end >= start {
+                        return Ok(Some(output));
+                    }
+                    if block_end <= start || (bounded && byte_length == 0) {
                         logical_offset = block_end;
                         continue;
                     }
@@ -2267,16 +2327,16 @@ impl Hyperdrive {
                     logical_offset = block_end;
                 }
             }
-            return Ok(output);
+            return Ok((start <= logical_offset).then_some(output));
         }
 
         let logical_length = id.byte_length;
-        let end = end_inclusive
-            .map(|end| end.saturating_add(1).min(logical_length))
-            .unwrap_or(logical_length);
-        let start = start.min(logical_length);
+        if start > logical_length {
+            return Ok(None);
+        }
+        let end = requested_end.unwrap_or(logical_length).min(logical_length);
         if start >= end {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let capacity = usize::try_from(end - start)
             .map_err(|_| Error::ResourceLimit("requested range exceeds usize".into()))?;
@@ -2326,7 +2386,7 @@ impl Hyperdrive {
                 "blob block range is shorter than declared byteLength".into(),
             ));
         }
-        Ok(output)
+        Ok(Some(output))
     }
 
     async fn get_blob_limited(
@@ -5758,8 +5818,23 @@ mod tests {
             writer.write(b"abcde").await.unwrap();
             writer.write(b"FGHIJ").await.unwrap();
             let entry = writer.finish().await.unwrap();
-            assert_eq!(entry.value.blob.as_ref().unwrap().is_block_map(), block_map);
+            let blob = entry.value.blob.as_ref().unwrap();
+            assert_eq!(blob.is_block_map(), block_map);
             assert_eq!(drive.get(name).await.unwrap(), Some(b"abcdeFGHIJ".to_vec()));
+            let bytes = b"abcdeFGHIJ";
+            for start in 0..=bytes.len() + 1 {
+                for length in [0, 1, 4, 20] {
+                    let expected = bytes
+                        .get(start..)
+                        .map(|tail| &tail[..tail.len().min(length)]);
+                    let actual = drive
+                        .get_blobs()
+                        .read_at(blob, start as u64, length as u32)
+                        .await
+                        .unwrap();
+                    assert_eq!(actual.as_deref(), expected, "{name} {start}+{length}");
+                }
+            }
         }
 
         let ranges: &[(u64, Option<u64>, &[u8])] = &[
@@ -5848,6 +5923,15 @@ mod tests {
             block_map: Some(true),
         };
         let mut no_maps = map_id(1, 1);
+        // A bounded read is complete inside the first map. The next map's
+        // bad header matters only when the requested range reaches it.
+        for (start, length, bytes) in [(0, 5, &b"abcde"[..]), (1, 1, &b"b"[..]), (5, 0, &b""[..])] {
+            let actual = drive
+                .read_blob_range(&map_id(1, 2), start, BlobRangeEnd::Length(length), nowait())
+                .await
+                .unwrap();
+            assert_eq!(actual.as_deref(), Some(bytes));
+        }
         no_maps.block_length = 0;
         let mut too_many_maps = map_id(1, 1);
         too_many_maps.block_offset = u64::MAX;
@@ -5913,6 +5997,33 @@ mod tests {
                 Err(Error::BlockNotAvailable)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_reads_need_only_maps_and_blocks_contributing_bytes() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let first_map = encode_block_map(&[(0, 1), (1, 0), (2, 1)]).unwrap();
+        let next_map = encode_block_map(&[(0, 1)]).unwrap();
+        for block in [&b"A"[..], b"unused", b"B", &first_map[0], &next_map[0]] {
+            drive.content.append(block).await.unwrap();
+        }
+        let blob = BlobId {
+            block_offset: 3,
+            block_length: 2,
+            byte_offset: 8,
+            byte_length: (first_map[0].len() + next_map[0].len()) as u64,
+            block_map: Some(true),
+        };
+        drive.content.clear(1, 2).await.unwrap();
+        drive.content.clear(4, 5).await.unwrap();
+        let read = |offset, length| {
+            drive.read_blob_range(&blob, offset, BlobRangeEnd::Length(length), nowait())
+        };
+        assert_eq!(read(0, 2).await.unwrap().as_deref(), Some(&b"AB"[..]));
+        assert_eq!(read(2, 0).await.unwrap().as_deref(), Some(&b""[..]));
+        assert!(matches!(read(0, 3).await, Err(Error::BlockNotAvailable)));
+        drive.content.clear(2, 3).await.unwrap();
+        assert!(matches!(read(0, 2).await, Err(Error::BlockNotAvailable)));
     }
 
     #[tokio::test]

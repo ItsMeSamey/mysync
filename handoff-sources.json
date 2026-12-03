@@ -15,8 +15,8 @@
     {
       "directory": "centeralsync",
       "branch": "android-kotlin-ui-20261127-sync",
-      "commit": "dbfc8fc0c54fb461e2156c6cee1e208875f0a31f",
-      "tree": "6f5b04b912fdce309119cce18a24906912ef63aa",
+      "commit": "1cbec657d2fc1aea17250480e1d312a4b13b3dad",
+      "tree": "32a3273fa72be8cb13ba86695723f6b8395e614a",
       "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
     }
   ]

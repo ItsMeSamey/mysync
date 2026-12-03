@@ -182,6 +182,93 @@ class FolderGrantLifecycleTest {
         assertGroupGrantsUnchanged()
     }
 
+    @Test @Config(sdk = [28, 35])
+    fun malformedSavedGroupElementsRejectSiblingMutationAndSurviveReopen() {
+        for (kind in listOf("json-null", "number", "boolean", "object", "array")) {
+            for (badRowFirst in listOf(false, true)) {
+                prepare()
+                val (selected, sibling) = savedGroupRows()
+                val validRows = prefs.getString("sets", null)!!
+                val badValue: Any = when (kind) {
+                    "json-null" -> JSONObject.NULL
+                    "number" -> 7
+                    "boolean" -> true
+                    "object" -> JSONObject().put("group", "retained-group")
+                    "array" -> JSONArray().put("retained-group")
+                    else -> error("Unknown owned group-element fixture")
+                }
+                val groups = JSONArray().put("retained-group").put(badValue)
+                // Android getString coerces JSON null to this same literal string;
+                // converting to a set must not erase the distinct malformed element.
+                if (kind == "json-null") groups.put("null")
+                val rows = JSONArray(validRows)
+                rows.getJSONObject(1).put("group_ids", groups)
+                val malformed = if (badRowFirst)
+                    JSONArray().put(rows.getJSONObject(1)).put(rows.getJSONObject(0)) else rows
+                assertTrue(prefs.edit().putString("sets", malformed.toString()).commit())
+                val before = savedGroupEvidence()
+
+                // Capture selected while the configuration is healthy, then exercise
+                // a real sibling mutation without obtaining any coerced replacement row.
+                val failure = assertThrows(JSONException::class.java) {
+                    runBlocking { repository.setEnabled(selected, false) }
+                }
+                assertEquals("Invalid saved group_ids[1]: expected a string", failure.message)
+                assertEquals(before, savedGroupEvidence())
+                assertGroupGrantsUnchanged()
+
+                val reopened = SyncRepository(context, grants)
+                val readFailure = assertThrows(JSONException::class.java) { reopened.sets() }
+                assertEquals(failure.message, readFailure.message)
+                val retryFailure = assertThrows(JSONException::class.java) {
+                    runBlocking { reopened.setEnabled(selected, false) }
+                }
+                assertEquals(failure.message, retryFailure.message)
+                assertEquals(before, savedGroupEvidence())
+                assertGroupGrantsUnchanged()
+
+                // Repair only this owned fixture's raw row, then retry normally.
+                assertTrue(prefs.edit().putString("sets", validRows).commit())
+                val recovered = SyncRepository(context, grants)
+                val changed = runBlocking { recovered.setEnabled(selected, false) }
+                assertEquals(selected.copy(enabled = false), changed)
+                assertEquals(listOf(changed, sibling), SyncRepository(context, grants).sets())
+                assertEquals(before.filterKeys { it != "sets" }, savedGroupEvidence().filterKeys { it != "sets" })
+                assertGroupGrantsUnchanged()
+            }
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun savedGroupStringElementsKeepLiteralValuesDeduplicationAndOrder() {
+        val (selected, sibling) = savedGroupRows()
+        val literals = listOf("retained-group", "null", "true", "7", "1.25", "{}", "[]", "",
+            " retained-group ", "retained-group", "null")
+        val expected = listOf("retained-group", "null", "true", "7", "1.25", "{}", "[]", "",
+            " retained-group ")
+        val rows = JSONArray(prefs.getString("sets", null)!!)
+        rows.getJSONObject(1).put("group_ids", JSONArray(literals))
+        assertTrue(prefs.edit().putString("sets", rows.toString()).commit())
+        val before = savedGroupEvidence().filterKeys { it != "sets" }
+        val expectedSibling = sibling.copy(groupIds = expected.toSet())
+        val reopened = SyncRepository(context, grants)
+        assertEquals(listOf(selected, expectedSibling), reopened.sets())
+        assertEquals(expected, reopened.sets().last().groupIds.toList())
+
+        val changed = runBlocking { reopened.setEnabled(selected, false) }
+        assertEquals(selected.copy(enabled = false), changed)
+        val saved = JSONArray(prefs.getString("sets", null)!!).getJSONObject(1).getJSONArray("group_ids")
+        // get(), not getString(), proves saved elements remain actual strings.
+        assertEquals(expected, (0 until saved.length()).map { saved.get(it) })
+        val retry = SyncRepository(context, grants)
+        assertEquals(listOf(changed, expectedSibling), retry.sets())
+        assertEquals(expected, retry.sets().last().groupIds.toList())
+        assertEquals(selected, runBlocking { retry.setEnabled(changed, true) })
+        assertEquals(listOf(selected, expectedSibling), SyncRepository(context, grants).sets())
+        assertEquals(before, savedGroupEvidence().filterKeys { it != "sets" })
+        assertGroupGrantsUnchanged()
+    }
+
     @Test fun newSpaceNamesAcceptUtf8BoundaryAndTrimBeforeSaving() {
         for (name in listOf("a".repeat(240), "\u00e9".repeat(120), "\uD83D\uDE00".repeat(60), " \t" + "a".repeat(240) + "\t ")) {
             prepare()

@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONStringer
 import java.security.MessageDigest
@@ -2848,7 +2849,13 @@ class SyncRepository internal constructor(
             item.getString("id"),
             item.getString("name"),
             item.getString("tree_uri"),
-            if (item.has("group_ids")) item.getJSONArray("group_ids").strings().toSet() else emptySet(),
+            if (item.has("group_ids")) item.getJSONArray("group_ids").let { groups ->
+                (0 until groups.length()).map { index ->
+                    val group = groups.get(index)
+                    if (group !is String) throw JSONException("Invalid saved group_ids[$index]: expected a string")
+                    group
+                }.toSet()
+            } else emptySet(),
             item.optLong("last_sync_ms"),
             if (item.has("account_id")) checkedAccountId(item.getString("account_id")) else null,
             item.optInt("last_conflict_count"),

@@ -224,7 +224,8 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
                 draft.selectedMode = set.mode
                 screen.invalidate()
             }
-            action("remove", "Remove from this device", !busy, theme.appearance.buttons.destructiveText) {
+            action("remove", "Remove from this device", !busy, theme.appearance.buttons.destructiveText,
+                revisionKey = set.copy(lastSyncMs = 0, lastConflictCount = 0, lastConflictMs = 0)) {
                 owner.submit(SyncForegroundAction.Remove(set))
             }
             label("remove-hint", "Your files stay in this folder.")

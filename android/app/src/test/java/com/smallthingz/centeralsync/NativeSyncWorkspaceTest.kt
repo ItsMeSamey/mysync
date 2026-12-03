@@ -42,7 +42,7 @@ import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeMaterialButtonView
 import java.util.concurrent.TimeUnit
 
-internal fun tapFinger(root: View, target: View, yInTarget: Int) {
+internal fun tapFinger(root: View, target: View, yInTarget: Int, whileHeld: (() -> Unit)? = null) {
     val origin = IntArray(2).also(root::getLocationOnScreen)
     val position = IntArray(2).also(target::getLocationOnScreen)
     val finger = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
@@ -57,8 +57,12 @@ internal fun tapFinger(root: View, target: View, yInTarget: Int) {
         val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1, arrayOf(finger),
             arrayOf(point), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
         try {
-            assertTrue(root.dispatchTouchEvent(event))
+            val handled = root.dispatchTouchEvent(event)
+            // A rebind may retire the controller's stream before UP; DOWN must always be admitted.
+            if (action == MotionEvent.ACTION_DOWN || whileHeld == null) assertTrue(handled)
         } finally { event.recycle() }
+        // Keep the original DOWN coordinates and time when the row rebinds before UP.
+        if (action == MotionEvent.ACTION_DOWN) whileHeld?.invoke()
     }
 }
 
@@ -181,6 +185,189 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     private fun enter() {
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
             assertTrue(host.get().dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+    }
+
+    private fun openExpandedRemove(displayed: SyncSet): NativeMaterialButtonView {
+        open(initial.copy(sets = listOf(displayed)), 1f)
+        click(root, "Details & sharing")
+        await("Expanded Remove did not appear") { button(root, "Remove from this device") != null }
+        return requireNotNull(button(root, "Remove from this device")).also {
+            target(it)
+            awaitRemoveBinding(it, displayed)
+        }
+    }
+
+    private fun awaitRemoveBinding(remove: NativeMaterialButtonView, displayed: SyncSet) {
+        await("The displayed Remove configuration did not bind: $displayed") {
+            screen.snapshot.sets == listOf(displayed) && !screen.refreshing &&
+                text(root, displayed.name) != null &&
+                text(root, if (displayed.enabled) "Automatic sync enabled" else "Paused on this device") != null &&
+                button(root, "Sync mode: ${displayed.mode.label}") != null &&
+                button(root, "Hide details & sharing") != null
+        }
+        val viewport = generateSequence(remove.parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        awaitWorkspaceDraw(viewport)
+        assertSame("Remove must retain its real native button", remove, button(root, "Remove from this device"))
+        assertTrue(remove.isAttachedToWindow && remove.isEnabled && remove.hasWindowFocus())
+    }
+
+    private fun removeBounds(remove: NativeMaterialButtonView) = Rect().also {
+        assertTrue(remove.getGlobalVisibleRect(it))
+        assertEquals(remove.width, it.width())
+        assertEquals(remove.height, it.height())
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h1600dp-notnight-mdpi")
+    fun removeGestureIsCancelledWhenDisplayedConfigurationChanges() {
+        var displayed = set.copy(name = "Archive")
+        val remove = openExpandedRemove(displayed)
+        val actionsBefore = backend.actions.toList()
+        val changes = listOf<Pair<String, (SyncSet) -> SyncSet>>(
+            "pause" to { it.copy(enabled = false) },
+            "resume" to { it.copy(enabled = true) },
+            "name" to { it.copy(name = "Renamed archive") },
+            "groups" to { it.copy(groupIds = setOf("a".repeat(32))) },
+            "mode" to { it.copy(mode = SyncMode.SendReceive) },
+            "initialization pending" to { it.copy(resourceCreationPending = true) },
+            "initialization completed" to { it.copy(resourceCreationPending = false) },
+        )
+        for ((change, update) in changes) {
+            val next = update(displayed)
+            assertNotEquals(displayed, next)
+            assertEquals(displayed.id, next.id)
+            assertEquals(displayed.accountId, next.accountId)
+            assertEquals(displayed.treeUri, next.treeUri)
+            assertTrue(remove.isEnabled)
+            val bounds = removeBounds(remove)
+            tapFinger(root, remove, remove.height / 2) {
+                backend.publish(initial.copy(sets = listOf(next)))
+                awaitRemoveBinding(remove, next)
+                assertEquals("$change must not make UP miss the retained button", bounds, removeBounds(remove))
+                assertEquals("DOWN/rebind must not remove a folder", actionsBefore, backend.actions)
+            }
+            awaitRemoveBinding(remove, next)
+            assertEquals("A held Remove must be cancelled after $change", actionsBefore, backend.actions)
+            displayed = next
+        }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h1600dp-notnight-mdpi")
+    fun removeGestureSurvivesReportingProgress() {
+        val original = set.copy(name = "Archive")
+        val remove = openExpandedRemove(original)
+        val expected = backend.actions.toMutableList()
+        val synced = original.copy(lastSyncMs = original.lastSyncMs + TimeUnit.DAYS.toMillis(1))
+        val conflicted = synced.copy(lastConflictCount = synced.lastConflictCount + 1)
+        val reported = conflicted.copy(lastConflictMs = conflicted.lastConflictMs + TimeUnit.DAYS.toMillis(1))
+        for (displayed in listOf(synced, conflicted, reported)) {
+            assertTrue(remove.requestFocusFromTouch())
+            assertTrue(remove.hasFocus())
+            val bounds = removeBounds(remove)
+            tapFinger(root, remove, remove.height / 2) {
+                assertTrue("DOWN must retain Remove focus", remove.hasFocus())
+                backend.publish(initial.copy(sets = listOf(displayed)))
+                awaitRemoveBinding(remove, displayed)
+                assertEquals("Reporting must not move the held target", bounds, removeBounds(remove))
+                assertTrue("Reporting must retain Remove focus", remove.hasFocus())
+                assertEquals(expected, backend.actions)
+            }
+            expected += SyncForegroundAction.Remove(displayed)
+            await("Reporting-only rebind lost the held Remove activation") {
+                backend.actions == expected && !screen.refreshing
+            }
+            awaitRemoveBinding(remove, displayed)
+            assertTrue("The completed reporting gesture must retain focus", remove.hasFocus())
+            assertEquals(expected, backend.actions)
+        }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h1600dp-notnight-mdpi")
+    fun reboundRemoveSupportsCurrentPointerKeyboardAndAccessibility() {
+        var displayed = set.copy(name = "Archive")
+        val remove = openExpandedRemove(displayed)
+        val expected = backend.actions.toMutableList()
+        val activations = listOf<Pair<String, () -> Unit>>(
+            "pointer" to { tapFinger(root, remove, remove.height / 2) },
+            "keyboard" to { assertTrue(remove.requestFocusFromTouch()); enter() },
+            "accessibility" to {
+                assertTrue(remove.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            },
+        )
+        for ((index, activation) in activations.withIndex()) {
+            val (kind, activate) = activation
+            val next = displayed.copy(name = "Archive revision ${index + 1}", enabled = !displayed.enabled)
+            val bounds = removeBounds(remove)
+            assertTrue(remove.isEnabled)
+            tapFinger(root, remove, remove.height / 2) {
+                backend.publish(initial.copy(sets = listOf(next)))
+                awaitRemoveBinding(remove, next)
+                assertEquals("Rebinding must keep the held pointer over Remove", bounds, removeBounds(remove))
+            }
+            awaitRemoveBinding(remove, next)
+            assertEquals("The cancelled gesture must not reach the backend", expected, backend.actions)
+
+            // Refresh the callback again: every input path must submit the actual displayed row,
+            // including reporting fields, rather than either the old row or the revision token.
+            displayed = next.copy(lastSyncMs = next.lastSyncMs + 1, lastConflictCount = next.lastConflictCount + 1,
+                lastConflictMs = next.lastConflictMs + 1)
+            backend.publish(initial.copy(sets = listOf(displayed)))
+            awaitRemoveBinding(remove, displayed)
+            activate()
+            expected += SyncForegroundAction.Remove(displayed)
+            await("Fresh $kind Remove did not submit the latest displayed row exactly once") {
+                backend.actions == expected && !screen.refreshing
+            }
+            awaitRemoveBinding(remove, displayed)
+            assertEquals(expected, backend.actions)
+        }
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w900dp-h1600dp-notnight-mdpi")
+    fun unkeyedTaggedActionRetainsItsHeldGesture() {
+        val archive = set.copy(name = "Archive")
+        val other = set.copy(id = "2".repeat(32), name = "Other archive",
+            treeUri = "content://test.documents/tree/other")
+        val known = initial.copy(sets = listOf(archive, other), reviewIds = setOf(archive.id))
+        open(known.copy(reviewIds = null), 1f)
+        assertNull(root.findViewWithTag<View>("review-toggle"))
+        // Add the tagged action to an already attached screen so its first attachment
+        // observes the caller's tag, before any later action rebind can replace its owner.
+        backend.publish(known)
+        await("The tagged review action did not appear") {
+            button(root, "Show folders needing review") != null
+        }
+        val review = requireNotNull(button(root, "Show folders needing review"))
+        target(review)
+        val viewport = generateSequence(label(archive.name).parent) { it.parent }.filterIsInstance<SyncScroll>().first()
+        awaitWorkspaceDraw(viewport)
+        assertSame(review, root.findViewWithTag<View>("review-toggle"))
+        assertEquals("review-toggle", review.tag)
+        val bounds = removeBounds(review)
+        val actionsBefore = backend.actions.toList()
+        val renamed = other.copy(name = "Updated other archive")
+        val updated = known.copy(sets = listOf(archive, renamed))
+        tapFinger(root, review, review.height / 2) {
+            backend.publish(updated)
+            await("The tagged review action did not rebind while held") {
+                screen.snapshot.sets == updated.sets && text(root, renamed.name) != null && !screen.refreshing
+            }
+            awaitWorkspaceDraw(viewport)
+            assertSame(review, button(root, "Show folders needing review"))
+            assertSame(review, root.findViewWithTag<View>("review-toggle"))
+            assertEquals("review-toggle", review.tag)
+            assertTrue(review.isEnabled && review.hasWindowFocus())
+            assertEquals("Rebinding must not move the held review action", bounds, removeBounds(review))
+            assertFalse(screen.reviewOnly)
+            assertEquals(actionsBefore, backend.actions)
+        }
+        await("The unkeyed tagged action lost its held activation") {
+            screen.reviewOnly && button(root, "Show all folders") === review && text(root, renamed.name) == null
+        }
+        awaitWorkspaceDraw(viewport)
+        assertNotNull(text(root, archive.name))
+        assertSame(review, root.findViewWithTag<View>("review-toggle"))
+        assertEquals("review-toggle", review.tag)
+        assertEquals(actionsBefore, backend.actions)
     }
 
     @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-notnight-mdpi")
@@ -423,6 +610,7 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     private fun awaitWorkspaceDraw(viewport: SyncScroll) {
         var drew = false
         viewport.doOnPreDraw { drew = true }
+        viewport.requestLayout()
         viewport.invalidate()
         await("The bound folder list must reach pre-draw") { drew }
     }

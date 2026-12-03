@@ -17,6 +17,7 @@ import android.widget.ScrollView
 import androidx.core.view.ViewCompat
 import com.smallthingz.centeralsync.ui.theme.SyncTheme
 import smallthingz.ui.components.NativeButtonRecipe
+import smallthingz.ui.components.NativeButtonInputPolicy
 import smallthingz.ui.components.NativeDialogActionLayout
 import smallthingz.ui.components.forDialogAction
 import smallthingz.ui.components.NativeButtonTouchTarget
@@ -34,6 +35,7 @@ internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value)
  * selection, input connections and the scroll anchor during snapshots and progress updates. */
 internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(theme.context), AutoCloseable {
     private val rows = mutableMapOf<String, View>()
+    private val actionRevisions = mutableMapOf<String, Any?>()
     private val order = linkedSetOf<String>()
     private data class InlineResult(val stamp: NativeText, val detail: NativeText, val fullStamp: String)
     private var inlineResult: InlineResult? = null
@@ -51,6 +53,7 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
         val obsolete = rows.keys - order
         obsolete.forEach { key ->
             val row = rows.remove(key)!!
+            actionRevisions.remove(key)
             removeView(row)
             release(row)
         }
@@ -135,9 +138,15 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
 
     fun action(key: String, label: String, enabled: Boolean = true,
                recipe: NativeButtonRecipe = theme.appearance.buttons.text,
-               description: String = label, expanded: Boolean? = null, click: () -> Unit): View {
-        val target = retain("action:$key") {
-            theme.buttonTarget(recipe)
+               description: String = label, expanded: Boolean? = null,
+               revisionKey: Any? = null, click: () -> Unit): View {
+        val rowKey = "action:$key"
+        // Publish the input revision before bind(), independently of callers' View.tag values.
+        actionRevisions[rowKey] = revisionKey
+        val target = retain(rowKey) {
+            lateinit var button: NativeMaterialButtonView
+            val policy = NativeButtonInputPolicy(revisionKey = { actionRevisions[rowKey] ?: button })
+            theme.buttonTarget(recipe, policy).also { button = it.button }
         }
         target.button.apply {
             if (!TextUtils.equals(contentDescription, description)) contentDescription = description
@@ -176,6 +185,7 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
         removeAllViews()
         rows.values.forEach(::release)
         rows.clear()
+        actionRevisions.clear()
         order.clear()
     }
 }
@@ -235,9 +245,11 @@ internal class SyncScroll(theme: SyncTheme, content: View, private val limitToTh
 }
 
 // The wrapper expands finger input. Accessibility reports the button's own visible bounds.
-private fun SyncTheme.buttonTarget(recipe: NativeButtonRecipe): NativeButtonTouchTarget {
+private fun SyncTheme.buttonTarget(recipe: NativeButtonRecipe,
+                                   inputPolicy: NativeButtonInputPolicy = NativeButtonInputPolicy()): NativeButtonTouchTarget {
     val surface = recipe.surface.copy(minimumHeightDp = maxOf(recipe.surface.minimumHeightDp, recipe.minimumTouchTargetDp))
-    return NativeButtonTouchTarget(NativeMaterialButtonView(context, recipe.copy(surface = surface), density, fonts) {})
+    return NativeButtonTouchTarget(NativeMaterialButtonView(context, recipe.copy(surface = surface), density, fonts,
+        inputPolicy = inputPolicy) {})
 }
 
 internal data class SyncAction(val label: String, val enabled: Boolean = true,

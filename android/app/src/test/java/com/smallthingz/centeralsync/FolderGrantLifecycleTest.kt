@@ -9,6 +9,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Before
@@ -18,6 +19,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -60,6 +62,125 @@ class FolderGrantLifecycleTest {
     private fun usingPreferences(value: SharedPreferences) = SyncRepository(object : ContextWrapper(context) {
         override fun getSharedPreferences(name: String, mode: Int) = value
     }, grants)
+
+    private fun savedGroupRows(): Pair<SyncSet, SyncSet> {
+        val selected = add()
+        runBlocking { repository.add(other, "Retained", emptySet(), accountId = TEST_SYNC_ACCOUNT) }
+        val rows = JSONArray(prefs.getString("sets", null)!!)
+        rows.getJSONObject(1).put("group_ids", JSONArray().put("retained-group"))
+        val siblingId = rows.getJSONObject(1).getString("id")
+        val bytes = "retained".toByteArray()
+        val manifest = manifestJson(mapOf("keep.txt" to
+            Entry(sha256(bytes), bytes.size.toLong(), 123, false, TEST_SYNC_ACCOUNT, 1))).toString()
+        val backup = JSONObject().put("tree", other.toString()).put("id", "saved-original")
+            .put("path", "keep.txt").put("name", ".centeralsync-backup-original")
+        assertTrue(prefs.edit().putString("sets", rows.toString())
+            .putString("manifest.${selected.id}", manifest).putString("manifest.$siblingId", manifest)
+            .putString("retained_backups", JSONArray().put(backup).toString())
+            .putString("directory_backups", JSONArray().put(JSONObject(backup.toString())
+                .put("path", "kept-folder").put("name", ".centeralsync-backup-folder")).toString())
+            .putString("pending_folder_grant_releases", JSONArray().put(other.toString()).toString()).commit())
+        return repository.sets().let { it[0] to it[1] }
+    }
+
+    private fun savedGroupEvidence() = prefs.all.filterKeys {
+        it == "sets" || it.startsWith("manifest.") ||
+            it in setOf("retained_backups", "directory_backups", "pending_folder_grant_releases")
+    }
+
+    private fun assertGroupGrantsUnchanged() {
+        assertEquals(mapOf(tree to 3, other to 3), grants.held)
+        assertEquals(listOf(tree to 3, other to 3), grants.taken)
+        assertTrue(grants.released.isEmpty())
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun malformedSavedGroupContainersRejectSiblingMutationAndSurviveReopen() {
+        for (value in listOf<Any>(JSONObject.NULL, "[\"retained-group\"]",
+            JSONObject().put("retained-group", true), true, 7)) for (badRowFirst in listOf(false, true)) {
+            prepare()
+            val (selected, sibling) = savedGroupRows()
+            val validRows = prefs.getString("sets", null)!!
+            val rows = JSONArray(validRows)
+            rows.getJSONObject(1).put("group_ids", value)
+            val malformed = if (badRowFirst) JSONArray().put(rows.getJSONObject(1)).put(rows.getJSONObject(0)) else rows
+            assertTrue(prefs.edit().putString("sets", malformed.toString()).commit())
+            val before = savedGroupEvidence()
+
+            // The healthy row may precede the error, but no prefix may be saved.
+            val failure = assertThrows(JSONException::class.java) {
+                runBlocking { repository.setEnabled(selected, false) }
+            }
+            assertTrue(failure.message.orEmpty().contains("group_ids"))
+            assertEquals(before, savedGroupEvidence())
+            assertGroupGrantsUnchanged()
+            val reopened = SyncRepository(context, grants)
+            assertThrows(JSONException::class.java) { reopened.sets() }
+            val retry = assertThrows(JSONException::class.java) {
+                runBlocking { reopened.setEnabled(selected, false) }
+            }
+            assertEquals(failure.message, retry.message)
+            assertEquals(before, savedGroupEvidence())
+            assertGroupGrantsUnchanged()
+
+            assertTrue(prefs.edit().putString("sets", validRows).commit())
+            val recovered = SyncRepository(context, grants)
+            val changed = runBlocking { recovered.setEnabled(selected, false) }
+            assertEquals(selected.copy(enabled = false), changed)
+            assertEquals(listOf(changed, sibling), SyncRepository(context, grants).sets())
+            assertEquals(before.filterKeys { it != "sets" }, savedGroupEvidence().filterKeys { it != "sets" })
+            assertGroupGrantsUnchanged()
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun savedGroupContainersKeepMissingEmptyAndPopulatedCompatibility() {
+        for (kind in listOf("missing", "empty", "populated")) {
+            prepare()
+            val (selected, sibling) = savedGroupRows()
+            val rows = JSONArray(prefs.getString("sets", null)!!)
+            if (kind == "missing") rows.getJSONObject(1).remove("group_ids")
+            if (kind == "empty") rows.getJSONObject(1).put("group_ids", JSONArray())
+            assertTrue(prefs.edit().putString("sets", rows.toString()).commit())
+            val expectedSibling = sibling.copy(groupIds = if (kind == "populated") setOf("retained-group") else emptySet())
+            val before = savedGroupEvidence().filterKeys { it != "sets" }
+            val reopened = SyncRepository(context, grants)
+            assertEquals(listOf(selected, expectedSibling), reopened.sets())
+            val changed = runBlocking { reopened.setEnabled(selected, false) }
+            val retry = SyncRepository(context, grants)
+            assertEquals(listOf(selected.copy(enabled = false), expectedSibling), retry.sets())
+            assertEquals(selected, runBlocking { retry.setEnabled(changed, true) })
+            assertEquals(listOf(selected, expectedSibling), SyncRepository(context, grants).sets())
+            assertEquals(before, savedGroupEvidence().filterKeys { it != "sets" })
+            assertGroupGrantsUnchanged()
+        }
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun savedGroupReadFailureIsNotAnEmptyConfigurationAndCanRetry() {
+        val (selected, sibling) = savedGroupRows()
+        val before = savedGroupEvidence()
+        val unreadable = object : SharedPreferences by prefs {
+            override fun getString(key: String?, defValue: String?): String? {
+                if (key == "sets") throw IOException("Cannot read saved sync folders")
+                return prefs.getString(key, defValue)
+            }
+        }
+        val blocked = usingPreferences(unreadable)
+        assertThrows(IOException::class.java) { blocked.sets() }
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { blocked.setEnabled(selected, false) }
+        }
+        assertEquals("Cannot read saved sync folders", failure.message)
+        assertEquals(before, savedGroupEvidence())
+        assertGroupGrantsUnchanged()
+        val reopened = SyncRepository(context, grants)
+        assertEquals(listOf(selected, sibling), reopened.sets())
+        val changed = runBlocking { reopened.setEnabled(selected, false) }
+        assertEquals(listOf(changed, sibling), SyncRepository(context, grants).sets())
+        assertEquals(before.filterKeys { it != "sets" }, savedGroupEvidence().filterKeys { it != "sets" })
+        assertGroupGrantsUnchanged()
+    }
 
     @Test fun newSpaceNamesAcceptUtf8BoundaryAndTrimBeforeSaving() {
         for (name in listOf("a".repeat(240), "\u00e9".repeat(120), "\uD83D\uDE00".repeat(60), " \t" + "a".repeat(240) + "\t ")) {

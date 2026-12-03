@@ -1907,7 +1907,9 @@ class SyncRepository internal constructor(
         }
         scanningCursor.trackedUse {
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
+            var visitedRows = 0
             while (scanAccess("read folder listing", prefix) { it.moveToNext() }) {
+                visitedRows++
                 currentCoroutineContext().ensureActive()
                 val id = scanAccess("read folder entry", prefix) { it.getString(0) }
                 val name = scanAccess("read folder entry", prefix) { it.getString(1) }
@@ -1929,6 +1931,7 @@ class SyncRepository internal constructor(
                 output.addLast(ScanChild(id, path, modified, mime == DocumentsContract.Document.MIME_TYPE_DIR))
             }
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
+            requireCompleteChildListing(scanAccess("read folder listing", prefix) { it.count }, visitedRows)
         }
         return output
     }
@@ -2116,11 +2119,13 @@ class SyncRepository internal constructor(
         val found = mutableMapOf<String, Child>()
         cursor.trackedUse {
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
+            var visitedRows = 0
             while (true) {
                 operationContext.ensureActive()
                 val more = scanAccess("read folder listing", prefix) { it.moveToNext() }
                 operationContext.ensureActive()
                 if (!more) break
+                visitedRows++
                 val name = scanAccess("read folder entry", prefix) { it.getString(1) } ?: continue
                 if (name !in names) continue
                 check(name !in found) { "Provider returned duplicate document names: $name" }
@@ -2131,6 +2136,7 @@ class SyncRepository internal constructor(
                 found[name] = Child(id, DocumentsContract.buildDocumentUriUsingTree(tree, id), directory)
             }
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
+            requireCompleteChildListing(scanAccess("read folder listing", prefix) { it.count }, visitedRows)
         }
         operationContext.ensureActive()
         return found
@@ -2590,7 +2596,9 @@ class SyncRepository internal constructor(
             .let { it ?: error("Cannot verify the folder is empty") }.trackedUse { cursor ->
                 checkActive()
                 requireCompleteChildListing(cursor)
+                var visitedRows = 0
                 while (cursor.moveToNext()) {
+                    visitedRows++
                     checkActive()
                     val name = cursor.getString(2) ?: error("Provider returned an unnamed document")
                     // The entire directory is retained on replacement, including internal recovery bytes.
@@ -2601,7 +2609,7 @@ class SyncRepository internal constructor(
                     ensureLogicallyEmpty(tree, cursor.getString(0), ancestors + id, checkActive)
                 }
                 checkActive()
-                requireCompleteChildListing(cursor)
+                requireCompleteChildListing(cursor, visitedRows)
             }
         checkActive()
     }
@@ -2731,7 +2739,15 @@ class SyncRepository internal constructor(
 
     private data class Child(val id: String, val uri: Uri, val directory: Boolean)
 
-    private fun requireCompleteChildListing(cursor: Cursor) = requireCompleteChildListing(cursor.extras)
+    private fun requireCompleteChildListing(cursor: Cursor, visitedRows: Int? = null) {
+        requireCompleteChildListing(cursor.extras)
+        if (visitedRows != null) requireCompleteChildListing(cursor.count, visitedRows)
+    }
+
+    private fun requireCompleteChildListing(reportedRows: Int, visitedRows: Int) {
+        // A failed move to an in-range row is not proof that the listing is empty or complete.
+        check(visitedRows == reportedRows) { "Folder contents could not be read completely. Try sync again." }
+    }
 
     private fun requireCompleteChildListing(extras: Bundle) {
         // Cloud providers may return cached children before enumeration completes.
@@ -2750,8 +2766,12 @@ class SyncRepository internal constructor(
             .let { it ?: error("Cannot enumerate document identities") }.trackedUse { cursor ->
                 requireCompleteChildListing(cursor)
                 val ids = mutableSetOf<String>()
-                while (cursor.moveToNext()) check(ids.add(cursor.getString(0))) { "Provider returned duplicate document identities" }
-                requireCompleteChildListing(cursor)
+                var visitedRows = 0
+                while (cursor.moveToNext()) {
+                    visitedRows++
+                    check(ids.add(cursor.getString(0))) { "Provider returned duplicate document identities" }
+                }
+                requireCompleteChildListing(cursor, visitedRows)
                 ids
             }
     }
@@ -2771,13 +2791,17 @@ class SyncRepository internal constructor(
         ).let { it ?: error("Cannot enumerate document children") }.trackedUse { cursor ->
             requireCompleteChildListing(cursor)
             var found: Child? = null
-            while (cursor.moveToNext()) if (cursor.getString(1) == name) {
-                check(found == null) { "Provider returned duplicate document names: $name" }
-                val id = cursor.getString(0)
-                found = Child(id, DocumentsContract.buildDocumentUriUsingTree(tree, id),
-                    cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+            var visitedRows = 0
+            while (cursor.moveToNext()) {
+                visitedRows++
+                if (cursor.getString(1) == name) {
+                    check(found == null) { "Provider returned duplicate document names: $name" }
+                    val id = cursor.getString(0)
+                    found = Child(id, DocumentsContract.buildDocumentUriUsingTree(tree, id),
+                        cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+                }
             }
-            requireCompleteChildListing(cursor)
+            requireCompleteChildListing(cursor, visitedRows)
             return found
         }
     }
@@ -2824,7 +2848,7 @@ class SyncRepository internal constructor(
             item.getString("id"),
             item.getString("name"),
             item.getString("tree_uri"),
-            item.optJSONArray("group_ids")?.strings()?.toSet().orEmpty(),
+            if (item.has("group_ids")) item.getJSONArray("group_ids").strings().toSet() else emptySet(),
             item.optLong("last_sync_ms"),
             if (item.has("account_id")) checkedAccountId(item.getString("account_id")) else null,
             item.optInt("last_conflict_count"),

@@ -1591,6 +1591,202 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
+    @Test fun prematureCursorEndCannotPublishDeletionAndReopenedRetryKeepsFiles() {
+        for (stopAfter in listOf(0, 1)) {
+            prepareProvider()
+            val contents = linkedMapOf("a.txt" to original, "b.txt" to incoming)
+            val baseline = contents.mapValues { (_, bytes) -> entry(bytes) }
+            val (set, remote) = prepareRetrySync(baseline)
+            contents.forEach { (name, bytes) ->
+                provider.add(name, bytes)
+                remote.publish(name, baseline.getValue(name), bytes)
+            }
+            val grants = CursorReviewGrants(tree)
+            repository = retryRepository(grants = grants)
+            assertEquals(SyncReport(), runBlocking { repository.sync(set) })
+            val selected = repository.sets().single()
+            val raw = cursorReviewRawState()
+            val names = provider.names().toList()
+            val mutations = provider.mutationCounts()
+            provider.prematureEnumerationAfter = stopAfter
+
+            val failure = assertThrows(Exception::class.java) {
+                runBlocking { repository.sync(selected) }
+            }
+            assertFalse(failure is CancellationException)
+            assertEquals(listOf(stopAfter to 2), provider.prematureStops)
+            assertEquals(raw, cursorReviewRawState())
+            assertEquals(selected, repository.sets().single())
+            assertEquals(baseline, savedManifest(selected))
+            assertEquals(baseline, remote.reduced())
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertEquals(0, remote.fileWrites)
+            assertEquals(0, remote.fileReads)
+            assertEquals(0, retryRows(selected, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            assertEquals(0, retryRows(selected, RetryProgressStore.REVISIONS_TABLE, "applied"))
+            assertNull(finishingManifest(selected))
+            assertEquals(names, provider.names())
+            assertEquals(mutations, provider.mutationCounts())
+            contents.forEach { (name, bytes) -> assertArrayEquals(bytes, provider.bytes(name)) }
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+            assertEquals(0, provider.openChildCursors)
+            assertFalse(repository.busy.value)
+
+            // Reopen the actual repository/journal after normal provider movement resumes.
+            provider.prematureEnumerationAfter = null
+            repository = retryRepository(grants = grants)
+            assertEquals(SyncReport(), runBlocking { repository.sync(repository.sets().single()) })
+            assertEquals(baseline, savedManifest(selected))
+            assertEquals(baseline, remote.reduced())
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertNull(repository.lastError())
+            contents.forEach { (name, bytes) -> assertArrayEquals(bytes, provider.bytes(name)) }
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+
+            // A genuinely empty, complete cursor still authorizes the ordinary deletion.
+            contents.keys.forEach(provider::remove)
+            remote.appendedPaths.clear()
+            val removed = runBlocking { repository.sync(repository.sets().single()) }
+            assertEquals(2, removed.uploaded)
+            assertEquals(0, removed.downloaded)
+            assertEquals(0, removed.conflicts)
+            assertEquals(contents.keys, remote.appendedPaths.toSet())
+            assertEquals(2, remote.appendedPaths.size)
+            assertTrue(remote.reduced().values.all { it.deleted })
+            assertEquals(remote.reduced(), savedManifest(selected))
+            assertTrue(provider.names().isEmpty())
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+        }
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun prematureCursorEndCannotAuthorizeReplacementLookupIdentityOrDirectoryEmptiness() {
+        for (boundary in listOf("target", "identities", "directory")) {
+            for (stopAfter in listOf(0, 1)) {
+                prepareProvider()
+                prepareRetrySync(emptyMap())
+                val target = if (boundary == "directory") {
+                    val folder = provider.addDirectory("folder")
+                    provider.addDirectory("empty", folder)
+                    provider.add("inside.txt", original, folder)
+                    provider.prematureEnumerationParent = folder
+                    "folder"
+                } else {
+                    provider.add("original.txt", original)
+                    provider.add("neighbor.txt", incoming)
+                    provider.prematureEnumerationAtQuery = if (boundary == "target") 1 else 2
+                    "original.txt"
+                }
+                val grants = CursorReviewGrants(tree)
+                repository = retryRepository(grants = grants)
+                val raw = cursorReviewRawState()
+                val contents = provider.names().associateWith(provider::bytes)
+                val mutations = provider.mutationCounts()
+                provider.prematureEnumerationAfter = stopAfter
+                provider.queryCalls = 0
+                val snapshot = File.createTempFile("cursor-review-", ".snapshot", context.cacheDir)
+                try {
+                    snapshot.writeBytes(incoming)
+                    val failure = assertThrows(Exception::class.java) {
+                        repository.writeDocument(tree, target, snapshot, entry(incoming),
+                            if (boundary == "directory") null else entry(original))
+                    }
+                    assertFalse(failure is CancellationException)
+                } finally { snapshot.delete() }
+                assertEquals(listOf(stopAfter to 2), provider.prematureStops)
+                assertEquals(raw, cursorReviewRawState())
+                assertEquals(contents.keys, provider.names().toSet())
+                contents.forEach { (name, bytes) -> assertArrayEquals(bytes, provider.bytes(name)) }
+                assertEquals(mutations, provider.mutationCounts())
+                assertEquals(mapOf(tree to 3), grants.held)
+                assertTrue(grants.taken.isEmpty())
+                assertTrue(grants.released.isEmpty())
+                assertEquals(0, provider.openChildCursors)
+            }
+        }
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun prematureFinalCursorEndCannotCheckpointEvenAfterTheRequiredFileWasFound() {
+        for (query in listOf(2, 3)) {
+            prepareProvider()
+            val baseline = linkedMapOf("a.txt" to entry(original))
+            val (set, remote) = prepareRetrySync(baseline)
+            provider.add("a.txt", original)
+            remote.publish("a.txt", baseline.getValue("a.txt"), original)
+            val grants = CursorReviewGrants(tree)
+            repository = retryRepository(grants = grants)
+            assertEquals(SyncReport(), runBlocking { repository.sync(set) })
+            val selected = repository.sets().single()
+            val retained = ".centeralsync-stage-cursor-review"
+            provider.add(retained, incoming)
+            val raw = cursorReviewRawState()
+            val mutations = provider.mutationCounts()
+            provider.queryCalls = 0
+            provider.prematureEnumerationAfter = 1
+            provider.prematureEnumerationAtQuery = query
+
+            // The scan is complete. Only the before/after final path-binding listing
+            // stops after a.txt, while the cursor still advertises the skipped metadata row.
+            val failure = assertThrows(Exception::class.java) {
+                runBlocking { repository.sync(selected) }
+            }
+            assertFalse(failure is CancellationException)
+            assertEquals(listOf(1 to 2), provider.prematureStops)
+            assertEquals(raw, cursorReviewRawState())
+            assertEquals(selected, repository.sets().single())
+            assertEquals(baseline, savedManifest(selected))
+            assertEquals(baseline, remote.reduced())
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertEquals(0, remote.fileWrites)
+            assertEquals(0, remote.fileReads)
+            assertNull(finishingManifest(selected))
+            assertEquals(mutations, provider.mutationCounts())
+            assertArrayEquals(original, provider.bytes("a.txt"))
+            assertArrayEquals(incoming, provider.bytes(retained))
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+            assertEquals(0, provider.openChildCursors)
+
+            provider.prematureEnumerationAfter = null
+            repository = retryRepository(grants = grants)
+            assertEquals(SyncReport(), runBlocking { repository.sync(repository.sets().single()) })
+            assertEquals(baseline, savedManifest(selected))
+            assertEquals(baseline, remote.reduced())
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertArrayEquals(original, provider.bytes("a.txt"))
+            assertArrayEquals(incoming, provider.bytes(retained))
+            assertNull(repository.lastError())
+        }
+    }
+
+    private fun cursorReviewRawState() = context.getSharedPreferences("sync", Context.MODE_PRIVATE).all
+        .filterKeys { it != "last_error" && it != FOLDER_SYNC_NOTICE_KEY }
+
+    private class CursorReviewGrants(tree: Uri) : FolderGrantAccess {
+        val held = linkedMapOf(tree to 3)
+        val taken = mutableListOf<Pair<Uri, Int>>()
+        val released = mutableListOf<Pair<Uri, Int>>()
+        override fun persisted() = held.toList()
+        override fun take(uri: Uri, modes: Int) {
+            taken += uri to modes
+            held[uri] = (held[uri] ?: 0) or modes
+        }
+        override fun release(uri: Uri, modes: Int) {
+            released += uri to modes
+            val remaining = (held[uri] ?: 0) and modes.inv()
+            if (remaining == 0) held.remove(uri) else held[uri] = remaining
+        }
+    }
+
     @Test fun incompleteReplacementListingsCannotAuthorizeFilesystemMutation() {
         for (issue in listOf("loading", "error")) {
             for (afterIteration in listOf(false, true)) {
@@ -5470,6 +5666,10 @@ class DocumentSafetyTest {
         var enumerationIssueAfterIteration = false
         var enumerationIssueAtQuery: Int? = null
         var enumerationLimit = 0
+        var prematureEnumerationAfter: Int? = null
+        var prematureEnumerationAtQuery: Int? = null
+        var prematureEnumerationParent: String? = null
+        val prematureStops = mutableListOf<Pair<Int, Int>>()
         var discardStageWrites = false
         var shortStageWriteBytes: Int? = null
         var crashAfterShortStageWrite = false
@@ -5553,6 +5753,10 @@ class DocumentSafetyTest {
                 childQuery && (enumerationIssueAtQuery == null || enumerationIssueAtQuery == queryCalls)
             }
             val delayedIssue = enumerationIssueAfterIteration
+            val prematureAfter = prematureEnumerationAfter?.takeIf {
+                childQuery && (prematureEnumerationAtQuery == null || prematureEnumerationAtQuery == queryCalls) &&
+                    (prematureEnumerationParent == null || prematureEnumerationParent == DocumentsContract.getDocumentId(uri))
+            }
             if (childQuery) {
                 openChildCursors++
                 peakChildCursors = maxOf(peakChildCursors, openChildCursors)
@@ -5561,6 +5765,11 @@ class DocumentSafetyTest {
                 override fun onMove(oldPosition: Int, newPosition: Int): Boolean {
                     if (childQuery && newPosition in 0 until count) childRowsRead++
                     if (failedScan && scanFailureBoundary == "cursor") throw checkNotNull(scanFailure)
+                    if (prematureAfter != null && newPosition >= prematureAfter) {
+                        // AbstractCursor may fail movement without exhausting its advertised rows.
+                        prematureStops += newPosition to count
+                        return false
+                    }
                     return super.onMove(oldPosition, newPosition)
                 }
                 override fun getString(column: Int): String? {

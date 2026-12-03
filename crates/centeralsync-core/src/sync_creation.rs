@@ -1,9 +1,9 @@
 //! Private staging keeps unfinished creations out of legacy clients' active sets.
 //! Every mutation holds the same cross-process operation lock as ordinary sync.
 use super::{
-    APP_ID, AvailableSet, Client, Config, Error, Result, SyncEngine, SyncMode, SyncSet,
+    APP_ID, AvailableSet, Client, Error, Result, SyncEngine, SyncMode, SyncSet,
     can_share_new_space, centeral_error, fallback_name, is_hex, storage, sync_access,
-    validate_account, validate_config, validate_id,
+    validate_account, validate_id,
 };
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
@@ -13,6 +13,8 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
+
+mod detach;
 
 const FILE: &str = "pending-creations.json";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -309,13 +311,6 @@ fn same_offline(left: &SyncSet, right: &SyncSet) -> bool {
     left.preserved_copies = right.preserved_copies.clone();
     left == right && left.account_id.is_none()
 }
-fn current_config(engine: &SyncEngine) -> Result<Config> {
-    engine.check_application_store()?;
-    let bytes = storage::read_optional(&engine.config_root, "config.json")?.ok_or_else(stale)?;
-    let config = serde_json::from_slice(&bytes)?;
-    validate_config(&config)?;
-    Ok(config)
-}
 
 impl SyncEngine {
     /// Does not create a state directory or reinterpret an unreadable journal as empty.
@@ -329,8 +324,7 @@ impl SyncEngine {
         let Some(state) = state_existing(self)? else {
             return Ok(Vec::new());
         };
-        let store = load_for(&state, self.application_id())?;
-        let config = current_config(self)?;
+        let (config, store) = detach::pending_snapshot(self, &state)?;
         let mut pending = store.entries.iter().map(Stage::public).collect::<Vec<_>>();
         for intent in &store.offline {
             if store
@@ -489,8 +483,7 @@ impl SyncEngine {
         }
         let name = fallback_name(&name);
         let client = self.checked_client(account_id).await?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let state = state_for_write(self)?;
         let mut store = load_for(&state, self.application_id())?;
         if let Some(index) = store.entries.iter().position(|stage| {
@@ -552,8 +545,7 @@ impl SyncEngine {
             return Err(Error::SyncNameTooLong);
         }
         let client = self.checked_client(&available.account_id).await?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let reviewed_bundle = if let Some(expected) = expected_bundle {
             let binding = SyncSet {
                 id: available.id.clone(),
@@ -694,8 +686,7 @@ impl SyncEngine {
             return Err(stale());
         }
         let client = self.checked_client(account_id).await?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let state = if pending.is_some() {
             state_existing(self)?.ok_or_else(stale)?
         } else {
@@ -814,8 +805,7 @@ impl SyncEngine {
             .as_deref()
             .ok_or(Error::UnconfirmedAccount)?;
         let client = self.checked_client(account).await?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let state = state_existing(self)?.ok_or_else(stale)?;
         let mut store = load_for(&state, self.application_id())?;
         let index = exact_index(&store, expected)?;
@@ -827,8 +817,7 @@ impl SyncEngine {
     /// unconfirmed attachment; files and already-created Provider resources stay.
     pub async fn cancel_creation(&mut self, expected: &PendingSyncCreation) -> Result<()> {
         if expected.requires_account_confirmation() {
-            let _lock = storage::lock(&self.config_root)?;
-            self.reload_config()?;
+            let _lock = self.lock_for_mutation()?;
             let state = state_existing(self)?.ok_or_else(stale)?;
             let mut store = load_for(&state, self.application_id())?;
             let index = store
@@ -867,8 +856,7 @@ impl SyncEngine {
             .as_deref()
             .ok_or(Error::UnconfirmedAccount)?;
         let _client = self.checked_client(account).await?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let state = state_existing(self)?.ok_or_else(stale)?;
         let mut store = load_for(&state, self.application_id())?;
         let index = exact_index(&store, expected)?;
@@ -1100,6 +1088,7 @@ pub(crate) mod publication_cleanup_fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Config;
 
     fn offline(root: PathBuf) -> SyncSet {
         serde_json::from_value(serde_json::json!({
@@ -1131,6 +1120,119 @@ mod tests {
         last_sync_ms: Option<u64>,
         #[serde(default)]
         preserved_copies: Vec<String>,
+    }
+
+    #[test]
+    fn interrupted_offline_detach_does_not_reappear_after_reopen() {
+        use std::fs;
+
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().canonicalize().unwrap();
+        let config = root.join("config");
+        let chosen = root.join("chosen");
+        let moved = root.join("moved");
+        let contents = b"original offline attachment";
+        fs::create_dir(&chosen).unwrap();
+        fs::write(chosen.join("keep.txt"), contents).unwrap();
+
+        let mut engine = SyncEngine::open(config.clone()).unwrap();
+        let saved = engine.add_set("Archive", chosen.clone(), vec![]).unwrap();
+        assert_eq!(engine.sets(), std::slice::from_ref(&saved));
+        assert!(engine.pending_creations().unwrap().is_empty());
+        let state = state_existing(&engine).unwrap().unwrap();
+        let before = load(&state).unwrap();
+        assert_eq!(before.offline.len(), 1);
+        assert_eq!(before.offline[0].set, saved);
+
+        // This never-synced attachment has no baseline. An owned directory at
+        // its baseline filename stops detach at the first postcommit cleanup.
+        let baseline_name = format!("{}.json", saved.id);
+        let blocker = config.join("state").join(&baseline_name);
+        fs::create_dir(&blocker).unwrap();
+        let error = engine.remove_set(&saved.id).unwrap_err();
+        assert!(
+            matches!(&error, Error::UnsafePath(name) if name == &baseline_name),
+            "{error:?}"
+        );
+        let config_bytes = fs::read(config.join("config.json")).unwrap();
+        let persisted: Config = serde_json::from_slice(&config_bytes).unwrap();
+        assert!(persisted.sets.is_empty());
+        let interrupted = load(&state).unwrap();
+        assert!(
+            interrupted
+                .offline
+                .iter()
+                .any(|intent| { intent.set == saved && intent.nonce == before.offline[0].nonce })
+        );
+        drop(state);
+        drop(engine);
+
+        fs::rename(&chosen, &moved).unwrap();
+        let mut reopened = SyncEngine::open(config.clone()).unwrap();
+        assert!(reopened.sets().is_empty());
+        assert!(!chosen.try_exists().unwrap());
+        assert_eq!(fs::read(moved.join("keep.txt")).unwrap(), contents);
+        let pending = reopened.pending_creations().unwrap();
+        assert!(
+            pending.is_empty(),
+            "detached attachment reappeared: {pending:?}"
+        );
+        assert!(!chosen.try_exists().unwrap());
+
+        // Return the same directory so a lingering reservation on its original
+        // identity would also prevent the user from attaching it again.
+        fs::rename(&moved, &chosen).unwrap();
+        let attached = reopened
+            .add_set("Archive again", chosen.clone(), vec![])
+            .unwrap();
+        assert_ne!(attached.id, saved.id);
+        assert_eq!(attached.local_root, chosen);
+        // A problem cleaning the old ID must not block saving a fresh attachment.
+        fs::remove_dir(&blocker).unwrap();
+        drop(reopened);
+        let reopened = SyncEngine::open(config).unwrap();
+        assert_eq!(reopened.sets(), std::slice::from_ref(&attached));
+        assert!(reopened.pending_creations().unwrap().is_empty());
+        assert_eq!(fs::read(chosen.join("keep.txt")).unwrap(), contents);
+    }
+
+    #[test]
+    fn offline_creation_orphan_is_listed_with_its_original_nonce_after_reopen() {
+        use std::fs;
+
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().canonicalize().unwrap();
+        let config = root.join("config");
+        let chosen = root.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        fs::write(chosen.join("keep.txt"), b"unpublished attachment").unwrap();
+        let set = offline(chosen.clone());
+        let nonce = {
+            let engine = SyncEngine::open(config.clone()).unwrap();
+            let _lock = storage::lock(&engine.config_root).unwrap();
+            let folder = storage::directory(&chosen, false).unwrap();
+            // Stop at the actual creation boundary before publishing a config row.
+            engine.record_offline_creation(&set, &folder).unwrap();
+            let state = state_existing(&engine).unwrap().unwrap();
+            let store = load(&state).unwrap();
+            assert_eq!(store.offline.len(), 1);
+            assert_eq!(store.offline[0].set, set);
+            store.offline[0].nonce.clone()
+        };
+
+        let reopened = SyncEngine::open(config).unwrap();
+        assert!(reopened.sets().is_empty());
+        let pending = reopened.pending_creations().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].set, set);
+        assert_eq!(pending[0].nonce, nonce);
+        assert!(pending[0].requires_account_confirmation());
+        assert!(pending[0].restores_unconfirmed_attachment());
+        assert!(!pending[0].ready_for_sharing());
+        assert_eq!(
+            fs::read(chosen.join("keep.txt")).unwrap(),
+            b"unpublished attachment"
+        );
     }
 
     #[test]
@@ -1235,6 +1337,117 @@ mod tests {
         invalid_fresh.entries[0].original_unconfirmed = None;
         invalid_fresh.entries[0].phase = Phase::Hidden;
         assert!(validate(&invalid_fresh, APP_ID).is_err());
+    }
+
+    #[test]
+    fn precommit_offline_detach_preserves_the_row_and_nonce_through_an_edit() {
+        use std::fs;
+
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().canonicalize().unwrap();
+        let config = root.join("config");
+        let folder = root.join("archive");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("keep.txt"), b"owned archive").unwrap();
+
+        let mut writer = SyncEngine::open(config.clone()).unwrap();
+        let saved = writer.add_set("Archive", folder.clone(), vec![]).unwrap();
+        let state = state_existing(&writer).unwrap().unwrap();
+        let original = load(&state).unwrap().offline;
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].set, saved);
+        {
+            let _lock = storage::lock(&writer.config_root).unwrap();
+            assert!(writer.prepare_offline_detach(&saved.id).unwrap());
+            // End the operation before removing the row from the configuration.
+        }
+        drop(writer);
+
+        let mut reopened = SyncEngine::open(config.clone()).unwrap();
+        assert_eq!(reopened.sets(), std::slice::from_ref(&saved));
+        assert!(reopened.pending_creations().unwrap().is_empty());
+        assert_eq!(load(&state).unwrap().offline, original);
+        reopened.set_enabled_expected(&saved, false).unwrap();
+        drop(reopened);
+
+        let reopened = SyncEngine::open(config).unwrap();
+        let mut edited = saved;
+        edited.enabled = false;
+        assert_eq!(reopened.sets(), std::slice::from_ref(&edited));
+        assert!(reopened.pending_creations().unwrap().is_empty());
+        let intents = load(&state).unwrap().offline;
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].nonce, original[0].nonce);
+        assert!(same_offline(&intents[0].set, &edited));
+        assert_eq!(fs::read(folder.join("keep.txt")).unwrap(), b"owned archive");
+    }
+
+    #[test]
+    fn superseded_offline_detach_preserves_the_new_pending_nonce_for_the_same_id() {
+        use std::fs;
+
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().canonicalize().unwrap();
+        let config = root.join("config");
+        let folder = root.join("archive");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("keep.txt"), b"same folder").unwrap();
+        let mut writer = SyncEngine::open(config.clone()).unwrap();
+        let saved = writer.add_set("Archive", folder.clone(), vec![]).unwrap();
+        let reader = SyncEngine::open(config.clone()).unwrap();
+        let state = state_existing(&writer).unwrap().unwrap();
+        let successor = {
+            let _lock = storage::lock(&writer.config_root).unwrap();
+            let original = load(&state).unwrap().offline;
+            assert_eq!(original.len(), 1);
+            assert_eq!(original[0].set, saved);
+            assert!(writer.prepare_offline_detach(&saved.id).unwrap());
+            assert!(reader.pending_creations().unwrap().is_empty());
+
+            writer.config.sets.retain(|set| set.id != saved.id);
+            writer.persist_config().unwrap();
+            let bytes = fs::read(config.join("config.json")).unwrap();
+            let committed: Config = serde_json::from_slice(&bytes).unwrap();
+            assert!(committed.sets.is_empty());
+            // An already-open native reader can list while the writer owns the
+            // lock. The exact committed intent is hidden but still on disk.
+            assert!(reader.pending_creations().unwrap().is_empty());
+            assert_eq!(load(&state).unwrap().offline, original);
+
+            // Model an older writer finishing intent cleanup and starting a new
+            // setup for the same ID. Both writes use the real intent APIs.
+            writer.clear_creation_metadata(&saved.id).unwrap();
+            let dir = storage::directory(&folder, false).unwrap();
+            writer.record_offline_creation(&saved, &dir).unwrap();
+            let current = load(&state).unwrap().offline;
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].set, original[0].set);
+            assert_ne!(current[0].nonce, original[0].nonce);
+            let pending = reader.pending_creations().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].set, saved);
+            assert_eq!(pending[0].nonce, current[0].nonce);
+            assert!(pending[0].requires_account_confirmation());
+            pending.into_iter().next().unwrap()
+        };
+        drop(reader);
+        drop(writer);
+
+        let mut reopened = SyncEngine::open(config.clone()).unwrap();
+        assert!(reopened.sets().is_empty());
+        assert_eq!(
+            reopened.pending_creations().unwrap(),
+            vec![successor.clone()]
+        );
+        // This ordinary mutation runs recovery with the stale detach record present.
+        let other = reopened
+            .add_set("Other", root.join("other"), vec![])
+            .unwrap();
+        drop(reopened);
+        let reopened = SyncEngine::open(config).unwrap();
+        assert_eq!(reopened.sets(), std::slice::from_ref(&other));
+        assert_eq!(reopened.pending_creations().unwrap(), vec![successor]);
+        assert_eq!(fs::read(folder.join("keep.txt")).unwrap(), b"same folder");
     }
 
     #[test]

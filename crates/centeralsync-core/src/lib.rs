@@ -788,8 +788,7 @@ impl SyncEngine {
         if let Some(account) = &account_id {
             validate_account(account)?;
         }
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         self.require_no_staged_creation(&id)?;
         if let Some(existing) = self.config.sets.iter().find(|set| set.id == id) {
             if account_id.is_some()
@@ -939,8 +938,7 @@ impl SyncEngine {
         reviewed_provider: Option<&Client>,
     ) -> Result<SyncSet> {
         validate_id(&expected.id)?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let index = self
             .config
             .sets
@@ -1071,8 +1069,7 @@ impl SyncEngine {
 
     fn remove_set_inner(&mut self, id: &str, expected: Option<&SyncSet>) -> Result<()> {
         validate_id(id)?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         self.require_expected_set(expected)?;
         self.require_no_staged_creation(id)?;
         if let Some(index) = self.config.sets.iter().position(|set| set.id == id) {
@@ -1092,10 +1089,15 @@ impl SyncEngine {
                 }
             }
         }
+        let marked = self.prepare_offline_detach(id)?;
         self.config.sets.retain(|set| set.id != id);
         self.persist_config()?;
         storage::remove(&self.state_dir()?, &format!("{id}.json"))?;
-        self.clear_creation_metadata(id)?;
+        if marked {
+            self.recover_offline_detach()?;
+        } else {
+            self.clear_creation_metadata(id)?;
+        }
         sync_bundle_journal::clear(&self.state_dir()?, id)?;
         applied::clear(&self.state_dir()?, id)
     }
@@ -1116,8 +1118,7 @@ impl SyncEngine {
         expected: Option<&SyncSet>,
     ) -> Result<()> {
         validate_id(id)?;
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         self.require_expected_set(expected)?;
         self.require_no_staged_creation(id)?;
         let index = self
@@ -1310,6 +1311,7 @@ impl SyncEngine {
         validate_id(id)?;
         let _lock = storage::lock(&self.config_root)?;
         let projected_copies = self.reload_config()?;
+        self.recover_offline_detach()?;
         self.require_expected_set(expected)?;
         let index = self
             .config
@@ -1783,6 +1785,13 @@ impl SyncEngine {
             self.config_filename(),
             &self.encode_store_config()?,
         )
+    }
+
+    fn lock_for_mutation(&mut self) -> Result<std::fs::File> {
+        let lock = storage::lock(&self.config_root)?;
+        self.reload_config()?;
+        self.recover_offline_detach()?;
+        Ok(lock)
     }
 
     fn reload_config(&mut self) -> Result<bool> {

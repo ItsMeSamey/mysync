@@ -279,8 +279,7 @@ impl SyncEngine {
         if review.client.app_id() != self.application_id() {
             return Err(Error::Centeral("This sharing review belongs to a different application. Review sharing from this application.".into()));
         }
-        let _lock = storage::lock(&self.config_root)?;
-        self.reload_config()?;
+        let _lock = self.lock_for_mutation()?;
         let description = review.description();
         let expected = &description.expected_set;
         let group_id = &description.group.group.id;

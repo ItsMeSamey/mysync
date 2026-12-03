@@ -3866,6 +3866,63 @@ class DocumentSafetyTest {
         assertArrayEquals(original, provider.bytes(backupName))
     }
 
+    @Config(sdk = [28, 35])
+    @Test fun disappearanceAfterDeletionFingerprintRetriesFromTheSavedRevision() {
+        val path = "a.txt"
+        val baseline = mapOf(path to entry(original))
+        val (set, remote) = prepareRetrySync(baseline)
+        val tombstone = Entry("", 0, 200, true, origin, 0)
+        remote.publish(path, tombstone)
+        val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        val mutations = provider.mutationCounts()
+        // A genuinely absent target is a no-op for either absent expectation.
+        repository.deleteDocument(tree, path, null)
+        repository.deleteDocument(tree, path, tombstone)
+        assertEquals(mutations, provider.mutationCounts())
+        assertFalse(prefs.contains("replacement"))
+
+        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, provider.add(path, original))
+        fun openOriginal() = ParcelFileDescriptor.AutoCloseInputStream(checkNotNull(provider.openFile(uri, "r")))
+        val resolver = shadowOf(context.contentResolver)
+        var removed = false
+        resolver.registerInputStreamSupplier(uri) {
+            val input = openOriginal()
+            val phase = repository.folderActivity(listOf(set), set.accountId, TEST_SYNC_PROVIDER_GENERATION)?.progress?.phase
+            if (phase != SyncLocalPhase.Applying) input else object : java.io.FilterInputStream(input) {
+                override fun close() {
+                    super.close()
+                    provider.remove(path)
+                    removed = true
+                }
+            }
+        }
+        val failure = try {
+            assertThrows(IllegalStateException::class.java) { runBlocking { repository.sync(set) } }
+        } finally {
+            resolver.registerInputStreamSupplier(uri) { openOriginal() }
+        }
+        assertTrue("Removed after reading the scanned bytes for deletion", removed)
+        assertTrue(failure.message.orEmpty().contains(path))
+        assertEquals(baseline, savedManifest(set))
+        assertEquals(mutations, provider.mutationCounts())
+        assertTrue(provider.names().isEmpty())
+        assertFalse(prefs.contains("replacement"))
+        assertEquals(0, repository.retainedBackupRecords().length())
+        assertEquals(0, retryRows(set, RetryProgressStore.REVISIONS_TABLE))
+        assertEquals(0, retryRows(set, RetryProgressStore.RECEIPTS_TABLE))
+        assertTrue(remote.appendedPaths.isEmpty())
+
+        remote.publish(path, entry(incoming).copy(modifiedMs = 400), incoming)
+        repository = retryRepository()
+        runBlocking { repository.sync(set) }
+        val localDeletion = tombstone.copy(modifiedMs = 1_000, origin = checkNotNull(prefs.getString("origin", null)))
+        assertEquals(mapOf(path to localDeletion), savedManifest(set))
+        assertEquals(savedManifest(set), remote.reduced())
+        assertEquals(listOf(path), remote.appendedPaths)
+        assertTrue(provider.names().isEmpty())
+        assertEquals(0, retryRows(set))
+    }
+
     @Test fun pendingDeletionIntentCannotAttributeAnExternalDeletion() {
         val prior = entry(original)
         val (set, remote) = prepareRetrySync(mapOf("a.txt" to prior))

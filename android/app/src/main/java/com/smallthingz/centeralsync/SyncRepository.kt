@@ -2615,7 +2615,10 @@ class SyncRepository internal constructor(
 
     private fun deleteDocumentObserved(tree: Uri, path: String, expected: Entry?, syncMutation: SyncMutation? = null): Boolean {
         ensureLocalUnchanged(tree, path, expected)
-        val original = findDocument(tree, path) ?: return false
+        val original = findDocument(tree, path) ?: run {
+            check(expected == null || expected.deleted) { "Local file disappeared during sync: $path" }
+            return false
+        }
         val scanned = expected?.takeIf { !it.deleted } ?: error("Deletion has no scanned original")
         val parts = path.split('/')
         var parent = DocumentsContract.getTreeDocumentId(tree)

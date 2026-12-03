@@ -211,6 +211,7 @@ fn recover_saved_binding(
         (saved.binding, saved.config)
     };
     let mut engine = SyncEngine {
+        attachment_roots: storage::DirectoryOpen::Create,
         native_session: None,
         managed_binding: Some(binding.clone()),
         application: Some(application),

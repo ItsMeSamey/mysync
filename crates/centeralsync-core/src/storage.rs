@@ -5,26 +5,52 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) fn directory(path: &Path, create: bool) -> Result<Dir> {
-    let mut anchor = PathBuf::new();
-    let mut names = Vec::new();
-    for part in path.components() {
-        match part {
-            Component::Prefix(prefix) => anchor.push(prefix.as_os_str()),
-            Component::RootDir => anchor.push(part.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(name) => names.push(name),
-            Component::ParentDir => return Err(Error::UnsafePath(path.display().to_string())),
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryOpen {
+    Existing,
+    Create,
+    Chosen,
+}
+
+impl DirectoryOpen {
+    fn for_create(create: bool) -> Self {
+        if create { Self::Create } else { Self::Existing }
+    }
+
+    fn open_error(self, error: std::io::Error) -> Error {
+        if matches!(self, Self::Chosen) && error.kind() == std::io::ErrorKind::NotFound {
+            Error::ChosenFolderUnavailable
+        } else {
+            error.into()
         }
     }
-    if anchor.as_os_str().is_empty() {
-        anchor.push(".");
+
+    pub(super) fn open(self, path: &Path) -> Result<Dir> {
+        let mut anchor = PathBuf::new();
+        let mut names = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Prefix(prefix) => anchor.push(prefix.as_os_str()),
+                Component::RootDir => anchor.push(part.as_os_str()),
+                Component::CurDir => {}
+                Component::Normal(name) => names.push(name),
+                Component::ParentDir => return Err(Error::UnsafePath(path.display().to_string())),
+            }
+        }
+        if anchor.as_os_str().is_empty() {
+            anchor.push(".");
+        }
+        let mut dir = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())
+            .map_err(|error| self.open_error(error))?;
+        for name in names {
+            dir = child_directory(&dir, name, self)?;
+        }
+        Ok(dir)
     }
-    let mut dir = Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
-    for name in names {
-        dir = child_directory(&dir, name, create)?;
-    }
-    Ok(dir)
+}
+
+pub(crate) fn directory(path: &Path, create: bool) -> Result<Dir> {
+    DirectoryOpen::for_create(create).open(path)
 }
 
 /// Reopen a directory's ancestry with the same no-follow component policy as
@@ -59,7 +85,7 @@ pub(crate) fn directory_ancestry(path: &Path, pinned: &Dir) -> Result<Vec<(u64, 
     };
     let mut ancestors = vec![identity(&dir)?];
     for name in names {
-        dir = child_directory(&dir, name, false)?;
+        dir = child_directory(&dir, name, DirectoryOpen::Existing)?;
         ancestors.push(identity(&dir)?);
     }
     if ancestors.last() != Some(&identity(pinned)?) {
@@ -84,10 +110,13 @@ pub(crate) fn sync_directory(dir: &Dir) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn child_directory(parent: &Dir, name: &std::ffi::OsStr, create: bool) -> Result<Dir> {
+fn child_directory(parent: &Dir, name: &std::ffi::OsStr, access: DirectoryOpen) -> Result<Dir> {
     let child = match parent.open_dir_nofollow(name) {
         Ok(dir) => dir,
-        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if matches!(access, DirectoryOpen::Create)
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
             match parent.create_dir(name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -95,12 +124,12 @@ fn child_directory(parent: &Dir, name: &std::ffi::OsStr, create: bool) -> Result
             }
             parent.open_dir_nofollow(name)?
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(access.open_error(error)),
     };
     #[cfg(unix)]
-    if create {
-        // A retry may find a child whose creation was visible before its parent
-        // sync failed. Make that entry durable before publishing anything below it.
+    if !matches!(access, DirectoryOpen::Existing) {
+        // A picker may have just created the directory. Persist its entry before
+        // publishing an attachment, including on a retry after a failed parent sync.
         sync_directory(parent)?;
     }
     Ok(child)
@@ -115,7 +144,7 @@ pub(crate) fn parent(root: &Dir, path: &str, create: bool) -> Result<(Dir, Strin
         .to_owned();
     let mut dir = root.try_clone()?;
     for part in parts {
-        dir = child_directory(&dir, part.as_ref(), create)?;
+        dir = child_directory(&dir, part.as_ref(), DirectoryOpen::for_create(create))?;
     }
     Ok((dir, name))
 }

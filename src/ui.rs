@@ -4088,7 +4088,9 @@ async fn create_or_attach(
     owner: native_completed::Owners,
 ) -> Result<SyncOutcome, String> {
     owner.new_operation();
-    let mut engine = SyncEngine::open_default().map_err(|error| error.to_string())?;
+    let mut engine = SyncEngine::open_default()
+        .map_err(|error| error.to_string())?
+        .with_existing_attachment_roots();
     let set = if let Some(available) = attach {
         engine
             .attach_set_for_account_with_mode(&available, name, path, groups, mode)

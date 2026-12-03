@@ -503,7 +503,7 @@ impl SyncEngine {
                 .await;
         }
         check_groups(&client, account_id, &group_ids).await?;
-        let root = storage::directory(&local_root, true)?;
+        let root = self.attachment_roots.open(&local_root)?;
         self.check_private_storage_overlap(&local_root, &root)?;
         self.check_root_ownership(&local_root, &root, None)?;
         self.check_pending_root_ownership(&local_root, &root, None)?;
@@ -635,7 +635,7 @@ impl SyncEngine {
             Some(bundle) => bundle,
             None => sync_access::inspect_sync_bundle(&client, &set, mode).await?,
         };
-        let root = storage::directory(&local_root, true)?;
+        let root = self.attachment_roots.open(&local_root)?;
         self.check_private_storage_overlap(&local_root, &root)?;
         self.check_root_ownership(&local_root, &root, None)?;
         self.check_pending_root_ownership(&local_root, &root, None)?;

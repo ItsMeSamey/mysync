@@ -34,6 +34,8 @@ mod recase;
 #[cfg(test)]
 mod receive_only_integration_tests;
 #[cfg(test)]
+mod selected_folder_tests;
+#[cfg(test)]
 mod staged_creation_integration_tests;
 mod storage;
 mod unicode17_lowercase;
@@ -90,6 +92,8 @@ pub enum Error {
     FolderContentUnavailable { path: String },
     #[error("Folder name is too long. Shorten it and try again.")]
     SyncNameTooLong,
+    #[error("The chosen folder is unavailable. Restore it and retry, or choose another folder.")]
+    ChosenFolderUnavailable,
     #[error("sync space does not exist: {0}")]
     UnknownSet(String),
     #[error("Confirm the account for this folder before syncing")]
@@ -461,6 +465,7 @@ struct NativeSession {
 }
 
 pub struct SyncEngine {
+    attachment_roots: storage::DirectoryOpen,
     native_session: Option<NativeSession>,
     managed_binding: Option<managed_existing::ManagedStoreBinding>,
     application: Option<ApplicationScope>,
@@ -485,6 +490,13 @@ pub use managed_existing::{
 pub use root_proof::{DirectoryIdentity, RootProof, RootSnapshot};
 
 impl SyncEngine {
+    /// Save new attachments only in directories already present, such as a folder
+    /// selected in a native picker. This also applies when a failed save is retried.
+    pub fn with_existing_attachment_roots(mut self) -> Self {
+        self.attachment_roots = storage::DirectoryOpen::Chosen;
+        self
+    }
+
     /// The actual retained native controller admits Begin before installing this
     /// transport. Once selected, data errors never fall back to ordinary IPC.
     pub fn set_native_folder_session(
@@ -639,6 +651,7 @@ impl SyncEngine {
                 validate_config(&config)?;
                 application_scope::check_config(&config, None)?;
                 let mut engine = Self {
+                    attachment_roots: storage::DirectoryOpen::Create,
                     managed_binding: None,
                     native_session: None,
                     application,
@@ -672,6 +685,7 @@ impl SyncEngine {
         validate_config(&config)?;
         application_scope::check_config(&config, application.as_ref())?;
         let mut engine = Self {
+            attachment_roots: storage::DirectoryOpen::Create,
             managed_binding: None,
             native_session: None,
             application,
@@ -790,7 +804,7 @@ impl SyncEngine {
         if name.trim().len() > 240 {
             return Err(Error::SyncNameTooLong);
         }
-        let local_dir = storage::directory(&local_root, true)?;
+        let local_dir = self.attachment_roots.open(&local_root)?;
         self.check_private_storage_overlap(&local_root, &local_dir)?;
         self.check_root_ownership(&local_root, &local_dir, None)?;
         self.check_pending_root_ownership(&local_root, &local_dir, Some(&id))?;

@@ -282,6 +282,7 @@ impl ManagedExistingEngine {
         }
         run.validate_set(&config.sets[0])?;
         let mut engine = SyncEngine {
+            attachment_roots: storage::DirectoryOpen::Create,
             native_session: None,
             application: Some(application),
             managed_binding: Some(binding),

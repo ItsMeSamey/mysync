@@ -1768,6 +1768,177 @@ class DocumentSafetyTest {
         }
     }
 
+    @Config(sdk = [28, 35])
+    @Test fun unnamedChildCannotPublishDeletionAfterAnEmptyScanAndReopenedRetryKeepsRestoredBytes() {
+        val baseline = linkedMapOf("keep.txt" to entry(original))
+        val (set, remote) = prepareRetrySync(baseline)
+        provider.add("keep.txt", original)
+        remote.publish("keep.txt", baseline.getValue("keep.txt"), original)
+        val grants = CursorReviewGrants(tree)
+        repository = retryRepository(grants = grants)
+        assertEquals(SyncReport(), runBlocking { repository.sync(set) })
+        val selected = repository.sets().single()
+        val preferences = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        val savedSets = preferences.getString("sets", null)
+        val saved = preferences.getString("manifest.${set.id}", null)
+        val mutations = provider.mutationCounts()
+        provider.remove("keep.txt")
+        provider.queryCalls = 0
+        var restoredId: String? = null
+        provider.afterChildQuery = { parent, identitiesOnly ->
+            if (parent == "root" && !identitiesOnly) {
+                // The first cursor is already a genuine empty snapshot. Restore
+                // bytes before the deletion's ordinary prepublication lookup.
+                provider.afterChildQuery = null
+                restoredId = provider.add("keep.txt", original)
+                provider.unnamedChildIds += checkNotNull(restoredId)
+            }
+        }
+        val failure = try {
+            runCatching { runBlocking { repository.sync(selected) } }.exceptionOrNull()
+        } finally {
+            provider.afterChildQuery = null
+        }
+        assertNotNull(restoredId)
+        // The old implementation appends a false tombstone here. A legitimate
+        // durable observation from the initial empty snapshot is allowed below.
+        assertTrue(remote.appendedPaths.isEmpty())
+        assertEquals(baseline, remote.reduced())
+        assertNotNull(failure)
+        assertEquals("Provider returned an unnamed document", failure?.message)
+        assertEquals(listOf(checkNotNull(restoredId)), provider.unnamedChildNameReads)
+        assertEquals(2, provider.queryCalls)
+        assertEquals(saved, preferences.getString("manifest.${set.id}", null))
+        assertEquals(savedSets, preferences.getString("sets", null))
+        assertEquals(selected, repository.sets().single())
+        assertNull(finishingManifest(selected))
+        assertEquals(1, retryRows(selected, RetryProgressStore.REVISIONS_TABLE, "observed"))
+        assertEquals(0, retryRows(selected, RetryProgressStore.REVISIONS_TABLE, "applied"))
+        val observation = unnamedChildReviewObservation(selected, "keep.txt")
+        assertEquals(baseline, parseManifest(checkNotNull(observation.first)))
+        assertTrue(parseManifest(observation.second).getValue("keep.txt").deleted)
+        assertEquals(0, remote.fileWrites)
+        assertEquals(0, remote.fileReads)
+        assertEquals(mutations, provider.mutationCounts())
+        assertEquals(listOf("keep.txt"), provider.names())
+        assertArrayEquals(original, provider.bytes("keep.txt"))
+        assertEquals(mapOf(tree to 3), grants.held)
+        assertTrue(grants.taken.isEmpty())
+        assertTrue(grants.released.isEmpty())
+        assertEquals(0, provider.openChildCursors)
+        assertFalse(repository.busy.value)
+
+        provider.unnamedChildIds.clear()
+        retryTimeMs = 2_000L
+        repository = retryRepository(grants = grants)
+        assertEquals(observation, unnamedChildReviewObservation(selected, "keep.txt"))
+        val report = runBlocking { repository.sync(repository.sets().single()) }
+        assertEquals(1, report.uploaded)
+        assertEquals(0, report.downloaded)
+        assertEquals(0, report.conflicts)
+        assertEquals(listOf("keep.txt"), remote.appendedPaths)
+        val recovered = remote.reduced().getValue("keep.txt")
+        assertFalse(recovered.deleted)
+        assertEquals(sha256(original), recovered.hash)
+        assertEquals(remote.reduced(), savedManifest(selected))
+        assertEquals(0, retryRows(selected, RetryProgressStore.REVISIONS_TABLE, "observed"))
+        assertNull(finishingManifest(selected))
+        assertNull(repository.lastError())
+        assertArrayEquals(original, provider.bytes("keep.txt"))
+        assertEquals(mutations, provider.mutationCounts())
+        assertEquals(mapOf(tree to 3), grants.held)
+        assertTrue(grants.taken.isEmpty())
+        assertTrue(grants.released.isEmpty())
+    }
+
+    @Config(sdk = [28, 35])
+    @Test fun unnamedFinalChildCannotCheckpointAfterRequiredRowAndPreservesPublishedUploadForRetry() {
+        for (query in listOf(2, 3)) {
+            prepareProvider()
+            val (set, remote) = prepareRetrySync(emptyMap())
+            provider.add("a.txt", original)
+            val retained = ".centeralsync-stage-unnamed-review"
+            val retainedId = provider.add(retained, incoming)
+            val grants = CursorReviewGrants(tree)
+            repository = retryRepository(grants = grants)
+            val preferences = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+            val savedSets = preferences.getString("sets", null)
+            val saved = preferences.getString("manifest.${set.id}", null)
+            val mutations = provider.mutationCounts()
+            provider.queryCalls = 0
+            provider.childRowsRead = 0
+            provider.unnamedChildIds += retainedId
+            provider.unnamedChildNamesAtQuery = query
+
+            // Scan names and counts are complete. The before/after final binding
+            // cursor has a.txt first, then a valid ID whose name is unknown.
+            val failure = runCatching { runBlocking { repository.sync(set) } }.exceptionOrNull()
+            assertEquals(saved, preferences.getString("manifest.${set.id}", null))
+            assertEquals(savedSets, preferences.getString("sets", null))
+            assertNotNull(failure)
+            assertEquals("Provider returned an unnamed document", failure?.message)
+            assertEquals(query, provider.queryCalls)
+            assertEquals(2 * query, provider.childRowsRead)
+            assertEquals(listOf(retainedId), provider.unnamedChildNameReads)
+            assertEquals(listOf("a.txt"), remote.appendedPaths)
+            val published = remote.reduced()
+            assertEquals(setOf("a.txt"), published.keys)
+            assertFalse(published.getValue("a.txt").deleted)
+            assertEquals(sha256(original), published.getValue("a.txt").hash)
+            assertEquals(1, remote.fileWrites)
+            assertEquals(0, remote.fileReads)
+            assertEquals(emptyMap<String, Entry>(), savedManifest(set))
+            assertEquals(0L, repository.sets().single().lastSyncMs)
+            assertNull(finishingManifest(set))
+            assertEquals(1, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            assertEquals(0, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "applied"))
+            val observation = unnamedChildReviewObservation(set, "a.txt")
+            assertNull(observation.first)
+            assertEquals(published, parseManifest(observation.second))
+            assertEquals(mutations, provider.mutationCounts())
+            assertEquals(listOf("a.txt", retained), provider.names())
+            assertArrayEquals(original, provider.bytes("a.txt"))
+            assertArrayEquals(incoming, provider.bytes(retained))
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+            assertEquals(0, provider.openChildCursors)
+            assertFalse(repository.busy.value)
+
+            provider.unnamedChildIds.clear()
+            provider.unnamedChildNamesAtQuery = null
+            repository = retryRepository(grants = grants)
+            assertEquals(observation, unnamedChildReviewObservation(set, "a.txt"))
+            assertEquals(SyncReport(), runBlocking { repository.sync(repository.sets().single()) })
+            assertEquals(published, savedManifest(set))
+            assertEquals(published, remote.reduced())
+            assertEquals(listOf("a.txt"), remote.appendedPaths)
+            assertEquals(1, remote.fileWrites)
+            assertEquals(0, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            assertNull(finishingManifest(set))
+            assertTrue(repository.sets().single().lastSyncMs > 0)
+            assertNull(repository.lastError())
+            assertEquals(mutations, provider.mutationCounts())
+            assertArrayEquals(original, provider.bytes("a.txt"))
+            assertArrayEquals(incoming, provider.bytes(retained))
+            assertEquals(mapOf(tree to 3), grants.held)
+            assertTrue(grants.taken.isEmpty())
+            assertTrue(grants.released.isEmpty())
+        }
+    }
+
+    private fun unnamedChildReviewObservation(set: SyncSet, path: String): Pair<String?, String> =
+        SQLiteDatabase.openDatabase(context.getDatabasePath(RetryProgressStore.DATABASE_NAME).absolutePath,
+            null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { database ->
+            database.rawQuery("SELECT before_json,entry_json FROM retry_revisions WHERE set_id=? AND kind='observed' AND path=?",
+                arrayOf(set.id, path)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                val saved = (if (cursor.isNull(0)) null else cursor.getString(0)) to cursor.getString(1)
+                assertFalse(cursor.moveToNext())
+                saved
+            }
+        }
+
     private fun cursorReviewRawState() = context.getSharedPreferences("sync", Context.MODE_PRIVATE).all
         .filterKeys { it != "last_error" && it != FOLDER_SYNC_NOTICE_KEY }
 
@@ -5670,6 +5841,9 @@ class DocumentSafetyTest {
         var prematureEnumerationAtQuery: Int? = null
         var prematureEnumerationParent: String? = null
         val prematureStops = mutableListOf<Pair<Int, Int>>()
+        val unnamedChildIds = mutableSetOf<String>()
+        var unnamedChildNamesAtQuery: Int? = null
+        val unnamedChildNameReads = mutableListOf<String>()
         var discardStageWrites = false
         var shortStageWriteBytes: Int? = null
         var crashAfterShortStageWrite = false
@@ -5757,6 +5931,9 @@ class DocumentSafetyTest {
                 childQuery && (prematureEnumerationAtQuery == null || prematureEnumerationAtQuery == queryCalls) &&
                     (prematureEnumerationParent == null || prematureEnumerationParent == DocumentsContract.getDocumentId(uri))
             }
+            val unnamedIds = unnamedChildIds.toSet().takeIf {
+                childQuery && (unnamedChildNamesAtQuery == null || unnamedChildNamesAtQuery == queryCalls)
+            }.orEmpty()
             if (childQuery) {
                 openChildCursors++
                 peakChildCursors = maxOf(peakChildCursors, openChildCursors)
@@ -5775,7 +5952,12 @@ class DocumentSafetyTest {
                 override fun getString(column: Int): String? {
                     if (failedScan && (scanFailureBoundary == "columns" ||
                             (scanFailureBoundary == "mime" && column == 2))) throw checkNotNull(scanFailure)
-                    return super.getString(column)
+                    val value = super.getString(column)
+                    if (childQuery && columns[column] == DocumentsContract.Document.COLUMN_DISPLAY_NAME && value == null) {
+                        unnamedChildNameReads += checkNotNull(super.getString(
+                            getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)))
+                    }
+                    return value
                 }
                 override fun getLong(column: Int): Long {
                     if (failedScan && scanFailureBoundary == "modified") throw checkNotNull(scanFailure)
@@ -5804,7 +5986,7 @@ class DocumentSafetyTest {
             visible.forEach { node ->
                 cursor.addRow(columns.map { column -> when (column) {
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID -> listedDocumentIds[node.id] ?: node.id
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME -> node.name
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME -> if (node.id in unnamedIds) null else node.name
                     DocumentsContract.Document.COLUMN_MIME_TYPE -> if (node.directory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED -> 123L
                     DocumentsContract.Document.COLUMN_SIZE -> node.file.length()

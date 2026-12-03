@@ -2127,7 +2127,8 @@ class SyncRepository internal constructor(
                 operationContext.ensureActive()
                 if (!more) break
                 visitedRows++
-                val name = scanAccess("read folder entry", prefix) { it.getString(1) } ?: continue
+                val name = scanAccess("read folder entry", prefix) { it.getString(1) }
+                    ?: error("Provider returned an unnamed document")
                 if (name !in names) continue
                 check(name !in found) { "Provider returned duplicate document names: $name" }
                 val id = scanAccess("read folder entry", prefix) { it.getString(0) }
@@ -2795,7 +2796,8 @@ class SyncRepository internal constructor(
             var visitedRows = 0
             while (cursor.moveToNext()) {
                 visitedRows++
-                if (cursor.getString(1) == name) {
+                val childName = cursor.getString(1) ?: error("Provider returned an unnamed document")
+                if (childName == name) {
                     check(found == null) { "Provider returned duplicate document names: $name" }
                     val id = cursor.getString(0)
                     found = Child(id, DocumentsContract.buildDocumentUriUsingTree(tree, id),

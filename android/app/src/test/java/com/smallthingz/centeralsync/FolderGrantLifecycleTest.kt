@@ -223,7 +223,7 @@ class FolderGrantLifecycleTest {
         assertNull(repository.lastError())
     }
 
-    @Test fun equivalentSharedTreeIsKeptUntilItsLastAttachedOwnerIsRemoved() {
+    @Test @Config(sdk = [28, 35]) fun equivalentSharedTreeIsKeptUntilItsLastAttachedOwnerIsRemoved() {
         val first = add()
         val alias = Uri.parse("content://test.documents/tree/%72oot")
         val secondId = "b".repeat(32)
@@ -232,17 +232,17 @@ class FolderGrantLifecycleTest {
             .put("tree_uri", alias.toString()).put("group_ids", JSONArray()).put("last_sync_ms", 0))
         assertTrue(prefs.edit().putString("sets", values.toString()).commit())
         val backend = foregroundBackend()
-        runBlocking { backend.execute(SyncForegroundAction.Remove(first.id)) }
+        runBlocking { backend.execute(SyncForegroundAction.Remove(first)) }
         assertEquals(first, backend.snapshot().detachedFolder)
         assertEquals(3, grants.held[tree])
         assertTrue(grants.released.isEmpty())
-        runBlocking { backend.execute(SyncForegroundAction.Remove(first.id)) }
+        runBlocking { backend.execute(SyncForegroundAction.Remove(first)) }
         assertNull("An already absent row must not replay the previous confirmation", backend.snapshot().detachedFolder)
         val second = repository.sets().single()
         // A subsequent discovery error does not turn the completed local removal into a failure.
         accountProvider.account = null
         assertThrows(IllegalStateException::class.java) {
-            runBlocking { backend.execute(SyncForegroundAction.Remove(secondId)) }
+            runBlocking { backend.execute(SyncForegroundAction.Remove(second)) }
         }
         assertEquals(second, backend.snapshot().detachedFolder)
         assertTrue(backend.snapshot().errors.isNotEmpty())
@@ -289,7 +289,7 @@ class FolderGrantLifecycleTest {
         }
     }
 
-    @Test fun failedAtomicRemovalRestoresSetManifestAndNeverReleasesAccess() {
+    @Test @Config(sdk = [28, 35]) fun failedAtomicRemovalRestoresSetManifestAndNeverReleasesAccess() {
         val set = add()
         assertTrue(prefs.edit().putString("manifest.${set.id}", "retained manifest").commit())
         val before = prefs.getString("sets", null)
@@ -297,7 +297,7 @@ class FolderGrantLifecycleTest {
         repository = usingPreferences(failing)
         val backend = foregroundBackend()
         failing.failNext = true
-        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(SyncForegroundAction.Remove(set.id)) } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(SyncForegroundAction.Remove(set)) } }
         assertNull(backend.snapshot().detachedFolder)
         assertEquals(before, prefs.getString("sets", null))
         assertEquals("retained manifest", prefs.getString("manifest.${set.id}", null))
@@ -306,11 +306,11 @@ class FolderGrantLifecycleTest {
         assertTrue(grants.released.isEmpty())
     }
 
-    @Test fun failedReleaseRetainsDurableRetryAndOrdinarySyncFinishesAfterRecreation() {
+    @Test @Config(sdk = [28, 35]) fun failedReleaseRetainsDurableRetryAndOrdinarySyncFinishesAfterRecreation() {
         val set = add()
         val backend = foregroundBackend()
         grants.failBeforeRelease = true
-        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(SyncForegroundAction.Remove(set.id)) } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(SyncForegroundAction.Remove(set)) } }
         // A missing row alone is not a successful Remove: its cleanup still failed.
         assertNull(backend.snapshot().detachedFolder)
         assertTrue(repository.sets().isEmpty())

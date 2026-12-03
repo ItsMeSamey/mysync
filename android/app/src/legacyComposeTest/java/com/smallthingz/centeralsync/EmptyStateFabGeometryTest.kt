@@ -1415,7 +1415,7 @@ class EmptyStateFabGeometryTest {
                     it.maxValue() > 0f && it.value() >= it.maxValue() - .5f
                 } == true
             }
-            assertTrue(owner.submit(SyncForegroundAction.Remove(id)))
+            assertTrue(owner.submit(SyncForegroundAction.Remove(owner.state.value.snapshot.sets.single { it.id == id })))
             val label = "Detached local folder: $name"
             awaitFrame(decor, "named local detachment alongside existing warning") {
                 !owner.state.value.busy && owner.state.value.snapshot.detachedFolder?.id == id &&

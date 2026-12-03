@@ -119,6 +119,41 @@ class SyncSharingProjectionTest {
 class AvailableFolderAccessLifetimeTest {
     private val account = "a".repeat(64)
 
+    @Test fun nonOwningDiscoveryRetainsConfirmationUntilSuccessfulPublication() = kotlinx.coroutines.runBlocking {
+        val access = AvailableFolderAccessLifetime<String>()
+        val current = "current publication"
+        val next = "next publication"
+        access.discover { current }
+        val rejected = IllegalStateException("stale discovery rejected")
+        val attempted = runCatching {
+            access.discover(invalidateCurrent = false) {
+                assertTrue(access.isCurrent(current))
+                throw rejected
+            }
+        }
+        assertSame(rejected, attempted.exceptionOrNull())
+        assertTrue(access.isCurrent(current))
+        assertFalse(access.isCurrent(next))
+
+        assertEquals(next, access.discover(invalidateCurrent = false) {
+            assertTrue(access.isCurrent(current))
+            next
+        })
+        assertFalse(access.isCurrent(current))
+        assertTrue(access.isCurrent(next))
+
+        val currentFailure = IllegalStateException("current discovery failed")
+        assertSame(currentFailure, runCatching {
+            access.discover {
+                assertFalse(access.isCurrent(next))
+                throw currentFailure
+            }
+        }.exceptionOrNull())
+        assertFalse(access.isCurrent(next))
+        access.discover { next }
+        assertTrue(access.isCurrent(next))
+    }
+
     @Test fun retainedAvailableFolderNeedsFreshAccessBeforeSetup() {
         val previouslyWritable = AvailableSet("b".repeat(32), "Private folder", account, true)
         val previouslyReadOnly = previouslyWritable.copy(canWrite = false)
@@ -155,7 +190,10 @@ class AvailableFolderAccessLifetimeTest {
         var shareCalls = 0
         assertEquals(owner, access.discover { owner })
         assertTrue(access.isCurrent(owner))
-        assertEquals(owner, access.refreshGroups { owner })
+        val equalOwner = String(owner.toCharArray())
+        assertEquals(owner, equalOwner)
+        assertNotSame(owner, equalOwner)
+        assertEquals(equalOwner, access.refreshGroups { equalOwner })
         assertTrue(access.isCurrent(owner))
 
         val unconfirmed = IllegalStateException("sharing result was lost")

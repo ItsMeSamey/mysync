@@ -323,20 +323,22 @@ class StandaloneSyncGenerationTest {
         assertTrue(backend.snapshot().sets.single().lastSyncMs > 0)
     }
 
-    @Test fun staleRemovalSettlesLocalSetBeforeRejectingDiscoveryAndClearingOldChoices() {
+    @Test @Config(sdk = [28, 35]) fun staleRemovalSettlesLocalSetBeforeRejectingDiscoveryAndClearingOldChoices() {
         saveFolder()
         val backend = RepositorySyncForegroundBackend(application)
         runBlocking { backend.execute(SyncForegroundAction.RefreshAndSync) }
         val origin = preferences.getString("origin", null)
         assertFalse(backend.snapshot().groups.isEmpty())
         assertFalse(backend.snapshot().available.isEmpty())
+        assertTrue(backend.snapshot().availableAccessCurrent)
+        val reviewed = backend.snapshot().sets.single()
         val acceptedBefore = endpoint.accepted.size
         val previousQueries = documents.queries
         endpoint.generation = OWNER_TWO
 
         val failure = assertThrows(CenteralRequestRejected::class.java) {
             runBlocking {
-                backend.execute(SyncForegroundAction.Remove(SET_ID), SyncAccountAdmission(ACCOUNT, null, OWNER_ONE))
+                backend.execute(SyncForegroundAction.Remove(reviewed), SyncAccountAdmission(ACCOUNT, null, OWNER_ONE))
             }
         }
 
@@ -350,6 +352,7 @@ class StandaloneSyncGenerationTest {
         assertNull(backend.snapshot().accountId)
         assertTrue(backend.snapshot().groups.isEmpty())
         assertTrue(backend.snapshot().available.isEmpty())
+        assertFalse(backend.snapshot().availableAccessCurrent)
         assertTrue(backend.snapshot().errors.any { it.contains("Provider session changed") })
 
         runBlocking { backend.execute(SyncForegroundAction.RefreshAndSync) }
@@ -358,6 +361,7 @@ class StandaloneSyncGenerationTest {
         assertEquals(OWNER_TWO, backend.snapshot().providerGeneration)
         assertTrue(backend.snapshot().sets.isEmpty())
         assertTrue(backend.snapshot().errors.isEmpty())
+        assertTrue(backend.snapshot().availableAccessCurrent)
     }
 
     @Test fun localPickerCancellationDoesNotRequireOrCaptureCurrentProviderOwner() {
@@ -420,22 +424,24 @@ class StandaloneSyncGenerationTest {
         assertTrue(backend.snapshot().errors.isEmpty())
     }
 
-    @Test fun staleDeferredRemovalKeepsNewerDiscoveryWhileSettlingOnlyLocalSet() {
+    @Test @Config(sdk = [28, 35]) fun staleDeferredRemovalKeepsNewerDiscoveryWhileSettlingOnlyLocalSet() {
         saveFolder()
         endpoint.generation = OWNER_TWO
         val backend = RepositorySyncForegroundBackend(application)
         runBlocking { backend.execute(SyncForegroundAction.RefreshAndSync) }
         val newer = backend.snapshot()
+        val reviewed = backend.snapshot().sets.single()
         val acceptedBefore = endpoint.accepted.size
         val previousQueries = documents.queries
         val origin = preferences.getString("origin", null)
         assertEquals(OWNER_TWO, newer.providerGeneration)
         assertFalse(newer.groups.isEmpty())
         assertFalse(newer.available.isEmpty())
+        assertTrue(newer.availableAccessCurrent)
 
         val failure = assertThrows(CenteralRequestRejected::class.java) {
             runBlocking {
-                backend.execute(SyncForegroundAction.Remove(SET_ID), SyncAccountAdmission(ACCOUNT, null, OWNER_ONE))
+                backend.execute(SyncForegroundAction.Remove(reviewed), SyncAccountAdmission(ACCOUNT, null, OWNER_ONE))
             }
         }
 
@@ -449,6 +455,7 @@ class StandaloneSyncGenerationTest {
         assertEquals(newer.accountId, backend.snapshot().accountId)
         assertEquals(newer.groups, backend.snapshot().groups)
         assertEquals(newer.available, backend.snapshot().available)
+        assertTrue(backend.snapshot().availableAccessCurrent)
 
         runBlocking {
             backend.execute(SyncForegroundAction.RefreshAndSync, SyncAccountAdmission(ACCOUNT, null, OWNER_TWO))
@@ -458,8 +465,61 @@ class StandaloneSyncGenerationTest {
         assertTrue(backend.snapshot().sets.isEmpty())
         assertEquals(OWNER_TWO, backend.snapshot().providerGeneration)
         assertTrue(backend.snapshot().errors.isEmpty())
+        assertTrue(backend.snapshot().availableAccessCurrent)
     }
 
+
+    @Test @Config(sdk = [28, 35])
+    fun unboundRefreshAndRemovalInvalidateFailedDiscoveryAndReconfirmOnSuccess() {
+        saveFolder()
+        val backend = RepositorySyncForegroundBackend(application)
+        runBlocking { backend.execute(SyncForegroundAction.RefreshAndSync) }
+        for (removing in listOf(false, true)) {
+            val before = backend.snapshot()
+            val reviewed = before.sets.single()
+            val saved = preferences.getString("sets", null)
+            val previousQueries = documents.queries
+            assertTrue(before.availableAccessCurrent)
+            assertFalse(before.groups.isEmpty())
+            assertFalse(before.available.isEmpty())
+            val discoveryFailure = IllegalStateException("owned full discovery failure")
+            endpoint.afterAccepted = { request ->
+                if (request.operation == "list_resources") throw discoveryFailure
+            }
+            val action = if (removing) SyncForegroundAction.Remove(reviewed)
+                else SyncForegroundAction.RefreshAndSync
+            val failure = assertThrows(IllegalStateException::class.java) {
+                runBlocking { backend.execute(action) }
+            }
+            // Coroutine stack recovery may copy the exception across the IO boundary.
+            assertEquals(discoveryFailure.javaClass, failure.javaClass)
+            assertEquals(discoveryFailure.message, failure.message)
+            val failed = backend.snapshot()
+            assertNull(failed.accountId)
+            assertNull(failed.providerGeneration)
+            assertTrue(failed.groups.isEmpty())
+            assertTrue(failed.available.isEmpty())
+            assertFalse(failed.availableAccessCurrent)
+            assertEquals(previousQueries, documents.queries)
+            if (removing) {
+                assertTrue(SyncRepository(application).sets().isEmpty())
+                assertEquals(reviewed, failed.detachedFolder)
+            } else {
+                assertEquals(saved, preferences.getString("sets", null))
+                assertEquals(before.sets, failed.sets)
+                assertNull(failed.detachedFolder)
+            }
+
+            endpoint.afterAccepted = null
+            runBlocking { backend.execute(SyncForegroundAction.RefreshAndSync) }
+            val confirmed = backend.snapshot()
+            assertEquals(OWNER_ONE, confirmed.providerGeneration)
+            assertTrue(confirmed.availableAccessCurrent)
+            assertFalse(confirmed.groups.isEmpty())
+            assertFalse(confirmed.available.isEmpty())
+            assertTrue(confirmed.errors.isEmpty())
+        }
+    }
 
     @Test fun pauseResumeUsesStandaloneOwnerAdmissionAndDoesNotRebindAStaleProvider() {
         saveFolder()

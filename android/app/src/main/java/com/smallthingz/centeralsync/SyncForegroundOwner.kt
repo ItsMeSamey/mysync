@@ -28,7 +28,7 @@ internal sealed interface SyncForegroundAction {
     data class ReviewSharing(val expectedSet: SyncSet, val groupId: String) : SyncForegroundAction
     data class ReviewGroupSharing(val expectedSet: SyncSet, val groupId: String, val isRevocation: Boolean) : SyncForegroundAction
     data class ApplySharing(val review: SyncSharingReview) : SyncForegroundAction
-    data class Remove(val id: String) : SyncForegroundAction
+    data class Remove(val expectedSet: SyncSet) : SyncForegroundAction
     data class ConfirmAccount(val expectedSet: SyncSet, val accountId: String) : SyncForegroundAction
     data class PrepareFolderSelection(val operation: PendingFolderOperation, val preparationId: String) : SyncForegroundAction
     data class CancelPreparedFolderSelection(val preparationId: String) : SyncForegroundAction
@@ -167,8 +167,8 @@ internal class AvailableFolderAccessLifetime<Owner : Any> {
     fun isCurrent(owner: Owner?): Boolean = owner != null && owner == confirmed
     fun invalidate() { confirmed = null }
 
-    suspend fun discover(operation: suspend () -> Owner): Owner {
-        invalidate()
+    suspend fun discover(invalidateCurrent: Boolean = true, operation: suspend () -> Owner): Owner {
+        if (invalidateCurrent) invalidate()
         return operation().also { confirmed = it }
     }
 
@@ -261,17 +261,18 @@ internal class RepositorySyncForegroundBackend(
         }
     }
 
-    private suspend fun discover(expectedOwner: DiscoveryOwner?): DiscoveryOwner = availableFolderAccess.discover {
-        if (discoveryOwner === expectedOwner) {
-            discoveryOwner = null
-            available = emptyList()
+    private suspend fun discover(expectedOwner: DiscoveryOwner?): DiscoveryOwner =
+        availableFolderAccess.discover(invalidateCurrent = discoveryOwner === expectedOwner) {
+            if (discoveryOwner === expectedOwner) {
+                discoveryOwner = null
+                available = emptyList()
+                groupCatalog = null
+            }
+            val discovery = repository.discover()
+            groupCatalog = discovery.groupCatalog
+            available = discovery.available
+            DiscoveryOwner(discovery.accountId, discovery.providerGeneration).also { discoveryOwner = it }
         }
-        groupCatalog = null
-        val discovery = repository.discover()
-        groupCatalog = discovery.groupCatalog
-        available = discovery.available
-        DiscoveryOwner(discovery.accountId, discovery.providerGeneration).also { discoveryOwner = it }
-    }
 
     private suspend fun refreshSharing(): DiscoveryOwner = availableFolderAccess.refreshGroups {
         groupCatalog = null
@@ -297,10 +298,14 @@ internal class RepositorySyncForegroundBackend(
             action is SyncForegroundAction.Remove || action is SyncForegroundAction.CancelPreparedFolderSelection) {
             "Refresh Files to verify the current Centeral session before continuing."
         }
+        // Unbound refresh and removal rediscovery own the current cache. A captured
+        // stale admission must not retire a later publication.
+        val refreshesCurrentCache = admission == null &&
+            (action == SyncForegroundAction.RefreshAndSync || action is SyncForegroundAction.Remove)
         var usedOwner = discoveryOwner?.takeIf { discovered ->
-            admission != null && !admission.providerGeneration.isNullOrBlank() &&
+            refreshesCurrentCache || (admission != null && !admission.providerGeneration.isNullOrBlank() &&
                 discovered.accountId.equals(admission.accountId, ignoreCase = true) &&
-                discovered.providerGeneration == admission.providerGeneration
+                discovered.providerGeneration == admission.providerGeneration)
         }
         try {
             repository.withAccountOperation(admission,
@@ -335,8 +340,7 @@ internal class RepositorySyncForegroundBackend(
                     is SyncForegroundAction.RefreshCompletedPeers -> repository.refreshCompletedPeers(action.set)
                     is SyncForegroundAction.CheckCompletedPeer -> repository.checkCompletedPeer(action.set, action.target)
                     is SyncForegroundAction.Remove -> {
-                        val removed = repository.sets().singleOrNull { it.id == action.id }
-                        repository.remove(action.id)
+                        val removed = repository.removeReviewed(action.expectedSet)
                         // Confirm a completed local removal, independently of later discovery.
                         detachedFolder = removed
                         usedOwner = discover(usedOwner)

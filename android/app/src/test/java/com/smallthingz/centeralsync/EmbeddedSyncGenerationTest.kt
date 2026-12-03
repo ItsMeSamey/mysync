@@ -438,14 +438,15 @@ class EmbeddedSyncGenerationTest {
         }
     }
 
-    @Test fun staleRemoveAdmissionStillSettlesLocalConfigurationBeforeRejectingRemoteDiscovery() {
+    @Test @Config(sdk = [28, 35]) fun staleRemoveAdmissionStillSettlesLocalConfigurationBeforeRejectingRemoteDiscovery() {
         saveFolders(FIRST_SET)
         val backend = RepositorySyncForegroundBackend(application)
+        val reviewed = backend.snapshot().sets.single()
         transport.accountGeneration++
 
         val failure = assertThrows(CenteralRequestRejected::class.java) {
             runBlocking {
-                backend.execute(SyncForegroundAction.Remove(FIRST_SET), SyncAccountAdmission(ACCOUNT, 1L))
+                backend.execute(SyncForegroundAction.Remove(reviewed), SyncAccountAdmission(ACCOUNT, 1L))
             }
         }
 

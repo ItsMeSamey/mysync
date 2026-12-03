@@ -15,6 +15,13 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -38,6 +45,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -3198,6 +3206,37 @@ class DocumentSafetyTest {
         else SyncRepository(selectedContext, grants, observationTimeMs = { retryTimeMs })
     }
 
+    private class ReviewedRemovalGrants : FolderGrantAccess {
+        val held = linkedMapOf<Uri, Int>()
+        val released = mutableListOf<Pair<Uri, Int>>()
+        var failRelease = false
+        override fun persisted() = held.toList()
+        override fun take(uri: Uri, modes: Int) { held[uri] = (held[uri] ?: 0) or modes }
+        override fun release(uri: Uri, modes: Int) {
+            check(!failRelease) { "owned release failure" }
+            released += uri to modes
+            val remaining = (held[uri] ?: 0) and modes.inv()
+            if (remaining == 0) held.remove(uri) else held[uri] = remaining
+        }
+    }
+
+    private fun reviewedRemovalBackend(grants: FolderGrantAccess): RepositorySyncForegroundBackend {
+        val remote = FakeSyncProvider()
+        remote.attachInfo(context, ProviderInfo().apply { authority = ProviderAccess.AUTHORITY; exported = true })
+        ShadowContentResolver.registerProviderInternal(ProviderAccess.AUTHORITY, remote)
+        val application = RuntimeEnvironment.getApplication()
+        shadowOf(application.packageManager).addOrUpdateProvider(ProviderInfo().apply {
+            authority = ProviderAccess.AUTHORITY
+            packageName = ProviderAccess.PACKAGE
+            name = "OwnedSyncProvider"
+            exported = true
+            readPermission = ProviderAccess.PERMISSION
+        })
+        shadowOf(application).grantPermissions(ProviderAccess.PERMISSION)
+        repository = retryRepository(grants = grants)
+        return RepositorySyncForegroundBackend(context, repository)
+    }
+
     // Inspect the real store without invoking open(), whose finishing recovery is
     // itself under test. Never share a database path with another fixture.
     private fun retryRows(set: SyncSet, table: String = RetryProgressStore.SETS_TABLE, kind: String? = null): Int {
@@ -4533,6 +4572,164 @@ class DocumentSafetyTest {
         assertEquals(sha256(edited), remote.reduced().getValue("a.txt").hash)
         assertEquals(remote.reduced(), savedManifest(set))
         assertEquals(0, retryRows(set))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun foregroundRemovalRejectsSameIdReattachmentAndPreservesOwnedFiles() {
+        val grants = ReviewedRemovalGrants()
+        val backend = reviewedRemovalBackend(grants)
+        val reviewed = runBlocking {
+            repository.add(tree, "Original", emptySet(), accountId = TEST_SYNC_ACCOUNT)
+        }
+        val queued = SyncForegroundAction.Remove(reviewed)
+        val replacementTree = DocumentsContract.buildTreeDocumentUri("test.documents", "other-root")
+        val healthyTree = DocumentsContract.buildTreeDocumentUri("test.documents", "healthy-root")
+        val healthyBytes = "healthy folder bytes".toByteArray()
+        provider.add("replacement.txt", incoming, parent = "other-root")
+        provider.add("healthy.txt", healthyBytes, parent = "healthy-root")
+        val writer = retryRepository(grants = grants)
+        runBlocking { writer.removeChecked(reviewed.id, reviewed) }
+        val replacement = runBlocking {
+            writer.add(replacementTree, "Replacement", emptySet(),
+                AvailableSet(reviewed.id, "Original", accountId = TEST_SYNC_ACCOUNT), accountId = TEST_SYNC_ACCOUNT)
+        }
+        val healthy = runBlocking {
+            writer.add(healthyTree, "Healthy", emptySet(), accountId = TEST_SYNC_ACCOUNT)
+        }
+        assertEquals(reviewed.id, replacement.id)
+        val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        val saved = prefs.getString("sets", null)
+        val manifest = prefs.getString("manifest.${reviewed.id}", null)
+        val pending = prefs.getString(PENDING_FOLDER_RELEASE_KEY, null)
+        val held = grants.held.toMap()
+        val releases = grants.released.toList()
+        val mutations = provider.mutationCounts()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { backend.execute(queued) }
+        }
+        assertTrue(failure.message.orEmpty().contains("folder changed"))
+        assertEquals(saved, prefs.getString("sets", null))
+        assertEquals(manifest, prefs.getString("manifest.${reviewed.id}", null))
+        assertEquals(pending, prefs.getString(PENDING_FOLDER_RELEASE_KEY, null))
+        assertEquals(listOf(replacement, healthy), retryRepository(grants = grants).sets())
+        assertEquals(held, grants.held)
+        assertEquals(releases, grants.released)
+        assertEquals(mutations, provider.mutationCounts())
+        assertNull(backend.snapshot().detachedFolder)
+        assertArrayEquals(original, provider.bytes("original.txt"))
+        assertArrayEquals(incoming, provider.bytes("replacement.txt"))
+        assertArrayEquals(healthyBytes, provider.bytes("healthy.txt"))
+
+        runBlocking { backend.execute(SyncForegroundAction.Remove(replacement)) }
+        assertEquals(replacement, backend.snapshot().detachedFolder)
+        assertEquals(listOf(healthy), retryRepository(grants = grants).sets())
+        assertEquals(mapOf(healthyTree to 3), grants.held)
+        assertArrayEquals(original, provider.bytes("original.txt"))
+        assertArrayEquals(incoming, provider.bytes("replacement.txt"))
+        assertArrayEquals(healthyBytes, provider.bytes("healthy.txt"))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun foregroundRemovalAcceptsCompletedProgressAndRetriesCommittedCleanup() {
+        val grants = ReviewedRemovalGrants()
+        val backend = reviewedRemovalBackend(grants)
+        val reviewed = runBlocking {
+            repository.add(tree, "Progress", emptySet(), accountId = TEST_SYNC_ACCOUNT)
+        }
+        val queued = SyncForegroundAction.Remove(reviewed)
+        val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        val initializing = prefs.getString("sets", null)
+        val reverse = SyncForegroundAction.Remove(reviewed.copy(resourceCreationPending = false))
+        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(reverse) } }
+        assertEquals(initializing, prefs.getString("sets", null))
+        val writer = retryRepository(grants = grants)
+        runBlocking { writer.sync(reviewed) }
+        val completed = writer.sets().single()
+        assertTrue(completed.lastSyncMs > reviewed.lastSyncMs)
+        assertTrue(reviewed.resourceCreationPending)
+        assertFalse(completed.resourceCreationPending)
+        assertFalse(completed.sameSharingConfiguration(reviewed))
+        val saved = prefs.getString("sets", null)
+        // Existing checked callers still require the exact row, including each
+        // of these independently changed progress/initialization fields.
+        for (strictReview in listOf(
+            completed.copy(lastSyncMs = reviewed.lastSyncMs),
+            completed.copy(resourceCreationPending = true),
+        )) {
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { repository.removeChecked(strictReview.id, strictReview) }
+            }
+            assertEquals(saved, prefs.getString("sets", null))
+        }
+        assertTrue(prefs.contains("manifest.${reviewed.id}"))
+        grants.failRelease = true
+        assertThrows(IllegalStateException::class.java) { runBlocking { backend.execute(queued) } }
+        assertTrue(retryRepository(grants = grants).sets().isEmpty())
+        assertFalse(prefs.contains("manifest.${reviewed.id}"))
+        assertEquals(1, JSONArray(prefs.getString(PENDING_FOLDER_RELEASE_KEY, "[]")).length())
+        assertNull(backend.snapshot().detachedFolder)
+        assertEquals(mapOf(tree to 3), grants.held)
+        assertArrayEquals(original, provider.bytes("original.txt"))
+
+        grants.failRelease = false
+        repository = retryRepository(grants = grants)
+        val reopened = RepositorySyncForegroundBackend(context, repository)
+        repeat(2) { runBlocking { reopened.execute(queued) } }
+        assertTrue(retryRepository(grants = grants).sets().isEmpty())
+        assertEquals(0, JSONArray(prefs.getString(PENDING_FOLDER_RELEASE_KEY, "[]")).length())
+        assertNull(reopened.snapshot().detachedFolder)
+        assertTrue(grants.held.isEmpty())
+        assertEquals(listOf(tree to 3), grants.released)
+        assertArrayEquals(original, provider.bytes("original.txt"))
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun foregroundRemovalReportsTheRowCompletedByAnEarlierWriter() = runBlocking {
+        val grants = ReviewedRemovalGrants()
+        val backend = reviewedRemovalBackend(grants)
+        val reviewed = repository.add(tree, "Concurrent progress", emptySet(), accountId = TEST_SYNC_ACCOUNT)
+        val queued = SyncForegroundAction.Remove(reviewed)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        provider.afterChildQuery = { parent, _ ->
+            if (parent == "root") {
+                provider.afterChildQuery = null
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        val writer = retryRepository(grants = grants)
+        val active = async(Dispatchers.Default) { writer.sync(reviewed) }
+        var removal: kotlinx.coroutines.Deferred<Unit>? = null
+        try {
+            select<Unit> {
+                entered.onAwait { }
+                active.onAwait {
+                    error("Owned sync completed without entering its scan hook")
+                }
+            }
+            // Enter Remove before releasing the writer, through its first IO
+            // suspension. Its receipt must describe the later committed row.
+            val pendingRemoval = async(start = CoroutineStart.UNDISPATCHED) { backend.execute(queued) }
+            removal = pendingRemoval
+            release.countDown()
+            active.await()
+            pendingRemoval.await()
+            val removed = checkNotNull(backend.snapshot().detachedFolder)
+            assertEquals(reviewed.id, removed.id)
+            assertEquals(reviewed.treeUri, removed.treeUri)
+            assertTrue(removed.lastSyncMs > reviewed.lastSyncMs)
+            assertFalse(removed.resourceCreationPending)
+            assertTrue(retryRepository(grants = grants).sets().isEmpty())
+            assertEquals(listOf(tree to 3), grants.released)
+            assertArrayEquals(original, provider.bytes("original.txt"))
+        } finally {
+            release.countDown()
+            withContext(NonCancellable) {
+                active.cancelAndJoin()
+                removal?.cancelAndJoin()
+            }
+        }
     }
 
     @Test fun removedConfigurationCannotReattachUntilOrphanSqlCleanupSucceeds() {

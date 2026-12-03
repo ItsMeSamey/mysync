@@ -56,6 +56,13 @@ internal fun SyncSet.sameSharingConfiguration(other: SyncSet): Boolean =
     copy(lastSyncMs = other.lastSyncMs, lastConflictCount = other.lastConflictCount,
         lastConflictMs = other.lastConflictMs) == other
 
+/** Removal permits reporting progress and completion of a reviewed initialization. */
+private fun SyncSet.matchesRemovalReview(expected: SyncSet): Boolean =
+    id == expected.id && name == expected.name && treeUri == expected.treeUri &&
+        groupIds == expected.groupIds && accountId == expected.accountId &&
+        mode == expected.mode && enabled == expected.enabled &&
+        (!resourceCreationPending || expected.resourceCreationPending)
+
 internal data class FolderSelectionOutcome(val set: SyncSet, val reused: Boolean)
 
 internal fun syncSpaceNameError(name: String): String? =
@@ -1191,7 +1198,7 @@ class SyncRepository internal constructor(
         return prefs.getString("replacement", null)?.let { sameTree(JSONObject(it).getString("tree")) } ?: false
     }
 
-    suspend fun remove(id: String) = removeChecked(id, null)
+    suspend fun remove(id: String) { removeChecked(id, null) }
 
     /** Cleanup-only native admission remains held across this synchronous local journal batch. */
     internal suspend fun recoverManagedLocal(admit: () -> Unit) = owned(coordinateProcesses = { true }) {
@@ -1201,12 +1208,26 @@ class SyncRepository internal constructor(
         admit()
     }
 
-    internal suspend fun removeChecked(id: String, expected: SyncSet?) = owned(coordinateProcesses = { true }) {
+    internal suspend fun removeChecked(id: String, expected: SyncSet?) {
+        removeOwned(id, expected, allowProgress = false)
+    }
+
+    internal suspend fun removeReviewed(expected: SyncSet): SyncSet? =
+        removeOwned(expected.id, expected, allowProgress = true)
+
+    private suspend fun removeOwned(
+        id: String,
+        expected: SyncSet?,
+        allowProgress: Boolean,
+    ): SyncSet? = owned(coordinateProcesses = { true }) {
         if (expected != null) {
             val current = sets().filter { it.id == id }
+            val matches = current.singleOrNull()?.let { saved ->
+                if (allowProgress) saved.matchesRemovalReview(expected) else saved == expected
+            }
             // The config commit can precede retry-database cleanup. Keep local removal retryable
             // when the row is gone, while refusing a changed/rebound row with the same ID.
-            check(expected.id == id && (current.isEmpty() || current == listOf(expected))) {
+            check(expected.id == id && (current.isEmpty() || matches == true)) {
                 "The folder changed. Refresh before removing its configuration."
             }
         }
@@ -1215,6 +1236,7 @@ class SyncRepository internal constructor(
         recoverReplacement()
         synchronized(folderGrantLock) {
             val current = sets()
+            val removed = current.singleOrNull { it.id == id }
             val pending = pendingFolderGrantReleases().toMutableSet()
             current.filter { it.id == id }.forEach { pending += it.treeUri }
             val failedIds = failedFolderRemovalIds()
@@ -1252,6 +1274,7 @@ class SyncRepository internal constructor(
             }
             RetryProgressStore.clearRemoved(context, id, sets().map { it.id }.toSet())
             releasePendingFolderGrants()
+            removed
         }
     }
 

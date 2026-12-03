@@ -1961,44 +1961,48 @@ mod tests {
 
     #[tokio::test]
     async fn local_recovery_read_errors_for_missing_content_without_changing_normal_wait() {
-        let (mut pool, path) = memory_drive_pool().await;
-        let Backend::Drive(drive) = pool
-            .ensure(path.clone(), ResourceKind::Hyperdrive)
-            .await
-            .unwrap()
-        else {
-            panic!("expected drive backend");
-        };
-        let entry = drive
-            .put("present", b"retained bytes", PutOptions::default())
-            .await
-            .unwrap();
-        let blob = entry.value.blob.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let resource = temp.path().join("resource");
+        let drive = Hyperdrive::create(resource.join("drive")).await.unwrap();
         drive
-            .content_core()
-            .clear(blob.block_offset, blob.block_offset + blob.block_length)
+            .put("note", b"original", PutOptions::default())
             .await
             .unwrap();
-        drive.clear_read_cache().await;
+        assert!(drive.clear("note").await.unwrap());
+        drive.close().await.unwrap();
+        drop(drive);
 
-        let local = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            file_operation(
-                &mut pool,
-                path.clone(),
-                FileOperation::GetLocalForRecovery("present".into()),
-            ),
-        )
+        let worker = BackendWorker::start().unwrap();
+        let read = |name: &str| FileOperation::GetLocalForRecovery(name.into());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let missing = worker.file(resource.clone(), read("note")).await;
+            assert_eq!(
+                missing.err(),
+                Some(hyperdrive_rs::Error::BlockNotAvailable.to_string())
+            );
+            let absent = worker.file(resource.clone(), read("absent")).await.unwrap();
+            assert!(matches!(absent, FileResult::Value(None)));
+
+            let normal = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                worker.file(resource.clone(), FileOperation::Get("note".into())),
+            )
+            .await;
+            assert!(normal.is_err(), "ordinary reads retain their wait policy");
+
+            let repair = FileOperation::Put("note".into(), Arc::new(Vec::new()));
+            let result = worker.file(resource.clone(), repair).await.unwrap();
+            assert!(matches!(result, FileResult::Applied));
+        })
         .await
-        .expect("missing local content must not wait for replication");
-        assert!(local.is_err(), "missing content is not an absent file");
+        .expect("the local read and the repair after a cancelled ordinary read must finish");
+        worker.shutdown().await.unwrap();
+        drop(worker);
 
-        let normal = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            file_operation(&mut pool, path, FileOperation::Get("present".into())),
-        )
-        .await;
-        assert!(normal.is_err(), "ordinary reads retain their wait policy");
+        let reopened = BackendWorker::start().unwrap();
+        let recovered = reopened.file(resource, read("note")).await.unwrap();
+        assert!(matches!(recovered, FileResult::Value(Some(bytes)) if bytes.is_empty()));
+        reopened.shutdown().await.unwrap();
     }
 
     #[tokio::test]

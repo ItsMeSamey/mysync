@@ -156,7 +156,7 @@ pub enum Message {
     SyncAll,
     Synced(Result<SyncOutcome, String>),
     AutoSynced((u64, u64), Result<AutoSyncOutcome, String>),
-    Remove(String),
+    Remove(SyncSet),
     Removed(Result<Loaded, String>),
     Refresh,
     Tick,
@@ -315,7 +315,8 @@ fn quiet_full_sync(scope: &SyncScope, completed: usize, outcome: &SyncOutcome) -
 
 fn keyboard_target(action: Option<&Message>) -> String {
     match action {
-        Some(Message::Select(id) | Message::Sync(id) | Message::Remove(id)) => id.clone(),
+        Some(Message::Select(id) | Message::Sync(id)) => id.clone(),
+        Some(Message::Remove(set)) => set.id.clone(),
         Some(Message::Attach(available)) => format!("{}:{}", available.account_id, available.id),
         _ => String::new(),
     }
@@ -333,10 +334,16 @@ fn open_folder_control_id(set: &SyncSet) -> String {
 
 fn remove_control_id(set: &SyncSet) -> String {
     format!(
-        "centeralsync-control-5:{:?}:{:?}:{:?}",
-        set.account_id,
-        set.id,
-        set.local_root.as_os_str().as_encoded_bytes()
+        "centeralsync-control-5:{:?}",
+        (
+            &set.account_id,
+            &set.id,
+            set.local_root.as_os_str().as_encoded_bytes(),
+            &set.name,
+            &set.group_ids,
+            set.enabled,
+            set.mode,
+        )
     )
 }
 
@@ -1053,21 +1060,28 @@ fn update_inner(state: &mut State, message: Message, now: Instant) -> Task<Messa
                 }
             }
         }
-        Message::Remove(id) => {
+        Message::Remove(expected) => {
+            let mut rows = state.sets.iter().filter(|set| set.id == expected.id);
+            if state.creating
+                || state.account_review.is_some()
+                || state.selected.as_deref() != Some(expected.id.as_str())
+                || !rows
+                    .next()
+                    .is_some_and(|row| row.same_attachment_configuration(&expected))
+                || rows.next().is_some()
+            {
+                return Task::none();
+            }
             state.native_completed.invalidate(None);
-            state.pending_control = state
-                .sets
-                .iter()
-                .find(|set| set.id == id)
-                .map(|set| PendingControl::Remove(remove_control_id(set)));
-            state.operation_label = state
-                .sets
-                .iter()
-                .find(|set| set.id == id)
-                .map(|set| format!("{} ({})", set.name, set.local_root.display()));
+            state.pending_control = Some(PendingControl::Remove(remove_control_id(&expected)));
+            state.operation_label = Some(format!(
+                "{} ({})",
+                expected.name,
+                expected.local_root.display()
+            ));
             state.busy = true;
             state.auto_sync.reset(now);
-            return Task::perform(remove(id), Message::Removed);
+            return Task::perform(remove(expected), Message::Removed);
         }
         Message::Removed(result) => {
             state.pending_control = None;
@@ -2492,10 +2506,10 @@ fn detail_view<'a>(
         .color(muted)
         .width(Length::Fill);
     let remove = {
-        let action = (!state.busy).then(|| Message::Remove(set.id.clone()));
+        let action = (!state.busy).then_some(());
         keyboard::keyboard_control_with_temporary_disable(
             remove_control_id(set),
-            action.clone(),
+            action,
             retain_remove_focus(state, set),
             button(
                 column![
@@ -2515,6 +2529,9 @@ fn detail_view<'a>(
             .style(button::danger)
             .on_press_maybe(action),
         )
+        // Both pointer and keyboard activation capture the row shown by this
+        // control. Clone its snapshot only when a removal is requested.
+        .map(move |()| Message::Remove(set.clone()))
     };
     let footer: Element<'_, Message> = if compact {
         column![guidance, remove]
@@ -4260,10 +4277,16 @@ async fn sync_all(
     Ok(AutoSyncOutcome { outcome, quiet })
 }
 
-async fn remove(id: String) -> Result<Loaded, String> {
+fn remove_reviewed_set(engine: &mut SyncEngine, expected: &SyncSet) -> Result<Vec<SyncSet>, String> {
+    engine
+        .remove_set_expected(expected)
+        .map_err(|error| error.to_string())?;
+    Ok(engine.sets().to_vec())
+}
+
+async fn remove(expected: SyncSet) -> Result<Loaded, String> {
     let mut engine = SyncEngine::open_default().map_err(|error| error.to_string())?;
-    engine.remove_set(&id).map_err(|error| error.to_string())?;
-    let saved_sets = engine.sets().to_vec();
+    let saved_sets = remove_reviewed_set(&mut engine, &expected)?;
     Ok(loaded_after_reload(
         saved_sets,
         load().await,
@@ -4318,21 +4341,16 @@ async fn open_folder(path: PathBuf) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn folder_opening_preserves_selected_paths_and_validates_directories() {
-        use std::path::Path;
-        #[cfg(target_os = "windows")]
-        use std::path::{Component, Prefix};
-
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    struct OwnedDirectory(PathBuf);
+    impl Drop for OwnedDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
 
+    fn owned_directory(label: &str) -> OwnedDirectory {
         let root = std::env::temp_dir().join(format!(
-            "centeralsync-folder-opener-{}-{}",
+            "centeralsync-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4340,7 +4358,16 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&root).unwrap();
-        let directory = Directory(root);
+        OwnedDirectory(root)
+    }
+
+    #[test]
+    fn folder_opening_preserves_selected_paths_and_validates_directories() {
+        use std::path::Path;
+        #[cfg(target_os = "windows")]
+        use std::path::{Component, Prefix};
+
+        let directory = owned_directory("folder-opener");
         let selected = directory.0.join("chosen folder Ω");
         std::fs::create_dir(&selected).unwrap();
         #[cfg(target_os = "windows")]
@@ -10089,8 +10116,8 @@ mod tests {
             );
             let cache = ui.into_cache();
             if page == "detail-remove" {
-                let id = state.sets[0].id.clone();
-                drop(update(&mut state, Message::Remove(id)));
+                let reviewed = state.sets[0].clone();
+                drop(update(&mut state, Message::Remove(reviewed)));
                 assert!(state.busy && state.operation_label.is_some());
             }
             let long = if page == "detail-open" {
@@ -10320,8 +10347,8 @@ mod tests {
             apply_focus_task(&mut ui, &renderer, keyboard::focus(original_id.clone()));
             let cache = ui.into_cache();
             let retry = if page == "detail-remove" {
-                let id = state.sets[0].id.clone();
-                drop(update(&mut state, Message::Remove(id)));
+                let reviewed = state.sets[0].clone();
+                drop(update(&mut state, Message::Remove(reviewed)));
                 update(&mut state, Message::Removed(Err(long.clone())))
             } else {
                 drop(update(&mut state, Message::OpenFolder("folder".into())));
@@ -11735,7 +11762,7 @@ mod tests {
             assert!(reached_remove, "ordinary Tab must reach Remove at {width}");
             assert!(matches!(
                 press_enter(&mut ui, &mut renderer).as_slice(),
-                [Message::Remove(id)] if id == &selected.id
+                [Message::Remove(reviewed)] if reviewed == &selected
             ));
             drop(ui);
             assert_eq!(state.selected.as_deref(), Some(selected.id.as_str()));
@@ -11776,7 +11803,7 @@ mod tests {
                     let messages = press_enter(&mut ui, &mut renderer);
                     if remove {
                         assert!(
-                            matches!(messages.as_slice(), [Message::Remove(value)] if value == &target.id)
+                            matches!(messages.as_slice(), [Message::Remove(reviewed)] if reviewed == &target)
                         );
                     } else {
                         assert!(matches!(messages.as_slice(), [Message::Refresh]));
@@ -11891,7 +11918,7 @@ mod tests {
                     if departure == "stay" {
                         if remove {
                             assert!(
-                                matches!(messages.as_slice(), [Message::Remove(value)] if value == &target.id)
+                                matches!(messages.as_slice(), [Message::Remove(reviewed)] if reviewed == &target)
                             );
                         } else {
                             assert!(matches!(messages.as_slice(), [Message::Refresh]));
@@ -11934,7 +11961,7 @@ mod tests {
             let mut ui = test_ui(&state, Default::default(), &mut renderer);
             apply_focus_task(&mut ui, &renderer, keyboard::focus(id.clone()));
             let cache = ui.into_cache();
-            drop(update(&mut state, Message::Remove(target.id.clone())));
+            drop(update(&mut state, Message::Remove(target.clone())));
             let mut ui = test_ui(&state, cache, &mut renderer);
             assert_eq!(focused_ids(&mut ui, &renderer), [Id::from(id.clone())]);
             let mut cache = ui.into_cache();
@@ -12154,7 +12181,7 @@ mod tests {
                             keyboard::focus(remove_control_id(&existing)),
                         );
                         cache = ui.into_cache();
-                        drop(update(&mut state, Message::Remove(existing.id.clone())));
+                        drop(update(&mut state, Message::Remove(existing.clone())));
                         cache = test_ui(&state, cache, &mut renderer).into_cache();
                         if kind == "remove-survivor" {
                             drop(update(&mut state, Message::Select(survivor.id.clone())));
@@ -13092,7 +13119,9 @@ mod tests {
         state.selected = Some("existing".into());
         state.creating = true;
         state.draft_name = "unsaved".into();
-        let _ = update(&mut state, Message::Remove("existing".into()));
+        let reviewed = saved_space("existing", "Existing", "folder");
+        state.sets.push(reviewed.clone());
+        let _ = update(&mut state, Message::Remove(reviewed));
         let _ = update(&mut state, Message::Add);
         let _ = update(&mut state, Message::DraftName("stale".into()));
         assert_eq!(state.selected.as_deref(), Some("existing"));
@@ -13112,6 +13141,100 @@ mod tests {
             resource_creation_pending: false,
             last_sync_ms: None,
             preserved_copies: vec![],
+        }
+    }
+
+    #[test]
+    fn queued_remove_requires_the_displayed_configuration_and_accepts_later_progress() {
+        fn reject(state: &mut State, queued: &Message) {
+            let generation = state.auto_sync.generation;
+            let task = update(state, queued.clone());
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert!(!state.busy);
+            assert!(state.operation_label.is_none() && state.pending_control.is_none());
+            assert_eq!(state.auto_sync.generation, generation);
+        }
+
+        let (mut state, _) = boot();
+        let mut loaded = existing_space_outcome().loaded;
+        loaded.sets[0].account_id = None;
+        let original = loaded.sets[0].clone();
+        let other = saved_space("other", "Other", "other-folder");
+        loaded.sets.push(other.clone());
+        drop(update(&mut state, Message::Loaded(Ok(loaded.clone()))));
+        let queued = {
+            let mut renderer = focus_test_renderer();
+            let mut ui = test_ui(&state, Default::default(), &mut renderer);
+            apply_focus_task(
+                &mut ui,
+                &renderer,
+                keyboard::focus(remove_control_id(&original)),
+            );
+            let mut messages = press_enter(&mut ui, &mut renderer);
+            assert!(matches!(messages.as_slice(), [Message::Remove(row)] if row == &original));
+            messages.remove(0)
+        };
+
+        drop(update(&mut state, Message::Add));
+        assert!(state.creating);
+        assert_eq!(selected_set(&state), Some(&original));
+        reject(&mut state, &queued);
+        drop(update(&mut state, Message::CancelAdd));
+
+        let review = AccountConfirmation {
+            set: original.clone(),
+            account_id: loaded.account_id.clone().unwrap(),
+        };
+        drop(update(&mut state, Message::ReviewAccount(review)));
+        assert!(state.account_review.is_some());
+        reject(&mut state, &queued);
+        drop(update(&mut state, Message::CancelAdd));
+
+        drop(update(&mut state, Message::Select(other.id.clone())));
+        reject(&mut state, &queued);
+        assert_eq!(selected_set(&state), Some(&other));
+
+        loaded.sets[0].name = "Renamed since review".into();
+        drop(update(&mut state, Message::Loaded(Ok(loaded.clone()))));
+        drop(update(&mut state, Message::Select(original.id.clone())));
+        reject(&mut state, &queued);
+        assert_eq!(selected_set(&state), Some(&loaded.sets[0]));
+
+        let mut progressed = original.clone();
+        progressed.last_sync_ms = Some(1234);
+        progressed
+            .preserved_copies
+            .push("preserved/prior.txt".into());
+        loaded.sets[0] = progressed.clone();
+        drop(update(&mut state, Message::Loaded(Ok(loaded))));
+        let task = update(&mut state, queued);
+        assert!(iced_runtime::task::into_stream(task).is_some());
+        assert!(state.busy && state.pending_control.is_some());
+        assert_eq!(selected_set(&state), Some(&progressed));
+    }
+
+    #[test]
+    fn held_remove_press_is_cancelled_on_rename_and_survives_progress() {
+        let reviewed = saved_space("space-a", "Work", "folder Ω/original");
+        let mut renamed = reviewed.clone();
+        renamed.name = "New name".into();
+        let mut progressed = reviewed.clone();
+        progressed.last_sync_ms = Some(1234);
+        progressed
+            .preserved_copies
+            .push("preserved/prior.txt".into());
+
+        for (replacement, keep_press) in [(&renamed, false), (&progressed, true)] {
+            let (focused, messages) = keyboard::tests::probe_replacement_release(
+                remove_control_id(&reviewed),
+                remove_control_id(replacement),
+            );
+            assert_eq!(focused, keep_press);
+            if keep_press {
+                assert_eq!(messages, [7]);
+            } else {
+                assert!(messages.is_empty());
+            }
         }
     }
 
@@ -13632,11 +13755,8 @@ mod tests {
 
         // Accepted configuration work resets scheduling; a hint for removed
         // targets cannot leak into the new empty configuration.
-        drop(update_at(
-            &mut state,
-            Message::Remove("existing".into()),
-            now,
-        ));
+        let reviewed = selected_set(&state).unwrap().clone();
+        drop(update_at(&mut state, Message::Remove(reviewed), now));
         drop(update_at(&mut state, Message::SyncAll, now));
         let mut empty = different_account.loaded;
         empty.sets.clear();
@@ -13915,7 +14035,7 @@ mod tests {
                         name: "Shared".into(),
                     }),
                     Message::ChooseFolder,
-                    Message::Remove("existing".into()),
+                    Message::Remove(state.sets[0].clone()),
                     Message::Sync("existing".into()),
                     Message::SyncAll,
                     Message::Refresh,
@@ -13999,7 +14119,7 @@ mod tests {
                 Message::Loaded(Ok(existing_space_outcome().loaded)),
             ),
             (
-                Message::Remove("existing".into()),
+                Message::Remove(state.sets[0].clone()),
                 Message::Removed(Ok(existing_space_outcome().loaded)),
             ),
         ] {
@@ -14609,6 +14729,55 @@ mod tests {
     }
 
     #[test]
+    fn remove_worker_rejects_a_same_id_reattachment_and_keeps_its_files() {
+        use std::fs;
+
+        let owned = owned_directory("reviewed-remove");
+        let root = owned.0.canonicalize().unwrap();
+        let config = root.join("config");
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        let mut worker = SyncEngine::open(config.clone()).unwrap();
+        let reviewed = worker.add_set("Work", original.clone(), vec![]).unwrap();
+        fs::write(original.join("keep.txt"), b"original bytes").unwrap();
+
+        let mut writer = SyncEngine::open(config.clone()).unwrap();
+        writer.remove_set(&reviewed.id).unwrap();
+        let current = writer
+            .attach_set(&reviewed.id, "Work", replacement.clone(), vec![])
+            .unwrap();
+        fs::write(replacement.join("keep.txt"), b"replacement bytes").unwrap();
+        let survivor = writer.add_set("Other", root.join("other"), vec![]).unwrap();
+        drop(writer);
+
+        let config_file = config.join("config.json");
+        let before = fs::read(&config_file).unwrap();
+        let error = remove_reviewed_set(&mut worker, &reviewed).unwrap_err();
+        assert!(error.contains("attachment changed"), "{error}");
+        assert_eq!(fs::read(&config_file).unwrap(), before);
+        assert_eq!(
+            SyncEngine::open(config.clone()).unwrap().sets(),
+            &[current.clone(), survivor.clone()]
+        );
+        assert_eq!(
+            fs::read(original.join("keep.txt")).unwrap(),
+            b"original bytes"
+        );
+        assert_eq!(
+            fs::read(replacement.join("keep.txt")).unwrap(),
+            b"replacement bytes"
+        );
+
+        let saved = remove_reviewed_set(&mut worker, &current).unwrap();
+        assert_eq!(saved, [survivor]);
+        assert_eq!(SyncEngine::open(config).unwrap().sets(), saved.as_slice());
+        assert_eq!(
+            fs::read(replacement.join("keep.txt")).unwrap(),
+            b"replacement bytes"
+        );
+    }
+
+    #[test]
     fn committed_removal_survives_local_reload_failure() {
         // Model core Ok followed by local reload Err. Tasks are constructed,
         // never polled; no filesystem removal or failure is injected.
@@ -14627,7 +14796,7 @@ mod tests {
             loaded.sets.extend(saved_sets.clone());
             let _ = update(&mut state, Message::Loaded(Ok(loaded)));
             let _ = update(&mut state, Message::Select(target.id.clone()));
-            let _ = update(&mut state, Message::Remove(target.id.clone()));
+            let _ = update(&mut state, Message::Remove(target.clone()));
             assert!(state.busy);
 
             let (loaded, error) = loaded_after_reload(
@@ -14689,7 +14858,7 @@ mod tests {
         loaded.sets = vec![healthy.clone(), target.clone(), conflicting];
         let _ = update(&mut state, Message::Loaded(Ok(loaded.clone())));
         let _ = update(&mut state, Message::Select(target.id.clone()));
-        let _ = update(&mut state, Message::Remove(target.id.clone()));
+        let _ = update(&mut state, Message::Remove(target.clone()));
         assert!(state.busy);
         assert_eq!(state.selected.as_deref(), Some(target.id.as_str()));
         let _ = update(&mut state, Message::Refresh);
@@ -14725,7 +14894,7 @@ mod tests {
         );
         // Explicit navigation during a second attempt must not retarget failure.
         let _ = update(&mut state, Message::Select(target.id.clone()));
-        let _ = update(&mut state, Message::Remove(target.id.clone()));
+        let _ = update(&mut state, Message::Remove(target.clone()));
         let _ = update(&mut state, Message::Select(healthy.id.clone()));
         let _ = update(&mut state, Message::Removed(Err(error.into())));
         assert_eq!(state.selected.as_deref(), Some(healthy.id.as_str()));
@@ -14747,7 +14916,7 @@ mod tests {
         ));
         assert!(state.action_error.is_none());
         let _ = update(&mut state, Message::Select(target.id.clone()));
-        let _ = update(&mut state, Message::Remove(target.id.clone()));
+        let _ = update(&mut state, Message::Remove(target.clone()));
         loaded.sets.retain(|set| set.id != target.id);
         let _ = update(&mut state, Message::Removed(Ok(loaded.clone())));
         assert_eq!(state.selected.as_deref(), Some(healthy.id.as_str()));

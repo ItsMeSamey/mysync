@@ -68,13 +68,14 @@ fn modal_blocks_navigation_loaded_callbacks_and_due_background_sync() {
         Phase::Applying,
         Phase::Settled,
     ] {
+        let reviewed = fixture(phase).sets[0].clone();
         for message in [
             Message::Tick,
             Message::SyncAll,
             Message::Refresh,
             Message::Add,
             Message::Select("other".into()),
-            Message::Remove("33".repeat(16)),
+            Message::Remove(reviewed),
             Message::Loaded(Err("unrelated completion".into())),
         ] {
             let mut state = fixture(phase);

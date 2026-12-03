@@ -72,6 +72,10 @@ struct Pending {
     publication: Option<Identity>,
     backup: Option<Backup>,
 }
+enum Mutation {
+    DeleteLocal,
+    Record(Option<Metadata>),
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -952,6 +956,11 @@ impl Progress {
             return Ok(());
         };
         let current = identity_at(root, &pending.physical)?;
+        // A deletion moves the target only after Backup is durable. With
+        // Begin alone, a missing or replaced file belongs to the next scan.
+        if pending.publication.is_none() && pending.backup.is_none() {
+            return self.append(Event::DiscardPending);
+        }
         let backup_present = if let Some(backup) = &pending.backup {
             let (parent, name) = storage::parent(root, &pending.physical, false)?;
             let directory = match parent.open_dir_nofollow(&backup.name) {
@@ -1217,6 +1226,33 @@ impl Progress {
         entry: &ManifestEntry,
         publication: Option<Metadata>,
     ) -> Result<()> {
+        self.begin_mutation(
+            root,
+            path,
+            physical,
+            before,
+            entry,
+            Mutation::Record(publication),
+        )
+    }
+    pub(crate) fn begin_delete_local(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        before: Option<&ManifestEntry>,
+        entry: &ManifestEntry,
+    ) -> Result<()> {
+        self.begin_mutation(root, path, path, before, entry, Mutation::DeleteLocal)
+    }
+    fn begin_mutation(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        physical: &str,
+        before: Option<&ManifestEntry>,
+        entry: &ManifestEntry,
+        mutation: Mutation,
+    ) -> Result<()> {
         self.ensure_ready()?;
         if self.journal.pending.is_some() {
             return Err(Error::Centeral(
@@ -1225,6 +1261,16 @@ impl Progress {
         }
         validate_entry(path, entry)?;
         validate_path(physical)?;
+        let original = identity_at(root, physical)?;
+        let publication = match mutation {
+            Mutation::DeleteLocal if original.is_none() => {
+                return Err(Error::Centeral(format!(
+                    "local file changed during synchronization: {path}; retry to reconcile"
+                )));
+            }
+            Mutation::DeleteLocal => None,
+            Mutation::Record(publication) => publication.map(Identity::of),
+        };
         self.append(Event::Begin(Box::new(Pending {
             path: path.into(),
             physical: physical.into(),
@@ -1233,8 +1279,8 @@ impl Progress {
                 applied: entry.clone(),
                 preserved: Vec::new(),
             },
-            original: identity_at(root, physical)?,
-            publication: publication.map(Identity::of),
+            original,
+            publication,
             backup: None,
         })))
     }
@@ -3729,22 +3775,292 @@ mod tests {
     }
 
     #[test]
+    fn delete_local_retries_when_user_removes_scanned_file_before_begin() {
+        let fixture = Fixture::new();
+        fixture.root.write("a.txt", b"old").unwrap();
+        let baseline = save_delete_baseline(&fixture);
+        let incoming = manifest(tombstone(11));
+        let mut scanned = crate::scan_directory(&fixture.root, "c").unwrap();
+        crate::preserve_unchanged_metadata(&mut scanned, &baseline).unwrap();
+        assert_eq!(scanned, baseline);
+        let (merged, actions, _) = crate::merge_manifests(&baseline, &scanned, &incoming, "c", 20);
+        assert_eq!(actions, [crate::Action::DeleteLocal("a.txt".into())]);
+
+        let mut progress = fixture.open(&baseline);
+        fixture.root.remove_file("a.txt").unwrap();
+        let error = progress
+            .begin_delete_local(
+                &fixture.root,
+                "a.txt",
+                baseline.entries.get("a.txt"),
+                &merged.entries["a.txt"],
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Centeral(message) if
+            message.contains("a.txt") && message.contains("retry")));
+        assert!(progress.journal.pending.is_none());
+        assert!(!has_pending(&fixture.state, SET).unwrap());
+        drop(progress);
+        assert_delete_retry(&fixture, &baseline, &incoming, None);
+    }
+
+    #[test]
+    fn publication_begin_still_accepts_absent_and_existing_destinations() {
+        for exists in [false, true] {
+            let fixture = Fixture::new();
+            let baseline = save_delete_baseline(&fixture);
+            if exists {
+                fixture.root.write("a.txt", b"old").unwrap();
+            }
+            let original = identity_at(&fixture.root, "a.txt").unwrap();
+            let stage = storage::Temporary::new(&fixture.root).unwrap();
+            let file = stage.file.as_ref().unwrap();
+            let mut progress = fixture.open(&baseline);
+            progress
+                .begin(
+                    &fixture.root,
+                    "a.txt",
+                    "a.txt",
+                    baseline.entries.get("a.txt"),
+                    &entry(b"", 20),
+                    Some(file.metadata().unwrap()),
+                )
+                .unwrap();
+            let pending = decode_log(&journal_bytes(&fixture))
+                .unwrap()
+                .pending
+                .unwrap();
+            assert_eq!(pending.original, original);
+            assert_eq!(
+                pending.publication,
+                Some(Identity::of(file.metadata().unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_delete_begin_without_a_move_recovers_absence_and_recreated_file() {
+        for original_exists in [false, true] {
+            for replacement in [None, Some(b"user recreation".as_slice())] {
+                let fixture = Fixture::new();
+                let baseline = save_delete_baseline(&fixture);
+                let incoming = manifest(tombstone(11));
+                if original_exists {
+                    fixture.root.write("a.txt", b"old").unwrap();
+                }
+                write_legacy_delete_begin(&fixture, &baseline, "a.txt");
+                if let Some(contents) = replacement {
+                    // Allocate the replacement while the original still owns its inode.
+                    fixture.root.write("replacement", contents).unwrap();
+                }
+                if original_exists {
+                    fixture.root.remove_file("a.txt").unwrap();
+                }
+                if replacement.is_some() {
+                    fixture
+                        .root
+                        .rename("replacement", &fixture.root, "a.txt")
+                        .unwrap();
+                }
+                assert_delete_retry(&fixture, &baseline, &incoming, replacement);
+            }
+        }
+    }
+
+    fn write_legacy_delete_begin(fixture: &Fixture, baseline: &Manifest, path: &str) {
+        // Pin the old on-disk Begin independently of today's begin() policy.
+        let begin = serde_json::json!({
+            "event": "begin",
+            "data": {
+                "path": path, "physical": path,
+                "effect": {
+                    "before": baseline.entries[path], "applied": tombstone(11), "preserved": []
+                },
+                "original": identity_at(&fixture.root, path).unwrap(),
+                "publication": null, "backup": null
+            }
+        });
+        let mut bytes = checkpoint(&fixture.open(baseline).journal).unwrap();
+        bytes.extend(frame(1, &serde_json::to_vec(&begin).unwrap()).unwrap());
+        replace_journal(fixture, &bytes);
+    }
+
+    #[test]
+    fn legacy_absent_original_with_registered_backup_keeps_moved_bytes_and_witness() {
+        let fixture = Fixture::new();
+        let baseline = save_delete_baseline(&fixture);
+        write_legacy_delete_begin(&fixture, &baseline, "a.txt");
+        // The user restores the scanned bytes after Begin. Verification can now claim them.
+        fixture.root.write("a.txt", b"old").unwrap();
+        let mut progress = fixture.open(&baseline);
+        let location = crate::FileVerification::default()
+            .preserve_current_with(
+                &fixture.root,
+                "a.txt",
+                baseline.entries.get("a.txt"),
+                |claim| progress.backup(claim),
+            )
+            .unwrap()
+            .unwrap()
+            .location;
+        drop(progress);
+        let registered = decode_log(&journal_bytes(&fixture))
+            .unwrap()
+            .pending
+            .unwrap();
+        assert!(registered.original.is_none());
+        assert!(registered.backup.is_some());
+        for _ in 0..2 {
+            let mut reopened = fixture.open(&baseline);
+            let before = journal_bytes(&fixture);
+            assert!(reopened.recover(&fixture.root).is_err());
+            assert_eq!(journal_bytes(&fixture), before);
+            assert!(has_pending(&fixture.state, SET).unwrap());
+            assert_eq!(*reopened.overlay(&baseline), baseline);
+            assert!(reopened.preserved().is_empty());
+            assert_eq!(fixture.root.read(&location).unwrap(), b"old");
+            assert!(
+                storage::read_optional(&fixture.root, "a.txt")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_delete_without_backup_checks_physical_path_before_discard() {
+        let fixture = Fixture::new();
+        let path = "folder/a.txt";
+        let baseline = Manifest {
+            entries: BTreeMap::from([(path.into(), entry(b"old", 10))]),
+        };
+        fixture.root.create_dir("folder").unwrap();
+        write_legacy_delete_begin(&fixture, &baseline, path);
+        fixture.root.remove_dir("folder").unwrap();
+        fixture.root.write("folder", b"user file").unwrap();
+        let mut reopened = fixture.open(&baseline);
+        let before = journal_bytes(&fixture);
+        let Error::Io(lookup) = identity_at(&fixture.root, path).unwrap_err() else {
+            panic!("expected an I/O error walking through a regular file");
+        };
+        assert!(
+            matches!(reopened.recover(&fixture.root), Err(Error::Io(e)) if e.kind() == lookup.kind())
+        );
+        assert_eq!(journal_bytes(&fixture), before);
+        assert_eq!(fixture.root.read("folder").unwrap(), b"user file");
+
+        fixture.root.remove_file("folder").unwrap();
+        let mut retry = fixture.open(&baseline);
+        retry.recover(&fixture.root).unwrap();
+        assert!(!has_pending(&fixture.state, SET).unwrap());
+        assert_eq!(*retry.overlay(&baseline), baseline);
+    }
+
+    fn save_delete_baseline(fixture: &Fixture) -> Manifest {
+        let baseline = manifest(entry(b"old", 10));
+        storage::atomic_write(
+            &fixture.state,
+            &format!("{SET}.json"),
+            &serde_json::to_vec(&baseline).unwrap(),
+        )
+        .unwrap();
+        baseline
+    }
+
+    fn assert_delete_retry(
+        fixture: &Fixture,
+        baseline: &Manifest,
+        incoming: &Manifest,
+        replacement: Option<&[u8]>,
+    ) {
+        let name = format!("{SET}.json");
+        let saved: Manifest = serde_json::from_slice(&fixture.state.read(&name).unwrap()).unwrap();
+        assert_eq!(&saved, baseline);
+        let mut retry = fixture.open(&saved);
+        retry.recover(&fixture.root).unwrap();
+        assert_eq!(&*retry.overlay(baseline), baseline);
+        assert!(retry.preserved().is_empty());
+        assert!(!has_pending(&fixture.state, SET).unwrap());
+        assert_eq!(
+            storage::read_optional(&fixture.root, "a.txt")
+                .unwrap()
+                .as_deref(),
+            replacement
+        );
+
+        let mut local = crate::scan_directory(&fixture.root, "c").unwrap();
+        let raw = retry.raw_observations(&local, baseline);
+        crate::preserve_unchanged_metadata(&mut local, baseline).unwrap();
+        retry.observe(&mut local, &raw, baseline, "c", 30).unwrap();
+        let observed = &local.entries["a.txt"];
+        assert_eq!(observed.origin, "c");
+        let expected_action = match replacement {
+            Some(bytes) => {
+                assert!(!observed.deleted);
+                assert_eq!(observed.content_hash, digest(bytes));
+                crate::Action::Upload("a.txt".into())
+            }
+            None => {
+                assert!(observed.deleted);
+                assert_eq!(observed.modified_ms, 30);
+                crate::Action::DeleteRemote("a.txt".into())
+            }
+        };
+        let (merged, actions, _) = crate::merge_manifests(baseline, &local, incoming, "c", 30);
+        assert_eq!(actions, [expected_action]);
+        assert_eq!(merged, local);
+        assert_eq!(&*retry.overlay(baseline), baseline);
+        retry.finish(&merged).unwrap();
+        storage::atomic_write(&fixture.state, &name, &serde_json::to_vec(&merged).unwrap())
+            .unwrap();
+        drop(retry);
+
+        let saved: Manifest = serde_json::from_slice(&fixture.state.read(&name).unwrap()).unwrap();
+        assert_eq!(saved, merged);
+        let mut reopened = fixture.open(&saved);
+        reopened.recover(&fixture.root).unwrap();
+        assert_eq!(*reopened.overlay(&saved), saved);
+        assert!(reopened.preserved().is_empty());
+        assert!(
+            storage::read_optional(&fixture.state, &format!("applied-{SET}.json"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            storage::read_optional(&fixture.root, "a.txt")
+                .unwrap()
+                .as_deref(),
+            replacement
+        );
+        assert_eq!(
+            fixture.root.entries().unwrap().count(),
+            usize::from(replacement.is_some())
+        );
+    }
+
+    #[test]
     fn moved_original_recovers_exact_applied_revision_and_retires_after_final_save() {
         let fixture = Fixture::new();
         storage::atomic_write(&fixture.root, "a.txt", b"old").unwrap();
+        let original = Identity::of(fixture.root.metadata("a.txt").unwrap());
         let baseline = manifest(entry(b"old", 10));
         let applied = tombstone(20);
         let mut progress = fixture.open(&baseline);
         progress
-            .begin(
+            .begin_delete_local(
                 &fixture.root,
-                "a.txt",
                 "a.txt",
                 baseline.entries.get("a.txt"),
                 &applied,
-                None,
             )
             .unwrap();
+        let pending = decode_log(&journal_bytes(&fixture))
+            .unwrap()
+            .pending
+            .unwrap();
+        assert_eq!(pending.original, Some(original));
+        assert!(pending.publication.is_none());
         let claim = storage::claim_with(&fixture.root, "a.txt", "", false, |claim| {
             progress.backup(claim)
         })

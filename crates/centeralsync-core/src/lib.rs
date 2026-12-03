@@ -1462,14 +1462,7 @@ impl SyncEngine {
         for path in deletions {
             run_observation.phase(SyncPhase::Applying);
             let expected = &merged.entries[&path];
-            progress.begin(
-                &root,
-                &path,
-                &path,
-                saved_base.entries.get(&path),
-                expected,
-                None,
-            )?;
+            progress.begin_delete_local(&root, &path, saved_base.entries.get(&path), expected)?;
             let result = verification.preserve_current_with(
                 &root,
                 &path,

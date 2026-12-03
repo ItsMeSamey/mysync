@@ -50,7 +50,16 @@ fn joined(parent: &str, name: &str) -> String {
 }
 
 fn exact_directory(parent: &Dir, name: &str) -> Result<Option<Identity>> {
+    directory_allowing_retired_file(parent, name, || false)
+}
+
+fn directory_allowing_retired_file(
+    parent: &Dir,
+    name: &str,
+    mut retired: impl FnMut() -> bool,
+) -> Result<Option<Identity>> {
     let mut found = None;
+    let mut found_file = false;
     for entry in parent.entries()? {
         let entry = entry?;
         let raw_name = entry.file_name();
@@ -61,12 +70,17 @@ fn exact_directory(parent: &Dir, name: &str) -> Result<Option<Identity>> {
         if !candidate.nfc().eq(name.nfc()) {
             continue;
         }
-        if found.is_some() {
+        if found.is_some() || found_file {
             return Err(Error::UnsafePath(format!(
                 "ambiguous directory normalization: {name}"
             )));
         }
-        if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
+        let kind = entry.file_type()?;
+        if kind.is_file() && !kind.is_symlink() && retired() {
+            found_file = true;
+            continue;
+        }
+        if !kind.is_dir() || kind.is_symlink() {
             return Err(Error::UnsafePath(format!(
                 "directory name changed type: {name}"
             )));
@@ -236,11 +250,25 @@ impl Journal {
         }
         let new = components(&self.new).1;
         let temporary = components(&self.temporary).1;
+        // Only a completed publication releases the old and temporary spellings.
+        // Look for that proof only if an ordinary file actually reused a name.
+        let mut retired_file = false;
+        let mut published = || {
+            let at_final =
+                matches!(exact_directory(&parent, new), Ok(Some(id)) if id == self.directory);
+            retired_file |= at_final;
+            at_final
+        };
         let observed = [
-            exact_directory(&parent, &old)?,
-            exact_directory(&parent, temporary)?,
+            directory_allowing_retired_file(&parent, &old, &mut published)?,
+            directory_allowing_retired_file(&parent, temporary, published)?,
             exact_directory(&parent, new)?,
         ];
+        if retired_file && observed[2].as_ref() != Some(&self.directory) {
+            return Err(Error::Centeral(
+                "directory identity changed during recovery".into(),
+            ));
+        }
         let owned = self.owned_location(&observed)?;
         if owned == 2 {
             #[cfg(unix)]
@@ -878,6 +906,78 @@ mod tests {
             assert_eq!(exact_directory(&f.root_dir, new).unwrap(), Some(directory));
             assert!(next(&f.root_dir, &wanted).unwrap().is_none());
             assert_eq!(f.contents("Docs/note"), b"original");
+        }
+    }
+
+    #[test]
+    fn completed_recase_preserves_a_file_with_the_retired_normalized_spelling() {
+        let f = Fixture::new();
+        f.root_dir.create_dir("Café").unwrap();
+        f.root_dir
+            .write("Café/note", b"journaled directory")
+            .unwrap();
+        let journal = Journal::begin(
+            &f.root_dir,
+            &f.state_dir,
+            "case.json",
+            "Café".into(),
+            "café".into(),
+        )
+        .unwrap();
+        journal.complete(&f.root_dir).unwrap();
+        let retired = "Cafe\u{301}";
+        if !f.root.path().join(retired).try_exists().unwrap() {
+            f.root_dir.write(retired, b"later file").unwrap();
+            journal.complete(&f.root_dir).unwrap();
+            assert_eq!(f.contents(retired), b"later file");
+            if !f.root.path().join("Café").try_exists().unwrap() {
+                f.root_dir.write("Café", b"second file").unwrap();
+                assert!(matches!(
+                    exact_directory(&f.root_dir, "Café"),
+                    Err(Error::UnsafePath(message)) if message == "directory name changed type: Café"
+                ));
+                assert!(
+                    journal
+                        .complete(&f.root_dir)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("ambiguous directory normalization")
+                );
+                assert_eq!(f.contents("Café"), b"second file");
+                assert_eq!(f.contents(retired), b"later file");
+                assert!(Journal::load(&f.state_dir, "case.json").unwrap().is_some());
+            }
+        }
+        assert_eq!(f.contents("café/note"), b"journaled directory");
+    }
+
+    #[test]
+    fn reused_names_block_unfinished_moves_and_allow_retry() {
+        for first_move_done in [false, true] {
+            let f = Fixture::new();
+            let journal = f.begin();
+            let temporary = components(&journal.temporary).1;
+            let (current, reused) = if first_move_done {
+                move_no_replace(&f.root_dir, "Docs", temporary).unwrap();
+                (temporary, "Docs")
+            } else {
+                ("Docs", temporary)
+            };
+            f.root_dir.write(reused, b"later file").unwrap();
+            let before = f.state_dir.read("case.json").unwrap();
+            let recovered = Journal::load(&f.state_dir, "case.json").unwrap().unwrap();
+            let error = recovered.complete(&f.root_dir).unwrap_err();
+            if first_move_done {
+                assert!(
+                    matches!(error, Error::Preserved { location, .. } if location == temporary)
+                );
+            }
+            assert_eq!(f.contents(reused), b"later file");
+            assert_eq!(f.contents(&format!("{current}/note")), b"original");
+            assert_eq!(f.state_dir.read("case.json").unwrap(), before);
+            f.root_dir.remove_file(reused).unwrap();
+            recovered.complete(&f.root_dir).unwrap();
+            assert_eq!(f.contents("docs/note"), b"original");
         }
     }
 

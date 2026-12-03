@@ -8859,6 +8859,17 @@ mod tests {
             drop(state);
             drop(root_dir);
             drop(engine);
+            // A later edit can reuse the retired spelling on a case-sensitive
+            // volume. The reserved temporary name is distinct on every volume.
+            let old_name = root.join("Docs");
+            let separate_old = !old_name.try_exists().unwrap();
+            if separate_old {
+                std::fs::write(&old_name, b"new file at old spelling").unwrap();
+            }
+            let temporary = root.join(&journal.temporary);
+            if remove {
+                std::fs::write(&temporary, b"later temporary occupant").unwrap();
+            }
             let mut reopened = SyncEngine::open(config.path().canonicalize().unwrap()).unwrap();
             if remove {
                 reopened.remove_set(&set.id).unwrap();
@@ -8869,13 +8880,27 @@ mod tests {
                 std::fs::read(root.join("docs/.centeralsync-preserved-existing/old")).unwrap(),
                 b"retained"
             );
+            if separate_old {
+                assert_eq!(
+                    std::fs::read(old_name).unwrap(),
+                    b"new file at old spelling"
+                );
+            }
+            if remove {
+                assert_eq!(
+                    std::fs::read(temporary).unwrap(),
+                    b"later temporary occupant"
+                );
+            }
             assert!(
                 recase::Journal::load(&reopened.state_dir().unwrap(), &journal_name)
                     .unwrap()
                     .is_none()
             );
-            if !remove {
-                let saved = SyncEngine::open(config.path().canonicalize().unwrap()).unwrap();
+            let saved = SyncEngine::open(config.path().canonicalize().unwrap()).unwrap();
+            if remove {
+                assert!(saved.sets().is_empty());
+            } else {
                 assert!(!saved.sets()[0].enabled);
                 assert_eq!(
                     saved.sets()[0].preserved_copies,

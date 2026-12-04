@@ -3511,8 +3511,14 @@ struct KvReadIndex {
     latest: Option<(centeral_core::kv::Revision, u64)>,
 }
 
-fn mutation_id_fingerprint(mutation_id: &str) -> [u8; 32] {
-    let digest = Sha256::digest(mutation_id.as_bytes());
+fn kv_read_fingerprint(resource_public_key: &str, key: &str) -> [u8; 32] {
+    // Bind cached history offsets to the core incarnation as well as the query.
+    // Length framing avoids ambiguous public-key/key pairs without allocating.
+    let mut hash = Sha256::new();
+    hash.update((resource_public_key.len() as u64).to_be_bytes());
+    hash.update(resource_public_key.as_bytes());
+    hash.update(key.as_bytes());
+    let digest = hash.finalize();
     let mut fingerprint = [0_u8; 32];
     fingerprint.copy_from_slice(&digest);
     fingerprint
@@ -14099,7 +14105,7 @@ impl CenteralService {
         backends: &BackendWorker,
     ) -> Result<Option<Vec<u8>>, String> {
         let storage = storage_id(&resource.key);
-        let key_fingerprint = mutation_id_fingerprint(key);
+        let key_fingerprint = kv_read_fingerprint(&resource.public_key, key);
         let (mut start, mut latest) = {
             let indexes = self.kv_read_indexes.lock().await;
             indexes

@@ -235,6 +235,8 @@ class RetryProgressStoreTest {
         val target = manifestText(mapOf(applied.path to applied.applied))
         store(null).use { it.recordApplied(applied, null); it.beginFinish(target) }
         assertThrows(IllegalStateException::class.java) { store("").close() }
+        val emptyObject = assertThrows(IllegalStateException::class.java) { store("{}").close() }
+        assertEquals("Sync manifest changed during retry checkpoint recovery", emptyObject.message)
         for (alias in listOf("CAFÉ.txt", "cafe\u0301.txt")) {
             val spelling = manifestText(mapOf(alias to applied.applied))
             val mismatch = assertThrows(IllegalStateException::class.java) { store(spelling).close() }

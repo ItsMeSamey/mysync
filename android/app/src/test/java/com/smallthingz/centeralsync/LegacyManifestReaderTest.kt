@@ -48,6 +48,7 @@ class LegacyManifestReaderTest {
         val context = "$label; input=${JSONObject.quote(text)}"
         assertOutcome(expected, actual, context)
         readers.assertClosed(expectedOpens, context)
+        assertOutcome(expected, runCatching { parseStoredManifest(text) }, "$context; stored String")
     }
 
     private fun assertOutcome(expected: Result<Map<String, Entry>>, actual: Result<Map<String, Entry>>, label: String) {

@@ -33,6 +33,7 @@ import java.io.IOException
 import java.io.DataInputStream
 import java.io.InputStreamReader
 import java.io.Reader
+import java.io.StringReader
 import java.util.UUID
 import java.util.Locale
 import com.ibm.icu.lang.UCharacter
@@ -575,7 +576,7 @@ class SyncRepository internal constructor(
         val raw = prefs.getString("manifest.${set.id}", null)
         val store = RetryProgressStore.open(context, identity, raw)
         try {
-            val base = parseManifest(raw ?: "{}").toMutableMap()
+            val base = parseStoredManifest(raw ?: "{}").toMutableMap()
             val effective = base.toMutableMap()
             store.applied.forEach { (path, revision) ->
                 check(effective[path] == revision.before || effective[path] == revision.entry) {
@@ -2910,6 +2911,11 @@ internal suspend fun readRemoteEntryLog(
     validateManifest(remote)
     return remote
 }
+
+// Stored text already belongs to the journal/preferences ABI. On a miss, parse that
+// exact String directly instead of copying it through Reader.readText().
+internal fun parseStoredManifest(raw: String): Map<String, Entry> =
+    readCanonicalLegacyManifest({ StringReader(raw) }, {}) ?: parseManifest(raw)
 
 /** A miss closes and discards the speculative parse before reopening the verified snapshot. */
 internal fun readLegacyManifestSnapshot(

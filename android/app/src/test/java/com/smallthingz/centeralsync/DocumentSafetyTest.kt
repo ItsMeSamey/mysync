@@ -4079,6 +4079,85 @@ class DocumentSafetyTest {
         assertEquals(remote.reduced(), savedManifest(set))
     }
 
+    @Test @Config(sdk = [28, 35])
+    fun storedBaselineReaderKeepsAppliedObservedAndExactFinishAcrossReopen() {
+        for (legacyExtension in listOf(false, true)) {
+            prepareProvider()
+            val prior = entry(original)
+            val base = linkedMapOf("a.txt" to prior, "c.txt" to prior)
+            val (set, remote) = prepareRetrySync(base)
+            provider.add("a.txt", original)
+            provider.add("c.txt", original)
+            val localBytes = "owned local upload".toByteArray()
+            provider.add("local.txt", localBytes)
+            val applied = entry(incoming).copy(modifiedMs = 200)
+            remote.publish("a.txt", applied, incoming)
+            remote.publish("c.txt", prior, original)
+            val preferences = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+            val key = "manifest.${set.id}"
+            val compact = manifestText(base)
+            val raw = if (legacyExtension) "{\"legacy_extension\":true," + compact.drop(1)
+                else " \n$compact\t "
+            assertEquals(base, parseManifest(raw))
+            assertNotEquals(compact, raw)
+            assertTrue(preferences.edit().putString(key, raw).commit())
+            repository = retryRepository(FailingPreferences(preferences).apply { failManifest = true })
+
+            val checkpoint = assertThrows(IllegalStateException::class.java) { runBlocking { repository.sync(set) } }
+            assertEquals("Cannot save manifest", checkpoint.message)
+            assertEquals(raw, preferences.getString(key, null))
+            assertEquals(1, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "applied"))
+            assertEquals(1, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            assertArrayEquals(incoming, provider.bytes("a.txt"))
+            assertArrayEquals(localBytes, provider.bytes("local.txt"))
+            val target = requireNotNull(finishingManifest(set))
+            assertEquals(applied, parseManifest(target)["a.txt"])
+            assertEquals(sha256(localBytes), parseManifest(target).getValue("local.txt").hash)
+            SQLiteDatabase.openDatabase(context.getDatabasePath(RetryProgressStore.DATABASE_NAME).absolutePath,
+                null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { database ->
+                database.rawQuery("SELECT finishing_before,finishing_target FROM retry_sets WHERE set_id=?",
+                    arrayOf(set.id)).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals(raw, cursor.getString(0))
+                    assertEquals(target, cursor.getString(1))
+                }
+            }
+
+            // Equal Maps do not make different raw preference text an accepted finish anchor.
+            val mutations = provider.mutationCounts()
+            val appended = remote.appendedPaths.toList()
+            for (unmatched in listOf(compact, "{")) {
+                assertTrue(preferences.edit().putString(key, unmatched).commit())
+                repository = retryRepository()
+                val failure = assertThrows(IllegalStateException::class.java) { runBlocking { repository.sync(set) } }
+                // Store-open recovery must win even over the malformed String's parser error.
+                assertEquals("Sync manifest changed during retry checkpoint recovery", failure.message)
+                assertEquals(unmatched, preferences.getString(key, null))
+                assertEquals(target, finishingManifest(set))
+                assertEquals(mutations, provider.mutationCounts())
+                assertEquals(appended, remote.appendedPaths)
+                assertEquals(1, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "applied"))
+                assertEquals(1, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            }
+
+            assertTrue(preferences.edit().putString(key, raw).commit())
+            repository = retryRepository()
+            remote.appendedPaths.clear()
+            assertEquals(SyncReport(), runBlocking { repository.sync(set) })
+            assertTrue(remote.appendedPaths.isEmpty())
+            assertEquals(target, preferences.getString(key, null))
+            assertEquals(remote.reduced(), savedManifest(set))
+            assertArrayEquals(incoming, provider.bytes("a.txt"))
+            assertArrayEquals(original, provider.bytes("c.txt"))
+            assertArrayEquals(localBytes, provider.bytes("local.txt"))
+            assertEquals(0, retryRows(set))
+            assertEquals(0, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "applied"))
+            assertEquals(0, retryRows(set, RetryProgressStore.REVISIONS_TABLE, "observed"))
+            assertEquals(0, retryRows(set, RetryProgressStore.RECEIPTS_TABLE))
+            assertNull(finishingManifest(set))
+        }
+    }
+
     @Test fun successfulManifestCheckpointAndProgressRetirementCannotSplit() {
         val prior = entry(original)
         val (set, remote) = prepareRetrySync(mapOf("a.txt" to prior))

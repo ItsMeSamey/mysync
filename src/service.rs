@@ -1,5 +1,8 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 mod conditional_kv;
+mod kv_read_metadata;
+#[cfg(test)]
+mod kv_read_metadata_tests;
 mod vpn_host_availability;
 
 #[cfg(test)]
@@ -14120,7 +14123,7 @@ impl CenteralService {
                     .ok_or_else(|| "key-value history index overflow".to_string())?;
                 let (_, payload) = decode_core_entry_ref(&resource.key, physical_index, &block);
                 let operation =
-                    centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
+                    kv_read_metadata::decode(payload).map_err(|error| error.to_string())?;
                 if operation.key != key
                     || latest
                         .as_ref()

@@ -2999,7 +2999,7 @@ private fun parseCanonicalLegacyManifest(
         validatePath(path)
         if (reader.peek() != JsonToken.BEGIN_OBJECT) return null
         val entry = readCanonicalLegacyManifestEntry(reader) ?: return null
-        entries[path] = parseManifestEntry(entry)
+        entries[path] = entry
     }
     reader.endObject()
     if (reader.hasNext()) return null
@@ -3009,41 +3009,65 @@ private fun parseCanonicalLegacyManifest(
     return entries
 }
 
-private fun readCanonicalLegacyManifestEntry(reader: JsonReader): JSONObject? {
-    val entry = JSONObject()
+private fun readCanonicalLegacyManifestEntry(reader: JsonReader): Entry? {
+    var seen = 0
+    var hash: String? = null
+    var size = 0L
+    var modifiedMs = 0L
+    var deleted = false
+    var origin: String? = null
+    var chunks = 1
+    var objectKey: String? = null
     reader.beginObject()
     while (reader.hasNext()) {
-        val name = reader.nextName()
-        if (entry.has(name)) return null
-        when (name) {
-            "content_hash", "origin" -> {
+        val bit = when (reader.nextName()) {
+            "content_hash" -> 1
+            "size" -> 2
+            "modified_ms" -> 4
+            "deleted" -> 8
+            "origin" -> 16
+            "chunks" -> 32
+            "object_key" -> 64
+            else -> return null
+        }
+        if ((seen and bit) != 0) return null
+        seen = seen or bit
+        when (bit) {
+            1, 16 -> {
                 if (reader.peek() != JsonToken.STRING) return null
-                entry.put(name, reader.nextString())
+                val value = reader.nextString()
+                if (bit == 1) hash = value else origin = value
             }
-            "size", "modified_ms", "chunks" -> {
+            2, 4, 32 -> {
                 if (reader.peek() != JsonToken.NUMBER) return null
                 val literal = reader.nextString()
                 val value = literal.toLongOrNull() ?: return null
                 if (value.toString() != literal) return null
-                entry.put(name, value)
-            }
-            "deleted" -> {
-                if (reader.peek() != JsonToken.BOOLEAN) return null
-                entry.put(name, reader.nextBoolean())
-            }
-            "object_key" -> when (reader.peek()) {
-                JsonToken.STRING -> entry.put(name, reader.nextString())
-                JsonToken.NULL -> {
-                    reader.nextNull()
-                    entry.put(name, JSONObject.NULL)
+                when (bit) {
+                    2 -> size = value
+                    4 -> modifiedMs = value
+                    else -> {
+                        if (value !in 0..Int.MAX_VALUE.toLong()) return null
+                        chunks = value.toInt()
+                    }
                 }
+            }
+            8 -> {
+                if (reader.peek() != JsonToken.BOOLEAN) return null
+                deleted = reader.nextBoolean()
+            }
+            64 -> when (reader.peek()) {
+                JsonToken.STRING -> objectKey = reader.nextString()
+                JsonToken.NULL -> reader.nextNull()
                 else -> return null
             }
-            else -> return null
         }
     }
     reader.endObject()
-    return entry
+    // The low five bits require presence independently of zero, false or an empty hash.
+    if ((seen and 31) != 31) return null
+    return Entry(hash ?: return null, size, modifiedMs, deleted, origin ?: return null,
+        chunks, objectKey).also(::validateEntry)
 }
 
 internal fun parseManifest(json: String): Map<String, Entry> {

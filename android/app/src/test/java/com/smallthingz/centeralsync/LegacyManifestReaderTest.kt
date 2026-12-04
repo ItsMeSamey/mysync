@@ -67,7 +67,7 @@ class LegacyManifestReaderTest {
             fields(size = "32769", chunks = "2", objectKey = JSONObject.quote("$hash-$CHUNK_SIZE")),
             fields(size = (524288L * Int.MAX_VALUE).toString(), modified = Long.MAX_VALUE.toString(),
                 chunks = Int.MAX_VALUE.toString()),
-            fields(contentHash = "\"\"", deleted = "true", chunks = "0"))
+            fields(contentHash = "\"\"", deleted = "true", chunks = "0"), fields(modified = "0"))
         for (value in values) assertLegacy(manifest(value), 1)
         val original = JSONObject(fields(objectKey = JSONObject.quote("$hash-$CHUNK_SIZE")))
         val reversed = JSONObject()
@@ -99,6 +99,12 @@ class LegacyManifestReaderTest {
             assertLegacy("{\"entries\":{\"item.bin\":$first,\"item.bin\":$second}}", 2)
             assertLegacy("{\"entries\":{\"item.bin\":$first},\"entries\":{\"item.bin\":$second}}", 2)
         }
+        // Explicit null is still a present field: a second object_key must reopen the legacy parser.
+        val objectKey = JSONObject.quote("$hash-$CHUNK_SIZE")
+        for ((first, second) in listOf("null" to "null", "null" to objectKey, objectKey to "null")) {
+            val duplicate = fields(objectKey = first).dropLast(1) + ",\"object_key\":$second}"
+            assertLegacy(manifest(duplicate), 2, "duplicate object_key $first then $second")
+        }
         assertLegacy("{\"entries\":null,\"entries\":{\"item.bin\":$good}}", 2)
         assertLegacy("{\"entries\":{\"../bad\":$bad},\"entries\":{\"item.bin\":$good}}", 2)
     }
@@ -116,7 +122,10 @@ class LegacyManifestReaderTest {
         val negativeZero = manifest().replace("\"size\":0", "\"size\":-0")
         assertNotEquals("negative zero must change the fixture", manifest(), negativeZero)
         assertLegacy(negativeZero, 2, "size=-0")
-        assertLegacy(manifest(fields(chunks = "2147483648")), 2)
+        // 4294967297 would narrow to 1, a valid count for this entry, if checked after toInt().
+        for (chunks in listOf("2147483648", "4294967297")) {
+            assertLegacy(manifest(fields(chunks = chunks)), 2, "out-of-range chunks=$chunks")
+        }
     }
 
     @Test fun validationMissesKeepFieldEntryAndWholeManifestFailurePrecedence() {
@@ -130,6 +139,13 @@ class LegacyManifestReaderTest {
             assertLegacy(manifest(entry), 2)
             assertLegacy(manifest(entry, "../unsafe"), 2)
         }
+        for (value in listOf("null", "{}", "[]")) {
+            assertLegacy(manifest(fields(contentHash = value)), 2, "required content_hash=$value")
+            assertLegacy(manifest(fields(origin = value)), 2, "required origin=$value")
+        }
+        // Missing chunks still defaults to 1, so a tombstone must fail the existing deleted-entry validator.
+        assertLegacy(manifest(fields(contentHash = "\"\"", deleted = "true", chunks = null)), 2,
+            "tombstone missing chunks must not acquire an inferred zero")
         for (name in listOf("content_hash", "size", "modified_ms", "deleted", "origin")) {
             val value = JSONObject(good).apply { remove(name) }.toString()
             assertLegacy(manifest(value), 2)

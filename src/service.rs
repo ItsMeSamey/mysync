@@ -3498,6 +3498,7 @@ where
 
 #[derive(Default)]
 struct CoreMutationIndex {
+    resource_public_key: String,
     complete: bool,
     physical_length: u64,
     physical_ids_sorted: bool,
@@ -10892,7 +10893,11 @@ impl CenteralService {
         // converge after a prior registry-persistence failure.
         let core_already_applied = if matches!(&mutation, ResourceMutation::CoreBlock { .. }) {
             match self
-                .core_mutation_seen(&canonical_resource, mutation_id)
+                .core_mutation_seen(
+                    &canonical_resource,
+                    mutation_id,
+                    !resource_was_present_initially,
+                )
                 .await
             {
                 Ok(seen) => seen,
@@ -10979,6 +10984,7 @@ impl CenteralService {
             ResourceMutation::FileDelete { path } => Some((path.clone(), true)),
             ResourceMutation::CoreBlock { .. } => None,
         };
+        let mut appended_core_length = None;
         let applied = if core_already_applied {
             Ok(())
         } else {
@@ -10990,7 +10996,14 @@ impl CenteralService {
                     ) =>
                 {
                     match encode_core_entry(mutation_id, &block) {
-                        Ok(stored) => self.backends.append(path.clone(), stored).await.map(|_| ()),
+                        Ok(stored) => {
+                            self.backends
+                                .append(path.clone(), stored)
+                                .await
+                                .map(|length| {
+                                    appended_core_length = Some(length);
+                                })
+                        }
                         Err(error) => Err(error),
                     }
                 }
@@ -11029,12 +11042,8 @@ impl CenteralService {
         }
 
         if is_core_mutation {
-            self.remember_core_mutation(
-                &canonical_resource.key,
-                mutation_id,
-                !core_already_applied,
-            )
-            .await;
+            self.remember_core_mutation(&canonical_resource, mutation_id, appended_core_length)
+                .await;
         }
         let mut state = self.state.lock().await;
         if state
@@ -12633,25 +12642,37 @@ impl CenteralService {
         lock
     }
 
-    async fn ensure_core_mutation_index(&self, resource: &ResourceRecord) -> Result<(), String> {
+    async fn ensure_core_mutation_index(
+        &self,
+        resource: &ResourceRecord,
+        allow_unregistered_clock: bool,
+    ) -> Result<(), String> {
         let storage = storage_id(&resource.key);
-        if self
-            .core_mutation_indexes
-            .lock()
-            .await
-            .get(&storage)
-            .is_some_and(|index| index.complete)
+        // A genuine canonical bootstrap may need to recover its clock while its
+        // metadata is still absent. Rebuild even if a read already cached this core.
+        if !allow_unregistered_clock
+            && self
+                .core_mutation_indexes
+                .lock()
+                .await
+                .get(&storage)
+                .is_some_and(|index| {
+                    index.complete && index.resource_public_key == resource.public_key
+                })
         {
             return Ok(());
         }
 
         let _index_guard = self.core_mutation_index_lock(&storage).lock_owned().await;
-        if self
-            .core_mutation_indexes
-            .lock()
-            .await
-            .get(&storage)
-            .is_some_and(|index| index.complete)
+        if !allow_unregistered_clock
+            && self
+                .core_mutation_indexes
+                .lock()
+                .await
+                .get(&storage)
+                .is_some_and(|index| {
+                    index.complete && index.resource_public_key == resource.public_key
+                })
         {
             return Ok(());
         }
@@ -12695,21 +12716,36 @@ impl CenteralService {
                 .checked_add(count)
                 .ok_or_else(|| "core history index overflow".to_string())?;
         }
+        if let Some(sequence) = max_sequence {
+            let mut state = self.state.lock().await;
+            // An unlocked reader for retired A must not recreate A's clock in the
+            // deletion gap or merge it into B. Only admitted bootstrap callers may
+            // merge while metadata is absent; their existing lifecycle guard is live.
+            let same_incarnation = state
+                .resources
+                .iter()
+                .find(|current| current.key == resource.key)
+                .map_or(allow_unregistered_clock, |current| {
+                    current.public_key == resource.public_key
+                });
+            if same_incarnation && !state.pending_resource_deletions.contains(&resource.key) {
+                let clock = state
+                    .resource_mutation_sequences
+                    .entry(storage.clone())
+                    .or_default();
+                *clock = (*clock).max(sequence);
+            }
+        }
+        // Publish complete only after clock recovery. Other fast-path consumers
+        // must not allocate a fresh ID before this initializer's merge finishes.
         {
             let mut indexes = self.core_mutation_indexes.lock().await;
-            let index = indexes.entry(storage.clone()).or_default();
+            let index = indexes.entry(storage).or_default();
+            index.resource_public_key.clone_from(&resource.public_key);
             index.physical_length = start;
             index.physical_ids_sorted = physical_ids_sorted;
             index.last_physical_id = last_physical_id;
             index.complete = true;
-        }
-        if let Some(sequence) = max_sequence {
-            let mut state = self.state.lock().await;
-            let clock = state
-                .resource_mutation_sequences
-                .entry(storage)
-                .or_default();
-            *clock = (*clock).max(sequence);
         }
         Ok(())
     }
@@ -12718,92 +12754,136 @@ impl CenteralService {
         &self,
         resource: &ResourceRecord,
         mutation_id: &str,
+        allow_unregistered_clock: bool,
     ) -> Result<bool, String> {
-        self.ensure_core_mutation_index(resource).await?;
         let storage = storage_id(&resource.key);
-        let (physical_length, physical_ids_sorted) = {
-            let indexes = self.core_mutation_indexes.lock().await;
-            let index = indexes
-                .get(&storage)
-                .ok_or_else(|| "core mutation index disappeared".to_string())?;
-            (index.physical_length, index.physical_ids_sorted)
-        };
-        if physical_length == 0 {
-            return Ok(false);
-        }
-
         let path = self.resource_path(&resource.key);
-        if physical_ids_sorted {
-            // Strictly sorted current histories need only O(log n) block reads and O(1)
-            // retained memory for exact replay detection.
-            let mut low = 0_u64;
-            let mut high = physical_length;
-            while low < high {
-                let mid = low + (high - low) / 2;
-                let mut blocks = self.backends.blocks(path.clone(), mid, 1).await?;
-                let stored = blocks
-                    .pop()
-                    .ok_or_else(|| format!("core block {mid} disappeared during replay lookup"))?;
-                let id = decode_core_entry_id_ref(&resource.key, mid, &stored);
-                match id.as_ref().cmp(mutation_id) {
-                    std::cmp::Ordering::Less => low = mid + 1,
-                    std::cmp::Ordering::Greater => high = mid,
-                    std::cmp::Ordering::Equal => return Ok(true),
+        loop {
+            self.ensure_core_mutation_index(resource, allow_unregistered_clock)
+                .await?;
+            let snapshot = {
+                let indexes = self.core_mutation_indexes.lock().await;
+                indexes
+                    .get(&storage)
+                    .filter(|index| {
+                        index.complete && index.resource_public_key == resource.public_key
+                    })
+                    .map(|index| {
+                        (
+                            index.physical_length,
+                            index.physical_ids_sorted,
+                            index
+                                .last_physical_id
+                                .as_deref()
+                                .is_some_and(|last| mutation_id > last),
+                        )
+                    })
+            };
+            // A retired initializer can replace a proof after ensure returns.
+            let Some((physical_length, physical_ids_sorted, after_last)) = snapshot else {
+                continue;
+            };
+            if physical_ids_sorted {
+                // Keep normal hit reads (and their errors). A query beyond the last ID
+                // cannot be in this prefix, but still needs the actor EOF observation.
+                if !after_last {
+                    let mut low = 0_u64;
+                    let mut high = physical_length;
+                    while low < high {
+                        let mid = low + (high - low) / 2;
+                        let mut blocks = self.backends.blocks(path.clone(), mid, 1).await?;
+                        let stored = blocks.pop().ok_or_else(|| {
+                            format!("core block {mid} disappeared during replay lookup")
+                        })?;
+                        let id = decode_core_entry_id_ref(&resource.key, mid, &stored);
+                        match id.as_ref().cmp(mutation_id) {
+                            std::cmp::Ordering::Less => low = mid + 1,
+                            std::cmp::Ordering::Greater => high = mid,
+                            std::cmp::Ordering::Equal => return Ok(true),
+                        }
+                    }
+                }
+            } else {
+                // Search only the indexed prefix. A tail is reconciled below rather
+                // than silently borrowing its ordering or uniqueness assumptions.
+                let mut start = 0_u64;
+                while start < physical_length {
+                    let limit =
+                        u32::try_from((physical_length - start).min(10_000)).unwrap_or(10_000);
+                    let blocks = self.backends.blocks(path.clone(), start, limit).await?;
+                    if blocks.is_empty() {
+                        return Err(format!(
+                            "core history ended at {start} below indexed length {physical_length}"
+                        ));
+                    }
+                    let count = blocks.len() as u64;
+                    for (offset, block) in blocks.into_iter().enumerate() {
+                        let index = start
+                            .checked_add(offset as u64)
+                            .ok_or_else(|| "core history index overflow".to_string())?;
+                        if decode_core_entry_id_ref(&resource.key, index, &block).as_ref()
+                            == mutation_id
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    start = start
+                        .checked_add(count)
+                        .ok_or_else(|| "core history index overflow".to_string())?;
                 }
             }
-            return Ok(false);
-        }
 
-        // Legacy/out-of-order histories cannot be binary-searched. Scan them in bounded
-        // backend batches instead of retaining an unbounded fingerprint set for daemon
-        // lifetime. This preserves exact replay protection at the cost of a slower legacy
-        // lookup, while normal strictly ordered histories stay logarithmic.
-        let mut start = 0_u64;
-        while start < physical_length {
-            let blocks = self.backends.blocks(path.clone(), start, 10_000).await?;
-            if blocks.is_empty() {
-                return Err(format!(
-                    "core history ended at {start} below indexed length {physical_length}"
-                ));
+            // Accepted appends outlive a dropped caller. This command is queued after
+            // them on the same actor, including when the indexed prefix is empty.
+            // Drop a nonempty probe's payload before invalidating or rebuilding.
+            let has_tail = !self
+                .backends
+                .blocks(path.clone(), physical_length, 1)
+                .await?
+                .is_empty();
+            if !has_tail {
+                return Ok(false);
             }
-            let count = blocks.len() as u64;
-            for (offset, block) in blocks.into_iter().enumerate() {
-                let index = start
-                    .checked_add(offset as u64)
-                    .ok_or_else(|| "core history index overflow".to_string())?;
-                if decode_core_entry_id_ref(&resource.key, index, &block).as_ref() == mutation_id {
-                    return Ok(true);
+            let mut indexes = self.core_mutation_indexes.lock().await;
+            if let Some(index) = indexes.get_mut(&storage) {
+                if index.resource_public_key == resource.public_key
+                    && index.physical_length == physical_length
+                {
+                    index.complete = false;
                 }
             }
-            start = start
-                .checked_add(count)
-                .ok_or_else(|| "core history index overflow".to_string())?;
         }
-        Ok(false)
     }
 
     async fn remember_core_mutation(
         &self,
-        resource: &ResourceKey,
+        resource: &ResourceRecord,
         mutation_id: &str,
-        appended: bool,
+        new_physical_length: Option<u64>,
     ) {
-        if !appended {
+        let Some(new_physical_length) = new_physical_length else {
+            return;
+        };
+        let mut indexes = self.core_mutation_indexes.lock().await;
+        let index = indexes.entry(storage_id(&resource.key)).or_default();
+        // An accepted append can outlive its caller and skip bookkeeping. Only
+        // a contiguous observed end preserves proofs about every indexed row.
+        if !index.complete
+            || index.resource_public_key != resource.public_key
+            || index.physical_length.checked_add(1) != Some(new_physical_length)
+        {
+            index.complete = false;
             return;
         }
-        let mut indexes = self.core_mutation_indexes.lock().await;
-        let index = indexes.entry(storage_id(resource)).or_default();
-        if index.complete {
-            if index
-                .last_physical_id
-                .as_ref()
-                .is_some_and(|previous| previous.as_str() >= mutation_id)
-            {
-                index.physical_ids_sorted = false;
-            }
-            index.physical_length = index.physical_length.saturating_add(1);
-            index.last_physical_id = Some(mutation_id.to_string());
+        if index
+            .last_physical_id
+            .as_ref()
+            .is_some_and(|previous| previous.as_str() >= mutation_id)
+        {
+            index.physical_ids_sorted = false;
         }
+        index.physical_length = new_physical_length;
+        index.last_physical_id = Some(mutation_id.to_string());
     }
 
     async fn reconcile_committed_file_mutation_intent(
@@ -14226,14 +14306,16 @@ impl CenteralService {
         start: u64,
         limit: u32,
     ) -> Result<Vec<Vec<u8>>, String> {
-        self.ensure_core_mutation_index(resource).await?;
         let storage = storage_id(&resource.key);
-        let (physical_length, physical_ids_sorted) = {
+        let (physical_length, physical_ids_sorted) = loop {
+            self.ensure_core_mutation_index(resource, false).await?;
             let indexes = self.core_mutation_indexes.lock().await;
-            let index = indexes
+            if let Some(index) = indexes
                 .get(&storage)
-                .ok_or_else(|| "core mutation index disappeared".to_string())?;
-            (index.physical_length, index.physical_ids_sorted)
+                .filter(|index| index.complete && index.resource_public_key == resource.public_key)
+            {
+                break (index.physical_length, index.physical_ids_sorted);
+            }
         };
         if physical_ids_sorted {
             if start >= physical_length || limit == 0 {
@@ -14363,10 +14445,11 @@ impl CenteralService {
                 return Err("resource was deleted before the mutation could be applied".into());
             }
         }
-        self.ensure_core_mutation_index(resource).await?;
+        self.ensure_core_mutation_index(resource, false).await?;
         let mutation_id = self.reserve_mutation_id(&resource.key).await?;
         let stored = encode_core_entry(&mutation_id, &block)?;
-        self.backends
+        let appended_length = self
+            .backends
             .append(self.resource_path(&resource.key), stored)
             .await?;
         {
@@ -14377,7 +14460,7 @@ impl CenteralService {
                 return Err("resource was deleted while the mutation was being applied".into());
             }
         }
-        self.remember_core_mutation(&resource.key, &mutation_id, true)
+        self.remember_core_mutation(resource, &mutation_id, Some(appended_length))
             .await;
         self.broadcast_resource_mutation(
             resource.clone(),
@@ -45363,16 +45446,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        service.ensure_core_mutation_index(&ordered).await.unwrap();
+        service
+            .ensure_core_mutation_index(&ordered, false)
+            .await
+            .unwrap();
         assert!(
             service
-                .core_mutation_seen(&ordered, &"22".repeat(32))
+                .core_mutation_seen(&ordered, &"22".repeat(32), false)
                 .await
                 .unwrap()
         );
         assert!(
             !service
-                .core_mutation_seen(&ordered, &"2f".repeat(32))
+                .core_mutation_seen(&ordered, &"2f".repeat(32), false)
                 .await
                 .unwrap()
         );
@@ -45406,16 +45492,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        service.ensure_core_mutation_index(&legacy).await.unwrap();
+        service
+            .ensure_core_mutation_index(&legacy, false)
+            .await
+            .unwrap();
         assert!(
             service
-                .core_mutation_seen(&legacy, &"11".repeat(32))
+                .core_mutation_seen(&legacy, &"11".repeat(32), false)
                 .await
                 .unwrap()
         );
         assert!(
             !service
-                .core_mutation_seen(&legacy, &"44".repeat(32))
+                .core_mutation_seen(&legacy, &"44".repeat(32), false)
                 .await
                 .unwrap()
         );
@@ -45453,10 +45542,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-        service.ensure_core_mutation_index(&resource).await.unwrap();
+        service
+            .ensure_core_mutation_index(&resource, false)
+            .await
+            .unwrap();
         assert!(
             service
-                .core_mutation_seen(&resource, &repeated)
+                .core_mutation_seen(&resource, &repeated, false)
                 .await
                 .unwrap()
         );
@@ -45547,7 +45639,10 @@ mod tests {
             .await
             .unwrap();
 
-        service.ensure_core_mutation_index(&resource).await.unwrap();
+        service
+            .ensure_core_mutation_index(&resource, false)
+            .await
+            .unwrap();
         assert_eq!(
             service
                 .append_local_core_mutation(&resource, b"one".to_vec())
@@ -45592,7 +45687,10 @@ mod tests {
             .append_local_core_mutation(&resource, b"one".to_vec())
             .await
             .unwrap();
-        service.ensure_core_mutation_index(&resource).await.unwrap();
+        service
+            .ensure_core_mutation_index(&resource, false)
+            .await
+            .unwrap();
 
         let unseen_id = "22".repeat(80);
         service

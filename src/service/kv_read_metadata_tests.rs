@@ -571,3 +571,7 @@ async fn ordinary_kv_reads_validate_unrelated_and_losing_rows_without_advancing_
 // Separate owned cache-incarnation state models reuse this module's boxed dispatcher.
 #[path = "kv_read_incarnation_tests.rs"]
 mod kv_read_incarnation_tests;
+
+// Implementation-independent owned append and replay recovery regressions.
+#[path = "core_append_length_tests.rs"]
+mod core_append_length_tests;

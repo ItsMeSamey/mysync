@@ -167,7 +167,11 @@ impl CenteralService {
             }
         }
         // Index preparation takes State internally. It must precede final admission.
-        if self.ensure_core_mutation_index(resource).await.is_err() {
+        if self
+            .ensure_core_mutation_index(resource, false)
+            .await
+            .is_err()
+        {
             return denied(KvMutationRejection::StorageUnavailable);
         }
         let mut state = self.state.clone().lock_owned().await;
@@ -510,7 +514,7 @@ mod tests {
                 Response::KvMutation(KvMutationOutcome::Applied { .. })
             ));
             service
-                .ensure_core_mutation_index(&expected.resource)
+                .ensure_core_mutation_index(&expected.resource, false)
                 .await
                 .unwrap();
             service.backends.shutdown().await.unwrap();
@@ -535,7 +539,7 @@ mod tests {
             let expected = fixture(&service).await;
             // Populate the existing index before pausing the real storage actor.
             service
-                .ensure_core_mutation_index(&expected.resource)
+                .ensure_core_mutation_index(&expected.resource, false)
                 .await
                 .unwrap();
             let resume = service.backends.pause_for_conditional_kv_test().await;
@@ -649,7 +653,7 @@ mod tests {
                 ..expected.clone()
             };
             service
-                .ensure_core_mutation_index(&current.resource)
+                .ensure_core_mutation_index(&current.resource, false)
                 .await
                 .unwrap();
             let resume = service.backends.pause_for_conditional_kv_test().await;

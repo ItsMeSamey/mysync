@@ -1,5 +1,6 @@
 package com.smallthingz.centeralsync
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
@@ -10,6 +11,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -61,6 +63,244 @@ class RetryProgressStoreTest {
     private fun scalar(sql: String): Long = inspect { db -> db.rawQuery(sql, null).use {
         assertTrue(it.moveToFirst()); it.getLong(0)
     } }
+
+    // Frozen pre-optimization decoder, including validation before the exact-key check.
+    private fun legacySnapshot(path: String, raw: String?): Entry? = raw?.let {
+        val entries = parseManifest(it)
+        check(entries.keys == setOf(path)) { "Invalid sync retry entry path" }
+        entries.getValue(path)
+    }
+
+    private fun snapshotCorpus(path: String): List<Pair<String, String>> {
+        val hash = "a".repeat(64)
+        fun fields(contentHash: String = JSONObject.quote(hash), size: String = "0",
+            modified: String = "1", deleted: String = "false", origin: String = "\"ab-12\"",
+            chunks: String? = "1", objectKey: String? = null): String {
+            val values = mutableListOf("\"content_hash\":$contentHash", "\"size\":$size",
+                "\"modified_ms\":$modified", "\"deleted\":$deleted", "\"origin\":$origin")
+            chunks?.let { values += "\"chunks\":$it" }
+            objectKey?.let { values += "\"object_key\":$it" }
+            return values.joinToString(",", "{", "}")
+        }
+        fun text(row: String = fields(), key: String = path) =
+            "{\"entries\":{${JSONObject.quote(key)}:$row}}"
+        val row = fields()
+        val good = text(row)
+        val escaped = JSONObject.quote(path).replace("資料", "\\u8cc7\\u6599")
+            .replace("é", "\\u00e9").replace("😀", "\\uD83D\\uDE00")
+        assertNotEquals("Escaped fixture must differ from literal Unicode", JSONObject.quote(path), escaped)
+        return listOf(
+            "writer-keyed" to manifestText(mapOf(path to entry(20))),
+            "legacy-layout" to good,
+            "missing-chunks-default" to text(fields(chunks = null)),
+            "explicit-null-key" to text(fields(objectKey = "null")),
+            "keyed-two-chunks" to text(fields(size = "32769", chunks = "2",
+                objectKey = JSONObject.quote("$hash-$CHUNK_SIZE"))),
+            "deleted" to text(fields(contentHash = "\"\"", deleted = "true", chunks = "0")),
+            "zero-modified" to text(fields(modified = "0")),
+            "long-max" to text(fields(modified = Long.MAX_VALUE.toString())),
+            "escaped-path" to "{\"entries\":{$escaped:$row}}",
+            "reordered-fields" to text("{\"origin\":\"ab-12\",\"deleted\":false,\"modified_ms\":1," +
+                "\"size\":0,\"content_hash\":${JSONObject.quote(hash)},\"chunks\":1}"),
+            "plain-whitespace" to " \n$good\t\r\n",
+            "comment-prefix" to "/* owned snapshot */$good",
+            "single-quoted-name" to good.replace("\"entries\"", "'entries'"),
+            "semicolon" to good.replace(",\"size\"", ";\"size\""),
+            "trailing-value" to "$good false",
+            "trailing-nul" to "$good\u0000false",
+            "unknown-root" to ("{\"extension\":true," + good.drop(1)),
+            "unknown-row-scalar" to text(row.dropLast(1) + ",\"extension\":7}"),
+            "unknown-row-container" to text(row.dropLast(1) + ",\"extension\":{\"items\":[1.0,null]}}"),
+            "unknown-nonfinite" to text(row.dropLast(1) + ",\"extension\":1e309}"),
+            "duplicate-size-overwritten-invalid" to text("{\"size\":\"bad\"," + row.drop(1)),
+            "duplicate-size-invalid-last" to text(row.dropLast(1) + ",\"size\":\"bad\"}"),
+            "duplicate-null-key" to text(fields(objectKey = "null").dropLast(1) +
+                ",\"object_key\":${JSONObject.quote("$hash-$CHUNK_SIZE")}}"),
+            "duplicate-path-last-wins" to ("{\"entries\":{${JSONObject.quote(path)}:" +
+                fields(contentHash = "0") + ",${JSONObject.quote(path)}:$row}}"),
+            "duplicate-root-last-wins" to "{\"entries\":null,\"entries\":{${JSONObject.quote(path)}:$row}}",
+            "wrong-path" to text(row, "other.bin"),
+            "wrong-path-invalid-entry" to text(fields(contentHash = "0"), "other.bin"),
+            "unsafe-decoded-path" to text(row, "../unsafe.bin"),
+            "additional-entry" to (good.dropLast(2) + ",\"other.bin\":$row}}"),
+            "additional-invalid-entry" to (good.dropLast(2) + ",\"other.bin\":" + fields(contentHash = "0") + "}}"),
+            "aliased-extra-entry" to (good.dropLast(2) + ",${JSONObject.quote(path.uppercase(java.util.Locale.ROOT))}:$row}}"),
+            "late-syntax" to good.dropLast(1),
+            "invalid-entry-late-syntax" to text(fields(size = "\"bad\"")).dropLast(1),
+            "null-required-string" to text(fields(contentHash = "null")),
+            "structured-required-string" to text(fields(origin = "[]")),
+            "missing-required-string" to text(row.replace(",\"origin\":\"ab-12\"", "")),
+            "decimal-size" to text(fields(size = "0.0")),
+            "string-chunks" to text(fields(chunks = "\"1\"")),
+            "negative-zero" to text(fields(size = "-0")),
+            "hex-integer" to text(fields(modified = "0x10")),
+            "exponent-integer" to text(fields(modified = "1e0")),
+            "long-overflow" to text(fields(modified = "9223372036854775808")),
+            "chunks-overflow" to text(fields(chunks = "2147483648")),
+            "chunks-would-narrow-to-one" to text(fields(chunks = "4294967297")),
+            "negative-size" to text(fields(size = "-1")),
+            "quoted-deleted" to text(fields(deleted = "\"false\"")),
+            "empty-root" to "{}",
+            "null-entries" to "{\"entries\":null}",
+            "null-root" to "null",
+            "scalar-root" to "\"raw\"",
+            "array-root" to "[]",
+        )
+    }
+
+    @Test @Config(sdk = [28, 35]) @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun retrySnapshotColumnsKeepLegacyValuesAndExactFailures() {
+        val path = "資料/café-😀.bin"
+        val before = entry(10)
+        val after = entry(20)
+        val applied = receipt(1, path, before, after)
+        val common = setOf("writer-keyed", "missing-chunks-default", "explicit-null-key", "deleted",
+            "escaped-path", "long-max", "wrong-path-invalid-entry", "invalid-entry-late-syntax",
+            "additional-entry", "duplicate-root-last-wins", "chunks-would-narrow-to-one")
+        for ((index, cell) in listOf("revision-before", "revision-entry", "receipt-before", "receipt-applied").withIndex()) {
+            val selected = identity.copy(setId = (index + 1).toString(16).padStart(32, '0'))
+            val revision = cell.startsWith("revision")
+            val nullable = cell.endsWith("before")
+            val table = if (revision) RetryProgressStore.REVISIONS_TABLE else RetryProgressStore.RECEIPTS_TABLE
+            val column = when (cell) {
+                "revision-before", "receipt-before" -> "before_json"
+                "revision-entry" -> "entry_json"
+                else -> "applied_json"
+            }
+            val where = "set_id=? AND path=?" + if (revision) " AND kind='observed'" else ""
+            val arguments = arrayOf(selected.setId, path)
+            store(selected = selected).use {
+                if (revision) it.saveObserved(mapOf(path to RetryRevision(before, after)))
+                else it.recordApplied(applied, before)
+            }
+            val original = inspect { db -> db.rawQuery("SELECT $column FROM $table WHERE $where", arguments).use {
+                assertTrue(it.moveToFirst()); it.getString(0)
+            } }
+            fun replace(raw: String?) = inspect { db ->
+                val value = ContentValues().apply { if (raw == null) putNull(column) else put(column, raw) }
+                assertEquals(1, db.update(table, value, where, arguments))
+            }
+            val corpus: List<Pair<String, String?>> = snapshotCorpus(path).filter {
+                cell == "revision-entry" || it.first in common
+            } + if (nullable) listOf("SQL-null-before" to null) else emptyList()
+            for ((name, raw) in corpus) {
+                val label = "$cell/$name; raw=${raw?.let(JSONObject::quote) ?: "SQL NULL"}"
+                replace(raw)
+                val retained = finishingRecoveryRows()
+                val expected = runCatching { legacySnapshot(path, raw) }
+                try {
+                    val actual = runCatching {
+                        store(selected = selected).use { reopened ->
+                            if (expected.isSuccess) {
+                                val value = expected.getOrThrow()
+                                when (cell) {
+                                    "revision-before" -> assertEquals(label,
+                                        mapOf(path to RetryRevision(value, after)), reopened.observed)
+                                    "revision-entry" -> assertEquals(label,
+                                        mapOf(path to RetryRevision(before, checkNotNull(value))), reopened.observed)
+                                    "receipt-before" -> assertTrue(label, reopened.hasReceipt(applied.copy(before = value)))
+                                    else -> assertTrue(label, reopened.hasReceipt(applied.copy(applied = checkNotNull(value))))
+                                }
+                                if (!revision) assertEquals(label,
+                                    mapOf(path to RetryRevision(before, after)), reopened.applied)
+                            }
+                        }
+                    }
+                    assertEquals("$label; expected=${expected.exceptionOrNull()}; actual=${actual.exceptionOrNull()}",
+                        expected.isSuccess, actual.isSuccess)
+                    if (expected.isFailure) {
+                        assertEquals("$label; failure class", expected.exceptionOrNull()!!::class.java,
+                            actual.exceptionOrNull()!!::class.java)
+                        assertEquals("$label; failure message", expected.exceptionOrNull()!!.message,
+                            actual.exceptionOrNull()!!.message)
+                    } else actual.getOrThrow()
+                    assertEquals("$label; opening must retain exact SQL text", retained, finishingRecoveryRows())
+                } finally { replace(original) }
+                store(selected = selected).use { reopened ->
+                    if (revision) assertEquals("$label; restored reopen",
+                        mapOf(path to RetryRevision(before, after)), reopened.observed)
+                    else {
+                        assertTrue("$label; restored receipt", reopened.hasReceipt(applied))
+                        assertEquals(mapOf(path to RetryRevision(before, after)), reopened.applied)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test @Config(sdk = [28, 35]) @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun retrySnapshotLoadingKeepsPathAndBeforeEntryFailureOrder() {
+        val first = "a-first.txt"
+        val later = "z-later.txt"
+        val before = entry(10)
+        val after = entry(20)
+        val applied = receipt(1, "receipt.txt", before, after)
+        val revision = RetryRevision(before, after)
+        store().use {
+            it.recordApplied(applied, before)
+            // Insert in reverse path order: load must retain its existing SQL order.
+            it.saveObserved(linkedMapOf(later to revision, first to revision))
+        }
+        val original = finishingRecoveryRows()
+        val wrongPath = manifestText(mapOf("other.txt" to after))
+        val malformed = "{"
+        val invalidReceipt = JSONObject(manifestText(mapOf(applied.path to after))).apply {
+            getJSONObject("entries").getJSONObject(applied.path).put("size", "bad")
+        }.toString()
+        fun updateRevision(path: String, beforeRaw: String?, entryRaw: String, newPath: String = path) = inspect { db ->
+            val values = ContentValues().apply {
+                put("path", newPath)
+                if (beforeRaw == null) putNull("before_json") else put("before_json", beforeRaw)
+                put("entry_json", entryRaw)
+            }
+            assertEquals(1, db.update(RetryProgressStore.REVISIONS_TABLE, values,
+                "set_id=? AND kind='observed' AND path=?", arrayOf(identity.setId, path)))
+        }
+        fun updateReceipt(beforeRaw: String?, appliedRaw: String) = inspect { db ->
+            val values = ContentValues().apply {
+                if (beforeRaw == null) putNull("before_json") else put("before_json", beforeRaw)
+                put("applied_json", appliedRaw)
+            }
+            assertEquals(1, db.update(RetryProgressStore.RECEIPTS_TABLE, values,
+                "set_id=?", arrayOf(identity.setId)))
+        }
+        fun assertFailure(label: String, reference: () -> Any?) {
+            val expected = runCatching(reference).exceptionOrNull()
+            assertNotNull("$label; reference must fail", expected)
+            val retained = finishingRecoveryRows()
+            val actual = runCatching { store().use { } }.exceptionOrNull()
+            assertNotNull("$label; opening must fail", actual)
+            assertEquals("$label; failure class", expected!!::class.java, actual!!::class.java)
+            assertEquals("$label; failure message", expected.message, actual.message)
+            assertEquals("$label; exact rows retained", retained, finishingRecoveryRows())
+        }
+        updateRevision(first, wrongPath, malformed)
+        assertFailure("revision before precedes entry") { legacySnapshot(first, wrongPath) }
+        updateRevision(first, null, malformed)
+        assertFailure("SQL-null before leaves entry failure") { legacySnapshot(first, malformed) }
+        val unsafe = "../unsafe.txt"
+        updateRevision(first, malformed, malformed, unsafe)
+        assertFailure("SQL path validation precedes either JSON column") { validatePath(unsafe) }
+        updateRevision(unsafe, manifestText(mapOf(first to before)), wrongPath, first)
+        updateRevision(later, malformed, malformed)
+        updateReceipt(invalidReceipt, malformed)
+        assertFailure("first SQL revision precedes later row and receipt") { legacySnapshot(first, wrongPath) }
+        updateRevision(first, manifestText(mapOf(first to before)), manifestText(mapOf(first to after)))
+        assertFailure("later revision still precedes receipt") { legacySnapshot(later, malformed) }
+        updateRevision(later, manifestText(mapOf(later to before)), manifestText(mapOf(later to after)))
+        updateReceipt(wrongPath, malformed)
+        assertFailure("receipt before precedes applied") { legacySnapshot(applied.path, wrongPath) }
+        updateReceipt(null, malformed)
+        assertFailure("SQL-null receipt before leaves applied failure") { legacySnapshot(applied.path, malformed) }
+        updateReceipt(manifestText(mapOf(applied.path to before)), manifestText(mapOf(applied.path to after)))
+        assertEquals(original, finishingRecoveryRows())
+        store().use {
+            assertEquals(listOf(first, later), it.observed.keys.toList())
+            assertEquals(mapOf(first to revision, later to revision), it.observed)
+            assertEquals(mapOf(applied.path to revision), it.applied)
+            assertTrue(it.hasReceipt(applied))
+        }
+    }
 
     @Test fun cleanIdleDoesNotCreateOrMutateRetryState() {
         store().use {
@@ -286,7 +526,8 @@ class RetryProgressStoreTest {
         assertEquals(0, scalar("SELECT count(*) FROM retry_sets"))
     }
 
-    @Test fun initialProgressSerializesOnePathAndReceiptPerNewFile() {
+    @Test @Config(sdk = [28, 35]) @SQLiteMode(SQLiteMode.Mode.NATIVE)
+    fun initialProgressSerializesOnePathAndReceiptPerNewFile() {
         val applied = entry(20)
         store().use { session ->
             // Create the schema using a real observation, then remove all state before counting.
@@ -313,6 +554,15 @@ class RetryProgressStoreTest {
             assertEquals(1, scalar("SELECT count(*) FROM retry_receipts"))
             // Counts describe application-submitted row text, not SQLite page or physical writes.
         }
+        val retained = finishingRecoveryRows()
+        store().use { reopened ->
+            val paths = (0 until 128).map { "file-${it.toString().padStart(4, '0')}.bin" }
+            assertEquals(paths, reopened.applied.keys.toList())
+            assertEquals(paths.associateWith { RetryRevision(null, applied) }, reopened.applied)
+            assertTrue(reopened.observed.isEmpty())
+            assertTrue(reopened.hasReceipt(receipt(128, paths.last(), null, applied)))
+        }
+        assertEquals(retained, finishingRecoveryRows())
     }
 
     // Small rows deliberately isolate rollback from the large CursorWindow regression.

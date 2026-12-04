@@ -5,8 +5,12 @@ import android.content.Context
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDatabaseCorruptException
+import org.json.JSONException
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.Closeable
 import java.io.File
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 
@@ -140,10 +144,83 @@ internal class RetryProgressStore private constructor(
 
         private fun encoded(path: String, entry: Entry?) = entry?.let { manifestText(mapOf(path to it)) }
         private fun decoded(path: String, raw: String?): Entry? = raw?.let {
+            val snapshot = decodedSnapshot(path, it)
+            if (snapshot != null) return@let snapshot
             val entries = parseManifest(it)
             check(entries.keys == setOf(path)) { "Invalid sync retry entry path" }
             entries.getValue(path)
         }
+
+        // Admit the local writer's singleton layout without a DOM or Reader buffer.
+        // A miss leaves the exact stored String to the legacy decoder above.
+        private fun decodedSnapshot(path: String, raw: String): Entry? {
+            val entry = try {
+                val json = JSONTokener(raw)
+                if (json.nextClean() != '{' || !json.snapshotName("entries") || json.nextClean() != '{') return null
+                if (json.snapshotString() != path || json.nextClean() != ':' || json.nextClean() != '{') return null
+                if (!json.snapshotName("content_hash")) return null
+                val hash = json.snapshotString() ?: return null
+                if (json.nextClean() != ',' || !json.snapshotName("size")) return null
+                val size = (json.snapshotInteger() ?: return null).toLong()
+                if (json.nextClean() != ',' || !json.snapshotName("modified_ms")) return null
+                val modifiedMs = (json.snapshotInteger() ?: return null).toLong()
+                if (json.nextClean() != ',' || !json.snapshotName("deleted")) return null
+                val deleted = json.snapshotScalar() as? Boolean ?: return null
+                if (json.nextClean() != ',' || !json.snapshotName("origin")) return null
+                val origin = json.snapshotString() ?: return null
+                if (json.nextClean() != ',' || !json.snapshotName("chunks")) return null
+                val chunks = (json.snapshotInteger() ?: return null).toLong()
+                if (chunks !in 0..Int.MAX_VALUE.toLong()) return null
+                val objectKey: String?
+                when (json.nextClean()) {
+                    ',' -> {
+                        if (!json.snapshotName("object_key")) return null
+                        val value = json.snapshotScalar()
+                        objectKey = when {
+                            value is String -> value
+                            value === JSONObject.NULL -> null
+                            else -> return null
+                        }
+                        if (json.nextClean() != '}') return null
+                    }
+                    '}' -> objectKey = null
+                    else -> return null
+                }
+                if (json.nextClean() != '}' || json.nextClean() != '}') return null
+                // nextClean's NUL sentinel cannot distinguish exhaustion from an actual NUL.
+                while (json.more()) if (json.next() !in " \t\r\n") return null
+                Entry(hash, size, modifiedMs, deleted, origin, chunks.toInt(), objectKey)
+            } catch (failure: JSONException) {
+                return null
+            }
+            // Keep legacy validation order, including singleton Unicode/hierarchy checks.
+            // Errors (notably class initialization failures) must never trigger a second parse.
+            validatePath(path)
+            validateEntry(entry)
+            validateManifest(Collections.singletonMap(path, entry))
+            return entry
+        }
+
+        private fun JSONTokener.snapshotName(expected: String): Boolean =
+            nextClean() == '"' && nextString('"') == expected && nextClean() == ':'
+
+        private fun JSONTokener.snapshotString(): String? =
+            if (nextClean() == '"') nextString('"') else null
+
+        private fun JSONTokener.snapshotScalar(): Any? {
+            // nextValue would recursively allocate objects/arrays if allowed these prefixes.
+            when (nextClean()) {
+                '{', '[', '\u0000' -> return null
+            }
+            back()
+            return nextValue()
+        }
+
+        private fun JSONTokener.snapshotInteger(): Number? {
+            val value = snapshotScalar()
+            return if (value is Int || value is Long) value as Number else null
+        }
+
         private fun ContentValues.putNullable(name: String, value: String?) {
             if (value == null) putNull(name) else put(name, value)
         }

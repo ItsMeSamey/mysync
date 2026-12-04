@@ -100,6 +100,77 @@ class ManifestRangeTest {
         assertEquals(listOf(0L), provider.offsets)
     }
 
+    @Test @Config(sdk = [28, 35])
+    fun manyEntryLegacySnapshotReadsRealPagesWithoutChangingSavedState() {
+        val entries = manyLegacyEntries()
+        val bytes = manifestText(entries).toByteArray(Charsets.UTF_8)
+        assertTrue("Fixture must contain at least three pages of entries", bytes.size > 2 * CHUNK_SIZE)
+        val original = bytes.copyOf()
+        provider.bytes = bytes
+        val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        assertTrue(prefs.edit().putString("manifest.retained", "retained checkpoint")
+            .putString("unrelated", "keep").commit())
+        val saved = prefs.all.toMap()
+        val snapshots = manifestSnapshots()
+
+        val actual = readManifest()
+
+        assertEquals(entries, actual)
+        assertEquals(entries.keys.toList(), actual.keys.toList())
+        assertLegacyPages(bytes)
+        assertEquals(saved, prefs.all)
+        assertSame(bytes, provider.bytes)
+        assertArrayEquals(original, provider.bytes)
+        assertEquals(snapshots, manifestSnapshots())
+    }
+
+    @Test @Config(sdk = [28, 35])
+    fun lateLegacyEntryFailureAfterRealPagesPreservesStateAndRemovesSnapshot() {
+        val text = manifestText(manyLegacyEntries()).dropLast(2) +
+            ",\"late-invalid.bin\":{\"content_hash\":0}}}"
+        val expected = assertThrows(IllegalArgumentException::class.java) { parseManifest(text) }
+        assertEquals("Invalid manifest string: content_hash", expected.message)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        assertTrue("Invalid entry follows multiple real data pages", bytes.size > 2 * CHUNK_SIZE)
+        val original = bytes.copyOf()
+        provider.bytes = bytes
+        val prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+        assertTrue(prefs.edit().putString("manifest.retained", "retained checkpoint")
+            .putString("unrelated", "keep").commit())
+        val saved = prefs.all.toMap()
+        val snapshots = manifestSnapshots()
+
+        val actual = assertThrows(IllegalArgumentException::class.java) { readManifest() }
+
+        assertEquals(expected::class.java, actual::class.java)
+        assertEquals(expected.message, actual.message)
+        assertLegacyPages(bytes)
+        assertEquals(saved, prefs.all)
+        assertSame(bytes, provider.bytes)
+        assertArrayEquals(original, provider.bytes)
+        assertEquals(snapshots, manifestSnapshots())
+    }
+
+    private fun manyLegacyEntries(): Map<String, Entry> = linkedMapOf<String, Entry>().apply {
+        for (index in 511 downTo 0) {
+            val hash = index.toString(16).padStart(64, '0')
+            val entry = if (index % 11 == 0) Entry("", 0, Long.MAX_VALUE - index, true, "ab-12", 0)
+                else Entry(hash, index.toLong(), Long.MAX_VALUE - index, false, "ab-12", 1, "$hash-$CHUNK_SIZE")
+            put("documents/資料/item-${index.toString().padStart(4, '0')}-é-😀.bin", entry)
+        }
+    }
+
+    private fun assertLegacyPages(bytes: ByteArray) {
+        val offsets = (0 until bytes.size step CHUNK_SIZE).map { it.toLong() }
+        assertEquals(offsets, provider.offsets)
+        assertEquals(List(offsets.size) { CHUNK_SIZE }, provider.lengths)
+        val hash = sha256(bytes)
+        assertEquals(List(offsets.size) { if (it == 0) null else hash }, provider.expectedHashes)
+    }
+
+    private fun manifestSnapshots(): Set<String> = context.cacheDir.listFiles().orEmpty()
+        .filter { it.name.startsWith("sync-manifest-") }.map { it.name }.toSet()
+
     // Isolate range parsing under a genuinely admitted client without changing production ownership.
     private fun readManifest(): Map<String, Entry> {
         val operationClient = SyncRepository::class.java.getDeclaredField("operationClient").apply {

@@ -5,6 +5,8 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.util.JsonReader
+import android.util.JsonToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -30,6 +32,7 @@ import java.io.OutputStream
 import java.io.IOException
 import java.io.DataInputStream
 import java.io.InputStreamReader
+import java.io.Reader
 import java.util.UUID
 import java.util.Locale
 import com.ibm.icu.lang.UCharacter
@@ -1817,10 +1820,11 @@ class SyncRepository internal constructor(
             check(snapshot.inputStream().trackedUse { fingerprint(it) { operationContext.ensureActive() } } == Fingerprint(expectedHash!!, totalSize!!)) {
                 "Legacy manifest snapshot verification failed"
             }
-            val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-            val text = InputStreamReader(snapshot.inputStream(), decoder).trackedUse { it.readText() }
-            return parseManifest(text)
+            return readLegacyManifestSnapshot({
+                val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                InputStreamReader(snapshot.inputStream(), decoder)
+            }, { operationContext.ensureActive() })
         } finally {
             snapshot.delete()
         }
@@ -2905,6 +2909,141 @@ internal suspend fun readRemoteEntryLog(
     }
     validateManifest(remote)
     return remote
+}
+
+/** A miss closes and discards the speculative parse before reopening the verified snapshot. */
+internal fun readLegacyManifestSnapshot(
+    openReader: () -> Reader,
+    checkActive: () -> Unit = {},
+): Map<String, Entry> {
+    checkActive()
+    val entries = readCanonicalLegacyManifest(openReader, checkActive)
+    checkActive()
+    if (entries != null) return entries
+    val text = openReader().trackedUse { it.readText() }
+    checkActive()
+    return parseManifest(text)
+}
+
+/** Only delegate I/O is recorded: parser EOF and malformed JSON are not source failures. */
+private class LegacyManifestSourceReader(
+    private val delegate: Reader,
+    private val checkActive: () -> Unit,
+) : Reader() {
+    var ioFailure: IOException? = null
+        private set
+
+    override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+        checkActive()
+        return try {
+            delegate.read(buffer, offset, length)
+        } catch (failure: IOException) {
+            if (ioFailure == null) ioFailure = failure
+            throw failure
+        }
+    }
+
+    override fun close() {
+        try {
+            delegate.close()
+        } catch (failure: IOException) {
+            if (ioFailure == null) ioFailure = failure
+            throw failure
+        }
+    }
+}
+
+private fun readCanonicalLegacyManifest(
+    openReader: () -> Reader,
+    checkActive: () -> Unit,
+): Map<String, Entry>? {
+    val source = LegacyManifestSourceReader(openReader(), checkActive)
+    return JsonReader(source).trackedUse { reader ->
+        reader.isLenient = false
+        // Catch only inside trackedUse: close failure after a MISS must prevent reopening.
+        try {
+            val entries = parseCanonicalLegacyManifest(reader, checkActive)
+            source.ioFailure?.let { throw it }
+            entries
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IOException) {
+            source.ioFailure?.let { throw it }
+            null
+        } catch (failure: JSONException) {
+            source.ioFailure?.let { throw it }
+            null
+        } catch (failure: IllegalArgumentException) {
+            source.ioFailure?.let { throw it }
+            null
+        } catch (failure: IllegalStateException) {
+            source.ioFailure?.let { throw it }
+            null
+        }
+    }
+}
+
+private fun parseCanonicalLegacyManifest(
+    reader: JsonReader,
+    checkActive: () -> Unit,
+): Map<String, Entry>? {
+    if (reader.peek() != JsonToken.BEGIN_OBJECT) return null
+    reader.beginObject()
+    if (!reader.hasNext() || reader.nextName() != "entries" || reader.peek() != JsonToken.BEGIN_OBJECT) return null
+    reader.beginObject()
+    val entries = linkedMapOf<String, Entry>()
+    while (reader.hasNext()) {
+        checkActive()
+        val path = reader.nextName()
+        if (entries.containsKey(path)) return null
+        validatePath(path)
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) return null
+        val entry = readCanonicalLegacyManifestEntry(reader) ?: return null
+        entries[path] = parseManifestEntry(entry)
+    }
+    reader.endObject()
+    if (reader.hasNext()) return null
+    reader.endObject()
+    if (reader.peek() != JsonToken.END_DOCUMENT) return null
+    validateManifest(entries)
+    return entries
+}
+
+private fun readCanonicalLegacyManifestEntry(reader: JsonReader): JSONObject? {
+    val entry = JSONObject()
+    reader.beginObject()
+    while (reader.hasNext()) {
+        val name = reader.nextName()
+        if (entry.has(name)) return null
+        when (name) {
+            "content_hash", "origin" -> {
+                if (reader.peek() != JsonToken.STRING) return null
+                entry.put(name, reader.nextString())
+            }
+            "size", "modified_ms", "chunks" -> {
+                if (reader.peek() != JsonToken.NUMBER) return null
+                val literal = reader.nextString()
+                val value = literal.toLongOrNull() ?: return null
+                if (value.toString() != literal) return null
+                entry.put(name, value)
+            }
+            "deleted" -> {
+                if (reader.peek() != JsonToken.BOOLEAN) return null
+                entry.put(name, reader.nextBoolean())
+            }
+            "object_key" -> when (reader.peek()) {
+                JsonToken.STRING -> entry.put(name, reader.nextString())
+                JsonToken.NULL -> {
+                    reader.nextNull()
+                    entry.put(name, JSONObject.NULL)
+                }
+                else -> return null
+            }
+            else -> return null
+        }
+    }
+    reader.endObject()
+    return entry
 }
 
 internal fun parseManifest(json: String): Map<String, Entry> {

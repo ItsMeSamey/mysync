@@ -3,6 +3,7 @@ package com.smallthingz.centeralsync
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -141,6 +142,7 @@ internal class NativeSyncScreen(
     }.apply {
         orientation = LinearLayout.VERTICAL
         isFocusableInTouchMode = true
+        if (Build.VERSION.SDK_INT >= 29) isForceDarkAllowed = false
         visibility = if (visible) View.VISIBLE else View.GONE
     }
 

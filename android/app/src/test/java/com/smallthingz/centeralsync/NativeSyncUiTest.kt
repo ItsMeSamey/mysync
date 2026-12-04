@@ -9,6 +9,7 @@ import android.content.pm.ProviderInfo
 import android.content.res.Configuration
 import android.graphics.Insets
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -48,6 +49,9 @@ import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeFloatingDialog
 import smallthingz.ui.components.NativeFloatingPanelSurface
 import smallthingz.ui.components.NativeMaterialButtonView
+import smallthingz.ui.components.NativeThemeMode
+import smallthingz.ui.components.NativeUiAppearance
+import smallthingz.ui.graphics.NoiseDrawable
 import smallthingz.ui.unit.sp
 
 @RunWith(RobolectricTestRunner::class)
@@ -3230,6 +3234,55 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         verify(cutoutLeft = 0, navRight = 0, imeBottom = 0)
         verify(cutoutLeft = 31, navRight = 17, imeBottom = 160)
         verify(cutoutLeft = 0, navRight = 0, imeBottom = 0)
+    }
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-night-mdpi")
+    fun savedLightThemeColdStartKeepsLightPaintInNightConfiguration() =
+        assertColdSavedTheme(NativeThemeMode.LIGHT, dark = false)
+
+    @Test @Config(sdk = [28, 35], qualifiers = "w360dp-h640dp-night-mdpi")
+    fun savedSystemThemeColdStartKeepsNightPaint() =
+        assertColdSavedTheme(NativeThemeMode.SYSTEM, dark = true)
+
+    private fun assertColdSavedTheme(mode: NativeThemeMode, dark: Boolean) {
+        val appearance = app.getSharedPreferences("centeralsync.appearance", Context.MODE_PRIVATE)
+        val previous = appearance.getString("theme", null)
+        // Persist before constructing the Activity; no saved state or theme click repairs its first binding.
+        assertTrue(appearance.edit().putString("theme", mode.name).commit())
+        try {
+            val host = standalone()
+            val activity = host.get()
+            assertEquals(Configuration.UI_MODE_NIGHT_YES,
+                activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK)
+            val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            val decor = activity.window.decorView
+            await("Cold theme workspace did not attach") {
+                root.isAttachedToWindow && root.isLaidOut && decor.hasWindowFocus() &&
+                    root.findViewWithTag<View>("appearance-selector") != null
+            }
+            val label = when (mode) {
+                NativeThemeMode.SYSTEM -> "System"
+                NativeThemeMode.LIGHT -> "Light"
+                NativeThemeMode.DARK -> "Dark"
+            }
+            val selected = root.descendants().filterIsInstance<NativeChip>()
+                .single { it.text.toString() == label }
+            assertTrue(selected.isChecked)
+            val expected = NativeUiAppearance.Default.resolveColorScheme(activity, dark)
+            val expectedBackdrop = NativeUiAppearance.Default.backdrops.pageBackground(expected)
+            assertEquals(expectedBackdrop.paintedTextSurface, (root.background as NoiseDrawable).paintedTextSurface)
+            assertEquals(expected.onSurface, requireNotNull(text(root, BuildConfig.APP_DISPLAY_NAME)).currentTextColor)
+            assertEquals(!dark,
+                androidx.core.view.WindowCompat.getInsetsController(activity.window, decor).isAppearanceLightStatusBars)
+            if (Build.VERSION.SDK_INT >= 29 && mode == NativeThemeMode.LIGHT) {
+                // The native renderer does not emulate hardware Force Dark: assert the platform handoff contract.
+                assertFalse(root.isForceDarkAllowed)
+            }
+        } finally {
+            val editor = appearance.edit()
+            if (previous == null) editor.remove("theme") else editor.putString("theme", previous)
+            assertTrue(editor.commit())
+        }
     }
 
     @Test fun standaloneThemeRebindsSelectorAndSurvivesRecreation() {

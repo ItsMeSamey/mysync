@@ -504,7 +504,7 @@ class SyncRepository internal constructor(
         val identity: RetryProgressIdentity,
         val store: RetryProgressStore,
         var rawManifest: String?,
-        val storedBase: MutableMap<String, Entry>,
+        var storedBase: Map<String, Entry>,
         val effectiveBase: MutableMap<String, Entry>,
     )
     // Only operationMutex's owner may retain these maps. A new operation/recreated
@@ -576,7 +576,7 @@ class SyncRepository internal constructor(
         val raw = prefs.getString("manifest.${set.id}", null)
         val store = RetryProgressStore.open(context, identity, raw)
         try {
-            val base = parseStoredManifest(raw ?: "{}").toMutableMap()
+            val base = parseStoredManifest(raw ?: "{}")
             val effective = base.toMutableMap()
             store.applied.forEach { (path, revision) ->
                 check(effective[path] == revision.before || effective[path] == revision.entry) {
@@ -1754,8 +1754,7 @@ class SyncRepository internal constructor(
             listOf("manifest.${set.id}"), "Cannot save manifest")
         session.store.retireAfterManifestCommit(manifestJson)
         session.rawManifest = manifestJson
-        session.storedBase.clear()
-        session.storedBase.putAll(merged)
+        session.storedBase = merged
         session.effectiveBase.clear()
         session.effectiveBase.putAll(merged)
         val completedAt = System.currentTimeMillis()

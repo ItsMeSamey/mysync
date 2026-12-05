@@ -1,5 +1,5 @@
 //! Native, local-only saved folders. The host owns loading; no discovery or sync is initiated here.
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write as _, time::SystemTime};
 
 use centeralsync_core::Result as StoreResult;
 use native_ui::{
@@ -12,7 +12,7 @@ use native_ui::{
     ui,
 };
 
-use crate::storage_model::SavedFolder;
+use crate::{android_saved_catalog::AndroidSavedFolder, storage_model::SavedFolder};
 
 pub const REFRESH: ActionId = ActionId(1);
 const PREVIOUS: ActionId = ActionId(2);
@@ -20,8 +20,41 @@ const NEXT: ActionId = ActionId(3);
 const FIRST_ROW: u64 = 4;
 const ROW_HEIGHT: i32 = 64;
 
+// Own the host's snapshot without projecting (or cloning) a second row list.
+// Android stores literal tree URIs; only desktop rows contain local paths.
+enum Catalog {
+    Desktop(Vec<SavedFolder>),
+    Android(Option<Vec<AndroidSavedFolder>>),
+}
+
+impl Catalog {
+    fn len(&self) -> usize {
+        match self {
+            Self::Desktop(rows) => rows.len(),
+            Self::Android(rows) => rows.as_ref().map_or(0, Vec::len),
+        }
+    }
+
+    fn label(&self, index: usize, selected: bool) -> String {
+        let (name, enabled, mode) = match self {
+            Self::Desktop(rows) => {
+                let row = &rows[index];
+                (&row.name, row.enabled, row.mode)
+            }
+            Self::Android(Some(rows)) => {
+                let row = &rows[index];
+                (&row.name, row.enabled, row.mode)
+            }
+            Self::Android(None) => unreachable!("missing catalog has no visible rows"),
+        };
+        let marker = if selected { "Selected · " } else { "" };
+        let status = if enabled { "Enabled" } else { "Paused" };
+        format!("{marker}{}\n{status} · {mode}", display(name))
+    }
+}
+
 pub struct SavedFoldersScreen {
-    rows: Vec<SavedFolder>,
+    rows: Catalog,
     selected: Option<usize>,
     error: Option<String>,
     loaded_once: bool,
@@ -35,7 +68,7 @@ pub struct SavedFoldersScreen {
 impl Default for SavedFoldersScreen {
     fn default() -> Self {
         Self {
-            rows: Vec::new(),
+            rows: Catalog::Desktop(Vec::new()),
             selected: None,
             error: None,
             loaded_once: false,
@@ -116,53 +149,92 @@ impl SavedFoldersScreen {
         start as usize..(end as usize).min(self.rows.len())
     }
 
+    fn reserve_rows(&mut self, len: usize, keep_actions: bool) -> Result<(), String> {
+        if len > (i32::MAX / ROW_HEIGHT) as usize {
+            return Err("Saved folder list exceeds the window's scroll range.".into());
+        }
+        if !keep_actions {
+            let next = self.next_action + len as u64;
+            if next > u64::from(u32::MAX) + 1 {
+                return Err("Reopen the window to reload the saved folders.".into());
+            }
+            self.first_action = self.next_action;
+            self.next_action = next;
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, rows: Catalog, selected: Option<usize>) {
+        let moved = self.selected != selected;
+        self.rows = rows;
+        self.selected = selected;
+        self.error = None;
+        self.layout();
+        if moved && let Some(index) = selected {
+            self.reveal(index);
+        }
+    }
+
     pub fn loaded(&mut self, result: StoreResult<Vec<SavedFolder>>) -> AppChanges {
         self.loaded_once = true;
-        let rows = result.map_err(|err| err.to_string()).and_then(|rows| {
-            // Check before narrowing either a geometry extent or an action id.
-            if rows.len() > (i32::MAX / ROW_HEIGHT) as usize {
-                return Err("Saved folder list exceeds the window's scroll range.".to_owned());
-            }
-            let same_order = self.rows.len() == rows.len()
-                && self
-                    .rows
+        let result = result.map_err(|err| err.to_string()).and_then(|rows| {
+            let old = match &self.rows {
+                Catalog::Desktop(old) => old.as_slice(),
+                Catalog::Android(_) => &[],
+            };
+            let same_order = old.len() == rows.len()
+                && old
                     .iter()
                     .zip(&rows)
                     .all(|(a, b)| a.account_id == b.account_id && a.id == b.id);
-            if !same_order {
-                let next = self.next_action + rows.len() as u64;
-                if next > u64::from(u32::MAX) + 1 {
-                    return Err("Reopen the window to reload the saved folders.".to_owned());
-                }
-                self.first_action = self.next_action;
-                self.next_action = next;
-            }
-            Ok(rows)
+            let selected = self
+                .selected
+                .and_then(|i| old.get(i))
+                .and_then(|old| {
+                    rows.iter()
+                        .position(|r| r.id == old.id && r.account_id == old.account_id)
+                })
+                .or_else(|| (!rows.is_empty()).then_some(0));
+            self.reserve_rows(rows.len(), same_order)?;
+            self.accept(Catalog::Desktop(rows), selected);
+            Ok(())
         });
-        match rows {
-            Ok(rows) => {
-                let old = self.selected.and_then(|i| self.rows.get(i));
-                let selected = old
-                    .and_then(|old| {
-                        rows.iter()
-                            .position(|r| r.id == old.id && r.account_id == old.account_id)
-                    })
-                    .or_else(|| (!rows.is_empty()).then_some(0));
-                let show = self.selected != selected;
-                self.rows = rows;
-                self.selected = selected;
-                self.error = None;
-                self.layout();
-                if show && let Some(index) = selected {
-                    self.reveal(index);
-                }
-            }
-            Err(error) => {
-                self.rows = Vec::new();
+        if let Err(err) = result {
+            self.rows = Catalog::Desktop(Vec::new());
+            self.selected = None;
+            self.error = Some(err);
+            self.list = VerticalScroll::default();
+        }
+        AppChanges::ALL
+    }
+
+    /// Apply one completed read of this activity's private "sync"/"sets" preference.
+    /// A failed read is not an empty catalog. Keep only this source's last good
+    /// snapshot for inspection, never as a source of live folder actions.
+    pub fn loaded_android(
+        &mut self,
+        result: Result<Option<Vec<AndroidSavedFolder>>, String>,
+    ) -> AppChanges {
+        self.loaded_once = true;
+        let result = result.and_then(|rows| {
+            let new = rows.as_deref().unwrap_or_default();
+            self.reserve_rows(new.len(), false)?;
+            let selected = match &self.rows {
+                Catalog::Android(Some(old)) if !old.is_empty() => self
+                    .selected
+                    .and_then(|index| android_selection(old, index, new)),
+                _ => (!new.is_empty()).then_some(0),
+            };
+            self.accept(Catalog::Android(rows), selected);
+            Ok(())
+        });
+        if let Err(err) = result {
+            if !matches!(self.rows, Catalog::Android(_)) {
+                self.rows = Catalog::Android(None);
                 self.selected = None;
-                self.error = Some(error);
                 self.list = VerticalScroll::default();
             }
+            self.error = Some(err);
         }
         AppChanges::ALL
     }
@@ -176,6 +248,9 @@ impl SavedFoldersScreen {
             }
             AppEvent::Closed => {
                 *self = Self::default();
+                return AppChanges::NONE;
+            }
+            AppEvent::Action(_) | AppEvent::Scroll { .. } if self.error.is_some() => {
                 return AppChanges::NONE;
             }
             AppEvent::Action(PREVIOUS) => ScrollCommand::PageUp,
@@ -215,6 +290,28 @@ impl SavedFoldersScreen {
     }
 }
 
+// Account metadata may change; neither a duplicate old ID nor a duplicate
+// incoming ID identifies the selected folder. Do not drop either saved row.
+fn android_selection(
+    old: &[AndroidSavedFolder],
+    index: usize,
+    new: &[AndroidSavedFolder],
+) -> Option<usize> {
+    let id = &old.get(index)?.id;
+    if old
+        .iter()
+        .enumerate()
+        .any(|(i, r)| i != index && &r.id == id)
+    {
+        return None;
+    }
+    let mut matches = new.iter().enumerate().filter(|(_, r)| &r.id == id);
+    match matches.next() {
+        None => (!new.is_empty()).then_some(0),
+        Some((i, _)) => matches.next().is_none().then_some(i),
+    }
+}
+
 // GTK labels reject embedded NUL; do not rewrite the stored name, path, id or diagnostic.
 fn display(text: &str) -> Cow<'_, str> {
     if text.contains('\0') {
@@ -230,16 +327,7 @@ pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Resu
     let range = state.visible(pane.list);
     let labels: Vec<_> = range
         .clone()
-        .map(|index| {
-            let row = &state.rows[index];
-            let marker = if state.selected == Some(index) {
-                "Selected · "
-            } else {
-                ""
-            };
-            let status = if row.enabled { "Enabled" } else { "Paused" };
-            format!("{marker}{}\n{status} · {}", display(&row.name), row.mode)
-        })
+        .map(|index| state.rows.label(index, state.selected == Some(index)))
         .collect();
     let width = pane.list.right - pane.list.left;
     let buttons: Vec<_> = range
@@ -253,7 +341,7 @@ pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Resu
                 None,
                 label,
                 action,
-                true,
+                state.error.is_none(),
                 ButtonLabelLayout::Wrap
             ))
         })
@@ -266,24 +354,39 @@ pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Resu
         (None, 1) => "1 saved folder".into(),
         (None, n) => format!("{n} saved folders"),
     };
-    let detail = if let Some(err) = &state.error {
-        display(err)
-    } else if let Some(row) = state.selected.and_then(|i| state.rows.get(i)) {
-        let last = row.last_sync_ms.map_or_else(
-            || "Not synced yet".into(),
-            |ms| format!("{ms} ms since Unix epoch"),
-        );
-        Cow::Owned(format!(
-            "{}\n{}\n\nSaved account: {}\nSpace ID: {}\nMode: {}\nLast sync: {last}\nPreserved copies: {}",
-            display(&row.name),
-            display(&row.local_root.to_string_lossy()),
-            display(row.account_id.as_deref().unwrap_or("not confirmed")),
-            display(&row.id),
-            row.mode,
-            row.preserved_copy_count
-        ))
-    } else {
-        Cow::Borrowed("")
+    let detail = match (&state.rows, state.error.as_deref()) {
+        (Catalog::Desktop(_), Some(err)) => display(err),
+        (Catalog::Desktop(rows), None) => state
+            .selected
+            .and_then(|i| rows.get(i))
+            .map_or(Cow::Borrowed(""), |row| Cow::Owned(desktop_detail(row))),
+        (Catalog::Android(rows), error) => {
+            let selected = state.selected.and_then(|i| rows.as_deref()?.get(i));
+            let mut out = String::new();
+            if let Some(err) = error {
+                let _ = write!(out, "Use Refresh to retry.\n{}", display(err));
+                if rows.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                    out.push_str("\nShowing last saved folders (read-only).");
+                }
+            }
+            if let Some(row) = selected {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                android_detail(&mut out, row);
+            } else if error.is_none() {
+                out.push_str(match rows {
+                    None => {
+                        "No folders have been saved on this device. Use Refresh to check again."
+                    }
+                    Some(rows) if rows.is_empty() => {
+                        "The saved folder list is empty. Use Refresh to check again."
+                    }
+                    Some(_) => "Select a folder to see its details.",
+                });
+            }
+            Cow::Owned(out)
+        }
     };
     let children = [
         ui!(text(pane.title, None, "CenteralSync")),
@@ -295,16 +398,104 @@ pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Resu
             None,
             "Previous folders",
             PREVIOUS,
-            state.list.offset() > 0
+            state.error.is_none() && state.list.offset() > 0
         )),
         ui!(button(
             pane.next,
             None,
             "Next folders",
             NEXT,
-            state.list.offset() < state.list.max_offset()
+            state.error.is_none() && state.list.offset() < state.list.max_offset()
         )),
         ui!(text(pane.detail, None, detail.as_ref())),
     ];
     frame.present(&ui!(frame(bounds, None, &children)))
+}
+
+fn desktop_detail(row: &SavedFolder) -> String {
+    let last = row.last_sync_ms.map_or_else(
+        || "Not synced yet".into(),
+        |ms| format!("{ms} ms since Unix epoch"),
+    );
+    format!(
+        "{}\n{}\n\nSaved account: {}\nSpace ID: {}\nMode: {}\nLast sync: {last}\nPreserved copies: {}",
+        display(&row.name),
+        display(&row.local_root.to_string_lossy()),
+        display(row.account_id.as_deref().unwrap_or("not confirmed")),
+        display(&row.id),
+        row.mode,
+        row.preserved_copy_count
+    )
+}
+
+// Render the saved facts, not current account, access grants or sync activity.
+fn android_detail(out: &mut String, row: &AndroidSavedFolder) {
+    let _ = write!(
+        out,
+        "{}\nFolder URI: {}\nSpace ID: {}\nSaved account: {}\nMode: {}",
+        display(&row.name),
+        display(&row.tree_uri),
+        display(&row.id),
+        display(row.account_id.as_deref().unwrap_or("not confirmed")),
+        row.mode
+    );
+    if row.resource_creation_pending {
+        out.push_str("\nResource creation pending");
+    }
+    if !row.group_ids.is_empty() {
+        out.push_str("\nSaved groups: ");
+        for (i, group) in row.group_ids.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&display(group));
+        }
+    }
+    let has_conflicts = row.last_conflict_count > 0 && row.last_conflict_ms > 0;
+    if row.last_sync_ms <= 0 {
+        out.push_str("\nNo sync recorded");
+    }
+    if row.last_sync_ms > 0 || has_conflicts {
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i128;
+        if row.last_sync_ms > 0 {
+            out.push_str("\nLast sync activity: ");
+            write_age(out, now_ms - i128::from(row.last_sync_ms));
+        }
+        if has_conflicts {
+            out.push_str("\nLast conflict resolution: ");
+            write_age(out, now_ms - i128::from(row.last_conflict_ms));
+            let noun = if row.last_conflict_count == 1 {
+                "conflict"
+            } else {
+                "conflicts"
+            };
+            let _ = write!(
+                out,
+                "\n{} {noun} resolved automatically.",
+                row.last_conflict_count
+            );
+        }
+    }
+}
+
+fn write_age(out: &mut String, elapsed_ms: i128) {
+    let seconds = elapsed_ms.unsigned_abs() / 1000;
+    let (value, unit) = match seconds {
+        0..=10 => {
+            out.push_str("Just now");
+            return;
+        }
+        11..=59 => (seconds, "s"),
+        60..=3599 => (seconds / 60, "m"),
+        3600..=86399 => (seconds / 3600, "h"),
+        _ => (seconds / 86400, "d"),
+    };
+    if elapsed_ms < 0 {
+        let _ = write!(out, "in {value}{unit}");
+    } else {
+        let _ = write!(out, "{value}{unit} ago");
+    }
 }

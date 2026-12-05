@@ -166,6 +166,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "centeralsync-core",
  "native-ui",
+ "serde_json",
  "sha2",
  "tempfile",
 ]

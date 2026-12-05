@@ -1,5 +1,6 @@
 //! Shared saved-folder screen for native CenteralSync hosts.
 
+pub mod android_saved_catalog;
 pub mod storage_model;
 pub mod sync_view;
 

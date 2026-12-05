@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[path = "android/catalog.rs"]
+mod android_catalog;
+
 use centeralsync_core::{SyncEngine, SyncMode, SyncSet};
 use centeralsync_native_screen::{
     sync_view::{SavedFoldersScreen, view},
@@ -18,6 +21,7 @@ use std::{convert::Infallible, fs, io::ErrorKind, path::Path};
 #[derive(Default)]
 struct Presented {
     text: Vec<String>,
+    disabled: Vec<String>,
     buttons: Vec<(String, ActionId, IRect)>,
 }
 
@@ -25,19 +29,25 @@ impl AppHost for Presented {
     type Error = Infallible;
 
     fn present(&mut self, root: &Node<'_>) -> Result<(), Infallible> {
-        fn collect(node: &Node<'_>, text: &mut Vec<String>) {
+        fn collect(node: &Node<'_>, text: &mut Vec<String>, disabled: &mut Vec<String>) {
             match &node.content {
                 Content::Text { text: label } => text.push((*label).to_owned()),
+                Content::Button {
+                    label,
+                    enabled: false,
+                    ..
+                } => disabled.push((*label).to_owned()),
                 Content::Frame { children } => {
                     for child in *children {
-                        collect(child, text);
+                        collect(child, text, disabled);
                     }
                 }
                 _ => {}
             }
         }
         self.text.clear();
-        collect(root, &mut self.text);
+        self.disabled.clear();
+        collect(root, &mut self.text, &mut self.disabled);
         self.buttons.clear();
         for stop in KeyboardFocus::new(root, root.bounds).stops() {
             if let Content::Button { label, .. } = &stop.node().content {

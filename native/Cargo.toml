@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "centeralsync-native-screen"
+version = "0.1.0-alpha"
+edition = "2024"
+rust-version = "1.94"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+centeralsync-core = { path = "../crates/centeralsync-core" }
+native-ui = { git = "https://github.com/SmallThingz/native-ui.git", rev = "5e92e230524e1969c371e219317ffe400fb06f69", default-features = false }
+
+[dev-dependencies]
+sha2 = "0.10"
+tempfile = "3"
+
+[patch.crates-io]
+jni-macros = { git = "https://github.com/SmallThingz/native-ui.git", rev = "5e92e230524e1969c371e219317ffe400fb06f69" }
+
+[lints.rust]
+unsafe_code = "forbid"

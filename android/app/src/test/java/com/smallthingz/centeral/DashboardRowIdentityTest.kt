@@ -444,7 +444,7 @@ class DashboardRowIdentityTest {
             val sheet = original as smallthingz.ui.components.NativeActionSheet
             val cancel = requireNotNull(button(nodes(decor), "Cancel"))
             assertTrue(sheet.acceptsContentActions)
-            click(cancel)
+            assertTrue(cancel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             // Save while the accepted animated dismissal still owns the window.
             assertTrue(original.isShowing && decor.isAttachedToWindow)
             assertFalse(sheet.acceptsContentActions)
@@ -514,6 +514,82 @@ class DashboardRowIdentityTest {
                 requireNotNull(restored.window).decorView.findFocus())
             assertSame(requireNotNull(button(choices, "People")), choices.filter { it.isTab && it.isSelected }.single())
             assertTrue(activityNodes(controller).any { hasText(it, "Connect another account") })
+        }
+    }
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun cancelScreenReaderFocusSupersedesSavedChooserPlacement() = checkChooserScreenReaderFocus(true)
+
+    @Test
+    @Config(sdk = [28, 35], qualifiers = "w360dp-h800dp-port-mdpi")
+    fun rejectedChooserFocusActionsPreserveSavedAppsPlacement() = checkChooserScreenReaderFocus(false)
+
+    private fun checkChooserScreenReaderFocus(explore: Boolean) {
+        withFocusedCompactSectionChoice { controller, _ ->
+            val manager = checkNotNull(controller.get().getSystemService(android.view.accessibility.AccessibilityManager::class.java))
+            val enabled = manager.isEnabled
+            val exploration = manager.isTouchExplorationEnabled
+            try {
+                shadowOf(manager).setEnabled(true)
+                shadowOf(manager).setTouchExplorationEnabled(explore)
+                var drewAfterAction = false
+                recreateDashboard(controller, expectedSheet = "Choose section") { restored, focusSheetWindow ->
+                    val decor = requireNotNull(restored.window).decorView
+                    val choices = nodes(decor)
+                    val files = requireNotNull(button(choices, "Files"))
+                    val cancel = requireNotNull(button(choices, "Cancel"))
+                    val apps = requireNotNull(button(choices, "Apps"))
+                    val viewport = ancestors(files).filterIsInstance<NativeVerticalViewport>().first()
+                    val rows = listOf("Files" to files, "People" to requireNotNull(button(choices, "People")), "Cancel" to cancel)
+                    awaitFrame(controller, "the unfocused chooser exposes its action nodes") {
+                        !decor.hasWindowFocus() && rows.all { (_, row) -> row.createAccessibilityNodeInfo()?.isVisibleToUser == true }
+                    }
+                    for ((name, row) in rows) {
+                        val info = requireNotNull(row.createAccessibilityNodeInfo())
+                        assertEquals(name, info.contentDescription?.toString())
+                        assertEquals("android.widget.Button", info.className.toString())
+                        val role = if (row === cancel) null else row.context.getString(smallthingz.ui.R.string.tab)
+                        assertEquals(role, AccessibilityNodeInfoCompat.wrap(info).roleDescription?.toString())
+                        assertEquals(name == "People", info.isSelected)
+                        assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                    }
+                    var drewWithFocus = false
+                    decor.doOnPreDraw { drewWithFocus = decor.hasWindowFocus() }
+                    focusSheetWindow()
+                    assertTrue(decor.hasWindowFocus())
+                    assertFalse("Dispatch must precede the first focused draw", drewWithFocus)
+                    assertEquals(explore, manager.isTouchExplorationEnabled)
+                    val keyboard = decor.findFocus()
+                    assertNotSame("Saved Apps placement must still be pending", apps, keyboard)
+                    val scroll = viewport.saveScrollPosition()
+                    val generation = viewport.accessibilityScrollGeneration
+                    for (row in if (explore) listOf(cancel) else listOf(files, cancel)) {
+                        assertFalse(requireNotNull(row.createAccessibilityNodeInfo()).isAccessibilityFocused)
+                        assertEquals(explore, row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null))
+                        assertEquals(explore, requireNotNull(row.createAccessibilityNodeInfo()).isAccessibilityFocused)
+                        assertSame(keyboard, decor.findFocus())
+                    }
+                    if (!explore) {
+                        assertEquals(scroll, viewport.saveScrollPosition())
+                        assertEquals(generation, viewport.accessibilityScrollGeneration)
+                    }
+                    decor.doOnPreDraw { drewAfterAction = true }
+                    decor.invalidate()
+                }
+                awaitFrame(controller, "restored chooser draws after focus dispatch") { drewAfterAction }
+                val (restored, choices) = requireNotNull(removeDialog("Choose section"))
+                val apps = requireNotNull(button(choices, "Apps"))
+                val focus = requireNotNull(restored.window).decorView.findFocus()
+                if (explore) {
+                    val cancel = requireNotNull(button(choices, "Cancel"))
+                    assertTrue(cancel.isAccessibilityFocused)
+                    assertNotSame("Accepted Cancel focus supersedes saved placement", apps, focus)
+                } else assertSame("Rejected requests leave saved placement intact", apps, focus)
+            } finally {
+                shadowOf(manager).setTouchExplorationEnabled(exploration)
+                shadowOf(manager).setEnabled(enabled)
+            }
         }
     }
 

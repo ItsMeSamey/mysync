@@ -400,7 +400,7 @@ internal class MainRootOnboarding(
                 setOnKeyListener { v, key, event ->
                     if (key == KeyEvent.KEYCODE_TAB && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
                         if (event.action == KeyEvent.ACTION_DOWN) {
-                            v.focusSearch(if (event.isShiftPressed) View.FOCUS_BACKWARD else View.FOCUS_FORWARD)?.requestFocus()
+                            v.parent?.focusSearch(v, if (event.isShiftPressed) View.FOCUS_BACKWARD else View.FOCUS_FORWARD)?.requestFocus()
                         }
                         true
                     } else false

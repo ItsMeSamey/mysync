@@ -8,8 +8,6 @@ import android.view.View
 import android.widget.LinearLayout
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.view.AccessibilityDelegateCompat
-import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.doOnAttach
 import androidx.core.view.doOnNextLayout
@@ -20,6 +18,7 @@ import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralTextTone
 import com.smallthingz.centeral.nativeui.CenteralNativeDialog
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.decorateMergedAccessibility
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -664,12 +663,7 @@ internal class NativeManagedFoldersWorkspace(
                 model.selectPeer(candidate.target)
             }.apply {
                 isSelected = review.selected == candidate.target
-                ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat(mergedRowAccessibility) {
-                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
-                        super.onInitializeAccessibilityNodeInfo(host, info)
-                        info.isSelected = host.isSelected
-                    }
-                })
+                decorateMergedAccessibility { info -> info.isSelected = isSelected }
             }
         }
         action("Check device", !pending && review.selected != null) { model.checkPeer() }

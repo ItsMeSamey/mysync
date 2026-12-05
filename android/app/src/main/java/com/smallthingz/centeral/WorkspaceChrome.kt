@@ -15,12 +15,12 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.annotation.DrawableRes
-import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeDialog
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.decorateMergedAccessibility
 import com.smallthingz.centeral.nativeui.CenteralTextTone
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.components.NativeToolbarActionTone
@@ -602,20 +602,10 @@ internal class WorkspaceChrome(
 
     private fun tabButton(tab: MobileTab, onInput: (() -> Unit)? = null, onClick: () -> Unit): NativeMaterialButtonView =
         ui.button(tab.label, tier = CenteralButtonTier.TEXT, onClick = onClick).apply {
-            ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat(mergedRowAccessibility) {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.roleDescription = host.context.getString(smallthingz.ui.R.string.tab)
-                    info.isSelected = host.isSelected
-                }
-
-                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                    val handled = super.performAccessibilityAction(host, action, args)
-                    if (handled && (action == AccessibilityNodeInfoCompat.ACTION_FOCUS ||
-                            action == AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS)) onInput?.invoke()
-                    return handled
-                }
-            })
+            decorateMergedAccessibility(onFocusHandled = onInput) { info ->
+                AccessibilityNodeInfoCompat.wrap(info).roleDescription = context.getString(smallthingz.ui.R.string.tab)
+                info.isSelected = isSelected
+            }
             bindTabPaint(this)
         }
 
@@ -664,14 +654,7 @@ internal class WorkspaceChrome(
                 requestDismiss()
             }
             chooserCancel = cancel
-            ViewCompat.setAccessibilityDelegate(cancel, object : AccessibilityDelegateCompat(cancel.mergedRowAccessibility) {
-                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                    val handled = super.performAccessibilityAction(host, action, args)
-                    if (handled && (action == AccessibilityNodeInfoCompat.ACTION_FOCUS ||
-                            action == AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS)) cancelChooserPlacement()
-                    return handled
-                }
-            })
+            cancel.decorateMergedAccessibility(onFocusHandled = ::cancelChooserPlacement)
             cancel.setOnKeyListener(escape)
             actions.addView(cancel, LayoutParams(-1, maxOf(dp(48), cancel.intrinsicHeight(cancel.preferredWidth(false)))))
             onKeyInput(::cancelChooserPlacement)

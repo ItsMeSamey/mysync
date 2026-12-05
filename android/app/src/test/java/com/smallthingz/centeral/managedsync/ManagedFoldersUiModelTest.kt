@@ -1024,10 +1024,27 @@ class ManagedFoldersUiModelTest {
                 reveal("Check device")
                 assertTrue(action("Check device").createAccessibilityNodeInfo().isEnabled.not())
                 reveal("Work laptop")
+                fun assertPeerNode(label: String, selected: Boolean) {
+                    frame("rendered $label accessibility selection is $selected") {
+                        val row = nodes().filterIsInstance<smallthingz.ui.components.NativeMaterialButtonView>()
+                            .singleOrNull { it.label.getText() == label }
+                        row?.createAccessibilityNodeInfo()?.isSelected == selected
+                    }
+                    val node = requireNotNull(action(label).createAccessibilityNodeInfo())
+                    assertEquals("android.widget.Button", node.className.toString())
+                    assertEquals(label, node.contentDescription?.toString())
+                    assertEquals(selected, node.isSelected)
+                    assertTrue(node.isEnabled && node.isClickable)
+                    assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                }
+                assertPeerNode("Work laptop", selected = false)
                 assertTrue(action("Work laptop").requestFocus())
                 frame("device choice focused") { action("Work laptop").isFocused && visible("Work laptop") }
                 peerEnter()
                 frame("explicit exact target selected") { f.model.state.value.peerReview?.selected == PEER }
+                reveal("Work laptop")
+                assertPeerNode("Work laptop", selected = true)
+                click("Work laptop")
                 assertEquals(0, f.gateway.peerChecks.size)
                 reveal("Check device"); click("Check device")
                 frame("original report pending") { f.model.state.value.peerPending && f.gateway.peerChecks.size == 1 }
@@ -1111,6 +1128,8 @@ class ManagedFoldersUiModelTest {
                     capturePeer("identity-font2")
                     peerEnter()
                     frame("ambiguous target explicitly selected") { f.model.state.value.peerReview?.selected == PEER }
+                    reveal(identity)
+                    assertPeerNode(accessibleLabel, selected = true)
                     assertEquals(queryCount, f.gateway.peerChecks.size)
                     fontScale(null)
                 }

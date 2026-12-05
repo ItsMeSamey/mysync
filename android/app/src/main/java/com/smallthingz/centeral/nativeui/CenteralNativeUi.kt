@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -14,6 +15,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -57,6 +59,26 @@ internal enum class CenteralTextTone {
 }
 
 internal enum class CenteralButtonTier { FILLED, OUTLINED, TEXT }
+
+internal fun NativeMaterialButtonView.decorateMergedAccessibility(
+    onFocusHandled: (() -> Unit)? = null,
+    updateNode: (AccessibilityNodeInfo) -> Unit = {},
+) {
+    val row = mergedRowAccessibility
+    accessibilityDelegate = object : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            row.onInitializeAccessibilityNodeInfo(host, info)
+            updateNode(info)
+        }
+
+        override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+            val handled = row.performAccessibilityAction(host, action, args)
+            if (handled && (action == AccessibilityNodeInfo.ACTION_FOCUS ||
+                    action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)) onFocusHandled?.invoke()
+            return handled
+        }
+    }
+}
 
 /** Main-thread owner for the activity window and its retained Kotlin-UI widgets. */
 internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) : AutoCloseable {

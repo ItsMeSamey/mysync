@@ -5,6 +5,7 @@ mod android_catalog;
 
 use centeralsync_core::{SyncEngine, SyncMode, SyncSet};
 use centeralsync_native_screen::{
+    storage_model::{SavedFolder, load_saved_folders},
     sync_view::{SavedFoldersScreen, view},
     update_at,
 };
@@ -229,4 +230,39 @@ fn refresh_reads_external_offline_save_then_reports_and_recovers_missing_config(
     unchanged();
     drop(app);
     fixture.close().unwrap();
+}
+
+#[test]
+fn loader_preserves_saved_metadata_and_counts_each_retained_copy_record() {
+    let store = tempfile::tempdir().unwrap();
+    let config = r#"{
+        "device_id": "0123456789abcdef0123456789abcdef",
+        "sets": {"version": 2, "items": [{
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Archive photos",
+            "local_root": "Archive/照片",
+            "mode": "receive_only",
+            "enabled": false,
+            "last_sync_ms": 1700000000123,
+            "preserved_copies": [".centeralsync-preserved-existing/a.jpg",
+                                 ".centeralsync-preserved-existing/a.jpg"]
+        }]}
+    }"#;
+    fs::write(store.path().join("config.json"), config).unwrap();
+
+    let rows = load_saved_folders(store.path().to_owned()).unwrap();
+    assert_eq!(
+        rows,
+        [SavedFolder {
+            id: "b".repeat(32),
+            account_id: Some("a".repeat(64)),
+            name: "Archive photos".into(),
+            local_root: "Archive/照片".into(),
+            mode: SyncMode::ReceiveOnly,
+            enabled: false,
+            last_sync_ms: Some(1_700_000_000_123),
+            preserved_copy_count: 2,
+        }]
+    );
 }

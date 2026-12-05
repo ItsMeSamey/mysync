@@ -712,6 +712,11 @@ impl SyncEngine {
         &self.config.sets
     }
 
+    /// Consumes the engine and returns its current saved sets in store order.
+    pub fn into_sets(self) -> Vec<SyncSet> {
+        self.config.sets
+    }
+
     /// Saves an offline attachment without an account. Explicit confirmation is
     /// required before synchronization; use add_set_for_account for a captured owner.
     pub fn add_set(

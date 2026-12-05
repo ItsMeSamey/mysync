@@ -19,13 +19,13 @@ pub struct SavedFolder {
 pub fn load_saved_folders(config_dir: PathBuf) -> Result<Vec<SavedFolder>> {
     let engine = SyncEngine::open(config_dir)?;
     Ok(engine
-        .sets()
-        .iter()
+        .into_sets()
+        .into_iter()
         .map(|set| SavedFolder {
-            id: set.id.clone(),
-            account_id: set.account_id.clone(),
-            name: set.name.clone(),
-            local_root: set.local_root.clone(),
+            id: set.id,
+            account_id: set.account_id,
+            name: set.name,
+            local_root: set.local_root,
             mode: set.mode,
             enabled: set.enabled,
             last_sync_ms: set.last_sync_ms,

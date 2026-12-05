@@ -3,37 +3,7 @@
 use super::{
     Action, Error, Manifest, ManifestEntry, Result, manifest_rows, merge_manifests, newest_ref,
 };
-use serde::{Deserialize, Serialize};
-use std::fmt;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncMode {
-    #[default]
-    SendReceive,
-    SendOnly,
-    ReceiveOnly,
-}
-
-impl SyncMode {
-    pub const fn publishes(self) -> bool {
-        matches!(self, Self::SendReceive | Self::SendOnly)
-    }
-
-    pub const fn receives(self) -> bool {
-        matches!(self, Self::SendReceive | Self::ReceiveOnly)
-    }
-}
-
-impl fmt::Display for SyncMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::SendReceive => "Send and receive",
-            Self::SendOnly => "Send only",
-            Self::ReceiveOnly => "Receive only",
-        })
-    }
-}
+pub use centeralsync_mode::SyncMode;
 
 fn same_content(left: Option<&ManifestEntry>, right: Option<&ManifestEntry>) -> bool {
     let left = left.filter(|entry| !entry.deleted);
@@ -126,6 +96,7 @@ pub(super) fn plan_manifests(
 mod tests {
     use super::*;
     use crate::newest;
+    use serde::Deserialize;
     use std::collections::BTreeSet;
 
     fn live(content: &str, revision: u64, origin: &str) -> ManifestEntry {

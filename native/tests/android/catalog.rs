@@ -194,6 +194,7 @@ fn duplicate_ids_in_either_snapshot_clear_selection_without_dropping_rows() {
     assert!(detail(&ui).starts_with("First B\n"));
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn android_read_error_cannot_present_a_desktop_snapshot_as_last_good() {
     use centeralsync_core::SyncMode;

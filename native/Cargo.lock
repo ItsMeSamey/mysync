@@ -147,6 +147,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "centeral-sdk",
+ "centeralsync-mode",
  "directories",
  "hex",
  "rand",
@@ -161,10 +162,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "centeralsync-mode"
+version = "0.1.0-alpha"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "centeralsync-native-screen"
 version = "0.1.0-alpha"
 dependencies = [
  "centeralsync-core",
+ "centeralsync-mode",
  "native-ui",
  "serde_json",
  "sha2",

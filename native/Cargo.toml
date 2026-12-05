@@ -13,11 +13,14 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-centeralsync-core = { path = "../crates/centeralsync-core" }
+centeralsync-mode = { path = "../crates/centeralsync-mode" }
 native-ui = { git = "https://github.com/SmallThingz/native-ui.git", rev = "5e92e230524e1969c371e219317ffe400fb06f69", default-features = false }
 serde_json = "1"
 
-[dev-dependencies]
+[target.'cfg(not(target_os = "android"))'.dependencies]
+centeralsync-core = { path = "../crates/centeralsync-core" }
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
 sha2 = "0.10"
 tempfile = "3"
 

@@ -3,19 +3,26 @@
 #[path = "android/catalog.rs"]
 mod android_catalog;
 
+#[cfg(not(target_os = "android"))]
 use centeralsync_core::{SyncEngine, SyncMode, SyncSet};
+#[cfg(not(target_os = "android"))]
 use centeralsync_native_screen::{
     storage_model::{SavedFolder, load_saved_folders},
     sync_view::{SavedFoldersScreen, view},
     update_at,
 };
+#[cfg(not(target_os = "android"))]
+use native_ui::app::{App, WindowMetrics};
 use native_ui::{
     IRect,
-    app::{App, AppHost, WindowMetrics},
+    app::AppHost,
     dsl::{ActionId, ButtonLabelLayout, Content, KeyboardFocus, Node},
 };
+#[cfg(not(target_os = "android"))]
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, fs, io::ErrorKind, path::Path};
+use std::convert::Infallible;
+#[cfg(not(target_os = "android"))]
+use std::{fs, io::ErrorKind, path::Path};
 
 // Observe the declarations that the real App hands to its host. Focus stops
 // carry the library's clipped bounds and actions for visible, enabled buttons.
@@ -86,6 +93,7 @@ impl Presented {
         );
     }
 
+    #[cfg(not(target_os = "android"))]
     fn selected(&self, set: &SyncSet) {
         let space = format!("Space ID: {}", set.id);
         let path = set.local_root.to_string_lossy();
@@ -102,6 +110,7 @@ impl Presented {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn save(store: &Path, name: &str, root: &Path, mode: SyncMode) -> SyncSet {
     let set = SyncEngine::open(store.to_owned())
         .unwrap()
@@ -112,10 +121,12 @@ fn save(store: &Path, name: &str, root: &Path, mode: SyncMode) -> SyncSet {
     set
 }
 
+#[cfg(not(target_os = "android"))]
 fn digest(path: &Path) -> [u8; 32] {
     Sha256::digest(fs::read(path).unwrap()).into()
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn refresh_reads_external_offline_save_then_reports_and_recovers_missing_config() {
     let fixture = tempfile::tempdir().unwrap();
@@ -247,6 +258,7 @@ fn refresh_reads_external_offline_save_then_reports_and_recovers_missing_config(
     fixture.close().unwrap();
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn loader_preserves_saved_metadata_and_counts_each_retained_copy_record() {
     let store = tempfile::tempdir().unwrap();

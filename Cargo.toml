@@ -6,7 +6,7 @@ publish = false
 license = "GPL-3.0-only"
 
 [workspace]
-members = [".", "crates/centeralsync-core"]
+members = [".", "crates/centeralsync-core", "crates/centeralsync-mode"]
 
 [features]
 qa-app-id = ["centeralsync-core/qa-app-id"]
@@ -14,6 +14,7 @@ qa-app-id = ["centeralsync-core/qa-app-id"]
 [workspace.dependencies]
 centeral-sdk = { path = "../centeral/crates/centeral-sdk" }
 centeralsync-core = { path = "crates/centeralsync-core" }
+centeralsync-mode = { path = "crates/centeralsync-mode" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

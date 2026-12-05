@@ -2,7 +2,7 @@
 //! Decode only the saved Android folder projection from "sync"/"sets".
 //! No preference, filesystem, grant or provider access belongs in this module.
 
-use centeralsync_core::SyncMode;
+use centeralsync_mode::SyncMode;
 use serde_json::{Map, Value};
 use std::{collections::HashSet, error::Error, fmt};
 

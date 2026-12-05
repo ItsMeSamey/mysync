@@ -1,7 +1,6 @@
 //! Native, local-only saved folders. The host owns loading; no discovery or sync is initiated here.
 use std::{borrow::Cow, fmt::Write as _, time::SystemTime};
 
-use centeralsync_core::Result as StoreResult;
 use native_ui::{
     IRect,
     app::{AppChanges, AppEvent, AppHost, Frame, WindowMetrics},
@@ -175,7 +174,8 @@ impl SavedFoldersScreen {
         }
     }
 
-    pub fn loaded(&mut self, result: StoreResult<Vec<SavedFolder>>) -> AppChanges {
+    #[cfg(not(target_os = "android"))]
+    pub fn loaded(&mut self, result: centeralsync_core::Result<Vec<SavedFolder>>) -> AppChanges {
         self.loaded_once = true;
         let result = result.map_err(|err| err.to_string()).and_then(|rows| {
             let old = match &self.rows {

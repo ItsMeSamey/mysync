@@ -717,6 +717,7 @@ dependencies = [
  "cap-std",
  "centeral",
  "centeral-sdk",
+ "centeralsync-mode",
  "directories",
  "hex",
  "rand 0.8.7",
@@ -729,6 +730,13 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "winx",
+]
+
+[[package]]
+name = "centeralsync-mode"
+version = "0.1.0-alpha"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

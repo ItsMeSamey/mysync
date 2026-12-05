@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use centeralsync_core::{Result, SyncEngine, SyncMode};
+use centeralsync_mode::SyncMode;
 
 /// Saved attachment details from one successful native store load.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,8 +16,9 @@ pub struct SavedFolder {
 }
 
 /// Opens the native store on each call and returns all saved folders in store order.
-pub fn load_saved_folders(config_dir: PathBuf) -> Result<Vec<SavedFolder>> {
-    let engine = SyncEngine::open(config_dir)?;
+#[cfg(not(target_os = "android"))]
+pub fn load_saved_folders(config_dir: PathBuf) -> centeralsync_core::Result<Vec<SavedFolder>> {
+    let engine = centeralsync_core::SyncEngine::open(config_dir)?;
     Ok(engine
         .into_sets()
         .into_iter()

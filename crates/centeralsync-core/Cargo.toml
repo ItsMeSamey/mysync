@@ -10,6 +10,7 @@ qa-app-id = []
 
 [dependencies]
 centeral-sdk.workspace = true
+centeralsync-mode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

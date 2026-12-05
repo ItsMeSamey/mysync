@@ -568,6 +568,162 @@ async fn ordinary_kv_reads_validate_unrelated_and_losing_rows_without_advancing_
     finish(&service, checked).await;
 }
 
+#[tokio::test]
+async fn ordinary_snapshot_pages_survive_service_reopen_replacement_and_deletion() {
+    let owned = tempfile::tempdir().unwrap();
+    let value: Vec<u8> = (0..65_553)
+        .map(|index| ((index * 73 + index / 251 + 19) & 255) as u8)
+        .collect();
+    let mut replacement = value.clone();
+    *replacement.last_mut().unwrap() ^= 0xff;
+    let original_hash = hex::encode(Sha256::digest(&value));
+    let replacement_hash = hex::encode(Sha256::digest(&replacement));
+    let empty_hash = hex::encode(Sha256::digest([]));
+    assert_ne!(original_hash, replacement_hash);
+    let mut registered = None;
+
+    // Each phase joins the storage actor and drops the entire service before
+    // opening the same files again. Only owned records and byte oracles survive.
+    for phase in 0..5 {
+        let service = CenteralService::open(owned.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            if phase == 0 {
+                let resource = register_kv(&service, "reopened-pages").await;
+                put(&service, &resource, "target", &value).await;
+                put(
+                    &service,
+                    &resource,
+                    "control",
+                    b"unrelated retained control",
+                )
+                .await;
+                registered = Some(resource);
+            }
+            let resource = registered.as_ref().unwrap();
+            assert_eq!(
+                dispatch(&service, Request::ListResources).await,
+                Response::Resources(vec![resource.clone()]),
+                "phase {phase}: resource identity must persist without re-registration"
+            );
+            let snapshot = |offset, length, pin: Option<&str>| Request::KvGetSnapshotRange {
+                resource_id: resource.key.resource_id.clone(),
+                key: "target".into(),
+                offset,
+                length,
+                expected_hash: pin.map(str::to_owned),
+            };
+
+            // These are the first target reads after replacement/deletion has
+            // crossed shutdown and reopen, not readbacks before the close.
+            if phase == 2 || phase == 4 {
+                let stale = if phase == 2 {
+                    &original_hash
+                } else {
+                    &replacement_hash
+                };
+                assert_eq!(
+                    dispatch(&service, snapshot(0, 32_768, Some(stale))).await,
+                    rejected("snapshot_changed", "value changed during snapshot read")
+                );
+            } else if phase == 3 {
+                assert_eq!(
+                    dispatch(&service, snapshot(0, 32_768, Some(&replacement_hash))).await,
+                    rejected("snapshot_changed", "value disappeared during snapshot read")
+                );
+            }
+
+            let expected = match phase {
+                0 | 1 => Some((value.as_slice(), &original_hash)),
+                2 => Some((replacement.as_slice(), &replacement_hash)),
+                3 => None,
+                4 => Some((&[][..], &empty_hash)),
+                _ => unreachable!(),
+            };
+            if let Some((bytes, hash)) = expected {
+                // An unpinned retry obtains the current identity; subsequent
+                // pages and the exact EOF are pinned to an independent SHA.
+                for offset in (0..bytes.len().max(1)).step_by(32_768) {
+                    let end = (offset + 32_768).min(bytes.len());
+                    assert_eq!(
+                        dispatch(
+                            &service,
+                            snapshot(
+                                offset as u64,
+                                32_768,
+                                if offset == 0 { None } else { Some(hash) }
+                            )
+                        )
+                        .await,
+                        Response::ValueRange(centeral_sdk::ValueRange {
+                            value: Some(bytes[offset..end].to_vec()),
+                            content_hash: Some(hash.clone()),
+                            total_size: bytes.len() as u64,
+                        }),
+                        "phase {phase}, page {offset}"
+                    );
+                }
+                assert_eq!(
+                    dispatch(&service, snapshot(bytes.len() as u64, 1, Some(hash))).await,
+                    Response::ValueRange(centeral_sdk::ValueRange {
+                        value: Some(Vec::new()),
+                        content_hash: Some(hash.clone()),
+                        total_size: bytes.len() as u64,
+                    })
+                );
+                assert_eq!(
+                    dispatch(&service, snapshot(bytes.len() as u64 + 1, 0, Some(hash))).await,
+                    rejected("range", "value range starts past the end of the value")
+                );
+                assert_eq!(
+                    get(&service, resource, "target").await,
+                    Response::Value(Some(bytes.to_vec()))
+                );
+            } else {
+                assert_eq!(
+                    dispatch(&service, snapshot(u64::MAX, 0, None)).await,
+                    Response::ValueRange(centeral_sdk::ValueRange {
+                        value: None,
+                        content_hash: None,
+                        total_size: 0,
+                    })
+                );
+                assert_eq!(
+                    get(&service, resource, "target").await,
+                    Response::Value(None)
+                );
+            }
+            assert_eq!(
+                get(&service, resource, "control").await,
+                Response::Value(Some(b"unrelated retained control".to_vec()))
+            );
+
+            // Acknowledged mutations are checked only by the next service's
+            // first target read, after all current actor/service ownership ends.
+            match phase {
+                1 => put(&service, resource, "target", &replacement).await,
+                2 => assert_eq!(
+                    dispatch(
+                        &service,
+                        Request::KvDelete {
+                            resource_id: resource.key.resource_id.clone(),
+                            key: "target".into(),
+                        }
+                    )
+                    .await,
+                    Response::Applied
+                ),
+                3 => put(&service, resource, "target", &[]).await,
+                _ => {}
+            }
+        })
+        .catch_unwind()
+        .await;
+        finish(&service, checked).await;
+        drop(service);
+    }
+    owned.close().unwrap();
+}
+
 // Separate owned cache-incarnation state models reuse this module's boxed dispatcher.
 #[path = "kv_read_incarnation_tests.rs"]
 mod kv_read_incarnation_tests;

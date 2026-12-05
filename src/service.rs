@@ -1,5 +1,6 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 mod conditional_kv;
+mod kv_range_projection;
 mod kv_read_metadata;
 #[cfg(test)]
 mod kv_read_metadata_tests;
@@ -3510,6 +3511,13 @@ struct KvReadIndex {
     key_fingerprint: [u8; 32],
     scanned_length: u64,
     latest: Option<(centeral_core::kv::Revision, u64)>,
+}
+
+struct KvReadWinner {
+    storage: String,
+    expected_revision: centeral_core::kv::Revision,
+    physical_index: u64,
+    block: Vec<u8>,
 }
 
 fn kv_read_fingerprint(resource_public_key: &str, key: &str) -> [u8; 32] {
@@ -14184,6 +14192,46 @@ impl CenteralService {
         key: &str,
         backends: &BackendWorker,
     ) -> Result<Option<Vec<u8>>, String> {
+        let Some(winner) = self.read_kv_winner(resource, key, backends).await? else {
+            return Ok(None);
+        };
+        let (_, payload) = decode_core_entry_ref(&resource.key, winner.physical_index, &winner.block);
+        let operation =
+            centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
+        if operation.key != key || operation.revision != winner.expected_revision {
+            self.kv_read_indexes.lock().await.remove(&winner.storage);
+            return Err("key-value read index no longer matches storage history".into());
+        }
+        Ok(operation.value)
+    }
+
+    async fn materialize_kv_range(
+        &self,
+        resource: &ResourceRecord,
+        key: &str,
+        offset: u64,
+        length: u32,
+        hash: bool,
+    ) -> Result<Option<kv_range_projection::Page>, String> {
+        let Some(winner) = self.read_kv_winner(resource, key, &self.backends).await? else {
+            return Ok(None);
+        };
+        let (_, payload) = decode_core_entry_ref(&resource.key, winner.physical_index, &winner.block);
+        let operation = kv_range_projection::decode(payload, offset, length, hash)
+            .map_err(|error| error.to_string())?;
+        if operation.key != key || operation.revision != winner.expected_revision {
+            self.kv_read_indexes.lock().await.remove(&winner.storage);
+            return Err("key-value read index no longer matches storage history".into());
+        }
+        Ok(operation.value)
+    }
+
+    async fn read_kv_winner(
+        &self,
+        resource: &ResourceRecord,
+        key: &str,
+        backends: &BackendWorker,
+    ) -> Result<Option<KvReadWinner>, String> {
         let storage = storage_id(&resource.key);
         let key_fingerprint = kv_read_fingerprint(&resource.public_key, key);
         let (mut start, mut latest) = {
@@ -14242,14 +14290,12 @@ impl CenteralService {
         let block = blocks
             .pop()
             .ok_or_else(|| format!("key-value block {physical_index} disappeared"))?;
-        let (_, payload) = decode_core_entry_ref(&resource.key, physical_index, &block);
-        let operation =
-            centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
-        if operation.key != key || operation.revision != expected_revision {
-            self.kv_read_indexes.lock().await.remove(&storage);
-            return Err("key-value read index no longer matches storage history".into());
-        }
-        Ok(operation.value)
+        Ok(Some(KvReadWinner {
+            storage,
+            expected_revision,
+            physical_index,
+            block,
+        }))
     }
 
     async fn legacy_log_candidates(
@@ -18505,11 +18551,12 @@ impl Handler for CenteralService {
                     Ok(resource) => resource,
                     Err(response) => return *response,
                 };
-                match self.materialize_kv_resource(&resource, &key).await {
-                    Ok(Some(value)) if offset <= value.len() as u64 => {
-                        let start = offset as usize;
-                        let end = start.saturating_add(length as usize).min(value.len());
-                        Response::Value(Some(value[start..end].to_vec()))
+                match self
+                    .materialize_kv_range(&resource, &key, offset, length, false)
+                    .await
+                {
+                    Ok(Some(value)) if offset <= value.total_size => {
+                        Response::Value(Some(value.bytes))
                     }
                     Ok(Some(_)) => {
                         rejected("range", "value range starts past the end of the value")
@@ -18551,31 +18598,32 @@ impl Handler for CenteralService {
                     Ok(resource) => resource,
                     Err(response) => return *response,
                 };
-                match self.materialize_kv_resource(&resource, &key).await {
+                match self
+                    .materialize_kv_range(&resource, &key, offset, length, true)
+                    .await
+                {
                     Ok(Some(value)) => {
                         // Identity and bytes must come from the same materialized value.
-                        let content_hash = hex::encode(Sha256::digest(&value));
+                        let content_hash = value.digest.map(hex::encode);
                         if expected_hash
                             .as_ref()
-                            .is_some_and(|expected| expected != &content_hash)
+                            .is_some_and(|expected| Some(expected) != content_hash.as_ref())
                         {
                             return rejected(
                                 "snapshot_changed",
                                 "value changed during snapshot read",
                             );
                         }
-                        if offset > value.len() as u64 {
+                        if offset > value.total_size {
                             return rejected(
                                 "range",
                                 "value range starts past the end of the value",
                             );
                         }
-                        let start = offset as usize;
-                        let end = start.saturating_add(length as usize).min(value.len());
                         Response::ValueRange(centeral_sdk::ValueRange {
-                            value: Some(value[start..end].to_vec()),
-                            content_hash: Some(content_hash),
-                            total_size: value.len() as u64,
+                            value: Some(value.bytes),
+                            content_hash,
+                            total_size: value.total_size,
                         })
                     }
                     Ok(None) if expected_hash.is_some() => {

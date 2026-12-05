@@ -1135,6 +1135,7 @@ dependencies = [
  "iced_winit",
  "libudx",
  "libudx-windows-unicast",
+ "memchr",
  "mundy",
  "notify-rust",
  "peeroxide",

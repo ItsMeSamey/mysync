@@ -446,6 +446,41 @@ pub(crate) fn claim_with(
     directory: bool,
     before_move: impl FnOnce(&Claim) -> Result<()>,
 ) -> Result<Claim> {
+    let claim = prepare_claim(dir, name, prefix, directory, before_move)?;
+    move_claim(dir, claim)
+}
+
+pub(super) enum DeleteClaim {
+    Moved(Claim),
+    BeforeMoveFailure { claim: Claim, error: Error },
+}
+
+pub(super) fn claim_delete_with(
+    dir: &Dir,
+    name: &str,
+    prefix: &str,
+    before_move: impl FnOnce(&Claim) -> Result<()>,
+) -> Result<DeleteClaim> {
+    let claim = prepare_claim(dir, name, prefix, false, before_move)?;
+    // Backup is durable. Only this lookup can prove we stopped before asking
+    // the filesystem to rename; even NotFound from the rename is ambiguous.
+    let error = match dir.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_file() => {
+            return move_claim(dir, claim).map(DeleteClaim::Moved);
+        }
+        Ok(_) => Error::UnsafePath(name.into()),
+        Err(error) => error.into(),
+    };
+    Ok(DeleteClaim::BeforeMoveFailure { claim, error })
+}
+
+fn prepare_claim(
+    dir: &Dir,
+    name: &str,
+    prefix: &str,
+    directory: bool,
+    before_move: impl FnOnce(&Claim) -> Result<()>,
+) -> Result<Claim> {
     if directory {
         if !dir.symlink_metadata(name)?.is_dir() {
             return Err(Error::UnsafePath(name.into()));
@@ -453,15 +488,6 @@ pub(crate) fn claim_with(
     } else {
         check_target(dir, name)?;
     }
-    claim_unchecked(dir, name, prefix, before_move)
-}
-
-fn claim_unchecked(
-    dir: &Dir,
-    name: &str,
-    prefix: &str,
-    before_move: impl FnOnce(&Claim) -> Result<()>,
-) -> Result<Claim> {
     let recovery = format!(
         ".centeralsync-preserved-{}",
         hex::encode(rand::random::<[u8; 16]>())
@@ -476,7 +502,7 @@ fn claim_unchecked(
     let claim = Claim {
         dir: backup,
         name: name.into(),
-        location: location.clone(),
+        location,
     };
     // Persist attribution before the first namespace mutation. The callback
     // sees the exact freshly allocated recovery directory and source name.
@@ -484,7 +510,11 @@ fn claim_unchecked(
         let _ = dir.remove_dir(&recovery);
         return Err(error);
     }
-    if let Err(error) = dir.rename(name, &claim.dir, name) {
+    Ok(claim)
+}
+
+fn move_claim(dir: &Dir, claim: Claim) -> Result<Claim> {
+    if let Err(error) = dir.rename(&claim.name, &claim.dir, &claim.name) {
         // Keep the prepared directory when a journal may name it.
         return Err(error.into());
     }
@@ -497,7 +527,7 @@ fn claim_unchecked(
         if let Err(error) = synced {
             return Err(Error::Preserved {
                 message: format!("cannot make retained recovery entry durable: {error}"),
-                location,
+                location: claim.location,
             });
         }
     }

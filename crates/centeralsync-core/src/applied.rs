@@ -1300,6 +1300,34 @@ impl Progress {
             directory: Identity::of(claim.dir.dir_metadata()?),
         }))
     }
+    pub(super) fn resolve_delete_claim(
+        &mut self,
+        path: &str,
+        outcome: storage::DeleteClaim,
+    ) -> Result<storage::Claim> {
+        let (claim, error) = match outcome {
+            storage::DeleteClaim::Moved(claim) => return Ok(claim),
+            storage::DeleteClaim::BeforeMoveFailure { claim, error } => (claim, error),
+        };
+        let directory = Identity::of(claim.dir.dir_metadata()?);
+        let matches = self.journal.pending.as_ref().is_some_and(|pending| {
+            pending.path == path
+                && pending.physical == path
+                && pending.original.is_some()
+                && pending.effect.applied.deleted
+                && pending.publication.is_none()
+                && pending.backup.as_ref().is_some_and(|backup| {
+                    backup.directory == directory && backup.location(path) == claim.location
+                })
+        });
+        if !matches {
+            return Err(invalid(
+                "unmoved deletion claim does not match pending backup",
+            ));
+        }
+        self.append(Event::DiscardPending)?;
+        Err(error)
+    }
     pub(crate) fn commit(&mut self) -> Result<()> {
         self.append(Event::Commit)
     }
@@ -1335,17 +1363,20 @@ impl Progress {
         Ok(())
     }
 }
+impl Backup {
+    fn location(&self, physical: &str) -> String {
+        let (parent, name) = physical.rsplit_once('/').unwrap_or(("", physical));
+        if parent.is_empty() {
+            format!("{}/{name}", self.name)
+        } else {
+            format!("{parent}/{}/{name}", self.name)
+        }
+    }
+}
+
 fn remember_backup(pending: &mut Pending) {
     if let Some(backup) = &pending.backup {
-        let (parent, name) = pending
-            .physical
-            .rsplit_once('/')
-            .unwrap_or(("", pending.physical.as_str()));
-        let location = if parent.is_empty() {
-            format!("{}/{name}", backup.name)
-        } else {
-            format!("{parent}/{}/{name}", backup.name)
-        };
+        let location = backup.location(&pending.physical);
         if !pending.effect.preserved.contains(&location) {
             pending.effect.preserved.push(location);
         }
@@ -5245,4 +5276,7 @@ mod tests {
             reopen_elapsed.as_nanos()
         );
     }
+
+    include!("delete_claim_contracts_tests.rs");
+    sync_delete_claim_contracts!();
 }

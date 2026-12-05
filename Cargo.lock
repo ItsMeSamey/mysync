@@ -650,6 +650,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "hyperdrive-rs",
+ "memchr",
  "notify-rust",
  "peeroxide",
  "rand 0.10.3",

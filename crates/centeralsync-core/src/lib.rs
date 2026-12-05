@@ -1479,11 +1479,16 @@ impl SyncEngine {
             run_observation.phase(SyncPhase::Applying);
             let expected = &merged.entries[&path];
             progress.begin_delete_local(&root, &path, saved_base.entries.get(&path), expected)?;
-            let result = verification.preserve_current_with(
+            let result = verification.preserve_current_by(
                 &root,
                 &path,
                 local.entries.get(&path),
-                |claim| progress.backup(claim),
+                |parent, name, prefix| {
+                    let outcome = storage::claim_delete_with(parent, name, prefix, |claim| {
+                        progress.backup(claim)
+                    })?;
+                    progress.resolve_delete_claim(&path, outcome)
+                },
             );
             let claim = match result {
                 Ok(value) => value,
@@ -3124,13 +3129,25 @@ impl FileVerification {
         expected: Option<&ManifestEntry>,
         before_move: impl FnOnce(&storage::Claim) -> Result<()>,
     ) -> Result<Option<storage::Claim>> {
+        self.preserve_current_by(root, path, expected, |parent, name, prefix| {
+            storage::claim_with(parent, name, prefix, false, before_move)
+        })
+    }
+
+    fn preserve_current_by(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        expected: Option<&ManifestEntry>,
+        claim_file: impl FnOnce(&Dir, &str, &str) -> Result<storage::Claim>,
+    ) -> Result<Option<storage::Claim>> {
         self.verify_current(root, path, expected)?;
         let Some(expected) = expected.filter(|entry| !entry.deleted) else {
             return Ok(None);
         };
         let (parent, name) = storage::parent(root, path, false)?;
         let prefix = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let claim = storage::claim_with(&parent, &name, prefix, false, before_move)?;
+        let claim = claim_file(&parent, &name, prefix)?;
         let verified = storage::read_name(&claim.dir, &name)
             .and_then(|mut file| self.digest_reader(&mut file));
         if verified

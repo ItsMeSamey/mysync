@@ -10,6 +10,7 @@
 
 mod crypto;
 mod error;
+mod file_blob;
 mod path;
 mod types;
 
@@ -1780,19 +1781,22 @@ impl Hyperdrive {
         fold: impl FnMut(&mut T, &[u8]),
     ) -> Result<Option<T>> {
         let options = ReadOptions::default();
-        let Some(entry) = self
-            .entry_with_options(
-                name,
-                EntryOptions {
-                    follow: false,
-                    read: options,
-                },
-            )
-            .await?
-        else {
-            return Ok(None);
+        let blob = {
+            // Preserve the non-following entry lookup's read-option, namespace,
+            // normalization and complete raw-value fetch order. All lookup and
+            // decoder state is dropped before awaiting any content blocks.
+            let db = self
+                .db
+                .with_read_options(core_read_options(options))
+                .await?;
+            let files = db.sub(FILES_PREFIX, PrefixedConfig::default());
+            let name = path::normalize(name, false)?;
+            let Some((_, Some(value))) = files.get(name.as_bytes()).await? else {
+                return Ok(None);
+            };
+            file_blob::decode(&value)?
         };
-        let Some(blob) = entry.value.blob else {
+        let Some(blob) = blob else {
             return Ok(None);
         };
         self.fold_blob_limited(
@@ -7426,4 +7430,536 @@ mod tests {
             }
         }
     }
+
+// PRIVATE ordinary source packet. Invoke once inside Hyperdrive's existing cfg(test) module.
+// Tests call public fold_limited. The frozen adapter uses the original full Entry decoder,
+// never file_blob or any projected type. No new production hooks or dependencies.
+macro_rules! hyperdrive_fold_blob_projection_contracts {
+    () => {
+        #[cfg(test)]
+        mod fold_blob_projection_contracts {
+            use crate::{
+                core_read_options, BlobId, EntryOptions, Error, FileValue, Hyperdrive,
+                PutOptions, ReadOptions, Result, BLOB_BLOCK_SIZE,
+            };
+            use hyperbee::{prefixed::PrefixedConfig, Hyperbee};
+
+            const PROBE: &str = "/probe";
+
+            // Original a5da58d fold_limited, with only the function name and self receiver
+            // adapted. Its full Entry path is unchanged by the production proposal.
+            async fn frozen_owned_fold<T>(
+                drive: &Hyperdrive,
+                name: &str,
+                max_bytes: usize,
+                initial: T,
+                fold: impl FnMut(&mut T, &[u8]),
+            ) -> Result<Option<T>> {
+                let options = ReadOptions::default();
+                let Some(entry) = drive
+                    .entry_with_options(
+                        name,
+                        EntryOptions {
+                            follow: false,
+                            read: options,
+                        },
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(blob) = entry.value.blob else {
+                    return Ok(None);
+                };
+                drive.fold_blob_limited(
+                    &blob,
+                    max_bytes,
+                    core_read_options(options),
+                    |_| initial,
+                    fold,
+                )
+                .await
+                .map(Some)
+            }
+
+            #[derive(Debug)]
+            struct Observation {
+                value: Result<Option<Vec<u8>>>,
+                chunks: Vec<Vec<u8>>,
+            }
+
+            fn same_error(expected: &Error, actual: &Error, label: &str) {
+                assert_eq!(std::mem::discriminant(actual), std::mem::discriminant(expected), "{label}");
+                assert_eq!(actual.to_string(), expected.to_string(), "{label}");
+                if let Error::Json(expected) = expected {
+                    let Error::Json(actual) = actual else { unreachable!() };
+                    assert_eq!(actual.classify(), expected.classify(), "{label}");
+                    assert_eq!(actual.line(), expected.line(), "{label}");
+                    assert_eq!(actual.column(), expected.column(), "{label}");
+                }
+            }
+
+            async fn observe(drive: &Hyperdrive, name: &str, limit: usize, frozen: bool) -> Observation {
+                let mut chunks = Vec::new();
+                let callback = |bytes: &mut Vec<u8>, chunk: &[u8]| {
+                    chunks.push(chunk.to_vec());
+                    bytes.extend_from_slice(chunk);
+                };
+                let value = if frozen {
+                    frozen_owned_fold(drive, name, limit, Vec::new(), callback).await
+                } else {
+                    drive.fold_limited(name, limit, Vec::new(), callback).await
+                };
+                Observation { value, chunks }
+            }
+
+            async fn differential(drive: &Hyperdrive, name: &str, limit: usize, label: &str) -> Observation {
+                let old = observe(drive, name, limit, true).await;
+                let actual = observe(drive, name, limit, false).await;
+                match (&old.value, &actual.value) {
+                    (Ok(expected), Ok(value)) => assert_eq!(value, expected, "{label}"),
+                    (Err(expected), Err(error)) => same_error(expected, error, label),
+                    _ => panic!("{label}: old={old:?}, actual={actual:?}"),
+                }
+                assert_eq!(actual.chunks, old.chunks, "{label}: callback order/partial work");
+                actual
+            }
+
+            async fn write_raw(drive: &Hyperdrive, name: &str, value: Option<&[u8]>) {
+                let bee = Hyperbee::from_hypercore(drive.metadata_core().clone()).unwrap();
+                let files = bee.sub(b"files", PrefixedConfig::default());
+                files.put(name.as_bytes(), value).await.unwrap();
+                // Both borrowed metadata wrappers drop here, before the public read.
+            }
+
+            async fn seeded() -> (tempfile::TempDir, Hyperdrive, BlobId) {
+                let directory = tempfile::Builder::new().prefix("fold-blob-contract.").tempdir().unwrap();
+                let drive = Hyperdrive::create(directory.path().join("drive")).await.unwrap();
+                let entry = drive.put("/seed", b"abc", PutOptions::default()).await.unwrap();
+                (directory, drive, entry.value.blob.unwrap())
+            }
+
+            fn row(blob: &str, metadata: &[u8]) -> Vec<u8> {
+                let mut raw = format!("{{\"executable\":false,\"linkname\":null,\"blob\":{blob},\"metadata\":").into_bytes();
+                raw.extend_from_slice(metadata);
+                raw.push(b'}');
+                raw
+            }
+
+            fn extra(mut raw: Vec<u8>, name_and_value: &str) -> Vec<u8> {
+                assert_eq!(raw.pop(), Some(b'}'));
+                raw.push(b',');
+                raw.extend_from_slice(name_and_value.as_bytes());
+                raw.push(b'}');
+                raw
+            }
+
+            async fn check_raw(drive: &Hyperdrive, raw: &[u8], limit: usize, label: &str) -> Observation {
+                write_raw(drive, PROBE, Some(raw)).await;
+                let version = drive.version().await.unwrap();
+                let json_invalid = match serde_json::from_slice::<FileValue>(raw) {
+                    Ok(expected) => {
+                        let entry = drive.entry(PROBE, false).await.unwrap().unwrap();
+                        assert_eq!(entry.key, PROBE, "{label}");
+                        assert_eq!(entry.value, expected, "{label}: ALL owned fields");
+                        false
+                    }
+                    Err(expected) => {
+                        let actual = drive.entry(PROBE, false).await.unwrap_err();
+                        same_error(&Error::Json(expected), &actual, label);
+                        true
+                    }
+                };
+                let actual = differential(drive, PROBE, limit, label).await;
+                if json_invalid {
+                    assert!(matches!(&actual.value, Err(Error::Json(_))), "{label}");
+                    assert!(actual.chunks.is_empty(), "{label}: JSON must precede callbacks");
+                }
+                assert_eq!(drive.version().await.unwrap(), version, "{label}: read-only operation");
+                actual
+            }
+
+            #[tokio::test]
+            async fn public_fold_keeps_filevalue_fields_options_duplicates_and_sequences() {
+                let (directory, drive, blob) = seeded().await;
+                let b = serde_json::to_string(&blob).unwrap();
+                let canonical = row(&b, b"null");
+                let mut cases: Vec<(String, Vec<u8>)> = vec![
+                    ("canonical".into(), canonical.clone()),
+                    ("required-only".into(), br#"{"executable":false}"#.to_vec()),
+                    ("missing-options".into(), format!("{{\"executable\":false,\"blob\":{b}}}").into_bytes()),
+                    ("all-null-options".into(), row("null", b"null")),
+                    ("link-with-live-blob-no-follow".into(), format!(r#"{{"metadata":{{"x":1}},"blob":{b},"linkname":"../missing\u0000","executable":true}}"#).into_bytes()),
+                    ("full-sequence".into(), format!("[true,null,{b},{{\"k\":[1,null]}}]").into_bytes()),
+                    ("null-sequence".into(), b"[false,null,null,null]".to_vec()),
+                    ("short-sequence".into(), b"[false]".to_vec()),
+                    ("long-sequence".into(), b"[false,null,null,null,0]".to_vec()),
+                    ("missing-required".into(), b"{}".to_vec()),
+                    ("root-null".into(), b"null".to_vec()),
+                    ("root-string".into(), br#""file""#.to_vec()),
+                    ("root-number".into(), b"4".to_vec()),
+                    ("root-bool".into(), b"false".to_vec()),
+                    ("empty-document".into(), Vec::new()),
+                    ("whitespace-document".into(), b" \t\r\n".to_vec()),
+                    ("early-bool-error".into(), br#"{"executable":0,"metadata":1e400}"#.to_vec()),
+                    ("early-metadata-error".into(), br#"{"metadata":1e400,"executable":0}"#.to_vec()),
+                    ("duplicate-null-blob".into(), format!("{{\"executable\":false,\"blob\":null,\"blob\":{b}}}").into_bytes()),
+                    ("escaped-duplicate-null-blob".into(), format!(r#"{{"executable":false,"blob":null,"bl\u006fb":{b}}}"#).into_bytes()),
+                    ("invalid-link-surrogate".into(), format!(r#"{{"executable":false,"blob":{b},"linkname":"\uD800"}}"#).into_bytes()),
+                ];
+                let mut invalid_link = format!("{{\"executable\":false,\"blob\":{b},\"linkname\":\"").into_bytes();
+                invalid_link.push(0xff);
+                invalid_link.extend_from_slice(b"\"}");
+                cases.push(("invalid-link-UTF8".into(), invalid_link));
+                let mut leading_space = b" \t\r\n".to_vec();
+                leading_space.extend_from_slice(&canonical);
+                cases.push(("leading-JSON-whitespace".into(), leading_space));
+                for (name, value) in [
+                    ("executable", "false"), (r"ex\u0065cutable", "true"),
+                    ("linkname", "null"), (r"linkn\u0061me", "\"target\""),
+                    ("blob", "null"), (r"bl\u006fb", &b),
+                    ("metadata", "null"), (r"metad\u0061ta", "{}"),
+                ] {
+                    cases.push((format!("duplicate-{name}"), extra(canonical.clone(), &format!("\"{name}\":{value}"))));
+                }
+                for bad in ["null", "0", "\"false\"", "[]", "{}"] {
+                    cases.push((format!("executable-{bad}"), format!("{{\"executable\":{bad},\"blob\":null}}").into_bytes()));
+                }
+                for bad in ["false", "3", "[]", "{}"] {
+                    cases.push((format!("linkname-{bad}"), format!("{{\"executable\":false,\"linkname\":{bad},\"blob\":{b}}}").into_bytes()));
+                }
+                for bad in ["false", "0", "\"blob\"", "{}", "[]"] {
+                    cases.push((format!("blob-{bad}"), row(bad, b"null")));
+                }
+                for field in ["blockOffset", "byteOffset", "blockLength", "byteLength"] {
+                    for bad in ["-1", "0.5", "\"1\"", "null", "18446744073709551616"] {
+                        // Preserve the exact invalid numeric token: a Value round-trip
+                        // could turn a too-wide integer into a floating-point spelling.
+                        let fields = [("blockOffset", blob.block_offset), ("byteOffset", blob.byte_offset),
+                            ("blockLength", blob.block_length), ("byteLength", blob.byte_length)];
+                        let encoded = fields.iter().map(|(name, value)| {
+                            format!("\"{name}\":{}", if *name == field { bad.to_owned() } else { value.to_string() })
+                        }).collect::<Vec<_>>().join(",");
+                        cases.push((format!("{field}-{bad}"), row(&format!("{{{encoded}}}"), b"null")));
+                    }
+                }
+                for value in ["null", "false", "true", "0", "\"false\""] {
+                    let mut raw_blob = b.clone();
+                    assert_eq!(raw_blob.pop(), Some('}'));
+                    raw_blob.push_str(&format!(",\"blockMap\":{value}}}"));
+                    cases.push((format!("block-map-{value}"), row(&raw_blob, b"null")));
+                }
+                let duplicate_map = format!("{{\"blockOffset\":0,\"byteOffset\":0,\"blockLength\":1,\"byteLength\":3,\"blockMap\":null,\"blockM\\u0061p\":false}}");
+                cases.push(("duplicate-null-blockMap".into(), row(&duplicate_map, b"null")));
+                let short_blob = format!("[{},{},{},{}]", blob.block_offset, blob.byte_offset, blob.block_length, blob.byte_length);
+                cases.push(("blob-sequence-default-map".into(), row(&short_blob, b"null")));
+                cases.push(("blob-short-sequence".into(), row("[0,0,1]", b"null")));
+                cases.push(("blob-long-sequence".into(), row("[0,0,1,3,null,0]", b"null")));
+                // BEGIN single-pass competing field errors
+                let long_note = format!("\"{}\"", "x".repeat(65_553));
+                let bad_metadata = ["{\"note\":", long_note.as_str(), ",\"bad\":[0,]}"].concat();
+                cases.extend([
+                    ("large-metadata-error-before-bool".into(), format!("{{\"metadata\":{bad_metadata},\"executable\":0,\"blob\":{b}}}").into_bytes()),
+                    ("bool-error-before-large-metadata".into(), format!("{{\"executable\":0,\"metadata\":{bad_metadata},\"blob\":{b}}}").into_bytes()),
+                    ("link-before-blob-and-metadata-errors".into(), format!("{{\"executable\":false,\"linkname\":0,\"blob\":false,\"metadata\":{bad_metadata}}}").into_bytes()),
+                    ("blob-before-link-and-metadata-errors".into(), format!("{{\"executable\":false,\"blob\":false,\"linkname\":0,\"metadata\":{bad_metadata}}}").into_bytes()),
+                    ("missing-executable-after-private-metadata".into(), format!("{{\"metadata\":{{\"$serde_json::private::Number\":null,\"later\":0}},\"blob\":{b}}}").into_bytes()),
+                ]);
+                // END single-pass competing field errors
+                for (label, raw) in cases {
+                    check_raw(&drive, &raw, 3, &label).await;
+                }
+                let mixed = format!(r#"{{"executable":true,"linkname":"/not-followed","blob":{b},"metadata":null}}"#);
+                let observed = check_raw(&drive, mixed.as_bytes(), 3, "mixed link/blob literal").await;
+                assert_eq!(observed.value.unwrap(), Some(b"abc".to_vec()));
+                assert_eq!(observed.chunks, [b"abc".to_vec()]);
+                drive.close().await.unwrap();
+                drop(drive);
+                directory.close().unwrap();
+            }
+
+            #[tokio::test]
+            async fn public_fold_keeps_metadata_numbers_utf8_depth_and_unknown_semantics() {
+                let (directory, drive, blob) = seeded().await;
+                let b = serde_json::to_string(&blob).unwrap();
+                for metadata in [
+                    "null", "true", "false", "0", "-0", "-0.0", "1e-400", "1e308", "1e400",
+                    "18446744073709551616", "-9223372036854775809", "[1,true,null,{\"k\":[]}]",
+                    r#""Caf\u00e9 \uD834\uDD1E""#, r#""\uD800""#, r#""\x""#,
+                    r#"{"k":1,"k":2}"#, r#"{"k":1e400,"k":0}"#,
+                    r#"{"k":0,"k":1e400}"#, r#"{"\u006b":[true],"k":null}"#,
+                    r#"{"$serde_json::private::Number":"1e400"}"#,
+                    r#"{"$serde_json::private::Number":3}"#,
+                    r#"{"$serde_json::private::RawValue":"{]"}"#,
+                    r#"{"nested":[{"$serde_json::private::RawValue":null}]}"#,
+                    r#"{"\u0024serde_json::private::Number":false}"#,
+                ] {
+                    check_raw(&drive, &row(&b, metadata.as_bytes()), 3, metadata).await;
+                }
+                for metadata in [b"\"\xff\"".as_slice(), b"{\"\xff\":0}", b"\"bad\x01control\""] {
+                    let raw = row(&b, metadata);
+                    assert!(serde_json::from_slice::<FileValue>(&raw).is_err());
+                    check_raw(&drive, &raw, 3, "invalid UTF8/control metadata").await;
+                }
+                // Unknown ROOT values deliberately use the legacy IgnoredAny grammar.
+                let unknown_huge = extra(row(&b, b"null"), r#""unknown":1e400,"unknown":{"k":1e400}"#);
+                assert!(serde_json::from_slice::<FileValue>(&unknown_huge).is_ok());
+                assert_eq!(check_raw(&drive, &unknown_huge, 3, "unknown overflow accepted").await.value.unwrap(), Some(b"abc".to_vec()));
+                let metadata_huge = row(&b, b"1e400");
+                assert!(serde_json::from_slice::<FileValue>(&metadata_huge).is_err());
+                check_raw(&drive, &metadata_huge, 3, "metadata overflow rejected").await;
+                // BEGIN single-pass first-key and replay corpus
+                // Metadata acceptance/errors are selected by the ACTUAL owned Value
+                // feature context. Do not infer an optional feature was executed.
+                let long_note = format!("\"{}\"", "x".repeat(65_553));
+                for token in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+                    for key in [format!("\"{token}\""), format!("\"\\u0024{}\"", &token[1..])] {
+                        for payload in ["null", "0", "1e400", "[]", "{}",
+                            r#""1""#, r#""01""#, r#""1e400""#, r#""{]""#, r#""{\"k\":1}""#] {
+                            // Literal first, later, and duplicate decoded keys. A Value
+                            // construction/serialization would erase these distinctions.
+                            for metadata in [
+                                format!("{{{key}:{payload}}}"),
+                                format!("{{\"ordinary\":0,{key}:{payload}}}"),
+                                format!("{{{key}:{payload},{key}:\"2\"}}"),
+                            ] {
+                                check_raw(&drive, &row(&b, metadata.as_bytes()), 3,
+                                    &format!("private key ordering {key} payload {payload}")).await;
+                            }
+                        }
+                        for payload in [r#""1""#, "null"] {
+                            // Owned special-first branches may stop after one value.
+                            // The ORIGINAL outer JSON parser, not an adapter drain,
+                            // chooses comma/EOF/extra-entry and competing-value errors.
+                            for suffix in [",\"later\":0}", ",}", ",\"later\"",
+                                ",\"later\":", ",\"later\":0", ",\"later\":1e400}",
+                                ",\n\"later\": [\n0,]}"] {
+                                let metadata = format!("{{{key}:{payload}{suffix}");
+                                check_raw(&drive, &row(&b, metadata.as_bytes()), 3,
+                                    &format!("private first with tail {key}/{payload}/{suffix}")).await;
+                            }
+                        }
+                        for metadata in [
+                            format!("{{{key}"), format!("{{{key}:"),
+                            format!("{{{key}:\"1"), format!("{{{key} \"1\"}}"),
+                        ] {
+                            // Do not let row's final root brace conceal true EOF.
+                            let mut raw = row(&b, metadata.as_bytes());
+                            assert_eq!(raw.pop(), Some(b'}'));
+                            check_raw(&drive, &raw, 3,
+                                &format!("private first competing key/value EOF {key}")).await;
+                        }
+                    }
+                    for nested in [
+                        format!("{{\"{token}\":\"1\",\"later\":0}}"),
+                        format!("{{\"ordinary\":0,\"{token}\":\"1\"}}"),
+                        format!("{{\"{token}\":null,\"later\":1e400}}"),
+                    ] {
+                        let metadata = ["{\"note\":", long_note.as_str(),
+                            ",\"nested\":[", nested.as_str(), "],\"tail\":0}"].concat();
+                        check_raw(&drive, &row(&b, metadata.as_bytes()), 3,
+                            "nested private map after large ordinary prefix").await;
+                    }
+                    let unknown = extra(row(&b, b"null"),
+                        &format!("\"unknown\":{{\"{token}\":1e400,\"later\":0}}"));
+                    // The root field is IgnoredAny, NOT metadata/Value classification.
+                    check_raw(&drive, &unknown, 3, "private token in unknown ROOT field").await;
+                }
+                for number in [
+                    "18446744073709551616".to_owned(), "-9223372036854775809".to_owned(),
+                    "9".repeat(180), "9".repeat(400), "1e400".to_owned(), "1e-400".to_owned(),
+                ] {
+                    // With arbitrary_precision these can arrive as NumberDeserializer
+                    // virtual maps without a literal object or extra JSON depth entry.
+                    check_raw(&drive, &row(&b, number.as_bytes()), 3,
+                        "wide numeric value: actual feature-dependent owned oracle").await;
+                }
+                for depth in [120, 124, 125, 126, 127, 128, 129] {
+                    let first_number = r#"{"$serde_json::private::Number":"1"}"#;
+                    let nested = format!("{}{}{}", "[".repeat(depth), first_number, "]".repeat(depth));
+                    check_raw(&drive, &row(&b, nested.as_bytes()), 3,
+                        &format!("private subtree same enclosing depth {depth}")).await;
+                    let raw_inner = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                    let string_payload = serde_json::to_string(&raw_inner).unwrap();
+                    let metadata = format!("{{\"$serde_json::private::RawValue\":{string_payload}}}");
+                    // Actual Value retains its own embedded-JSON parsing when enabled.
+                    // This does not claim literal zero reparsing or enabled-feature runs.
+                    check_raw(&drive, &row(&b, metadata.as_bytes()), 3,
+                        &format!("raw owned embedded depth boundary {depth}")).await;
+                }
+                // END single-pass first-key and replay corpus
+                let mut accepted_depth = false;
+                let mut rejected_depth = false;
+                for depth in [0, 1, 8, 32, 64, 96, 120, 124, 125, 126, 127, 128, 129, 160] {
+                    let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                    let raw = row(&b, nested.as_bytes());
+                    if serde_json::from_slice::<FileValue>(&raw).is_ok() { accepted_depth = true; }
+                    else { rejected_depth = true; }
+                    check_raw(&drive, &raw, 3, &format!("metadata depth {depth}")).await;
+                    let unknown = extra(row(&b, b"null"), &format!("\"unknown\":{nested}"));
+                    check_raw(&drive, &unknown, 3, &format!("unknown depth {depth}")).await;
+                }
+                assert!(accepted_depth && rejected_depth, "exercise BOTH sides of actual enclosing depth limit");
+                drive.close().await.unwrap();
+                drop(drive);
+                directory.close().unwrap();
+            }
+
+            #[tokio::test]
+            async fn public_fold_finishes_json_before_none_limits_and_content_errors() {
+                let (directory, drive, blob) = seeded().await;
+                let b = serde_json::to_string(&blob).unwrap();
+                // A normally closed content session gives a deterministic real read error,
+                // without a missing-block wait, fault codec, hook or timeout.
+                drive.content_core().close().await.unwrap();
+                for blob_json in ["null", b.as_str()] {
+                    for metadata in ["1e400", r#"{"k":0,"k":1e400}"#, "[0,]"] {
+                        let raw = row(blob_json, metadata.as_bytes());
+                        let result = check_raw(&drive, &raw, 0, "late metadata precedes None/limit/content").await;
+                        assert!(matches!(&result.value, Err(Error::Json(_))));
+                        assert!(result.chunks.is_empty());
+                    }
+                    for suffix in [b" false".as_slice(), b"\nfalse", b"\xff", b" {}"] {
+                        let mut raw = row(blob_json, b"null");
+                        raw.extend_from_slice(suffix);
+                        assert!(serde_json::from_slice::<FileValue>(&raw).is_err());
+                        check_raw(&drive, &raw, 0, "trailing bytes precede all blob work").await;
+                    }
+                    let mut raw = row(blob_json, b"null");
+                    raw.extend_from_slice(b" \r\n\t");
+                    let result = check_raw(&drive, &raw, 0, "legal trailing whitespace").await;
+                    if blob_json == "null" { assert_eq!(result.value.unwrap(), None); }
+                    else { assert!(matches!(&result.value, Err(Error::ResourceLimit(_)))); }
+                    assert!(result.chunks.is_empty());
+                }
+                // BEGIN single-pass large suffix and end checks
+                let long_note = format!("\"{}\"", "x".repeat(65_553));
+                let large_valid = ["{\"note\":", long_note.as_str(), "}"].concat();
+                let large_bad = ["{\"note\":", long_note.as_str(), ",\"late\":[0,]}"].concat();
+                for blob_json in ["null", b.as_str()] {
+                    let bad = check_raw(&drive, &row(blob_json, large_bad.as_bytes()), 0,
+                        "large valid prefix then syntax error before None/limit/closed content").await;
+                    assert!(matches!(&bad.value, Err(Error::Json(_))));
+                    assert!(bad.chunks.is_empty());
+                    for suffix in [b" false".as_slice(), b"\n{}", b"\xff"] {
+                        let mut raw = row(blob_json, large_valid.as_bytes());
+                        raw.extend_from_slice(suffix);
+                        let bad = check_raw(&drive, &raw, 0,
+                            "complete large JSON then trailing second token before blob work").await;
+                        assert!(matches!(&bad.value, Err(Error::Json(_))));
+                        assert!(bad.chunks.is_empty());
+                    }
+                }
+                // END single-pass large suffix and end checks
+                let over_limit = check_raw(&drive, &row(&b, b"null"), 2, "limit before closed content").await;
+                assert!(matches!(&over_limit.value, Err(Error::ResourceLimit(_))));
+                assert!(over_limit.chunks.is_empty());
+                let fetch = check_raw(&drive, &row(&b, b"null"), 3, "closed content after valid complete metadata").await;
+                assert!(matches!(&fetch.value, Err(Error::Hypercore(_))));
+                assert!(fetch.chunks.is_empty());
+                drive.close().await.unwrap();
+                drop(drive);
+                directory.close().unwrap();
+            }
+
+            #[tokio::test]
+            async fn public_fold_keeps_owned_metadata_fetch_and_path_error_order() {
+                let (directory, drive, _) = seeded().await;
+                assert_eq!(differential(&drive, "/missing", 0, "missing entry").await.value.unwrap(), None);
+                write_raw(&drive, PROBE, None).await;
+                let deleted = differential(&drive, PROBE, 0, "raw None skips decoder").await;
+                assert_eq!(deleted.value.unwrap(), None);
+                assert!(deleted.chunks.is_empty());
+                // Public owned core append creates an ordinary malformed latest metadata
+                // root. This is confined to this disposable fixture, with no read hooks.
+                drive.metadata_core().append(&[0xff]).await.unwrap();
+                let entry_error = drive.entry(PROBE, false).await.unwrap_err();
+                let result = differential(&drive, PROBE, 0, "metadata fetch error before decoder/limit").await;
+                same_error(&entry_error, result.value.as_ref().unwrap_err(), "metadata fetch");
+                assert!(matches!(&result.value, Err(Error::Hyperbee(_))));
+                assert!(result.chunks.is_empty());
+                // Also preserve the full Entry path's exact ordering when an invalid name
+                // and the damaged tree are simultaneously present.
+                for name in ["/", "/../../outside"] {
+                    let expected = drive.entry(name, false).await.unwrap_err();
+                    let actual = differential(&drive, name, 0, "path/fetch ordering").await;
+                    same_error(&expected, actual.value.as_ref().unwrap_err(), name);
+                    assert!(actual.chunks.is_empty());
+                }
+                drive.close().await.unwrap();
+                drop(drive);
+                directory.close().unwrap();
+            }
+
+            #[tokio::test]
+            async fn public_fold_keeps_blob_callbacks_partial_work_and_map_preflight() {
+                let directory = tempfile::Builder::new().prefix("fold-blob-contract.").tempdir().unwrap();
+                let drive = Hyperdrive::create(directory.path().join("drive")).await.unwrap();
+                // Existing Hyperblobs v0 map recipe, retained from the old limited_fold
+                // controls: repeated references and a zero-length mapped slice.
+                for bytes in [b"abc".as_slice(), b"defgh", &[0, 3, 1, 2, 0, 3, 1, 0], &[0, 2, 0, 1, 1, 3], &[1]] {
+                    drive.content_core().append(bytes).await.unwrap();
+                }
+                let rich = Some(serde_json::json!({"note":"x".repeat(65_553),"nested":[true,null,{"k":"é"}]}));
+                let mapped = BlobId { block_offset: 2, byte_offset: 999, block_length: 2, byte_length: 14, block_map: Some(true) };
+                drive.put_entry(PROBE, FileValue::file(mapped.clone(), true, rich.clone())).await.unwrap();
+                let result = differential(&drive, PROBE, 9, "mapped literal output/order").await;
+                assert_eq!(result.value.unwrap(), Some(b"deabcadef".to_vec()));
+                assert_eq!(result.chunks, [b"de".to_vec(), b"abc".to_vec(), Vec::new(), b"a".to_vec(), b"def".to_vec()]);
+                assert_eq!(drive.get_limited(PROBE, 9).await.unwrap(), Some(b"deabcadef".to_vec()));
+                let limited = differential(&drive, PROBE, 8, "mapped length preflight").await;
+                assert!(matches!(&limited.value, Err(Error::ResourceLimit(_))));
+                assert!(limited.chunks.is_empty());
+                let mut malformed_map = mapped;
+                malformed_map.block_offset = 3; // valid first map, malformed second version.
+                drive.put_entry(PROBE, FileValue::file(malformed_map, false, rich.clone())).await.unwrap();
+                let malformed = differential(&drive, PROBE, 9, "complete map preflight before callback").await;
+                assert!(matches!(&malformed.value, Err(Error::InvalidBlockMap(_))));
+                assert!(malformed.chunks.is_empty());
+                let short = BlobId { block_offset: 0, byte_offset: 999, block_length: 2, byte_length: 9, block_map: None };
+                drive.put_entry(PROBE, FileValue::file(short, false, rich)).await.unwrap();
+                let partial = differential(&drive, PROBE, 9, "short content retains partial callbacks then error").await;
+                assert!(matches!(&partial.value, Err(Error::InvalidBlockMap(_))));
+                assert_eq!(partial.chunks, [b"abc".to_vec(), b"defgh".to_vec()]);
+                drive.close().await.unwrap();
+                drop(drive);
+                directory.close().unwrap();
+            }
+
+            #[tokio::test]
+            async fn public_fold_keeps_large_metadata_typed_entries_and_owned_reopen() {
+                let directory = tempfile::Builder::new().prefix("fold-blob-contract.").tempdir().unwrap();
+                let path = directory.path().join("drive");
+                let drive = Hyperdrive::create(&path).await.unwrap();
+                let payload: Vec<u8> = (0..65_553).map(|i| ((i * 17 + 91) & 255) as u8).collect();
+                let metadata = serde_json::json!({"note":"x".repeat(65_553),"é":[true,null,-0.0,{"a":"𝄞"} ]});
+                let entry = drive.put("/file", &payload, PutOptions { executable: true, metadata: Some(metadata.clone()), ..PutOptions::default() }).await.unwrap();
+                assert!(entry.value.executable);
+                assert_eq!(entry.value.linkname, None);
+                assert_eq!(entry.value.metadata, Some(metadata));
+                let before = drive.entry("/file", false).await.unwrap().unwrap();
+                assert_eq!(before, entry);
+                let result = differential(&drive, "/dir/../file", payload.len(), "healthy normalized large metadata").await;
+                assert_eq!(result.value.unwrap(), Some(payload.clone()));
+                assert_eq!(result.chunks, [payload[..BLOB_BLOCK_SIZE].to_vec(), payload[BLOB_BLOCK_SIZE..].to_vec()]);
+                assert_eq!(drive.entry("/file", false).await.unwrap().unwrap(), before);
+                drive.put("/empty", b"", PutOptions::default()).await.unwrap();
+                drive.symlink("/link", "/file", None).await.unwrap();
+                assert_eq!(drive.fold_limited("/empty", 0, 17, |_, _| panic!("empty file callback")).await.unwrap(), Some(17));
+                assert_eq!(drive.fold_limited("/link", 0, 17, |_, _| panic!("link must not follow")).await.unwrap(), None);
+                drive.close().await.unwrap();
+                drop(drive);
+                let reopened = Hyperdrive::create(&path).await.unwrap();
+                assert_eq!(reopened.entry("/file", false).await.unwrap().unwrap(), before);
+                let result = differential(&reopened, "/file", payload.len(), "closed/reopened owned fixture").await;
+                assert_eq!(result.value.unwrap(), Some(payload));
+                reopened.close().await.unwrap();
+                drop(reopened);
+                directory.close().unwrap();
+            }
+        }
+    };
+}
+
+    hyperdrive_fold_blob_projection_contracts!();
 }

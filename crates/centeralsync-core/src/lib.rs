@@ -675,6 +675,12 @@ impl SyncEngine {
         let config = if let Some(bytes) = bytes {
             serde_json::from_slice(&bytes)?
         } else {
+            if application.is_none() && has_native_recovery_records(&config_root)? {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "config.json is missing while saved synchronization records remain. Restore the original config.json before retrying.",
+                )));
+            }
             Config {
                 device_id: hex::encode(rand::random::<[u8; 16]>()),
                 sets: Vec::new(),
@@ -2837,6 +2843,39 @@ fn scan_children(
         );
     }
     Ok(())
+}
+
+// A completed store can retain these names even after its last attachment is removed.
+fn has_native_recovery_records(root: &Dir) -> Result<bool> {
+    match root.symlink_metadata("offline-detach.json") {
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let state = match root.open_dir_nofollow("state") {
+        Ok(state) => state,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in state.entries()? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == "pending-creations.json" {
+            return Ok(true);
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let id = stem
+            .strip_prefix("applied-")
+            .or_else(|| stem.strip_prefix("recase-"))
+            .or_else(|| stem.strip_suffix(".bundle"))
+            .unwrap_or(stem);
+        if is_hex(id, 32) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn validate_id(id: &str) -> Result<()> {

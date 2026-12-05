@@ -3264,9 +3264,35 @@ internal fun outgoingLogRecords(entries: Map<String, Entry>, remote: Map<String,
 // Apply the materialization limit only after merge. Historical names and tombstones
 // must remain readable so a rename or deletion on the originating device can repair them.
 internal fun validateLivePathLengths(entries: Map<String, Entry>) {
+    fun fits(path: String): Boolean {
+        val maxBytes = 255
+        var start = 0
+        // At most three UTF-8 bytes per UTF-16 unit, even if the tail has several components.
+        while (path.length - start > maxBytes / 3) {
+            val slash = if (path.length - start <= maxBytes) {
+                path.indexOf('/', start)
+            } else {
+                // With 256 units available, a slash must occur in this window.
+                val last = start + maxBytes
+                var i = start
+                while (i <= last && path[i] != '/') i++
+                if (i > last) return false
+                i
+            }
+            val end = if (slash < 0) path.length else slash
+            if (end - start > maxBytes / 3) {
+                val component = if (start == 0 && slash < 0) path else path.substring(start, end)
+                if (component.toByteArray(Charsets.UTF_8).size > maxBytes) return false
+            }
+            if (slash < 0) return true
+            start = slash + 1
+        }
+        return true
+    }
+
     for ((path, entry) in entries) {
         if (entry.deleted) continue
-        require(path.split('/').all { it.toByteArray(Charsets.UTF_8).size <= 255 }) {
+        require(fits(path)) {
             "This file or folder name is too long to sync across devices: $path. " +
                 "Shorten the name on the device where it was created, then retry."
         }

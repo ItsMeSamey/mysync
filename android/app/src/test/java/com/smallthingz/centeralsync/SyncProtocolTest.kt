@@ -126,6 +126,46 @@ class SyncProtocolTest {
         }
     }
 
+    @Test fun livePathLengthsMatchEncodedComponentsAndReportFirstLiveFailure() {
+        val file = live()
+        val tombstone = Entry("", 0, 124, true, origin, 0)
+
+        fun assertMatchesEncoder(entries: Map<String, Entry>) {
+            val firstFailure = entries.entries.firstOrNull { (path, entry) ->
+                !entry.deleted && !path.split('/').all { it.toByteArray(Charsets.UTF_8).size <= 255 }
+            }
+            if (firstFailure == null) {
+                validateLivePathLengths(entries)
+            } else {
+                val path = firstFailure.key
+                val failure = assertThrows(IllegalArgumentException::class.java) { validateLivePathLengths(entries) }
+                assertEquals(IllegalArgumentException::class.java, failure.javaClass)
+                assertEquals("This file or folder name is too long to sync across devices: $path. " +
+                    "Shorten the name on the device where it was created, then retry.", failure.message)
+            }
+        }
+
+        // Only the post-merge length check is under test. Empty components and unpaired
+        // surrogates are intentional inputs here, irrespective of earlier path validation.
+        val tokens = listOf("a", "\u00e9", "\u07ff", "\u0800", "\u754c", "\uD83D\uDE00", "\uD800", "\uDC00")
+        val random = kotlin.random.Random(255)
+        val fragments = tokens + List(12) { buildString { repeat(24) { append(tokens[random.nextInt(tokens.size)]) } } }
+        for (fragment in fragments) {
+            val padding = 255 - fragment.toByteArray(Charsets.UTF_8).size
+            val component = "x".repeat(padding) + fragment
+            val overlong = component + "x"
+            val first = "z//$overlong/"
+            val second = "a/$overlong/child"
+            val historical = "old/$overlong"
+            assertMatchesEncoder(linkedMapOf(historical to tombstone, "" to file, "/$fragment//$component/" to file))
+            assertMatchesEncoder(linkedMapOf(historical to tombstone, first to file, second to file))
+            assertMatchesEncoder(linkedMapOf(second to file, first to file))
+        }
+
+        val prefix = "x".repeat(254)
+        assertMatchesEncoder(mapOf("$prefix\uD800/\uDC00$prefix" to file))
+    }
+
     @Test fun rejectsUnsafeAndUppercaseSetIds() {
         assertTrue(validSetId("a".repeat(32)))
         listOf("../config", "A".repeat(32), "a".repeat(31), "a".repeat(33), "g".repeat(32)).forEach {

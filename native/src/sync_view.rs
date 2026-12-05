@@ -38,11 +38,11 @@ impl Catalog {
         let (name, enabled, mode) = match self {
             Self::Desktop(rows) => {
                 let row = &rows[index];
-                (&row.name, row.enabled, row.mode)
+                (row.name.as_str(), row.enabled, row.mode)
             }
             Self::Android(Some(rows)) => {
                 let row = &rows[index];
-                (&row.name, row.enabled, row.mode)
+                (android_folder_title(&row.name), row.enabled, row.mode)
             }
             Self::Android(None) => unreachable!("missing catalog has no visible rows"),
         };
@@ -312,6 +312,22 @@ fn android_selection(
     }
 }
 
+// SyncWorkspace.bindFolder uses Kotlin/JVM ifBlank: Character.isWhitespace or
+// isSpaceChar (all Zs/Zl/Zp, plus the Java whitespace controls). Unlike Rust trim,
+// U+001C..U+001F are blank and U+0085 is not. Never trim or rename the saved row.
+fn android_folder_title(name: &str) -> &str {
+    if name.chars().all(|c| {
+        matches!(c,
+            '\t'..='\r' | '\u{1c}'..=' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'..='\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
+    }) {
+        "Unnamed folder"
+    } else {
+        name
+    }
+}
+
 // GTK labels reject embedded NUL; do not rewrite the stored name, path, id or diagnostic.
 fn display(text: &str) -> Cow<'_, str> {
     if text.contains('\0') {
@@ -450,7 +466,7 @@ fn android_detail(out: &mut String, row: &AndroidSavedFolder) {
     let _ = write!(
         out,
         "{}\nFolder URI: {}\nSpace ID: {}\nSaved account: {}\nMode: {}",
-        display(&row.name),
+        display(android_folder_title(&row.name)),
         display(&row.tree_uri),
         display(&row.id),
         display(row.account_id.as_deref().unwrap_or("not confirmed")),

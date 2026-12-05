@@ -49,6 +49,60 @@ fn assert_stock_buttons(ui: &Presented) {
 }
 
 #[test]
+fn android_folder_titles_follow_kotlin_if_blank_without_losing_the_selected_record() {
+    const FIRST_URI: &str = "content://fixture.documents/tree/Research";
+    // NBSP, figure/narrow spaces and Java's four information separators are blank.
+    // NEL, ZERO WIDTH SPACE and NUL are not; the normal display escape still applies.
+    for (stored, title) in [
+        ("", "Unnamed folder"),
+        (" \t\r\n", "Unnamed folder"),
+        ("\u{a0}\u{2007}\u{202f}", "Unnamed folder"),
+        ("\u{1c}\u{1d}\u{1e}\u{1f}", "Unnamed folder"),
+        ("\u{85}", "\u{85}"),
+        ("\u{200b}", "\u{200b}"),
+        ("  📁  ", "  📁  "),
+        ("\0", "␀"),
+    ] {
+        let value = json!([
+            {"id": A, "name": "Research", "tree_uri": FIRST_URI},
+            {"id": B, "name": stored, "tree_uri": URI, "enabled": false, "mode": "receive_only"},
+        ])
+        .to_string();
+        let decoded = decode_saved_catalog(Some(&value)).unwrap().unwrap();
+        assert_eq!(decoded[1].name, stored);
+        let mut app = App::new(
+            SavedFoldersScreen::default(),
+            reads([Some(value)]),
+            view_android::<Presented>,
+        );
+        let mut ui = Presented::default();
+        app.open(WindowMetrics::new(960, 520), &mut ui).unwrap();
+        ui.button("Selected · Research\nEnabled · Send and receive");
+        assert!(detail(&ui).starts_with(&format!(
+            "Research\nFolder URI: {FIRST_URI}\nSpace ID: {A}\n"
+        )));
+        let row = format!("{title}\nPaused · Receive only");
+        app.action(ui.button(&row).0, &mut ui).unwrap();
+        ui.button(&format!("Selected · {row}"));
+        assert!(detail(&ui).starts_with(&format!("{title}\nFolder URI: {URI}\nSpace ID: {B}\n")));
+    }
+
+    // An absent name is corrupt, not a blank name that can be displayed.
+    let missing = json!([{"id": B, "tree_uri": URI}]).to_string();
+    let mut app = App::new(
+        SavedFoldersScreen::default(),
+        reads([Some(missing)]),
+        view_android::<Presented>,
+    );
+    let mut ui = Presented::default();
+    app.open(WindowMetrics::new(960, 520), &mut ui).unwrap();
+    ui.summary("Could not load saved folders");
+    assert!(detail(&ui).contains("Missing saved folder field name"));
+    assert_eq!(ui.buttons.len(), 1);
+    assert_eq!(ui.button("Refresh").0, REFRESH);
+}
+
+#[test]
 fn catalog_refresh_keeps_read_only_selection_then_reissues_same_order_actions() {
     let a = json!({"id": A, "name": "Photos", "tree_uri": "content://fixture/tree/Camera",
         "last_sync_ms": -10, "last_conflict_count": 3, "last_conflict_ms": -1});

@@ -12,7 +12,7 @@ use centeralsync_native_screen::{
 use native_ui::{
     IRect,
     app::{App, AppHost, WindowMetrics},
-    dsl::{ActionId, Content, KeyboardFocus, Node},
+    dsl::{ActionId, ButtonLabelLayout, Content, KeyboardFocus, Node},
 };
 use sha2::{Digest, Sha256};
 use std::{convert::Infallible, fs, io::ErrorKind, path::Path};
@@ -23,6 +23,7 @@ use std::{convert::Infallible, fs, io::ErrorKind, path::Path};
 struct Presented {
     text: Vec<String>,
     disabled: Vec<String>,
+    button_layouts: Vec<(String, ButtonLabelLayout)>,
     buttons: Vec<(String, ActionId, IRect)>,
 }
 
@@ -30,17 +31,23 @@ impl AppHost for Presented {
     type Error = Infallible;
 
     fn present(&mut self, root: &Node<'_>) -> Result<(), Infallible> {
-        fn collect(node: &Node<'_>, text: &mut Vec<String>, disabled: &mut Vec<String>) {
+        fn collect(node: &Node<'_>, ui: &mut Presented) {
             match &node.content {
-                Content::Text { text: label } => text.push((*label).to_owned()),
+                Content::Text { text } => ui.text.push((*text).to_owned()),
                 Content::Button {
                     label,
-                    enabled: false,
+                    enabled,
+                    label_layout,
                     ..
-                } => disabled.push((*label).to_owned()),
+                } => {
+                    ui.button_layouts.push(((*label).to_owned(), *label_layout));
+                    if !*enabled {
+                        ui.disabled.push((*label).to_owned());
+                    }
+                }
                 Content::Frame { children } => {
                     for child in *children {
-                        collect(child, text, disabled);
+                        collect(child, ui);
                     }
                 }
                 _ => {}
@@ -48,7 +55,8 @@ impl AppHost for Presented {
         }
         self.text.clear();
         self.disabled.clear();
-        collect(root, &mut self.text, &mut self.disabled);
+        self.button_layouts.clear();
+        collect(root, self);
         self.buttons.clear();
         for stop in KeyboardFocus::new(root, root.bounds).stops() {
             if let Content::Button { label, .. } = &stop.node().content {
@@ -137,7 +145,14 @@ fn refresh_reads_external_offline_save_then_reports_and_recovers_missing_config(
     app.open(wide, &mut ui).unwrap();
     ui.summary("1 saved folder");
     ui.selected(&first);
-    let (old_photos, first_bounds) = ui.button("Selected · Photos\nEnabled · Send only");
+    let first_label = "Selected · Photos\nEnabled · Send only";
+    let (old_photos, first_bounds) = ui.button(first_label);
+    assert!(
+        ui.button_layouts
+            .iter()
+            .any(|(label, layout)| { label == first_label && *layout == ButtonLabelLayout::Wrap }),
+        "GTK/desktop rows keep explicit wrapping"
+    );
     assert_eq!(
         first_bounds.height(),
         64,

@@ -321,7 +321,24 @@ fn display(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The desktop host supports explicit wrapping for the full saved-folder label.
 pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Result<(), H::Error> {
+    view_with_row_layout(state, frame, ButtonLabelLayout::Wrap)
+}
+
+/// Android mounts stock buttons and accepts only their platform label layout.
+pub fn view_android<H: AppHost>(
+    state: &SavedFoldersScreen,
+    frame: Frame<'_, H>,
+) -> Result<(), H::Error> {
+    view_with_row_layout(state, frame, ButtonLabelLayout::PlatformDefault)
+}
+
+fn view_with_row_layout<H: AppHost>(
+    state: &SavedFoldersScreen,
+    frame: Frame<'_, H>,
+    row_layout: ButtonLabelLayout,
+) -> Result<(), H::Error> {
     let bounds = frame.metrics().bounds();
     let pane = Panes::new(frame.metrics());
     let range = state.visible(pane.list);
@@ -342,7 +359,7 @@ pub fn view<H: AppHost>(state: &SavedFoldersScreen, frame: Frame<'_, H>) -> Resu
                 label,
                 action,
                 state.error.is_none(),
-                ButtonLabelLayout::Wrap
+                row_layout
             ))
         })
         .collect();

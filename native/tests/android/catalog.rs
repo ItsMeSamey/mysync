@@ -3,9 +3,12 @@
 use super::Presented;
 use centeralsync_native_screen::{
     android_saved_catalog::decode_saved_catalog,
-    sync_view::{REFRESH, SavedFoldersScreen, view},
+    sync_view::{REFRESH, SavedFoldersScreen, view_android},
 };
-use native_ui::app::{App, AppChanges, AppEvent, WindowMetrics};
+use native_ui::{
+    app::{App, AppChanges, AppEvent, WindowMetrics},
+    dsl::ButtonLabelLayout,
+};
 use serde_json::{Value, json};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -38,6 +41,13 @@ fn detail(ui: &Presented) -> &str {
     ui.text.last().expect("detail declaration")
 }
 
+fn assert_stock_buttons(ui: &Presented) {
+    assert!(!ui.button_layouts.is_empty());
+    for (label, layout) in &ui.button_layouts {
+        assert_eq!(*layout, ButtonLabelLayout::PlatformDefault, "{label:?}");
+    }
+}
+
 #[test]
 fn catalog_refresh_keeps_read_only_selection_then_reissues_same_order_actions() {
     let a = json!({"id": A, "name": "Photos", "tree_uri": "content://fixture/tree/Camera",
@@ -61,11 +71,12 @@ fn catalog_refresh_keeps_read_only_selection_then_reissues_same_order_actions() 
             None,
             Some("[]".into()),
         ]),
-        view::<Presented>,
+        view_android::<Presented>,
     );
     let mut ui = Presented::default();
     app.open(WindowMetrics::new(960, 520), &mut ui).unwrap();
     ui.summary("2 saved folders");
+    assert_stock_buttons(&ui);
     assert!(detail(&ui).contains("No sync recorded"));
     assert!(!detail(&ui).contains("Last conflict resolution"));
     app.action(ui.button("Receipts\nPaused · Receive only").0, &mut ui)
@@ -94,6 +105,7 @@ fn catalog_refresh_keeps_read_only_selection_then_reissues_same_order_actions() 
     let old_action = ui.button(photos).0;
     app.action(refresh, &mut ui).unwrap();
     ui.summary("Could not load saved folders");
+    assert_stock_buttons(&ui);
     assert!(detail(&ui).contains("Missing saved folder field tree_uri"));
     assert!(detail(&ui).contains("Use Refresh to retry."));
     assert!(detail(&ui).contains("Showing last saved folders (read-only)."));
@@ -111,6 +123,7 @@ fn catalog_refresh_keeps_read_only_selection_then_reissues_same_order_actions() 
     app.action(refresh, &mut ui).unwrap();
     ui.summary("2 saved folders");
     ui.button("Selected · Filed\nPaused · Receive only");
+    assert_stock_buttons(&ui);
     let new_action = ui.button(photos).0;
     assert_ne!(old_action, new_action);
     app.action(old_action, &mut ui).unwrap();
@@ -142,7 +155,7 @@ fn duplicate_ids_in_either_snapshot_clear_selection_without_dropping_rows() {
             Some(dup),
             Some(json!([head]).to_string()),
         ]),
-        view::<Presented>,
+        view_android::<Presented>,
     );
     let mut ui = Presented::default();
     app.open(WindowMetrics::new(960, 520), &mut ui).unwrap();
@@ -197,7 +210,11 @@ fn android_read_error_cannot_present_a_desktop_snapshot_as_last_good() {
         last_sync_ms: None,
         preserved_copy_count: 7,
     }]));
-    let mut app = App::new(screen, reads([Some("{}".into())]), view::<Presented>);
+    let mut app = App::new(
+        screen,
+        reads([Some("{}".into())]),
+        view_android::<Presented>,
+    );
     let mut ui = Presented::default();
     app.open(WindowMetrics::new(960, 520), &mut ui).unwrap();
     ui.summary("Could not load saved folders");

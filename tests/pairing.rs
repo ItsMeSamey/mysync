@@ -45,7 +45,7 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
 
     let pairing_id = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let snapshot = service::load_ui_snapshot_with_seed(&base, &ACCOUNT_SEED);
+            let snapshot = service::load_ui_snapshot_with_seed(&base, &ACCOUNT_SEED).unwrap();
             if let Some(request) = snapshot.device_pairing_requests.first() {
                 assert_eq!(request.device_name, "Pixel 9");
                 assert_eq!(request.platform, "Android");
@@ -81,7 +81,7 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
     pairing.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let snapshot = service::load_ui_snapshot_with_seed(&base, &ACCOUNT_SEED);
+            let snapshot = service::load_ui_snapshot_with_seed(&base, &ACCOUNT_SEED).unwrap();
             if snapshot.device_pairing_requests.is_empty()
                 && snapshot
                     .devices

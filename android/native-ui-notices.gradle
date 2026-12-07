@@ -1,0 +1,66 @@
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
+
+// The imported library keeps its own license and component provenance.
+@DisableCachingByDefault(because = "Copies the small pinned upstream notice set")
+abstract class StageKotlinUiNotices extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getNoticeSources()
+
+    @Internal
+    abstract DirectoryProperty getLibraryDirectory()
+
+    @OutputDirectory
+    abstract DirectoryProperty getAssetsDirectory()
+
+    @Inject
+    abstract FileSystemOperations getFileOperations()
+
+    @TaskAction
+    void stage() {
+        def root = libraryDirectory.get().asFile
+        def notices = noticeSources.files
+        if (!new File(root, "LICENSE.txt").isFile() ||
+                !new File(root, "UPSTREAM.json").isFile() ||
+                notices.any { !it.isFile() || it.length() == 0 }) {
+            throw new GradleException("Restore the pinned Kotlin-UI license and provenance files before building")
+        }
+        fileOperations.sync {
+            into(assetsDirectory)
+            from(root) {
+                include "LICENSE.txt", "ORIGIN.json", "UPSTREAM.json", "SOURCE-*"
+                include "src/main/resource-provenance/**"
+                into("third_party/kotlin-ui")
+            }
+        }
+    }
+}
+
+def libraryRoot = layout.projectDirectory
+def notices = fileTree(libraryRoot) {
+    include "LICENSE.txt", "ORIGIN.json", "UPSTREAM.json", "SOURCE-*"
+    include "src/main/resource-provenance/**"
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def stage = tasks.register("stage${variant.name.capitalize()}KotlinUiNotices", StageKotlinUiNotices) {
+        noticeSources.from(notices)
+        libraryDirectory.set(libraryRoot)
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(stage) { it.assetsDirectory }
+}
+
+// Same production :native-ui project in Main and standalone Sync.
+apply from: layout.projectDirectory.file("../native-ui-tree-observation.gradle").asFile

@@ -29,7 +29,7 @@ export CENTERAL_QA_HOST_NETNS=$(readlink /proc/self/ns/net)
 
 git rev-parse HEAD > "$CENTERAL_QA_DIR/source-head.txt"
 git diff --binary > "$CENTERAL_QA_DIR/source.patch"
-sha256sum Cargo.lock scripts/qualify-network.* src/net/qualification_worker.rs > "$CENTERAL_QA_DIR/source.sha256"
+sha256sum Cargo.lock scripts/qualify-network.* scripts/qualify_network_process.py src/net/qualification_worker.rs > "$CENTERAL_QA_DIR/source.sha256"
 set +e
 cargo test -p centeral --no-default-features --lib --release --locked --no-run --message-format=json > "$CENTERAL_QA_DIR/build.jsonl" 2> "$CENTERAL_QA_DIR/build.log"
 rc=$?

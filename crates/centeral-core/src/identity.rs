@@ -90,6 +90,27 @@ fn sync_created_directory_entries(missing: &[PathBuf]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Commit an already-synced staging file without replacing any directory entry.
+fn publish_new_account(staging: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        // Android app policy permits renaming private files but denies hard links.
+        // NOREPLACE retains the atomic no-clobber guarantee, including symlinks.
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            staging,
+            rustix::fs::CWD,
+            destination,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        std::fs::hard_link(staging, destination)
+    }
+}
+
 impl AccountStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -97,6 +118,13 @@ impl AccountStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Publish an already-synced private staging file without replacing a name.
+    /// The caller owns staging permissions, data validation, and directory syncing.
+    /// This reuses account publication's Android/Linux NOREPLACE behavior.
+    pub fn publish_synced_file(staging: &Path, destination: &Path) -> std::io::Result<()> {
+        publish_new_account(staging, destination)
     }
 
     pub fn exists(&self) -> bool {
@@ -132,7 +160,10 @@ impl AccountStore {
         if bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
             return Err(Error::InvalidAccount("account file is too large".into()));
         }
-        let account: AccountFile = serde_json::from_slice(&bytes)?;
+        // Private record values must not enter Display or Debug diagnostics.
+        let account: AccountFile = serde_json::from_slice(&bytes).map_err(|_| {
+            Error::InvalidAccount("account file is malformed; original file retained".into())
+        })?;
         let decoded =
             hex::decode(account.seed).map_err(|e| Error::InvalidAccount(e.to_string()))?;
         let seed: [u8; 32] = decoded
@@ -204,14 +235,14 @@ impl AccountStore {
             file.write_all(&data)?;
             file.sync_all()?;
             drop(file);
-            std::fs::hard_link(&temporary, &self.path).map_err(|error| {
+            publish_new_account(&temporary, &self.path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     Error::AccountExists(self.path.clone())
                 } else {
                     Error::Io(error)
                 }
             })?;
-            // hard_link committed the identity. Staging cleanup and directory
+            // Publication committed the identity. Staging cleanup and directory
             // fsync are post-commit durability work, not transaction failure.
             let _ = std::fs::remove_file(&temporary);
             #[cfg(unix)]
@@ -236,6 +267,97 @@ mod tests {
         let identity = store.create().unwrap();
         assert_eq!(store.load().unwrap().public_key(), identity.public_key());
         assert!(matches!(store.create(), Err(Error::AccountExists(_))));
+    }
+
+    #[test]
+    fn account_publication_preserves_an_existing_destination_and_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("account.json");
+        let staging = temp.path().join("staging.json");
+        std::fs::write(&destination, b"existing account").unwrap();
+        std::fs::write(&staging, b"new account").unwrap();
+
+        let error = publish_new_account(&staging, &destination).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing account");
+        assert_eq!(std::fs::read(&staging).unwrap(), b"new account");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_import_does_not_replace_a_dangling_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("account.json");
+        let link_target = Path::new("missing-account.json");
+        std::os::unix::fs::symlink(link_target, &destination).unwrap();
+        let store = AccountStore::new(destination.clone());
+
+        assert!(!destination.exists());
+        assert!(matches!(
+            store.import_seed([9; 32]),
+            Err(Error::AccountExists(_))
+        ));
+        assert_eq!(std::fs::read_link(&destination).unwrap(), link_target);
+        assert!(!temp.path().join(link_target).exists());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_account_publication_has_one_complete_winner() {
+        const WRITERS: usize = 8;
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("account.json");
+        let staged: Vec<_> = (0..WRITERS)
+            .map(|index| {
+                let identity = Identity::from_seed([index as u8; 32]);
+                let path = temp.path().join(format!("staging-{index}.json"));
+                let bytes = serde_json::to_vec(&AccountFile {
+                    seed: hex::encode(identity.seed()),
+                })
+                .unwrap();
+                let mut file = std::fs::File::create(&path).unwrap();
+                file.write_all(&bytes).unwrap();
+                file.sync_all().unwrap();
+                (path, bytes, identity.public_key())
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(WRITERS);
+        let results = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let destination = &destination;
+            let workers: Vec<_> = staged
+                .iter()
+                .map(|(path, _, _)| {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        publish_new_account(path, destination)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let winners: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, result)| result.is_ok().then_some(index))
+            .collect();
+        assert_eq!(winners.len(), 1);
+        for result in results.iter().filter(|result| result.is_err()) {
+            assert_eq!(
+                result.as_ref().unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+        }
+        let (_, bytes, public_key) = &staged[winners[0]];
+        assert_eq!(std::fs::read(&destination).unwrap(), *bytes);
+        assert_eq!(
+            AccountStore::new(destination).load().unwrap().public_key(),
+            *public_key
+        );
     }
 
     #[test]
@@ -281,6 +403,32 @@ mod tests {
             AccountStore::new(path).load(),
             Err(Error::InvalidAccount(message)) if message == "account file is too large"
         ));
+    }
+
+    #[test]
+    fn malformed_account_json_redacts_values_and_preserves_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("account.json");
+        let store = AccountStore::new(path.clone());
+        assert!(matches!(store.load(), Err(Error::AccountMissing(_))));
+        let marker = "benign-account-parser-marker";
+        let bytes = serde_json::to_vec(marker).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let Err(error) = store.load() else {
+            panic!("wrong-shaped account must fail");
+        };
+
+        assert!(matches!(&error, Error::InvalidAccount(message)
+            if message == "account file is malformed; original file retained"));
+        assert_eq!(
+            error.to_string(),
+            "invalid account: account file is malformed; original file retained"
+        );
+        assert!(!format!("{error:?}").contains(marker));
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

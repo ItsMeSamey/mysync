@@ -346,6 +346,21 @@ impl Node {
 
     #[tracing::instrument(skip(self))]
     async fn get_key_value(&self, index: usize) -> Result<KeyValueData, HyperbeeError> {
+        self.project_key_value(index, |seq, key, value| KeyValueData {
+            seq,
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        })
+        .await
+    }
+
+    // Searches need only the key. Load the same complete block and preserve its
+    // validation before projecting, without copying values discarded by search.
+    async fn project_key_value<T>(
+        &self,
+        index: usize,
+        project: impl FnOnce(u64, &[u8], Option<&[u8]>) -> T,
+    ) -> Result<T, HyperbeeError> {
         let KeyValue { seq, .. } = *self.keys.get(index).ok_or_else(|| {
             HyperbeeError::CorruptTree(format!(
                 "key index {index} is out of bounds for {} keys",
@@ -355,9 +370,7 @@ impl Node {
         let blocks = self.children.blocks()?;
         let block = blocks.read().await.get(&seq, blocks.clone()).await?;
         let block = block.read().await;
-        let key = block.key.clone();
-        let value = block.value.clone();
-        Ok(KeyValueData { seq, key, value })
+        Ok(project(seq, &block.key, block.value.as_deref()))
     }
 
     /// Get the child at the provided index
@@ -441,11 +454,11 @@ where
 
         while low <= high {
             let mid = low + ((high - low) >> 1);
-            let KeyValueData {
-                seq,
-                key: other_key,
-                ..
-            } = node.read().await.get_key_value(mid).await?;
+            let (seq, other_key) = node
+                .read()
+                .await
+                .project_key_value(mid, |seq, key, _| (seq, key.to_vec()))
+                .await?;
 
             // if matching key, we are done!
             if key == &other_key[..] {
@@ -511,5 +524,386 @@ where
             current_node.read().await.get_child(child_index).await?
         };
         current_node = next_node;
+    }
+}
+
+#[cfg(test)]
+mod key_search_tests {
+    use super::*;
+
+    // Measures local point reads, including complete result comparisons. No
+    // output history is retained: each result is checked and dropped in turn.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "opt-in local point-lookup workload"]
+    async fn key_search_workload() {
+        fn cpu_ticks() -> u64 {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let fields: Vec<_> = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .collect();
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        }
+        fn kib(status: &str, label: &str) -> u64 {
+            status
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(label)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+                .unwrap()
+        }
+
+        let case = std::env::var("R90_CASE").expect("empty|small|large-hot|large-full");
+        let (entries, value_bytes, hot) = match case.as_str() {
+            "empty" => (256usize, 0usize, false),
+            "small" => (256, 1024, false),
+            "large-hot" => (64, 65536, true),
+            "large-full" => (64, 65536, false),
+            _ => panic!("invalid R90_CASE"),
+        };
+        let arm = std::env::var("R90_SEARCH").expect("legacy|candidate");
+        let legacy = match arm.as_str() {
+            "legacy" => true,
+            "candidate" => false,
+            _ => panic!("invalid R90_SEARCH"),
+        };
+        let lookups = std::env::var("R90_LOOKUPS")
+            .expect("fixed query count")
+            .parse::<usize>()
+            .unwrap();
+        let tree = Tree::from_ram().await.unwrap();
+        let mut records = Vec::with_capacity(entries);
+        for index in 0..entries {
+            let key = (2 * index as u64).to_be_bytes();
+            let value = vec![(index % 251) as u8; value_bytes];
+            let (_, seq) = tree.put(&key, Some(&value)).await.unwrap();
+            records.push((seq, Some(value)));
+        }
+        let version = tree.version().await.unwrap();
+        let selected: Vec<_> = if hot {
+            vec![1, 17, 33, 49]
+        } else {
+            (0..entries).collect()
+        };
+        let mut queries = Vec::with_capacity(selected.len() * 2);
+        for index in selected {
+            queries.push(((2 * index as u64).to_be_bytes(), Some(index)));
+            queries.push(((2 * index as u64 + 1).to_be_bytes(), None));
+        }
+        assert!(lookups >= queries.len() && lookups % queries.len() == 0);
+
+        // Both arms use the same production warm pass and exact query order.
+        for (key, record) in &queries {
+            assert_eq!(
+                tree.get(key).await.unwrap().as_ref(),
+                record.map(|i| &records[i])
+            );
+        }
+        let setup_hwm = kib(
+            &std::fs::read_to_string("/proc/self/status").unwrap(),
+            "VmHWM:",
+        );
+        let before_cpu = cpu_ticks();
+        let started = std::time::Instant::now();
+        let mut all_valid = true;
+        let mut returned_bytes = 0usize;
+        let mut hits = 0usize;
+        for index in 0..lookups {
+            let (key, record) = &queries[index % queries.len()];
+            let result = if legacy {
+                legacy_get(&tree, key).await.unwrap()
+            } else {
+                tree.get(key).await.unwrap()
+            };
+            // Check every actual timed result, including sequence, presence and
+            // all value bytes. &= keeps checking after any mismatch.
+            all_valid &= result.as_ref() == record.map(|i| &records[i]);
+            if let Some((_, value)) = &result {
+                hits += 1;
+                returned_bytes += value.as_ref().map_or(0, Vec::len);
+            }
+            std::hint::black_box(result);
+        }
+        let elapsed = started.elapsed();
+        let cpu = cpu_ticks() - before_cpu;
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let hwm = kib(&status, "VmHWM:");
+        let rss = kib(&status, "VmRSS:");
+
+        assert!(
+            all_valid,
+            "a timed point lookup returned an incorrect result"
+        );
+        assert_eq!(hits, lookups / 2);
+        assert_eq!(returned_bytes, hits * value_bytes);
+        // Recheck every stored value, including those outside the hot query set.
+        for (index, expected) in records.iter().enumerate() {
+            let key = (2 * index as u64).to_be_bytes();
+            assert_eq!(tree.get(&key).await.unwrap().as_ref(), Some(expected));
+            assert_eq!(
+                legacy_get(&tree, &key).await.unwrap().as_ref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(tree.version().await.unwrap(), version);
+        println!(
+            "search={arm} case={case} entries={entries} value_bytes={value_bytes} lookups={lookups} hits={hits} returned_bytes={returned_bytes} lookup_us={} cpu_ticks={cpu} setup_hwm_kib={setup_hwm} hwm_kib={hwm} rss_kib={rss} version={version} complete_timed_results_valid=true",
+            elapsed.as_micros(),
+        );
+    }
+
+    #[tokio::test]
+    async fn key_projection_preserves_search_at_every_tree_level() -> Result<(), HyperbeeError> {
+        let tree = Tree::from_ram().await?;
+        let mut expected = Vec::new();
+        for index in 0..48 {
+            let key = format!("entry-{:04}", index * 2).into_bytes();
+            let value = match index % 3 {
+                0 => None,
+                1 => Some(Vec::new()),
+                _ => Some(vec![index as u8; 64 * 1024]),
+            };
+            let (_, seq) = tree.put(&key, value.as_deref()).await?;
+            expected.push((key, seq, value));
+        }
+        let version = tree.version().await?;
+        let mut queries: Vec<Vec<u8>> = (0..97)
+            .map(|index| format!("entry-{index:04}").into_bytes())
+            .collect();
+        queries.extend([vec![], vec![0], vec![255]]);
+        let root = tree.get_root(false).await?.unwrap();
+        let mut pending = vec![root];
+        let mut visited = 0;
+        while let Some(node) = pending.pop() {
+            visited += 1;
+            for query in &queries {
+                assert_eq!(
+                    get_index_of_key(node.clone(), query.as_slice()).await?,
+                    legacy_index_of_key(node.clone(), query.as_slice()).await?,
+                );
+            }
+            let node = node.read().await;
+            let missing = node.keys.len();
+            let full_error = node.get_key_value(missing).await.unwrap_err().to_string();
+            let projected_error = node
+                .project_key_value(missing, |_, _, _| ())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(projected_error, full_error);
+            for index in 0..node.n_children().await {
+                pending.push(node.get_child(index).await?);
+            }
+        }
+        assert!(visited > 1, "fixture must search internal and leaf nodes");
+        for (key, seq, value) in expected {
+            assert_eq!(tree.get(&key).await?, Some((seq, value)));
+        }
+        assert_eq!(tree.get(b"entry-0001").await?, None);
+        assert_eq!(tree.version().await?, version);
+        let empty = Arc::new(RwLock::new(Node::new(vec![], vec![], tree.blocks.clone())));
+        assert_eq!(
+            get_index_of_key(empty, b"anything".as_slice()).await?,
+            (None, 0)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_search_retains_full_values_for_reads_snapshots_and_cas(
+    ) -> Result<(), HyperbeeError> {
+        let tree = Tree::from_ram().await?;
+        let original = vec![17; 64 * 1024];
+        for index in 0..48 {
+            tree.put(format!("entry-{index:04}").as_bytes(), Some(&original))
+                .await?;
+        }
+        let version = tree.version().await?;
+        let mut snapshot = tree.clone();
+        snapshot.checkout = Some(version);
+        for index in [0, 23, 47] {
+            let key = format!("entry-{index:04}").into_bytes();
+            let (seq, value) = tree.get(&key).await?.unwrap();
+            assert_eq!(value.as_deref(), Some(original.as_slice()));
+            let replacement = vec![index as u8; 32 * 1024];
+            let before = tree.version().await?;
+            let rejected = tree
+                .put_compare_and_swap(&key, Some(&replacement), |old, new| {
+                    let old = old.unwrap();
+                    assert_eq!((old.seq, old.key.as_slice()), (seq, key.as_slice()));
+                    assert_eq!(old.value.as_deref(), Some(original.as_slice()));
+                    assert_eq!(new.value.as_deref(), Some(replacement.as_slice()));
+                    false
+                })
+                .await?;
+            assert_eq!(rejected, (Some(seq), None));
+            assert_eq!(tree.version().await?, before);
+            let accepted = tree
+                .put_compare_and_swap(&key, Some(&replacement), |old, new| {
+                    assert_eq!(old.unwrap().value.as_deref(), Some(original.as_slice()));
+                    assert_eq!(new.value.as_deref(), Some(replacement.as_slice()));
+                    true
+                })
+                .await?;
+            let new_seq = accepted.1.unwrap();
+            assert_eq!(accepted.0, Some(seq));
+            assert_eq!(
+                tree.get(&key).await?,
+                Some((new_seq, Some(replacement.clone())))
+            );
+            assert_eq!(
+                snapshot.get(&key).await?,
+                Some((seq, Some(original.clone())))
+            );
+            let before = tree.version().await?;
+            let rejected = tree
+                .del_compare_and_swap(&key, |old| {
+                    assert_eq!(old.value.as_deref(), Some(replacement.as_slice()));
+                    false
+                })
+                .await?;
+            assert_eq!(rejected, Some((false, new_seq)));
+            assert_eq!(tree.version().await?, before);
+            assert_eq!(
+                tree.del_compare_and_swap(&key, |old| {
+                    assert_eq!(old.value.as_deref(), Some(replacement.as_slice()));
+                    true
+                })
+                .await?,
+                Some((true, new_seq))
+            );
+            assert_eq!(tree.get(&key).await?, None);
+            assert_eq!(
+                snapshot.get(&key).await?,
+                Some((seq, Some(original.clone())))
+            );
+        }
+        Ok(())
+    }
+
+    // Frozen pre-projection search: value copies remain intentionally intact.
+
+    #[tracing::instrument(name = "get_index_of_key", skip(node))]
+    async fn legacy_index_of_key<T>(
+        node: SharedNode,
+        key: &T,
+    ) -> Result<(Option<u64>, usize), HyperbeeError>
+    where
+        T: PartialOrd<[u8]> + Debug + ?Sized,
+    {
+        let child_index: usize = 'found: {
+            // Binary search current node for matching key, or index of next child
+            let n_keys = node.read().await.keys.len();
+            if n_keys == 0 {
+                break 'found n_keys;
+            }
+            let mut low = 0;
+            let mut high = n_keys - 1;
+
+            while low <= high {
+                let mid = low + ((high - low) >> 1);
+                let KeyValueData {
+                    seq,
+                    key: other_key,
+                    ..
+                } = legacy_key_value(&*node.read().await, mid).await?;
+
+                // if matching key, we are done!
+                if key == &other_key[..] {
+                    trace!(
+                        "key {:?} == other_key {:?} at index {}",
+                        key,
+                        other_key,
+                        mid
+                    );
+                    return Ok((Some(seq), mid));
+                }
+
+                if key < &other_key[..] {
+                    if mid == 0 {
+                        break;
+                    }
+                    // look lower
+                    high = mid - 1;
+                } else {
+                    // look higher
+                    low = mid + 1;
+                }
+            }
+            break 'found low;
+        };
+        Ok((None, child_index))
+    }
+
+    #[tracing::instrument(name = "get_key_value", skip(node))]
+    async fn legacy_key_value(node: &Node, index: usize) -> Result<KeyValueData, HyperbeeError> {
+        let KeyValue { seq, .. } = *node.keys.get(index).ok_or_else(|| {
+            HyperbeeError::CorruptTree(format!(
+                "key index {index} is out of bounds for {} keys",
+                node.keys.len()
+            ))
+        })?;
+        let blocks = node.children.blocks()?;
+        let block = blocks.read().await.get(&seq, blocks.clone()).await?;
+        let block = block.read().await;
+        let key = block.key.clone();
+        let value = block.value.clone();
+        Ok(KeyValueData { seq, key, value })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tracing::instrument(name = "nearest_node", skip(node))]
+    async fn legacy_nearest_node<T>(
+        node: SharedNode,
+        key: &T,
+    ) -> Result<(Option<u64>, NodePath), HyperbeeError>
+    where
+        T: PartialOrd<[u8]> + Debug + ?Sized,
+    {
+        let mut current_node = node;
+        let mut out_path: NodePath = vec![];
+        loop {
+            let next_node = {
+                let (matched, child_index) = legacy_index_of_key(current_node.clone(), key).await?;
+                out_path.push((current_node.clone(), child_index));
+
+                // found match or reached leaf
+                if matched.is_some() || current_node.read().await.is_leaf().await {
+                    return Ok((matched, out_path));
+                }
+
+                // continue to next node
+                current_node.read().await.get_child(child_index).await?
+            };
+            current_node = next_node;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    async fn legacy_get(
+        tree: &Tree,
+        key: &[u8],
+    ) -> Result<Option<(u64, Option<Vec<u8>>)>, HyperbeeError> {
+        let node = match tree.get_root(false).await? {
+            None => return Ok(None),
+            Some(node) => node,
+        };
+        let (matched, path) = legacy_nearest_node(node, key).await?;
+        if matched.is_some() {
+            let (node, key_index) = path.last().ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "matched key was returned without a traversal node".to_string(),
+                )
+            })?;
+            let kv = legacy_key_value(&*node.read().await, *key_index).await?;
+            return Ok(Some((kv.seq, kv.value)));
+        }
+        Ok(None)
     }
 }

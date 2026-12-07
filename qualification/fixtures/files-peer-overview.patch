@@ -1,0 +1,487 @@
+diff --git a/src/app.rs b/src/app.rs
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -14657,6 +14657,8 @@
+     }
+ 
+     mod dashboard_status_tests {
++        #[cfg(target_os = "linux")]
++        include!("app/managed_files_peer_overview_fixture.rs");
+         #[cfg(all(target_os = "linux", feature = "linux-vpn"))]
+         include!("app/device_mesh_widget_tests.rs");
+         #[cfg(all(target_os = "linux", feature = "linux-vpn"))]
+diff --git a/src/app/managed_files_peer_overview_fixture.rs b/src/app/managed_files_peer_overview_fixture.rs
+new file mode 100644
+--- /dev/null
++++ b/src/app/managed_files_peer_overview_fixture.rs
+@@ -0,0 +1,470 @@
++// Included only by the existing Iced dashboard unit-test harness in each private A/B arm.
++#[test]
++#[ignore = "matched owned render fixture; set CENTERAL_PEER_OVERVIEW_ARM and capture directory"]
++fn files_wide_peer_overview_ab_and_resize_keyboard() {
++    use centeral::service::{PeerManagedRunReport, PeerManagedRunStatus, PeerManagedRunTarget};
++    use features::{managed, managed_files_view};
++    use std::time::{Duration, Instant};
++
++    fn finish_peer(model: &mut managed::State, ticket: managed::Ticket, peer: managed::PeerResult) {
++        assert!(
++            model
++                .finish(managed::Completion {
++                    ticket,
++                    peer: Some(peer),
++                    operation: Ok("Owned presentation fixture".into()),
++                    snapshot: Err("Presentation fixture retains local data".into()),
++                })
++                .is_none()
++        );
++    }
++
++    fn install_inventory(
++        model: &mut managed::State,
++        item: &managed::Attachment,
++        candidates: &[managed::PeerCandidate],
++    ) {
++        let inventory = model.peer_inventory(item).unwrap();
++        let ticket = model.admit(managed::Action::Peer(inventory)).unwrap();
++        finish_peer(
++            model,
++            ticket,
++            managed::PeerResult::Inventory(candidates.to_vec()),
++        );
++    }
++
++    fn model_at(now: Instant, details: bool) -> (managed::State, [managed::PeerCandidate; 3]) {
++        let mut model = managed_files_view::local_report_render_fixture("completed");
++        let item = model.attachments()[0].clone();
++        let candidates = [
++            ('a', "Travel laptop", 9, false),
++            ('b', "Studio workstation", 12, false),
++            ('c', "Unverified studio backup device with a deliberately long descriptive name for wrapping", 7, true),
++        ]
++        .map(|(digit, label, generation, distinguish)| managed::PeerCandidate {
++            target: PeerManagedRunTarget {
++                account_public_key: item.account_id.clone(),
++                device_id: digit.to_string().repeat(64),
++                generation,
++            },
++            label: label.into(),
++            needs_identity: distinguish,
++        });
++        assert!(model.peer_control(&managed::PeerAction::Toggle(Box::new(item.clone()))));
++        install_inventory(&mut model, &item, &candidates);
++        for (index, received_seconds) in [(1, 330), (0, 150)] {
++            let target = candidates[index].target.clone();
++            let peer = model.peer_view(&item).unwrap();
++            assert!(model.peer_control(&managed::PeerAction::Select {
++                binding: Box::new(peer.binding.clone()),
++                generation: peer.generation,
++                target: target.clone(),
++            }));
++            let query = model.peer_check(&item).unwrap();
++            let ticket = model.admit(managed::Action::Peer(query)).unwrap();
++            let bundle = model.peer_view(&item).unwrap().binding.bundle.clone();
++            let received = now - Duration::from_secs(received_seconds);
++            let query_elapsed = Duration::from_millis(85);
++            let status = if index == 1 {
++                PeerManagedRunStatus::ReportedCompleted {
++                    age_at_peer_snapshot: Duration::from_secs(7200),
++                    query_elapsed,
++                    uploaded: 12,
++                    downloaded: 8,
++                    deleted_local: 2,
++                    deleted_remote: 1,
++                    conflicts: 2,
++                    preserved_local: 1,
++                }
++            } else {
++                PeerManagedRunStatus::ReportedRunning {
++                    age_at_peer_snapshot: Duration::from_secs(2),
++                    query_elapsed,
++                }
++            };
++            finish_peer(
++                &mut model,
++                ticket,
++                managed::PeerResult::CompletedReport {
++                    report: Box::new(PeerManagedRunReport {
++                        account_public_key: target.account_public_key,
++                        device_id: target.device_id,
++                        generation: target.generation,
++                        bundle,
++                        status,
++                        query_started: received - query_elapsed,
++                        received,
++                        completed_view: None,
++                        action_counts: None,
++                        unavailable_reason: None,
++                    }),
++                    local: None,
++                },
++            );
++        }
++        let peer = model.peer_view(&item).unwrap();
++        assert_eq!(peer.selected.as_ref(), Some(&candidates[0].target));
++        assert_eq!(peer.overview.len(), 2);
++        if details {
++            assert!(model.peer_control(&managed::PeerAction::Details {
++                binding: Box::new(peer.binding.clone()),
++                generation: peer.generation,
++            }));
++        }
++        assert!(model.peer_pending().is_none() && model.pending().is_none());
++        (model, candidates)
++    }
++
++    fn shell(model: managed::State) -> State {
++        let context = model.context().unwrap().clone();
++        let item = &model.attachments()[0];
++        let resources = model
++            .requests()
++            .iter()
++            .find(|request| request.attachment_id.as_deref() == Some(item.id.as_str()))
++            .unwrap()
++            .intent
++            .expected_bundle
++            .clone();
++        let mut state = unified_home_state(ThemeMode::Light);
++        state.public_key = context.account_id.clone();
++        // App-level resize reconciles access from the actual public snapshot.
++        state.snapshot.local_public_key = context.account_id.clone();
++        state.snapshot.resources = resources;
++        state.snapshot.groups.clear();
++        state.tab = Tab::Files;
++        sync_navigation_highlights(&mut state);
++        state.files_pane = FilesPane::AppFolders;
++        state.feature_generation = context.generation;
++        state.feature_context = Some(context.clone());
++        state.managed_folders.runtime = managed::Runtime::fixture_state(model);
++        managed_app::reconcile_access(&mut state);
++        state
++    }
++
++    fn label(probe: &Probe, expected: &str) -> Rectangle {
++        let mut matches = probe.texts.iter().filter(|(text, _)| text == expected);
++        let (_, bounds) = matches
++            .next()
++            .unwrap_or_else(|| panic!("missing: {expected}"));
++        assert!(matches.next().is_none(), "duplicate: {expected}");
++        *bounds
++    }
++
++    fn assert_radio(harness: &mut Harness, state: &State, id: &str, label: &str, selected: bool) {
++        use iced_winit::accessibility::{ControlRole, SemanticRoleControl};
++        struct RadioProbe<'a> {
++            wanted: Id,
++            label: &'a str,
++            selected: bool,
++            matches: usize,
++        }
++        impl Operation for RadioProbe<'_> {
++            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
++                visit(self);
++            }
++            fn custom(&mut self, id: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
++                if id == Some(&self.wanted)
++                    && let Some(control) = value.downcast_ref::<SemanticRoleControl>()
++                {
++                    assert!(
++                        control.role == ControlRole::RadioButton,
++                        "expected radio role"
++                    );
++                    assert_eq!(control.control.label, self.label);
++                    assert_eq!(control.toggled, Some(self.selected));
++                    assert!(control.control.enabled);
++                    self.matches += 1;
++                }
++            }
++        }
++        harness.with_ui(state, |ui, renderer| {
++            let mut probe = RadioProbe {
++                wanted: Id::from(id.to_owned()),
++                label,
++                selected,
++                matches: 0,
++            };
++            ui.operate(renderer, &mut probe);
++            assert_eq!(probe.matches, 1, "one exact radio control: {id}");
++        });
++    }
++
++    fn view_scroll(probe: &Probe) -> (Rectangle, Vector) {
++        let (_, viewport, _, offset) = probe
++            .scrolls
++            .iter()
++            .find(|entry| entry.0 == Id::new("managed-folders-content"))
++            .unwrap();
++        (*viewport, *offset)
++    }
++
++    fn scroll_to(harness: &mut Harness, state: &State, rect: Rectangle) -> Probe {
++        let (viewport, _) = view_scroll(&harness.inspect(state));
++        harness.apply(
++            state,
++            iced::advanced::widget::operate(
++                iced::advanced::widget::operation::scrollable::scroll_to(
++                    Id::new("managed-folders-content"),
++                    scrollable::AbsoluteOffset {
++                        x: Some(0.0),
++                        y: Some((rect.y - viewport.y - 8.0).max(0.0)),
++                    },
++                ),
++            ),
++        );
++        harness.inspect(state)
++    }
++
++    fn visible(probe: &Probe, rect: Rectangle, what: &str) {
++        let (viewport, offset) = view_scroll(probe);
++        unified_visible(
++            Rectangle {
++                x: rect.x - offset.x,
++                y: rect.y - offset.y,
++                ..rect
++            },
++            viewport,
++            what,
++        );
++    }
++
++    let arm = std::env::var("CENTERAL_PEER_OVERVIEW_ARM").expect("explicit A/B arm");
++    let candidate = match arm.as_str() {
++        "baseline" => false,
++        "candidate" => true,
++        _ => panic!("unknown A/B arm"),
++    };
++    assert!(std::env::var_os("CENTERAL_MINIMUM_LAYOUT_CAPTURE_DIR").is_some());
++    let clock = Instant::now();
++    let (model, peers) = model_at(clock, false);
++    let item = model.attachments()[0].clone();
++    let context = model.context().unwrap().clone();
++    let control = |key: &str| {
++        format!(
++            "managed-folders:{}:{}:{key}:{}:{}",
++            context.account_id, context.generation, item.id, item.revision
++        )
++    };
++    let select = |peer: &managed::PeerCandidate| {
++        control(&format!(
++            "peer-select:{}:{}",
++            peer.target.device_id, peer.target.generation
++        ))
++    };
++    let running_id = select(&peers[0]);
++    let completed_id = select(&peers[1]);
++    let unchecked_id = select(&peers[2]);
++    let mut state = shell(model);
++    let mut harness = Harness::with_bundled_font(Size::new(1280.0, 720.0));
++    harness.dispatch(&mut state, Message::Resized(1280.0));
++    let initial = harness.inspect(&state);
++    let anchor = label(&initial, "Choose a device");
++    let wide = scroll_to(&mut harness, &state, anchor);
++    visible(&wide, anchor, "matched wide scroll anchor");
++    let running = unified_control(&wide, &running_id);
++    let completed = unified_control(&wide, &completed_id);
++    visible(&wide, running, "selected running device");
++    visible(&wide, completed, "unselected checked device");
++    // The visual radio owns the selection dot. Its semantic name retains Selected:.
++    unified_label_in_control(&wide, "Travel laptop", running);
++    assert_radio(
++        &mut harness,
++        &state,
++        &running_id,
++        "Selected: Travel laptop",
++        true,
++    );
++    assert_radio(
++        &mut harness,
++        &state,
++        &completed_id,
++        "Studio workstation",
++        false,
++    );
++    unified_label_in_control(&wide, "Studio workstation", completed);
++    if candidate {
++        assert!(completed.x > running.x + 8.0 && (completed.y - running.y).abs() <= 0.5);
++        for text in [
++            "2 conflicts · 1 copy preserved",
++            "Last run completed · Last successful check 5 min ago",
++        ] {
++            let bounds = label(&wide, text);
++            visible(&wide, bounds, text);
++            assert!(bounds.x >= completed.x - 0.5 && bounds.y > completed.y);
++        }
++        visible(
++            &wide,
++            label(&wide, "No saved run report"),
++            "unchecked device remains explicit",
++        );
++        assert!(
++            (label(
++                &wide,
++                "Running when checked · Last successful check 2 min ago"
++            )
++            .x - running.x)
++                .abs()
++                <= 0.5
++        );
++        let check = unified_control(&wide, &control("peer-check"));
++        unified_label_in_control(&wide, "Check device", check);
++        visible(
++            &wide,
++            check,
++            "Check device must fit at the same wide anchor",
++        );
++    } else {
++        assert!((completed.x - running.x).abs() <= 0.5 && completed.y > running.y);
++        let prior = "Last run completed · Last successful check 5 min ago";
++        visible(&wide, label(&wide, prior), prior);
++        assert!(
++            !wide
++                .texts
++                .iter()
++                .any(|(text, _)| text == "2 conflicts · 1 copy preserved")
++        );
++    }
++    assert!(!wide.texts.iter().any(|(text, _)| text.contains('%')));
++    files_render_capture(
++        &mut harness,
++        &state,
++        1,
++        &format!("peer-overview-{arm}-1280x720.rgba"),
++    );
++
++    // Check the same disclosed full identity at the narrower desktop comparison width.
++    let (detailed, _) = model_at(clock, true);
++    let mut detailed = shell(detailed);
++    let mut width = Harness::with_bundled_font(Size::new(1040.0, 720.0));
++    width.dispatch(&mut detailed, Message::Resized(1040.0));
++    let probe = width.inspect(&detailed);
++    let identity = format!("{} · device {}", peers[2].label, peers[2].target.device_id);
++    let rect = label(&probe, &identity);
++    assert!(rect.height > 18.0);
++    let unchecked = unified_control(&probe, &unchecked_id);
++    unified_label_in_control(&probe, &identity, unchecked);
++    if candidate {
++        // Deliberate identity disclosure stacks the preceding peer choices at 1040.
++        let disclosed_running = unified_control(&probe, &running_id);
++        let disclosed_completed = unified_control(&probe, &completed_id);
++        assert!((disclosed_completed.x - disclosed_running.x).abs() <= 0.5);
++        assert!(disclosed_completed.y > disclosed_running.y && unchecked.y > disclosed_completed.y);
++        assert_radio(&mut width, &detailed, &unchecked_id, &identity, false);
++    }
++    let visible_identity = scroll_to(&mut width, &detailed, rect);
++    visible(
++        &visible_identity,
++        rect,
++        "complete disclosed device identity at 1040",
++    );
++    for key in ["peer-check", "access"] {
++        let bounds = unified_control(&probe, &control(key));
++        let scrolled = scroll_to(&mut width, &detailed, bounds);
++        visible(&scrolled, bounds, key);
++    }
++    let selected_running = "Travel laptop: Reported running";
++    let anchored = scroll_to(&mut width, &detailed, rect);
++    let (viewport, offset) = view_scroll(&anchored);
++    let former_choice = unified_control(&anchored, &running_id);
++    assert!(former_choice.y + former_choice.height <= viewport.y + offset.y);
++    visible(&anchored, label(&anchored, "No saved run report"), "unchecked overview");
++    visible(&anchored, label(&anchored, selected_running), "attributed running report");
++    files_render_capture(
++        &mut width,
++        &detailed,
++        1,
++        &format!("peer-overview-{arm}-1040x720.rgba"),
++    );
++
++    width.focus(&detailed, &unchecked_id);
++    let messages = width.key(&detailed, key::Named::Enter);
++    let [selection @ Message::ManagedUi(managed_files_view::Message::Run(
++        _,
++        managed::Action::Peer(managed::PeerAction::Select { target, .. }),
++    ))] = messages.as_slice()
++    else {
++        panic!("expected the disclosed device choice");
++    };
++    assert_eq!(target, &peers[2].target);
++    width.dispatch(&mut detailed, selection.clone());
++    let switched = width.inspect(&detailed);
++    let selected_unchecked = format!("Selected: {identity}");
++    assert_radio(&mut width, &detailed, &unchecked_id, &selected_unchecked, true);
++    assert_radio(&mut width, &detailed, &running_id, "Travel laptop", false);
++    let selected_control = unified_control(&switched, &unchecked_id);
++    unified_label_in_control(&switched, &identity, selected_control);
++    let rect = label(&switched, &identity);
++    let switched = scroll_to(&mut width, &detailed, rect);
++    let checked = format!("{identity}: Not checked");
++    visible(&switched, label(&switched, &checked), "newly selected device status");
++    assert!(!switched.texts.iter().any(|(text, _)| text == selected_running));
++    visible(&switched, label(&switched, "No saved run report"), "unchecked overview remains");
++    files_render_capture(&mut width, &detailed, 1, "peer-overview-candidate-1040x720-reselected.rgba");
++
++    harness.focus(&state, &running_id);
++    harness.size = Size::new(520.0, 480.0);
++    harness.dispatch(&mut state, Message::Resized(520.0));
++    let compact = harness.inspect(&state);
++    assert_eq!(compact.focused, [Id::from(running_id.clone())]);
++    label(&compact, "Reported running");
++    assert!(!compact.texts.iter().any(|(text, _)| text == selected_running));
++    let running = unified_control(&compact, &running_id);
++    let completed = unified_control(&compact, &completed_id);
++    assert!((completed.x - running.x).abs() <= 0.5 && completed.y > running.y);
++    let prior = "Last run completed · Last successful check 5 min ago";
++    let compact = scroll_to(&mut harness, &state, completed);
++    visible(&compact, completed, "compact checked device");
++    visible(&compact, label(&compact, prior), prior);
++    assert!(harness.key(&state, key::Named::Tab).is_empty());
++    assert_eq!(
++        harness.inspect(&state).focused,
++        [Id::from(completed_id.clone())]
++    );
++    let messages = harness.key(&state, key::Named::Enter);
++    let [
++        Message::ManagedUi(managed_files_view::Message::Run(
++            actual_context,
++            managed::Action::Peer(
++                action @ managed::PeerAction::Select {
++                    binding, target, ..
++                },
++            ),
++        )),
++    ] = messages.as_slice()
++    else {
++        panic!("expected an exact device choice after resize, Tab and Enter");
++    };
++    assert_eq!(actual_context, &context);
++    assert_eq!(&binding.attachment, &item);
++    assert_eq!(target, &peers[1].target);
++    files_render_capture(
++        &mut harness,
++        &state,
++        1,
++        &format!("peer-overview-{arm}-520x480.rgba"),
++    );
++
++    // Exercise admission in a reducer-only model. The UI message is not sent to an executor.
++    let (mut guard, mut replacement) = model_at(clock, false);
++    assert!(guard.peer_action_current(action));
++    replacement[1].target.generation += 1;
++    install_inventory(&mut guard, &item, &replacement);
++    assert!(!guard.peer_action_current(action));
++    assert!(!guard.peer_control(action));
++    let peer = guard.peer_view(&item).unwrap();
++    assert!(
++        peer.overview
++            .iter()
++            .all(|sample| sample.target.device_id != target.device_id)
++    );
++    assert_eq!(peer.selected.as_ref(), Some(&peers[0].target));
++    assert!(guard.hold_application(&item.application_id));
++    assert!(guard.peer_inventory(&item).is_none() && guard.peer_check(&item).is_none());
++    assert!(!guard.peer_control(&managed::PeerAction::Toggle(Box::new(item))));
++    assert!(
++        state.service_runtime.is_none()
++            && state.swarm.is_none()
++            && state.pending_operation.is_none()
++    );
++}

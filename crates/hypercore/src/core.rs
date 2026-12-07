@@ -5666,6 +5666,104 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn fifth_large_append_batches_tree_writes_and_reopens_exact_blocks()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(0).await?;
+        core.storage.start_journal();
+        for tag in 0u8..5 {
+            let payload = vec![tag; 64 * 1024];
+            core.append_batch([payload.as_slice(); 32]).await?;
+            let writes = core.storage.take_journal_contents();
+            let tree_writes: Vec<_> = writes
+                .iter()
+                .filter(|info| info.store == crate::Store::Tree && !info.miss)
+                .collect();
+            if tag == 0 {
+                assert!(!tree_writes.is_empty());
+            } else if tag < 4 {
+                assert!(tree_writes.is_empty(), "intermediate appends use the oplog");
+            } else {
+                // The fifth 2 MiB append checkpoints 255 dirty nodes, spanning
+                // two runs separated by the absent flat-tree node at index 255.
+                assert_eq!(tree_writes.len(), 2, "avoid one durable sync per node");
+                assert_eq!(
+                    tree_writes
+                        .iter()
+                        .map(|info| info.data.as_ref().unwrap().len())
+                        .sum::<usize>(),
+                    255 * 40
+                );
+            }
+        }
+        let key = *core.key();
+        let storage = core.storage.clone_memory().await?;
+        let mut reopened = HypercoreBuilder::new(storage)
+            .key(key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 160);
+        for tag in 0u8..5 {
+            let expected = vec![tag; 64 * 1024];
+            for index in u64::from(tag) * 32..u64::from(tag + 1) * 32 {
+                assert_eq!(
+                    reopened.get(index).await?.as_deref(),
+                    Some(expected.as_slice())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn failed_batched_tree_checkpoint_retries_nodes_before_oplog_rotation()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(0).await?;
+        core.append_batch([b"first".as_slice(); 32]).await?;
+        core.append_batch([b"second".as_slice(); 32]).await?;
+        core.storage.start_journal();
+
+        // Persist bitfield pages, then fail the tree write. The moved tree
+        // checkpoint must remain available for a retry before clearing the oplog.
+        core.storage.fail_flush_after_for_test(1);
+        assert!(core.flush().await.is_err());
+        core.storage.take_journal_contents();
+        core.flush().await?;
+        let writes = core.storage.take_journal_contents();
+        let tree_writes: Vec<_> = writes
+            .iter()
+            .filter(|info| info.store == crate::Store::Tree && !info.miss)
+            .collect();
+        assert_eq!(
+            tree_writes.len(),
+            1,
+            "retry must preserve the full adjacent run"
+        );
+        assert_eq!(tree_writes[0].index, 63 * 40);
+        assert_eq!(tree_writes[0].data.as_ref().unwrap().len(), 64 * 40);
+
+        let key = *core.key();
+        let storage = core.storage.clone_memory().await?;
+        let mut reopened = HypercoreBuilder::new(storage)
+            .key(key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 64);
+        for index in 0..64 {
+            let expected = if index < 32 {
+                b"first".as_slice()
+            } else {
+                b"second".as_slice()
+            };
+            assert_eq!(reopened.get(index).await?.as_deref(), Some(expected));
+        }
+        Ok(())
+    }
+
     #[async_std::test]
     async fn failed_checkpoint_flush_keeps_dirty_bitfield_for_retry() -> Result<(), HypercoreError>
     {

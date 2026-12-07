@@ -1,0 +1,147 @@
+// This consumer seam belongs to Centeral, outside the pinned Kotlin-UI import.
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.security.MessageDigest
+import javax.inject.Inject
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+import org.gradle.api.tasks.*
+import org.gradle.process.ExecOperations
+import org.gradle.work.DisableCachingByDefault
+
+abstract class TreeObservationSource implements ValueSource<String, TreeObservationSource.Parameters> {
+    interface Parameters extends ValueSourceParameters {
+        Property<String> getRootPath()
+        Property<String> getFeaturePath()
+    }
+    @Inject abstract ExecOperations getExecOperations()
+
+    static final String COMMIT = 'c65d710e601e084903bfb043ba2aa409b2ba44b6'
+    static final String TREE = '68b2154c6784c4de9e684dc2ad3f0decfcd4eda4'
+    static final String JAVA = 'platform/android/tree-observation/src/main/java'
+    static final String CLASS = 'org/smallthingz/ui/SafTreeObservation.java'
+    static final Map<String, String> GRANTS = [
+        'LICENSE': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+        'NOTICE': '2cea872b0e0d81e63b9f4039128e2ca5ef47c3fd49a708f318ea4bd3ea4460e0',
+        'LICENSES/GPL-3.0.txt': '12ac5047f2af0522f06798b1589ffc4599bc29c91f954d7874e0320634e777c0'
+    ].asImmutable()
+
+    private static void requireInput(boolean valid, Object input) {
+        if (!valid) throw new GradleException("Wrong pinned native-ui-components input: ${input}")
+    }
+
+    private static void checkFile(Path file, String expected) {
+        requireInput(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && file.toRealPath() == file, file)
+        if (file.fileSystem.supportedFileAttributeViews().contains('posix')) {
+            def mode = Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS)
+            requireInput(!mode.any { it in [PosixFilePermission.OWNER_EXECUTE,
+                                           PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_EXECUTE] }, file)
+        }
+        if (file.fileSystem.supportedFileAttributeViews().contains('unix')) {
+            requireInput(Files.getAttribute(file, 'unix:nlink', LinkOption.NOFOLLOW_LINKS) == 1, file)
+        }
+        // The selected source, build and grant inputs are each under 36 KiB.
+        requireInput(Files.size(file) <= 36 * 1024, file)
+        def bytes = Files.readAllBytes(file)
+        requireInput(HexFormat.of().formatHex(MessageDigest.getInstance('SHA-256').digest(bytes)) == expected, file)
+    }
+
+    private void requireCheckout(Path root, String commit, String tree) {
+        requireInput(root.toRealPath() == root, root)
+        Path git = root.resolve('.git')
+        requireInput(Files.isRegularFile(git, LinkOption.NOFOLLOW_LINKS) ||
+                     Files.isDirectory(git, LinkOption.NOFOLLOW_LINKS), git)
+        // This only inspects a prestaged checkout; it never performs repository acquisition.
+        def output = new ByteArrayOutputStream()
+        execOperations.exec {
+            workingDir(root.toFile())
+            commandLine 'git', '--no-replace-objects', 'rev-parse', '--show-toplevel', 'HEAD^{commit}', 'HEAD^{tree}'
+            def safe = ['PATH','SystemRoot','SYSTEMROOT'].collectEntries { k ->
+                System.getenv(k) == null ? [:] : [(k): System.getenv(k)]
+            }
+            setEnvironment(safe + [GIT_CONFIG_GLOBAL: File.separator == '/' ? '/dev/null' : 'NUL',
+                                   GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
+                                   GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: ''])
+            standardOutput = output
+        }.assertNormalExitValue()
+        def identity = output.toString('UTF-8').readLines()
+        requireInput(identity.size() == 3 && Path.of(identity[0]).toRealPath() == root &&
+                     identity[1] == commit && identity[2] == tree, root)
+    }
+
+    @Override String obtain() {
+        Path root = Path.of(parameters.rootPath.get()).toAbsolutePath().normalize()
+        requireCheckout(root, COMMIT, TREE)
+        String featurePath = parameters.featurePath.get()
+        if (!featurePath.isEmpty()) {
+            // Old feature sources also compile without this dependency. Never silently accept that cohort.
+            Path sync = root.resolveSibling('centeralsync')
+            Path feature = Path.of(featurePath).toAbsolutePath().normalize()
+            requireInput(feature == sync.resolve('android/feature') && feature.toRealPath() == feature, feature)
+            requireCheckout(sync, 'edf76f015b0b30f79b744b9dabd53e9631056875', '53fcd9903700e923dc381d546fba41d4f9d4fcda')
+            checkFile(feature.resolve('build.gradle.kts'), '483bcfd74145d49ea5e5d287f7f2e496d7c072aeae0ad2482cb006a5d9b4fe5d')
+            checkFile(sync.resolve('android/app/src/main/java/com/smallthingz/centeralsync/PendingFolderPicker.kt'), '7dde92dd545e1a232b9abcaa366ffd18f6a8e7a58203a86e3f27e36900d77150')
+        }
+
+        // Exactly one source and its ancestor directories; no generated sources, nested roots or aliases.
+        Path base = root.resolve(JAVA)
+        requireInput(base.toRealPath() == base, base)
+        Path node = base
+        for (String part : CLASS.split('/')) {
+            requireInput(Files.isDirectory(node, LinkOption.NOFOLLOW_LINKS), node)
+            Files.newDirectoryStream(node).withCloseable { items ->
+                def i = items.iterator()
+                requireInput(i.hasNext() && i.next().fileName.toString() == part && !i.hasNext(), node)
+            }
+            node = node.resolve(part)
+        }
+        checkFile(node, '630bd5d249a276adfa69eaaf6e71c6838b2cd54118eb480ca694abf40dbd13a4')
+        GRANTS.each { path, digest -> checkFile(root.resolve(path), digest) }
+        return COMMIT
+    }
+}
+
+@DisableCachingByDefault(because = 'Stages three small verified license and notice files')
+abstract class StageTreeObservationNotices extends DefaultTask {
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getGrants()
+    @Internal abstract DirectoryProperty getSupplier()
+    @OutputDirectory abstract DirectoryProperty getAssetsDirectory()
+    @Inject abstract FileSystemOperations getFileOperations()
+
+    @TaskAction void stage() {
+        def root = supplier.get()
+        def output = assetsDirectory.get()
+        fileOperations.sync { spec ->
+            spec.into(output)
+            TreeObservationSource.GRANTS.keySet().each { path ->
+                def parent = path.lastIndexOf('/')
+                spec.from(root.file(path)) {
+                    into 'third_party/native-ui-components' + (parent < 0 ? '' : '/' + path.substring(0, parent))
+                }
+            }
+        }
+    }
+}
+
+// :native-ui is the same projectDirectory in both Android builds. A settingsDir anchor is NOT equivalent.
+def supplier = layout.projectDirectory.dir('../../../native-ui-components')
+def feature = rootProject.findProject(':folder-sync-feature')
+providers.of(TreeObservationSource) {
+    parameters.rootPath.set(supplier.asFile.toString())
+    parameters.featurePath.set(feature == null ? '' : feature.projectDir.absolutePath)
+}.get()
+android.sourceSets.getByName('main').java.srcDir(supplier.dir(TreeObservationSource.JAVA))
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def staged = tasks.register("stage${variant.name.capitalize()}TreeObservationNotices", StageTreeObservationNotices) {
+        it.supplier.set(supplier)
+        it.grants.from(TreeObservationSource.GRANTS.keySet().collect { n -> supplier.file(n) })
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(staged) { it.assetsDirectory }
+}

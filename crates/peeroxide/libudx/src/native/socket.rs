@@ -89,7 +89,85 @@ impl SocketCounters {
 
 type StreamWatchers = Arc<Mutex<HashMap<u32, (u64, mpsc::Sender<Datagram>)>>>;
 
+/// Revokes already queued actor datagrams on Windows. This fence only narrows
+/// ordinary sends; it does not acquire an interface or a routing permission.
+#[cfg(windows)]
+pub struct UdpActorEpoch(Arc<std::sync::RwLock<bool>>);
+
+#[cfg(windows)]
+impl Default for UdpActorEpoch {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::RwLock::new(true)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UdpActorEpoch {
+    fn drop(&mut self) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
+#[cfg(windows)]
+impl UdpActorEpoch {
+    pub fn witness(&self, original: &UdxSocket) -> UdpActorOriginal {
+        UdpActorOriginal {
+            original: Arc::downgrade(&original.inner),
+            epoch: Arc::downgrade(&self.0),
+        }
+    }
+
+    pub fn sender(&self, original: &UdxSocket) -> UdpActorSender {
+        UdpActorSender {
+            original: original.clone(),
+            epoch: Arc::clone(&self.0),
+        }
+    }
+}
+
+/// Exact creation identity; the witness cannot transmit or prolong the actor.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct UdpActorOriginal {
+    pub(super) original: std::sync::Weak<UdxSocketInner>,
+    pub(super) epoch: std::sync::Weak<std::sync::RwLock<bool>>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct UdpActorSender {
+    original: UdxSocket,
+    epoch: Arc<std::sync::RwLock<bool>>,
+}
+
+#[cfg(windows)]
+impl UdpActorSender {
+    pub fn enqueue(&self, data: &[u8], destination: SocketAddr, ttl: Option<u32>) -> Result<()> {
+        let live = self.epoch.read().unwrap_or_else(|p| p.into_inner());
+        if !*live {
+            return Err(UdxError::StreamClosed);
+        }
+        self.original
+            .enqueue_actor(data, destination, ttl, Some(self.epoch.clone()))
+    }
+}
+
+#[cfg(not(windows))]
+type PlatformUdpSocket = tokio::net::UdpSocket;
+#[cfg(windows)]
+pub(super) type PlatformUdpSocket = super::admission::OwnedOriginal<tokio::net::UdpSocket>;
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for PlatformUdpSocket {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        std::os::windows::io::AsSocket::as_socket(&**self)
+    }
+}
+
 struct OutboundDatagram {
+    #[cfg(windows)]
+    epoch: Option<Arc<std::sync::RwLock<bool>>>,
+    #[cfg(windows)]
+    ticket: super::admission::Ticket,
     data: Vec<u8>,
     addr: SocketAddr,
     ttl: Option<u32>,
@@ -142,13 +220,16 @@ impl Drop for UdxStreamWatch {
     }
 }
 
-struct UdxSocketInner {
+pub(super) struct UdxSocketInner {
+    #[cfg(windows)]
+    pub(super) source: OnceLock<Arc<super::admission::Source>>,
     id: u64,
     options: UdxSocketOptions,
     runtime: Arc<RuntimeHandle>,
     counters: Arc<SocketCounters>,
-    closed: AtomicBool,
-    udp: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
+    closed: Arc<AtomicBool>,
+    binding: AtomicBool,
+    udp: Mutex<Option<Arc<PlatformUdpSocket>>>,
     send_lock: Arc<Mutex<()>>,
     send_tx: OnceLock<mpsc::Sender<OutboundDatagram>>,
     send_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -163,11 +244,14 @@ struct UdxSocketInner {
 impl UdxSocketInner {
     fn new(options: UdxSocketOptions, runtime: Arc<RuntimeHandle>) -> Self {
         Self {
+            #[cfg(windows)]
+            source: OnceLock::new(),
             id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
             options,
             runtime,
             counters: Arc::new(SocketCounters::new()),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            binding: AtomicBool::new(false),
             udp: Mutex::new(None),
             send_lock: Arc::new(Mutex::new(())),
             send_tx: OnceLock::new(),
@@ -181,13 +265,32 @@ impl UdxSocketInner {
         }
     }
 
-    fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
+    fn udp_arc(&self) -> Result<Arc<PlatformUdpSocket>> {
         self.udp
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .cloned()
             .ok_or_else(|| UdxError::Io(std::io::Error::other("socket not bound")))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn with_open_windows_udp<T>(
+        &self,
+        f: impl FnOnce(&Arc<PlatformUdpSocket>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let udp = self.udp.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "original UDX socket is closed",
+            ));
+        }
+        let socket = udp
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("original UDX socket is not bound"))?;
+        // close_impl uses this same mutex to transition the Windows socket to closed.
+        f(socket)
     }
 
     fn ensure_recv_loop(&self) -> Result<()> {
@@ -296,15 +399,35 @@ impl UdxSocketInner {
 
         let sender = SocketSender {
             udp: self.udp_arc()?,
+            #[cfg(windows)]
+            source: self
+                .source
+                .get()
+                .ok_or_else(|| std::io::Error::other("original socket was not declared"))?
+                .clone(),
+            closed: Arc::clone(&self.closed),
             send_lock: Arc::clone(&self.send_lock),
             counters: Arc::clone(&self.counters),
             runtime: Arc::clone(&self.runtime),
+            #[cfg(windows)]
+            reliable: None,
             stream_counters: None,
             socket_id: self.id,
         };
         let (tx, mut rx) = mpsc::channel::<OutboundDatagram>(MAX_UNRELIABLE_SEND_BACKLOG);
         let handle = tokio::spawn(async move {
             while let Some(datagram) = rx.recv().await {
+                #[cfg(windows)]
+                let result = sender
+                    .send_ticket(
+                        &datagram.data,
+                        datagram.addr,
+                        datagram.ttl,
+                        &datagram.ticket,
+                        datagram.epoch.as_deref(),
+                    )
+                    .await;
+                #[cfg(not(windows))]
                 let result = match datagram.ttl {
                     Some(ttl) => {
                         sender
@@ -331,7 +454,17 @@ impl UdxSocketInner {
     }
 
     fn close_impl(&self) {
-        self.closed.store(true, Ordering::Release);
+        {
+            #[cfg(windows)]
+            let _lifecycle = self.udp.lock().unwrap_or_else(|e| e.into_inner());
+            let _sending = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::Release);
+            #[cfg(windows)]
+            if let Some(source) = self.source.get() {
+                let physical = _lifecycle.as_ref().map(|socket| socket.after_drop());
+                source.revoke_physical(physical);
+            }
+        }
         if let Ok(mut guard) = self.send_task.lock()
             && let Some(handle) = guard.take()
         {
@@ -364,7 +497,12 @@ impl UdxSocketInner {
 
 #[derive(Clone)]
 pub(crate) struct SocketSender {
-    udp: Arc<tokio::net::UdpSocket>,
+    #[cfg(windows)]
+    source: Arc<super::admission::Source>,
+    #[cfg(windows)]
+    pub(super) reliable: Option<Arc<super::admission::Reliable>>,
+    closed: Arc<AtomicBool>,
+    udp: Arc<PlatformUdpSocket>,
     send_lock: Arc<Mutex<()>>,
     counters: Arc<SocketCounters>,
     runtime: Arc<RuntimeHandle>,
@@ -382,7 +520,25 @@ impl SocketSender {
     /// IP_MTU/IPV6_MTU. Apple libudx deliberately skips this pre-cap, so the
     /// safe Rust implementation does the same on targets without these opts.
     pub(crate) fn link_mtu(&self, addr: SocketAddr) -> Option<usize> {
-        link_mtu(addr)
+        #[cfg(unix)]
+        {
+            // Optional route pre-cap must never create an unprotected socket
+            // once coverage is being prepared. Existing packet MTU discovery
+            // remains responsible when this optional probe returns None.
+            self.runtime
+                .underlay
+                .with_unprotected_probe(|| link_mtu(addr))
+        }
+        #[cfg(not(unix))]
+        {
+            link_mtu(addr)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn admit_reliable(mut self) -> Result<Self> {
+        self.reliable = self.source.reliable()?;
+        Ok(self)
     }
 
     pub(crate) fn with_stream_counters(
@@ -400,9 +556,96 @@ impl SocketSender {
         }
     }
 
+    // Check after acquiring the send lock on every attempt, including retries.
+    fn begin_send(&self) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "UDX socket is closed",
+            ));
+        }
+        Ok(guard)
+    }
+
+    #[cfg(windows)]
+    fn ticket_attempt(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: Option<u32>,
+        ticket: &super::admission::Ticket,
+        epoch: Option<&std::sync::RwLock<bool>>,
+    ) -> std::io::Result<usize> {
+        let _sending = self.begin_send()?;
+        ticket.syscall_actor(&self.source, self.reliable.as_ref(), epoch, addr, || {
+            if let Some(ttl) = ttl {
+                let old = self.udp.ttl()?;
+                self.udp.set_ttl(ttl)?;
+                let result = self.udp.try_send_to(data, addr);
+                self.udp.set_ttl(old)?;
+                result
+            } else {
+                self.udp.try_send_to(data, addr)
+            }
+        })
+    }
+    #[cfg(windows)]
+    async fn send_ticket(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: Option<u32>,
+        ticket: &super::admission::Ticket,
+        epoch: Option<&std::sync::RwLock<bool>>,
+    ) -> std::io::Result<usize> {
+        loop {
+            let result = {
+                let live = epoch.map(|epoch| epoch.read().unwrap_or_else(|p| p.into_inner()));
+                if live.as_ref().is_some_and(|guard| !**guard) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "DHT sender retired",
+                    ));
+                }
+                self.ticket_attempt(data, addr, ttl, ticket, epoch)
+            };
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
+                Ok(n) => {
+                    self.record_send(n);
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let ticket = self.source.ticket_as(addr, self.reliable.as_ref())?;
+        let n = self.ticket_attempt(data, addr, None, &ticket, None)?;
+        self.record_send(n);
+        Ok(n)
+    }
+    #[cfg(windows)]
+    pub(crate) async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let ticket = self.source.ticket_as(addr, self.reliable.as_ref())?;
+        self.send_ticket(data, addr, None, &ticket, None).await
+    }
+    #[cfg(windows)]
+    async fn send_to_with_ttl(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: u32,
+    ) -> std::io::Result<usize> {
+        let ticket = self.source.ticket_as(addr, self.reliable.as_ref())?;
+        self.send_ticket(data, addr, Some(ttl), &ticket, None).await
+    }
+    #[cfg(not(windows))]
     pub(crate) fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
         let result = {
-            let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self.begin_send()?;
             self.udp.try_send_to(data, addr)
         };
         if let Ok(bytes) = result {
@@ -411,10 +654,11 @@ impl SocketSender {
         result
     }
 
+    #[cfg(not(windows))]
     pub(crate) async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
         loop {
             let result = {
-                let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.begin_send()?;
                 self.udp.try_send_to(data, addr)
             };
             match result {
@@ -428,6 +672,7 @@ impl SocketSender {
         }
     }
 
+    #[cfg(not(windows))]
     async fn send_to_with_ttl(
         &self,
         data: &[u8],
@@ -436,7 +681,7 @@ impl SocketSender {
     ) -> std::io::Result<usize> {
         loop {
             let result = {
-                let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.begin_send()?;
                 let previous_ttl = self.udp.ttl()?;
                 self.udp.set_ttl(ttl)?;
                 let send_result = self.udp.try_send_to(data, addr);
@@ -505,6 +750,15 @@ impl std::fmt::Debug for UdxSocket {
             .field("id", &self.inner.id)
             .field("closed", &self.inner.closed.load(Ordering::Acquire))
             .finish_non_exhaustive()
+    }
+}
+
+// A cancelled bind leaves the socket unbound and available for a later bind.
+struct BindReservation<'a>(&'a AtomicBool);
+
+impl Drop for BindReservation<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -595,8 +849,21 @@ impl UdxSocket {
                 "socket closed",
             )));
         }
-        let mut udp = self.inner.udp.lock().unwrap_or_else(|e| e.into_inner());
-        if udp.is_some() {
+        // Only this reservation may publish a socket. It resets even when the
+        // async protector is cancelled; no std mutex is held across an await.
+        if self.inner.binding.swap(true, Ordering::AcqRel) {
+            return Err(UdxError::Io(std::io::Error::other(
+                "socket bind in progress",
+            )));
+        }
+        let _reservation = BindReservation(&self.inner.binding);
+        if self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return Err(UdxError::Io(std::io::Error::other("socket already bound")));
         }
         if self.inner.options.ipv6_only && addr.is_ipv4() {
@@ -622,8 +889,70 @@ impl UdxSocket {
         socket.set_nonblocking(true)?;
         socket.bind(&socket2::SockAddr::from(addr))?;
         let socket = tokio::net::UdpSocket::from_std(socket.into())?;
-        *udp = Some(Arc::new(socket));
+        #[cfg(windows)]
+        let socket = PlatformUdpSocket::new(socket);
+        let socket = Arc::new(socket);
+        // The runtime registry follows this exact Arc, including SocketSender
+        // clones after UdxSocketInner no longer holds it. No receive/send API can
+        // reach the descriptor until publication completes.
+        #[cfg(unix)]
+        let publication = self.inner.runtime.underlay.publish_socket(&socket).await?;
+        let publish = |socket: Arc<PlatformUdpSocket>| {
+            let mut udp = self.inner.udp.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "socket closed during bind",
+                ));
+            }
+            *udp = Some(socket);
+            Ok(())
+        };
+        #[cfg(unix)]
+        publication.commit(|| publish(socket))?;
+        #[cfg(windows)]
+        self.inner
+            .runtime
+            .underlay
+            .publish_socket(self.inner.id, &self.inner, socket, publish)
+            .await?;
+        #[cfg(not(any(unix, windows)))]
+        publish(socket)?;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn declare_destination(&self, peer: Option<SocketAddr>) -> Result<()> {
+        let source = self
+            .inner
+            .runtime
+            .underlay
+            .admission
+            .declare(self.inner.id, peer)?;
+        self.inner
+            .source
+            .set(source)
+            .map_err(|_| UdxError::Io(std::io::Error::other("socket already declared")))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn matches_original(&self, original: &Arc<UdxSocketInner>) -> bool {
+        Arc::ptr_eq(&self.inner, original)
+    }
+
+    /// Reserve ownership before preparing the original Windows UDP socket.
+    #[cfg(windows)]
+    #[allow(
+        dead_code,
+        reason = "Provider activation is gated on full Windows coverage"
+    )]
+    pub(crate) async fn reserve_windows_unicast(&self) -> Result<super::underlay::UnicastOwner> {
+        Ok(self
+            .inner
+            .runtime
+            .underlay
+            .reserve_unicast(self.inner.id)
+            .await?)
     }
 
     /// Bind to an unspecified local address, preferring IPv6 and falling back
@@ -705,33 +1034,83 @@ impl UdxSocket {
     /// Join an IPv4 multicast group.
     pub fn add_membership_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        #[cfg(windows)]
+        return Ok(self
+            .inner
+            .source
+            .get()
+            .ok_or_else(|| std::io::Error::other("missing original declaration"))?
+            .membership(group.into(), u32::from(interface), true, || {
+                udp.join_multicast_v4(group, interface)
+            })?);
+        #[cfg(not(windows))]
         Ok(udp.join_multicast_v4(group, interface)?)
     }
 
     /// Leave an IPv4 multicast group.
     pub fn drop_membership_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        #[cfg(windows)]
+        return Ok(self
+            .inner
+            .source
+            .get()
+            .ok_or_else(|| std::io::Error::other("missing original declaration"))?
+            .membership(group.into(), u32::from(interface), false, || {
+                udp.leave_multicast_v4(group, interface)
+            })?);
+        #[cfg(not(windows))]
         Ok(udp.leave_multicast_v4(group, interface)?)
     }
 
     /// Join an IPv6 multicast group using an OS interface index.
     pub fn add_membership_v6(&self, group: Ipv6Addr, interface: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        #[cfg(windows)]
+        return Ok(self
+            .inner
+            .source
+            .get()
+            .ok_or_else(|| std::io::Error::other("missing original declaration"))?
+            .membership(group.into(), interface, true, || {
+                udp.join_multicast_v6(&group, interface)
+            })?);
+        #[cfg(not(windows))]
         Ok(udp.join_multicast_v6(&group, interface)?)
     }
 
     /// Leave an IPv6 multicast group using an OS interface index.
     pub fn drop_membership_v6(&self, group: Ipv6Addr, interface: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        #[cfg(windows)]
+        return Ok(self
+            .inner
+            .source
+            .get()
+            .ok_or_else(|| std::io::Error::other("missing original declaration"))?
+            .membership(group.into(), interface, false, || {
+                udp.leave_multicast_v6(&group, interface)
+            })?);
+        #[cfg(not(windows))]
         Ok(udp.leave_multicast_v6(&group, interface)?)
     }
 
     pub(crate) fn sender(&self) -> Result<SocketSender> {
         Ok(SocketSender {
             udp: self.inner.udp_arc()?,
+            #[cfg(windows)]
+            source: self
+                .inner
+                .source
+                .get()
+                .ok_or_else(|| std::io::Error::other("original socket was not declared"))?
+                .clone(),
+            closed: Arc::clone(&self.inner.closed),
             send_lock: Arc::clone(&self.inner.send_lock),
             counters: Arc::clone(&self.inner.counters),
             runtime: Arc::clone(&self.inner.runtime),
+            #[cfg(windows)]
+            reliable: None,
             stream_counters: None,
             socket_id: self.inner.id,
         })
@@ -888,8 +1267,35 @@ impl UdxSocket {
     }
 
     fn enqueue_unreliable(&self, data: &[u8], addr: SocketAddr, ttl: Option<u32>) -> Result<()> {
+        self.enqueue_actor(
+            data,
+            addr,
+            ttl,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    fn enqueue_actor(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: Option<u32>,
+        #[cfg(windows)] epoch: Option<Arc<std::sync::RwLock<bool>>>,
+    ) -> Result<()> {
         let tx = self.inner.ensure_send_loop()?;
+        #[cfg(windows)]
+        let ticket = self
+            .inner
+            .source
+            .get()
+            .ok_or_else(|| std::io::Error::other("missing socket declaration"))?
+            .ticket_with_actor(addr, None, epoch.as_ref().map(Arc::downgrade))?;
         tx.try_send(OutboundDatagram {
+            #[cfg(windows)]
+            epoch,
+            #[cfg(windows)]
+            ticket,
             data: data.to_vec(),
             addr,
             ttl,
@@ -947,5 +1353,201 @@ impl UdxSocket {
         drop(self);
         inner.close_impl();
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_unicast_tests {
+    use super::*;
+    use crate::UdxRuntime;
+    use libudx_windows_unicast::{Family, get, set};
+    use std::{env, os::windows::io::AsSocket};
+
+    async fn assert_original_socket(peer: SocketAddr, bind: SocketAddr, family: Family) {
+        let runtime = UdxRuntime::new().unwrap();
+        let options = UdxSocketOptions {
+            ipv6_only: bind.is_ipv6(),
+            ..Default::default()
+        };
+        let original = runtime.create_bounded_udp(options, peer).unwrap();
+        let unrelated = runtime.create_socket_with_options(options).await.unwrap();
+        original.bind(bind).await.unwrap();
+        unrelated.bind(bind).await.unwrap();
+        let retained = original.inner.udp_arc().unwrap();
+        let other = unrelated.inner.udp_arc().unwrap();
+        let other_setting = get(other.as_socket(), family).unwrap();
+        assert_eq!(get(retained.as_socket(), family).unwrap(), 0);
+        // The supervisor holds its exact owner before handing the worker a clone.
+        let owner = original.reserve_windows_unicast().await.unwrap();
+        // An unknown live DHT/socket user on the same runtime precludes mutation.
+        assert!(owner.prepare(peer).await.is_err());
+        assert_eq!(get(retained.as_socket(), family).unwrap(), 0);
+        unrelated.close().await.unwrap();
+        let worker_owner = owner.clone();
+        let (prepared, completion) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let result = worker_owner.prepare(peer).await;
+            let _ = prepared.send(result.is_ok());
+            // Simulate a caller losing the result after the kernel mutation.
+            std::future::pending::<()>().await;
+            result
+        });
+        assert!(completion.await.unwrap());
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let installed = get(retained.as_socket(), family).unwrap();
+        assert_ne!(installed, 0);
+        assert_eq!(get(other.as_socket(), family).unwrap(), other_setting);
+        let scoped = runtime.lookup_any("fe80::1%1").await.unwrap_err();
+        assert!(matches!(scoped, crate::UdxError::ProtectedDnsUnavailable));
+        assert!(runtime.underlay_requires_protection());
+        assert!(runtime.lookup_any("::1").await.is_ok());
+        assert!(matches!(
+            runtime.resolve_underlay("localhost", 0).await,
+            Err(crate::UdxError::ProtectedDnsUnavailable)
+        ));
+        assert!(runtime.create_socket_with_options(options).await.is_err());
+
+        set(retained.as_socket(), family, 0).unwrap();
+        assert!(!owner.release().await.unwrap());
+        assert!(runtime.create_socket_with_options(options).await.is_err());
+        set(retained.as_socket(), family, installed).unwrap();
+        assert!(owner.release().await.unwrap());
+        let next = original.reserve_windows_unicast().await.unwrap();
+        next.prepare(peer).await.unwrap();
+        assert!(!owner.release().await.unwrap());
+        assert_eq!(get(retained.as_socket(), family).unwrap(), installed);
+        original.close().await.unwrap();
+        assert!(runtime.create_socket_with_options(options).await.is_err());
+        assert!(next.release().await.unwrap());
+        assert!(!runtime.underlay_requires_protection());
+        assert_eq!(get(retained.as_socket(), family).unwrap(), 0);
+        assert_eq!(get(other.as_socket(), family).unwrap(), other_setting);
+        runtime
+            .create_socket_with_options(options)
+            .await
+            .unwrap()
+            .bind(bind)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an operator-provided peer address routed through a physical IPv4 interface"]
+    async fn windows_ipv4_unicast_original_socket_and_conditional_release() {
+        let peer = env::var("CENTERAL_TEST_WINDOWS_IPV4_PEER")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_original_socket(peer, "0.0.0.0:0".parse().unwrap(), Family::V4).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an operator-provided peer address routed through a physical IPv6 interface"]
+    async fn windows_ipv6_unicast_original_socket_and_conditional_release() {
+        let peer = env::var("CENTERAL_TEST_WINDOWS_IPV6_PEER")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_original_socket(peer, "[::]:0".parse().unwrap(), Family::V6).await;
+    }
+
+    #[tokio::test]
+    async fn windows_unsupported_peer_leaves_socket_and_factory_unmodified() {
+        let runtime = UdxRuntime::new().unwrap();
+        let original = runtime.create_socket().await.unwrap();
+        let addr = "0.0.0.0:0".parse().unwrap();
+        original.bind(addr).await.unwrap();
+        let socket = original.inner.udp_arc().unwrap();
+        let previous = get(socket.as_socket(), Family::V4).unwrap();
+        drop(original.reserve_windows_unicast().await.unwrap());
+        let owner = original.reserve_windows_unicast().await.unwrap();
+        assert!(
+            owner
+                .prepare("239.1.2.3:3030".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(owner.release().await.unwrap());
+        let error = owner
+            .prepare("192.0.2.1:3030".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(get(socket.as_socket(), Family::V4).unwrap(), previous);
+        runtime
+            .create_socket()
+            .await
+            .unwrap()
+            .bind(addr)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_closed_original_rejects_prepare_while_raw_socket_is_retained() {
+        let runtime = UdxRuntime::new().unwrap();
+        let original = runtime.create_socket().await.unwrap();
+        let addr = "0.0.0.0:0".parse().unwrap();
+        original.bind(addr).await.unwrap();
+        let raw = original.inner.udp_arc().unwrap();
+        let previous = get(raw.as_socket(), Family::V4).unwrap();
+        let owner = original.reserve_windows_unicast().await.unwrap();
+        original.clone().close().await.unwrap();
+        let peer = "192.0.2.1:3030".parse().unwrap();
+        assert_eq!(
+            owner.prepare(peer).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(original.reserve_windows_unicast().await.is_err());
+        drop(original);
+        assert_eq!(
+            owner.prepare(peer).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(get(raw.as_socket(), Family::V4).unwrap(), previous);
+        assert!(owner.release().await.unwrap());
+        runtime
+            .create_socket()
+            .await
+            .unwrap()
+            .bind(addr)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retained_sender_tests {
+    use crate::UdxRuntime;
+
+    #[tokio::test]
+    async fn retained_sender_rejects_every_send_form_after_logical_close() {
+        let runtime = UdxRuntime::new().unwrap();
+        let original = runtime.create_socket().await.unwrap();
+        original.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let sender = original.sender().unwrap();
+        let endpoint = original.local_addr().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sender.udp.writable())
+            .await
+            .unwrap()
+            .unwrap();
+        original.close().await.unwrap();
+        let previous_ttl = sender.udp.ttl().unwrap();
+        let results = [
+            sender.try_send_to(b"closed", endpoint),
+            sender.send_to(b"closed", endpoint).await,
+            sender.send_to_with_ttl(b"closed", endpoint, 1).await,
+        ];
+        let packets = runtime.stats().packets_transmitted;
+        let ttl = sender.udp.ttl().unwrap();
+        eprintln!(
+            "post_close results={results:?} packets={packets} ttl={ttl} previous_ttl={previous_ttl}"
+        );
+        assert_eq!(packets, 0, "kernel accepted a post-close datagram");
+        assert_eq!(ttl, previous_ttl);
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        }
     }
 }

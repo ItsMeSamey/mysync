@@ -18,4 +18,9 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Centeral"
-include(":app")
+include(":app", ":folder-sync-feature", ":native-ui")
+project(":folder-sync-feature").projectDir = file("../../centeralsync/android/feature")
+
+if (providers.gradleProperty("centeralReferenceSyncPoint").orNull == "true") {
+    include(":reference-sync-point")
+}

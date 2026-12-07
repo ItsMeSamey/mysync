@@ -1,0 +1,26 @@
+{
+  "repository": "https://github.com/SmallThingz/centeral.git",
+  "companions": [
+    {
+      "directory": "centeralssh",
+      "role": "ssh",
+      "repository": "https://github.com/SmallThingz/centeral.git",
+      "commit": "9462fb8dedf0cb70d22afab3e3879804abe4223c",
+      "tree": "d2098b130ae446e39197a76ff928486e29e33cde"
+    },
+    {
+      "directory": "centeralsync",
+      "role": "folder-sync-feature",
+      "repository": "https://github.com/SmallThingz/centeral.git",
+      "commit": "edf76f015b0b30f79b744b9dabd53e9631056875",
+      "tree": "53fcd9903700e923dc381d546fba41d4f9d4fcda"
+    },
+    {
+      "directory": "native-ui-components",
+      "role": "tree-observation",
+      "repository": "https://github.com/SmallThingz/native-ui-components.git",
+      "commit": "c65d710e601e084903bfb043ba2aa409b2ba44b6",
+      "tree": "68b2154c6784c4de9e684dc2ad3f0decfcd4eda4"
+    }
+  ]
+}

@@ -22,7 +22,7 @@ use crate::peer::peer_id;
 use crate::peer::{NodeId, try_peer_id};
 use crate::query::{
     IoResponseData, Query, QueryReply, QueryRequest, QueryResult, parse_bootstrap_str,
-    resolve_bootstrap_nodes_with_fallbacks,
+    resolve_bootstrap_nodes_with_fallbacks_on_runtime,
 };
 use crate::routing_table::{Node, RoutingTable, TableEvent};
 
@@ -95,6 +95,38 @@ pub enum DhtError {
     /// A configured peer or bind host was not a valid IPv4 address.
     #[error("invalid IPv4 address: {0}")]
     InvalidAddress(String),
+}
+
+pub(crate) struct HandshakeRequestCompletion {
+    pub(crate) response: Result<ResponseData, DhtError>,
+    // True only before dispatch or after receiving the actor's terminal reply.
+    pub(crate) settled: bool,
+    pub(crate) followup_allowed: bool,
+}
+
+impl HandshakeRequestCompletion {
+    fn observed(response: Result<ResponseData, DhtError>) -> Self {
+        let followup_allowed = !matches!(
+            &response,
+            Err(DhtError::Destroyed
+                | DhtError::Suspended
+                | DhtError::ChannelClosed
+                | DhtError::InvalidAddress(_))
+        );
+        Self {
+            response,
+            settled: true,
+            followup_allowed,
+        }
+    }
+
+    fn reply_lost() -> Self {
+        Self {
+            response: Err(DhtError::ChannelClosed),
+            settled: false,
+            followup_allowed: false,
+        }
+    }
 }
 
 // ── Public config / request / response types ──────────────────────────────────
@@ -516,7 +548,7 @@ enum DhtCommand {
         reply_tx: oneshot::Sender<Option<UdxSocket>>,
     },
     ListenSocket {
-        reply_tx: oneshot::Sender<Option<UdxSocket>>,
+        reply_tx: oneshot::Sender<(UdxSocket, crate::io::ListenerLease)>,
     },
     RemoteAddress {
         reply_tx: oneshot::Sender<(Option<Ipv4Peer>, u64)>,
@@ -572,6 +604,8 @@ struct DeferredReply {
 /// Handle for interacting with a running DHT node.
 #[derive(Clone)]
 pub struct DhtHandle {
+    #[cfg(windows)]
+    originals: crate::io::DhtOriginalPair,
     cmd_tx: mpsc::UnboundedSender<DhtCommand>,
     inbound_reply_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     wire: crate::io::WireCounters,
@@ -580,6 +614,12 @@ pub struct DhtHandle {
 }
 
 impl DhtHandle {
+    /// Returns the original socket pair retained by this DHT actor.
+    #[cfg(windows)]
+    pub fn original_pair(&self) -> crate::io::DhtOriginalPair {
+        self.originals.clone()
+    }
+
     /// Snapshot of cumulative wire bytes (sent, received) since the DHT
     /// started. Counts every UDP datagram exchanged by this node, including
     /// retries, queries, replies, and relays.
@@ -838,6 +878,78 @@ impl DhtHandle {
         }
     }
 
+    /// Used only by retained connection-setup owners. Socket subscription loss
+    /// does not end ownership of the actor request's reply receiver.
+    pub(crate) async fn request_handshake_settled(
+        &self,
+        params: UserRequestParams,
+        host: &str,
+        port: u16,
+        socket: Option<UdxSocket>,
+    ) -> HandshakeRequestCompletion {
+        let _socket_guard = socket.clone();
+        let datagrams = match socket.as_ref() {
+            Some(socket) => match socket.recv_start_bounded() {
+                Ok(receiver) => Some(receiver),
+                Err(error) => {
+                    return HandshakeRequestCompletion::observed(Err(DhtError::RequestFailed(
+                        error.to_string(),
+                    )));
+                }
+            },
+            None => None,
+        };
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DhtCommand::Request {
+                params,
+                host: host.to_string(),
+                port,
+                socket,
+                reply_tx: tx,
+            })
+            .is_err()
+        {
+            return HandshakeRequestCompletion::observed(Err(DhtError::ChannelClosed));
+        }
+        self.wait_handshake_completion(rx, datagrams).await
+    }
+
+    async fn wait_handshake_completion(
+        &self,
+        mut rx: oneshot::Receiver<Result<ResponseData, DhtError>>,
+        mut datagrams: Option<mpsc::Receiver<libudx::Datagram>>,
+    ) -> HandshakeRequestCompletion {
+        let Some(datagrams) = datagrams.as_mut() else {
+            return match rx.await {
+                Ok(response) => HandshakeRequestCompletion::observed(response),
+                Err(_) => HandshakeRequestCompletion::reply_lost(),
+            };
+        };
+        loop {
+            tokio::select! {
+                reply = &mut rx => return match reply {
+                    Ok(response) => HandshakeRequestCompletion::observed(response),
+                    Err(_) => HandshakeRequestCompletion::reply_lost(),
+                },
+                datagram = datagrams.recv() => {
+                    let Some(datagram) = datagram else {
+                        let mut completion = match rx.await {
+                            Ok(response) => HandshakeRequestCompletion::observed(response),
+                            Err(_) => HandshakeRequestCompletion::reply_lost(),
+                        };
+                        completion.response = Err(DhtError::RequestFailed("route socket closed".into()));
+                        return completion;
+                    };
+                    if datagram.data.len() > 1 {
+                        self.forward_inbound_reply_bytes(datagram.addr, datagram.data);
+                    }
+                }
+            }
+        }
+    }
+
     /// Fire-and-forget relay send (no response tracking).
     /// Relays an RPC command to `to` without waiting for a reply.
     pub fn relay(
@@ -1068,6 +1180,12 @@ impl DhtHandle {
 
     /// Returns the actual listen socket (the socket bound to the advertised port).
     pub async fn listen_socket(&self) -> Result<Option<UdxSocket>, DhtError> {
+        self.leased_listener().await.map(|(socket, _)| Some(socket))
+    }
+
+    pub(crate) async fn leased_listener(
+        &self,
+    ) -> Result<(UdxSocket, crate::io::ListenerLease), DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::ListenSocket { reply_tx: tx })
@@ -2434,6 +2552,13 @@ impl DhtNode {
                     return false;
                 }
 
+                let result = self.io.suspend().await.map_err(DhtError::from);
+                // A factory failure leaves both old originals in service. A close
+                // error after swapping the pair still commits actor retirement.
+                if !self.io.is_suspended() {
+                    let _ = reply_tx.send(result);
+                    return false;
+                }
                 self.suspended = true;
                 self.bootstrap_query_id = None;
                 self.active_queries.clear();
@@ -2453,7 +2578,6 @@ impl DhtNode {
                     }
                 }
                 self.adaptive_probe = None;
-                let result = self.io.suspend().await.map_err(DhtError::from);
                 let _ = reply_tx.send(result);
             }
 
@@ -2501,6 +2625,7 @@ impl DhtNode {
             }
 
             DhtCommand::Destroy { reply_tx } => {
+                self.io.revoke_listener();
                 self.destroyed = true;
                 let _ = reply_tx.send(Ok(()));
                 return true;
@@ -2525,8 +2650,7 @@ impl DhtNode {
             }
 
             DhtCommand::ListenSocket { reply_tx } => {
-                let socket = Some(self.io.server_socket());
-                let _ = reply_tx.send(socket);
+                let _ = reply_tx.send((self.io.server_socket(), self.io.listener_lease()));
             }
 
             DhtCommand::RemoteAddress { reply_tx } => {
@@ -2995,6 +3119,14 @@ pub async fn spawn(
             .map_err(|_| DhtError::InvalidAddress(peer.host.clone()))?;
     }
 
+    // Resolve before binding: failed protected DNS must not leave a partially
+    // started DHT or fall back to an unmanaged system resolver.
+    let (resolved_bootstrap, bootstrap_fallbacks) =
+        resolve_bootstrap_nodes_with_fallbacks_on_runtime(&config.bootstrap, runtime)
+            .await
+            .map_err(|error| DhtError::Io(crate::io::IoError::Udx(error)))?;
+    config.bootstrap = resolved_bootstrap;
+
     let table_id: NodeId = rand::random();
     let table = Arc::new(Mutex::new(RoutingTable::new(table_id)));
     let table_for_handle = Arc::clone(&table);
@@ -3061,10 +3193,6 @@ pub async fn spawn(
         }
     }
 
-    let (resolved_bootstrap, bootstrap_fallbacks) =
-        resolve_bootstrap_nodes_with_fallbacks(&config.bootstrap).await;
-    config.bootstrap = resolved_bootstrap;
-
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (inbound_reply_tx, inbound_reply_rx) = mpsc::channel(MAX_FORWARDED_REPLY_DATAGRAMS);
     let (deferred_reply_tx, deferred_reply_rx) = mpsc::channel(MAX_DEFERRED_REPLIES);
@@ -3113,9 +3241,13 @@ pub async fn spawn(
         next_adaptive_probe_generation: 0,
     };
 
+    #[cfg(windows)]
+    let originals = node.io.watch_originals();
     let wire = node.io.wire_counters();
     let handle = tokio::spawn(node.run());
     let dht_handle = DhtHandle {
+        #[cfg(windows)]
+        originals,
         cmd_tx,
         inbound_reply_tx,
         wire,
@@ -3127,6 +3259,10 @@ pub async fn spawn(
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "handshake_completion_tests.rs"]
+mod handshake_completion_tests;
 
 #[cfg(test)]
 mod tests {

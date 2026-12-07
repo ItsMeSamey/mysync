@@ -47,9 +47,14 @@ if [[ ! -f "$manifest" ]]; then
 fi
 
 cargo_bin=${CARGO:-cargo}
-if ! command -v "$cargo_bin" >/dev/null 2>&1; then
+if ! cargo_path=$(command -v "$cargo_bin"); then
   echo "error: Cargo executable not found: $cargo_bin" >&2
   exit 1
+fi
+# Exported Bash functions remain callable after cwd changes; pin file matches.
+if [[ $(type -t "$cargo_bin") != function ]]; then
+  cargo_dir=$(CDPATH= cd -- "$(dirname -- "$cargo_path")" && pwd)
+  cargo_bin="$cargo_dir/$(basename -- "$cargo_path")"
 fi
 if ! command -v tar >/dev/null 2>&1; then
   echo "error: tar is required" >&2
@@ -76,12 +81,31 @@ case "$output" in
     ;;
 esac
 
+if [[ -d "$output" ]]; then
+  echo "error: output is a directory: $output" >&2
+  exit 1
+fi
+
 mkdir -p "$(dirname -- "$output")"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/centeral-cargo-offline.XXXXXX")
+archive_stage=
 cleanup() {
   rm -rf -- "$tmp"
+  if [[ -n "$archive_stage" ]]; then
+    rm -rf -- "$archive_stage"
+  fi
 }
 trap cleanup EXIT INT TERM
+
+# The staging tree must not be part of the source tree being archived.
+repo_root=$(CDPATH= cd -- "$repo_root" && pwd -P)
+tmp=$(CDPATH= cd -- "$tmp" && pwd -P)
+case "$tmp/" in
+  "${repo_root%/}/"*)
+    echo "error: temporary directory must be outside the source tree; choose an external TMPDIR" >&2
+    exit 1
+    ;;
+esac
 
 project="$tmp/project"
 bundle="$tmp/bundle"
@@ -99,6 +123,12 @@ copy_worktree() {
       --exclude='./target' \
       --exclude='./vendor' \
       --exclude='./.cargo-offline' \
+      --exclude='./.cache' \
+      --exclude='./__pycache__' \
+      --exclude='./android/.gradle' \
+      --exclude='./android/build' \
+      --exclude='./android/app/build' \
+      --exclude='./android/app/src/main/jniLibs' \
       -cf - .
   ) | tar -C "$destination" -xf -
 }
@@ -138,7 +168,7 @@ Use it from a matching Centeral source tree:
 
        cargo fetch --offline --locked
        cargo test --workspace --offline --locked
-       cargo run --offline --locked
+       cargo run --offline --locked --bin centeral
 
 The archive supplies:
 
@@ -163,15 +193,20 @@ ln -s "$bundle/vendor" "$verify/vendor"
 )
 
 printf '%s\n' "Packing $output ..."
-rm -f -- "$output"
+archive_stage=$(mktemp -d "$(dirname -- "$output")/.centeral-cargo-offline.XXXXXX")
 case "$compression" in
   xz)
-    tar -C "$bundle" -cJf "$output" .
+    tar -C "$bundle" -cJf "$archive_stage/bundle" .
     ;;
   gz)
-    tar -C "$bundle" -czf "$output" .
+    tar -C "$bundle" -czf "$archive_stage/bundle" .
     ;;
 esac
+if [[ -d "$output" ]]; then
+  echo "error: output is a directory: $output" >&2
+  exit 1
+fi
+mv -f -- "$archive_stage/bundle" "$output"
 
 if command -v sha256sum >/dev/null 2>&1; then
   digest=$(sha256sum "$output" | awk '{print $1}')

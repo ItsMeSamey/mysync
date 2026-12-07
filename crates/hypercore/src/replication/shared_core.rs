@@ -1847,6 +1847,7 @@ fn named_creation_shard(name: &str) -> usize {
 }
 
 fn increment_nonzero(counter: &AtomicUsize) -> bool {
+    #[allow(deprecated, reason = "try_update requires Rust 1.95")]
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             if current == 0 {
@@ -1902,6 +1903,7 @@ impl Drop for NamedBranchReservation {
 }
 
 fn decrement_nonzero(counter: &AtomicUsize) -> Option<usize> {
+    #[allow(deprecated, reason = "try_update requires Rust 1.95")]
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current.checked_sub(1)
@@ -1914,6 +1916,7 @@ fn subtract_saturating(counter: &AtomicUsize, amount: usize) {
     if amount == 0 {
         return;
     }
+    #[allow(deprecated, reason = "try_update requires Rust 1.95")]
     let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(amount))
     });

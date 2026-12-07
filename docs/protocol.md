@@ -1,7 +1,8 @@
 # Centeral IPC and storage protocol
 
-Centeral is in alpha. The current schema is authoritative and intentionally has
-no version negotiation or legacy compatibility layer.
+Centeral is in alpha. Use matching SDK and Provider versions for the current
+schema. Optional compact encodings have their own capability checks, described
+below.
 
 ## Local IPC
 
@@ -10,9 +11,22 @@ random 256-bit authentication token to `endpoint.json` in the current user's
 runtime directory, or config directory when no runtime directory exists. Unix
 endpoint files are created with mode `0600`.
 
-Every message is `u32be length || JSON`, capped at 16 MiB. An application keeps
-the connection open for multiple request/response pairs. A blocking event loop
-should use a second connection obtained with `Client::event_client`.
+Every message starts with a four-byte big-endian body length, capped at 16 MiB.
+JSON is the default encoding. Applications can continue to use JSON for all
+requests. For a blocking event loop, obtain a separate handle with
+`Client::event_client`.
+
+When the SDK connects to a specific Provider endpoint with an authenticated
+`Ping`, it can ask whether that endpoint accepts compact `SessionWrite` bodies.
+An explicit positive `Pong` enables the encoding on that client. A plain `Pong`
+keeps JSON. Large eligible writes then carry the token, app ID, session ID and
+payload directly in a `CSW1` body. They use the same authorization, session and
+response as a JSON write. An unprobed client keeps JSON and a write with a lost
+reply is never automatically replayed.
+
+`WaitEvents` also supports an optional compact JSON response for event payloads.
+These encodings apply only to local SDK communication. The peer transfer uses
+its own framing and verifies the received file separately.
 
 On desktop, the endpoint token authenticates the current OS-user boundary only.
 `app_id` is caller-supplied and is not independently attested by the operating
@@ -64,6 +78,19 @@ device instead of every device on the account.
 Targets belonging to the same account are implicitly trusted. Applications do
 not create ACL grants for their own devices; explicit permission remains
 required for connected accounts and groups.
+
+`Target::AccountDevice { public_key, device_id }` addresses one device of a
+connected external account. Its JSON tag is `account_device`. Both identifiers
+are required: the transport must have an authenticated AccountHello binding to
+that account, and the destination must match both its account and device key.
+Account and group tunnel grants continue to apply; an explicit account-device
+grant authorizes only that pair. This target never receives own-device implicit
+permission and never falls back to a sibling device or an account-wide target.
+
+Both participating Providers and the requesting client must support this target.
+Older Providers reject the unknown target variant; there is no compatibility
+fallback. Older releases cannot read persisted sessions or grants containing the
+new variant, so downgrades after using it are unsupported by the alpha schema.
 
 New devices are linked with a short-lived, single-use invite. The provider
 caps invite lifetime at 24 hours; the desktop interface uses 15 minutes. A

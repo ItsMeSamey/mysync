@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::error::{Result, UdxError};
+use crate::error::Result;
 
 /// Address family selector matching `udx-native`'s `lookup(..., { family })`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -26,7 +26,7 @@ impl IpFamily {
         self as u8
     }
 
-    fn matches(self, addr: IpAddr) -> bool {
+    pub(super) fn matches(self, addr: IpAddr) -> bool {
         match self {
             Self::Any => true,
             Self::Ipv4 => addr.is_ipv4(),
@@ -238,54 +238,4 @@ pub fn network_interfaces() -> Result<Vec<NetworkInterface>> {
         ))
     });
     Ok(interfaces)
-}
-
-pub(crate) async fn lookup(host: &str, family: IpFamily) -> Result<LookupResult> {
-    if is_ipv4(host) {
-        let host = host.parse::<Ipv4Addr>().map(IpAddr::V4).map_err(|error| {
-            UdxError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
-        })?;
-        if family.matches(host) {
-            return Ok(LookupResult {
-                host,
-                family: IpFamily::Ipv4,
-            });
-        }
-        return Err(UdxError::Io(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "address family does not match lookup request",
-        )));
-    }
-    if is_ipv6(host) && !host.contains('%') {
-        let host = host.parse::<Ipv6Addr>().map(IpAddr::V6).map_err(|error| {
-            UdxError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
-        })?;
-        if family.matches(host) {
-            return Ok(LookupResult {
-                host,
-                family: IpFamily::Ipv6,
-            });
-        }
-        return Err(UdxError::Io(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "address family does not match lookup request",
-        )));
-    }
-
-    let mut addresses = tokio::net::lookup_host((host, 0)).await?;
-    let Some(address) = addresses.find(|address| family.matches(address.ip())) else {
-        return Err(UdxError::Io(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            format!("no {family:?} address found for {host}"),
-        )));
-    };
-    let host = address.ip();
-    Ok(LookupResult {
-        host,
-        family: if host.is_ipv4() {
-            IpFamily::Ipv4
-        } else {
-            IpFamily::Ipv6
-        },
-    })
 }

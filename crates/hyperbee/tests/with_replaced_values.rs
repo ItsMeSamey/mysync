@@ -1,3 +1,6 @@
+// The pinned JavaScript fixture uses Corestore-backed disk storage.
+#![cfg(feature = "corestore")]
+
 mod common;
 use common::{join_paths, Result};
 

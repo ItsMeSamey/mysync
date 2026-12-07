@@ -19,7 +19,9 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
   protocol. IDs are opaque strings.
 - `crates/centeral-android-bridge` — JNI facade over the same Rust provider and
   serialized SDK protocol.
-- `android/` — Jetpack Compose client using Material You, CameraX, and the ZXing-C++ scanner wrapper.
+- `android/` — Android 9+ client migrating to pinned Kotlin-UI native Views,
+  Reverb appearance, CameraX, and the ZXing-C++ scanner wrapper. See
+  `docs/android.md` for build configuration; do not introduce new Compose UI.
 - `crates/hyperdrive` is the in-tree Hyperdrive implementation used by the workspace.
 
 ## Architecture invariants
@@ -70,6 +72,14 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 
 ## Tooling and cross-target notes
 
+- Kotlin-UI source is pinned in `android/native-ui/UPSTREAM.json`; preserve its
+  component licenses. Run `python3 scripts/check_kotlin_ui.py`, and use
+  `--archive <APK-or-AAR>` to verify exact packaged attribution. Keep generated
+  library resources and compiled output outside the source snapshot.
+- Native Android controllers retain their views, drafts and scroll owners
+  across palette changes. Register Activity Result callbacks before STARTED,
+  keep them available for hidden routes, and dispose route jobs and modal
+  owners explicitly. Preserve existing account-generation checks.
 - Desktop Commander may shadow `node` with Bun. For Node/UDX interop use real
   Node by prepending `/home/a/.local/lib/node-v24.20.0-linux-x64/bin` to `PATH`;
   Bun does not provide sufficient N-API/libuv compatibility for `udx-native`.

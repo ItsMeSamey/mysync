@@ -1,0 +1,108 @@
+import groovy.json.JsonOutput
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.ExecOperations
+import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
+
+@DisableCachingByDefault(because = "Uses the resolved artifacts for this app variant")
+abstract class StageAndroidRuntimeNotices extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getRuntimeArchives()
+
+    @Input
+    abstract Property<String> getRuntimeIdentities()
+
+    @Input
+    abstract Property<String> getVariantName()
+
+    @Input
+    abstract Property<String> getApplicationIdentifier()
+
+    @Input
+    abstract Property<String> getPython()
+
+    @InputFile
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract RegularFileProperty getCollector()
+
+    @InputDirectory
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getCatalog()
+
+    @OutputDirectory
+    abstract DirectoryProperty getAssetsDirectory()
+
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void stage() {
+        File identities = new File(temporaryDir, "runtime-archives.json")
+        identities.setText(runtimeIdentities.get(), "UTF-8")
+        execOperations.exec {
+            commandLine(
+                python.get(), "-B", collector.get().asFile, "stage",
+                "--catalog", catalog.file("catalog.json").get().asFile,
+                "--artifacts", identities,
+                "--variant", variantName.get(),
+                "--application-id", applicationIdentifier.get(),
+                "--assets", assetsDirectory.get().asFile
+            )
+        }
+    }
+}
+
+// The same script is applied by both app modules, from its published Main path.
+def mainRoot = buildscript.sourceFile.parentFile.parentFile
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def archives = variant.runtimeConfiguration.incoming.artifactView {
+        componentFilter { !(it instanceof ProjectComponentIdentifier) }
+    }.artifacts
+    // Desugared Java implementation code can also enter the APK. Its compiler
+    // configuration artifact is tooling, so attribute only the runtime library.
+    def desugared = configurations.named("coreLibraryDesugaring").get().incoming.artifactView {
+        componentFilter { id ->
+            id instanceof ModuleComponentIdentifier &&
+                id.group == "com.android.tools" && id.module == "desugar_jdk_libs"
+        }
+    }.artifacts
+    def identities = archives.resolvedArtifacts.zip(desugared.resolvedArtifacts) { runtime, backport ->
+        def resolved = runtime + backport
+        def records = resolved.collect { artifact ->
+            def id = artifact.id.componentIdentifier
+            if (!(id instanceof ModuleComponentIdentifier)) {
+                throw new GradleException("Android runtime artifact needs an explicit attribution coordinate: ${artifact.id}")
+            }
+            [coordinate: "${id.group}:${id.module}:${id.version}".toString(), file: artifact.file.absolutePath]
+        }
+        JsonOutput.toJson(records.sort { entry -> [entry.coordinate, entry.file].join("\u0000") })
+    }
+    def output = layout.buildDirectory.dir("generated/androidRuntimeNotices/${variant.name}")
+    def task = tasks.register("stage${variant.name.capitalize()}AndroidRuntimeNotices", StageAndroidRuntimeNotices) {
+        assetsDirectory.set(output)
+        runtimeArchives.from(archives.artifactFiles, desugared.artifactFiles)
+        runtimeIdentities.set(identities)
+        variantName.set(variant.name)
+        applicationIdentifier.set(variant.applicationId)
+        python.set(providers.gradleProperty("centeralNoticePython").orElse("python3"))
+        collector.fileValue(new File(mainRoot, "scripts/check_android_runtime_notices.py"))
+        catalog.fileValue(new File(mainRoot, "distribution/android-runtime-notices"))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(task) { it.assetsDirectory }
+}

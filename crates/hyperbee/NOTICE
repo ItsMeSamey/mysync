@@ -1,0 +1,23 @@
+Centeral distribution notice for hyperbee 0.5.0
+
+The retained package declares MIT OR Apache-2.0. This distribution selects
+its Apache-2.0 alternative; the package's declared expression is unchanged.
+Upstream source and existing attributions are retained unchanged.
+
+LICENSE-APACHE is an unmodified copy of the canonical Apache License 2.0
+text supplied from the Apache Software Foundation's official URL below.
+It is a canonical license supplement, not a recovered project-specific
+upstream license file. No copyright holder or year has been invented.
+
+Canonical text URL: https://www.apache.org/licenses/LICENSE-2.0.txt
+LICENSE-APACHE bytes: 11358
+LICENSE-APACHE SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+
+Upstream repository: https://github.com/cowlicks/hyperbee
+Verified upstream declaration:
+https://raw.githubusercontent.com/cowlicks/hyperbee/82809168f3ff0cfcf0be0f1c0c4ab8b1b6b16dbf/Cargo.toml
+Upstream Cargo.toml SHA256: fcac84fe5adee0f10688e7e70e194ccfc8fa687b993fd0dad4d45464e1791bec
+
+Retained local source metadata at supplement introduction (relative to this directory):
+Cargo.toml SHA256: 36c22fc75628b50ec8d3037e001c7e86b3a9cb2d55453bc6a7ebf657f63a819f
+README.md SHA256: 43c6fa725a97e6cc496673fd2c683dcd4810b4d04cecf9f83d5bcf2eb25f2902

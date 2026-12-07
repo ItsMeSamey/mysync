@@ -1,0 +1,789 @@
+//! Conditional settings writes share the existing resource lifecycle and state admission locks.
+use super::*;
+use centeral_sdk::conditional_kv::{
+    KvMutation, KvMutationOutcome, KvMutationRejection, KvMutationTarget,
+};
+
+fn response(outcome: KvMutationOutcome) -> Response {
+    Response::KvMutation(outcome)
+}
+fn denied(reason: KvMutationRejection) -> Response {
+    response(KvMutationOutcome::Rejected { reason })
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AdmissionHook {
+    entered: Notify,
+    resume: Notify,
+}
+
+impl CenteralService {
+    fn check_conditional_kv(
+        &self,
+        state: &ServiceState,
+        app: &str,
+        expected: &KvMutationTarget,
+    ) -> Result<(), KvMutationRejection> {
+        if self
+            .app_registration_binding(state, app)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(&expected.registration)
+        {
+            return Err(KvMutationRejection::BindingChanged);
+        }
+        if state
+            .pending_resource_deletions
+            .contains(&expected.resource.key)
+            || state
+                .resources
+                .iter()
+                .find(|resource| resource.key == expected.resource.key)
+                != Some(&expected.resource)
+        {
+            return Err(KvMutationRejection::ResourceChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn conditional_kv_read(
+        &self,
+        app: &str,
+        expected: KvMutationTarget,
+        key: String,
+        offset: u64,
+        length: u32,
+        expected_hash: Option<String>,
+    ) -> Response {
+        if expected.validate_for(app).is_err()
+            || key.is_empty()
+            || key.len() > MAX_KV_KEY_BYTES
+            || length > centeral_sdk::protocol::MAX_KV_GET_RANGE_BYTES
+            || offset.checked_add(u64::from(length)).is_none()
+            || expected_hash.as_ref().is_some_and(|hash| {
+                hash.len() != 64
+                    || !hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            return rejected("conditional_target", "invalid exact-target snapshot range");
+        }
+        let lifecycle = self
+            .resource_lifecycle_lock(&storage_id(&expected.resource.key))
+            .lock_owned()
+            .await;
+        let state = self.state.clone().lock_owned().await;
+        if self.check_conditional_kv(&state, app, &expected).is_err() {
+            return rejected("conditional_target", "original settings target changed");
+        }
+        if let Err(response) = Self::owned_resource_locked(
+            &state,
+            app,
+            &expected.resource.key.resource_id,
+            &[ResourceKind::KeyValue],
+        ) {
+            return *response;
+        }
+        let ownership: crate::backend::CompletionOwnership =
+            Arc::new(std::sync::Mutex::new(Box::new((state, lifecycle))));
+        let backends = self.backends.with_completion_ownership(ownership);
+        // This clone and every queued read own the same guards. Cancellation cannot
+        // make already queued storage work open a replacement path.
+        match self
+            .materialize_kv_resource_with_backend(&expected.resource, &key, &backends)
+            .await
+        {
+            Ok(Some(value)) => {
+                let content_hash = hex::encode(Sha256::digest(&value));
+                if expected_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash != &content_hash)
+                {
+                    return rejected("snapshot_changed", "value changed during snapshot read");
+                }
+                if offset > value.len() as u64 {
+                    return rejected("range", "value range starts past the end of the value");
+                }
+                let start = offset as usize;
+                let end = start.saturating_add(length as usize).min(value.len());
+                Response::ValueRange(centeral_sdk::ValueRange {
+                    value: Some(value[start..end].to_vec()),
+                    content_hash: Some(content_hash),
+                    total_size: value.len() as u64,
+                })
+            }
+            Ok(None) if expected_hash.is_some() => {
+                rejected("snapshot_changed", "value disappeared during snapshot read")
+            }
+            Ok(None) => Response::ValueRange(centeral_sdk::ValueRange {
+                value: None,
+                content_hash: None,
+                total_size: 0,
+            }),
+            Err(error) => rejected("storage", &error),
+        }
+    }
+
+    pub(super) async fn conditional_kv_mutation(
+        &self,
+        app: &str,
+        expected: KvMutationTarget,
+        mutation: KvMutation,
+    ) -> Response {
+        self.conditional_kv_inner(
+            app,
+            expected,
+            mutation,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn conditional_kv_inner(
+        &self,
+        app: &str,
+        expected: KvMutationTarget,
+        mutation: KvMutation,
+        #[cfg(test)] hook: Option<&AdmissionHook>,
+    ) -> Response {
+        if expected.validate_for(app).is_err() || mutation.validate().is_err() {
+            return denied(KvMutationRejection::Invalid);
+        }
+        let resource = &expected.resource;
+        let storage = storage_id(&resource.key);
+        let lifecycle = Arc::new(self.resource_lifecycle_lock(&storage).lock_owned().await);
+        {
+            let state = self.state.lock().await;
+            // Avoid opening a backend for an already absent/replaced resource.
+            if let Err(reason) = self.check_conditional_kv(&state, app, &expected) {
+                return denied(reason);
+            }
+            if Self::ensure_resource_write_locked(&state, resource).is_err() {
+                return denied(KvMutationRejection::PermissionDenied);
+            }
+        }
+        // Index preparation takes State internally. It must precede final admission.
+        if self
+            .ensure_core_mutation_index(resource, false)
+            .await
+            .is_err()
+        {
+            return denied(KvMutationRejection::StorageUnavailable);
+        }
+        let mut state = self.state.clone().lock_owned().await;
+        // This is the admission comparison, repeated after every preparatory await.
+        // Retain State across the append: account, registration, resource metadata
+        // and current write rights cannot change between this check and storage.
+        if let Err(reason) = self.check_conditional_kv(&state, app, &expected) {
+            return denied(reason);
+        }
+        if Self::ensure_resource_write_locked(&state, resource).is_err() {
+            return denied(KvMutationRejection::PermissionDenied);
+        }
+        let previous_kv = state.kv_revision_sequences.get(&storage).copied();
+        let previous_mutation = state.resource_mutation_sequences.get(&storage).copied();
+        let (key, value) = match mutation {
+            KvMutation::Put { key, value } => (key, Some(value)),
+            KvMutation::Delete { key } => (key, None),
+        };
+        let prepared = (|| {
+            let block = encode_kv_operation_locked(&mut state, &resource.key, key, value)?;
+            if block.len() > MAX_RESOURCE_MUTATION_BYTES {
+                return Err("conditional mutation exceeds replicated bound".into());
+            }
+            let mutation_id = allocate_resource_mutation_id(&mut state, &resource.key)?;
+            let stored = encode_core_entry(&mutation_id, &block)?;
+            self.persist(&state)?;
+            Ok::<_, String>((block, mutation_id, stored))
+        })();
+        let (block, mutation_id, stored) = match prepared {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                match previous_kv {
+                    Some(value) => {
+                        state.kv_revision_sequences.insert(storage.clone(), value);
+                    }
+                    None => {
+                        state.kv_revision_sequences.remove(&storage);
+                    }
+                }
+                match previous_mutation {
+                    Some(value) => {
+                        state.resource_mutation_sequences.insert(storage, value);
+                    }
+                    None => {
+                        state.resource_mutation_sequences.remove(&storage);
+                    }
+                }
+                return denied(KvMutationRejection::StorageUnavailable);
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.entered.notify_one();
+            hook.resume.notified().await;
+        }
+        // Invalidate before queue commitment, including the abandoned-handler path.
+        // Subsequent reads rebuild from actual storage; no caller must finish bookkeeping.
+        self.core_mutation_indexes.lock().await.remove(&storage);
+        self.kv_read_indexes.lock().await.remove(&storage);
+        // State moves into the command; lifecycle has a second owner retained here
+        // through best-effort replication. Cancellation drops this clone only.
+        let ownership: crate::backend::CompletionOwnership =
+            Arc::new(std::sync::Mutex::new(Box::new((state, lifecycle.clone()))));
+        let backends = self.backends.with_completion_ownership(ownership);
+        let appended = backends
+            .append(self.resource_path(&resource.key), stored)
+            .await;
+        drop(backends);
+        if appended.is_err() {
+            // Backend errors can follow partial/complete storage work. Never call
+            // this rejection or roll back a clock whose append may be durable.
+            return response(KvMutationOutcome::Unknown);
+        }
+        self.broadcast_resource_mutation(
+            resource.clone(),
+            mutation_id.clone(),
+            ResourceMutation::CoreBlock { block },
+        )
+        .await;
+        response(KvMutationOutcome::Applied { mutation_id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use centeral_sdk::protocol::{AppRegistration, ResourceRegistration};
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    const APP: &str = "conditional.settings";
+
+    async fn fixture(service: &CenteralService) -> KvMutationTarget {
+        service.set_local_public_key("a".repeat(64)).await.unwrap();
+        assert!(matches!(
+            service
+                .handle(
+                    APP,
+                    Request::RegisterApp(AppRegistration {
+                        display_name: "Settings".into(),
+                        protocols: Vec::new(),
+                    })
+                )
+                .await,
+            Response::App(_)
+        ));
+        let Response::Resource(resource) = service
+            .handle(
+                APP,
+                Request::RegisterResource(ResourceRegistration {
+                    id: "settings".into(),
+                    display_name: "Settings".into(),
+                    kind: ResourceKind::KeyValue,
+                    metadata: BTreeMap::new(),
+                }),
+            )
+            .await
+        else {
+            panic!("resource registration");
+        };
+        let registration = {
+            let state = service.state.lock().await;
+            service
+                .app_registration_binding(&state, APP)
+                .unwrap()
+                .unwrap()
+        };
+        KvMutationTarget {
+            registration,
+            resource,
+        }
+    }
+    fn put(value: &[u8]) -> KvMutation {
+        KvMutation::Put {
+            key: "theme".into(),
+            value: value.to_vec(),
+        }
+    }
+    async fn get(service: &CenteralService) -> Response {
+        service
+            .handle(
+                APP,
+                Request::KvGet {
+                    resource_id: "settings".into(),
+                    key: "theme".into(),
+                },
+            )
+            .await
+    }
+    async fn finish(service: &CenteralService, checked: std::thread::Result<()>) {
+        service.backends.shutdown().await.unwrap();
+        if let Err(error) = checked {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_kv_rejects_replacement_after_wait_and_full_snapshot_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let expected = fixture(&service).await;
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(APP, expected.clone(), put(b"old"))
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            let storage = storage_id(&expected.resource.key);
+            let lifecycle = service.resource_lifecycle_lock(&storage).lock_owned().await;
+            // Model the committed logical removal under the exact existing State lock,
+            // then use the real lifecycle deletion and registration backend paths.
+            {
+                let mut state = service.state.lock().await;
+                state
+                    .resources
+                    .retain(|resource| resource.key != expected.resource.key);
+                state
+                    .pending_resource_deletions
+                    .push(expected.resource.key.clone());
+                service.persist(&state).unwrap();
+            }
+            service
+                .finish_resource_deletion_locked(&expected.resource.key)
+                .await
+                .unwrap();
+            let replacing = service.handle(
+                APP,
+                Request::RegisterResource(ResourceRegistration {
+                    id: "settings".into(),
+                    display_name: "Settings".into(),
+                    kind: ResourceKind::KeyValue,
+                    metadata: BTreeMap::new(),
+                }),
+            );
+            tokio::pin!(replacing);
+            assert!(futures::poll!(replacing.as_mut()).is_pending());
+            let pending =
+                service.conditional_kv_mutation(APP, expected.clone(), put(b"must-not-land"));
+            tokio::pin!(pending);
+            assert!(
+                futures::poll!(pending.as_mut()).is_pending(),
+                "old snapshot waits behind the real replacement lifecycle owner"
+            );
+            drop(lifecycle);
+            let (replacement, rejected) = tokio::join!(replacing, pending);
+            let Response::Resource(replacement) = replacement else {
+                panic!("replacement resource");
+            };
+            assert_ne!(replacement.public_key, expected.resource.public_key);
+            assert_eq!(rejected, denied(KvMutationRejection::ResourceChanged));
+            assert_eq!(get(&service).await, Response::Value(None));
+            let current = KvMutationTarget {
+                registration: expected.registration.clone(),
+                resource: replacement,
+            };
+            for mismatch in 0..6 {
+                let mut stale = current.clone();
+                match mismatch {
+                    0 => stale.registration.provider_instance = "d".repeat(32),
+                    1 => stale.registration.account_public_key = "e".repeat(64),
+                    2 => stale.registration.registration_revision.push_str("-old"),
+                    3 => stale.registration.app.display_name.push_str(" old"),
+                    4 => stale.resource.display_name.push_str(" old"),
+                    _ => {
+                        stale
+                            .resource
+                            .metadata
+                            .insert("purpose".into(), "old".into());
+                    }
+                }
+                let reason = if mismatch < 4 {
+                    KvMutationRejection::BindingChanged
+                } else {
+                    KvMutationRejection::ResourceChanged
+                };
+                assert_eq!(
+                    service
+                        .conditional_kv_mutation(APP, stale, put(b"forbidden"))
+                        .await,
+                    denied(reason)
+                );
+                assert_eq!(get(&service).await, Response::Value(None));
+            }
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(APP, current.clone(), put(b"new"))
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            assert_eq!(get(&service).await, Response::Value(Some(b"new".to_vec())));
+            assert_eq!(
+                service
+                    .conditional_kv_mutation(
+                        APP,
+                        expected,
+                        KvMutation::Delete {
+                            key: "theme".into()
+                        }
+                    )
+                    .await,
+                denied(KvMutationRejection::ResourceChanged)
+            );
+            assert_eq!(get(&service).await, Response::Value(Some(b"new".to_vec())));
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(
+                        APP,
+                        current,
+                        KvMutation::Delete {
+                            key: "theme".into()
+                        }
+                    )
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            assert_eq!(get(&service).await, Response::Value(None));
+        })
+        .catch_unwind()
+        .await;
+        finish(&service, checked).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_kv_holds_state_and_lifecycle_until_original_append_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let expected = fixture(&service).await;
+            let hook = AdmissionHook::default();
+            let mutation = service.conditional_kv_inner(APP, expected.clone(), put(b"admitted"), Some(&hook));
+            tokio::pin!(mutation);
+            tokio::select! { biased; result = mutation.as_mut() => panic!("append unexpectedly completed: {result:?}"), _ = hook.entered.notified() => {} }
+            assert!(service.state.try_lock().is_err(), "account/registration/permission/resource changes remain excluded");
+            let lifecycle = service.resource_lifecycle_lock(&storage_id(&expected.resource.key));
+            assert!(lifecycle.try_lock().is_err(), "physical deletion/recreation remains excluded");
+            let replacement = service.handle(APP, Request::RegisterApp(AppRegistration { display_name: "Changed name".into(), protocols: Vec::new() }));
+            tokio::pin!(replacement);
+            assert!(futures::poll!(replacement.as_mut()).is_pending(), "real registration replacement cannot cross admission");
+            hook.resume.notify_one();
+            let (applied, replaced) = tokio::join!(mutation, replacement);
+            assert!(matches!(applied, Response::KvMutation(KvMutationOutcome::Applied { .. })));
+            assert!(matches!(replaced, Response::App(_)));
+            assert_eq!(get(&service).await, Response::Value(Some(b"admitted".to_vec())));
+            assert_eq!(service.conditional_kv_mutation(APP, expected, put(b"stale")).await, denied(KvMutationRejection::BindingChanged));
+            assert_eq!(get(&service).await, Response::Value(Some(b"admitted".to_vec())));
+        }).catch_unwind().await;
+        finish(&service, checked).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_kv_append_error_is_unknown_and_permission_is_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let expected = fixture(&service).await;
+            // An unshared locally-owned resource is writable; unknown ownership is not.
+            {
+                let mut state = service.state.lock().await;
+                state
+                    .resource_owners
+                    .insert(resource_entity_id(&expected.resource.key), "f".repeat(64));
+            }
+            assert_eq!(
+                service
+                    .conditional_kv_mutation(APP, expected.clone(), put(b"denied"))
+                    .await,
+                denied(KvMutationRejection::PermissionDenied)
+            );
+            {
+                let mut state = service.state.lock().await;
+                state.resource_owners.insert(
+                    resource_entity_id(&expected.resource.key),
+                    expected.registration.account_public_key.clone(),
+                );
+            }
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(APP, expected.clone(), put(b"retained"))
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            service
+                .ensure_core_mutation_index(&expected.resource, false)
+                .await
+                .unwrap();
+            service.backends.shutdown().await.unwrap();
+            // The index is already complete. Admission succeeds and the append call
+            // fails; no result may translate that ambiguous storage phase to rejection.
+            assert_eq!(
+                service
+                    .conditional_kv_mutation(APP, expected, put(b"uncertain"))
+                    .await,
+                response(KvMutationOutcome::Unknown)
+            );
+        })
+        .catch_unwind()
+        .await;
+        finish(&service, checked).await;
+    }
+    #[tokio::test]
+    async fn conditional_kv_abandoned_queued_append_keeps_original_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let expected = fixture(&service).await;
+            // Populate the existing index before pausing the real storage actor.
+            service
+                .ensure_core_mutation_index(&expected.resource, false)
+                .await
+                .unwrap();
+            let resume = service.backends.pause_for_conditional_kv_test().await;
+            let mut operation = Box::pin(service.conditional_kv_mutation(
+                APP,
+                expected.clone(),
+                put(b"original-queued"),
+            ));
+            assert!(futures::poll!(operation.as_mut()).is_pending());
+            assert_eq!(
+                service.backends.queued_for_conditional_kv_test(),
+                1,
+                "exact append accepted behind paused storage"
+            );
+            // Models SDK connection task abortion on normal Server shutdown.
+            drop(operation);
+            assert!(
+                service.state.try_lock().is_err(),
+                "queued append owns account/registration guards after handler loss"
+            );
+            let lifecycle = service.resource_lifecycle_lock(&storage_id(&expected.resource.key));
+            assert!(
+                lifecycle.try_lock().is_err(),
+                "queued append still owns exact resource generation"
+            );
+            let switching = service.set_local_public_key("b".repeat(64));
+            tokio::pin!(switching);
+            assert!(
+                futures::poll!(switching.as_mut()).is_pending(),
+                "normal account change waits for the accepted original append"
+            );
+            let replacing = service.handle(
+                APP,
+                Request::RegisterResource(ResourceRegistration {
+                    id: "settings".into(),
+                    display_name: "New metadata".into(),
+                    kind: ResourceKind::KeyValue,
+                    metadata: BTreeMap::new(),
+                }),
+            );
+            tokio::pin!(replacing);
+            assert!(
+                futures::poll!(replacing.as_mut()).is_pending(),
+                "resource lifecycle mutation also waits"
+            );
+            assert!(
+                !service
+                    .core_mutation_indexes
+                    .lock()
+                    .await
+                    .contains_key(&storage_id(&expected.resource.key)),
+                "canceled handler leaves no falsely complete index"
+            );
+            resume.send(()).unwrap();
+            let (switched, replaced) = tokio::join!(switching, replacing);
+            switched.unwrap();
+            let Response::Resource(replaced) = replaced else {
+                panic!("same-resource registration");
+            };
+            assert_eq!(
+                replaced.public_key, expected.resource.public_key,
+                "existing registration reuses the original storage"
+            );
+            service
+                .set_local_public_key(expected.registration.account_public_key.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                get(&service).await,
+                Response::Value(Some(b"original-queued".to_vec()))
+            );
+            // Physical retirement and same-key recreation follow the accepted append.
+            let guard = lifecycle.lock_owned().await;
+            {
+                let mut state = service.state.lock().await;
+                state
+                    .resources
+                    .retain(|row| row.key != expected.resource.key);
+                state
+                    .pending_resource_deletions
+                    .push(expected.resource.key.clone());
+                service.persist(&state).unwrap();
+            }
+            service
+                .finish_resource_deletion_locked(&expected.resource.key)
+                .await
+                .unwrap();
+            drop(guard);
+            let Response::Resource(new_resource) = service
+                .handle(
+                    APP,
+                    Request::RegisterResource(ResourceRegistration {
+                        id: "settings".into(),
+                        display_name: "New resource".into(),
+                        kind: ResourceKind::KeyValue,
+                        metadata: BTreeMap::new(),
+                    }),
+                )
+                .await
+            else {
+                panic!("new resource");
+            };
+            assert_ne!(new_resource.public_key, expected.resource.public_key);
+            assert_eq!(
+                get(&service).await,
+                Response::Value(None),
+                "accepted original ID/bytes never retarget recreated storage"
+            );
+            let current = KvMutationTarget {
+                resource: new_resource,
+                ..expected.clone()
+            };
+            service
+                .ensure_core_mutation_index(&current.resource, false)
+                .await
+                .unwrap();
+            let resume = service.backends.pause_for_conditional_kv_test().await;
+            let mut operation =
+                Box::pin(service.conditional_kv_mutation(APP, current, put(b"shutdown-drained")));
+            assert!(futures::poll!(operation.as_mut()).is_pending());
+            assert_eq!(service.backends.queued_for_conditional_kv_test(), 1);
+            drop(operation);
+            let shutdown = service.backends.shutdown();
+            tokio::pin!(shutdown);
+            assert!(
+                futures::poll!(shutdown.as_mut()).is_pending(),
+                "normal shutdown waits for accepted original work"
+            );
+            assert!(service.state.try_lock().is_err());
+            resume.send(()).unwrap();
+            shutdown.await.unwrap();
+            assert!(service.state.try_lock().is_ok());
+            let reopened = CenteralService::open(directory.path().to_path_buf()).unwrap();
+            let value = get(&reopened).await;
+            reopened.backends.shutdown().await.unwrap();
+            assert_eq!(
+                value,
+                Response::Value(Some(b"shutdown-drained".to_vec())),
+                "normal shutdown retained accepted original append despite lost caller"
+            );
+        })
+        .catch_unwind()
+        .await;
+        finish(&service, checked).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_kv_read_binds_actual_storage_and_rejects_restored_snapshot_trick() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let expected = fixture(&service).await;
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(APP, expected.clone(), put(b"original"))
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            let resume = service.backends.pause_for_conditional_kv_test().await;
+            let mut reading = Box::pin(service.conditional_kv_read(
+                APP,
+                expected.clone(),
+                "theme".into(),
+                0,
+                32768,
+                None,
+            ));
+            assert!(futures::poll!(reading.as_mut()).is_pending());
+            assert_eq!(service.backends.queued_for_conditional_kv_test(), 1);
+            assert!(
+                service.state.try_lock().is_err(),
+                "target cannot be replaced/restored during actual read"
+            );
+            let lifecycle = service.resource_lifecycle_lock(&storage_id(&expected.resource.key));
+            assert!(lifecycle.try_lock().is_err());
+            resume.send(()).unwrap();
+            let Response::ValueRange(value) = reading.await else {
+                panic!("original read");
+            };
+            assert_eq!(value.value, Some(b"original".to_vec()));
+            let guard = lifecycle.lock_owned().await;
+            {
+                let mut state = service.state.lock().await;
+                state
+                    .resources
+                    .retain(|row| row.key != expected.resource.key);
+                state
+                    .pending_resource_deletions
+                    .push(expected.resource.key.clone());
+                service.persist(&state).unwrap();
+            }
+            service
+                .finish_resource_deletion_locked(&expected.resource.key)
+                .await
+                .unwrap();
+            drop(guard);
+            let Response::Resource(replacement) = service
+                .handle(
+                    APP,
+                    Request::RegisterResource(ResourceRegistration {
+                        id: "settings".into(),
+                        display_name: "Settings".into(),
+                        kind: ResourceKind::KeyValue,
+                        metadata: BTreeMap::new(),
+                    }),
+                )
+                .await
+            else {
+                panic!("replacement");
+            };
+            assert_ne!(replacement.public_key, expected.resource.public_key);
+            assert!(matches!(
+                service
+                    .conditional_kv_read(APP, expected.clone(), "theme".into(), 0, 32768, None)
+                    .await,
+                Response::Error { .. }
+            ));
+            let current = KvMutationTarget {
+                resource: replacement,
+                ..expected
+            };
+            assert!(matches!(
+                service
+                    .conditional_kv_mutation(APP, current.clone(), put(b"replacement"))
+                    .await,
+                Response::KvMutation(KvMutationOutcome::Applied { .. })
+            ));
+            let resume = service.backends.pause_for_conditional_kv_test().await;
+            let mut reading =
+                Box::pin(service.conditional_kv_read(APP, current, "theme".into(), 0, 32768, None));
+            assert!(futures::poll!(reading.as_mut()).is_pending());
+            assert_eq!(service.backends.queued_for_conditional_kv_test(), 1);
+            drop(reading);
+            assert!(
+                service.state.try_lock().is_err(),
+                "abandoned queued read retains exact target until actual storage retires it"
+            );
+            resume.send(()).unwrap();
+            // Backend read observes the abandoned reply and exits; this lock is
+            // the deterministic completion barrier, not a timed sleep.
+            drop(service.state.lock().await);
+        })
+        .catch_unwind()
+        .await;
+        finish(&service, checked).await;
+    }
+}

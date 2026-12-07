@@ -60,7 +60,9 @@ pub use error::{Result, UdxError};
 
 mod native;
 
-pub use native::async_stream::{UdxAsyncStream, UdxRouteChange, UdxStreamControl};
+pub use native::async_stream::{
+    UdxAsyncStream, UdxRouteChange, UdxRouteSnapshot, UdxSetupCleanup, UdxStreamControl,
+};
 pub use native::network::{
     IpFamily, LookupResult, NetworkInterface, NetworkInterfacesWatcher, is_ip, is_ipv4, is_ipv6,
     network_interfaces,
@@ -68,3 +70,17 @@ pub use native::network::{
 pub use native::runtime::{RuntimeHandle, UdxRuntime, UdxRuntimeStats};
 pub use native::socket::{Datagram, UdxSocket, UdxSocketOptions, UdxSocketStats, UdxStreamWatch};
 pub use native::stream::{UdxStream, UdxStreamHandoff, UdxStreamStats};
+
+#[cfg(unix)]
+pub use native::underlay::{
+    UnderlayCoverageAttempt, UnderlayCoverageLease, UnderlayPolicy, UnderlayProtection,
+    UnderlayProtectionResult, UnderlayProtector, UnderlayResolver,
+};
+
+#[cfg(windows)]
+pub use native::underlay::{
+    ReliableUdpReservation, WindowsBootstrapResolver, WindowsResolverFence,
+};
+
+#[cfg(windows)]
+pub use native::socket::{UdpActorEpoch, UdpActorOriginal, UdpActorSender};

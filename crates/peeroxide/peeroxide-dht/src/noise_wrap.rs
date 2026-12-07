@@ -39,10 +39,48 @@ pub enum NoiseWrapError {
 
 // ─── Result types ────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+pub(crate) struct LanAdvertisement {
+    pub(crate) addresses: Vec<crate::messages::Ipv4Peer>,
+    pub(crate) stream_id: u32,
+}
+
+impl LanAdvertisement {
+    fn from_payload(payload: &NoisePayload) -> Option<Self> {
+        let udx = payload.udx.as_ref()?;
+        if payload.version != 1 || payload.error != 0 || udx.version != 1 {
+            return None;
+        }
+        let addresses: Vec<_> = payload
+            .addresses4
+            .iter()
+            .filter(|address| {
+                address.port != 0 && address.host.parse::<std::net::Ipv4Addr>().is_ok()
+            })
+            .take(crate::lan_candidates::MAX_CANDIDATES)
+            .cloned()
+            .collect();
+        Some(Self {
+            addresses,
+            stream_id: u32::try_from(udx.id).ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LanTranscript {
+    pub(crate) responder_shares: bool,
+    pub(crate) local: LanAdvertisement,
+    pub(crate) peer: LanAdvertisement,
+    pub(crate) handshake_hash: [u8; 64],
+    pub(crate) peer_key: [u8; 32],
+}
+
 /// Final output after a completed NoiseWrap handshake.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct NoiseWrapResult {
+    pub(crate) lan: Option<std::sync::Arc<LanTranscript>>,
     /// Whether this side initiated the handshake.
     pub is_initiator: bool,
     /// Remote peer's static Ed25519 public key.
@@ -82,6 +120,8 @@ pub struct NoiseWrapResult {
 /// ```
 pub struct NoiseWrap {
     handshake: HandshakeIK,
+    local: Option<LanAdvertisement>,
+    peer: Option<LanAdvertisement>,
     is_initiator: bool,
 }
 
@@ -93,6 +133,8 @@ impl NoiseWrap {
         let handshake = HandshakeIK::new_initiator(keypair, remote_public_key, &*NS_PEER_HANDSHAKE);
         NoiseWrap {
             handshake,
+            local: None,
+            peer: None,
             is_initiator: true,
         }
     }
@@ -102,6 +144,8 @@ impl NoiseWrap {
         let handshake = HandshakeIK::new_responder(keypair, &*NS_PEER_HANDSHAKE);
         NoiseWrap {
             handshake,
+            local: None,
+            peer: None,
             is_initiator: false,
         }
     }
@@ -112,6 +156,7 @@ impl NoiseWrap {
     pub fn send(&mut self, payload: &NoisePayload) -> Result<Vec<u8>, NoiseWrapError> {
         let encoded = encode_noise_payload_to_bytes(payload)?;
         let message = self.handshake.send(&encoded)?;
+        self.local = LanAdvertisement::from_payload(payload);
         Ok(message)
     }
 
@@ -119,6 +164,7 @@ impl NoiseWrap {
     pub fn recv(&mut self, buf: &[u8]) -> Result<NoisePayload, NoiseWrapError> {
         let plaintext = self.handshake.recv(buf)?;
         let payload = decode_noise_payload_from_bytes(&plaintext)?;
+        self.peer = LanAdvertisement::from_payload(&payload);
         Ok(payload)
     }
 
@@ -144,7 +190,17 @@ impl NoiseWrap {
         let hr = self.handshake.result().ok_or(NoiseWrapError::NotComplete)?;
         let holepunch_secret = derive_holepunch_secret(&hr.handshake_hash);
 
+        let lan = self.local.zip(self.peer).map(|(local, peer)| {
+            std::sync::Arc::new(LanTranscript {
+                responder_shares: false,
+                local,
+                peer,
+                handshake_hash: hr.handshake_hash,
+                peer_key: hr.remote_public_key,
+            })
+        });
         Ok(NoiseWrapResult {
+            lan,
             is_initiator: self.is_initiator,
             remote_public_key: hr.remote_public_key,
             holepunch_secret,

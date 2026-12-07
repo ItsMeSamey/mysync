@@ -204,6 +204,112 @@ async fn stale_handoff_token_cannot_evict_new_stream_owner() {
 }
 
 #[tokio::test]
+async fn immediate_route_change_retires_only_the_superseded_candidate() {
+    common::with_timeout(common::DEFAULT_TIMEOUT, async {
+        let runtime = common::create_runtime();
+        let (stream_a, stream_b, _old_a, _old_b) = common::create_connected_pair(&runtime).await;
+        let mut a = stream_a.into_async_stream();
+        let mut b = stream_b.into_async_stream();
+        let control = a.control();
+        let (abandoned, abandoned_addr) = common::create_bound_socket(&runtime).await;
+        let listener = runtime.create_stream(1).await.unwrap();
+        listener
+            .set_firewall_hook(&abandoned, 2, |_, _, _| true)
+            .unwrap();
+        let stale = control
+            .begin_remote_change_with_handoff(listener.handoff_token().unwrap(), 2, abandoned_addr)
+            .unwrap();
+        let (replacement, addr_a) = common::create_bound_socket(&runtime).await;
+        let (remote, addr_b) = common::create_bound_socket(&runtime).await;
+        control.change_remote(&replacement, 2, addr_b).unwrap();
+        b.control().change_remote(&remote, 1, addr_a).unwrap();
+        let selected = control.route_snapshot().unwrap();
+        assert!(stale.commit_observed().is_err());
+        assert!(selected.same_route(&control.route_snapshot().unwrap()));
+        assert!(control.socket_for_route(&selected).is_some());
+
+        // A fresh token from the original temporary listener can reclaim the demux slot.
+        let candidate = control
+            .begin_remote_change_with_handoff(listener.handoff_token().unwrap(), 2, abandoned_addr)
+            .unwrap();
+        control.change_remote(&replacement, 2, addr_b).unwrap();
+        let current = control
+            .begin_remote_change(&replacement, 2, addr_b)
+            .unwrap();
+        assert!(candidate.commit_observed().is_err());
+        let current_route = current.commit_observed().unwrap().unwrap();
+        assert!(control.socket_for_route(&current_route).is_some());
+        let mut received = [0; 4];
+        let (sent, read) = tokio::join!(a.write_all(b"kept"), b.read_exact(&mut received));
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(&received, b"kept");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repeated_staging_keeps_active_ordered_bytes_and_acks_flowing() {
+    common::with_timeout(common::DEFAULT_TIMEOUT, async {
+        let runtime = common::create_runtime();
+        let (a, b, socket_a, socket_b) = common::create_connected_pair(&runtime).await;
+        let mut a = a.into_async_stream();
+        let mut b = b.into_async_stream();
+        let sender = a.control();
+        let peer = b.control();
+        let active = sender.route_snapshot().unwrap();
+        let (unused, addr) = common::create_bound_socket(&runtime).await;
+        sender
+            .begin_remote_change(&unused, 2, addr)
+            .unwrap()
+            .rollback();
+        let mut candidate = sender
+            .begin_remote_change(&socket_a, 2, active.remote_addr())
+            .unwrap();
+
+        let payload = common::random_payload(32 * 1024);
+        sender.write_ordered(&payload).await.unwrap();
+        peer.write_ordered(b"return").await.unwrap();
+        let mut received = vec![0; payload.len()];
+        let mut reply = [0; 6];
+        let (read, returned, ack, peer_ack) = tokio::join!(
+            b.read_exact(&mut received),
+            a.read_exact(&mut reply),
+            sender.confirm_remote(),
+            peer.confirm_remote(),
+        );
+        read.unwrap();
+        returned.unwrap();
+        ack.unwrap();
+        peer_ack.unwrap();
+        assert_eq!(received, payload);
+        assert_eq!(&reply, b"return");
+        peer.send_message(b"ordinary message").await.unwrap();
+        assert_eq!(
+            a.recv_message().await.unwrap().unwrap(),
+            b"ordinary message"
+        );
+        {
+            let confirmed = candidate.confirmed();
+            tokio::pin!(confirmed);
+            tokio::select! {
+                biased;
+                _ = &mut confirmed => panic!("ordinary active message confirmed the candidate"),
+                _ = std::future::ready(()) => {}
+            }
+            let remote = peer.route_snapshot().unwrap().remote_addr();
+            let peer_candidate = peer.begin_remote_change(&socket_b, 1, remote).unwrap();
+            peer_candidate.probe().await.unwrap();
+            confirmed.await.unwrap();
+            peer_candidate.rollback();
+        }
+        candidate.rollback();
+        assert!(active.same_route(&sender.route_snapshot().unwrap()));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn staged_route_change_rolls_back_without_disrupting_active_route() {
     common::with_timeout(common::DEFAULT_TIMEOUT, async {
         let runtime = common::create_runtime();

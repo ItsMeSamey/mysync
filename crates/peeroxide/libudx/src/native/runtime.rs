@@ -6,7 +6,7 @@ use crate::error::Result;
 
 use super::network::{
     IpFamily, LookupResult, NetworkInterface, NetworkInterfacesWatcher, is_ip, is_ipv4, is_ipv6,
-    lookup, network_interfaces,
+    network_interfaces,
 };
 use super::socket::UdxSocketOptions;
 
@@ -15,6 +15,8 @@ use super::socket::UdxSocketOptions;
 /// External code can retain this handle to create another [`UdxRuntime`] that
 /// shares the same logical runtime context.
 pub struct RuntimeHandle {
+    #[cfg(any(unix, windows))]
+    pub(crate) underlay: Arc<super::underlay::UnderlayManager>,
     pub(crate) bytes_tx: AtomicU64,
     pub(crate) packets_tx: AtomicU64,
     pub(crate) bytes_rx: AtomicU64,
@@ -48,6 +50,8 @@ impl UdxRuntime {
     pub fn new() -> Result<Self> {
         Ok(Self {
             handle: Arc::new(RuntimeHandle {
+                #[cfg(any(unix, windows))]
+                underlay: Arc::new(super::underlay::UnderlayManager::new()),
                 bytes_tx: AtomicU64::new(0),
                 packets_tx: AtomicU64::new(0),
                 bytes_rx: AtomicU64::new(0),
@@ -64,6 +68,75 @@ impl UdxRuntime {
     /// Return a shared handle to this runtime.
     pub fn handle(&self) -> Arc<RuntimeHandle> {
         Arc::clone(&self.handle)
+    }
+
+    /// Prepare exact socket and resolver coverage before enabling VPN routes.
+    /// An incomplete attempt retains its cleanup owner; it never permits routes.
+    #[cfg(unix)]
+    pub async fn prepare_underlay(
+        &self,
+        policy: Arc<super::underlay::UnderlayPolicy>,
+    ) -> std::io::Result<super::underlay::UnderlayCoverageAttempt> {
+        self.handle.underlay.prepare(policy).await
+    }
+
+    /// Recover retained coverage ownership after cancellation or partial failure.
+    #[cfg(unix)]
+    pub fn recover_underlay(&self) -> Option<super::underlay::UnderlayCoverageLease> {
+        self.handle.underlay.recover()
+    }
+
+    /// Recover only the exact policy object's retained coverage ownership.
+    /// Equal numeric epochs do not authorize recovery of another policy.
+    #[cfg(unix)]
+    pub fn recover_underlay_for(
+        &self,
+        policy: &Arc<super::underlay::UnderlayPolicy>,
+    ) -> Option<super::underlay::UnderlayCoverageLease> {
+        self.handle.underlay.recover_for(policy)
+    }
+
+    /// Whether two runtime handles own the same sockets and protection policy.
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handle, &other.handle)
+    }
+
+    /// Whether this runtime requires protected underlay socket and DNS access.
+    /// A preparing or revoked protection policy still requires protection.
+    pub fn underlay_requires_protection(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.handle.underlay.requires_protection()
+        }
+        #[cfg(windows)]
+        {
+            self.handle.underlay.requires_protection()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    /// Resolve through this runtime's ordinary or protected resolver.
+    /// Protected resolution never falls back to the operating-system resolver.
+    pub async fn resolve_underlay(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>> {
+        #[cfg(unix)]
+        {
+            Ok(self.handle.underlay.resolve(host, port).await?)
+        }
+        #[cfg(windows)]
+        {
+            self.handle.underlay.resolve(host, port).await
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(tokio::net::lookup_host((host, port)).await?.collect())
+        }
     }
 
     /// Aggregate UDP traffic counters across sockets created by this runtime.
@@ -116,7 +189,38 @@ impl UdxRuntime {
 
     /// Resolve one IP for `host`, optionally constrained by address family.
     pub async fn lookup(&self, host: &str, family: IpFamily) -> Result<LookupResult> {
-        lookup(host, family).await
+        // A zone suffix needs OS interface resolution, so it follows the same
+        // admission path as hostnames. Plain IP literals require no OS call.
+        let ip = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if !family.matches(ip) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "address family does not match lookup request",
+                )
+                .into());
+            }
+            ip
+        } else {
+            self.resolve_underlay(host, 0)
+                .await?
+                .into_iter()
+                .map(|address| address.ip())
+                .find(|ip| family.matches(*ip))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        format!("no {family:?} address found for {host}"),
+                    )
+                })?
+        };
+        Ok(LookupResult {
+            host: ip,
+            family: if ip.is_ipv4() {
+                IpFamily::Ipv4
+            } else {
+                IpFamily::Ipv6
+            },
+        })
     }
 
     /// Resolve one IPv4 or IPv6 address for `host`.
@@ -136,10 +240,23 @@ impl UdxRuntime {
         &self,
         options: UdxSocketOptions,
     ) -> Result<super::socket::UdxSocket> {
-        Ok(super::socket::UdxSocket::new(
-            options,
-            Arc::clone(&self.handle),
-        ))
+        let socket = super::socket::UdxSocket::new(options, Arc::clone(&self.handle));
+        #[cfg(windows)]
+        socket.declare_destination(None)?;
+        Ok(socket)
+    }
+
+    /// A private, destination-restricted original. All clones and raw/stream
+    /// senders enforce the restriction, including before a VPN operation.
+    #[cfg(windows)]
+    pub(crate) fn create_bounded_udp(
+        &self,
+        options: UdxSocketOptions,
+        peer: std::net::SocketAddr,
+    ) -> Result<super::socket::UdxSocket> {
+        let socket = super::socket::UdxSocket::new(options, Arc::clone(&self.handle));
+        socket.declare_destination(Some(peer))?;
+        Ok(socket)
     }
 
     /// Create a new stream with the given local identifier.

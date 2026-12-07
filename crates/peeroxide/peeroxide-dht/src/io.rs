@@ -362,14 +362,37 @@ pub struct TimeoutEvent {
 
 // ── Private types ─────────────────────────────────────────────────────────────
 
+#[cfg(windows)]
+#[derive(Clone)]
+enum ReplySender {
+    External,
+    Actor(libudx::UdpActorSender),
+    Revoked,
+}
+
+#[cfg(windows)]
+impl ReplySender {
+    fn send(&self, raw: &UdxSocket, data: &[u8], addr: SocketAddr) -> libudx::Result<()> {
+        match self {
+            Self::External => raw.send_to(data, addr),
+            Self::Actor(sender) => sender.enqueue(data, addr, None),
+            Self::Revoked => Err(libudx::UdxError::StreamClosed),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReplyContext {
+    #[cfg(windows)]
+    sender: ReplySender,
     pub(crate) socket_kind: SocketKind,
     pub(crate) socket: UdxSocket,
 }
 
 /// Bundled parameters for `send_reply_internal` to stay under clippy's argument limit.
 struct ReplyInternalParams {
+    #[cfg(windows)]
+    sender: ReplySender,
     socket_kind: SocketKind,
     socket_override: Option<UdxSocket>,
     tid: u16,
@@ -381,6 +404,8 @@ struct ReplyInternalParams {
 }
 
 struct InflightEntry {
+    #[cfg(windows)]
+    actor_original: Option<libudx::UdpActorSender>,
     tid: u16,
     to: Ipv4Peer,
     addr: SocketAddr,
@@ -458,7 +483,98 @@ impl CongestionWindow {
 
 // ── Io ────────────────────────────────────────────────────────────────────────
 
+// Only Io owns revocation. Socket clones and prepared attempts cannot prolong admission.
+#[derive(Clone, Debug)]
+pub(crate) struct ListenerLease(Arc<std::sync::RwLock<bool>>);
+
+impl ListenerLease {
+    pub(crate) fn while_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let live = self.0.try_read().ok()?;
+        if !*live {
+            return None;
+        }
+        let value = f();
+        drop(live);
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn listener_replacement_and_owner_drop_revoke_existing_admission() {
+    let mut owner = ListenerOwner::new();
+    let first = owner.0.clone();
+    let writer = first.0.write().unwrap();
+    assert!(
+        first
+            .while_current(|| panic!("contended listener published"))
+            .is_none()
+    );
+    drop(writer);
+    assert_eq!(first.while_current(|| 7), Some(7));
+    owner.revoke();
+    assert!(
+        first
+            .while_current(|| panic!("revoked listener published"))
+            .is_none()
+    );
+    owner = ListenerOwner::new();
+    let second = owner.0.clone();
+    assert!(first.while_current(|| ()).is_none());
+    assert!(second.while_current(|| ()).is_some());
+    drop(owner);
+    assert!(
+        second
+            .while_current(|| panic!("unowned listener published"))
+            .is_none()
+    );
+}
+
+struct ListenerOwner(ListenerLease);
+
+impl ListenerOwner {
+    fn new() -> Self {
+        Self(ListenerLease(Arc::new(std::sync::RwLock::new(true))))
+    }
+
+    fn revoke(&self) {
+        *self
+            .0
+            .0
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = false;
+    }
+}
+
+impl Drop for ListenerOwner {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct DhtOriginalPair(tokio::sync::watch::Receiver<Option<[libudx::UdpActorOriginal; 2]>>);
+
+#[cfg(windows)]
+impl DhtOriginalPair {
+    /// A synchronous observation. The native operation must check both originals
+    /// and the live epoch again inside its admission transaction.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self(tokio::sync::watch::channel(None).1)
+    }
+    pub fn snapshot(&self) -> Option<[libudx::UdpActorOriginal; 2]> {
+        self.0.borrow().clone()
+    }
+}
+
 pub struct Io {
+    #[cfg(windows)]
+    originals: tokio::sync::watch::Sender<Option<[libudx::UdpActorOriginal; 2]>>,
+    #[cfg(windows)]
+    actor_epoch: Option<libudx::UdpActorEpoch>,
+    listener_owner: ListenerOwner,
     runtime: Arc<RuntimeHandle>,
     config: IoConfig,
     client_socket: UdxSocket,
@@ -487,6 +603,11 @@ pub struct Io {
 }
 
 impl Io {
+    #[cfg(windows)]
+    pub(crate) fn watch_originals(&self) -> DhtOriginalPair {
+        DhtOriginalPair(self.originals.subscribe())
+    }
+
     pub(crate) fn inflight_len(&self) -> usize {
         self.inflight.len()
     }
@@ -509,11 +630,24 @@ impl Io {
 
         let tid: u16 = rand::random();
 
+        #[cfg(windows)]
+        let epoch = libudx::UdpActorEpoch::default();
+        #[cfg(windows)]
+        let originals = tokio::sync::watch::channel(Some([
+            epoch.witness(&client_socket),
+            epoch.witness(&server_socket),
+        ]))
+        .0;
         Ok(Io {
+            #[cfg(windows)]
+            originals,
             runtime: runtime.handle(),
             config: config.clone(),
             client_socket,
             server_socket,
+            #[cfg(windows)]
+            actor_epoch: Some(epoch),
+            listener_owner: ListenerOwner::new(),
             client_rx,
             server_rx,
             client_rx_open: true,
@@ -553,7 +687,6 @@ impl Io {
         if self.suspended {
             return Ok(());
         }
-        self.suspended = true;
 
         // Swap in fresh unbound handles before closing the old shared
         // sockets. Every clone of the old UdxSocket observes the close, while
@@ -561,6 +694,13 @@ impl Io {
         let runtime = UdxRuntime::shared(Arc::clone(&self.runtime));
         let next_client = runtime.create_socket().await?;
         let next_server = runtime.create_socket().await?;
+        #[cfg(windows)]
+        {
+            drop(self.actor_epoch.take());
+            self.originals.send_replace(None);
+        }
+        self.listener_owner.revoke();
+        self.suspended = true;
         let old_client = std::mem::replace(&mut self.client_socket, next_client);
         let old_server = std::mem::replace(&mut self.server_socket, next_server);
 
@@ -578,8 +718,10 @@ impl Io {
         self.cycle_events.clear();
         self.congestion.clear();
 
-        old_client.close().await?;
-        old_server.close().await?;
+        let client_close = old_client.close().await;
+        let server_close = old_server.close().await;
+        client_close?;
+        server_close?;
         Ok(())
     }
 
@@ -607,8 +749,36 @@ impl Io {
         self.client_rx = self.client_socket.recv_start_bounded()?;
         self.server_rx_open = true;
         self.client_rx_open = true;
+        #[cfg(windows)]
+        {
+            let epoch = libudx::UdpActorEpoch::default();
+            let pair = [
+                epoch.witness(&self.client_socket),
+                epoch.witness(&self.server_socket),
+            ];
+            self.actor_epoch = Some(epoch);
+            self.originals.send_replace(Some(pair));
+        }
+        self.listener_owner = ListenerOwner::new();
         self.suspended = false;
         Ok(())
+    }
+
+    pub(crate) fn revoke_listener(&mut self) {
+        #[cfg(windows)]
+        {
+            drop(self.actor_epoch.take());
+            self.originals.send_replace(None);
+        }
+        self.listener_owner.revoke();
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    pub(crate) fn listener_lease(&self) -> ListenerLease {
+        self.listener_owner.0.clone()
     }
 
     pub fn server_socket(&self) -> UdxSocket {
@@ -673,7 +843,7 @@ impl Io {
                 ?socket_kind,
                 "IO::recv raw datagram"
             );
-            if let Some(event) = self.process_datagram(datagram, socket_kind) {
+            if let Some(event) = self.process_datagram(datagram, socket_kind, true) {
                 return Some(event);
             }
         }
@@ -808,6 +978,8 @@ impl Io {
             return None;
         }
 
+        #[cfg(windows)]
+        let epoch = self.actor_epoch.as_ref()?;
         let addr_str = format!("{}:{}", params.to.host, params.to.port);
         let addr: SocketAddr = addr_str.parse().ok()?;
 
@@ -867,6 +1039,11 @@ impl Io {
         let timeout = params.timeout_ms.map(Duration::from_millis);
         let initial_timeout = timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS));
         let entry = InflightEntry {
+            #[cfg(windows)]
+            actor_original: Some(epoch.sender(match socket_kind {
+                SocketKind::Client => &self.client_socket,
+                SocketKind::Server => &self.server_socket,
+            })),
             tid,
             to: params.to,
             addr,
@@ -997,6 +1174,8 @@ impl Io {
         });
 
         self.inflight.push(InflightEntry {
+            #[cfg(windows)]
+            actor_original: None,
             tid,
             to: params.to,
             addr,
@@ -1029,7 +1208,7 @@ impl Io {
         self.wire
             .bytes_received
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.process_datagram(Datagram { data, addr }, SocketKind::Client)
+        self.process_datagram(Datagram { data, addr }, SocketKind::Client, false)
     }
 
     /// Send a reply to an incoming request.
@@ -1040,6 +1219,8 @@ impl Io {
             &req.from,
             ReplyInternalParams {
                 socket_kind,
+                #[cfg(windows)]
+                sender: req.reply_ctx.sender.clone(),
                 socket_override: Some(req.reply_ctx.socket.clone()),
                 tid: req.tid,
                 target: req.target,
@@ -1076,6 +1257,12 @@ impl Io {
             to,
             ReplyInternalParams {
                 socket_kind: ctx.socket_kind,
+                #[cfg(windows)]
+                sender: if socket_override.is_some() {
+                    ReplySender::External
+                } else {
+                    ctx.sender
+                },
                 socket_override: Some(socket),
                 tid,
                 target,
@@ -1214,7 +1401,13 @@ impl Io {
         };
 
         let buffer_len = buffer.len() as u64;
-        if let Err(e) = socket.send_to(&buffer, addr) {
+        #[cfg(windows)]
+        let result = self
+            .reply_sender(socket_kind, socket_override.is_none())
+            .send(socket, &buffer, addr);
+        #[cfg(not(windows))]
+        let result = socket.send_to(&buffer, addr);
+        if let Err(e) = result {
             tracing::warn!(err = %e, "relay: send_to failed");
             return false;
         }
@@ -1296,6 +1489,8 @@ impl Io {
             to,
             ReplyInternalParams {
                 socket_kind,
+                #[cfg(windows)]
+                sender: self.reply_sender(socket_kind, socket.is_none()),
                 socket_override: socket.cloned(),
                 tid,
                 target,
@@ -1311,6 +1506,12 @@ impl Io {
 
     /// Destroy the IO layer, closing both sockets.
     pub async fn destroy(mut self) -> IoResult<()> {
+        #[cfg(windows)]
+        {
+            drop(self.actor_epoch.take());
+            self.originals.send_replace(None);
+        }
+        self.listener_owner.revoke();
         self.destroying = true;
         for entry in self.inflight.drain(..) {
             self.congestion.recv();
@@ -1415,7 +1616,11 @@ impl Io {
         };
 
         let bytes_len = bytes.len() as u64;
-        if let Err(e) = socket.send_to(&bytes, addr) {
+        #[cfg(windows)]
+        let result = params.sender.send(socket, &bytes, addr);
+        #[cfg(not(windows))]
+        let result = socket.send_to(&bytes, addr);
+        if let Err(e) = result {
             tracing::warn!(err = %e, "send_reply_internal: send_to failed");
         } else {
             self.wire.bytes_sent.fetch_add(bytes_len, Ordering::Relaxed);
@@ -1448,16 +1653,31 @@ impl Io {
 
         self.congestion.send();
 
+        #[cfg(not(windows))]
         let socket = match socket_kind {
             SocketKind::Client => &self.client_socket,
             SocketKind::Server => &self.server_socket,
         };
 
         let buffer_len = buffer.len() as u64;
+        #[cfg(not(windows))]
         let send_result = match ttl {
             Some(ttl) => socket.send_to_with_ttl(&buffer, addr, ttl),
             None => socket.send_to(&buffer, addr),
         };
+        #[cfg(windows)]
+        let send_result = self.inflight[idx]
+            .actor_original
+            .as_ref()
+            .ok_or_else(|| {
+                libudx::UdxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "external one-shot socket cannot retry",
+                ))
+            })
+            .and_then(|source| source.enqueue(&buffer, addr, ttl));
+        #[cfg(windows)]
+        let _ = socket_kind;
         if let Err(e) = send_result {
             tracing::warn!(err = %e, "send_inflight_at: send_to failed");
         } else {
@@ -1467,8 +1687,28 @@ impl Io {
         }
     }
 
+    #[cfg(windows)]
+    fn reply_sender(&self, kind: SocketKind, owned: bool) -> ReplySender {
+        if !owned {
+            return ReplySender::External;
+        }
+        let Some(epoch) = self.actor_epoch.as_ref() else {
+            return ReplySender::Revoked;
+        };
+        let original = match kind {
+            SocketKind::Client => &self.client_socket,
+            SocketKind::Server => &self.server_socket,
+        };
+        ReplySender::Actor(epoch.sender(original))
+    }
+
     /// Decode and dispatch a datagram from either socket.
-    fn process_datagram(&mut self, datagram: Datagram, socket_kind: SocketKind) -> Option<IoEvent> {
+    fn process_datagram(
+        &mut self,
+        datagram: Datagram,
+        socket_kind: SocketKind,
+        _actor_ingress: bool,
+    ) -> Option<IoEvent> {
         if datagram.data.len() < 2 || datagram.data.len() > MAX_DHT_DATAGRAM_SIZE {
             return None;
         }
@@ -1516,6 +1756,8 @@ impl Io {
                             &from_clone,
                             ReplyInternalParams {
                                 socket_kind,
+                                #[cfg(windows)]
+                                sender: self.reply_sender(socket_kind, _actor_ingress),
                                 socket_override: None,
                                 tid,
                                 target,
@@ -1550,6 +1792,8 @@ impl Io {
                     target: req.target,
                     value: req.value,
                     reply_ctx: ReplyContext {
+                        #[cfg(windows)]
+                        sender: self.reply_sender(socket_kind, _actor_ingress),
                         socket_kind,
                         socket,
                     },

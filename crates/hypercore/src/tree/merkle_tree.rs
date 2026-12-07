@@ -38,6 +38,8 @@ pub(crate) struct MerkleTree {
 }
 
 pub(super) const NODE_SIZE: u64 = 40;
+// Bound each storage write while amortizing the disk backend's durable sync.
+const MAX_FLUSH_NODES: usize = (64 * 1024) / NODE_SIZE as usize;
 // Every persisted Merkle node is addressed as `index * NODE_SIZE`. Reject
 // larger flat-tree indices before arithmetic can wrap the storage offset.
 pub(crate) const MAX_TREE_INDEX: u64 = u64::MAX / NODE_SIZE;
@@ -240,8 +242,7 @@ impl MerkleTree {
     pub(crate) fn encode_flush_checkpoint(
         checkpoint: &MerkleTreeFlushCheckpoint,
     ) -> Result<Box<[StoreInfo]>, HypercoreError> {
-        let mut infos_to_flush =
-            Vec::with_capacity(checkpoint.unflushed.len() + usize::from(checkpoint.truncated));
+        let mut infos_to_flush = Vec::new();
         if checkpoint.truncated {
             let offset = if checkpoint.truncate_to == 0 {
                 0
@@ -250,21 +251,49 @@ impl MerkleTree {
             };
             infos_to_flush.push(StoreInfo::new_truncate(Store::Tree, offset));
         }
-        for (_, node) in checkpoint.unflushed.iter() {
-            let buffer = (|| {
-                let hash = as_array::<32>(&node.hash)?;
-                Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
-                    node.length.as_fixed_width(),
-                    hash
-                ))
-            })()?;
-            let offset =
-                node.index
-                    .checked_mul(NODE_SIZE)
-                    .ok_or_else(|| HypercoreError::BadArgument {
-                        context: "Merkle tree flush offset overflow".into(),
-                    })?;
-            infos_to_flush.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
+        // Disk writes sync individually. Group only adjacent dirty nodes: filling
+        // gaps would overwrite persisted nodes that are absent from this checkpoint.
+        // Borrow the checkpoint so an encoding or storage failure remains retryable.
+        let mut nodes: Vec<_> = checkpoint.unflushed.iter().map(|(_, node)| node).collect();
+        nodes.sort_unstable_by_key(|node| node.index);
+        let mut start = 0;
+        while start < nodes.len() {
+            let mut end = start + 1;
+            while end < nodes.len()
+                && end - start < MAX_FLUSH_NODES
+                && nodes[end - 1].index.checked_add(1) == Some(nodes[end].index)
+            {
+                end += 1;
+            }
+            let mut buffer = Vec::with_capacity((end - start) * NODE_SIZE as usize);
+            for node in &nodes[start..end] {
+                let encoded = (|| {
+                    let hash = as_array::<32>(&node.hash)?;
+                    Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
+                        node.length.as_fixed_width(),
+                        hash
+                    ))
+                })()?;
+                buffer.extend_from_slice(&encoded);
+            }
+            let offset = nodes[start].index.checked_mul(NODE_SIZE).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Merkle tree flush offset overflow".into(),
+                }
+            })?;
+            // Check the final node too; a contiguous run must not hide an invalid
+            // address that the original per-node encoder would have rejected.
+            nodes[end - 1].index.checked_mul(NODE_SIZE).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Merkle tree flush offset overflow".into(),
+                }
+            })?;
+            infos_to_flush.push(StoreInfo::new_content_owned(
+                Store::Tree,
+                offset,
+                buffer.into_boxed_slice(),
+            ));
+            start = end;
         }
         Ok(infos_to_flush.into_boxed_slice())
     }
@@ -2504,6 +2533,67 @@ impl NodeQueue {
 #[cfg(test)]
 mod storage_codec_tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_batches_preserve_sparse_bytes_truncation_and_write_bound() {
+        let mut checkpoint = MerkleTreeFlushCheckpoint {
+            unflushed: IntMap::new(),
+            truncated: true,
+            truncate_to: 1_000,
+        };
+        // A reversed insertion order, a run larger than one 64 KiB write, and
+        // one isolated node exercise ordering, the write bound, and a real gap.
+        for index in (10u64..1_650).rev().chain(std::iter::once(1_652)) {
+            checkpoint
+                .unflushed
+                .insert(index, block_node(index, &index.to_le_bytes()));
+        }
+        let infos = MerkleTree::encode_flush_checkpoint(&checkpoint).unwrap();
+        assert_eq!(infos.len(), 4, "one truncation and three bounded writes");
+        assert_eq!(infos[0].info_type, crate::common::StoreInfoType::Size);
+        assert!(infos[0].miss);
+        assert_eq!(infos[0].index, 1_999 * NODE_SIZE);
+
+        let mut expected = vec![0xA5; 2_004 * NODE_SIZE as usize];
+        expected.truncate(1_999 * NODE_SIZE as usize);
+        for (_, node) in checkpoint.unflushed.iter() {
+            let offset = node.index as usize * NODE_SIZE as usize;
+            expected[offset..offset + 8].copy_from_slice(&node.length.to_le_bytes());
+            expected[offset + 8..offset + NODE_SIZE as usize].copy_from_slice(&node.hash);
+        }
+
+        let mut actual = vec![0xA5; 2_004 * NODE_SIZE as usize];
+        actual.truncate(infos[0].index as usize);
+        for info in &infos[1..] {
+            assert_eq!(info.store, Store::Tree);
+            assert_eq!(info.info_type, crate::common::StoreInfoType::Content);
+            assert!(!info.miss);
+            let bytes = info.data.as_ref().unwrap();
+            assert!(!bytes.is_empty() && bytes.len() <= 64 * 1024);
+            assert_eq!(bytes.len() % NODE_SIZE as usize, 0);
+            assert_eq!(info.length, Some(bytes.len() as u64));
+            let offset = info.index as usize;
+            actual[offset..offset + bytes.len()].copy_from_slice(bytes);
+            for (i, encoded) in bytes
+                .as_chunks::<{ NODE_SIZE as usize }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let index = info.index / NODE_SIZE + i as u64;
+                let decoded = node_from_bytes(&index, encoded).unwrap();
+                let original = checkpoint.unflushed.get(index).unwrap();
+                assert_eq!(decoded.length, original.length);
+                assert_eq!(decoded.hash, original.hash);
+            }
+        }
+        assert_eq!(
+            actual, expected,
+            "untouched tree gaps must retain their bytes"
+        );
+        assert_eq!(checkpoint.unflushed.len(), 1_641);
+        assert!(checkpoint.truncated);
+    }
 
     #[test]
     fn flush_checkpoint_restores_pending_nodes_without_cloning_tree_state() {

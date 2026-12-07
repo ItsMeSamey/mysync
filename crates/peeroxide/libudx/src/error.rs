@@ -13,6 +13,9 @@ pub enum UdxError {
     /// The stream has been closed or destroyed.
     #[error("stream closed")]
     StreamClosed,
+    /// The original underlay operation requires a protected resolver that is unavailable.
+    #[error("protected underlay DNS is unavailable")]
+    ProtectedDnsUnavailable,
     /// An underlying I/O error from the operating system or tokio.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

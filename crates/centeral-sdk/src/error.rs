@@ -12,6 +12,21 @@ pub enum Error {
     Rejected { code: String, message: String },
     #[error("IPC protocol error: {0}")]
     Protocol(String),
+    #[error("unsupported terminal version {version}; update Centeral")]
+    UnsupportedTerminalVersion { version: u16 },
+    #[error(
+        "Could not confirm terminal support. Check that Centeral is running and up to date. {source}"
+    )]
+    TerminalSupportUnavailable {
+        #[source]
+        source: Box<Error>,
+    },
+    #[error("{source}; could not release the prepared forward: {cleanup}")]
+    ForwardAdmissionCleanup {
+        #[source]
+        source: Box<Error>,
+        cleanup: Box<Error>,
+    },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

@@ -80,13 +80,13 @@ pub use peer_info::{PeerInfo, Priority};
 pub use swarm::{
     ClientConnectionStats, DiscoverySession, JoinOpts, PeerFirewall, ServerConnectionStats,
     SwarmConfig, SwarmConnection, SwarmConnectionState, SwarmConnectionStats, SwarmConnections,
-    SwarmHandle, SwarmPeers, SwarmStats, TopicStatus, spawn,
+    SwarmHandle, SwarmPeers, SwarmStats, TopicStatus, spawn, spawn_with_runtime,
 };
 
 // Re-export commonly used types from peeroxide-dht.
 pub use peeroxide_dht::crypto::hash as discovery_key;
 pub use peeroxide_dht::hyperdht::{
-    DEFAULT_BOOTSTRAP, HyperDhtHandle, ImmutablePutResult, KeyPair, MutableGetResult,
-    MutablePutResult,
+    DEFAULT_BOOTSTRAP, HyperDhtHandle, ImmutablePutResult, KeyPair, LateLanAuthorized,
+    LateLanRearm, LateLanRefreshSnapshot, LateLanStage, MutableGetResult, MutablePutResult,
 };
 pub use peeroxide_dht::messages::Ipv4Peer;

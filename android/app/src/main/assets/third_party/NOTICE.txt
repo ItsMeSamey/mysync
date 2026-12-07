@@ -1,0 +1,14 @@
+Third-party notices included in this Android application
+
+Material Design navigation icons (Apache-2.0):
+  third_party/material_icons/NOTICE.txt
+  third_party/material_icons/LICENSE.txt
+
+Peeroxide networking dependencies (including linked libudx and libuv):
+  third_party/peeroxide/THIRD_PARTY_NOTICES
+
+Endpoint DNS libraries (smoltcp, managed, heapless, hash32):
+  third_party/endpoint_dns/THIRD_PARTY_NOTICES
+
+The referenced files retain their original copyright and license text.
+This index describes these bundled assets; it is not a complete dependency list.

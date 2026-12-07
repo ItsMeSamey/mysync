@@ -1,0 +1,20 @@
+pub mod account;
+#[cfg(any(feature = "desktop", feature = "tui"))]
+pub mod installed_app_search;
+mod backend;
+pub mod net;
+pub mod service;
+#[cfg(feature = "tui")]
+pub mod tui;
+
+#[cfg(test)]
+#[path = "app/features/transfer_goodput.rs"]
+mod transfer_goodput;
+
+// The owned fixture includes the unchanged desktop Controller beside its
+// original private Provider pair, following transfer_goodput's convention.
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+extern crate self as centeral;
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "app/features/shared_folders_fixture.rs"]
+mod shared_folders_fixture;

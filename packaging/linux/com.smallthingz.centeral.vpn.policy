@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+    "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>Centeral</vendor>
+  <icon_name>network-vpn</icon_name>
+  <action id="com.smallthingz.centeral.vpn.internet-exit">
+    <description>Allow Centeral to host an Internet exit connection</description>
+    <message>Administrator authentication is required to create a temporary Centeral VPN interface and forwarding rules for Internet access. Access to private networks is excluded.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--internet-only-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.private-network-exit">
+    <description>Allow Centeral to host an exit connection with private-network access</description>
+    <message>Administrator authentication is required to create a temporary Centeral VPN interface and forwarding rules allowing Internet and private-network access. Connected clients may reach devices on this computer's local networks.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--private-networks-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.recover-exit">
+    <description>Clean up an earlier Centeral exit connection</description>
+    <message>Administrator authentication is required to reconcile and remove resources belonging to an earlier Centeral exit connection for this user. This does not start a new connection.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--recover-exit-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.device-mesh">
+    <description>Connect this computer to selected own-account devices</description>
+    <message>Administrator authentication is required to create a temporary Centeral interface and routes to selected devices. If device names are enabled, Centeral also configures temporary DNS for this account's device names. This does not enable Internet exit access or forwarding between other devices.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--device-mesh-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.device-subnet-router">
+    <description>Share one approved IPv4 subnet with a linked Centeral device</description>
+    <message>Administrator authentication is required to create a temporary Centeral interface, routes and scoped forwarding and address translation for one linked device's access to one approved connected IPv4 subnet. This does not enable Internet exit access, DNS changes or global forwarding.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--device-subnet-router-stdio-v1</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,77 @@
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.work.DisableCachingByDefault
+
+@DisableCachingByDefault(because = "Admits one current build or an explicitly qualified retained host bridge")
+abstract class AdmitMainRustJni extends Exec {
+    @OutputDirectory abstract DirectoryProperty getJniDirectory()
+    @OutputDirectory abstract DirectoryProperty getAssetsDirectory()
+}
+
+def root = layout.projectDirectory.dir("../..").asFile.canonicalFile
+def helper = new File(root, "scripts/stage_android_host_bridge.py")
+def buildDirProvider = layout.buildDirectory
+def selected = providers.gradleProperty("centeralAndroidAbi").orElse("arm64-v8a")
+def ndkHome = androidComponents.sdkComponents.ndkDirectory
+def tags = ["arm64-v8a": "Arm64V8a", "armeabi-v7a": "ArmeabiV7a", x86: "X86", x86_64: "X86_64"]
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def v = variant.name
+    def suffix = [debug: "Debug", release: "Release", qa: "Qa"][v]
+    if (suffix == null) return // Not even a Debug-fallback input for layoutFixture.
+
+    def abi = selected.get()
+    def tag = tags[abi]
+    if (!tag) throw new GradleException("Unsupported Main Android ABI: ${abi}")
+    def reuse = providers.gradleProperty("centeralRustJni${suffix}ReuseReceipt")
+    def gateName = "admit${suffix}RustJni${tag}"
+    def common = { -> ["python3", "-B", helper.absolutePath, buildDirProvider.get().asFile.absolutePath, v, abi] }
+    def buildJni = tasks.register("buildRust${suffix}", Exec) {
+        doNotTrackState("A fresh cargo-ndk candidate must come from this invocation")
+        workingDir(root)
+        onlyIf("no qualified retained receipt supplied") { !reuse.isPresent() }
+        doFirst {
+            def ndk = ndkHome.get().asFile
+            if (ndk.name != "29.0.14206865") throw new GradleException("Unexpected NDK: ${ndk}")
+            environment("ANDROID_NDK_HOME", ndk.absolutePath)
+            environment("ANDROID_NDK_ROOT", ndk.absolutePath)
+            ext.freshTicket = UUID.randomUUID().toString()
+            commandLine(common() + ["build", ext.freshTicket])
+        }
+    }
+    def gate = tasks.register(gateName, AdmitMainRustJni) {
+        dependsOn(buildJni)
+        doNotTrackState("Never admit last run's files as this run's qualification")
+        jniDirectory.set(buildDirProvider.dir("generated/hostBridge/${v}/${abi}/jni"))
+        assetsDirectory.set(buildDirProvider.dir("generated/hostBridge/${v}/${abi}/assets"))
+        workingDir(root)
+        doFirst {
+            def origin
+            if (reuse.isPresent()) {
+                def r = new File(reuse.get())
+                origin = ["reuse", UUID.randomUUID().toString(), (r.isAbsolute() ? r : new File(root, reuse.get())).absolutePath]
+            } else {
+                def t = buildJni.get()
+                if (t.state.failure || t.state.skipped || !t.state.didWork || !t.ext.has("freshTicket"))
+                    throw new GradleException("Cannot admit a skipped or failed buildRust${suffix} without a qualified receipt")
+                origin = ["fresh", t.ext.freshTicket]
+            }
+            commandLine(common() + ["admit", jniDirectory.get().asFile.absolutePath,
+                        assetsDirectory.get().asFile.absolutePath] + origin)
+        }
+    }
+    // A direct buildRust invocation also completes qualification/publication.
+    buildJni.configure { finalizedBy(gate) }
+    tasks.register("stage${suffix}RustJniNotices") { dependsOn(gate) }
+    variant.sources.jniLibs.addGeneratedSourceDirectory(gate) { it.jniDirectory }
+    variant.sources.assets.addGeneratedSourceDirectory(gate) { it.assetsDirectory }
+    tasks.matching { it.name == "pre${suffix}Build" }.configureEach {
+        dependsOn(gate)
+        doFirst {
+            def s = gate.get().state
+            if (s.failure || s.skipped || !s.didWork) throw new GradleException("Missing current ${gateName} admission")
+        }
+    }
+}

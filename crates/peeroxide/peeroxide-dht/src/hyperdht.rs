@@ -22,7 +22,7 @@ use crate::crypto::{
     NS_ANNOUNCE, NS_MUTABLE_PUT, NS_UNANNOUNCE, ann_signable, hash, mutable_signable,
     sign_detached, verify_detached,
 };
-use crate::holepuncher::{HolepunchEvent, Holepuncher, PunchKind, match_address};
+use crate::holepuncher::{HolepunchEvent, Holepuncher, PunchKind};
 use crate::hyperdht_messages::{
     ANNOUNCE, AnnounceMessage, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, ERROR_VERSION_MISMATCH,
     FIND_PEER, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN, HandshakeMessage, HolepunchInfo,
@@ -34,6 +34,7 @@ use crate::hyperdht_messages::{
     encode_announce_to_bytes, encode_hyper_peer_to_bytes, encode_mutable_put_request_to_bytes,
     encode_plugin_request_to_bytes,
 };
+use crate::lan_candidates::rank_candidates;
 use crate::messages::Ipv4Peer;
 use crate::noise::Keypair as NoiseKeypair;
 use crate::noise_wrap::{NoiseWrap, NoiseWrapResult};
@@ -43,6 +44,9 @@ use crate::persistent::{
 };
 use crate::protomux::Mux;
 use crate::query::QueryReply;
+use crate::route_observation::{LocalCandidateEvidence, RouteObservationState};
+pub use crate::route_observation::{PeerRouteObservationHandle, SelectedRouteObservation};
+mod late_lan;
 use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
 use crate::routing_table::K;
 use crate::rpc::{
@@ -52,6 +56,20 @@ use crate::rpc::{
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
 use crate::socket_pool::{SocketPool, SocketPoolStatsCounters};
+#[cfg(feature = "owned-relay-fixture")]
+#[doc(hidden)]
+pub use late_lan::fixture::{OwnedProofGate, owned_fresh_relay_pair, owned_relay_pair};
+pub use late_lan::{
+    LateLanAuthorized, LateLanObservation, LateLanProofStage, LateLanRearm, LateLanRefreshSnapshot,
+    LateLanStage,
+};
+
+#[path = "forwarding_retirement.rs"]
+mod forwarding_retirement;
+#[path = "fresh_retry.rs"]
+mod fresh_retry;
+#[path = "setup_retirement.rs"]
+mod setup_retirement;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -83,6 +101,7 @@ pub(crate) fn next_stream_id() -> Result<u32, HyperDhtError> {
 }
 
 fn next_stream_id_from(counter: &AtomicU64) -> Result<u32, HyperDhtError> {
+    #[allow(deprecated, reason = "try_update requires Rust 1.95")]
     let id = counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             (current <= u64::from(u32::MAX)).then_some(current + 1)
@@ -941,6 +960,81 @@ impl fmt::Debug for ConnectResult {
     }
 }
 
+struct DiscoveredDirectRoute {
+    transport: ConnectResult,
+    local_candidate: Option<LocalCandidateEvidence>,
+    preferred_probe: bool,
+}
+
+impl DiscoveredDirectRoute {
+    fn unselected(transport: ConnectResult) -> Self {
+        Self {
+            transport,
+            local_candidate: None,
+            preferred_probe: false,
+        }
+    }
+}
+
+// Called only with addresses from the authenticated Noise payload. Preserve the
+// usable-address, actual interface/mask, deduplication and ranking bounds.
+fn mask_ranked_local_candidates(
+    advertised: &[Ipv4Peer],
+    interfaces: &[libudx::NetworkInterface],
+) -> Vec<(Ipv4Peer, LocalCandidateEvidence)> {
+    let eligible = advertised
+        .iter()
+        .filter(|address| usable_lan_address(address))
+        .cloned()
+        .collect::<Vec<_>>();
+    rank_candidates(&eligible, interfaces, true, false)
+        .into_iter()
+        .filter_map(|selected| {
+            let subnet = selected.subnet?;
+            let endpoint =
+                SocketAddr::new(selected.address.host.parse().ok()?, selected.address.port);
+            Some((
+                selected.address,
+                LocalCandidateEvidence {
+                    endpoint,
+                    local_address: subnet.local_address,
+                    netmask: subnet.netmask,
+                    prefix_len: subnet.prefix_len,
+                    interface_index: subnet.interface_index,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn mask_ranked_local_candidate(
+    advertised: &[Ipv4Peer],
+    interfaces: &[libudx::NetworkInterface],
+) -> Option<(Ipv4Peer, Option<LocalCandidateEvidence>)> {
+    mask_ranked_local_candidates(advertised, interfaces)
+        .into_iter()
+        .next()
+        .map(|(address, evidence)| (address, Some(evidence)))
+        .or_else(|| {
+            advertised
+                .iter()
+                .find(|address| usable_lan_address(address))
+                .cloned()
+                .map(|address| (address, None))
+        })
+}
+
+fn observed_local_candidate(
+    candidates: &[(Ipv4Peer, LocalCandidateEvidence)],
+    address: &Ipv4Peer,
+) -> Option<LocalCandidateEvidence> {
+    let endpoint = SocketAddr::new(address.host.parse().ok()?, address.port);
+    candidates
+        .iter()
+        .map(|(_, evidence)| *evidence)
+        .find(|evidence| evidence.endpoint == endpoint)
+}
+
 struct HandshakeCandidate {
     relay: Ipv4Peer,
     target: [u8; 32],
@@ -1178,7 +1272,9 @@ pub struct PeerConnection {
     /// data streams (matching Node.js behaviour).
     pub socket: UdxSocket,
     _relay_task: Option<RelayTask>,
+    late_lan: Option<Arc<late_lan::Session>>,
     _route_lease: Option<RouteLease>,
+    _route_observation: Arc<RouteObservationState>,
 }
 
 /// Cloneable control for the blind-relay control task attached to a peer
@@ -1269,6 +1365,8 @@ impl PeerConnection {
             socket,
             _relay_task: relay_task.map(RelayTask::new),
             _route_lease: None,
+            late_lan: None,
+            _route_observation: Arc::new(RouteObservationState::default()),
         }
     }
 
@@ -1287,7 +1385,20 @@ impl PeerConnection {
             socket,
             _relay_task: relay_task.map(RelayTask::new),
             _route_lease: None,
+            late_lan: None,
+            _route_observation: Arc::new(RouteObservationState::default()),
         }
+    }
+
+    /// Obtain a candidate staging handle scoped to this Noise session and relay route.
+    pub fn late_lan_rearm(&self) -> Option<LateLanRearm> {
+        self.negotiable_lan_rearm()
+            .filter(LateLanRearm::legacy_supported)
+    }
+
+    /// Obtain this relay session’s negotiated LAN staging capability, including refresh-only sessions.
+    pub fn negotiable_lan_rearm(&self) -> Option<LateLanRearm> {
+        self.late_lan.as_ref().map(late_lan::Session::handle)
     }
 
     /// Take a one-shot signal that resolves when the underlying UDX stream closes.
@@ -1302,6 +1413,25 @@ impl PeerConnection {
     /// even when the encrypted stream has been moved to another owner.
     pub fn transport_control(&self) -> libudx::UdxStreamControl {
         self.stream.transport_control()
+    }
+
+    /// Observe selected authenticated candidate provenance for the current route.
+    /// Constructors without selection evidence return an empty observation.
+    pub fn route_observation_handle(&self) -> PeerRouteObservationHandle {
+        PeerRouteObservationHandle::new(
+            self.transport_control(),
+            Arc::clone(&self._route_observation),
+        )
+    }
+
+    /// Called only after authenticated SecretStream establishment for the exact
+    /// selected candidate. Public ConnectResult construction conveys no evidence.
+    pub(crate) fn record_local_candidate(&self, evidence: LocalCandidateEvidence) -> bool {
+        let Some(route) = self.transport_control().route_snapshot() else {
+            return false;
+        };
+        self.route_observation_handle()
+            .publish_committed(route, evidence)
     }
 
     /// Return a cloneable writer for an immediate encrypted keepalive.
@@ -1362,6 +1492,9 @@ impl PeerConnection {
         self._relay_task
             .as_ref()
             .is_some_and(|relay| relay.active.load(Ordering::Acquire))
+            && !self
+                .negotiable_lan_rearm()
+                .is_some_and(|handle| handle.is_on_promoted_route())
     }
 
     /// Return a cloneable handle for this connection's relay control task.
@@ -1448,6 +1581,7 @@ impl PooledPeerConnection {
 
     /// Decrement the advisory pool reference count, saturating at zero.
     pub fn inactive(&self) {
+        #[allow(deprecated, reason = "try_update requires Rust 1.95")]
         let _ = self
             .inner
             .refs
@@ -2314,6 +2448,7 @@ pub struct HyperDhtHandle {
     bind_host: Arc<str>,
     runtime_handle: Arc<libudx::RuntimeHandle>,
     active_connections: Arc<Mutex<Vec<libudx::UdxStreamControl>>>,
+    setup_registry: Arc<setup_retirement::SetupRegistry>,
     raw_streams: Arc<Mutex<Vec<libudx::UdxStreamControl>>>,
     router: Arc<Mutex<Router>>,
     server_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -3298,17 +3433,18 @@ async fn handle_high_level_server_handshake(
         relay_addresses: (!announcer.relay_addresses.is_empty())
             .then_some(announcer.relay_addresses.clone()),
     };
-    let (reply_bytes, noise_result) = match handshake.finish(&reply_payload) {
-        Ok(result) => result,
-        Err(err) => {
-            tracing::debug!(%err, "high-level server Noise reply failed");
-            if let Some(id) = staged {
-                engine.remove_passive_holepunch(id);
+    let (reply_bytes, noise_result) =
+        match handshake.finish_with_local_policy(&reply_payload, options.share_local_address) {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::debug!(%err, "high-level server Noise reply failed");
+                if let Some(id) = staged {
+                    engine.remove_passive_holepunch(id);
+                }
+                let _ = reply_tx.send(None);
+                return;
             }
-            let _ = reply_tx.send(None);
-            return;
-        }
-    };
+        };
     if let Some(id) = staged {
         engine.set_passive_handshake_reply_socket(id, &reply_bytes);
     }
@@ -3777,7 +3913,16 @@ impl HyperDhtHandle {
     fn track_connection(&self, connection: &PeerConnection) {
         if let Ok(mut active) = self.active_connections.lock() {
             active.retain(libudx::UdxStreamControl::is_connected);
-            active.push(connection.transport_control());
+            let control = connection.transport_control();
+            if let Some(route) = control.route_snapshot()
+                && active
+                    .iter()
+                    .filter_map(libudx::UdxStreamControl::route_snapshot)
+                    .any(|existing| existing.same_route(&route))
+            {
+                return;
+            }
+            active.push(control);
         }
     }
 
@@ -3963,9 +4108,31 @@ impl HyperDhtHandle {
         target: [u8; 32],
         options: HyperDhtQueryOptions,
     ) -> Result<Vec<LookupResult>, HyperDhtError> {
-        let replies = self.dht.query(options.params(target, LOOKUP, None)).await?;
-
-        Ok(replies.into_iter().filter_map(map_lookup_reply).collect())
+        let replies = self
+            .dht
+            .query(options.params(target, LOOKUP, None))
+            .await
+            .inspect_err(|_| {
+                tracing::debug!(
+                    target: "centeral_owned_discovery_diag",
+                    phase = "lookup_query_failed",
+                    local_prefix = ?&self.default_key_pair.public_key[..4],
+                    topic_prefix = ?&target[..4],
+                    query_failed = true,
+                );
+            })?;
+        let raw_replies = replies.len();
+        let results: Vec<LookupResult> = replies.into_iter().filter_map(map_lookup_reply).collect();
+        tracing::debug!(
+            target: "centeral_owned_discovery_diag",
+            phase = "lookup_query_completed",
+            local_prefix = ?&self.default_key_pair.public_key[..4],
+            topic_prefix = ?&target[..4],
+            raw_replies,
+            usable_pages = results.len(),
+            advertised_peers = results.iter().map(|result| result.peers.len()).sum::<usize>(),
+        );
+        Ok(results)
     }
 
     // ── ANNOUNCE ─────────────────────────────────────────────────────────────
@@ -4021,7 +4188,16 @@ impl HyperDhtHandle {
             let replies = self
                 .dht
                 .query(query_options.params(target, LOOKUP, None))
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    tracing::debug!(
+                        target: "centeral_owned_discovery_diag",
+                        phase = "announce_query_failed",
+                        local_prefix = ?&self.default_key_pair.public_key[..4],
+                        topic_prefix = ?&target[..4],
+                        query_failed = true,
+                    );
+                })?;
             self.unannounce_from_replies(target, key_pair, &replies)
                 .await?;
             return Ok(self
@@ -4274,11 +4450,19 @@ impl HyperDhtHandle {
     ) -> Result<ServerAnnounceSnapshot, HyperDhtError> {
         let replies = match precomputed_replies {
             Some(replies) => replies,
-            None => {
-                self.dht
-                    .query(query_options.params(target, query_command, None))
-                    .await?
-            }
+            None => self
+                .dht
+                .query(query_options.params(target, query_command, None))
+                .await
+                .inspect_err(|_| {
+                    tracing::debug!(
+                        target: "centeral_owned_discovery_diag",
+                        phase = "announce_query_failed",
+                        local_prefix = ?&self.default_key_pair.public_key[..4],
+                        topic_prefix = ?&target[..4],
+                        query_failed = true,
+                    );
+                })?,
         };
         let lookup_results: Vec<LookupResult> = replies
             .iter()
@@ -4297,6 +4481,10 @@ impl HyperDhtHandle {
             closest_replies.as_slice()
         };
 
+        let mut eligible_nodes = 0_usize;
+        let mut accepted_nodes = 0_usize;
+        let mut response_errors = 0_usize;
+        let mut transport_errors = 0_usize;
         for reply in commit_replies {
             closest_nodes.push(reply.from.clone());
 
@@ -4309,6 +4497,7 @@ impl HyperDhtHandle {
                 None => continue,
             };
 
+            eligible_nodes += 1;
             // Send caller-provided relays verbatim, matching HyperDHT
             // `_requestAnnounce`. The receiving persistent node is responsible
             // for truncating the stored record to MAX_RELAY_ADDRESSES after
@@ -4348,8 +4537,19 @@ impl HyperDhtHandle {
                     reply.from.port,
                 )
                 .await
-                .map(|response| response.error == 0)
-                .unwrap_or(false);
+                .map(|response| {
+                    if response.error == 0 {
+                        accepted_nodes += 1;
+                        true
+                    } else {
+                        response_errors += 1;
+                        false
+                    }
+                })
+                .unwrap_or_else(|_| {
+                    transport_errors += 1;
+                    false
+                });
 
             // HyperDHT only promotes a node to the active relay set after the
             // ANNOUNCE request itself succeeds.
@@ -4361,6 +4561,20 @@ impl HyperDhtHandle {
                 });
             }
         }
+
+        tracing::debug!(
+            target: "centeral_owned_discovery_diag",
+            phase = "announce_commits_completed",
+            local_prefix = ?&self.default_key_pair.public_key[..4],
+            topic_prefix = ?&target[..4],
+            server_announce,
+            raw_replies = replies.len(),
+            candidate_nodes = commit_replies.len(),
+            eligible_nodes,
+            accepted_nodes,
+            response_errors,
+            transport_errors,
+        );
 
         // Only update handle-state `current_relay_addresses` when announcing
         // on `hash(public_key)` (self-announce). Topic-announces also produce
@@ -5273,6 +5487,7 @@ impl HyperDhtHandle {
     pub async fn destroy_force(&self, force: bool) -> Result<(), HyperDhtError> {
         self.destroyed.store(true, Ordering::Release);
         self.connectable.store(false, Ordering::Release);
+        let setup_result = self.setup_registry.close().await;
         if force {
             for tx in self.server_control_snapshot() {
                 let _ = tx.send(HyperDhtServerCommand::Close(None));
@@ -5282,7 +5497,15 @@ impl HyperDhtHandle {
         }
         self.destroy_tracked_connections();
         self.clear_raw_streams();
-        self.dht.destroy().await.map_err(HyperDhtError::Dht)
+        let dht_result = self.dht.destroy().await.map_err(HyperDhtError::Dht);
+        match (setup_result, dht_result) {
+            (Err(setup), Err(dht)) => {
+                tracing::warn!(setup = %setup, dht = %dht, "setup retirement and remaining DHT shutdown both failed");
+                Err(setup)
+            }
+            (Err(setup), Ok(())) => Err(setup),
+            (Ok(()), result) => result,
+        }
     }
 
     /// Suspend DHT network activity while preserving routing state.
@@ -5357,7 +5580,7 @@ impl HyperDhtHandle {
             let accepted = match cached {
                 Some(accepted) => accepted,
                 None => {
-                    let accepted = validate_local_host(&address.host).await;
+                    let accepted = validate_local_host(&self.shared_runtime(), &address.host).await;
                     if let Ok(mut cache) = self.validated_local_addresses.lock() {
                         cache.insert(address.host.clone(), accepted);
                     }
@@ -5695,10 +5918,15 @@ impl HyperDhtHandle {
             .server_routes
             .lock()
             .map_err(|_| HyperDhtError::ChannelClosed)?;
-        if routes.insert(target, tx).is_some() {
-            return Err(HyperDhtError::KeyPairAlreadyUsed);
+        match routes.entry(target) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                Err(HyperDhtError::KeyPairAlreadyUsed)
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(tx);
+                Ok(rx)
+            }
         }
-        Ok(rx)
     }
 
     fn register_server_control(
@@ -5988,6 +6216,135 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
+        let mut retry = fresh_retry::FreshRetry::new(&opts);
+        retry.forwarding = Some(self.setup_registry.begin_forwarding()?);
+        let deadline = retry.deadline;
+        let first = self.connect_with_options_once(
+            key_pair,
+            remote_public_key,
+            relay_addresses,
+            runtime,
+            opts.clone(),
+            &mut retry,
+        );
+        let result = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, first).await {
+                Ok(result) => result,
+                Err(_) => {
+                    retry.disable();
+                    Err(connect_episode_timeout())
+                }
+            },
+            None => first.await,
+        };
+        self.finish_fresh_retry(
+            key_pair,
+            remote_public_key,
+            runtime,
+            &opts,
+            &mut retry,
+            result,
+        )
+        .await
+    }
+
+    async fn finish_fresh_retry(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: [u8; 32],
+        runtime: &UdxRuntime,
+        opts: &ConnectOpts,
+        retry: &mut fresh_retry::FreshRetry,
+        initial: Result<PeerConnection, HyperDhtError>,
+    ) -> Result<PeerConnection, HyperDhtError> {
+        let original = match initial {
+            Ok(connection) => return Ok(connection),
+            Err(error) => error,
+        };
+        let Some(route) = retry.take() else {
+            return Err(original);
+        };
+        let Some(deadline) = retry.deadline else {
+            return Err(original);
+        };
+        if tokio::time::Instant::now() >= deadline || route.target != remote_public_key {
+            return Err(original);
+        }
+        let forwarding = retry.forwarding_group()?;
+        match tokio::time::timeout_at(deadline, forwarding.finish_for_retry()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(original = %original, cleanup = %error, "fresh retry withheld after forwarding settlement failure");
+                return Err(error);
+            }
+            Err(_) => return Err(connect_episode_timeout()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(connect_episode_timeout());
+        }
+        // Repeating the failed endpoint is not an ordinary alternate route.
+        if route
+            .relay
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|address| SocketAddr::new(address, route.relay.port) == route.endpoint)
+        {
+            return Err(original);
+        }
+        self.ensure_connectable()?;
+        let mut ordinary_opts = opts.clone();
+        ordinary_opts.local_connection = false;
+        let relay_through =
+            select_relay_through(&ordinary_opts).map(|public_key| RelayThroughInfo {
+                version: 1,
+                public_key,
+                token: rand::random(),
+            });
+        let mut ordinary = fresh_retry::FreshRetry::ordinary(Some(deadline), &route);
+        ordinary.forwarding = Some(self.setup_registry.begin_forwarding()?);
+        let result = tokio::time::timeout_at(
+            deadline,
+            self.connect_through_node_in_attempt(
+                key_pair,
+                &remote_public_key,
+                &route.relay,
+                runtime,
+                &ordinary_opts,
+                relay_through.as_ref(),
+                &mut ordinary,
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(connection)) => {
+                tracing::debug!(original = %original, "ordinary fresh connection recovered confirmed preferred setup failure");
+                Ok(connection)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(original = %original, retry = %error, "ordinary fresh connection retry failed");
+                Err(error)
+            }
+            Err(_) => {
+                tracing::warn!(original = %original, "ordinary fresh connection exhausted its original episode deadline");
+                Err(connect_episode_timeout())
+            }
+        }
+    }
+
+    async fn connect_with_options_once(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: [u8; 32],
+        relay_addresses: &[Ipv4Peer],
+        runtime: &UdxRuntime,
+        opts: ConnectOpts,
+        retry: &mut fresh_retry::FreshRetry,
+    ) -> Result<PeerConnection, HyperDhtError> {
+        if let Err(error) = self.setup_registry.reap().await {
+            tracing::warn!(%error, "prior connection cleanup remains retained");
+        }
+        let forwarding = retry.forwarding_group()?;
         let cached_relay_addresses = if relay_addresses.is_empty() {
             self.cached_relay_addresses(&remote_public_key)
         } else {
@@ -6015,17 +6372,18 @@ impl HyperDhtHandle {
             && let Some(route) = self.reusable_route(&remote_public_key)
         {
             tried.push((route.address.host.clone(), route.address.port));
-            let retry = self
-                .handshake_through_node(
+            let cached_attempt = self
+                .handshake_through_node_owned(
                     key_pair,
                     &remote_public_key,
                     &route.address,
                     &opts,
                     relay_through.as_ref(),
                     Some(&route.socket),
+                    &forwarding,
                 )
                 .await;
-            match retry {
+            match cached_attempt {
                 Ok(candidate) => match self
                     .complete_handshake_candidate(
                         candidate,
@@ -6033,19 +6391,28 @@ impl HyperDhtHandle {
                         &opts,
                         relay_through.as_ref(),
                         std::slice::from_ref(&route.address),
+                        retry,
                     )
                     .await
                 {
                     Ok(conn) => return Ok(conn),
                     Err(err) => {
+                        retry.observe_error(&err);
                         tracing::debug!(%err, "cached reusable route completion failed");
                         self.invalidate_reusable_route(&remote_public_key, route.generation);
+                        if retry.pending() {
+                            return Err(err);
+                        }
                         remember_connect_error(&mut last_err, err);
                     }
                 },
                 Err(err) => {
+                    retry.observe_error(&err);
                     tracing::debug!(%err, "cached reusable route handshake failed");
                     self.invalidate_reusable_route(&remote_public_key, route.generation);
+                    if retry.pending() {
+                        return Err(err);
+                    }
                     remember_connect_error(&mut last_err, err);
                 }
             }
@@ -6077,11 +6444,16 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    retry,
                 )
                 .await
             {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
+                    retry.observe_error(&err);
+                    if retry.pending() {
+                        return Err(err);
+                    }
                     remember_connect_error(&mut last_err, err);
                     attempted_relay_hints.extend(preconnect.iter().cloned());
                 }
@@ -6144,11 +6516,16 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    retry,
                 )
                 .await
             {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
+                    retry.observe_error(&err);
+                    if retry.pending() {
+                        return Err(err);
+                    }
                     remember_connect_error(&mut last_err, err);
                     attempted_relay_hints.extend(peer_candidates.iter().cloned());
                 }
@@ -6209,11 +6586,18 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    retry,
                 )
                 .await
             {
                 Ok(conn) => return Ok(conn),
-                Err(err) => remember_connect_error(&mut last_err, err),
+                Err(err) => {
+                    retry.observe_error(&err);
+                    if retry.pending() {
+                        return Err(err);
+                    }
+                    remember_connect_error(&mut last_err, err);
+                }
             }
         }
 
@@ -6252,6 +6636,7 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
         prior_attempted_relays: &[Ipv4Peer],
+        retry: &mut fresh_retry::FreshRetry,
     ) -> Result<PeerConnection, HyperDhtError> {
         const MAX_PARALLEL_ROUTES: usize = 3;
 
@@ -6270,6 +6655,7 @@ impl HyperDhtHandle {
 
         let mut next = 0usize;
         let mut routes = tokio::task::JoinSet::new();
+        let forwarding = retry.forwarding_group()?;
         let mut last_err = HyperDhtError::NoRelayNodes;
         let mut finalized: Option<FinalizedConnectAttempt> = None;
         let mut ready = std::collections::VecDeque::new();
@@ -6287,6 +6673,7 @@ impl HyperDhtHandle {
                 }
                 let value = handshake_value.clone();
                 let socket = request_socket.clone();
+                let forwarding = Arc::clone(&forwarding);
                 tracing::debug!(
                     relay = %format!("{}:{}", relay.host, relay.port),
                     active = routes.len() + 1,
@@ -6295,7 +6682,7 @@ impl HyperDhtHandle {
                 );
                 routes.spawn(async move {
                     let result = dht
-                        .request_handshake_route(&relay, target, value, socket)
+                        .request_handshake_route(&relay, target, value, socket, &forwarding)
                         .await;
                     (relay, result)
                 });
@@ -6320,11 +6707,12 @@ impl HyperDhtHandle {
                         opts,
                         local_relay_through,
                         &attempted_relays,
+                        retry,
                     ));
 
                     loop {
                         if connect_routes_exhausted(true, routes.len(), next, candidates.len()) {
-                            match completion.await {
+                            match completion.as_mut().await {
                                 Ok(conn) => return Ok(conn),
                                 Err(err) => {
                                     remember_connect_error(&mut last_err, err);
@@ -6357,6 +6745,20 @@ impl HyperDhtHandle {
                                 // selected transport is being completed.
                             }
                         }
+                    }
+                    drop(completion);
+                    if retry.pending() {
+                        // Retire this Noise attempt. Do not construct another stream
+                        // from its remaining responses, and do not abort queued RPCs.
+                        ready.clear();
+                        while let Some(joined) = routes.join_next().await {
+                            match joined {
+                                Ok((_, Err(error))) => retry.observe_error(&error),
+                                Err(_) => retry.disable(),
+                                Ok((_, Ok(_))) => {}
+                            }
+                        }
+                        return Err(last_err);
                     }
                 }
             }
@@ -6404,17 +6806,43 @@ impl HyperDhtHandle {
             host: target_addr.ip().to_string(),
             port: target_addr.port(),
         };
-        self.connect_through_node(
+        let opts = ConnectOpts::default();
+        let mut retry = fresh_retry::FreshRetry::new(&opts);
+        retry.forwarding = Some(self.setup_registry.begin_forwarding()?);
+        let deadline = retry.deadline;
+        let first = self.connect_through_node_in_attempt(
             key_pair,
             &remote_public_key,
             &relay,
             runtime,
-            &ConnectOpts::default(),
+            &opts,
             None,
+            &mut retry,
+        );
+        let result = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, first).await {
+                Ok(result) => result,
+                Err(_) => {
+                    retry.disable();
+                    Err(connect_episode_timeout())
+                }
+            },
+            None => first.await,
+        };
+        self.finish_fresh_retry(
+            key_pair,
+            remote_public_key,
+            runtime,
+            &opts,
+            &mut retry,
+            result,
         )
         .await
     }
 
+    // Preserve the existing single-attempt fixture seam. Production entrypoints
+    // own their shared deadline/retry state explicitly below.
+    #[cfg(test)]
     async fn connect_through_node(
         &self,
         key_pair: &KeyPair,
@@ -6424,14 +6852,44 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
     ) -> Result<PeerConnection, HyperDhtError> {
+        let mut retry = fresh_retry::FreshRetry::new(opts);
+        retry.forwarding = Some(self.setup_registry.begin_forwarding()?);
+        self.connect_through_node_in_attempt(
+            key_pair,
+            remote_public_key,
+            relay,
+            runtime,
+            opts,
+            local_relay_through,
+            &mut retry,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_through_node_in_attempt(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: &[u8; 32],
+        relay: &Ipv4Peer,
+        runtime: &UdxRuntime,
+        opts: &ConnectOpts,
+        local_relay_through: Option<&RelayThroughInfo>,
+        retry: &mut fresh_retry::FreshRetry,
+    ) -> Result<PeerConnection, HyperDhtError> {
+        if let Err(error) = self.setup_registry.reap().await {
+            tracing::warn!(%error, "prior connection cleanup remains retained");
+        }
+        let forwarding = retry.forwarding_group()?;
         let candidate = self
-            .handshake_through_node(
+            .handshake_through_node_owned(
                 key_pair,
                 remote_public_key,
                 relay,
                 opts,
                 local_relay_through,
                 None,
+                &forwarding,
             )
             .await?;
         self.complete_handshake_candidate(
@@ -6440,10 +6898,12 @@ impl HyperDhtHandle {
             opts,
             local_relay_through,
             std::slice::from_ref(relay),
+            retry,
         )
         .await
     }
 
+    #[cfg(test)]
     async fn handshake_through_node(
         &self,
         key_pair: &KeyPair,
@@ -6452,6 +6912,30 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
         request_socket: Option<&UdxSocket>,
+    ) -> Result<HandshakeCandidate, HyperDhtError> {
+        let forwarding = self.setup_registry.begin_forwarding()?;
+        self.handshake_through_node_owned(
+            key_pair,
+            remote_public_key,
+            relay,
+            opts,
+            local_relay_through,
+            request_socket,
+            &forwarding.group(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handshake_through_node_owned(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: &[u8; 32],
+        relay: &Ipv4Peer,
+        opts: &ConnectOpts,
+        local_relay_through: Option<&RelayThroughInfo>,
+        request_socket: Option<&UdxSocket>,
+        forwarding: &forwarding_retirement::ForwardingGroup,
     ) -> Result<HandshakeCandidate, HyperDhtError> {
         let prepared = self
             .prepare_connect_attempt(
@@ -6468,6 +6952,7 @@ impl HyperDhtHandle {
                 prepared.target,
                 prepared.handshake_value.clone(),
                 prepared.preferred_socket.clone(),
+                forwarding,
             )
             .await?;
         let mut finalized = self.finalize_connect_attempt(prepared, &handshake)?;
@@ -6556,6 +7041,7 @@ impl HyperDhtHandle {
         target: [u8; 32],
         handshake_value: Vec<u8>,
         request_socket: Option<UdxSocket>,
+        forwarding: &forwarding_retirement::ForwardingGroup,
     ) -> Result<crate::router::HandshakeResult, HyperDhtError> {
         let request = UserRequestParams {
             token: None,
@@ -6566,14 +7052,9 @@ impl HyperDhtHandle {
             retries: Some(0),
             ttl: None,
         };
-        let resp = match request_socket {
-            Some(socket) => {
-                self.dht
-                    .request_via_socket(request, &relay.host, relay.port, socket)
-                    .await?
-            }
-            None => self.dht.request(request, &relay.host, relay.port).await?,
-        };
+        let resp = forwarding
+            .request(self.dht.clone(), request, relay.clone(), request_socket)
+            .await?;
         if resp.error != 0 {
             return Err(HyperDhtError::ServerError(format!(
                 "error code {}",
@@ -6629,6 +7110,7 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
         attempted_relays: &[Ipv4Peer],
+        retry: &mut fresh_retry::FreshRetry,
     ) -> Result<PeerConnection, HyperDhtError> {
         let HandshakeCandidate {
             relay,
@@ -6640,6 +7122,11 @@ impl HyperDhtHandle {
             preferred_socket,
             early_direct,
         } = candidate;
+        if !retry.permits_stream(local_stream_id) {
+            return Err(HyperDhtError::StreamEstablishment(
+                "ordinary retry reused the failed local stream identity".into(),
+            ));
+        }
         let reusable_agreed = opts.reusable_socket
             && remote_payload
                 .udx
@@ -6679,18 +7166,66 @@ impl HyperDhtHandle {
                     false,
                 )
                 .await?;
-            let shared = match direct.udx_socket.clone() {
+            let endpoint = SocketAddr::new(
+                direct
+                    .transport
+                    .server_address
+                    .host
+                    .parse()
+                    .map_err(|error| {
+                        HyperDhtError::StreamEstablishment(format!("invalid address: {error}"))
+                    })?,
+                direct.transport.server_address.port,
+            );
+            if !retry.permits_endpoint(endpoint, direct.transport.is_relayed) {
+                return Err(HyperDhtError::StreamEstablishment(
+                    "ordinary retry selected the failed endpoint again".into(),
+                ));
+            }
+            let shared = match direct.transport.udx_socket.clone() {
                 Some(socket) => Some(socket),
                 None => self.server_socket().await?,
             };
-            let mut conn = establish_stream_with_socket_factory(
-                &direct,
+            #[cfg(test)]
+            self.setup_registry
+                .observe(setup_retirement::SetupObservation::Selected {
+                    preferred: direct.preferred_probe,
+                    endpoint,
+                    peer: direct.transport.remote_public_key,
+                    stream_id: local_stream_id,
+                    transcript: direct.transport.noise.handshake_hash,
+                });
+            let mut conn = establish_stream_with_retirement(
+                &direct.transport,
                 runtime,
                 shared,
                 opts.create_secret_stream.as_ref(),
                 self.connection_keep_alive,
+                &self.setup_registry,
+                retry.setup_deadline(direct.preferred_probe),
             )
-            .await?;
+            .await
+            .map_err(|failure| {
+                #[cfg(test)]
+                self.setup_registry
+                    .observe(setup_retirement::SetupObservation::Failed {
+                        stream_id: local_stream_id,
+                        cleanup_confirmed: failure.cleanup_confirmed,
+                        transport_interrupted: failure.transport_interrupted,
+                    });
+                retry.observe_setup_failure(
+                    direct.preferred_probe,
+                    &relay,
+                    direct.transport.remote_public_key,
+                    endpoint,
+                    local_stream_id,
+                    &failure,
+                );
+                failure.error
+            })?;
+            if let Some(evidence) = direct.local_candidate {
+                conn.record_local_candidate(evidence);
+            }
             if reusable_agreed {
                 self.cache_connection_route(&mut conn);
             }
@@ -6753,6 +7288,17 @@ impl HyperDhtHandle {
                     return Err(err);
                 }
             };
+            if opts.local_connection {
+                conn.late_lan = late_lan::Session::new(
+                    &conn,
+                    &nw_result,
+                    local_stream_id,
+                    self,
+                    late_lan::Disclosure::Initiator {
+                        local_connection: opts.local_connection,
+                    },
+                );
+            }
             self.cache_relay_addresses(
                 nw_result.remote_public_key,
                 remote_payload.relay_addresses.as_ref(),
@@ -6760,6 +7306,7 @@ impl HyperDhtHandle {
             );
 
             let control = conn.transport_control();
+            let route_observation = conn.route_observation_handle();
             let relay_handle = conn.relay_handle();
             let route_reservation = if reusable_agreed {
                 Some(self.reserve_connection_route(&mut conn))
@@ -6797,6 +7344,8 @@ impl HyperDhtHandle {
                     }
                 };
 
+                let local_candidate = route.local_candidate;
+                let route = route.transport;
                 let Some(remote_udx) = route.remote_udx.as_ref() else {
                     return;
                 };
@@ -6838,9 +7387,15 @@ impl HyperDhtHandle {
                             tracing::debug!(%err, "direct route reciprocal probe failed; retaining relay");
                             return;
                         }
-                        if let Err(err) = route_change.commit() {
-                            tracing::debug!(%err, "direct route commit failed; retaining relay");
-                            return;
+                        let committed = match route_change.commit_observed() {
+                            Ok(committed) => committed,
+                            Err(err) => {
+                                tracing::debug!(%err, "direct route commit failed; retaining relay");
+                                return;
+                            }
+                        };
+                        if let (Some(evidence), Some(committed)) = (local_candidate, committed) {
+                            route_observation.publish_committed(committed, evidence);
                         }
                         if let Some(reservation) = route_reservation {
                             reservation.commit(socket, route.server_address.clone());
@@ -6879,18 +7434,66 @@ impl HyperDhtHandle {
                 false,
             )
             .await?;
-        let shared = match direct.udx_socket.clone() {
+        let endpoint = SocketAddr::new(
+            direct
+                .transport
+                .server_address
+                .host
+                .parse()
+                .map_err(|error| {
+                    HyperDhtError::StreamEstablishment(format!("invalid address: {error}"))
+                })?,
+            direct.transport.server_address.port,
+        );
+        if !retry.permits_endpoint(endpoint, direct.transport.is_relayed) {
+            return Err(HyperDhtError::StreamEstablishment(
+                "ordinary retry selected the failed endpoint again".into(),
+            ));
+        }
+        let shared = match direct.transport.udx_socket.clone() {
             Some(socket) => Some(socket),
             None => self.server_socket().await?,
         };
-        let mut conn = establish_stream_with_socket_factory(
-            &direct,
+        #[cfg(test)]
+        self.setup_registry
+            .observe(setup_retirement::SetupObservation::Selected {
+                preferred: direct.preferred_probe,
+                endpoint,
+                peer: direct.transport.remote_public_key,
+                stream_id: local_stream_id,
+                transcript: direct.transport.noise.handshake_hash,
+            });
+        let mut conn = establish_stream_with_retirement(
+            &direct.transport,
             runtime,
             shared,
             opts.create_secret_stream.as_ref(),
             self.connection_keep_alive,
+            &self.setup_registry,
+            retry.setup_deadline(direct.preferred_probe),
         )
-        .await?;
+        .await
+        .map_err(|failure| {
+            #[cfg(test)]
+            self.setup_registry
+                .observe(setup_retirement::SetupObservation::Failed {
+                    stream_id: local_stream_id,
+                    cleanup_confirmed: failure.cleanup_confirmed,
+                    transport_interrupted: failure.transport_interrupted,
+                });
+            retry.observe_setup_failure(
+                direct.preferred_probe,
+                &relay,
+                direct.transport.remote_public_key,
+                endpoint,
+                local_stream_id,
+                &failure,
+            );
+            failure.error
+        })?;
+        if let Some(evidence) = direct.local_candidate {
+            conn.record_local_candidate(evidence);
+        }
         if reusable_agreed {
             self.cache_connection_route(&mut conn);
         }
@@ -6914,9 +7517,114 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_stream_id: u32,
         preferred_socket: Option<&UdxSocket>,
+        early_direct: Option<UdxStreamWatch>,
+        relay_retry_available: bool,
+    ) -> Result<DiscoveredDirectRoute, HyperDhtError> {
+        let handshake_is_loopback = hs_result
+            .server_address
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+        let candidates = if opts.local_connection && !handshake_is_loopback {
+            let interfaces = runtime.network_interfaces().unwrap_or_default();
+            mask_ranked_local_candidates(&remote_payload.addresses4, &interfaces)
+        } else {
+            Vec::new()
+        };
+        let Some((first, following)) = candidates.split_first() else {
+            return self
+                .discover_direct_route_unpreferred(
+                    nw_result,
+                    remote_payload,
+                    hs_result,
+                    relay,
+                    target,
+                    runtime,
+                    opts,
+                    local_stream_id,
+                    preferred_socket,
+                    early_direct,
+                    relay_retry_available,
+                )
+                .await;
+        };
+        // A matched interface mask makes this eligible for preference, not proof
+        // of a physical LAN or a successful encrypted stream. Establishment and
+        // route-observation publication remain with the original caller.
+        let probe = |(address, evidence): (Ipv4Peer, LocalCandidateEvidence)| async move {
+            self.dht
+                .ping(&address.host, address.port)
+                .await
+                .map_err(HyperDhtError::Dht)?;
+            Ok(DiscoveredDirectRoute {
+                transport: ConnectResult {
+                    remote_public_key: nw_result.remote_public_key,
+                    server_address: address,
+                    client_address: hs_result.client_address.clone(),
+                    is_relayed: false,
+                    noise: nw_result.clone(),
+                    local_stream_id,
+                    remote_udx: remote_payload.udx.clone(),
+                    udx_socket: preferred_socket.cloned(),
+                },
+                local_candidate: Some(evidence),
+                preferred_probe: true,
+            })
+        };
+        // Keep early UDX and ordinary holepunch progress without duplicating
+        // the probes owned by the LAN preference path.
+        let mut fallback_opts = opts.clone();
+        fallback_opts.local_connection = false;
+        let fallback = async {
+            let mut route = self
+                .discover_direct_route_unpreferred(
+                    nw_result,
+                    remote_payload,
+                    hs_result,
+                    relay,
+                    target,
+                    runtime,
+                    &fallback_opts,
+                    local_stream_id,
+                    preferred_socket,
+                    early_direct,
+                    relay_retry_available,
+                )
+                .await?;
+            if !route.transport.is_relayed {
+                // The fallback may already have observed a ranked endpoint.
+                // It need not wait for a separate DHT ping to finish.
+                route.local_candidate =
+                    observed_local_candidate(&candidates, &route.transport.server_address);
+            }
+            Ok(route)
+        };
+        // Engineering preference budget only; not a latency acceptance target.
+        crate::lan_preference::prefer_ranked_candidates(
+            probe(first.clone()),
+            following.iter().cloned().map(probe),
+            fallback,
+            Duration::from_millis(250),
+            |route| route.local_candidate.is_some(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn discover_direct_route_unpreferred(
+        &self,
+        nw_result: &NoiseWrapResult,
+        remote_payload: &NoisePayload,
+        hs_result: &crate::router::HandshakeResult,
+        relay: &Ipv4Peer,
+        target: &[u8; 32],
+        runtime: &UdxRuntime,
+        opts: &ConnectOpts,
+        local_stream_id: u32,
+        preferred_socket: Option<&UdxSocket>,
         mut early_direct: Option<UdxStreamWatch>,
         relay_retry_available: bool,
-    ) -> Result<ConnectResult, HyperDhtError> {
+    ) -> Result<DiscoveredDirectRoute, HyperDhtError> {
         let remote_holepunchable = remote_payload
             .holepunch
             .as_ref()
@@ -6933,18 +7641,20 @@ impl HyperDhtHandle {
             "handshake complete, deciding direct route"
         );
 
-        let early_result = |addr: SocketAddr| ConnectResult {
-            remote_public_key: nw_result.remote_public_key,
-            server_address: Ipv4Peer {
-                host: addr.ip().to_string(),
-                port: addr.port(),
-            },
-            client_address: hs_result.client_address.clone(),
-            is_relayed: false,
-            noise: nw_result.clone(),
-            local_stream_id,
-            remote_udx: remote_payload.udx.clone(),
-            udx_socket: preferred_socket.cloned(),
+        let early_result = |addr: SocketAddr| {
+            DiscoveredDirectRoute::unselected(ConnectResult {
+                remote_public_key: nw_result.remote_public_key,
+                server_address: Ipv4Peer {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                },
+                client_address: hs_result.client_address.clone(),
+                is_relayed: false,
+                noise: nw_result.clone(),
+                local_stream_id,
+                remote_udx: remote_payload.udx.clone(),
+                udx_socket: preferred_socket.cloned(),
+            })
         };
 
         if let Some(watch) = early_direct.as_mut()
@@ -6976,17 +7686,17 @@ impl HyperDhtHandle {
                 .parse::<IpAddr>()
                 .is_ok_and(|address| address.is_loopback());
             let private_handshake_route = is_addr_private(&hs_result.server_address.host);
+            let mut local_candidate = None;
             let connect_addr = if handshake_is_loopback {
                 Some(hs_result.server_address.clone())
             } else if opts.local_connection && (same_host || private_handshake_route) {
-                let lan_candidates = remote_payload
-                    .addresses4
-                    .iter()
-                    .filter(|address| usable_lan_address(address))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let local = Holepuncher::local_addresses(0);
-                match_address(&local, &lan_candidates).or_else(|| lan_candidates.first().cloned())
+                let interfaces = runtime.network_interfaces().unwrap_or_default();
+                mask_ranked_local_candidate(&remote_payload.addresses4, &interfaces).map(
+                    |(address, evidence)| {
+                        local_candidate = evidence;
+                        address
+                    },
+                )
             } else {
                 None
             }
@@ -6998,49 +7708,51 @@ impl HyperDhtHandle {
                     .cloned()
             })
             .unwrap_or_else(|| hs_result.server_address.clone());
-            return Ok(ConnectResult {
-                remote_public_key: nw_result.remote_public_key,
-                server_address: connect_addr,
-                client_address: hs_result.client_address.clone(),
-                is_relayed: false,
-                noise: nw_result.clone(),
-                local_stream_id,
-                remote_udx: remote_payload.udx.clone(),
-                udx_socket: preferred_socket.cloned(),
+            return Ok(DiscoveredDirectRoute {
+                transport: ConnectResult {
+                    remote_public_key: nw_result.remote_public_key,
+                    server_address: connect_addr,
+                    client_address: hs_result.client_address.clone(),
+                    is_relayed: false,
+                    noise: nw_result.clone(),
+                    local_stream_id,
+                    remote_udx: remote_payload.udx.clone(),
+                    udx_socket: preferred_socket.cloned(),
+                },
+                local_candidate,
+                preferred_probe: false,
             });
         }
 
         let server_address = hs_result.server_address.clone();
         let lan_candidate = if same_host {
-            let candidates: Vec<Ipv4Peer> = remote_payload
-                .addresses4
-                .iter()
-                .filter(|addr| usable_lan_address(addr))
-                .cloned()
-                .collect();
-            let local = Holepuncher::local_addresses(0);
-            match_address(&local, &candidates).or_else(|| candidates.first().cloned())
+            let interfaces = runtime.network_interfaces().unwrap_or_default();
+            mask_ranked_local_candidate(&remote_payload.addresses4, &interfaces)
         } else {
             None
         };
 
         let normal_route = async {
-            if let Some(lan_addr) = lan_candidate {
+            if let Some((lan_addr, local_candidate)) = lan_candidate {
                 let lan_probe = async {
                     self.dht
                         .ping(&lan_addr.host, lan_addr.port)
                         .await
                         .map_err(HyperDhtError::Dht)?;
-                    tracing::debug!(addr = %format!("{}:{}", lan_addr.host, lan_addr.port), "verified LAN route");
-                    Ok::<ConnectResult, HyperDhtError>(ConnectResult {
-                        remote_public_key: nw_result.remote_public_key,
-                        server_address: lan_addr,
-                        client_address: hs_result.client_address.clone(),
-                        is_relayed: false,
-                        noise: nw_result.clone(),
-                        local_stream_id,
-                        remote_udx: remote_payload.udx.clone(),
-                        udx_socket: preferred_socket.cloned(),
+                    tracing::debug!(addr = %format!("{}:{}", lan_addr.host, lan_addr.port), "local candidate DHT probe responded; encrypted stream still pending");
+                    Ok::<DiscoveredDirectRoute, HyperDhtError>(DiscoveredDirectRoute {
+                        transport: ConnectResult {
+                            remote_public_key: nw_result.remote_public_key,
+                            server_address: lan_addr,
+                            client_address: hs_result.client_address.clone(),
+                            is_relayed: false,
+                            noise: nw_result.clone(),
+                            local_stream_id,
+                            remote_udx: remote_payload.udx.clone(),
+                            udx_socket: preferred_socket.cloned(),
+                        },
+                        local_candidate,
+                        preferred_probe: true,
                     })
                 };
                 let holepunch = self.run_holepunch_rounds(
@@ -7062,11 +7774,11 @@ impl HyperDhtHandle {
                         Ok(result) => Ok(result),
                         Err(lan_err) => {
                             tracing::debug!(%lan_err, "LAN probe failed; continuing holepunch");
-                            holepunch.await
+                            holepunch.await.map(DiscoveredDirectRoute::unselected)
                         }
                     },
                     punched = &mut holepunch => match punched {
-                        Ok(result) => Ok(result),
+                        Ok(result) => Ok(DiscoveredDirectRoute::unselected(result)),
                         Err(punch_err) => match lan_probe.await {
                             Ok(result) => Ok(result),
                             Err(_) => Err(punch_err),
@@ -7086,6 +7798,7 @@ impl HyperDhtHandle {
                     relay_retry_available,
                 )
                 .await
+                .map(DiscoveredDirectRoute::unselected)
             }
         };
         tokio::pin!(normal_route);
@@ -7827,6 +8540,8 @@ impl HyperDhtHandle {
             socket: relay_socket,
             _relay_task: Some(relay_task),
             _route_lease: None,
+            late_lan: None,
+            _route_observation: Arc::new(RouteObservationState::default()),
         })
     }
 }
@@ -7859,6 +8574,156 @@ pub async fn establish_stream_with_socket(
     shared_socket: Option<UdxSocket>,
 ) -> Result<PeerConnection, HyperDhtError> {
     establish_stream_with_socket_factory(result, runtime, shared_socket, None, None).await
+}
+
+fn connect_episode_timeout() -> HyperDhtError {
+    HyperDhtError::SecretStream(SecretStreamError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "connection episode deadline elapsed",
+    )))
+}
+
+struct OwnedSetupFailure {
+    error: HyperDhtError,
+    cleanup_confirmed: bool,
+    transport_interrupted: bool,
+}
+
+fn builtin_setup_interrupted(error: &HyperDhtError) -> bool {
+    fn interrupted_io(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    }
+    match error {
+        HyperDhtError::SecretStream(SecretStreamError::UnexpectedEof) => true,
+        HyperDhtError::SecretStream(SecretStreamError::Io(error)) => {
+            interrupted_io(error)
+                || error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<libudx::UdxError>())
+                    .is_some_and(|cause| match cause {
+                        libudx::UdxError::StreamClosed => true,
+                        libudx::UdxError::Io(inner) => interrupted_io(inner),
+                        _ => false,
+                    })
+        }
+        _ => false,
+    }
+}
+
+async fn settle_setup_error(
+    setup: &mut setup_retirement::SetupGuard,
+    error: HyperDhtError,
+    transport_interrupted: bool,
+) -> OwnedSetupFailure {
+    match setup.failed().await {
+        Ok(()) => OwnedSetupFailure {
+            error,
+            cleanup_confirmed: true,
+            transport_interrupted,
+        },
+        Err(cleanup) => OwnedSetupFailure {
+            error: HyperDhtError::StreamEstablishment(format!(
+                "original setup failure: {error}; local cleanup unresolved: {cleanup}"
+            )),
+            cleanup_confirmed: false,
+            transport_interrupted: false,
+        },
+    }
+}
+
+async fn establish_stream_with_retirement(
+    result: &ConnectResult,
+    runtime: &UdxRuntime,
+    shared_socket: Option<UdxSocket>,
+    factory: Option<&SecretStreamFactory>,
+    keep_alive: Option<Duration>,
+    registry: &Arc<setup_retirement::SetupRegistry>,
+    setup_deadline: Option<tokio::time::Instant>,
+) -> Result<PeerConnection, OwnedSetupFailure> {
+    let untracked = |error| OwnedSetupFailure {
+        error,
+        cleanup_confirmed: false,
+        transport_interrupted: false,
+    };
+    // This slice owns stream processors on an existing shared socket only.
+    // A dedicated-socket path keeps its existing behavior and cannot authorize
+    // the new retry until its distinct socket workers have joined ownership.
+    let Some(socket) = shared_socket else {
+        return establish_stream_with_socket_factory(result, runtime, None, factory, keep_alive)
+            .await
+            .map_err(untracked);
+    };
+    if let Err(error) = registry.reap().await {
+        tracing::warn!(%error, "prior setup cleanup remains retained");
+    }
+    let remote_udx = result.remote_udx.as_ref().ok_or_else(|| {
+        untracked(HyperDhtError::StreamEstablishment(
+            "no remote UDX info".into(),
+        ))
+    })?;
+    let remote_id = u32::try_from(remote_udx.id).map_err(|_| {
+        untracked(HyperDhtError::StreamEstablishment(
+            "remote UDX id out of u32 range".into(),
+        ))
+    })?;
+    let address = SocketAddr::new(
+        result.server_address.host.parse().map_err(|error| {
+            untracked(HyperDhtError::StreamEstablishment(format!(
+                "invalid address: {error}"
+            )))
+        })?,
+        result.server_address.port,
+    );
+    let mut setup = registry.reserve().map_err(untracked)?;
+    let raw = match setup
+        .connect_raw(runtime, &socket, result.local_stream_id, remote_id, address)
+        .await
+    {
+        Ok(raw) => raw,
+        Err(error) => return Err(settle_setup_error(&mut setup, error, false).await),
+    };
+    let construction = create_secret_stream_from_session(raw, &result.noise, factory, keep_alive);
+    let construction = match setup_deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, construction).await {
+            Ok(result) => result,
+            Err(_) => Err(HyperDhtError::SecretStream(SecretStreamError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "preferred encrypted setup deadline elapsed",
+                ),
+            ))),
+        },
+        None => construction.await,
+    };
+    let stream = match construction {
+        Ok(stream) => stream,
+        Err(error) => {
+            let interrupted = factory.is_none() && builtin_setup_interrupted(&error);
+            return Err(settle_setup_error(&mut setup, error, interrupted).await);
+        }
+    };
+    if let Err(error) = setup.publish() {
+        drop(stream);
+        return Err(settle_setup_error(&mut setup, error, false).await);
+    }
+    // No await after the synchronous publication decision.
+    Ok(PeerConnection {
+        remote_public_key: result.remote_public_key,
+        stream,
+        remote_addr: Some(address),
+        socket,
+        _relay_task: None,
+        _route_lease: None,
+        late_lan: None,
+        _route_observation: Arc::new(RouteObservationState::default()),
+    })
 }
 
 async fn establish_stream_with_socket_factory(
@@ -7909,6 +8774,8 @@ async fn establish_stream_with_socket_factory(
         socket,
         _relay_task: None,
         _route_lease: None,
+        late_lan: None,
+        _route_observation: Arc::new(RouteObservationState::default()),
     })
 }
 
@@ -8260,6 +9127,20 @@ impl ServerHandshake {
         }
     }
 
+    /// Finish a server handshake with the same local-disclosure policy used to build its reply.
+    /// The policy applies only to subsequent negotiated address refreshes on this connection.
+    pub fn finish_with_local_policy(
+        self,
+        reply_payload: &NoisePayload,
+        share_local_address: bool,
+    ) -> Result<(Vec<u8>, NoiseWrapResult), HyperDhtError> {
+        let (reply, mut noise) = self.finish(reply_payload)?;
+        if let Some(lan) = noise.lan.as_mut() {
+            Arc::make_mut(lan).responder_shares = share_local_address;
+        }
+        Ok((reply, noise))
+    }
+
     /// Send the responder Noise payload and encode the correctly-routed
     /// HyperDHT handshake response.
     pub fn finish(
@@ -8400,7 +9281,7 @@ impl HyperDhtServerEngine {
             let accepted = match self.validated_local_addresses.get(&candidate.host).copied() {
                 Some(accepted) => accepted,
                 None => {
-                    let accepted = validate_local_host(&candidate.host).await;
+                    let accepted = validate_local_host(&self.runtime, &candidate.host).await;
                     self.validated_local_addresses
                         .insert(candidate.host.clone(), accepted);
                     accepted
@@ -9388,41 +10269,75 @@ impl HyperDhtServerEngine {
                     HyperDhtError::StreamEstablishment("remote UDX id out of u32 range".into())
                 })?;
 
-                let mut stream = runtime.create_stream(local_stream_id).await?;
-                stream.set_framed(true);
-                stream.set_firewall_hook(&socket, remote_id, |_, _, _| true)?;
+                // Full HyperDHT owners retain unpublished responder processors
+                // independently of this cancellable encrypted-setup future.
+                let mut setup = match &handle {
+                    Some(handle) => {
+                        handle.setup_registry.reap().await?;
+                        Some(handle.setup_registry.reserve()?)
+                    }
+                    None => None, // Existing standalone engine compatibility.
+                };
+                let result: Result<(PeerConnection, UdxRuntime), HyperDhtError> = async {
+                    let async_stream = match setup.as_mut() {
+                        Some(setup) => {
+                            setup
+                                .listen_raw(&runtime, &socket, local_stream_id, remote_id)
+                                .await?
+                        }
+                        None => {
+                            let mut stream = runtime.create_stream(local_stream_id).await?;
+                            stream.set_framed(true);
+                            stream.set_firewall_hook(&socket, remote_id, |_, _, _| true)?;
+                            stream.into_async_stream()
+                        }
+                    };
+                    let keep_alive = handle
+                        .as_ref()
+                        .and_then(|handle| handle.connection_keep_alive);
+                    let secret_stream = create_secret_stream_from_session(
+                        async_stream,
+                        &noise_result,
+                        secret_stream_factory.as_ref(),
+                        keep_alive,
+                    )
+                    .await?;
 
-                let async_stream = stream.into_async_stream();
-                let keep_alive = handle
-                    .as_ref()
-                    .and_then(|handle| handle.connection_keep_alive);
-                let secret_stream = create_secret_stream_from_session(
-                    async_stream,
-                    &noise_result,
-                    secret_stream_factory.as_ref(),
-                    keep_alive,
-                )
-                .await?;
-
-                let remote_addr: SocketAddr =
-                    format!("{}:{}", client_address.host, client_address.port)
-                        .parse()
-                        .map_err(|err| {
-                            HyperDhtError::StreamEstablishment(format!(
-                                "invalid client address: {err}"
-                            ))
-                        })?;
-                let mut connection = PeerConnection::with_remote_addr(
-                    secret_stream,
-                    noise_result.remote_public_key,
-                    remote_addr,
-                    socket,
-                    None,
-                );
-                if reusable_socket && let Some(handle) = &handle {
-                    handle.cache_connection_route(&mut connection);
+                    let remote_addr: SocketAddr =
+                        format!("{}:{}", client_address.host, client_address.port)
+                            .parse()
+                            .map_err(|err| {
+                                HyperDhtError::StreamEstablishment(format!(
+                                    "invalid client address: {err}"
+                                ))
+                            })?;
+                    let mut connection = PeerConnection::with_remote_addr(
+                        secret_stream,
+                        noise_result.remote_public_key,
+                        remote_addr,
+                        socket,
+                        None,
+                    );
+                    if reusable_socket && let Some(handle) = &handle {
+                        handle.cache_connection_route(&mut connection);
+                    }
+                    Ok((connection, runtime))
                 }
-                Ok((connection, runtime))
+                .await;
+                match result {
+                    Ok(connection) => {
+                        if let Some(setup) = setup.as_mut() {
+                            setup.publish()?;
+                        }
+                        Ok(connection)
+                    }
+                    Err(error) => {
+                        if let Some(setup) = setup.as_mut() {
+                            setup.failed().await?;
+                        }
+                        Err(error)
+                    }
+                }
             })
         }
     }
@@ -9509,32 +10424,56 @@ impl HyperDhtServerEngine {
                 HyperDhtError::StreamEstablishment("relay remote_id out of u32 range".into())
             })?;
 
-            let mut data_stream = runtime.create_stream(data_stream_id).await?;
-            data_stream.set_framed(true);
-            data_stream
-                .connect(&relay_socket, remote_id, relay_addr)
+            handle.setup_registry.reap().await?;
+            let mut setup = handle.setup_registry.reserve()?;
+            let result: Result<(PeerConnection, UdxRuntime), HyperDhtError> = async {
+                let async_stream = setup
+                    .connect_raw(
+                        &runtime,
+                        &relay_socket,
+                        data_stream_id,
+                        remote_id,
+                        relay_addr,
+                    )
+                    .await?;
+                let secret_stream = create_secret_stream_from_session(
+                    async_stream,
+                    &noise_result,
+                    secret_stream_factory.as_ref(),
+                    handle.connection_keep_alive,
+                )
                 .await?;
 
-            let async_stream = data_stream.into_async_stream();
-            let secret_stream = create_secret_stream_from_session(
-                async_stream,
-                &noise_result,
-                secret_stream_factory.as_ref(),
-                handle.connection_keep_alive,
-            )
-            .await?;
-
-            let mut connection = PeerConnection::with_remote_addr(
-                secret_stream,
-                noise_result.remote_public_key,
-                relay_addr,
-                relay_socket,
-                mux_task.into_inner(),
-            );
-            if let Some(relay_task) = connection._relay_task.as_mut() {
-                relay_task.set_mux(mux);
+                let mut connection = PeerConnection::with_remote_addr(
+                    secret_stream,
+                    noise_result.remote_public_key,
+                    relay_addr,
+                    relay_socket,
+                    mux_task.into_inner(),
+                );
+                if let Some(relay_task) = connection._relay_task.as_mut() {
+                    relay_task.set_mux(mux);
+                }
+                connection.late_lan = late_lan::Session::new(
+                    &connection,
+                    &noise_result,
+                    data_stream_id,
+                    &handle,
+                    late_lan::Disclosure::Responder,
+                );
+                Ok((connection, runtime))
             }
-            Ok((connection, runtime))
+            .await;
+            match result {
+                Ok(connection) => {
+                    setup.publish()?;
+                    Ok(connection)
+                }
+                Err(error) => {
+                    setup.failed().await?;
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -10013,6 +10952,18 @@ pub async fn build_passive_holepunch_reply(
     })
 }
 
+// Every child remains owned through spawn cancellation and the outer select.
+// In particular, dropping the losing JoinHandle must not detach its task.
+struct AbortDhtTasksOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortDhtTasksOnDrop {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 // ── Spawn ─────────────────────────────────────────────────────────────────────
 
 /// Create a HyperDHT instance and start its background tasks.
@@ -10058,6 +11009,7 @@ pub async fn spawn(
     );
     let bind_host: Arc<str> = Arc::from(config.dht.host.as_str());
     let (dht_join, dht_handle) = crate::rpc::spawn(runtime, config.dht).await?;
+    let mut owned_tasks = AbortDhtTasksOnDrop(vec![dht_join.abort_handle()]);
     let persistent_config = config.persistent;
 
     let request_rx = dht_handle
@@ -10091,16 +11043,23 @@ pub async fn spawn(
         server_holepunch_slots,
         admin_rx,
     ));
+    owned_tasks.0.push(request_task.abort_handle());
 
     let (network_tx, _) = broadcast::channel(16);
     let socket_pool_stats = Arc::new(SocketPoolStatsCounters::default());
+
+    let active_connections = Arc::new(Mutex::new(Vec::new()));
+    let setup_registry = Arc::new(setup_retirement::SetupRegistry::new(Arc::clone(
+        &active_connections,
+    )));
 
     let handle = HyperDhtHandle {
         dht: dht_handle,
         default_key_pair,
         bind_host,
         runtime_handle: runtime.handle(),
-        active_connections: Arc::new(Mutex::new(Vec::new())),
+        active_connections,
+        setup_registry,
         raw_streams: Arc::new(Mutex::new(Vec::new())),
         router,
         server_tx,
@@ -10131,13 +11090,15 @@ pub async fn spawn(
         .map(|watch_interval| {
             let handle = handle.clone();
             tokio::spawn(async move {
-                let mut previous = local_network_fingerprint();
+                let mut previous =
+                    local_network_fingerprint(libudx::network_interfaces().unwrap_or_default());
                 let mut ticker = tokio::time::interval(watch_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let current = local_network_fingerprint();
+                    let current =
+                        local_network_fingerprint(libudx::network_interfaces().unwrap_or_default());
                     if current == previous {
                         continue;
                     }
@@ -10152,7 +11113,11 @@ pub async fn spawn(
             })
         });
 
+    if let Some(task) = &network_task {
+        owned_tasks.0.push(task.abort_handle());
+    }
     let join = tokio::spawn(async move {
+        let _owned_tasks = owned_tasks;
         let result = tokio::select! {
             res = dht_join => {
                 match res {
@@ -10176,42 +11141,47 @@ pub async fn spawn(
     Ok((join, handle, server_rx))
 }
 
-fn local_network_fingerprint() -> Vec<(String, std::net::IpAddr)> {
-    let mut interfaces = if_addrs::get_if_addrs()
-        .unwrap_or_default()
+fn local_network_fingerprint(
+    interfaces: Vec<libudx::NetworkInterface>,
+) -> Vec<(String, IpAddr, IpAddr)> {
+    let mut fingerprint = interfaces
         .into_iter()
-        .filter_map(|iface| {
-            let ip = iface.ip();
-            (!ip.is_loopback()).then_some((iface.name, ip))
-        })
+        .filter(|interface| !interface.internal)
+        .map(|interface| (interface.name, interface.address, interface.netmask))
         .collect::<Vec<_>>();
-    interfaces.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
-    });
-    interfaces
+    fingerprint.sort_unstable();
+    fingerprint
 }
 
-async fn validate_local_host(host: &str) -> bool {
+async fn validate_local_host(runtime: &UdxRuntime, host: &str) -> bool {
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
-    let Ok(socket) = tokio::net::UdpSocket::bind(std::net::SocketAddr::new(ip, 0)).await else {
+    let Ok(socket) = runtime.create_socket().await else {
         return false;
     };
-    let Ok(local) = socket.local_addr() else {
-        return false;
-    };
-    let target = std::net::SocketAddr::new(ip, local.port());
-    if socket.send_to(&[0], target).await.is_err() {
-        return false;
-    }
-
-    let mut buf = [0u8; 1];
-    matches!(
-        tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut buf)).await,
-        Ok(Ok((1, _)))
-    )
+    let accepted = tokio::time::timeout(Duration::from_millis(500), async {
+        if socket.bind(std::net::SocketAddr::new(ip, 0)).await.is_err() {
+            return false;
+        }
+        let Ok(local) = socket.local_addr().await else {
+            return false;
+        };
+        let target = std::net::SocketAddr::new(ip, local.port());
+        let Ok(mut incoming) = socket.recv_start_bounded() else {
+            return false;
+        };
+        if socket.send_to(&[0], target).is_err() {
+            return false;
+        }
+        matches!(incoming.recv().await, Some(packet) if packet.data == [0] && packet.addr == target)
+    })
+    .await
+    .unwrap_or(false);
+    // Closing this UDX socket releases only this probe. Runtime coverage also
+    // retains worker-held UDP references until their actual physical drop.
+    let closed = socket.close().await.is_ok();
+    accepted && closed
 }
 
 #[expect(
@@ -11056,6 +12026,14 @@ fn to_hex(bytes: impl AsRef<[u8]>) -> String {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "owned_default_recovery_tests.rs"]
+mod owned_default_recovery_tests;
+
+#[cfg(test)]
+#[path = "route_interruption_tests.rs"]
+mod route_interruption_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_RANDOM};
@@ -11336,8 +12314,12 @@ mod tests {
 
     #[tokio::test]
     async fn validate_local_host_matches_hyperdht_self_echo_heuristic() {
-        assert!(validate_local_host("127.0.0.1").await);
-        assert!(!validate_local_host("not-an-ip").await);
+        let runtime = UdxRuntime::new().expect("runtime");
+        assert!(validate_local_host(&runtime, "127.0.0.1").await);
+        assert!(!validate_local_host(&runtime, "not-an-ip").await);
+        let traffic = runtime.stats();
+        assert_eq!(traffic.packets_transmitted, 1);
+        assert_eq!(traffic.packets_received, 1);
     }
 
     #[test]
@@ -11460,6 +12442,85 @@ mod tests {
             .destroy()
             .await
             .expect("destroy configured");
+    }
+
+    #[tokio::test]
+    async fn duplicate_server_subscription_preserves_incumbent_delivery() {
+        let runtime = UdxRuntime::new().unwrap();
+        let mut config = HyperDhtConfig::isolated();
+        config.dht.host = "127.0.0.1".into();
+        config.dht.ephemeral = Some(true);
+        config.network_watch_interval = None;
+        let (task, handle, _unscoped_events) = spawn(&runtime, config).await.unwrap();
+        let target = [0x45; 32];
+        let mut incumbent = handle.subscribe_server_events(target).unwrap();
+        assert!(matches!(
+            handle.subscribe_server_events(target),
+            Err(HyperDhtError::KeyPairAlreadyUsed)
+        ));
+        assert!(!incumbent.is_closed());
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        server_event_sender(&handle.server_tx, &handle.server_routes, Some(&target))
+            .send(ServerEvent::PeerHandshake {
+                msg: HandshakeMessage {
+                    mode: crate::hyperdht_messages::MODE_FROM_CLIENT,
+                    noise: b"incumbent handshake".to_vec(),
+                    peer_address: None,
+                    relay_address: None,
+                },
+                from: Ipv4Peer {
+                    host: "127.0.0.1".into(),
+                    port: 12345,
+                },
+                peer_address: None,
+                target: Some(target),
+                reply_tx,
+            })
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), incumbent.recv())
+            .await
+            .expect("incumbent route must still deliver")
+            .expect("incumbent subscription must remain open");
+        let ServerEvent::PeerHandshake { msg, reply_tx, .. } = event else {
+            panic!("expected original handshake");
+        };
+        assert_eq!(msg.noise, b"incumbent handshake");
+        reply_tx.send(Some(b"accepted".to_vec())).unwrap();
+        assert_eq!(reply_rx.await.unwrap(), Some(b"accepted".to_vec()));
+
+        handle.unsubscribe_server_events(&target);
+        assert!(incumbent.recv().await.is_none());
+        let replacement = handle.subscribe_server_events(target).unwrap();
+        handle.unsubscribe_server_events(&target);
+        assert!(replacement.is_closed());
+        handle.destroy().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn aborting_hyperdht_owner_releases_rpc_and_network_watchers() {
+        let runtime = UdxRuntime::new().unwrap();
+        let weak = Arc::downgrade(&runtime.handle());
+        let mut config = HyperDhtConfig::isolated();
+        config.dht.host = "127.0.0.1".into();
+        config.dht.ephemeral = Some(true);
+        config.network_watch_interval = Some(Duration::from_secs(3600));
+        let (task, handle, events) = spawn(&runtime, config).await.unwrap();
+        // Observe the real RPC actor before aborting its owning HyperDHT task.
+        handle.local_port().await.unwrap();
+        drop(handle);
+        drop(events);
+        drop(runtime);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted HyperDHT must release RPC sockets and its network watcher");
     }
 
     fn local_high_level_server_config() -> HyperDhtConfig {
@@ -13040,6 +14101,7 @@ mod tests {
     async fn establish_stream_missing_udx_info() {
         let runtime = libudx::UdxRuntime::new().expect("runtime");
         let nw_result = NoiseWrapResult {
+            lan: None,
             remote_public_key: [0xAA; 32],
             tx: [1; 32],
             rx: [2; 32],
@@ -13071,6 +14133,7 @@ mod tests {
     async fn establish_stream_bad_address() {
         let runtime = libudx::UdxRuntime::new().expect("runtime");
         let nw_result = NoiseWrapResult {
+            lan: None,
             remote_public_key: [0xBB; 32],
             tx: [1; 32],
             rx: [2; 32],
@@ -13107,6 +14170,7 @@ mod tests {
     async fn establish_stream_remote_id_overflow() {
         let runtime = libudx::UdxRuntime::new().expect("runtime");
         let nw_result = NoiseWrapResult {
+            lan: None,
             remote_public_key: [0xCC; 32],
             tx: [1; 32],
             rx: [2; 32],
@@ -13596,6 +14660,7 @@ mod tests {
 
         let secret = [0x55; 32];
         let noise = NoiseWrapResult {
+            lan: None,
             is_initiator: false,
             remote_public_key: [0x22; 32],
             holepunch_secret: secret,
@@ -13674,6 +14739,7 @@ mod tests {
             let mut remote_public_key = [0u8; 32];
             remote_public_key[..8].copy_from_slice(&(i as u64).to_le_bytes());
             let noise = NoiseWrapResult {
+                lan: None,
                 is_initiator: false,
                 remote_public_key,
                 holepunch_secret: [0x55; 32],
@@ -13810,6 +14876,155 @@ mod passive_holepunch_helper_tests {
         assert!(
             result.puncher.primary_socket().is_some(),
             "puncher should have a primary socket"
+        );
+    }
+}
+
+#[cfg(test)]
+mod local_mask_selection_tests {
+    use super::*;
+
+    fn address(host: &str) -> Ipv4Peer {
+        Ipv4Peer {
+            host: host.into(),
+            port: 4242,
+        }
+    }
+
+    fn interface(host: &str, mask: &str) -> libudx::NetworkInterface {
+        libudx::NetworkInterface {
+            name: "owned-mask-fixture".into(),
+            address: host.parse().unwrap(),
+            netmask: mask.parse().unwrap(),
+            family: libudx::IpFamily::Ipv4,
+            internal: false,
+            index: Some(7),
+        }
+    }
+
+    #[test]
+    fn prefix_only_change_updates_network_fingerprint_and_lan_candidate() {
+        let wider = vec![interface("192.168.8.10", "255.255.255.0")];
+        let narrower = vec![interface("192.168.8.10", "255.255.255.128")];
+        let advertised = [address("192.168.8.200"), address("192.168.8.20")];
+        let (wider_candidate, wider_evidence) =
+            mask_ranked_local_candidate(&advertised, &wider).unwrap();
+        let (narrower_candidate, narrower_evidence) =
+            mask_ranked_local_candidate(&advertised, &narrower).unwrap();
+        assert_eq!(wider_candidate, advertised[0]);
+        assert_eq!(wider_evidence.unwrap().prefix_len, 24);
+        assert_eq!(narrower_candidate, advertised[1]);
+        assert_eq!(narrower_evidence.unwrap().prefix_len, 25);
+        assert_ne!(
+            local_network_fingerprint(wider),
+            local_network_fingerprint(narrower)
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_loopback_and_enumeration_order_but_tracks_ipv6_prefixes() {
+        let ipv4 = interface("192.168.8.10", "255.255.255.0");
+        let ipv6 = libudx::NetworkInterface {
+            name: "owned-ipv6-fixture".into(),
+            address: "fd00:1::10".parse().unwrap(),
+            netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+            family: libudx::IpFamily::Ipv6,
+            internal: false,
+            index: Some(8),
+        };
+        let loopback = libudx::NetworkInterface {
+            name: "owned-loopback-fixture".into(),
+            internal: true,
+            ..interface("127.0.0.1", "255.0.0.0")
+        };
+        let before = local_network_fingerprint(vec![ipv4.clone(), ipv6.clone()]);
+        assert_eq!(
+            before,
+            local_network_fingerprint(vec![loopback, ipv6.clone(), ipv4.clone()])
+        );
+        let narrower = libudx::NetworkInterface {
+            netmask: "ffff:ffff:ffff:ffff:8000::".parse().unwrap(),
+            ..ipv6
+        };
+        assert_ne!(before, local_network_fingerprint(vec![ipv4, narrower]));
+    }
+
+    #[test]
+    fn actual_non_octet_mask_selects_the_authenticated_endpoint_and_exact_evidence() {
+        let (selected, evidence) = mask_ranked_local_candidate(
+            &[address("10.1.2.3"), address("10.1.200.4")],
+            &[interface("10.1.128.1", "255.255.128.0")],
+        )
+        .unwrap();
+        assert_eq!(selected, address("10.1.200.4"));
+        let evidence = evidence.expect("actual interface mask evidence");
+        assert_eq!(evidence.endpoint, "10.1.200.4:4242".parse().unwrap());
+        assert_eq!(
+            evidence.local_address,
+            "10.1.128.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            evidence.netmask,
+            "255.255.128.0".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(evidence.prefix_len, 17);
+        assert_eq!(evidence.interface_index, Some(7));
+    }
+
+    #[test]
+    fn already_observed_fallback_matches_the_second_ranked_address_and_exact_port() {
+        let first = address("192.168.8.20");
+        let second = address("192.168.9.20");
+        let candidates = mask_ranked_local_candidates(
+            &[first.clone(), second.clone(), first.clone()],
+            &[
+                interface("192.168.8.10", "255.255.255.128"),
+                interface("192.168.9.10", "255.255.255.0"),
+            ],
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|(address, _)| address)
+                .collect::<Vec<_>>(),
+            [&first, &second]
+        );
+        let observed = observed_local_candidate(&candidates, &second).unwrap();
+        assert_eq!(observed.endpoint, "192.168.9.20:4242".parse().unwrap());
+        assert_eq!(
+            observed.local_address,
+            std::net::Ipv4Addr::new(192, 168, 9, 10)
+        );
+        assert_eq!(observed.prefix_len, 24);
+        assert!(
+            observed_local_candidate(
+                &candidates,
+                &Ipv4Peer {
+                    port: 4243,
+                    ..second
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_mask_evidence_retains_first_usable_fallback_without_locality_claim() {
+        let advertised = [address("192.168.8.2"), address("192.168.8.3")];
+        let (fallback, evidence) = mask_ranked_local_candidate(&advertised, &[]).unwrap();
+        assert_eq!(fallback, advertised[0]);
+        assert!(evidence.is_none());
+        let (fallback, evidence) =
+            mask_ranked_local_candidate(&advertised, &[interface("192.168.9.1", "255.255.255.0")])
+                .unwrap();
+        assert_eq!(fallback, advertised[0]);
+        assert!(evidence.is_none());
+        assert!(
+            mask_ranked_local_candidate(
+                &[address("192.0.2.4")],
+                &[interface("192.0.2.3", "255.255.255.0")],
+            )
+            .is_none()
         );
     }
 }

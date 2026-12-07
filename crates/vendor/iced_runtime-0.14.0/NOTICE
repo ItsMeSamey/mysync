@@ -1,0 +1,20 @@
+Centeral distribution notice for iced_runtime 0.14.0
+
+The retained package remains licensed under MIT. LICENSE is a byte-exact
+copy of the Iced upstream root license at the revision recorded in this
+package's .cargo_vcs_info.json. Its original attribution is unchanged:
+Copyright 2019 Héctor Ramón, Iced contributors
+
+Upstream license URL:
+https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE
+LICENSE bytes: 1073
+LICENSE SHA256: fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398
+
+The local iced 0.14.0 package and this iced_runtime package both record
+upstream revision 3997291f318a8bc06fa522f5579836fb3feb94df. The local license
+copy was verified byte-for-byte against that pinned upstream URL.
+
+Retained local source metadata at license introduction (relative to this directory):
+Cargo.toml SHA256: ec30e4ef4e4a9fa4be4bfa41a5919e369fad79e9079271489e6ac2351be8ef41
+README.md SHA256: 88d6484b2274c3c70192c1a5cb10ca10193f2bce9a9a3732642a6fd6573b5972
+.cargo_vcs_info.json SHA256: 8e791bbce11b1f84bcc00cb0a3d1e7236f3677302340c94ea0b4e25714380293

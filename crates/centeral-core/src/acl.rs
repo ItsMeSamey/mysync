@@ -1,6 +1,6 @@
 use crate::identity::Identity;
 use crate::{Error, Result};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,7 +87,10 @@ impl Grant {
             .map_err(|_| Error::Protocol("signature must be 64 bytes".into()))?;
         let key =
             VerifyingKey::from_bytes(&self.issuer).map_err(|e| Error::Protocol(e.to_string()))?;
-        key.verify(&self.signable()?, &Signature::from_bytes(&signature_array))
+        if key.is_weak() {
+            return Err(Error::PermissionDenied("weak grant issuer key".into()));
+        }
+        key.verify_strict(&self.signable()?, &Signature::from_bytes(&signature_array))
             .map_err(|_| Error::PermissionDenied("invalid grant signature".into()))
     }
 
@@ -130,6 +133,7 @@ impl Grant {
 #[derive(Default)]
 pub struct AccessControl {
     owners: BTreeMap<Resource, [u8; 32]>,
+    // Only apply inserts here, after verification. Stored grants are immutable.
     grants: Vec<Grant>,
 }
 
@@ -159,7 +163,14 @@ impl AccessControl {
                 "issuer is neither owner nor active admin".into(),
             ));
         }
-        self.grants.push(grant);
+        // None and Some(u64::MAX) have the same signed encoding but differ at expiry.
+        if !self.grants.iter().any(|existing| {
+            existing.issuer == grant.issuer
+                && existing.expires_at_ms == grant.expires_at_ms
+                && existing.signature.eq_ignore_ascii_case(&grant.signature)
+        }) {
+            self.grants.push(grant);
+        }
         Ok(())
     }
 
@@ -174,7 +185,6 @@ impl AccessControl {
             || self.grants.iter().any(|grant| {
                 &grant.subject == subject
                     && &grant.resource == resource
-                    && grant.verify().is_ok()
                     && grant.allows(capability, now_ms)
             })
     }
@@ -241,6 +251,90 @@ mod tests {
         assert!(!grant.active_at(9));
         assert!(grant.active_at(10));
         assert!(!grant.active_at(20));
+    }
+
+    #[test]
+    fn weak_owner_key_cannot_admit_a_grant() {
+        let resource = Resource::Kv("settings".into());
+        let mut grant = Grant::issue(
+            &Identity::from_seed([1; 32]),
+            [2; 32],
+            resource.clone(),
+            [Capability::Read],
+            0,
+            None,
+        )
+        .unwrap();
+        // Compressed Edwards identity, a decodable small-order public key.
+        let mut weak = [0; 32];
+        weak[0] = 1;
+        assert!(VerifyingKey::from_bytes(&weak).unwrap().is_weak());
+        grant.issuer = weak;
+        let mut acl = AccessControl::default();
+        acl.register(resource.clone(), weak).unwrap();
+        assert!(matches!(
+            acl.apply(grant, 1),
+            Err(Error::PermissionDenied(reason)) if reason == "weak grant issuer key"
+        ));
+        assert!(!acl.check(&[2; 32], &resource, Capability::Read, 1));
+    }
+
+    #[test]
+    fn replaying_a_signed_grant_keeps_one_verified_entry() {
+        let owner = Identity::from_seed([1; 32]);
+        let subject = [2; 32];
+        let resource = Resource::Kv("settings".into());
+        let mut acl = AccessControl::default();
+        acl.register(resource.clone(), owner.public_key()).unwrap();
+        let mut grant = Grant::issue(
+            &owner,
+            subject,
+            resource.clone(),
+            [Capability::Read],
+            0,
+            Some(20),
+        )
+        .unwrap();
+        acl.apply(grant.clone(), 1).unwrap();
+        grant.signature.make_ascii_uppercase();
+        acl.apply(grant.clone(), 2).unwrap();
+        grant.capabilities.insert(Capability::Admin);
+        assert!(acl.apply(grant, 3).is_err());
+        assert_eq!(acl.grants.len(), 1);
+        assert!(acl.check(&subject, &resource, Capability::Read, 19));
+        assert!(!acl.check(&subject, &resource, Capability::Admin, 19));
+        assert!(!acl.check(&subject, &resource, Capability::Read, 20));
+    }
+
+    #[test]
+    fn maximum_and_absent_expiry_preserve_access_in_either_insertion_order() {
+        let owner = Identity::from_seed([1; 32]);
+        let subject = [2; 32];
+        let resource = Resource::Kv("settings".into());
+        let unlimited = Grant::issue(
+            &owner,
+            subject,
+            resource.clone(),
+            [Capability::Read],
+            0,
+            None,
+        )
+        .unwrap();
+        let mut expiring = unlimited.clone();
+        expiring.expires_at_ms = Some(u64::MAX);
+
+        for (first, second) in [(&expiring, &unlimited), (&unlimited, &expiring)] {
+            let mut acl = AccessControl::default();
+            acl.register(resource.clone(), owner.public_key()).unwrap();
+            acl.apply(first.clone(), 0).unwrap();
+            assert_eq!(
+                acl.check(&subject, &resource, Capability::Read, u64::MAX),
+                first.expires_at_ms.is_none()
+            );
+            acl.apply(second.clone(), 0).unwrap();
+            assert_eq!(acl.grants.len(), 2);
+            assert!(acl.check(&subject, &resource, Capability::Read, u64::MAX));
+        }
     }
 
     #[test]

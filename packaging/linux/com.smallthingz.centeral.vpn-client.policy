@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+    "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>Centeral</vendor>
+  <icon_name>network-vpn</icon_name>
+  <action id="com.smallthingz.centeral.vpn.client.internet">
+    <description>Route this device's internet traffic through a selected Centeral device</description>
+    <message>Administrator authorization is required to configure this device's VPN routing and DNS.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--client-internet-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.client.private-networks">
+    <description>Route traffic through a selected Centeral device with approved private-network access</description>
+    <message>Administrator authorization is required to configure this device's VPN routing and DNS with private-network access.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--client-private-networks-stdio-v1</annotate>
+  </action>
+  <action id="com.smallthingz.centeral.vpn.client.device-subnet">
+    <description>Reach one selected IPv4 subnet through a linked Centeral device</description>
+    <message>Administrator authentication is required to create a temporary Centeral interface and route one explicitly selected IPv4 subnet through a linked device. This does not configure Internet exit routing, DNS or forwarding through this computer.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/centeral-vpn-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--device-subnet-consumer-stdio-v1</annotate>
+  </action>
+</policyconfig>

@@ -3,16 +3,26 @@ name = "centeral-sdk"
 version = "0.1.0"
 edition = "2024"
 description = "IPC client SDK for applications using the Centeral daemon"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
+
+[features]
+endpoint-dns = ["dep:smoltcp"]
 
 [dependencies]
+base64 = "0.22"
+smoltcp = { version = "=0.14.0", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-udp", "socket-tcp", "proto-ipv4-fragmentation", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-4"] }
 getrandom = "0.4"
 fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+atomicwrites = "=0.4.4"
+file-id = "=0.2.3"
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }

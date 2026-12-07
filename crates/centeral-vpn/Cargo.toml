@@ -1,0 +1,45 @@
+[package]
+name = "centeral-vpn"
+version = "0.1.0"
+edition = "2024"
+description = "Owned VPN packet and exit-node backends for Centeral"
+license = "GPL-3.0-only"
+
+[features]
+default = []
+windows-adapter-helper = []
+linux-exit-node = ["dep:tun-rs"]
+linux-backend = ["linux-exit-node", "dep:sha2", "dep:rustix", "dep:socket2", "dep:zbus", "tokio/net", "tokio/rt-multi-thread"]
+
+[[bin]]
+name = "centeral-vpn-helper"
+path = "src/bin/centeral-vpn-helper.rs"
+required-features = ["linux-backend"]
+
+[[bin]]
+name = "centeral-windows-adapter-helper"
+path = "src/bin/centeral-windows-adapter-helper.rs"
+required-features = ["windows-adapter-helper"]
+
+[dependencies]
+centeral-sdk = { path = "../centeral-sdk" }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.53.3", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tokio = { version = "1.53.3", features = ["process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2 = { version = "=0.10.9", optional = true }
+tun-rs = { version = "=2.8.18", default-features = false, features = ["async_tokio"], optional = true }
+rustix = { version = "1.1.4", features = ["fs", "net", "process", "event"], optional = true }
+socket2 = { version = "=0.6.5", features = ["all"], optional = true }
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "=0.10.9"
+centeral-vpn-windows-peer = { path = "windows-peer" }
+centeral-vpn-windows-adapter = { path = "../centeral-vpn-windows-adapter" }

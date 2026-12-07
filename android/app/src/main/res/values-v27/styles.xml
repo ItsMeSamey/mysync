@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="centeral_launch_navigation_bar">@android:color/transparent</color>
+
+    <style name="Theme.Centeral" parent="Base.Theme.Centeral">
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

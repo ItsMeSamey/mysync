@@ -70,10 +70,10 @@ impl ConnectionSet {
             .collect()
     }
 
-    pub fn keep_alive_handles(&self) -> Vec<SecretStreamKeepAlive> {
+    pub fn keep_alive_handles(&self) -> Vec<(u64, SecretStreamKeepAlive)> {
         self.by_public_key
             .values()
-            .filter_map(|info| info.keep_alive.clone())
+            .filter_map(|info| info.keep_alive.clone().map(|handle| (info.id, handle)))
             .collect()
     }
 }

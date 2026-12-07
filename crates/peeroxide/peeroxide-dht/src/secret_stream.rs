@@ -17,6 +17,7 @@
 //!   [3B len=L+17][1B enc_tag][LB ciphertext][16B MAC]
 //! ```
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,10 @@ const IDHEADERBYTES: usize = HEADERBYTES + 32;
 
 /// Maximum message body that fits in a 3-byte LE length prefix.
 const MAX_MESSAGE_LEN: usize = 0xFF_FF_FF; // 16,777,215
+
+// Monotonic activity flags exclude the Noise/ID setup exchanges.
+const ACTIVITY_READ: u8 = 1;
+const ACTIVITY_WRITTEN: u8 = 2;
 
 /// Namespace constants for `hyperswarm/secret-stream`.
 /// Index 0 = initiator, 1 = responder, 2 = send (unordered, unused for now).
@@ -229,12 +234,14 @@ pub struct SecretStream<T> {
     udx_writer: Option<UdxOrderedWriter>,
     keep_alive_task: Option<KeepAliveTask>,
     unordered: UnorderedState,
+    activity: Arc<AtomicU8>,
 }
 
 #[derive(Clone)]
 struct UdxOrderedWriter {
     control: libudx::UdxStreamControl,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    gate: Arc<tokio::sync::Mutex<bool>>,
+    activity: Arc<AtomicU8>,
 }
 
 /// Cloneable writer for an immediate encrypted SecretStream keepalive.
@@ -251,6 +258,18 @@ pub struct SecretStreamKeepAlive {
 }
 
 impl SecretStreamKeepAlive {
+    /// Whether this stream has completed encrypted ordered frames in both directions.
+    ///
+    /// Noise, ID setup bytes, and unordered datagrams do not count. Encrypted keepalives
+    /// do count, and the shared activity survives splitting the stream. This is
+    /// an established-stream heuristic for duplicate arbitration, not proof that
+    /// the remote peer is still reachable. Failed or incomplete frames do not
+    /// establish activity.
+    pub fn has_exchanged_frames(&self) -> bool {
+        self.writer.activity.load(Ordering::Relaxed) & (ACTIVITY_READ | ACTIVITY_WRITTEN)
+            == (ACTIVITY_READ | ACTIVITY_WRITTEN)
+    }
+
     /// Send one encrypted empty SecretStream frame immediately.
     pub async fn send(&self) -> Result<(), SecretStreamError> {
         self.writer
@@ -259,17 +278,52 @@ impl SecretStreamKeepAlive {
     }
 }
 
+// A cancelled partial frame cannot share its cipher state with another write.
+// Poison admission synchronously; transport destruction is then owned by UDX.
+struct IncompleteUdxFrame<'a> {
+    control: &'a libudx::UdxStreamControl,
+    open: &'a mut bool,
+    complete: bool,
+}
+
+impl Drop for IncompleteUdxFrame<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            *self.open = false;
+            self.control.destroy();
+        }
+    }
+}
+
 impl UdxOrderedWriter {
+    fn closed_error() -> SecretStreamError {
+        SecretStreamError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "encrypted stream write was interrupted",
+        ))
+    }
+
     async fn write_plaintext(
         &self,
         encrypt: &Arc<Mutex<secretstream::Push>>,
         last_write: &Arc<Mutex<tokio::time::Instant>>,
         data: &[u8],
     ) -> Result<(), SecretStreamError> {
-        let _gate = self.gate.lock().await;
+        validate_plaintext_size(data.len())?;
+        let mut gate = self.gate.lock().await;
+        if !*gate {
+            return Err(Self::closed_error());
+        }
+        let mut pending = IncompleteUdxFrame {
+            control: &self.control,
+            open: &mut gate,
+            complete: false,
+        };
         let encrypted = encrypt.lock().unwrap_or_else(|e| e.into_inner()).next(data);
         let frame = encode_frame(&encrypted)?;
         self.control.write_ordered(&frame).await?;
+        pending.complete = true;
+        self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
         *last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         Ok(())
     }
@@ -280,7 +334,10 @@ impl UdxOrderedWriter {
         last_write: &Arc<Mutex<tokio::time::Instant>>,
         interval: Duration,
     ) -> Result<(), SecretStreamError> {
-        let _gate = self.gate.lock().await;
+        let mut gate = self.gate.lock().await;
+        if !*gate {
+            return Err(Self::closed_error());
+        }
         let now = tokio::time::Instant::now();
         let due = {
             let last = *last_write.lock().unwrap_or_else(|e| e.into_inner());
@@ -289,9 +346,16 @@ impl UdxOrderedWriter {
         if !due {
             return Ok(());
         }
+        let mut pending = IncompleteUdxFrame {
+            control: &self.control,
+            open: &mut gate,
+            complete: false,
+        };
         let encrypted = encrypt.lock().unwrap_or_else(|e| e.into_inner()).next(&[]);
         let frame = encode_frame(&encrypted)?;
         self.control.write_ordered(&frame).await?;
+        pending.complete = true;
+        self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
         *last_write.lock().unwrap_or_else(|e| e.into_inner()) = now;
         Ok(())
     }
@@ -409,6 +473,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             udx_writer: None,
             keep_alive_task: None,
             unordered: UnorderedState::new(&hr.handshake_hash, is_initiator),
+            activity: Arc::new(AtomicU8::new(0)),
         })
     }
 
@@ -467,6 +532,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             udx_writer: None,
             keep_alive_task: None,
             unordered: UnorderedState::new(&handshake_hash, is_initiator),
+            activity: Arc::new(AtomicU8::new(0)),
         })
     }
 
@@ -489,6 +555,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 
     /// Encrypt and send `data` as a single framed message.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
+        validate_plaintext_size(data.len())?;
         if let Some(writer) = &self.udx_writer {
             return writer
                 .write_plaintext(&self.encrypt, &self.last_write, data)
@@ -502,6 +569,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
         write_frame(&mut self.raw, &encrypted).await?;
+        self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
         *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         Ok(())
     }
@@ -546,6 +614,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
                             .unwrap_or_else(|e| e.into_inner())
                             .next(&[]);
                         write_frame(&mut self.raw, &encrypted).await?;
+                        self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
                         *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) =
                             tokio::time::Instant::now();
                         continue;
@@ -567,6 +636,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             }
 
             let (plaintext, _tag) = self.decrypt.next(&msg)?;
+            self.activity.fetch_or(ACTIVITY_READ, Ordering::Relaxed);
 
             // Drop empty keepalive messages (match Node.js behavior).
             if plaintext.is_empty() {
@@ -617,6 +687,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             SecretStreamReadHalf {
                 raw: read_raw,
                 decrypt: self.decrypt,
+                activity: Arc::clone(&self.activity),
             },
             SecretStreamWriteHalf {
                 raw: write_raw,
@@ -624,6 +695,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
                 last_write: self.last_write,
                 udx_writer: self.udx_writer,
                 keep_alive_task: self.keep_alive_task,
+                activity: self.activity,
             },
         )
     }
@@ -634,7 +706,8 @@ impl SecretStream<libudx::UdxAsyncStream> {
         self.udx_writer
             .get_or_insert_with(|| UdxOrderedWriter {
                 control: self.raw.control(),
-                gate: Arc::new(tokio::sync::Mutex::new(())),
+                gate: Arc::new(tokio::sync::Mutex::new(true)),
+                activity: Arc::clone(&self.activity),
             })
             .clone()
     }
@@ -737,6 +810,7 @@ impl SecretStream<libudx::UdxAsyncStream> {
 pub struct SecretStreamReadHalf<R> {
     raw: R,
     decrypt: secretstream::Pull,
+    activity: Arc<AtomicU8>,
 }
 
 impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
@@ -760,6 +834,7 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
             }
 
             let (plaintext, _tag) = self.decrypt.next(&msg)?;
+            self.activity.fetch_or(ACTIVITY_READ, Ordering::Relaxed);
 
             // Drop empty keepalive messages (match Node.js behavior).
             if plaintext.is_empty() {
@@ -782,6 +857,7 @@ pub struct SecretStreamWriteHalf<W> {
     last_write: Arc<Mutex<tokio::time::Instant>>,
     udx_writer: Option<UdxOrderedWriter>,
     keep_alive_task: Option<KeepAliveTask>,
+    activity: Arc<AtomicU8>,
 }
 
 impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
@@ -789,6 +865,7 @@ impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
     ///
     /// Identical framing/cipher semantics to [`SecretStream::write`].
     pub async fn write(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
+        validate_plaintext_size(data.len())?;
         if let Some(writer) = &self.udx_writer {
             return writer
                 .write_plaintext(&self.encrypt, &self.last_write, data)
@@ -802,6 +879,7 @@ impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
         write_frame(&mut self.raw, &encrypted).await?;
+        self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
         *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         Ok(())
     }
@@ -836,6 +914,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> crate::protomux::Framed
 }
 
 // ── Framing helpers ──────────────────────────────────────────────────────────
+
+fn validate_plaintext_size(len: usize) -> Result<(), SecretStreamError> {
+    if len > MAX_MESSAGE_LEN - ABYTES {
+        return Err(SecretStreamError::MessageTooLarge {
+            len: len.saturating_add(ABYTES),
+        });
+    }
+    Ok(())
+}
 
 /// Write a length-prefixed frame: `[3B LE uint24 length][body]`.
 async fn write_frame<W: AsyncWrite + Unpin>(
@@ -1051,6 +1138,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_write_preserves_cipher_state() {
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+        let (mut client, mut server) = tokio::try_join!(
+            SecretStream::new(true, client_stream, noise::generate_keypair()),
+            SecretStream::new(false, server_stream, noise::generate_keypair()),
+        )
+        .unwrap();
+        let oversized = vec![0; MAX_MESSAGE_LEN - ABYTES + 1];
+        assert!(matches!(client.write(&oversized).await,
+            Err(SecretStreamError::MessageTooLarge { len }) if len == MAX_MESSAGE_LEN + 1));
+        client.write(b"after unsplit rejection").await.unwrap();
+        assert_eq!(
+            server.read().await.unwrap().unwrap(),
+            b"after unsplit rejection"
+        );
+        let (_read, mut write) = client.into_split();
+        assert!(matches!(
+            write.write(&oversized).await,
+            Err(SecretStreamError::MessageTooLarge { .. })
+        ));
+        write.write(b"after split rejection").await.unwrap();
+        assert_eq!(
+            server.read().await.unwrap().unwrap(),
+            b"after split rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_udx_write_preserves_cipher_state() {
+        let runtime = libudx::UdxRuntime::new().unwrap();
+        let socket_a = runtime.create_socket().await.unwrap();
+        let socket_b = runtime.create_socket().await.unwrap();
+        socket_a.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        socket_b.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let stream_a = runtime.create_stream(11).await.unwrap();
+        let stream_b = runtime.create_stream(12).await.unwrap();
+        stream_a
+            .connect(&socket_a, 12, socket_b.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        stream_b
+            .connect(&socket_b, 11, socket_a.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        let (mut client, mut server) = tokio::try_join!(
+            SecretStream::new(
+                true,
+                stream_a.into_async_stream(),
+                noise::generate_keypair()
+            ),
+            SecretStream::new(
+                false,
+                stream_b.into_async_stream(),
+                noise::generate_keypair()
+            ),
+        )
+        .unwrap();
+        let oversized = vec![0; MAX_MESSAGE_LEN - ABYTES + 1];
+        assert!(matches!(
+            client.write(&oversized).await,
+            Err(SecretStreamError::MessageTooLarge { .. })
+        ));
+        client.write(b"after UDX rejection").await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), server.read())
+            .await
+            .unwrap();
+        assert_eq!(received.unwrap().unwrap(), b"after UDX rejection");
+        let (_read, mut write) = client.into_split();
+        assert!(matches!(
+            write.write(&oversized).await,
+            Err(SecretStreamError::MessageTooLarge { .. })
+        ));
+        write.write(b"after split UDX rejection").await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(3), server.read())
+            .await
+            .unwrap();
+        assert_eq!(received.unwrap().unwrap(), b"after split UDX rejection");
+    }
+
+    #[tokio::test]
     async fn keep_alive_emits_encrypted_empty_frame_while_reading() {
         let (client_stream, server_stream) = tokio::io::duplex(8192);
 
@@ -1081,6 +1248,178 @@ mod tests {
             len, ABYTES,
             "empty plaintext encrypts to one secretstream tag"
         );
+    }
+
+    async fn ordered_udx_test_pair() -> (
+        libudx::UdxRuntime,
+        libudx::UdxSocket,
+        libudx::UdxSocket,
+        SecretStream<libudx::UdxAsyncStream>,
+        SecretStream<libudx::UdxAsyncStream>,
+    ) {
+        let runtime = libudx::UdxRuntime::new().unwrap();
+        let socket_a = runtime.create_socket().await.unwrap();
+        let socket_b = runtime.create_socket().await.unwrap();
+        socket_a.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        socket_b.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let stream_a = runtime.create_stream(31).await.unwrap();
+        let stream_b = runtime.create_stream(32).await.unwrap();
+        stream_a
+            .connect(&socket_a, 32, socket_b.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        stream_b
+            .connect(&socket_b, 31, socket_a.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        let (client, server) = tokio::try_join!(
+            SecretStream::new(
+                true,
+                stream_a.into_async_stream(),
+                noise::generate_keypair()
+            ),
+            SecretStream::new(
+                false,
+                stream_b.into_async_stream(),
+                noise::generate_keypair()
+            ),
+        )
+        .unwrap();
+        (runtime, socket_a, socket_b, client, server)
+    }
+
+    #[tokio::test]
+    async fn encrypted_activity_excludes_setup_and_survives_split() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_runtime, _socket_a, _socket_b, mut client, mut server) =
+                ordered_udx_test_pair().await;
+            let client_control = client.transport_control();
+            let server_control = server.transport_control();
+            let client_activity = client.keep_alive_handle();
+            let server_activity = server.keep_alive_handle();
+            for control in [&client_control, &server_control] {
+                assert!(control.raw_bytes_read() > 0);
+                assert!(control.raw_bytes_written() > 0);
+            }
+            assert!(!client_activity.has_exchanged_frames());
+            assert!(!server_activity.has_exchanged_frames());
+
+            client.write(b"one direction").await.unwrap();
+            assert_eq!(server.read().await.unwrap().unwrap(), b"one direction");
+            assert!(!client_activity.has_exchanged_frames());
+            assert!(!server_activity.has_exchanged_frames());
+
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            server_write.write(b"reply after split").await.unwrap();
+            assert_eq!(
+                client_read.read().await.unwrap().unwrap(),
+                b"reply after split"
+            );
+            assert!(client_activity.has_exchanged_frames());
+            assert!(server_activity.has_exchanged_frames());
+            client_write.write(b"still encrypted").await.unwrap();
+            assert_eq!(
+                server_read.read().await.unwrap().unwrap(),
+                b"still encrypted"
+            );
+        })
+        .await
+        .expect("local encrypted activity exchange must complete");
+    }
+
+    #[tokio::test]
+    async fn encrypted_keepalives_establish_activity_without_application_messages() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_runtime, _socket_a, _socket_b, mut client, mut server) =
+                ordered_udx_test_pair().await;
+            let client_activity = client.keep_alive_handle();
+            let server_activity = server.keep_alive_handle();
+            assert!(!client_activity.has_exchanged_frames());
+            assert!(!server_activity.has_exchanged_frames());
+            client_activity.send().await.unwrap();
+            server_activity.send().await.unwrap();
+            // Both reads consume and authenticate an empty frame, then remain
+            // pending. No application frame is sent to establish these flags.
+            tokio::select! {
+                result = client.read() => panic!("keepalive became application data: {result:?}"),
+                result = server.read() => panic!("keepalive became application data: {result:?}"),
+                () = async {
+                    while !client_activity.has_exchanged_frames()
+                        || !server_activity.has_exchanged_frames()
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {}
+            }
+            assert!(client_activity.has_exchanged_frames());
+            assert!(server_activity.has_exchanged_frames());
+        })
+        .await
+        .expect("local encrypted keepalives must be consumed");
+    }
+
+    #[tokio::test]
+    async fn ordered_udx_frame_backpressures_and_retains_cipher_order() {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let (_runtime, _socket_a, _socket_b, mut client, mut server) =
+                ordered_udx_test_pair().await;
+            // This activates the exact ordered writer used by Hyperswarm, rather
+            // than only exercising the generic AsyncWrite fallback.
+            let keep_alive = client.keep_alive_handle();
+            let (_reader, mut writer) = client.into_split();
+            let payload = vec![0x63; MAX_MESSAGE_LEN - ABYTES];
+            {
+                let mut write = Box::pin(writer.write(&payload));
+                assert!(
+                    std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(write.as_mut(), cx))
+                    })
+                    .await
+                    .is_pending(),
+                    "a valid frame larger than queue capacity must wait for its reader"
+                );
+                let (sent, received, kept_alive) =
+                    tokio::join!(write, server.read(), keep_alive.send(),);
+                sent.unwrap();
+                kept_alive.unwrap();
+                assert_eq!(received.unwrap().unwrap(), payload);
+            }
+            writer.write(b"after pressured frame").await.unwrap();
+            assert_eq!(
+                server.read().await.unwrap().unwrap(),
+                b"after pressured frame"
+            );
+        })
+        .await
+        .expect("ordered encrypted backpressure did not drain");
+    }
+
+    #[tokio::test]
+    async fn cancelled_ordered_udx_frame_closes_cipher_owner() {
+        let (_runtime, _socket_a, _socket_b, mut client, _server) = ordered_udx_test_pair().await;
+        let _keep_alive = client.keep_alive_handle();
+        let control = client.transport_control();
+        let (_reader, mut writer) = client.into_split();
+        let payload = vec![0x74; MAX_MESSAGE_LEN - ABYTES];
+        let mut write = Box::pin(writer.write(&payload));
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(write.as_mut(), cx))
+            })
+            .await
+            .is_pending()
+        );
+        drop(write);
+        assert!(
+            writer
+                .write(b"cannot reuse interrupted cipher")
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(3), control.closed())
+            .await
+            .expect("cancelled frame did not close transport");
     }
 
     #[tokio::test]

@@ -20,28 +20,47 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnAttach
 import de.markusfisch.android.zxingcpp.ZxingCpp
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /** Embedded FOSS QR scanner using the same CameraX + ZXing-C++ stack as Binary Eye. */
 class QrScannerActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
     private val analyzerExecutor = Executors.newSingleThreadExecutor()
-    private val resultDelivered = AtomicBoolean(false)
+    private val results = ScannerResultOwner(
+        dispatch = { action -> runOnUiThread { action() } },
+        isCurrent = { !isFinishing && !isDestroyed },
+    )
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) startCamera() else failScanner("Camera permission is required")
+        if (granted) {
+            startCamera()
+        } else {
+            val settingsRequired = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+            failScanner(
+                if (settingsRequired) "Allow Camera in settings or enter the pairing code."
+                else "Camera permission is required to scan. You can enter the pairing code instead.",
+                cameraSettingsRequired = settingsRequired,
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
+        val controls = FrameLayout(this)
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
@@ -51,13 +70,13 @@ class QrScannerActivity : ComponentActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-            addView(
+            controls.addView(
                 TextView(context).apply {
-                    text = "Scan a Centeral device code"
+                    setText(R.string.scanner_instruction)
                     setTextColor(Color.WHITE)
                     textSize = 16f
                     gravity = Gravity.CENTER
-                    setPadding(32, 18, 32, 18)
+                    setPadding(dp(32), dp(18), dp(32), dp(18))
                     setBackgroundColor(0x99000000.toInt())
                 },
                 FrameLayout.LayoutParams(
@@ -66,23 +85,45 @@ class QrScannerActivity : ComponentActivity() {
                     Gravity.TOP,
                 ),
             )
-            addView(
+            controls.addView(
                 Button(context).apply {
-                    text = "Cancel"
+                    setText(R.string.scanner_cancel)
                     setOnClickListener { finish() }
                 },
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-                ).apply { bottomMargin = 32 },
+                ).apply { bottomMargin = dp(32) },
+            )
+            addView(
+                controls,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
             )
         }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.mandatorySystemGestures(),
+            )
+            controls.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        root.doOnAttach { ViewCompat.requestApplyInsets(it) }
         setContentView(root)
         ensureCameraPermission()
     }
 
+    override fun finish() {
+        results.close()
+        super.finish()
+    }
+
     override fun onDestroy() {
+        results.close()
         analyzerExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -100,9 +141,10 @@ class QrScannerActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun startCamera() {
+        if (isFinishing || isDestroyed || !results.accepting) return
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
-            if (isDestroyed) return@addListener
+            if (isFinishing || isDestroyed || !results.accepting) return@addListener
             val provider = runCatching { providerFuture.get() }.getOrElse {
                 failScanner("Camera could not be opened")
                 return@addListener
@@ -121,7 +163,7 @@ class QrScannerActivity : ComponentActivity() {
             )
             analysis.setAnalyzer(analyzerExecutor) { image ->
                 try {
-                    if (resultDelivered.get()) return@setAnalyzer
+                    if (!results.accepting) return@setAnalyzer
                     val plane = image.planes.firstOrNull() ?: return@setAnalyzer
                     val result = ZxingCpp.readYBuffer(
                         plane.buffer,
@@ -130,11 +172,8 @@ class QrScannerActivity : ComponentActivity() {
                         image.imageInfo.rotationDegrees,
                         options,
                     )?.firstOrNull()
-                    if (result != null && resultDelivered.compareAndSet(false, true)) {
-                        runOnUiThread {
-                            setResult(RESULT_OK, Intent().putExtra(EXTRA_RESULT, result.text))
-                            finish()
-                        }
+                    if (result != null) {
+                        completeScanner(RESULT_OK, Intent().putExtra(EXTRA_RESULT, result.text))
                     }
                 } finally {
                     image.close()
@@ -147,16 +186,25 @@ class QrScannerActivity : ComponentActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun failScanner(message: String) {
-        runOnUiThread {
-            setResult(RESULT_CANCELED, Intent().putExtra(EXTRA_ERROR, message))
+    private fun completeScanner(resultCode: Int, resultData: Intent) {
+        results.submit {
+            setResult(resultCode, resultData)
             finish()
         }
+    }
+
+    private fun failScanner(message: String, cameraSettingsRequired: Boolean = false) {
+        completeScanner(
+            RESULT_CANCELED,
+            Intent().putExtra(EXTRA_ERROR, message)
+                .putExtra(EXTRA_CAMERA_SETTINGS_REQUIRED, cameraSettingsRequired),
+        )
     }
 
     companion object {
         const val EXTRA_RESULT = "centeral.qr.result"
         const val EXTRA_ERROR = "centeral.qr.error"
+        const val EXTRA_CAMERA_SETTINGS_REQUIRED = "centeral.qr.camera_settings_required"
         private const val CAMERA_REQUEST = 4201
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -171,12 +171,39 @@ struct QueuedPacket {
     remote_addr: SocketAddr,
 }
 
+const PROOF_TAG: &[u8] = b"peeroxide/late-lan/v1";
+const PROOF_LEN: usize = PROOF_TAG.len() + 16 + 32;
+
+pub(crate) fn nonce_message(cookie: [u8; 16], secret: [u8; 32]) -> [u8; PROOF_LEN] {
+    let mut message = [0; PROOF_LEN];
+    message[..PROOF_TAG.len()].copy_from_slice(PROOF_TAG);
+    message[PROOF_TAG.len()..PROOF_TAG.len() + 16].copy_from_slice(&cookie);
+    message[PROOF_TAG.len() + 16..].copy_from_slice(&secret);
+    message
+}
+
+fn proof_message<'a>(header: &Header, packet: &'a [u8]) -> Option<&'a [u8]> {
+    if header.type_flags != FLAG_MESSAGE
+        || header.data_offset != 0
+        || packet.len() != HEADER_SIZE + PROOF_LEN
+    {
+        return None;
+    }
+    packet[HEADER_SIZE..].strip_prefix(PROOF_TAG)
+}
+
+struct CandidateNonce {
+    cookie: [u8; 16],
+    result: Option<oneshot::Sender<[u8; 32]>>,
+}
+
 pub(crate) struct CandidateRoute {
-    generation: u64,
+    pub(crate) generation: u64,
     pub(crate) udp: super::socket::SocketSender,
     pub(crate) remote_id: u32,
     pub(crate) remote_addr: SocketAddr,
     observed_tx: Option<oneshot::Sender<()>>,
+    nonce: Option<CandidateNonce>,
 }
 
 /// Tracks a pending write awaiting remote acknowledgement.
@@ -214,8 +241,20 @@ pub struct UdxStreamHandoff {
     expected_tx: mpsc::Sender<IncomingPacket>,
 }
 
+struct RetainedRoute {
+    recover: bool,
+    window_probe_pending: bool,
+    registration: RegisteredSocket,
+    sender: super::socket::SocketSender,
+    remote_id: u32,
+    remote_addr: SocketAddr,
+}
+
 struct RegistrationState {
+    #[cfg(windows)]
+    pinned: Option<std::sync::Weak<super::admission::Reliable>>,
     active: Option<RegisteredSocket>,
+    retained: Option<RetainedRoute>,
     candidate: Option<(u64, RegisteredSocket)>,
 }
 
@@ -223,6 +262,7 @@ pub(crate) struct StreamRegistration {
     local_id: u32,
     incoming_tx: mpsc::Sender<IncomingPacket>,
     state: Mutex<RegistrationState>,
+    cleanup_unobserved: AtomicBool,
 }
 
 impl StreamRegistration {
@@ -231,9 +271,13 @@ impl StreamRegistration {
             local_id,
             incoming_tx,
             state: Mutex::new(RegistrationState {
+                #[cfg(windows)]
+                pinned: None,
                 active: None,
+                retained: None,
                 candidate: None,
             }),
+            cleanup_unobserved: AtomicBool::new(false),
         }
     }
 
@@ -255,15 +299,22 @@ impl StreamRegistration {
             map: socket.streams_ref(),
             rollback_owner: None,
         };
-        let old = {
+        let current_map = socket.streams_ref();
+        let (old, pending) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.candidate = None;
-            state.active.replace(route)
+            (state.active.replace(route), state.candidate.take())
         };
+        if let Some((_, pending)) = pending
+            && !Arc::ptr_eq(&pending.map, &current_map)
+            && !old
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(&pending.map, &old.map))
+        {
+            rollback_registered_socket(&pending, self.local_id, &self.incoming_tx);
+        }
         if let Some(old) = old {
-            let current_map = socket.streams_ref();
             if !Arc::ptr_eq(&old.map, &current_map) {
-                unregister_stream_if_same(&old.map, self.local_id, &self.incoming_tx);
+                self.unregister_owned(&old.map);
             }
         }
     }
@@ -346,7 +397,31 @@ impl StreamRegistration {
         Ok(())
     }
 
-    pub(crate) fn commit_candidate(&self, generation: u64) -> Result<()> {
+    pub(crate) fn ensure_no_retained_route(&self) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.retained.is_some() {
+            return Err(UdxError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "a standby route is already retained",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_candidate(
+        &self,
+        generation: u64,
+        install_sender: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.commit_candidate_with_prior(generation, None, install_sender)
+    }
+
+    pub(crate) fn commit_candidate_with_prior(
+        &self,
+        generation: u64,
+        prior: Option<(super::socket::SocketSender, u32, SocketAddr, bool)>,
+        install_sender: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let (old, new) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some((candidate_generation, _)) = state.candidate.as_ref() else {
@@ -361,22 +436,176 @@ impl StreamRegistration {
                     "UDX route candidate generation mismatch",
                 )));
             }
-            let Some((_, candidate)) = state.candidate.take() else {
+            if prior.is_some() && (state.retained.is_some() || state.active.is_none()) {
                 return Err(UdxError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "UDX route candidate disappeared before commit",
+                    std::io::ErrorKind::InvalidInput,
+                    "no exclusive active route to retain",
                 )));
-            };
+            }
+            // Pin both demux slots through sender publication. Two migrations may
+            // acquire socket maps in opposite directions, so contention cancels
+            // this optional promotion and leaves the working route untouched.
+            let maps = prior.as_ref().map(|_| {
+                let active = Arc::clone(&state.active.as_ref().unwrap().map);
+                let candidate = Arc::clone(&state.candidate.as_ref().unwrap().1.map);
+                let distinct = !Arc::ptr_eq(&active, &candidate);
+                (active, distinct.then_some(candidate))
+            });
+            let mut owned_slots = Vec::with_capacity(if maps.is_some() { 2 } else { 0 });
+            if let Some((active, candidate)) = &maps {
+                for map in std::iter::once(active).chain(candidate.iter()) {
+                    let slots = map.try_lock().map_err(|_| {
+                        UdxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "UDX route socket map is busy",
+                        ))
+                    })?;
+                    if !slots
+                        .get(&self.local_id)
+                        .is_some_and(|tx| tx.same_channel(&self.incoming_tx))
+                    {
+                        return Err(UdxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "UDX route socket registration was replaced",
+                        )));
+                    }
+                    owned_slots.push(slots);
+                }
+            }
+            install_sender()?;
+            let (_, candidate) = state
+                .candidate
+                .take()
+                .expect("validated candidate under lock");
             let old = state.active.replace(candidate);
+            if let Some((sender, remote_id, remote_addr, recover)) = prior {
+                state.retained = Some(RetainedRoute {
+                    recover,
+                    window_probe_pending: false,
+                    registration: old.expect("validated active registration"),
+                    sender,
+                    remote_id,
+                    remote_addr,
+                });
+                return Ok(());
+            }
             let new_map = state.active.as_ref().map(|route| Arc::clone(&route.map));
             (old, new_map)
         };
         if let (Some(old), Some(new_map)) = (old, new)
             && !Arc::ptr_eq(&old.map, &new_map)
         {
-            unregister_stream_if_same(&old.map, self.local_id, &self.incoming_tx);
+            self.unregister_owned(&old.map);
         }
         Ok(())
+    }
+
+    // Called with StreamInner held. An old or replaced registration cannot admit a packet.
+    fn standby_reply_path(
+        &self,
+        source: (u64, SocketAddr),
+    ) -> Option<(super::socket::SocketSender, SocketAddr, u32)> {
+        let state = self.state.lock().ok()?;
+        let retained = state.retained.as_ref()?;
+        if !retained.recover || source != (retained.sender.socket_id, retained.remote_addr) {
+            return None;
+        }
+        let owners = retained.registration.map.lock().ok()?;
+        owners
+            .get(&self.local_id)?
+            .same_channel(&self.incoming_tx)
+            .then(|| {
+                (
+                    retained.sender.clone(),
+                    retained.remote_addr,
+                    retained.remote_id,
+                )
+            })
+    }
+
+    fn note_window_response(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(retained) = &mut state.retained {
+            retained.window_probe_pending = false;
+        }
+    }
+
+    fn restore_on_stall(&self, inner: &mut StreamInner, zero_window: bool) {
+        #[cfg(windows)]
+        if inner.allow_windows_migration().is_err() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(retained) = state.retained.as_mut().filter(|r| r.recover) else {
+                return;
+            };
+            if zero_window && !retained.window_probe_pending {
+                retained.window_probe_pending = true;
+                return;
+            }
+            // One attempt per retained generation, including a stale demux owner.
+            retained.recover = false;
+        }
+        if self.restore_prior(inner).is_ok() {
+            inner.rto_timeouts = 0;
+        }
+    }
+
+    pub(crate) fn restore_prior(&self, inner: &mut StreamInner) -> Result<()> {
+        #[cfg(windows)]
+        inner.allow_windows_migration()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let retained = state.retained.as_ref().ok_or_else(|| {
+            UdxError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no retained route on this stream",
+            ))
+        })?;
+        // The stream lock serializes migration. Check the demux owner, too:
+        // a replaced slot cannot be reclaimed using an old route snapshot.
+        let map = Arc::clone(&retained.registration.map);
+        let slots = map.lock().unwrap_or_else(|e| e.into_inner());
+        if !slots
+            .get(&self.local_id)
+            .is_some_and(|tx| tx.same_channel(&self.incoming_tx))
+        {
+            return Err(UdxError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "standby socket registration was replaced",
+            )));
+        }
+        inner.migrate_route(
+            retained.sender.clone(),
+            retained.remote_id,
+            retained.remote_addr,
+        )?;
+        let retained = state
+            .retained
+            .take()
+            .expect("validated standby registration");
+        let retired = state.active.replace(retained.registration);
+        drop(slots);
+        if let Some(retired) = retired
+            && !Arc::ptr_eq(&map, &retired.map)
+        {
+            self.unregister_owned(&retired.map);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owns_candidate(&self, generation: u64) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let Some((current, route)) = &state.candidate else {
+            return false;
+        };
+        *current == generation
+            && route.map.lock().is_ok_and(|map| {
+                map.get(&self.local_id)
+                    .is_some_and(|owner| owner.same_channel(&self.incoming_tx))
+            })
     }
 
     pub(crate) fn rollback_candidate(&self, generation: u64) {
@@ -405,19 +634,74 @@ impl StreamRegistration {
         }
     }
 
+    fn unregister_owned(&self, streams: &StreamMap) {
+        if !unregister_stream_if_same(streams, self.local_id, &self.incoming_tx) {
+            self.cleanup_unobserved.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn cleanup_confirmed(&self) -> bool {
+        if self.cleanup_unobserved.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.state.lock() {
+            Ok(state) => {
+                state.active.is_none() && state.candidate.is_none() && state.retained.is_none()
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn with_exclusive_original<T>(
+        &self,
+        original: &Arc<super::socket::UdxSocketInner>,
+        producer: &Arc<super::admission::Reliable>,
+        act: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let stale = || std::io::Error::other("original demux ownership changed");
+        let mut state = self.state.lock().map_err(|_| stale())?;
+        if state.candidate.is_some() || state.retained.is_some() {
+            return Err(stale());
+        }
+        let slot = state
+            .active
+            .as_ref()
+            .filter(|slot| slot.socket.matches_original(original))
+            .ok_or_else(stale)?;
+        let map = slot.map.clone();
+        let slots = map.lock().map_err(|_| stale())?;
+        if !slots
+            .get(&self.local_id)
+            .is_some_and(|tx| tx.same_channel(&self.incoming_tx))
+        {
+            return Err(stale());
+        }
+        let value = act()?;
+        state.pinned = Some(Arc::downgrade(producer));
+        Ok(value)
+    }
     pub(crate) fn unregister_all(&self) {
-        let (active, candidate) = {
+        let (active, candidate, retained) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(windows)]
+            if let Some(p) = state.pinned.take().and_then(|p| p.upgrade()) {
+                p.end()
+            }
             (
                 state.active.take(),
                 state.candidate.take().map(|(_, route)| route),
+                state.retained.take(),
             )
         };
+        if let Some(retained) = retained {
+            self.unregister_owned(&retained.registration.map);
+        }
         if let Some(active) = active {
-            unregister_stream_if_same(&active.map, self.local_id, &self.incoming_tx);
+            self.unregister_owned(&active.map);
         }
         if let Some(candidate) = candidate {
-            unregister_stream_if_same(&candidate.map, self.local_id, &self.incoming_tx);
+            self.unregister_owned(&candidate.map);
         }
     }
 
@@ -457,9 +741,9 @@ fn unregister_stream_if_same(
     streams: &StreamMap,
     local_id: u32,
     expected: &mpsc::Sender<IncomingPacket>,
-) {
+) -> bool {
     let Ok(mut map) = streams.lock() else {
-        return;
+        return false;
     };
     let should_remove = map
         .get(&local_id)
@@ -467,6 +751,7 @@ fn unregister_stream_if_same(
     if should_remove {
         map.remove(&local_id);
     }
+    true
 }
 type FirewallHook =
     Box<dyn FnOnce(&super::socket::UdxSocket, u16, std::net::IpAddr) -> bool + Send>;
@@ -506,6 +791,8 @@ pub(crate) struct StreamInner {
     // ── Connection identity ──
     pub(crate) remote_id: u32,
     pub(crate) remote_addr: Option<SocketAddr>,
+    /// Active-route identity; exhaustion permanently disables provenance snapshots.
+    pub(crate) route_revision: Option<u64>,
     pub(crate) connected: bool,
     /// True once `prepare_end()` has been called (FIN queued).
     ended: bool,
@@ -584,6 +871,7 @@ pub(crate) struct StreamInner {
     // ── IO ──
     pub(crate) udp: Option<super::socket::SocketSender>,
     pub(crate) candidate_route: Option<CandidateRoute>,
+    reserved_proof_messages: bool,
     pub(crate) next_route_generation: u64,
     pub(crate) read_tx: mpsc::Sender<StreamEvent>,
     pub(crate) message_tx: mpsc::Sender<Vec<u8>>,
@@ -597,6 +885,7 @@ pub(crate) struct StreamInner {
     send_buffer_bytes: usize,
     write_waker: Option<Waker>,
     ack_notify: Arc<Notify>,
+    pub(crate) write_capacity_changed: Arc<Notify>,
 
     // ── Relay ──
     relay_target: Option<Arc<Mutex<StreamInner>>>,
@@ -612,6 +901,19 @@ pub(crate) struct StreamInner {
 }
 
 impl StreamInner {
+    #[cfg(windows)]
+    pub(super) fn allow_windows_migration(&self) -> Result<()> {
+        if let Some(p) = self.udp.as_ref().and_then(|s| s.reliable.as_ref()) {
+            p.allows_migration()?;
+        }
+        Ok(())
+    }
+    fn advance_route_revision(&mut self) {
+        self.route_revision = self
+            .route_revision
+            .and_then(|revision| revision.checked_add(1));
+    }
+
     // ── Stream termination ──────────────────────────────────────────────────
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -630,6 +932,10 @@ impl StreamInner {
     /// disconnected, and drop `notify_tx` so future sends fail fast.
     /// Idempotent — safe to call more than once.
     pub(crate) fn terminate(&mut self) {
+        #[cfg(windows)]
+        if let Some(p) = self.udp.as_ref().and_then(|s| s.reliable.as_ref()) {
+            p.end();
+        }
         self.connected = false;
         self.notify_tx = None;
         self.send_buffer_bytes = 0;
@@ -637,11 +943,22 @@ impl StreamInner {
             waker.wake();
         }
         self.ack_notify.notify_one();
+        self.write_capacity_changed.notify_waiters();
 
         for mut pw in self.pending_writes.drain(..) {
             if let Some(tx) = pw.tx.take() {
                 let _ = tx.send(Err(UdxError::StreamClosed));
             }
+        }
+    }
+
+    fn ack_route(
+        &self,
+        standby: Option<&(super::socket::SocketSender, SocketAddr, u32)>,
+    ) -> (Option<super::socket::SocketSender>, Option<SocketAddr>, u32) {
+        match standby {
+            Some((udp, address, remote_id)) => (Some(udp.clone()), Some(*address), *remote_id),
+            None => (self.udp.clone(), self.remote_addr, self.remote_id),
         }
     }
 
@@ -681,9 +998,11 @@ impl StreamInner {
 
         let route_ipv6 = udp.is_ipv6();
         let link_mtu = udp.link_mtu(remote_addr);
+        self.candidate_route = None;
         self.udp = Some(udp);
         self.remote_id = remote_id;
         self.remote_addr = Some(remote_addr);
+        self.advance_route_revision();
         self.reset_mtu_for_route(route_ipv6, link_mtu);
         self.firewall_hook = None;
         self.firewall_socket = None;
@@ -730,8 +1049,46 @@ impl StreamInner {
             remote_id,
             remote_addr,
             observed_tx: Some(observed_tx),
+            nonce: None,
         });
         Ok(generation)
+    }
+
+    pub(crate) fn nonce_armed(&self, generation: u64) -> bool {
+        self.candidate_route
+            .as_ref()
+            .is_some_and(|c| c.generation == generation && c.nonce.is_some())
+    }
+
+    pub(crate) fn arm_nonce(
+        &mut self,
+        generation: u64,
+        cookie: [u8; 16],
+    ) -> Result<oneshot::Receiver<[u8; 32]>> {
+        let active = self
+            .udp
+            .as_ref()
+            .zip(self.remote_addr)
+            .map(|(udp, addr)| (udp.socket_id, addr));
+        let candidate = self
+            .candidate_route
+            .as_mut()
+            .filter(|c| c.generation == generation)
+            .ok_or_else(|| UdxError::Io(std::io::Error::other("candidate changed")))?;
+        if active == Some((candidate.udp.socket_id, candidate.remote_addr))
+            || candidate.nonce.is_some()
+        {
+            return Err(UdxError::Io(std::io::Error::other(
+                "proof needs a fresh distinct candidate",
+            )));
+        }
+        let (result, receive) = oneshot::channel();
+        candidate.nonce = Some(CandidateNonce {
+            cookie,
+            result: Some(result),
+        });
+        self.reserved_proof_messages = true;
+        Ok(receive)
     }
 
     pub(crate) fn candidate_probe(
@@ -771,8 +1128,7 @@ impl StreamInner {
     pub(crate) fn commit_route_candidate(&mut self, generation: u64) -> Result<()> {
         let candidate = self
             .candidate_route
-            .take()
-            .filter(|candidate| candidate.generation == generation)
+            .take_if(|candidate| candidate.generation == generation)
             .ok_or_else(|| {
                 UdxError::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -897,7 +1253,10 @@ impl StreamInner {
 
     // ── Write preparation ────────────────────────────────────────────────────
 
-    pub(crate) fn prepare_write(&mut self, data_len: usize) -> Result<WritePrep> {
+    fn validate_write(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(UdxError::StreamClosed);
+        }
         if !self.connected && self.firewall_hook.is_none() {
             return Err(UdxError::Io(std::io::Error::other("stream not connected")));
         }
@@ -907,6 +1266,59 @@ impl StreamInner {
             )));
         }
         self.udp.as_ref().ok_or(UdxError::StreamClosed)?;
+        Ok(())
+    }
+
+    /// Admit a prefix while capacity, sequence allocation, MTU and route are
+    /// protected by one lock. Empty writes retain their single DATA packet.
+    pub(crate) fn try_queue_write(&mut self, data: &[u8]) -> Result<Option<QueuedWrite>> {
+        self.validate_write()?;
+        let capacity = self.write_capacity_payload();
+        if capacity == 0 {
+            return Ok(None);
+        }
+        let accepted = data.len().min(capacity);
+        let max_payload = self.max_payload();
+        let prep = self.prepare_write(accepted)?;
+        let mut packets = Vec::with_capacity(accepted.div_ceil(max_payload).max(1));
+        if accepted == 0 {
+            packets.push((
+                prep.first_seq,
+                build_data_packet_with_window(
+                    prep.remote_id,
+                    prep.first_seq,
+                    prep.current_ack,
+                    prep.recv_window,
+                    &[],
+                ),
+            ));
+        } else {
+            for (index, chunk) in data[..accepted].chunks(max_payload).enumerate() {
+                let seq = prep.first_seq.wrapping_add(index as u32);
+                packets.push((
+                    seq,
+                    build_data_packet_with_window(
+                        prep.remote_id,
+                        seq,
+                        prep.current_ack,
+                        prep.recv_window,
+                        chunk,
+                    ),
+                ));
+            }
+        }
+        if self.send_idle() {
+            self.congestion.on_transmit_start(Instant::now());
+        }
+        self.queue_for_send(packets, prep.remote_addr);
+        Ok(Some(QueuedWrite {
+            accepted,
+            ack_rx: prep.ack_rx,
+        }))
+    }
+
+    pub(crate) fn prepare_write(&mut self, data_len: usize) -> Result<WritePrep> {
+        self.validate_write()?;
         if data_len > 0 {
             self.raw_bytes_written = self.raw_bytes_written.saturating_add(data_len as u64);
         }
@@ -1137,6 +1549,7 @@ impl StreamInner {
             self.tlp_in_flight = false;
         }
         self.ack_notify.notify_one();
+        self.write_capacity_changed.notify_waiters();
 
         // Complete pending writes whose ACK threshold has been reached in
         // serial-number order.
@@ -1622,6 +2035,11 @@ pub(crate) struct WritePrep {
     pub ack_rx: oneshot::Receiver<Result<()>>,
 }
 
+pub(crate) struct QueuedWrite {
+    pub accepted: usize,
+    pub ack_rx: oneshot::Receiver<Result<()>>,
+}
+
 // ── UdxStream ────────────────────────────────────────────────────────────────
 
 /// Point-in-time transport/congestion statistics corresponding to the public
@@ -1704,7 +2122,10 @@ pub(crate) fn stream_socket_sender(
         .unwrap_or_else(|e| e.into_inner())
         .traffic
         .clone();
-    Ok(socket.sender()?.with_stream_counters(counters))
+    let sender = socket.sender()?;
+    #[cfg(windows)]
+    let sender = sender.admit_reliable()?;
+    Ok(sender.with_stream_counters(counters))
 }
 
 impl UdxStream {
@@ -1763,7 +2184,9 @@ impl UdxStream {
             route_ipv6: false,
             udp: None,
             candidate_route: None,
+            reserved_proof_messages: false,
             next_route_generation: 1,
+            route_revision: Some(0),
             read_tx,
             message_tx,
             close_tx: Some(close_tx),
@@ -1777,6 +2200,7 @@ impl UdxStream {
             send_buffer_bytes: 0,
             write_waker: None,
             ack_notify: Arc::new(Notify::new()),
+            write_capacity_changed: Arc::new(Notify::new()),
             relay_target: None,
             firewall_hook: None,
             firewall_socket: None,
@@ -1998,6 +2422,7 @@ impl UdxStream {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
             inner.remote_addr = Some(remote_addr);
+            inner.advance_route_revision();
             inner.udp = Some(udp);
             inner.reset_mtu_for_route(route_ipv6, link_mtu);
             inner.connected = true;
@@ -2007,7 +2432,7 @@ impl UdxStream {
         let inner = Arc::clone(&self.inner);
         let registration = Arc::clone(&self.registration);
         let handle = tokio::spawn(async move {
-            process_incoming(inner, incoming_rx, notify_rx).await;
+            process_incoming(inner, &registration, incoming_rx, notify_rx).await;
             registration.unregister_all();
         });
         *self.processor.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -2031,51 +2456,24 @@ impl UdxStream {
         let _write_guard = self.write_lock.lock().await;
         let mut offset = 0usize;
         let mut wrote_empty = false;
-
         while offset < data.len() || (data.is_empty() && !wrote_empty) {
             let action = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !inner.connected && inner.firewall_hook.is_none() {
-                    return Err(UdxError::Io(std::io::Error::other("stream not connected")));
-                }
-
-                let remaining = data.len().saturating_sub(offset);
-                let accepted = if data.is_empty() {
-                    0
-                } else {
-                    remaining.min(inner.write_capacity_payload())
-                };
-                if !data.is_empty() && accepted == 0 {
-                    Err(Arc::clone(&inner.ack_notify))
-                } else {
-                    Ok((accepted, inner.prepare_write(accepted)?))
+                match inner.try_queue_write(&data[offset..])? {
+                    Some(queued) => Ok(queued),
+                    None => Err(Arc::clone(&inner.ack_notify)),
                 }
             };
-            let (accepted, prep) = match action {
-                Ok(prepared) => prepared,
+            let queued = match action {
+                Ok(queued) => queued,
                 Err(notify) => {
                     notify.notified().await;
                     continue;
                 }
             };
-
-            let end = offset.saturating_add(accepted);
-            send_data_packets(
-                &self.inner,
-                prep.remote_addr,
-                prep.remote_id,
-                prep.first_seq,
-                prep.current_ack,
-                prep.recv_window,
-                &data[offset..end],
-            )
-            .await?;
-
-            // The pending-write sender remains in StreamInner so transport
-            // failure and ACK bookkeeping stay identical. Dropping this
-            // receiver is deliberate: ordinary writes no longer wait for it.
-            drop(prep.ack_rx);
-            offset = end;
+            // Remote-ACK completion belongs to flush, as before.
+            drop(queued.ack_rx);
+            offset += queued.accepted;
             wrote_empty = true;
         }
         Ok(())
@@ -2261,6 +2659,7 @@ impl UdxStream {
             let route_ipv6 = udp.is_ipv6();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
+            inner.advance_route_revision();
             inner.udp = Some(udp);
             inner.reset_mtu_for_route(route_ipv6, None);
             inner.notify_tx = Some(notify_tx);
@@ -2271,7 +2670,7 @@ impl UdxStream {
         let inner = Arc::clone(&self.inner);
         let registration = Arc::clone(&self.registration);
         let handle = tokio::spawn(async move {
-            process_incoming(inner, incoming_rx, notify_rx).await;
+            process_incoming(inner, &registration, incoming_rx, notify_rx).await;
             registration.unregister_all();
         });
         *self.processor.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -2365,6 +2764,7 @@ impl Drop for UdxStream {
 
 async fn process_incoming(
     inner: Arc<Mutex<StreamInner>>,
+    registration: &StreamRegistration,
     mut incoming_rx: mpsc::Receiver<IncomingPacket>,
     mut notify_rx: mpsc::UnboundedReceiver<StreamNotify>,
 ) {
@@ -2446,49 +2846,66 @@ async fn process_incoming(
                 // UDP source would let it inject DATA/ACK/END/DESTROY frames.
                 // Remote migration must be explicit (the Node implementation
                 // uses changeRemote for that), not inferred from packet input.
-                let (expected_remote, candidate_source) = {
-                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let standby = {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     let expected = guard.connected.then(|| {
-                        guard
-                            .udp
-                            .as_ref()
-                            .zip(guard.remote_addr)
-                            .map(|(udp, addr)| (udp.socket_id, addr))
+                        guard.udp.as_ref().zip(guard.remote_addr).map(|(udp, addr)| (udp.socket_id, addr))
                     }).flatten();
-                    let candidate = guard.candidate_route.as_ref().is_some_and(|candidate| {
-                        candidate.udp.socket_id == packet.socket_id
-                            && candidate.remote_addr == packet.addr
-                    });
-                    (expected, candidate)
-                };
-                if candidate_source {
-                    if header.has_flag(FLAG_MESSAGE) {
-                        let tx = {
-                            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                            guard
-                                .candidate_route
-                                .as_mut()
-                                .and_then(|candidate| candidate.observed_tx.take())
-                        };
-                        if let Some(tx) = tx {
-                            let _ = tx.send(());
+                    let source = (packet.socket_id, packet.addr);
+                    if let Some(candidate) = guard.candidate_route.as_mut().filter(|candidate| {
+                        (candidate.udp.socket_id, candidate.remote_addr) == source
+                    }) {
+                        if let Some(proof) = candidate.nonce.as_mut() {
+                            // Consume candidate traffic here before any ACK, sequence, or
+                            // unordered application processing. A wrong cookie cannot use up
+                            // the attempt's sole receipt or wake its owner.
+                            if let Some(body) = proof_message(&header, &packet.data)
+                                && body[..16] == proof.cookie
+                                && let Some(result) = proof.result.take()
+                            {
+                                let secret = body[16..].try_into().expect("exact nonce envelope size");
+                                let _ = result.send(secret);
+                            }
+                            continue;
+                        }
+                        let active_source = expected == Some(source);
+                        let empty_probe = header.type_flags == FLAG_MESSAGE
+                            && header.data_offset == 0 && packet.data.len() == HEADER_SIZE;
+                        // Ordinary traffic on the active tuple can continue during a
+                        // redundant stage. A header-only MESSAGE has the probe wire form.
+                        if !active_source || empty_probe {
+                            // Take the observer under the same lock as the tuple match.
+                            if header.has_flag(FLAG_MESSAGE)
+                                && let Some(tx) = candidate.observed_tx.take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            continue;
                         }
                     }
-                    // Candidate traffic is validation-only until commit. It
-                    // must never mutate reliable ACK/sequence state while the
-                    // old route is still active.
-                    continue;
-                }
-                if let Some((expected_socket, expected_addr)) = expected_remote
-                    && (packet.addr != expected_addr || packet.socket_id != expected_socket)
-                {
-                        tracing::debug!(
-                            from = ?packet.addr,
-                            expected = ?expected_addr,
-                            "dropping UDX packet from unexpected remote address"
-                        );
+                    // A delayed/replayed proof must not surface as an application message
+                    // after the candidate is promoted or cancelled. Legacy connections
+                    // never reserve this envelope.
+                    if guard.reserved_proof_messages && proof_message(&header, &packet.data).is_some() {
                         continue;
                     }
+                    if expected.is_some_and(|active| active != source) {
+                        // The standby carries ordered DATA/END and receives their ACKs on
+                        // that same tuple. It cannot update primary congestion/ACK state,
+                        // publish unordered messages, or terminate the primary transport.
+                        if guard.relay_target.is_some() { continue; }
+                        let reliable = header.has_flag(FLAG_DATA) || header.has_flag(FLAG_END);
+                        let heartbeat = header.type_flags == FLAG_HEARTBEAT && packet.data.len() == HEADER_SIZE;
+                        if !(heartbeat || (reliable && header.type_flags & !(FLAG_DATA | FLAG_END | FLAG_SACK) == 0))
+                            || !has_valid_packet_layout(&header, packet.data.len()) {
+                            continue;
+                        }
+                        let Some(path) = registration.standby_reply_path(source) else { continue };
+                        Some(path)
+                    } else {
+                        None
+                    }
+                };
 
                 // ── Firewall hook: single-fire initial 4-tuple commit ────
                 // This gate handles only the first route. Live route changes
@@ -2510,6 +2927,7 @@ async fn process_incoming(
                                     let route_ipv6 = guard.route_ipv6;
                                     guard.reset_mtu_for_route(route_ipv6, link_mtu);
                                     guard.remote_addr = Some(packet.addr);
+                                    guard.advance_route_revision();
                                     guard.connected = true;
                                     // Patch any packets queued before the hook fired
                                     // (they were staged with the 0.0.0.0:0 sentinel).
@@ -2597,10 +3015,9 @@ async fn process_incoming(
                 if header.has_flag(FLAG_HEARTBEAT) {
                     let (udp, remote_addr, remote_id, seq, ack_val, recv_window) = {
                         let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let (sender, addr, id) = guard.ack_route(standby.as_ref());
                         (
-                            guard.udp.clone(),
-                            guard.remote_addr,
-                            guard.remote_id,
+                            sender, addr, id,
                             guard.next_seq,
                             guard.next_remote_seq,
                             guard.advertised_recv_window(),
@@ -2670,7 +3087,10 @@ async fn process_incoming(
                     // libudx ignores ACK state beyond the next sequence it
                     // could have sent. DATA in the same packet remains valid
                     // and is processed below.
-                    if seq_after(header.ack, guard.next_seq) {
+                    if standby.is_none() && guard.send_rwnd == 0 && !seq_after(header.ack, guard.next_seq) {
+                        registration.note_window_response();
+                    }
+                    if standby.is_some() || seq_after(header.ack, guard.next_seq) {
                         (
                             Vec::new(),
                             guard.outgoing.is_empty(),
@@ -2740,7 +3160,7 @@ async fn process_incoming(
                 // Only ACK progress or SACK feedback restarts the RTO clock.
                 // Heartbeats/data packets carry an ACK field too, but a stale
                 // ACK must not postpone retransmission forever.
-                if ack_advanced || has_sack {
+                if ack_advanced || (standby.is_none() && has_sack) {
                     if outgoing_empty {
                         recovery_timer = RecoveryTimer::Rto;
                         next_rto_deadline = TokioInstant::now() + FAR_FUTURE;
@@ -2810,6 +3230,14 @@ async fn process_incoming(
 
                     let (events, read_tx) = {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if standby.is_some() {
+                            let source = (packet.socket_id, packet.addr);
+                            let active = guard.udp.as_ref().zip(guard.remote_addr)
+                                .map(|(udp, addr)| (udp.socket_id, addr));
+                            if !guard.connected || (active != Some(source) && registration.standby_reply_path(source).is_none()) {
+                                continue;
+                            }
+                        }
                         let events = guard.receive_data(header.seq, payload, recv_flags);
                         (events, guard.read_tx.clone())
                     };
@@ -2823,10 +3251,9 @@ async fn process_incoming(
                     }
                     let (udp, remote_addr, remote_id, seq, ack_val, recv_window, sack_ranges) = {
                         let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let (sender, addr, id) = guard.ack_route(standby.as_ref());
                         (
-                            guard.udp.clone(),
-                            guard.remote_addr,
-                            guard.remote_id,
+                            sender, addr, id,
                             guard.next_seq,
                             guard.next_remote_seq,
                             guard.advertised_recv_window(),
@@ -3119,6 +3546,7 @@ async fn process_incoming(
                         continue;
                     }
 
+                    registration.restore_on_stall(&mut guard, false);
                     guard.rto_timeouts += 1;
 
                     if guard.rto_timeouts >= MAX_RTO_TIMEOUTS {
@@ -3186,13 +3614,14 @@ async fn process_incoming(
             // ── Zero-window heartbeat probe ─────────────────────────
             _ = zero_window_probe.tick() => {
                 let (should_send, udp, addr, remote_id, seq, ack_val, recv_window) = {
-                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.connected
                         && guard.send_rwnd == 0
                         && guard.outgoing.is_empty()
                         && !guard.send_queue.is_empty()
                         && guard.relay_target.is_none()
                     {
+                        registration.restore_on_stall(&mut guard, true);
                         (
                             true,
                             guard.udp.clone(),
@@ -3415,12 +3844,34 @@ mod registration_tests {
     use super::*;
 
     #[test]
+    fn poisoned_demux_removal_keeps_cleanup_unconfirmed() {
+        let (incoming_tx, _incoming_rx) = mpsc::channel(1);
+        let registration = StreamRegistration::new(7, incoming_tx.clone());
+        let streams = Arc::new(Mutex::new(std::collections::HashMap::from([(
+            7,
+            incoming_tx,
+        )])));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = streams.lock().expect("owned map starts healthy");
+            panic!("owned demux poison fixture");
+        }));
+        assert!(poisoned.is_err());
+        assert!(streams.is_poisoned());
+        registration.unregister_owned(&streams);
+        // Empty local route bookkeeping cannot erase an unobserved map removal.
+        assert!(registration.current_socket().is_none());
+        assert!(!registration.cleanup_confirmed());
+        registration.unregister_all();
+        assert!(!registration.cleanup_confirmed());
+    }
+
+    #[test]
     fn commit_missing_candidate_returns_not_found() {
         let (incoming_tx, _incoming_rx) = mpsc::channel(1);
         let registration = StreamRegistration::new(7, incoming_tx);
 
         let error = registration
-            .commit_candidate(1)
+            .commit_candidate(1, || Ok(()))
             .expect_err("missing route candidates must be reported");
 
         assert!(matches!(
@@ -3433,6 +3884,94 @@ mod registration_tests {
 #[cfg(test)]
 mod mtu_tests {
     use super::*;
+
+    #[test]
+    fn active_route_revision_never_reuses_a_previous_identity() {
+        let mut inner = make_stream_inner();
+        inner.advance_route_revision();
+        let first = inner.route_revision;
+        // Every installation, even of an equal endpoint, receives a new revision.
+        inner.advance_route_revision();
+        assert_ne!(inner.route_revision, first);
+        inner.route_revision = Some(u64::MAX);
+        inner.advance_route_revision();
+        assert_eq!(inner.route_revision, None);
+        inner.advance_route_revision();
+        assert_eq!(inner.route_revision, None);
+    }
+
+    #[tokio::test]
+    async fn route_snapshots_reject_replacement_stream_and_same_endpoint_aba() {
+        fn fixture(
+            sender: super::super::socket::SocketSender,
+        ) -> (
+            Arc<Mutex<StreamInner>>,
+            super::super::async_stream::UdxStreamControl,
+            oneshot::Receiver<()>,
+        ) {
+            let mut state = make_stream_inner();
+            let (close_tx, close_rx) = oneshot::channel();
+            state.close_tx = Some(close_tx);
+            state.close_watch_tx = watch::channel(false).0;
+            state.connected = true;
+            state.udp = Some(sender);
+            state.remote_addr = Some("127.0.0.1:4242".parse().unwrap());
+            state.advance_route_revision();
+            let inner = Arc::new(Mutex::new(state));
+            let (incoming, _receiver) = mpsc::channel(1);
+            let registration = Arc::new(StreamRegistration::new(7, incoming));
+            let control = super::super::async_stream::UdxStreamControl::from_parts(
+                Arc::clone(&inner),
+                registration,
+            );
+            (inner, control, close_rx)
+        }
+        let runtime = crate::UdxRuntime::new().unwrap();
+        let socket = runtime.create_socket().await.unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let exercise = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (inner, control, _closed) = fixture(socket.sender().unwrap());
+            assert!(!control.is_closed());
+            let sender = inner.lock().unwrap().udp.take();
+            assert!(control.route_snapshot().is_none());
+            inner.lock().unwrap().udp = sender;
+            let first = control.route_snapshot().unwrap();
+            assert!(first.same_route(&control.route_snapshot().unwrap()));
+            let (_replacement_inner, replacement, _replacement_closed) =
+                fixture(socket.sender().unwrap());
+            assert!(!first.same_route(&replacement.route_snapshot().unwrap()));
+            {
+                let mut state = inner.lock().unwrap();
+                state.remote_addr = Some("127.0.0.1:4243".parse().unwrap());
+                state.advance_route_revision();
+                state.remote_addr = Some(first.remote_addr());
+                state.advance_route_revision();
+            }
+            let returned = control.route_snapshot().unwrap();
+            assert_eq!(first.remote_addr(), returned.remote_addr());
+            assert!(!first.same_route(&returned));
+            inner.lock().unwrap().route_revision = None;
+            assert!(control.route_snapshot().is_none());
+            {
+                let mut state = inner.lock().unwrap();
+                state.route_revision = Some(3);
+                state.connected = false;
+            }
+            assert!(control.route_snapshot().is_none());
+            inner.lock().unwrap().connected = true;
+            assert!(control.route_snapshot().is_some());
+            inner.lock().unwrap().terminate_immediately();
+            assert!(control.is_closed());
+            // A stale connected bit cannot revive a closed stream's route evidence.
+            inner.lock().unwrap().connected = true;
+            assert!(control.route_snapshot().is_none());
+        }));
+        let cleanup = socket.close().await;
+        if let Err(panic) = exercise {
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
+    }
 
     fn make_stream_inner() -> StreamInner {
         let (read_tx, _read_rx) = mpsc::channel(MAX_APP_READ_EVENTS);
@@ -3483,7 +4022,9 @@ mod mtu_tests {
             route_ipv6: false,
             udp: None,
             candidate_route: None,
+            reserved_proof_messages: false,
             next_route_generation: 1,
+            route_revision: Some(0),
             read_tx,
             message_tx,
             close_tx: None,
@@ -3497,11 +4038,91 @@ mod mtu_tests {
             send_buffer_bytes: 0,
             write_waker: None,
             ack_notify: Arc::new(Notify::new()),
+            write_capacity_changed: Arc::new(Notify::new()),
             relay_target: None,
             ended: false,
             firewall_hook: None,
             firewall_socket: None,
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_writers_preserve_capacity_and_wake_on_close() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let runtime = crate::UdxRuntime::new().unwrap();
+        let socket_a = runtime.create_socket().await.unwrap();
+        let socket_b = runtime.create_socket().await.unwrap();
+        socket_a.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        socket_b.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let stream_a = runtime.create_stream(41).await.unwrap();
+        let stream_b = runtime.create_stream(42).await.unwrap();
+        stream_a
+            .connect(&socket_a, 42, socket_b.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        stream_b
+            .connect(&socket_b, 41, socket_a.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        let inner = Arc::clone(&stream_a.inner);
+        let mut raw = stream_a.into_async_stream();
+        let control = raw.control();
+        let other_control = control.clone();
+        let payload = vec![0x53; MAX_SEND_BUFFER_BYTES * 2];
+        let counters: [Arc<WakeCount>; 3] = std::array::from_fn(|_| Arc::default());
+        let wakers = counters
+            .each_ref()
+            .map(|counter| Waker::from(counter.clone()));
+        let mut first = Box::pin(control.write_ordered(&payload));
+        // No executor yield occurs before these distinct waiters register.
+        assert!(
+            std::future::Future::poll(first.as_mut(), &mut Context::from_waker(&wakers[0]))
+                .is_pending()
+        );
+        {
+            let state = inner.lock().unwrap();
+            assert!(state.send_buffer_bytes <= MAX_SEND_BUFFER_BYTES);
+            assert_eq!(state.write_capacity_payload(), 0);
+        }
+        let mut second = Box::pin(other_control.write_ordered(b"other writer"));
+        assert!(
+            std::future::Future::poll(second.as_mut(), &mut Context::from_waker(&wakers[1]))
+                .is_pending()
+        );
+        let mut third = Box::pin(raw.write_all(b"raw writer"));
+        assert!(
+            std::future::Future::poll(third.as_mut(), &mut Context::from_waker(&wakers[2]))
+                .is_pending()
+        );
+        control.destroy();
+        tokio::time::timeout(Duration::from_secs(3), control.closed())
+            .await
+            .expect("stream did not close");
+        // A shared single-slot waker would notify only the final raw writer.
+        for counter in &counters {
+            assert!(
+                counter.0.load(Ordering::SeqCst) > 0,
+                "capacity waiter was not notified"
+            );
+        }
+        let (first, second, third) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(first, second, third)
+        })
+        .await
+        .expect("capacity waiters outlived stream close");
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert!(third.is_err());
     }
 
     fn aged_sent_packet(seq: u32, age: Duration) -> SentPacket {

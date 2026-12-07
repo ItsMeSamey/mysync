@@ -1,0 +1,27 @@
+{
+  "authors_declared": [],
+  "canonical_license": {
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+  },
+  "cargo_generated_package_entry_sha256": "2e78c1fdb54f5054392971c52451086a57f85ad820cdda02100fca0db1240074",
+  "declared_license": "MIT OR Apache-2.0",
+  "format": "centeral.declared-license-supplement.v1",
+  "package": "hypercore_schema",
+  "provenance": "Centeral distribution metadata selecting an alternative expressly declared by the upstream package; not an upstream NOTICE or a new license grant.",
+  "registry_checksum": "2f71dbf6d0ed4b2e15645b928fa1698b1f8c6244bb32c1daf04e05fc29777561",
+  "registry_source": "registry+https://github.com/rust-lang/crates.io-index",
+  "repository_current": "https://github.com/datrs/hypercore_schema",
+  "repository_declared": "https://github.com/cowlicks/hypercore_schema",
+  "selected_distribution_license": "Apache-2.0",
+  "source_fingerprints": {
+    ".cargo_vcs_info.json": "e79540a882123a168be3e2dfeb1d89f4a9a308bbbc5898e195316d049a41de8f",
+    "CHANGELOG.md": "feff54d623fdc50d7bf9729a1144fdcb50ceee053c8aaf5896a6f1900cc09f6f",
+    "Cargo.toml": "20f621a849a99f07de5aa8888262856db282b16958b82bef99e68f892c2fdbf4",
+    "Cargo.toml.orig": "cb1a5b91952ea57799eee6efe163e7998fb3ab985f3e9e0414a59ef8cda0c678",
+    "README.md": "bd1a91a19179b83e00fdcefdbb1110010834d26b93b959101f9b9d02c752fb75",
+    "src/lib.rs": "98a3f9a269d7502a872b1cbbf842c2b1f9b982f5c487f18472e39c594cc06823"
+  },
+  "upstream_commit": "a154fd5bf66525fbc7fa1437782c778d26c6c9bb",
+  "version": "0.2.0"
+}

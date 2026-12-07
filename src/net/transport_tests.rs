@@ -27,7 +27,7 @@ async fn local_swarm_with_identity(keypair: peeroxide::KeyPair) -> Arc<Swarm> {
 async fn wait_connected(swarm: &Swarm, peer: [u8; 32]) {
     timeout(Duration::from_secs(10), async {
         while let Some(event) = swarm.receive().await {
-            if matches!(event, NetworkEvent::Connected { peer: actual } if actual == peer) {
+            if matches!(event, NetworkEvent::Connected { peer: actual, .. } if actual == peer) {
                 return;
             }
         }
@@ -78,7 +78,7 @@ async fn receive_messages(swarm: &Swarm, peer: [u8; 32], tag: u8) {
                     assert!(bytes[8..].iter().all(|&b| b == tag), "payload corrupted");
                     break;
                 }
-                Some(NetworkEvent::Disconnected { peer: actual }) if actual == peer => {
+                Some(NetworkEvent::Disconnected { peer: actual, .. }) if actual == peer => {
                     panic!("connection lost at frame {n}")
                 }
                 None => panic!("event stream ended at frame {n}"),
@@ -86,6 +86,76 @@ async fn receive_messages(swarm: &Swarm, peer: [u8; 32], tag: u8) {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_start_discovers_already_advertised_linked_device() {
+    timeout(Duration::from_secs(30), async {
+        // All three nodes use a private loopback DHT. The bootstrap's own
+        // account is unrelated, and no public DNS or bootstrap is contacted.
+        let bootstrap = local_swarm().await;
+        let bootstrap_port = bootstrap.handle.dht().local_port().await.unwrap();
+        let primary_identity = peeroxide::KeyPair::from_seed(rand::random());
+        let account = primary_identity.public_key;
+        let linked_identity = peeroxide::KeyPair::from_seed(rand::random());
+        let linked_key = linked_identity.public_key;
+        let config_for = |identity| {
+            let mut config = SwarmConfig::default();
+            config.key_pair = Some(identity);
+            config.dht.dht.bootstrap = vec![format!("127.0.0.1:{bootstrap_port}")];
+            config.dht.dht.port = 0;
+            config.dht.dht.host = "127.0.0.1".into();
+            config.dht.dht.ephemeral = Some(false);
+            config.dht.dht.firewalled = false;
+            config.dht.dht.filter_node = None;
+            config.dht.network_watch_interval = None;
+            config
+        };
+        let linked = start_with_config(config_for(linked_identity), account)
+            .await
+            .unwrap();
+        // Match Android's existing startup: advertise its distinct transport
+        // identity and look up its account before the primary device returns.
+        linked.connect_account(account).await.unwrap();
+        linked.handle.flush().await.unwrap();
+        assert!(linked.handle.peers().is_empty().await.unwrap());
+
+        // Do not explicitly connect or refresh either side after this point.
+        // The primary must initiate through its normal startup account join,
+        // well before the retained linked device's 600--720 second refresh.
+        let primary = start_with_config(config_for(primary_identity), account)
+            .await
+            .unwrap();
+        tokio::join!(
+            wait_connected(&primary, linked_key),
+            wait_connected(&linked, account)
+        );
+        assert!(
+            primary
+                .handle
+                .connections()
+                .get(&linked_key)
+                .await
+                .unwrap()
+                .expect("primary connection must be tracked")
+                .is_initiator,
+            "the returning primary must dial without a linked-device refresh"
+        );
+        let (sent_to_linked, sent_to_primary) = tokio::join!(
+            primary.send(linked_key, b"primary after restart".to_vec()),
+            linked.send(account, b"retained linked device".to_vec())
+        );
+        sent_to_linked.unwrap();
+        sent_to_primary.unwrap();
+        assert!(matches!(linked.receive().await,
+            Some(NetworkEvent::Frame { peer, bytes, .. })
+                if peer == account && bytes == b"primary after restart"));
+        assert!(matches!(primary.receive().await,
+            Some(NetworkEvent::Frame { peer, bytes, .. })
+                if peer == linked_key && bytes == b"retained linked device"));
+    })
+    .await
+    .expect("late primary startup did not reconnect through account discovery");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -116,10 +186,41 @@ async fn one_way_large_frames_preserve_bytes() {
     .expect("one-way transfer stalled");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_frame_boundary_rejects_oversize_without_disconnect() {
+    let (first, second) = connected_pair().await;
+    let peer = second.local_public_key();
+    assert!(
+        first
+            .send(peer, vec![0x37; MAX_PEER_FRAME_SIZE + 1])
+            .await
+            .is_err()
+    );
+    assert!(first.is_connected(&peer));
+    let payload = vec![0x58; MAX_PEER_FRAME_SIZE];
+    timeout(Duration::from_secs(40), async {
+        let (sent, received) = tokio::join!(first.send(peer, payload), second.receive());
+        sent.unwrap();
+        match received {
+            Some(NetworkEvent::Frame { bytes, .. }) => {
+                assert_eq!(bytes.len(), MAX_PEER_FRAME_SIZE);
+                assert!(bytes.iter().all(|&byte| byte == 0x58));
+            }
+            event => panic!("expected boundary payload, got {event:?}"),
+        }
+        first.send(peer, b"after boundary".to_vec()).await.unwrap();
+        assert!(matches!(second.receive().await,
+            Some(NetworkEvent::Frame { bytes, .. }) if bytes == b"after boundary"));
+    })
+    .await
+    .expect("boundary transfer stalled");
+    assert!(first.is_connected(&peer));
+}
+
 async fn wait_disconnected(swarm: &Swarm, peer: [u8; 32]) {
     timeout(Duration::from_secs(3), async {
         while let Some(event) = swarm.receive().await {
-            if matches!(event, NetworkEvent::Disconnected { peer: actual } if actual == peer) {
+            if matches!(event, NetworkEvent::Disconnected { peer: actual, .. } if actual == peer) {
                 return;
             }
         }
@@ -144,17 +245,32 @@ async fn old_connection_cleanup_cannot_remove_or_close_its_replacement() {
     let peer = [3; 32];
     let (sender, _outgoing) = mpsc::channel(1);
     let (stop, mut stopped) = oneshot::channel();
-    let registry = Arc::new(Mutex::new(HashMap::from([(
+    let (generation_lifetime, superseded) = oneshot::channel();
+    let registry = Arc::new(Mutex::new(ConnectionTable::from(HashMap::from([(
         peer,
         ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
             generation: 2,
+            last_connected_generation: Some(2),
             sender,
             stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
         },
-    )])));
-    let (incoming, mut events) = mpsc::channel(1);
+    )]))));
+    let (sender, mut events) = mpsc::channel(1);
+    let budget = Arc::new(IncomingBudget::new());
+    let incoming = IncomingPeer {
+        budget: budget.peer(peer).unwrap(),
+        events: IncomingEvents {
+            sender,
+            budget,
+            bytes: Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES)),
+        },
+    };
     assert!(!request_connection_stop(&registry, peer, Some(1)));
-    finish_connection(&registry, &incoming, peer, 1).await;
+    let (_old_generation_lifetime, old_superseded) = oneshot::channel();
+    finish_connection(&registry, &incoming, peer, 1, old_superseded).await;
     assert!(connection_generation_is_current(&registry, &peer, 2));
     assert!(matches!(
         stopped.try_recv(),
@@ -169,12 +285,13 @@ async fn old_connection_cleanup_cannot_remove_or_close_its_replacement() {
     assert!(!connection_generation_is_current(&registry, &peer, 2));
     assert!(registry.lock().unwrap().contains_key(&peer));
     assert_eq!(stopped.await, Ok(()));
-    finish_connection(&registry, &incoming, peer, 2).await;
+    finish_connection(&registry, &incoming, peer, 2, superseded).await;
     assert!(
-        matches!(events.recv().await, Some(NetworkEvent::Disconnected { peer: actual }) if actual == peer)
+        matches!(events.recv().await.map(|incoming| incoming.event), Some(NetworkEvent::Disconnected { peer: actual, .. }) if actual == peer)
     );
     assert!(!registry.lock().unwrap().contains_key(&peer));
-    finish_connection(&registry, &incoming, peer, 2).await;
+    let (_duplicate_generation_lifetime, duplicate_superseded) = oneshot::channel();
+    finish_connection(&registry, &incoming, peer, 2, duplicate_superseded).await;
     assert!(matches!(
         events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -217,20 +334,38 @@ async fn cleanup_waits_for_queue_space_without_closing_a_replacement() {
     let peer = [5; 32];
     let (sender, _outgoing) = mpsc::channel(1);
     let (stop, _stopped) = oneshot::channel();
-    let registry = Arc::new(Mutex::new(HashMap::from([(
+    let (generation_lifetime, superseded) = oneshot::channel();
+    let registry = Arc::new(Mutex::new(ConnectionTable::from(HashMap::from([(
         peer,
         ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
             generation: 1,
+            last_connected_generation: Some(1),
             sender,
             stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
         },
-    )])));
-    let (incoming, mut events) = mpsc::channel(1);
-    incoming
-        .send(NetworkEvent::Connected { peer })
-        .await
-        .unwrap();
-    let cleanup = finish_connection(&registry, &incoming, peer, 1);
+    )]))));
+    let (sender, mut events) = mpsc::channel(1);
+    let budget = Arc::new(IncomingBudget::new());
+    let incoming = IncomingPeer {
+        budget: budget.peer(peer).unwrap(),
+        events: IncomingEvents {
+            sender,
+            budget,
+            bytes: Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES)),
+        },
+    };
+    let (slot, admission) = incoming.reserve(0).await.unwrap();
+    slot.send(AdmittedNetworkEvent {
+        event: NetworkEvent::Connected {
+            peer,
+            generation: 1,
+        },
+        admission,
+    });
+    let cleanup = finish_connection(&registry, &incoming, peer, 1, superseded);
     tokio::pin!(cleanup);
     tokio::select! {
         biased;
@@ -240,12 +375,17 @@ async fn cleanup_waits_for_queue_space_without_closing_a_replacement() {
     assert!(!connection_generation_is_current(&registry, &peer, 1));
     let (sender, _new_outgoing) = mpsc::channel(1);
     let (stop, _new_stopped) = oneshot::channel();
+    let (generation_lifetime, _new_superseded) = oneshot::channel();
     registry.lock().unwrap().insert(
         peer,
         ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
             generation: 2,
+            last_connected_generation: Some(2),
             sender,
             stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
         },
     );
     events.recv().await.unwrap();
@@ -330,19 +470,20 @@ async fn provider_restart_restores_pending_account_discovery() {
 async fn suspended_transport_closes_admission_with_full_event_queue() {
     let (first, second) = connected_pair().await;
     let peer = second.local_public_key();
-    for _ in 0..INCOMING_QUEUE + 2 {
-        second
-            .send(first.local_public_key(), vec![42])
-            .await
-            .unwrap();
-    }
     timeout(Duration::from_secs(5), async {
-        while first.incoming.lock().await.len() != INCOMING_QUEUE {
+        // One physical peer fills its admission window, not the shared queue.
+        for _ in 0..PEER_INCOMING_SLOTS + 1 {
+            second
+                .send(first.local_public_key(), vec![42])
+                .await
+                .unwrap();
+        }
+        while first.incoming.lock().await.len() != PEER_INCOMING_SLOTS {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("fixture did not fill the incoming event queue");
+    .expect("fixture did not fill the peer admission window");
     first.handle.suspend().await.unwrap();
     timeout(Duration::from_secs(3), async {
         while first.is_connected(&peer) {
@@ -350,8 +491,228 @@ async fn suspended_transport_closes_admission_with_full_event_queue() {
         }
     })
     .await
-    .expect("transport closure left peer admission open behind a full event queue");
+    .expect("transport closure left peer admission open behind a full peer window");
     // Draining accepted frames must eventually deliver the normal lifecycle
     // notification, not silently discard the closed generation.
     wait_disconnected(&first, peer).await;
+}
+
+#[tokio::test]
+async fn generation_pinned_send_rejects_replacement_before_queueing() {
+    let swarm = local_swarm().await;
+    let peer = [21; 32];
+    let (sender, mut outgoing) = mpsc::channel(1);
+    let (stop, mut stopped) = oneshot::channel();
+    let (generation_lifetime, _superseded) = oneshot::channel();
+    swarm.connections.lock().unwrap().insert(
+        peer,
+        ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
+            generation: 2,
+            last_connected_generation: Some(2),
+            sender,
+            stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
+        },
+    );
+    assert!(
+        swarm
+            .send_shared_on_generation(peer, 1, Arc::from(&b"old replay"[..]))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        outgoing.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(swarm.is_current_generation(&peer, 2));
+}
+
+#[tokio::test]
+async fn byte_budget_wait_does_not_move_send_to_replacement_generation() {
+    check_byte_budget_wait_on_replacement(false).await;
+}
+
+#[tokio::test]
+async fn retiring_writer_cancels_send_waiting_for_shared_bytes() {
+    check_byte_budget_wait_on_replacement(true).await;
+}
+
+async fn check_byte_budget_wait_on_replacement(retire_writer: bool) {
+    let swarm = local_swarm().await;
+    let peer = [22; 32];
+    let (sender, mut old_outgoing) = mpsc::channel(1);
+    let (stop, _old_stopped) = oneshot::channel();
+    let (generation_lifetime, _old_superseded) = oneshot::channel();
+    swarm.connections.lock().unwrap().insert(
+        peer,
+        ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
+            generation: 1,
+            last_connected_generation: Some(1),
+            sender,
+            stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
+        },
+    );
+    let budget = swarm
+        .outgoing_bytes
+        .clone()
+        .acquire_many_owned(NETWORK_OUTGOING_QUEUE_BYTES as u32)
+        .await
+        .unwrap();
+    let send = swarm.send_shared_on_generation(peer, 1, Arc::from(&b"old replay"[..]));
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => panic!("full byte budget did not block send: {result:?}"),
+        _ = std::future::ready(()) => {},
+    }
+    let (sender, mut new_outgoing) = mpsc::channel(1);
+    let (stop, mut new_stopped) = oneshot::channel();
+    let (generation_lifetime, _new_superseded) = oneshot::channel();
+    swarm.connections.lock().unwrap().insert(
+        peer,
+        ConnectionEntry {
+            observation: None,
+            liveness: Arc::new(GenerationClosure::default()),
+            generation: 2,
+            last_connected_generation: Some(2),
+            sender,
+            stop: Some(stop),
+            _generation_lifetime: generation_lifetime,
+        },
+    );
+    if retire_writer {
+        // Other peers may hold the global byte budget past this writer's exit.
+        old_outgoing.close();
+    } else {
+        drop(budget);
+    }
+    let error = timeout(Duration::from_secs(1), &mut send)
+        .await
+        .expect("send must finish when its writer retires or budget returns")
+        .unwrap_err();
+    if retire_writer {
+        assert_eq!(error, "peer connection closed");
+    }
+    assert!(matches!(
+        old_outgoing.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert!(matches!(
+        new_outgoing.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        new_stopped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(swarm.is_current_generation(&peer, 2));
+}
+
+#[tokio::test]
+async fn dropping_uncommitted_reservation_restores_send_capacity() {
+    let swarm = local_swarm().await;
+    let result = timeout(Duration::from_secs(1), async {
+        let peer = [23; 32];
+        let (sender, mut outgoing) = mpsc::channel(1);
+        let (stop, mut stopped) = oneshot::channel();
+        let (generation_lifetime, _superseded) = oneshot::channel();
+        swarm
+            .connections
+            .lock()
+            .map_err(|_| "fixture connection registry is unavailable")?
+            .insert(
+                peer,
+                ConnectionEntry {
+                    observation: None,
+                    liveness: Arc::new(GenerationClosure::default()),
+                    generation: 1,
+                    last_connected_generation: Some(1),
+                    sender,
+                    stop: Some(stop),
+                    _generation_lifetime: generation_lifetime,
+                },
+            );
+
+        const CANCELED: &[u8] = b"cancel";
+        const NEXT: &[u8] = b"commit";
+        // Leave exactly one payload's byte capacity alongside the one-slot queue.
+        let _byte_hold = swarm
+            .outgoing_bytes
+            .clone()
+            .acquire_many_owned((NETWORK_OUTGOING_QUEUE_BYTES - CANCELED.len()) as u32)
+            .await
+            .map_err(|error| error.to_string())?;
+        let reservation = swarm
+            .reserve_shared(peer, Some(1), Arc::from(CANCELED))
+            .await?;
+        if !matches!(outgoing.try_recv(), Err(mpsc::error::TryRecvError::Empty)) {
+            return Err("an uncommitted reservation enqueued a frame".into());
+        }
+
+        let send = swarm.send_shared_on_generation(peer, 1, Arc::from(NEXT));
+        tokio::pin!(send);
+        std::future::poll_fn(|context| {
+            let outcome = match std::future::Future::poll(send.as_mut(), context) {
+                std::task::Poll::Pending => Ok(()),
+                std::task::Poll::Ready(result) => Err(format!(
+                    "later send passed an occupied reservation: {result:?}"
+                )),
+            };
+            std::task::Poll::Ready(outcome)
+        })
+        .await?;
+
+        // Cancellation must release both resources so this ordinary send can finish.
+        drop(reservation);
+        let (sent, observed) = tokio::join!(send, async {
+            let frame = outgoing
+                .recv()
+                .await
+                .ok_or("fixture outgoing channel closed")?;
+            if frame.bytes.as_ref() != NEXT {
+                return Err("canceled payload reached the outgoing queue".into());
+            }
+            if !matches!(outgoing.try_recv(), Err(mpsc::error::TryRecvError::Empty)) {
+                return Err("reservation cancellation emitted an extra frame".into());
+            }
+            frame
+                .ack
+                .send(Ok(None))
+                .map_err(|_| "send finished before its write acknowledgement")?;
+            Ok::<(), String>(())
+        });
+        observed?;
+        sent?;
+        if !swarm.is_current_generation(&peer, 1)
+            || !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        {
+            return Err("dropping the reservation closed the live connection".into());
+        }
+        Ok::<(), String>(())
+    })
+    .await;
+    // Both futures and all capacity owners leave scope before transport cleanup.
+    let cleanup = timeout(Duration::from_secs(3), async {
+        let mut swarm = Arc::try_unwrap(swarm)
+            .map_err(|_| "reservation fixture retained its swarm".to_string())?;
+        swarm.shutdown_owned_for_test().await
+    })
+    .await;
+    assert!(
+        matches!(&cleanup, Ok(Ok(()))),
+        "fixture cleanup failed: {cleanup:?}; test: {result:?}"
+    );
+    assert!(
+        matches!(&result, Ok(Ok(()))),
+        "uncommitted reservation cancellation: {result:?}"
+    );
 }

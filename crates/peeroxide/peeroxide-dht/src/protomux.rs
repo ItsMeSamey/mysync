@@ -99,6 +99,7 @@ fn reserve_bytes(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
 }
 
 fn release_bytes(counter: &AtomicUsize, bytes: usize) {
+    #[allow(deprecated, reason = "try_update requires Rust 1.95")]
     let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(bytes))
     });

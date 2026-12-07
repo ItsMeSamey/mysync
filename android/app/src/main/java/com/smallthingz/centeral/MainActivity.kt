@@ -1,881 +1,463 @@
 package com.smallthingz.centeral
 
 import android.Manifest
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
-import android.view.WindowManager
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.compose.setContent
+import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.Canvas
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.ViewModelProvider
+import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.network.VpnStatus
+import com.smallthingz.centeral.network.endpointDeviceHostname
+import com.smallthingz.centeral.transfer.*
+import com.smallthingz.centeral.sharedfolders.SharedFoldersActivity
+import com.smallthingz.centeral.sharedfolders.SharedFoldersController
+import com.smallthingz.centeral.sharedfolders.SharedFoldersPickerAttachment
+import com.smallthingz.centeralsync.EmbeddedFilesController
 import java.security.MessageDigest
+import org.json.JSONObject
 
-private const val PROVIDER_APP_ID = "com.smallthingz.centeral.android"
+internal const val PROVIDER_APP_ID = "com.smallthingz.centeral.android"
 private const val CLIPBOARD_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
 private const val RECOVERY_CLIPBOARD_CLEAR_DELAY_MS = 60_000L
 
 private fun recoveryClipboardDigest(value: CharSequence): ByteArray =
     MessageDigest.getInstance("SHA-256").digest(value.toString().toByteArray(Charsets.UTF_8))
 
-private fun clipboardStillContainsRecoveryKey(
-    current: ClipData?,
-    expectedDigest: ByteArray,
-): Boolean {
-    if (current?.itemCount != 1) return false
-    val text = current.getItemAt(0).text ?: return false
-    return MessageDigest.isEqual(recoveryClipboardDigest(text), expectedDigest)
+internal sealed interface RecoveryClipboardRead {
+    data object Unavailable : RecoveryClipboardRead
+    data object Foreign : RecoveryClipboardRead
+    class OwnedDigest(val digest: ByteArray) : RecoveryClipboardRead
 }
 
-private data class Identity(val authenticated: Boolean, val publicId: String = "")
-private enum class ThemeMode { System, Light, Dark }
+internal class RecoveryClipboardExpiry(
+    private val now: () -> Long,
+    private val newToken: () -> String,
+    private val schedule: (Long, () -> Unit) -> Unit,
+    private val read: (String) -> RecoveryClipboardRead,
+    private val clear: () -> Unit,
+    private val lifetimeMs: Long = 60_000L,
+) {
+    private class Pending(
+        val generation: Long,
+        val token: String,
+        val digest: ByteArray,
+        val deadline: Long,
+    )
+    private var generation = 0L
+    private var pending: Pending? = null
+    private var focusOwner: Any? = null
+    private var focused = false
 
-private fun parseIdentity(json: String): Identity {
+    // publish is called synchronously and is never retained by this owner.
+    fun copy(digest: ByteArray, publish: (String) -> Unit): Boolean {
+        val token = newToken()
+        try {
+            publish(token)
+        } catch (_: Exception) {
+            return false
+        }
+        val current = Pending(++generation, token, digest.copyOf(), now() + lifetimeMs)
+        pending = current
+        try {
+            val copyGeneration = current.generation
+            schedule(lifetimeMs) { expire(copyGeneration) }
+        } catch (_: Exception) {
+            // Keep the lease for the next focused check if scheduling is unavailable.
+        }
+        return true
+    }
+
+    fun activate(owner: Any, hasWindowFocus: Boolean) {
+        focusOwner = owner
+        focused = hasWindowFocus
+        if (focused) pending?.let { expire(it.generation) }
+    }
+
+    fun focusChanged(owner: Any, hasWindowFocus: Boolean) {
+        if (focusOwner !== owner) return
+        focused = hasWindowFocus
+        if (focused) pending?.let { expire(it.generation) }
+    }
+
+    fun deactivate(owner: Any) {
+        if (focusOwner !== owner) return
+        focused = false
+        focusOwner = null
+    }
+
+    // A deadline may run while an app-owned Dialog has focus. Try the platform
+    // read; unavailable/background-denied access keeps the lease for a later focus.
+    private fun expire(expectedGeneration: Long) {
+        val current = pending ?: return
+        if (current.generation != expectedGeneration || now() < current.deadline) return
+        val observed = try { read(current.token) } catch (_: Exception) { return }
+        if (pending !== current) return
+        when (observed) {
+            RecoveryClipboardRead.Unavailable -> return
+            RecoveryClipboardRead.Foreign -> pending = null
+            is RecoveryClipboardRead.OwnedDigest -> {
+                if (!MessageDigest.isEqual(observed.digest, current.digest)) {
+                    pending = null
+                    return
+                }
+                try { clear() } catch (_: Exception) { return }
+                if (pending === current) pending = null
+            }
+        }
+    }
+}
+
+private const val RECOVERY_CLIPBOARD_OWNER = "com.smallthingz.centeral.RECOVERY_COPY_OWNER"
+
+internal object ProcessRecoveryClipboard {
+    private var owner: RecoveryClipboardExpiry? = null
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    fun get(context: Context): RecoveryClipboardExpiry {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        return owner ?: run {
+            val clipboard = context.applicationContext.getSystemService(ClipboardManager::class.java)
+            val handler = Handler(Looper.getMainLooper())
+            RecoveryClipboardExpiry(
+                now = { android.os.SystemClock.elapsedRealtime() },
+                newToken = { java.util.UUID.randomUUID().toString() },
+                schedule = { delay, action -> handler.postDelayed({ action() }, delay) },
+                read = read@ { token ->
+                    val clip = clipboard.primaryClip ?: return@read RecoveryClipboardRead.Unavailable
+                    if (clip.itemCount != 1 ||
+                        clip.description.extras?.getString(RECOVERY_CLIPBOARD_OWNER) != token
+                    ) return@read RecoveryClipboardRead.Foreign
+                    val text = clip.getItemAt(0).text ?: return@read RecoveryClipboardRead.Foreign
+                    RecoveryClipboardRead.OwnedDigest(recoveryClipboardDigest(text))
+                },
+                clear = { clipboard.clearPrimaryClip() },
+                lifetimeMs = RECOVERY_CLIPBOARD_CLEAR_DELAY_MS,
+            ).also { owner = it }
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    fun copy(context: Context, value: String, label: String = "Centeral recovery key"): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val clipboard = context.applicationContext.getSystemService(ClipboardManager::class.java)
+        return get(context).copy(recoveryClipboardDigest(value)) { token ->
+            val clip = ClipData.newPlainText(label, value)
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(CLIPBOARD_IS_SENSITIVE, true)
+                putString(RECOVERY_CLIPBOARD_OWNER, token)
+            }
+            clipboard.setPrimaryClip(clip)
+        }
+    }
+}
+
+internal data class Identity(val authenticated: Boolean, val publicId: String = "")
+internal enum class ThemeMode { System, Light, Dark }
+
+internal class ThemePreference(
+    private val read: () -> String?,
+    private val write: (String) -> Unit,
+) {
+    fun load(): ThemeMode = load(read)
+
+    companion object {
+        fun load(read: () -> String?): ThemeMode {
+            val value = runCatching(read).getOrNull()
+            return ThemeMode.entries.firstOrNull { it.name == value } ?: ThemeMode.System
+        }
+    }
+
+    fun save(mode: ThemeMode) = write(mode.name)
+}
+
+internal fun launchCameraRecovery(
+    settingsRequired: Boolean,
+    hasPermission: () -> Boolean,
+    launchScanner: () -> Unit,
+    launchSettings: () -> Unit,
+): String? {
+    val settings = settingsRequired && !hasPermission()
+    return runCatching {
+        if (settings) launchSettings() else launchScanner()
+    }.exceptionOrNull()?.let {
+        if (settings) "Camera settings could not be opened. Enter the pairing code or try again."
+        else "The QR scanner could not be opened. Enter the pairing code or try again."
+    }
+}
+
+// Draft payloads live only in the Activity's retained ViewModel, never saved state.
+internal class OnboardingDrafts : androidx.lifecycle.ViewModel() {
+    var restoreOpen = false
+        private set
+    var recoveryKey = ""
+        private set
+    var invite = ""
+        private set
+    var scanned = false
+        private set
+    private var observedAccount: Pair<Boolean, String>? = null
+    private var closed = false
+
+    fun openRestore() {
+        if (closed) return
+        closeJoin()
+        closeRestore()
+        restoreOpen = true
+    }
+
+    fun editRecoveryKey(value: String) {
+        if (!closed && restoreOpen) recoveryKey = value.trim()
+    }
+
+    fun closeRestore() {
+        restoreOpen = false
+        recoveryKey = ""
+    }
+
+    fun openJoin() {
+        if (closed) return
+        closeRestore()
+        closeJoin()
+    }
+
+    fun editInvite(value: String, fromScanner: Boolean = false) {
+        if (closed) return
+        invite = value
+        scanned = fromScanner
+    }
+
+    fun closeJoin() {
+        invite = ""
+        scanned = false
+    }
+
+    fun observeAccount(authenticated: Boolean?, publicId: String?) {
+        if (closed || authenticated == null || publicId == null) return
+        val current = authenticated to publicId
+        val previous = observedAccount
+        // Loading and repeated snapshots are not account changes. Admission
+        // generations also change on failed submissions, so are not used here.
+        if ((previous == null && authenticated) || (previous != null && previous != current)) {
+            closeRestore()
+            closeJoin()
+        }
+        observedAccount = current
+    }
+
+    override fun onCleared() {
+        closed = true
+        closeRestore()
+        closeJoin()
+        observedAccount = null
+    }
+}
+
+internal fun onboardingDrafts(owner: androidx.lifecycle.ViewModelStoreOwner): OnboardingDrafts =
+    androidx.lifecycle.ViewModelProvider(owner)[OnboardingDrafts::class.java]
+
+internal object ProcessAccountOperations {
+    private var filesPath: String? = null
+    private var owner: AccountOperationOwner<Identity>? = null
+
+    @Synchronized
+    fun get(context: Context): AccountOperationOwner<Identity> {
+        val applicationContext = context.applicationContext
+        val filesDir = applicationContext.filesDir.absolutePath
+        owner?.let {
+            check(filesPath == filesDir) { "Account storage changed during this process" }
+            return it
+        }
+        val handler = Handler(Looper.getMainLooper())
+        return AccountOperationOwner(
+            bootstrap = {
+                parseIdentity(RustBridge.nativeBootstrap(filesDir)).also {
+                    CenteralBackgroundService.providerReady(applicationContext)
+                }
+            },
+            signedOut = Identity(false),
+            dispatch = { action -> handler.post { action() } },
+        ).also { filesPath = filesDir; owner = it }
+    }
+}
+
+internal fun parseIdentity(json: String): Identity {
     val objectValue = JSONObject(json)
     return Identity(
         authenticated = objectValue.optBoolean("authenticated"),
         publicId = objectValue.optString("public_id"),
     )
 }
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-@Composable
-private fun SensitiveScreenGuard() {
-    val context = LocalContext.current
-    DisposableEffect(context) {
-        val window = context.findActivity()?.window
-        if (window == null) {
-            onDispose {}
-        } else {
-            val secureFlag = WindowManager.LayoutParams.FLAG_SECURE
-            val wasSecure = window.attributes.flags.and(secureFlag) != 0
-            if (!wasSecure) window.addFlags(secureFlag)
-            onDispose {
-                if (!wasSecure) window.clearFlags(secureFlag)
-            }
-        }
-    }
-}
-
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        RustBridge.initialize(this)
-        CenteralBackgroundService.start(this)
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                1001,
-            )
-        }
-        val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-        setContent {
-            var themeMode by rememberSaveable { mutableStateOf(ThemeMode.System) }
-            CenteralTheme(themeMode) {
-                CenteralApp(
-                    filesDir = filesDir.absolutePath,
-                    themeMode = themeMode,
-                    onThemeMode = { themeMode = it },
-                    debugInitialTab = if (debuggable) {
-                        intent.getStringExtra("debug_tab")
-                    } else {
-                        null
-                    },
-                    debugConfirmLogout = debuggable &&
-                        intent.getBooleanExtra("debug_confirm_logout", false),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CenteralTheme(mode: ThemeMode, content: @Composable () -> Unit) {
-    val context = LocalContext.current
-    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
-    val dark = when (mode) {
-        ThemeMode.System -> systemDark
-        ThemeMode.Light -> false
-        ThemeMode.Dark -> true
-    }
-    val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !LocalInspectionMode.current) {
-        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else if (dark) darkColorScheme() else lightColorScheme()
-    MaterialTheme(colorScheme = colors) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
-            content = content,
-        )
-    }
-}
-
-@Composable
-private fun CenteralApp(
-    filesDir: String,
-    themeMode: ThemeMode,
-    onThemeMode: (ThemeMode) -> Unit,
-    debugInitialTab: String? = null,
-    debugConfirmLogout: Boolean = false,
-) {
-    var identity by remember { mutableStateOf<Identity?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var accountOperationRunning by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-
-    fun runNative(operation: () -> String) {
-        error = null
-        accountOperationRunning = true
-        scope.launch {
-            runCatching { withContext(Dispatchers.IO) { parseIdentity(operation()) } }
-                .onSuccess { identity = it }
-                .onFailure { error = it.message ?: "Something went wrong" }
-            accountOperationRunning = false
-        }
-    }
-
-    LaunchedEffect(filesDir) {
-        runCatching { withContext(Dispatchers.IO) { parseIdentity(RustBridge.nativeBootstrap(filesDir)) } }
-            .onSuccess { identity = it }
-            .onFailure { error = it.message ?: "Centeral could not start"; identity = Identity(false) }
-    }
-
-    AnimatedContent(targetState = identity, label = "account") { current ->
-        when {
-            current == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-            current.authenticated -> DashboardScreen(
-                identity = current,
-                error = error,
-                onClearError = { error = null },
-                onLogout = { runNative(RustBridge::nativeLogout) },
-                themeMode = themeMode,
-                onThemeMode = onThemeMode,
-                debugInitialTab = debugInitialTab,
-                debugConfirmLogout = debugConfirmLogout,
-            )
-            else -> OnboardingScreen(
-                error = error,
-                operationRunning = accountOperationRunning,
-                onClearError = { error = null },
-                onCreate = { runNative(RustBridge::nativeCreateAccount) },
-                onRestore = { secret -> runNative { RustBridge.nativeRestoreAccount(secret) } },
-                onJoin = { invite ->
-                    runNative {
-                        RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
-                    }
-                },
-            )
-        }
-    }
-}
-
-@Composable
-private fun OnboardingScreen(
-    error: String?,
-    operationRunning: Boolean,
-    onClearError: () -> Unit,
-    onCreate: () -> Unit,
-    onRestore: (String) -> Unit,
-    onJoin: (String) -> Unit,
-) {
-    var restoreOpen by remember { mutableStateOf(false) }
-    var joinOpen by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("C", style = MaterialTheme.typography.displaySmall, color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.height(18.dp))
-            Text("Centeral", style = MaterialTheme.typography.headlineMedium)
-            Text("One account. Every device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(36.dp))
-            Button(
-                onClick = onCreate,
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !operationRunning,
-            ) { Text(if (operationRunning) "Working…" else "Create account") }
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = { joinOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Connect to a device")
-            }
-            TextButton(onClick = { restoreOpen = true }) { Text("Restore with recovery key") }
-            InlineError(error, onClearError)
-        }
-    }
-    if (restoreOpen) RecoveryDialog(
-        onDismiss = { restoreOpen = false },
-        onRestore = onRestore,
-        externalError = error,
-    )
-    if (joinOpen) DeviceScanDialog(
-        onDismiss = { joinOpen = false },
-        onJoin = onJoin,
-        externalError = error,
-        waitingForApproval = operationRunning,
-    )
-}
-
-@Composable
-private fun RecoveryDialog(
-    onDismiss: () -> Unit,
-    onRestore: (String) -> Unit,
-    externalError: String? = null,
-) {
-    SensitiveScreenGuard()
-    var secret by remember { mutableStateOf("") }
-    var localError by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Text("◆") },
-        title = { Text("Restore account") },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = secret,
-                    onValueChange = { secret = it.trim(); localError = null },
-                    label = { Text("Recovery key") },
-                    isError = localError != null || externalError != null,
-                    supportingText = { (localError ?: externalError)?.let { Text(it) } },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    minLines = 2,
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                if (secret.length != 64) localError = "Enter the 64-character key"
-                else onRestore(secret)
-            }) { Text("Restore") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
-private fun DeviceScanDialog(
-    onDismiss: () -> Unit,
-    onJoin: (String) -> Unit,
-    externalError: String? = null,
-    waitingForApproval: Boolean = false,
-) {
-    SensitiveScreenGuard()
-    var invite by remember { mutableStateOf("") }
-    var scanned by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val context = LocalContext.current
-    val scanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val contents = result.data?.getStringExtra(QrScannerActivity.EXTRA_RESULT)
-        if (contents.isNullOrBlank()) {
-            result.data?.getStringExtra(QrScannerActivity.EXTRA_ERROR)?.let { error = it }
-        } else {
-            invite = contents
-            scanned = true
-            error = null
-        }
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Text("▦") },
-        title = { Text("Connect device") },
-        text = {
-            Column {
-                Button(
-                    onClick = {
-                        scanner.launch(Intent(context, QrScannerActivity::class.java))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (scanned) "QR code scanned" else "Scan QR code") }
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = if (scanned) "Pairing details ready" else invite,
-                    onValueChange = { invite = it; scanned = false; error = null },
-                    label = { Text("Pairing code") },
-                    placeholder = { Text("CNT-XXXX-XXXX-XXXX-XXXX-XXXX") },
-                    isError = error != null || externalError != null,
-                    supportingText = { (error ?: externalError)?.let { Text(it) } },
-                    singleLine = !scanned,
-                )
-                if (waitingForApproval) {
-                    Spacer(Modifier.height(12.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Waiting for approval on an existing device")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(enabled = !waitingForApproval, onClick = {
-                if (invite.isBlank()) error = "Scan or enter an invite" else onJoin(invite)
-            }) { Text(if (waitingForApproval) "Waiting…" else "Request access") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-private enum class MobileTab { Overview, Apps, People, Tunnels, Account }
-
-private fun checkedProviderRequest(appId: String, request: JSONObject): JSONObject {
+internal fun checkedProviderRequest(
+    appId: String,
+    request: JSONObject,
+    expectedResult: String = "applied",
+): JSONObject {
     val response = JSONObject(RustBridge.nativeRequest(appId, request.toString()))
     if (response.optString("result") == "error") {
         val detail = response.optJSONObject("data")
         throw IllegalStateException(detail?.optString("message") ?: "Centeral rejected the request")
     }
+    check(response.optString("result") == expectedResult) {
+        "Centeral returned an unexpected response; reload provider data before retrying"
+    }
     return response
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DashboardScreen(
-    identity: Identity,
-    error: String?,
-    onClearError: () -> Unit,
-    onLogout: () -> Unit,
-    themeMode: ThemeMode,
-    onThemeMode: (ThemeMode) -> Unit,
-    debugInitialTab: String? = null,
-    debugConfirmLogout: Boolean = false,
-) {
-    val clipboard = LocalClipboard.current
-    var tab by rememberSaveable {
-        mutableStateOf(
-            MobileTab.entries.firstOrNull { it.name.equals(debugInitialTab, ignoreCase = true) }
-                ?: MobileTab.Overview,
-        )
-    }
-    var snapshot by remember { mutableStateOf<JSONObject?>(null) }
-    var secretOpen by remember { mutableStateOf(false) }
-    var invitePayload by remember { mutableStateOf<String?>(null) }
-    var localError by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    suspend fun refresh() {
-        snapshot = withContext(Dispatchers.IO) { JSONObject(RustBridge.nativeSnapshot()) }
-    }
-
-    fun mutate(appId: String = PROVIDER_APP_ID, request: JSONObject) {
-        localError = null
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { checkedProviderRequest(appId, request) }
-                refresh()
-            }.onFailure { localError = it.message ?: "Request failed" }
-        }
-    }
-
-    LaunchedEffect(identity.publicId) {
-        while (true) {
-            runCatching { refresh() }.onFailure { localError = it.message ?: "Provider unavailable" }
-            kotlinx.coroutines.delay(1_000)
-        }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(if (tab == MobileTab.Overview) "Centeral" else tab.name) },
-            )
-        },
-        bottomBar = {
-            androidx.compose.material3.NavigationBar {
-                MobileTab.entries.forEach { item ->
-                    NavigationBarItem(
-                        selected = tab == item,
-                        onClick = { tab = item },
-                        icon = {
-                            Text(
-                                when (item) {
-                                    MobileTab.Overview -> "◫"
-                                    MobileTab.Apps -> "◆"
-                                    MobileTab.People -> "◎"
-                                    MobileTab.Tunnels -> "⇄"
-                                    MobileTab.Account -> "●"
-                                },
-                            )
-                        },
-                        label = { Text(item.name) },
-                    )
-                }
-            }
-        },
-    ) { padding ->
-        val bodyModifier = Modifier
-            .padding(padding)
-            .padding(horizontal = 16.dp)
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-        val current = snapshot
-        if (current == null) {
-            Box(bodyModifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        } else {
-            Column(bodyModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                when (tab) {
-                    MobileTab.Overview -> OverviewPage(current)
-                    MobileTab.Apps -> AppsPage(current) { appId ->
-                        mutate(appId, JSONObject().put("operation", "unregister_app"))
-                    }
-                    MobileTab.People -> PeoplePage(
-                        current,
-                        onRespond = { id, accept ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "respond_to_connection")
-                                put("request_id", id)
-                                put("accept", accept)
-                            })
-                        },
-                        onDisconnect = { publicKey ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "disconnect")
-                                put("public_key", publicKey)
-                            })
-                        },
-                        onDeleteGroup = { groupId ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "delete_group")
-                                put("group_id", groupId)
-                            })
-                        },
-                    )
-                    MobileTab.Tunnels -> TunnelsPage(current) { appId, tunnelId ->
-                        mutate(appId, JSONObject().apply {
-                            put("operation", "remove_tunnel")
-                            put("tunnel_id", tunnelId)
-                        })
-                    }
-                    MobileTab.Account -> AccountPage(
-                        identity = identity,
-                        snapshot = current,
-                        themeMode = themeMode,
-                        onThemeMode = onThemeMode,
-                        onPolicy = { policy ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "set_connection_policy")
-                                put("policy", policy)
-                            })
-                        },
-                        onAddDevice = {
-                            scope.launch {
-                                runCatching {
-                                    withContext(Dispatchers.IO) {
-                                        val response = checkedProviderRequest(
-                                            PROVIDER_APP_ID,
-                                            JSONObject().apply {
-                                                put("operation", "create_device_invite")
-                                                put("expires_in_ms", 900_000)
-                                            },
-                                        )
-                                        response
-                                            .getJSONObject("data")
-                                            .getString("pairing_payload")
-                                    }
-                                }.onSuccess { invitePayload = it }
-                                    .onFailure { localError = it.message ?: "Could not create invite" }
-                            }
-                        },
-                        onRevokeDevice = { id ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "revoke_device")
-                                put("device_id", id)
-                            })
-                        },
-                        onRespond = { id, accept ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "respond_to_connection")
-                                put("request_id", id)
-                                put("accept", accept)
-                            })
-                        },
-                        onRespondDevicePairing = { id, accept ->
-                            mutate(request = JSONObject().apply {
-                                put("operation", "respond_to_device_pairing")
-                                put("request_id", id)
-                                put("accept", accept)
-                            })
-                        },
-                        onExport = { secretOpen = true },
-                        onLogout = onLogout,
-                        onCopy = { value ->
-                            scope.launch {
-                                clipboard.setClipEntry(
-                                    ClipEntry(ClipData.newPlainText("Centeral", value)),
-                                )
-                            }
-                        },
-                        debugConfirmLogout = debugConfirmLogout,
-                    )
-                }
-                InlineError(error, onClearError)
-                InlineError(localError) { localError = null }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-    }
-    if (secretOpen) SecretDialog(onDismiss = { secretOpen = false })
-    invitePayload?.let { payload ->
-        DeviceInviteDialog(payload = payload, onDismiss = { invitePayload = null })
-    }
-}
-
-private fun org.json.JSONArray.objects(): List<JSONObject> =
+internal fun org.json.JSONArray.dashboardObjects(): List<JSONObject> =
     (0 until length()).mapNotNull { optJSONObject(it) }
 
-private fun JSONObject.array(name: String): List<JSONObject> =
-    optJSONArray(name)?.objects().orEmpty()
+internal fun JSONObject.array(name: String): List<JSONObject> =
+    optJSONArray(name)?.dashboardObjects().orEmpty()
 
-private fun softKey(value: String): String = value.chunked(8).joinToString("\u200B")
+internal fun JSONObject.incomingRequestRows(): IncomingRequestRows = IncomingRequestRows(
+    connections = array("connection_requests").filter { it.optBoolean("incoming") }
+        .mapNotNull { (it.opt("id") as? String)?.takeIf(String::isNotBlank) }.toSet(),
+    devices = array("device_pairing_requests")
+        .mapNotNull { (it.opt("id") as? String)?.takeIf(String::isNotBlank) }.toSet(),
+)
 
-@Composable
-private fun SectionTitle(value: String) {
-    Text(
-        value.uppercase(),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+internal fun JSONObject.connectionDisplayName(): String =
+    (opt("display_name") as? String)?.takeIf { it.isNotBlank() }
+        ?: softKey(optString("public_key"))
+
+// This is the saved account relationship, not a live transport observation.
+internal fun JSONObject.connectionRelationshipLabel(): String = when (opt("status") as? String) {
+    "connected" -> "Connection saved"
+    "pending_outgoing" -> "Waiting for approval"
+    "pending_incoming" -> "Connection request received"
+    "blocked" -> "Connection blocked"
+    else -> "Connection status unavailable"
 }
 
-@Composable
-private fun Metric(label: String, value: Int, modifier: Modifier = Modifier) {
-    Card(
-        modifier = modifier,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Text(value.toString(), style = MaterialTheme.typography.headlineSmall)
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+internal fun JSONObject.connectionRequestMessage(): String? =
+    opt("message") as? String
+
+internal fun JSONObject.connectionRemoveTarget(
+    publicKey: String,
+    outgoingRequestId: String? = null,
+): ConnectionRemoveTarget? {
+    if (publicKey.isBlank()) return null
+    val people = array("people").filter { it.optString("public_key") == publicKey }
+    if (outgoingRequestId == null) {
+        return people.singleOrNull()?.let { ConnectionRemoveTarget(publicKey, it.connectionDisplayName()) }
     }
+    if (outgoingRequestId.isBlank() || people.isNotEmpty()) return null
+    return array("connection_requests").filter { it.opt("public_key") == publicKey }
+        .singleOrNull()?.takeIf {
+            it.opt("incoming") == false && it.opt("id") == outgoingRequestId
+        }?.let { ConnectionRemoveTarget(publicKey, softKey(publicKey), outgoingRequestId) }
 }
 
-@Composable
-private fun OverviewPage(snapshot: JSONObject) {
-    Spacer(Modifier.height(2.dp))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Metric("Apps", snapshot.array("apps").size, Modifier.weight(1f))
-        Metric("People", snapshot.array("people").size, Modifier.weight(1f))
+internal fun JSONObject.deviceRevokeTarget(deviceId: String): DeviceRevokeTarget? =
+    array("devices").singleOrNull { it.optString("id") == deviceId }?.let {
+        DeviceRevokeTarget(
+            id = deviceId,
+            name = it.optString("name"),
+            revoked = it.optBoolean("revoked"),
+            current = it.optBoolean("current"),
+        )
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Metric("Drives", snapshot.array("resources").count { it.optString("kind") == "hyperdrive" }, Modifier.weight(1f))
-        Metric("Tunnels", snapshot.array("tunnels").size, Modifier.weight(1f))
-    }
-    SectionTitle("Connection")
-    InfoCard("Provider", "Active in background")
-    InfoCard("Linked devices", snapshot.array("devices").count { !it.optBoolean("revoked") }.toString())
-    InfoCard("Pending requests", snapshot.array("connection_requests").count { it.optBoolean("incoming") }.toString())
-}
 
-@Composable
-private fun InfoCard(title: String, subtitle: String, action: (@Composable () -> Unit)? = null) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleSmall)
-                if (subtitle.isNotBlank()) {
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            action?.invoke()
-        }
+internal fun JSONObject.appRemoveTarget(appId: String): AppRemoveTarget? =
+    array("apps").singleOrNull { it.optString("id") == appId }?.let {
+        AppRemoveTarget(appId, it.optString("display_name"))
     }
-}
 
-@Composable
-private fun AppsPage(snapshot: JSONObject, onDelete: (String) -> Unit) {
-    val resources = snapshot.array("resources")
-    if (snapshot.array("apps").isEmpty()) Text("Apps register themselves when they first use Centeral.")
-    snapshot.array("apps").forEach { app ->
-        val appId = app.optString("id")
-        SectionTitle(app.optString("display_name", appId))
-        InfoCard(appId, app.optJSONArray("protocols")?.length()?.let { "$it protocols" }.orEmpty()) {
-            TextButton(onClick = { onDelete(appId) }) { Text("Remove") }
-        }
-        resources.filter { it.optJSONObject("key")?.optString("app_id") == appId }.forEach { resource ->
-            val kind = resource.optString("kind").replace('_', ' ')
-            val id = resource.optJSONObject("key")?.optString("resource_id").orEmpty()
-            InfoCard(resource.optString("display_name", id), "$kind · $id")
-        }
-    }
-}
-
-@Composable
-private fun PeoplePage(
-    snapshot: JSONObject,
-    onRespond: (String, Boolean) -> Unit,
-    onDisconnect: (String) -> Unit,
-    onDeleteGroup: (String) -> Unit,
-) {
-    val requests = snapshot.array("connection_requests").filter { it.optBoolean("incoming") }
-    if (requests.isNotEmpty()) SectionTitle("Requests")
-    requests.forEach { request ->
-        InfoCard(softKey(request.optString("public_key")), request.optString("message", "Connection request")) {
-            Row {
-                TextButton(onClick = { onRespond(request.optString("id"), false) }) { Text("Decline") }
-                Button(onClick = { onRespond(request.optString("id"), true) }) { Text("Accept") }
-            }
-        }
-    }
-    SectionTitle("Groups")
-    snapshot.array("groups").forEach { group ->
-        val count = group.optJSONArray("members")?.length() ?: 0
-        InfoCard(group.optString("name"), "$count members") {
-            TextButton(onClick = { onDeleteGroup(group.optString("id")) }) { Text("Delete") }
-        }
-    }
-    SectionTitle("Connections")
-    snapshot.array("people").forEach { person ->
-        val key = person.optString("public_key")
-        InfoCard(person.optString("display_name").ifBlank { softKey(key) }, person.optString("status")) {
-            TextButton(onClick = { onDisconnect(key) }) { Text("Remove") }
-        }
-    }
-}
-
-@Composable
-private fun TunnelsPage(snapshot: JSONObject, onClose: (String, String) -> Unit) {
-    val tunnels = snapshot.array("tunnels")
-    if (tunnels.isEmpty()) Text("Apps have not exposed any services.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-    tunnels.forEach { tunnel ->
-        val allowed = tunnel.optJSONArray("allowed")?.objects().orEmpty().joinToString { target ->
-            when (target.optString("type")) {
-                "device" -> "your device"
-                "group" -> target.optString("group_id")
-                else -> target.optString("public_key").take(12)
-            }
-        }.ifBlank { "No external access" }
-        InfoCard(
-            tunnel.optString("display_name"),
-            "${tunnel.optString("transport").uppercase()} · ${tunnel.optString("host")}:${tunnel.optInt("port")}\nAccess: $allowed",
-        ) {
-            TextButton(onClick = {
-                onClose(tunnel.optString("owner_app"), tunnel.optString("id"))
-            }) { Text("Close") }
-        }
-    }
-}
-
-@Composable
-private fun AccountPage(
-    identity: Identity,
-    snapshot: JSONObject,
-    themeMode: ThemeMode,
-    onThemeMode: (ThemeMode) -> Unit,
-    onPolicy: (String) -> Unit,
-    onAddDevice: () -> Unit,
-    onRevokeDevice: (String) -> Unit,
-    onRespond: (String, Boolean) -> Unit,
-    onRespondDevicePairing: (String, Boolean) -> Unit,
-    onExport: () -> Unit,
-    onLogout: () -> Unit,
-    onCopy: (String) -> Unit,
-    debugConfirmLogout: Boolean = false,
-) {
-    var search by rememberSaveable { mutableStateOf("") }
-    var logoutConfirmationOpen by rememberSaveable { mutableStateOf(debugConfirmLogout) }
-    SectionTitle("Public connection ID")
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-    ) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(softKey(identity.publicId), Modifier.weight(1f), fontFamily = FontFamily.Monospace)
-            TextButton(onClick = { onCopy(identity.publicId) }) { Text("Copy") }
-        }
-    }
-    SectionTitle("Appearance")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ThemeMode.entries.forEach { mode ->
-            androidx.compose.material3.FilterChip(
-                selected = themeMode == mode,
-                onClick = { onThemeMode(mode) },
-                label = { Text(mode.name) },
-            )
-        }
-    }
-    SectionTitle("Connection mode")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("open" to "Open", "mutual" to "Restricted").forEach { (value, label) ->
-            androidx.compose.material3.FilterChip(
-                selected = snapshot.optString("connection_policy") == value,
-                onClick = { onPolicy(value) },
-                label = { Text(label) },
-            )
-        }
-    }
-    SectionTitle("Devices")
-    snapshot.array("device_pairing_requests").forEach { request ->
-        InfoCard(
-            request.optString("device_name"),
-            request.optString("platform") + " · Wants to join",
-        ) {
-            Row {
-                TextButton(onClick = { onRespondDevicePairing(request.optString("id"), false) }) {
-                    Text("Decline")
-                }
-                Button(onClick = { onRespondDevicePairing(request.optString("id"), true) }) {
-                    Text("Approve")
-                }
-            }
-        }
-    }
-    snapshot.array("devices").filter { !it.optBoolean("revoked") }.forEach { device ->
-        InfoCard(
-            device.optString("name") + if (device.optBoolean("current")) " · This device" else "",
-            device.optString("platform"),
-        ) {
-            if (!device.optBoolean("current")) {
-                TextButton(onClick = { onRevokeDevice(device.optString("id")) }) { Text("Remove") }
-            }
-        }
-    }
-    Button(onClick = onAddDevice, modifier = Modifier.fillMaxWidth()) { Text("Add another device") }
-    SectionTitle("Connection requests")
-    OutlinedTextField(
-        value = search,
-        onValueChange = { search = it },
-        label = { Text("Search requests") },
-        modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
-    )
-    val matching = snapshot.array("connection_requests").filter {
-        it.optBoolean("incoming") && (search.isBlank() || it.optString("public_key").contains(search, true))
-    }
-    if (matching.isEmpty()) Text("No matching requests", color = MaterialTheme.colorScheme.onSurfaceVariant)
-    matching.forEach { request ->
-        InfoCard(softKey(request.optString("public_key")), request.optString("message")) {
-            Row {
-                TextButton(onClick = { onRespond(request.optString("id"), false) }) { Text("Decline") }
-                Button(onClick = { onRespond(request.optString("id"), true) }) { Text("Accept") }
-            }
-        }
-    }
-    OutlinedButton(onClick = onExport, modifier = Modifier.fillMaxWidth()) { Text("Export recovery key") }
-    OutlinedButton(
-        onClick = { logoutConfirmationOpen = true },
-        modifier = Modifier.fillMaxWidth(),
-    ) { Text("Log out") }
-    if (logoutConfirmationOpen) {
-        AlertDialog(
-            onDismissRequest = { logoutConfirmationOpen = false },
-            title = { Text("Log out of Centeral?") },
-            text = {
-                Text("This removes the account credential from this device. Synced data is kept.")
-            },
-            dismissButton = {
-                TextButton(onClick = { logoutConfirmationOpen = false }) { Text("Cancel") }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        logoutConfirmationOpen = false
-                        onLogout()
-                    },
-                ) { Text("Log out") }
+internal fun JSONObject.groupDeleteTarget(groupId: String): GroupDeleteTarget? =
+    array("groups").singleOrNull { it.optString("id") == groupId }?.let { group ->
+        GroupDeleteTarget(
+            id = groupId,
+            name = group.optString("name"),
+            members = group.array("members").map { member ->
+                member.optString("public_key") to member.optString("role")
             },
         )
     }
+
+internal fun softKey(value: String): String = value.chunked(8).joinToString("\u200B")
+
+internal data class InstalledOverviewRoute(val ipv4: String, val hostname: String?) {
+    val label: String get() = if (hostname == null) ipv4 else "$ipv4 · $hostname"
 }
 
-private fun inviteExpiryLabel(expiresAt: Long, now: Long): String {
+internal fun installedOverviewRoutes(snapshot: JSONObject, expected: BuiltInTunnelBinding, inventoryCurrent: Boolean,
+    mesh: DeviceMeshUiState, native: VpnStatus?): Map<String, InstalledOverviewRoute> {
+    if (!inventoryCurrent || !snapshot.optString("local_public_key").equals(expected.accountId, true) ||
+        mesh.binding != expected) return emptyMap()
+    val addresses = installedDeviceAddresses(mesh, native)
+    if (addresses.isEmpty()) return emptyMap()
+    val namesConfigured = (native as? VpnStatus.MeshConnected)?.deviceNames == true
+    val devices = snapshot.array("devices").groupBy { it.optString("id") }
+    return addresses.mapNotNull { (id, address) ->
+        val device = devices[id]?.singleOrNull() ?: return@mapNotNull null
+        if (device.optBoolean("current") || device.optBoolean("revoked")) return@mapNotNull null
+        val hostname = if (namesConfigured) endpointDeviceHostname(expected.accountId, id) else null
+        id to InstalledOverviewRoute(address, hostname)
+    }.toMap()
+}
+
+internal fun overviewDeviceMatchesSearch(device: JSONObject, query: String, routes: Map<String, InstalledOverviewRoute>): Boolean {
+    val id = device.optString("id")
+    val platform = device.optString("platform")
+    val route = routes[id]
+    return query.isEmpty() || deviceDisplayName(device.opt("name") as? String, device.optBoolean("current")).contains(query, ignoreCase = true) ||
+        devicePlatformLabel(platform).contains(query, ignoreCase = true) || platform.contains(query, ignoreCase = true) ||
+        id.contains(query, ignoreCase = true) || route?.ipv4?.contains(query, ignoreCase = true) == true ||
+        route?.hostname?.contains(query, ignoreCase = true) == true
+}
+
+internal fun deviceDisplayName(name: String?, current: Boolean): String =
+    name?.let(::normalizedDeviceName)?.takeIf { it.isNotEmpty() }
+        ?: if (current) "This device" else "Unnamed device"
+
+// Match desktop labels for known identifiers; preserve custom platform strings.
+internal fun devicePlatformLabel(platform: String): String = when (platform) {
+    "linux" -> "Linux"
+    "windows" -> "Windows"
+    "macos" -> "macOS"
+    "android" -> "Android"
+    "ios" -> "iOS"
+    "freebsd" -> "FreeBSD"
+    else -> platform
+}
+internal class PeopleDetailNavigation(private val accountId: String, private val generation: Long) {
+    private var selectedKey: String? = null
+
+    fun open(snapshot: JSONObject, currentGeneration: Long, publicKey: String): Boolean {
+        reconcile(snapshot, currentGeneration)
+        if (!available(snapshot, currentGeneration, publicKey)) return false
+        selectedKey = publicKey
+        return true
+    }
+
+    fun reconcile(snapshot: JSONObject, currentGeneration: Long): String? {
+        selectedKey?.let { if (!available(snapshot, currentGeneration, it)) selectedKey = null }
+        return selectedKey
+    }
+
+    fun dismiss() { selectedKey = null }
+
+    private fun available(snapshot: JSONObject, currentGeneration: Long, publicKey: String): Boolean =
+        currentGeneration == generation && snapshot.optString("local_public_key") == accountId &&
+            Regex("[0-9a-f]{64}").matches(publicKey) &&
+            snapshot.array("people").count { it.optString("public_key") == publicKey } == 1
+}
+internal fun inviteExpiryLabel(expiresAt: Long, now: Long): String {
     val remainingMillis = (expiresAt - now).coerceAtLeast(0L)
     val seconds = (remainingMillis + 999L) / 1_000L
     return when {
@@ -885,138 +467,273 @@ private fun inviteExpiryLabel(expiresAt: Long, now: Long): String {
     }
 }
 
-@Composable
-private fun DeviceInviteDialog(payload: String, onDismiss: () -> Unit) {
-    SensitiveScreenGuard()
-    val invite = remember(payload) { JSONObject(payload) }
-    val code = remember(payload) { invite.getString("code") }
-    val expiresAt = remember(payload) { invite.getLong("expires_at") }
-    var now by remember(payload) { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(expiresAt) {
-        while (now < expiresAt) {
-            delay(1_000)
-            now = System.currentTimeMillis()
+internal fun copyDeviceInvite(
+    context: Context,
+    payload: String,
+    expiresAt: Long,
+    isCurrent: () -> Boolean,
+    now: Long = System.currentTimeMillis(),
+): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || now >= expiresAt || !isCurrent()) return false
+    return ProcessRecoveryClipboard.copy(context, payload, label = "Centeral device invitation")
+}
+
+internal fun ThemeMode.resolvesDark(configuration: Configuration): Boolean = when (this) {
+    ThemeMode.Light -> false
+    ThemeMode.Dark -> true
+    ThemeMode.System -> (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+}
+
+class MainActivity : ComponentActivity() {
+    private val inputEpoch = FilesTabInputEpoch()
+    private val clipboardFocusOwner = Any()
+    private lateinit var ui: CenteralNativeUi
+    private lateinit var files: FileTransfersWorkspace
+    private lateinit var embedded: EmbeddedFilesController
+    private lateinit var shared: SharedFileActivity
+    private lateinit var folders: SharedFoldersActivity
+    private lateinit var foldersController: SharedFoldersController
+    private lateinit var sharedReview: NativeSharedFileReviewHost
+    private var picker: SharedFoldersPickerAttachment? = null
+    private lateinit var account: AccountOperationOwner<Identity>
+    private lateinit var transferAccounts: TransferAccountCoordinator
+    private lateinit var tunnels: BuiltInTunnelModel
+    private lateinit var internet: InternetRoutingModel
+    private lateinit var mesh: DeviceMeshModel
+    private lateinit var internetConsent: InternetConsentHost
+    private lateinit var meshConsent: DeviceMeshConsentHost
+    private lateinit var host: MainRootHost
+    private lateinit var appearance: MainRootAppearance
+    private var mode = ThemeMode.System
+    private val subscriptions = mutableListOf<AutoCloseable>()
+    private var started = false
+    private var resumed = false
+    private var closed = false
+    private var pending = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val update = Runnable {
+        pending = false
+        if (!closed && ::host.isInitialized) {
+            host.bind(account.snapshot(), transferAccounts.snapshot(), mode, started, resumed)
         }
     }
-    val expired = now >= expiresAt
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add device") },
-        text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (!expired) {
-                    CenteralQrCode(payload)
-                    Spacer(Modifier.height(12.dp))
-                    Text(code, fontFamily = FontFamily.Monospace)
-                }
-                Text(
-                    inviteExpiryLabel(expiresAt, now),
-                    color = if (expired) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-                if (expired) {
-                    Text(
-                        "This invite has expired. Close it and create a new one before pairing.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        },
-        confirmButton = { Button(onClick = onDismiss) { Text("Done") } },
-    )
-}
 
-@Composable
-private fun CenteralQrCode(payload: String) {
-    val matrix = remember(payload) { QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 256, 256) }
-    Canvas(Modifier.size(220.dp)) {
-        drawRect(Color.White)
-        val cellWidth = size.width / matrix.width
-        val cellHeight = size.height / matrix.height
-        for (x in 0 until matrix.width) {
-            for (y in 0 until matrix.height) {
-                if (matrix[x, y]) {
-                    drawRect(
-                        color = Color.Black,
-                        topLeft = androidx.compose.ui.geometry.Offset(x * cellWidth, y * cellHeight),
-                        size = androidx.compose.ui.geometry.Size(cellWidth, cellHeight),
-                    )
+    @android.annotation.SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (::host.isInitialized) host.cancelNavigationFocusRestore()
+        return inputEpoch.dispatchKey { super.dispatchKeyEvent(event) }
+    }
+
+    override fun onUserInteraction() {
+        if (::host.isInitialized) host.cancelNavigationFocusRestore()
+        inputEpoch.advance()
+        super.onUserInteraction()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val prefs = getPreferences(Context.MODE_PRIVATE)
+        mode = ThemePreference.load { prefs.getString("appearance_theme", null) }
+        when (mode) {
+            ThemeMode.Light -> setTheme(R.style.Theme_Centeral_Light)
+            ThemeMode.Dark -> setTheme(R.style.Theme_Centeral_Dark)
+            ThemeMode.System -> Unit
+        }
+        super.onCreate(savedInstanceState)
+        val app = application as CenteralApplication
+        appearance = MainRootAppearance.get(this)
+        mode = appearance.mode
+        ui = CenteralNativeUi(this, mode.resolvesDark(resources.configuration))
+        shared = SharedFileActivity.attach(this, savedInstanceState)
+        if (savedInstanceState == null) shared.receive(intent)
+        RustBridge.initialize(this)
+        foldersController = SharedFoldersController.get(app)
+        folders = SharedFoldersActivity.attach(this, savedInstanceState,
+            foldersController::destinationResult, foldersController::destinationAbandoned,
+            foldersController::treeResult, foldersController::treeAbandoned,
+            foldersController::sourceResult, foldersController::sourceAbandoned)
+        picker = foldersController.attachPicker(folders::launch, folders::launchTree, folders::launchSource)
+        embedded = EmbeddedFilesController(this, savedInstanceState)
+        embedded.setDark(mode.resolvesDark(resources.configuration))
+        files = FileTransfersWorkspace(this, ui, embedded, shared, foldersController, inputEpoch, savedInstanceState)
+        sharedReview = NativeSharedFileReviewHost(ui, shared, savedInstanceState)
+        tunnels = ViewModelProvider(this, BuiltInTunnelModel.Factory(application, BuildConfig.BUILTIN_TUNNELS_APP_ID,
+            BuiltInTunnelRequest { binding, json ->
+                app.builtinRequests.tunnels(json, binding.accountId, binding.accountGeneration, binding.providerGeneration)
+            }))[BuiltInTunnelModel::class.java]
+        internet = ViewModelProvider(this, InternetRoutingModel.Factory(application))[InternetRoutingModel::class.java]
+        mesh = ViewModelProvider(this, DeviceMeshModel.Factory(application))[DeviceMeshModel::class.java]
+        internetConsent = InternetConsentHost(ui, internet, savedInstanceState?.getBundle("main.internetConsent"))
+        meshConsent = DeviceMeshConsentHost(ui, mesh, savedInstanceState?.getBundle("main.meshConsent"))
+        account = ProcessAccountOperations.get(this)
+        transferAccounts = TransferAccountCoordinator.get(this)
+        val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE
+        host = MainRootHost(this, ui, files, sharedReview, shared, tunnels, internet, mesh, account,
+            transferAccounts, savedInstanceState, if (debug) intent.getStringExtra("debug_tab") else null,
+            debug && intent.getBooleanExtra("debug_confirm_logout", false), appearance, ::schedule)
+        if (intent.action == OPEN_NETWORK && internet.claimInitialNavigation()) host.openInternet()
+        setContentView(host.view)
+        ui.bindWindow(host.view) { insets ->
+            val area = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            host.view.setPadding(area.left, area.top, area.right, area.bottom)
+        }
+        subscriptions += appearance.observe {
+            mode = appearance.mode
+            bindPalette()
+        }
+        val drafts = onboardingDrafts(this)
+        subscriptions += account.subscribe { state ->
+            drafts.observeAccount(state.identity?.authenticated, state.identity?.publicId)
+            schedule()
+        }
+        subscriptions += transferAccounts.subscribe { schedule() }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                host.startSettingsBackPreview(backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT, backEvent.progress)
+            }
+
+            override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                host.updateSettingsBackPreview(backEvent.progress)
+            }
+
+            override fun handleOnBackCancelled() {
+                host.endSettingsBackPreview()
+            }
+
+            override fun handleOnBackPressed() {
+                try {
+                    if (!host.onBack()) {
+                        isEnabled = false
+                        try { onBackPressedDispatcher.onBackPressed() } finally { isEnabled = true }
+                    }
+                } finally {
+                    host.endSettingsBackPreview()
                 }
             }
+        })
+        CenteralBackgroundService.start(this)
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+        // Restore the account and picker ownership before the registry can deliver pending results at START.
+        host.bind(account.snapshot(), transferAccounts.snapshot(), mode, started = false, resumed = false)
+    }
+
+    private fun schedule() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { schedule() }
+        } else if (!pending && !closed) {
+            pending = true
+            handler.post(update)
         }
     }
-}
 
-@Composable
-private fun SecretDialog(onDismiss: () -> Unit) {
-    SensitiveScreenGuard()
-    val context = LocalContext.current
-    var secret by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Recovery key") },
-        text = {
-            Column {
-                Text("Anyone with this key controls your account.")
-                Spacer(Modifier.height(12.dp))
-                if (secret == null) {
-                    OutlinedButton(onClick = { secret = RustBridge.nativeExportSecret() }) {
-                        Text("Reveal key")
-                    }
-                } else {
-                    Text(secret.orEmpty(), fontFamily = FontFamily.Monospace)
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            "Copy is disabled on Android 8–9 because other apps can read the system clipboard.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (secret != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                Button(onClick = {
-                    val value = secret.orEmpty()
-                    val expectedDigest = recoveryClipboardDigest(value)
-                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                    val clip = ClipData.newPlainText("Centeral recovery key", value)
-                    clip.description.extras = PersistableBundle().apply {
-                        putBoolean(CLIPBOARD_IS_SENSITIVE, true)
-                    }
-                    clipboard.setPrimaryClip(clip)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        runCatching {
-                            val current = clipboard.primaryClip
-                            if (clipboardStillContainsRecoveryKey(current, expectedDigest)) {
-                                clipboard.clearPrimaryClip()
-                            }
-                        }
-                    }, RECOVERY_CLIPBOARD_CLEAR_DELAY_MS)
-                    onDismiss()
-                }) { Text("Copy") }
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
-}
+    private fun bindPalette() {
+        val dark = mode.resolvesDark(resources.configuration)
+        ui.setDark(dark)
+        embedded.setDark(dark)
+        schedule()
+    }
 
-@Composable
-private fun InlineError(message: String?, onDismiss: () -> Unit) {
-    AnimatedVisibility(
-        visible = message != null,
-        enter = fadeIn() + slideInVertically { it / 2 },
-        exit = fadeOut(),
-    ) {
-        message?.let {
-            Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                Text(it, color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = onDismiss) { Text("Dismiss") }
-            }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::embedded.isInitialized) bindPalette()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        inputEpoch.cancel()
+        super.onNewIntent(intent)
+        setIntent(intent)
+        shared.receive(intent)
+        if (intent.action == OPEN_NETWORK) {
+            internet.claimInitialNavigation()
+            host.openInternet()
         }
+        schedule()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+        CenteralBackgroundService.retryPendingProviderReady(applicationContext)
+        account.reconcile()
+        schedule()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        picker?.resume()
+        embedded.onResume()
+        foldersController.retryVisible()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            ProcessRecoveryClipboard.get(this).activate(clipboardFocusOwner, window.decorView.hasWindowFocus())
+        schedule()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) {
+            inputEpoch.cancel()
+            if (::appearance.isInitialized) appearance.windowInactive()
+        }
+        super.onWindowFocusChanged(hasFocus)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            ProcessRecoveryClipboard.get(this).focusChanged(clipboardFocusOwner, hasFocus)
+        schedule()
+    }
+
+    override fun onPause() {
+        resumed = false
+        picker?.pause()
+        inputEpoch.cancel()
+        embedded.onPause()
+        appearance.windowInactive()
+        host.pause()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ProcessRecoveryClipboard.get(this).deactivate(clipboardFocusOwner)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        started = false
+        host.stop()
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        shared.save(outState)
+        folders.save(outState)
+        files.save(outState)
+        embedded.save(outState)
+        sharedReview.save(outState)
+        host.save(outState)
+        outState.putBundle("main.meshConsent", meshConsent.saveState())
+        outState.putBundle("main.internetConsent", internetConsent.saveState())
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        closed = true
+        handler.removeCallbacks(update)
+        subscriptions.forEach { it.close() }
+        host.close()
+        internetConsent.close()
+        meshConsent.close()
+        sharedReview.close()
+        files.close()
+        embedded.close()
+        picker?.close()
+        picker = null
+        folders.destroy(isFinishing && !isChangingConfigurations)
+        if (isFinishing && !isChangingConfigurations) shared.finish()
+        shared.destroy()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ProcessRecoveryClipboard.get(this).deactivate(clipboardFocusOwner)
+        ui.close()
+        super.onDestroy()
+    }
+
+    private companion object {
+        const val OPEN_NETWORK = "com.smallthingz.centeral.network.OPEN"
     }
 }

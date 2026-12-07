@@ -1,0 +1,82 @@
+/*
+ * Source-derived from AndroidX Material3 1.4.0 Menu.kt / MotionScheme.kt and
+ * animation-core 1.11.2 Transition.kt. Copyright 2020-2023 The Android Open Source Project.
+ * Licensed under the Apache License, Version 2.0:
+ * https://www.apache.org/licenses/LICENSE-2.0
+ */
+package smallthingz.ui.components
+
+import smallthingz.ui.animation.core.AnimationVector1D
+import smallthingz.ui.animation.core.SpringSpec
+import smallthingz.ui.animation.core.TargetBasedAnimation
+import smallthingz.ui.animation.core.VectorConverter
+import kotlin.math.roundToLong
+
+/**
+ * The released two Float transition children, sharing one scaled transition play-time.
+ * Host acceptance/frame dispatch remains independently qualified; this class owns only the math.
+ * This differs intentionally from Animatable: scale uses Double/roundToLong and interruptions
+ * retain raw velocity vectors and the transition's play-time origin.
+ */
+internal class NativeMenuTransition(style: NativeAnchoredMenuMotionStyle = NativeAnchoredMenuMotionStyle.Default) {
+    private class Child(initial: Float, private val spec: SpringSpec<Float>) {
+        var value = initial
+        var target = initial
+        var velocity = AnimationVector1D(0f)
+        var animation: TargetBasedAnimation<Float, AnimationVector1D>? = null
+        var delay = 0L
+        fun retarget(next: Float, playTime: Long) {
+            if (next == target) return
+            target = next
+            animation = TargetBasedAnimation(spec, Float.VectorConverter, value, next, velocity)
+            delay = playTime
+        }
+        fun frame(playTime: Long, scaleToEnd: Boolean) {
+            val active = animation ?: return
+            val time = if (scaleToEnd) active.durationNanos else (playTime - delay).coerceAtLeast(0L)
+            value = active.getValueFromNanos(time)
+            velocity = active.getVelocityVectorFromNanos(time)
+            if (active.isFinishedFromNanos(time)) animation = null
+        }
+    }
+    private val collapsedScale = style.collapsedScale
+    private val scaleChild = Child(collapsedScale, style.scaleSpring)
+    private val alphaChild = Child(0f, style.alphaSpring)
+    private var startTime: Long? = null
+    private var playTime = 0L
+    var targetExpanded = false
+        private set
+    var currentExpanded = false
+        private set
+    val scale get() = scaleChild.value
+    val alpha get() = alphaChild.value
+    val isRunning get() = scaleChild.animation != null || alphaChild.animation != null
+    // Retain an interrupted entry until its exit settles, including repeated reversals.
+    val shouldExist get() = currentExpanded || targetExpanded || isRunning
+
+    fun retarget(expanded: Boolean) {
+        if (targetExpanded == expanded) return
+        // Retarget both channels from their last presented values and velocities. Closing
+        // during entry must not retire the window before these exit channels settle.
+        currentExpanded = targetExpanded
+        targetExpanded = expanded
+        scaleChild.retarget(if (expanded) 1f else collapsedScale, playTime)
+        alphaChild.retarget(if (expanded) 1f else 0f, playTime)
+    }
+
+    fun frame(frameTimeNanos: Long, durationScale: Float) {
+        if (!isRunning) return
+        require(durationScale >= 0f)
+        val origin = startTime ?: frameTimeNanos.also { startTime = it }
+        val elapsed = frameTimeNanos - origin
+        playTime = if (durationScale == 0f) elapsed else
+            (elapsed / durationScale.toDouble()).roundToLong()
+        scaleChild.frame(playTime, durationScale == 0f)
+        alphaChild.frame(playTime, durationScale == 0f)
+        if (!isRunning) {
+            currentExpanded = targetExpanded
+            startTime = null
+            playTime = 0L
+        }
+    }
+}

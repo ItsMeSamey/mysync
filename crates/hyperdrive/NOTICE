@@ -1,0 +1,22 @@
+Centeral distribution notice for hyperdrive-rs 0.1.0
+
+The retained package declares Apache-2.0. Its declared expression,
+upstream source reference and existing attributions are unchanged.
+
+LICENSE-APACHE is an unmodified copy of the canonical Apache License 2.0
+text supplied from the Apache Software Foundation's official URL below.
+It is a canonical license supplement, not a recovered project-specific
+upstream license file. No copyright holder or year has been invented.
+
+Canonical text URL: https://www.apache.org/licenses/LICENSE-2.0.txt
+LICENSE-APACHE bytes: 11358
+LICENSE-APACHE SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+
+Upstream repository declared in retained Cargo.toml:
+https://github.com/SmallThingz/hyperdrive
+The upstream license file could not be retrieved from this URL; the canonical
+text is not represented as a file recovered from that repository.
+
+Retained local source metadata at supplement introduction (relative to this directory):
+Cargo.toml SHA256: 00104a11be257999e65f8e70b12b382d2b9b90ef8dd843a1676693e194766c76
+README.md SHA256: 30a00c8778eb7f3eac980990fba24023c2c2b9fcbb97bd388056ece5952485af

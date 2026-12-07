@@ -1,0 +1,32 @@
+// Copyright 2021 The AccessKit Authors. All rights reserved.
+// Licensed under the Apache License, Version 2.0 (found in
+// the LICENSE-APACHE file) or the MIT license (found in
+// the LICENSE-MIT file), at your option.
+
+// Derived from Chromium's accessibility abstraction.
+// Copyright 2021 The Chromium Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+
+use accesskit::{
+    Action, Affine, AriaCurrent, HasPopup, Live, Node, NodeId, Orientation, Point, Rect, Role,
+    SortDirection, TextSelection, Toggled, TreeId,
+};
+use alloc::{
+            if self.role() == Role::ListBox {
+                    | Role::ListBox
+                | Role::ListBoxOption
+                | Role::ListBox
+        const LISTBOX_ID: NodeId = NodeId(1);
+                    node.set_children(vec![LISTBOX_ID]);
+                (LISTBOX_ID, {
+                    let mut node = Node::new(Role::ListBox);
+                (ITEM_ID, Node::new(Role::ListBoxOption)),
+            focus: LISTBOX_ID,
+        const LISTBOX_ID: NodeId = NodeId(1);
+                    node.set_children(vec![LISTBOX_ID]);
+                (LISTBOX_ID, {
+                    let mut node = Node::new(Role::ListBox);
+                (ITEM_ID, Node::new(Role::ListBoxOption)),
+            focus: LISTBOX_ID,
+                .node_by_id(nid(LISTBOX_ID))

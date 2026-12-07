@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 struct BoundedJsonBuffer {
     bytes: Vec<u8>,
@@ -133,22 +133,92 @@ pub(crate) async fn write_json_with_budget<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+// Private experiment options belong to one Client/Server pair, never the process.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TestTransportMode {
+    #[default]
+    Baseline,
+    Coalesced,
+    NoDelay,
+}
+
+#[cfg(test)]
+async fn write_coalesced<W: AsyncWrite + Unpin>(writer: &mut W, bytes: Vec<u8>) -> Result<()> {
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&bytes);
+    drop(bytes);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn write_json_test<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &impl Serialize,
+    mode: TestTransportMode,
+) -> Result<()> {
+    if mode != TestTransportMode::Coalesced {
+        return write_json(writer, value).await;
+    }
+    write_coalesced(writer, serialize_bounded(value)?).await
+}
+
+#[cfg(test)]
+pub(crate) async fn write_json_with_budget_test<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &impl Serialize,
+    budget: &Arc<Semaphore>,
+    mode: TestTransportMode,
+) -> Result<()> {
+    if mode != TestTransportMode::Coalesced {
+        return write_json_with_budget(writer, value, budget).await;
+    }
+    // Retain the original count -> permit -> serialize ordering and reservation
+    // through flush. Only the two socket writes become one contiguous write.
+    let length = serialized_size_bounded(value)?;
+    let permits = u32::try_from(length.max(1))
+        .map_err(|_| Error::Protocol("message exceeds IPC byte budget".into()))?;
+    let _permit = budget
+        .clone()
+        .acquire_many_owned(permits)
+        .await
+        .map_err(|_| Error::Protocol("IPC byte budget closed".into()))?;
+    let bytes = serialize_bounded(value)?;
+    debug_assert_eq!(bytes.len(), length);
+    write_coalesced(writer, bytes).await
+}
+
 pub(crate) async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
 ) -> Result<T> {
+    Ok(serde_json::from_slice(&read_message(reader).await?)?)
+}
+
+pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     let length = reader.read_u32().await? as usize;
     if length > MAX_MESSAGE {
         return Err(Error::Protocol("message exceeds 16 MiB".into()));
     }
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 pub(crate) async fn read_json_with_budget<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
     budget: &Arc<Semaphore>,
 ) -> Result<(T, OwnedSemaphorePermit)> {
+    let (bytes, permit) = read_message_with_budget(reader, budget).await?;
+    Ok((serde_json::from_slice(&bytes)?, permit))
+}
+
+pub(crate) async fn read_message_with_budget<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    budget: &Arc<Semaphore>,
+) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
     let length = reader.read_u32().await? as usize;
     if length > MAX_MESSAGE {
         return Err(Error::Protocol("message exceeds 16 MiB".into()));
@@ -162,8 +232,7 @@ pub(crate) async fn read_json_with_budget<R: AsyncRead + Unpin, T: DeserializeOw
         .map_err(|_| Error::Protocol("IPC byte budget closed".into()))?;
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await?;
-    let value = serde_json::from_slice(&bytes)?;
-    Ok((value, permit))
+    Ok((bytes, permit))
 }
 
 #[cfg(test)]

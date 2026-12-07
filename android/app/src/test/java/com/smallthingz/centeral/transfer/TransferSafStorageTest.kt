@@ -1,0 +1,507 @@
+package com.smallthingz.centeral.transfer
+
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.res.AssetFileDescriptor
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.CancellationSignal
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, manifest = Config.NONE, shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
+class TransferSafStorageTest {
+    private lateinit var owned: File
+    private lateinit var context: Context
+    private lateinit var provider: Documents
+    private lateinit var storage: SafTransferStorage
+    private val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+    @Before fun setup() {
+        val app = RuntimeEnvironment.getApplication()
+        owned = File(app.cacheDir, "transfer-saf-${UUID.randomUUID()}").also { check(it.mkdir()) }
+        context = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getNoBackupFilesDir(): File = File(owned, "private").also { it.mkdirs() }
+        }
+        provider = Documents(File(owned, "documents").also { it.mkdir() })
+        provider.attachInfo(context, ProviderInfo().apply { authority = "transfer.fixture" })
+        ShadowContentResolver.registerProviderInternal("transfer.fixture", provider)
+        storage = SafTransferStorage(context)
+    }
+
+    @After fun cleanup() {
+        provider.closePipes()
+        assertTrue(owned.deleteRecursively())
+    }
+
+    @Test fun outgoingUsesOpaqueResolverUriAndRetainsAnImmutablePreparedCopy() {
+        val bytes = "Selected provider bytes".toByteArray()
+        val uri = provider.document("opaque%2Fdocument%3A52", "notes.txt", bytes)
+        // A share-sheet source has only temporary READ access, never an invented persistable grant.
+        val prepared = storage.prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, "1".repeat(32))
+        assertEquals("notes.txt", prepared.offer.fileName)
+        assertEquals(bytes.size.toLong(), prepared.offer.size)
+        assertEquals(transferSha256(bytes), prepared.offer.sha256)
+        assertArrayEquals(bytes, prepared.stage.readBytes())
+        provider.file(uri).writeText("The original changed after selection")
+        val resumed = storage.prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, prepared.offer.id)
+        assertEquals(prepared.offer, resumed.offer)
+        assertArrayEquals(bytes, resumed.stage.readBytes())
+        assertTrue(prepared.stage.canonicalPath.startsWith(context.noBackupFilesDir.canonicalPath + File.separator))
+        assertEquals(0, provider.writes)
+    }
+
+    @Test fun outgoingPickerRequiresReadAndResumesWithoutPersistingSourceAccess() {
+        val bytes = "Picked document".toByteArray()
+        val uri = provider.document("picked", "picked.txt", bytes)
+        val persistable = Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        val prepared = storage.prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or persistable, "1".repeat(32))
+        assertFalse(context.contentResolver.persistedUriPermissions.any { it.uri == uri })
+        assertThrows(IllegalArgumentException::class.java) { storage.prepareOutgoing(uri, persistable, "2".repeat(32)) }
+        assertTrue(provider.file(uri).delete())
+        val resumed = SafTransferStorage(context).prepareOutgoing(uri, 0, prepared.offer.id)
+        assertEquals(prepared.offer, resumed.offer)
+        assertArrayEquals(bytes, resumed.stage.readBytes())
+    }
+
+    @Test fun resumeDiscardsOnlyUncheckpointedSuffixAndRejectsAlteredPrefix() {
+        val bytes = "abcdef".toByteArray()
+        val binding = binding(bytes)
+        storage.receive(binding).use { it.append(0, bytes.copyOfRange(0, 3)); assertEquals(3L, it.nextOffset) }
+        val stage = privateStage(binding)
+        FileOutputStream(stage, true).use { it.write("not checkpointed".toByteArray()) }
+        storage.receive(binding).use {
+            assertEquals(3L, it.nextOffset)
+            assertArrayEquals("abc".toByteArray(), stage.readBytes())
+            it.append(3, bytes.copyOfRange(3, 6))
+        }
+        RandomAccessFile(stage, "rw").use { it.seek(0); it.writeByte('x'.code) }
+        assertThrows(IllegalStateException::class.java) { storage.receive(binding) }
+        assertArrayEquals("xbcdef".toByteArray(), stage.readBytes())
+        assertEquals(0, provider.writes)
+    }
+
+    @Test fun changedPeerCannotConsumeAnotherTransfersCheckpoint() {
+        val binding = binding("abcdef".toByteArray())
+        storage.receive(binding).use { it.append(0, "abc".toByteArray()) }
+        val otherPeer = binding.copy(peerDevice = "d".repeat(64))
+        storage.receive(otherPeer).use { assertEquals(0L, it.nextOffset) }
+        storage.receive(binding).use { assertEquals(3L, it.nextOffset) }
+        assertNotEquals(binding.storageKey(), otherPeer.storageKey())
+        assertEquals(0, provider.writes)
+    }
+
+    @Test fun batchedOffsetsSurviveReopenAndFinishWithTheOriginalDigest() {
+        val bytes = "abcdef".toByteArray()
+        val binding = binding(bytes)
+        val destination = provider.document("batch", "received.txt", ByteArray(0))
+        storage.receive(binding).use { stage ->
+            stage.chooseNewDestination(destination, flags)
+            stage.append(0, bytes.copyOfRange(0, 1))
+            assertEquals(listOf(3L, 6L), stage.appendBatch(listOf(
+                TransferFrame.Chunk(1, bytes.copyOfRange(1, 3)),
+                TransferFrame.Chunk(3, bytes.copyOfRange(3, 6)),
+            )))
+            assertEquals(6L, stage.nextOffset)
+        }
+        storage.receive(binding).use { stage ->
+            assertEquals(6L, stage.nextOffset)
+            stage.finish()
+            assertTrue(stage.committed)
+        }
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+        assertEquals(1, provider.writes)
+    }
+
+    @Test fun invalidBatchTailAndOverCapLeaveCheckpointAndHandleUsable() {
+        val bytes = ByteArray(20) { it.toByte() }
+        val binding = binding(bytes)
+        storage.receive(binding).use { stage ->
+            stage.append(0, bytes.copyOfRange(0, 1))
+            val journal = File(privateStage(binding).parentFile!!, "journal.json")
+            val savedJournal = journal.readBytes()
+            assertThrows(IllegalArgumentException::class.java) {
+                stage.appendBatch(listOf(TransferFrame.Chunk(1, byteArrayOf(1)),
+                    TransferFrame.Chunk(3, byteArrayOf(3))))
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                stage.appendBatch((1..17).map { TransferFrame.Chunk(it.toLong(), byteArrayOf(it.toByte())) })
+            }
+            assertArrayEquals(savedJournal, journal.readBytes())
+            assertArrayEquals(bytes.copyOfRange(0, 1), privateStage(binding).readBytes())
+            stage.append(1, bytes.copyOfRange(1, 20))
+            assertEquals(20L, stage.nextOffset)
+        }
+    }
+
+    @Test fun cancelledPartialBatchPoisonsHandleAndReopenKeepsOnlyDurablePrefix() {
+        val bytes = "abcdef".toByteArray()
+        val binding = binding(bytes)
+        val file = privateStage(binding)
+        storage.receive(binding).use { stage ->
+            stage.append(0, bytes.copyOfRange(0, 1))
+            assertThrows(Exception::class.java) {
+                stage.appendBatch(listOf(TransferFrame.Chunk(1, bytes.copyOfRange(1, 3)),
+                    TransferFrame.Chunk(3, bytes.copyOfRange(3, 6)))) { file.length() > 1L }
+            }
+            assertTrue("The cancellation interrupted an actual stage write", file.length() > 1L)
+            assertEquals(1L, stage.nextOffset)
+            assertThrows(IllegalStateException::class.java) { stage.append(1, bytes.copyOfRange(1, 6)) }
+        }
+        storage.receive(binding).use { stage ->
+            assertEquals(1L, stage.nextOffset)
+            assertArrayEquals(bytes.copyOfRange(0, 1), file.readBytes())
+            assertEquals(listOf(3L, 6L), stage.appendBatch(listOf(
+                TransferFrame.Chunk(1, bytes.copyOfRange(1, 3)),
+                TransferFrame.Chunk(3, bytes.copyOfRange(3, 6)),
+            )))
+        }
+    }
+
+    @Test fun journalFailureReturnsNoOffsetsAndReopenDiscardsUncheckpointedBatch() {
+        val bytes = "abcdef".toByteArray()
+        val binding = binding(bytes)
+        val file = privateStage(binding)
+        storage.receive(binding).use { stage ->
+            stage.append(0, bytes.copyOfRange(0, 1))
+            val journal = File(file.parentFile!!, "journal.json")
+            val savedJournal = journal.readBytes()
+            val blockedJournal = File(file.parentFile!!, "journal.next").also { check(it.mkdir()) }
+            try {
+                assertThrows(FileNotFoundException::class.java) {
+                    stage.appendBatch(listOf(TransferFrame.Chunk(1, bytes.copyOfRange(1, 3)),
+                        TransferFrame.Chunk(3, bytes.copyOfRange(3, 6))))
+                }
+                assertArrayEquals(bytes, file.readBytes())
+                assertArrayEquals(savedJournal, journal.readBytes())
+                assertEquals(1L, stage.nextOffset)
+                assertThrows(IllegalStateException::class.java) { stage.append(1, bytes.copyOfRange(1, 6)) }
+            } finally { assertTrue(blockedJournal.delete()) }
+        }
+        storage.receive(binding).use { stage ->
+            assertEquals(1L, stage.nextOffset)
+            assertArrayEquals(bytes.copyOfRange(0, 1), file.readBytes())
+        }
+        assertEquals(0, provider.writes)
+    }
+
+    @Test fun committedReceiptLookupCreatesNothingAndDoesNotRecheckChangedUserDocument() {
+        val bytes = "received once".toByteArray()
+        val binding = binding(bytes)
+        val directory = privateStage(binding).parentFile!!
+        assertFalse(directory.exists())
+        assertFalse(storage.hasCommittedReceipt(binding))
+        assertFalse(directory.exists())
+        val destination = provider.document("receipt", "receipt.txt", ByteArray(0))
+        storage.receive(binding).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            assertFalse(storage.hasCommittedReceipt(binding))
+            it.finish()
+        }
+        val journal = File(directory, "journal.json")
+        val originalJournal = journal.readBytes()
+        val originalStage = privateStage(binding).readBytes()
+        val writes = provider.writes
+        provider.file(destination).writeText("User changed the document after receipt")
+        provider.beforeReadOpen = { error("Historical receipt lookup must not open the document") }
+        assertTrue(storage.hasCommittedReceipt(binding))
+        assertEquals(SavedDocument(destination.toString(), "receipt.txt"), storage.committedReceipt(binding))
+        assertEquals(writes, provider.writes)
+        assertArrayEquals(originalJournal, journal.readBytes())
+        assertArrayEquals(originalStage, privateStage(binding).readBytes())
+        assertEquals("User changed the document after receipt", provider.file(destination).readText())
+        val other = binding.copy(peerDevice = "d".repeat(64))
+        assertFalse(storage.hasCommittedReceipt(other))
+        assertFalse(privateStage(other).parentFile!!.exists())
+    }
+
+    @Test fun nonemptyDestinationIsNeverOpenedForWriteOrChanged() {
+        val bytes = "incoming".toByteArray()
+        val destination = provider.document("existing", "existing.txt", "User data".toByteArray())
+        storage.receive(binding(bytes)).use {
+            it.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { it.chooseNewDestination(destination, flags) }
+            assertNull(it.destinationUri)
+            val fresh = provider.document("changed-after-selection", "fresh.txt", ByteArray(0))
+            it.chooseNewDestination(fresh, flags)
+            provider.file(fresh).writeText("Created after the picker returned")
+            assertThrows(IllegalStateException::class.java) { it.finish() }
+            assertEquals("Created after the picker returned", provider.file(fresh).readText())
+            assertFalse(it.pendingCommit)
+        }
+        assertEquals("User data", provider.file(destination).readText())
+        assertEquals(0, provider.writes)
+    }
+
+    @Test fun interruptedReadbackRecoversWithoutRepeatingTheDocumentWrite() {
+        val bytes = "new document bytes".toByteArray()
+        val binding = binding(bytes)
+        val destination = provider.document("fresh", "received.txt", ByteArray(0))
+        storage.receive(binding).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            provider.failNextReadAfterWrite = true
+            assertThrows(PendingDocumentCommitException::class.java) { it.finish() }
+            assertTrue(it.pendingCommit)
+            assertFalse(it.committed)
+        }
+        assertEquals(1, provider.writes)
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+        storage.receive(binding).use {
+            assertTrue(it.pendingCommit)
+            assertEquals(SavedDocument(destination.toString(), "received.txt"), it.finish())
+            assertTrue(it.committed)
+        }
+        assertEquals("Recovery must only read", 1, provider.writes)
+    }
+
+    @Test fun cancelledPendingCommitDoesNotRetryEvenIfTheDocumentIsStillEmpty() {
+        val bytes = "incoming".toByteArray()
+        val binding = binding(bytes)
+        val destination = provider.document("cancelled", "cancelled.txt", ByteArray(0))
+        provider.onWriteOpen = { storage.cancelPendingIo() }
+        storage.receive(binding).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            assertThrows(PendingDocumentCommitException::class.java) { it.finish() }
+            assertTrue(it.pendingCommit)
+        }
+        provider.onWriteOpen = {}
+        storage.receive(binding).use {
+            assertThrows(PendingDocumentCommitException::class.java) { it.finish() }
+            assertFalse(it.committed)
+        }
+        assertEquals(1, provider.writes)
+        assertEquals(0L, provider.file(destination).length())
+    }
+
+    @Test fun ownedCancellationSignalReleasesABlockedProviderOpenBeforeWorkerJoin() {
+        val source = provider.document("blocked", "blocked.txt", "bytes".toByteArray())
+        val entered = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        provider.beforeReadOpen = { signal ->
+            requireNotNull(signal).setOnCancelListener { released.countDown() }
+            entered.countDown()
+            check(released.await(3, TimeUnit.SECONDS)) { "Owned cancellation signal was not delivered" }
+            signal.throwIfCanceled()
+        }
+        val worker = Thread({
+            try { storage.prepareOutgoing(source, flags, "3".repeat(32)) }
+            catch (error: Throwable) { failure.set(error) }
+        }, "owned-blocked-transfer").also { it.start() }
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            storage.cancelPendingIo()
+            worker.join(3000)
+            assertFalse("Cancellation request is not itself worker completion", worker.isAlive)
+            assertNotNull(failure.get())
+            assertEquals(0, provider.writes)
+        } finally {
+            released.countDown()
+            worker.join(3000)
+            assertFalse("Owned worker must close", worker.isAlive)
+        }
+    }
+
+    @Test fun pipeProviderUsesCloseAndReadbackWithoutRequiringPosixFsync() {
+        storage = SafTransferStorage(context) { fail("A pipe destination must not require provider fsync") }
+        val bytes = ByteArray(MAX_TRANSFER_CHUNK + 7) { (it % 251).toByte() }
+        val destination = provider.document("cloud", "cloud.bin", ByteArray(0))
+        provider.pipeWrites = true
+        storage.receive(binding(bytes)).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes.copyOfRange(0, MAX_TRANSFER_CHUNK))
+            it.append(MAX_TRANSFER_CHUNK.toLong(), bytes.copyOfRange(MAX_TRANSFER_CHUNK, bytes.size))
+            assertEquals(destination.toString(), it.finish().uri)
+            assertTrue(it.committed)
+        }
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+        assertEquals(listOf("wa"), provider.writeModes)
+        provider.assertPipesClosed()
+    }
+
+    @Test fun unsupportedProviderFsyncStillRequiresSuccessfulCloseAndFullReadback() {
+        storage = SafTransferStorage(context) { throw ErrnoException("provider fsync", OsConstants.EOPNOTSUPP) }
+        val bytes = "proxy provider".toByteArray()
+        val destination = provider.document("proxy", "proxy.txt", ByteArray(0))
+        storage.receive(binding(bytes)).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            assertEquals(destination.toString(), it.finish().uri)
+            assertTrue(it.committed)
+        }
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+    }
+
+    @Test fun genuineProviderFsyncFailureRemainsPendingUntilReadOnlyRecovery() {
+        var syncCalls = 0
+        storage = SafTransferStorage(context) { syncCalls++; throw ErrnoException("provider fsync", OsConstants.EIO) }
+        val bytes = "provider failure".toByteArray()
+        val destination = provider.document("io-failure", "failure.txt", ByteArray(0))
+        storage.receive(binding(bytes)).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            assertThrows(PendingDocumentCommitException::class.java) { it.finish() }
+            assertTrue(it.pendingCommit)
+            assertFalse(it.committed)
+            assertEquals(destination.toString(), it.finish().uri)
+        }
+        assertEquals(1, provider.writes)
+        assertEquals("Recovery must not repeat provider fsync or write", 1, syncCalls)
+    }
+
+    private fun binding(bytes: ByteArray) = TransferBinding("com.smallthingz.centeral.files.qa",
+        "a".repeat(64), "b".repeat(64), "c".repeat(64),
+        TransferOffer("2".repeat(32), "received.txt", bytes.size.toLong(), transferSha256(bytes)))
+
+    private fun privateStage(binding: TransferBinding): File =
+        File(context.noBackupFilesDir, "file-transfers-v1/in-${binding.storageKey()}/stage.bin")
+
+    internal class Documents(private val root: File) : ContentProvider() {
+        private val files = linkedMapOf<String, Pair<File, String>>()
+        private class Pipe(val input: ParcelFileDescriptor, val output: ParcelFileDescriptor, val file: File) {
+            var drainStarted = false
+        }
+        private val pipes = mutableListOf<Pipe>()
+        private val regularDescriptors = mutableListOf<ParcelFileDescriptor>()
+        private var pipeFailure: Throwable? = null
+        var writes = 0
+        val writeModes = mutableListOf<String>()
+        var failNextReadAfterWrite = false
+        private var failReads = 0
+        var pipeWrites = false
+        var onWriteOpen: () -> Unit = {}
+        var beforeReadOpen: ((CancellationSignal?) -> Unit)? = null
+
+        fun document(opaqueId: String, name: String, bytes: ByteArray): Uri {
+            val uri = Uri.parse("content://transfer.fixture/document/$opaqueId")
+            val file = File(root, UUID.randomUUID().toString()).also { it.writeBytes(bytes) }
+            files[uri.toString()] = file to name
+            return uri
+        }
+        fun file(uri: Uri): File = requireNotNull(files[uri.toString()]).first
+        override fun onCreate() = true
+        override fun getType(uri: Uri) = "application/octet-stream"
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+            selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
+            val entry = files[uri.toString()] ?: throw FileNotFoundException()
+            val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            return MatrixCursor(columns).apply {
+                val row = Array<Any?>(columns.size) { index ->
+                    if (columns[index] == OpenableColumns.DISPLAY_NAME) entry.second else entry.first.length()
+                }
+                addRow(row)
+            }
+        }
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            val file = file(uri)
+            if (mode == "r") {
+                pipeFailure?.let { throw IOExceptionForTest(it) }
+                // Robolectric createPipe is a pair of regular-file handles, so a concurrent
+                // reader can observe EOF before any write. Drain only after actual writer
+                // closure, then let production reopen and verify the real received bytes.
+                // This models provider completion; it does not qualify kernel pipe blocking.
+                for (pipe in pipes.filter { it.file == file && !it.drainStarted }) {
+                    check(!pipe.output.fileDescriptor.valid()) { "Readback began before the provider writer closed" }
+                    pipe.drainStarted = true
+                    try {
+                        ParcelFileDescriptor.AutoCloseInputStream(pipe.input).use { input ->
+                            FileOutputStream(file, true).use { output -> input.copyTo(output) }
+                        }
+                    } catch (failure: Throwable) {
+                        pipeFailure = failure
+                        throw failure
+                    }
+                    check(!pipe.input.fileDescriptor.valid()) { "Provider read descriptor did not close after EOF" }
+                }
+                if (failReads > 0) { failReads--; throw FileNotFoundException("Synthetic readback interruption") }
+                return regularDescriptor(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+            check(mode == "wa") { "The receiver must never use a truncating provider mode" }
+            writes++
+            writeModes += mode
+            onWriteOpen()
+            if (failNextReadAfterWrite) { failNextReadAfterWrite = false; failReads++ }
+            if (!pipeWrites) return regularDescriptor(file, ParcelFileDescriptor.parseMode(mode))
+            val pipe = ParcelFileDescriptor.createPipe()
+            pipes += Pipe(pipe[0], pipe[1], file)
+            return pipe[1]
+        }
+        private fun regularDescriptor(file: File, mode: Int): ParcelFileDescriptor =
+            ParcelFileDescriptor.open(file, mode).also { descriptor ->
+                regularDescriptors += descriptor
+                DirectoryChannelShadowLinux.trackProviderDescriptor(descriptor.fileDescriptor, file.toPath())
+            }
+
+        // ContentResolver routes read-mode asset opens through this cancellation-aware typed API.
+        override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?,
+            signal: CancellationSignal?): AssetFileDescriptor? {
+            beforeReadOpen?.invoke(signal)
+            return super.openTypedAssetFile(uri, mimeTypeFilter, opts, signal)
+        }
+
+        override fun openAssetFile(uri: Uri, mode: String, signal: CancellationSignal?): AssetFileDescriptor? {
+            if (mode == "r") beforeReadOpen?.invoke(signal)
+            return super.openAssetFile(uri, mode, signal)
+        }
+        fun assertPipesClosed() {
+            assertTrue("The fixture must exercise a provider pipe", pipes.isNotEmpty())
+            for (pipe in pipes) {
+                assertTrue("The provider must consume actual bytes through EOF", pipe.drainStarted)
+                assertFalse("Provider input remains open", pipe.input.fileDescriptor.valid())
+                assertFalse("Provider output remains open", pipe.output.fileDescriptor.valid())
+            }
+            assertNull(pipeFailure)
+        }
+        fun closePipes() {
+            var failure: Throwable? = null
+            fun attempt(close: () -> Unit) {
+                try { close() } catch (caught: Throwable) {
+                    val previous = failure
+                    if (previous == null) failure = caught else previous.addSuppressed(caught)
+                }
+            }
+            regularDescriptors.forEach { descriptor -> attempt { descriptor.close() } }
+            pipes.forEach { pipe ->
+                attempt { pipe.output.close() }
+                attempt { pipe.input.close() }
+            }
+            pipeFailure?.let { attempt { throw AssertionError(it) } }
+            failure?.let { throw it }
+        }
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = error("Storage must not create documents without the picker")
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = error("No document mutation API")
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = error("Never delete a user's document")
+    }
+    private class IOExceptionForTest(cause: Throwable) : java.io.IOException(cause)
+}

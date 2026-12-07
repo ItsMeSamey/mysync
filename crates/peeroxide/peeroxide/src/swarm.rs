@@ -50,6 +50,8 @@ pub type PeerFirewall =
 pub type RelayThroughPolicy =
     Arc<dyn Fn(bool, &HyperDhtHandle) -> Option<[u8; 32]> + Send + Sync + 'static>;
 
+type NetworkProbe = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 type SessionFlushWaiter = (u64, oneshot::Sender<Result<(), SwarmError>>);
 type SessionFlushWaiters = HashMap<[u8; 32], Vec<SessionFlushWaiter>>;
 type DirectConnectionFuture<'a> = std::pin::Pin<
@@ -219,10 +221,10 @@ fn should_replace_duplicate(
     local_public_key: &[u8; 32],
     remote_public_key: &[u8; 32],
     existing_is_initiator: bool,
-    existing_is_outdated: bool,
+    existing_is_closed: bool,
     new_is_initiator: bool,
 ) -> bool {
-    if existing_is_outdated {
+    if existing_is_closed {
         return true;
     }
     let expected_initiator = local_public_key > remote_public_key;
@@ -730,6 +732,8 @@ impl SwarmConnections {
 /// Clone-able handle for controlling a running Hyperswarm.
 #[derive(Clone)]
 pub struct SwarmHandle {
+    #[cfg(windows)]
+    owned_dht: Option<peeroxide_dht::io::DhtOriginalPair>,
     cmd_tx: mpsc::Sender<SwarmCommand>,
     dht: HyperDhtHandle,
     key_pair: KeyPair,
@@ -833,6 +837,12 @@ impl Drop for DiscoverySession {
 }
 
 impl SwarmHandle {
+    /// Returns the pair only for the DHT actor spawned and joined by this swarm.
+    #[cfg(windows)]
+    pub fn owned_dht_originals(&self) -> Option<peeroxide_dht::io::DhtOriginalPair> {
+        self.owned_dht.clone()
+    }
+
     /// Access the underlying [`HyperDhtHandle`] for low-level DHT operations.
     ///
     /// This exposes mutable/immutable storage, manual peer lookup, and other
@@ -863,6 +873,25 @@ impl SwarmHandle {
     ///   in Hyperswarm deduplication, retry, peer accounting, and live views.
     pub fn dht(&self) -> &HyperDhtHandle {
         &self.dht
+    }
+
+    /// Deliver a test-owned encrypted transport through this actor's normal connection table.
+    #[cfg(feature = "owned-relay-fixture")]
+    pub async fn admit_owned_relay(
+        &self,
+        peer: PeerConnection,
+        initiator: bool,
+    ) -> Result<(), SwarmError> {
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::AdmitOwnedRelay {
+                peer: Box::new(peer),
+                initiator,
+                reply,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        receipt.await.map_err(|_| SwarmError::ChannelClosed)?
     }
 
     /// Return a retained live view of the swarm's peer map.
@@ -1127,6 +1156,12 @@ impl SwarmHandle {
 // ── Internal types ───────────────────────────────────────────────────────────
 
 enum SwarmCommand {
+    #[cfg(feature = "owned-relay-fixture")]
+    AdmitOwnedRelay {
+        peer: Box<PeerConnection>,
+        initiator: bool,
+        reply: oneshot::Sender<Result<(), SwarmError>>,
+    },
     Join {
         topic: [u8; 32],
         server: bool,
@@ -1263,6 +1298,8 @@ struct SwarmActor {
     peers: HashMap<[u8; 32], PeerInfo>,
     firewall_bans: VecDeque<[u8; 32]>,
     connections: ConnectionSet,
+    // One retained, cooperatively polled probe per current connection.
+    network_probes: HashMap<u64, NetworkProbe>,
     queue: Vec<[u8; 32]>,
 
     conn_tx: mpsc::Sender<SwarmConnection>,
@@ -1274,6 +1311,8 @@ struct SwarmActor {
     listener_task: Option<JoinHandle<()>>,
 
     active_connects: usize,
+    // A completion owns exactly one reservation, even across network epochs.
+    pending_connects: HashMap<[u8; 32], u64>,
     client_connections: usize,
     server_connections: usize,
     stats: SwarmStats,
@@ -1293,6 +1332,50 @@ struct SwarmActor {
     // materialization/arbitration events and applies swarm admission policy.
     passive_hp_event_tx: mpsc::UnboundedSender<ServerRouteEvent>,
     server_establishment_slots: Arc<Semaphore>,
+    // Materializers own delivery senders and may await a remote header forever.
+    // Keep their exact tasks through cancellation; shutdown joins before DHT cleanup.
+    server_establishments: tokio::task::JoinSet<()>,
+    server_establishment_error: Option<String>,
+}
+
+impl Drop for SwarmActor {
+    fn drop(&mut self) {
+        // Aborting the actor skips its async shutdown tail. Its scoped workers
+        // and active transports must still stop when startup/account ownership ends.
+        for topic in self.topics.values() {
+            topic.task.abort();
+        }
+        if let Some(task) = &self.listener_task {
+            task.abort();
+        }
+        self.destroy_connections();
+        self.destroy_inflight_holepunches();
+        if self.server_registered {
+            self.dht.unregister_server(&self.server_event_target);
+        }
+        self.dht
+            .unsubscribe_server_events(&self.server_event_target);
+    }
+}
+
+struct AbortOwnedTaskOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOwnedTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+// Extracted topic/listener tasks stay owned while their graceful stop is awaited.
+// Construct the guard before returning the future, covering an unpolled join too.
+fn join_owned_task(task: JoinHandle<()>) -> impl std::future::Future<Output = ()> {
+    let owner = AbortOwnedTaskOnDrop(Some(task.abort_handle()));
+    async move {
+        let _owner = owner;
+        let _ = task.await;
+    }
 }
 
 fn accept_network_notification(generation: u64, observed: &mut u64, dial_epoch: &mut u64) -> bool {
@@ -1342,16 +1425,53 @@ enum ConnectionEvent {
 pub async fn spawn(
     config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
+    spawn_inner(config, None).await
+}
+
+/// Start a swarm using the caller's runtime for bootstrap DNS and every UDX
+/// transport, including direct, hole-punch, relay and local-address probes.
+///
+/// A supplied [`SwarmConfig::dht_instance`] must share this exact runtime;
+/// mismatches return [`SwarmError::RuntimeMismatch`] before creating a swarm.
+/// Existing [`spawn`] continues to adopt an injected DHT's own runtime.
+pub async fn spawn_with_runtime(
+    config: SwarmConfig,
+    runtime: UdxRuntime,
+) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
+    spawn_inner(config, Some(runtime)).await
+}
+
+async fn spawn_inner(
+    config: SwarmConfig,
+    supplied_runtime: Option<UdxRuntime>,
+) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
     let key_pair = select_key_pair(config.key_pair.clone(), config.seed);
     let (runtime, dht, dht_join) = if let Some(dht) = config.dht_instance.clone() {
-        (dht.shared_runtime(), dht, None)
+        let existing_runtime = dht.shared_runtime();
+        let runtime = match supplied_runtime {
+            Some(runtime) => {
+                if !runtime.same_runtime(&existing_runtime) {
+                    return Err(SwarmError::RuntimeMismatch);
+                }
+                runtime
+            }
+            None => existing_runtime,
+        };
+        (runtime, dht, None)
     } else {
-        let runtime = UdxRuntime::new()?;
+        let runtime = match supplied_runtime {
+            Some(runtime) => runtime,
+            None => UdxRuntime::new()?,
+        };
         let (join, dht, _unscoped_server_rx) =
             hyperdht::spawn(&runtime, config.dht.clone()).await?;
         (runtime, dht, Some(join))
     };
+    #[cfg(windows)]
+    let owned_dht = dht_join.as_ref().map(|_| dht.dht().original_pair());
+    let dht_owner = AbortOwnedTaskOnDrop(dht_join.as_ref().map(JoinHandle::abort_handle));
     dht.bootstrapped().await?;
+    let local_port = dht.dht().local_port().await?;
     let server_event_target = hash(&key_pair.public_key);
     let server_rx = dht.subscribe_server_events(server_event_target)?;
     let network_change_rx = dht.subscribe_network_changes();
@@ -1362,7 +1482,6 @@ pub async fn spawn(
         config.handshake_clear_wait,
     );
 
-    let local_port = dht.dht().local_port().await?;
     tracing::info!(
         target: "peeroxide::_events::swarm::started",
         port = local_port,
@@ -1415,6 +1534,7 @@ pub async fn spawn(
         peers: HashMap::new(),
         firewall_bans: VecDeque::new(),
         connections: ConnectionSet::new(),
+        network_probes: HashMap::new(),
         queue: Vec::new(),
         conn_tx,
         server_registered: false,
@@ -1423,6 +1543,7 @@ pub async fn spawn(
         listener_refresh_tx: None,
         listener_task: None,
         active_connects: 0,
+        pending_connects: HashMap::new(),
         client_connections: 0,
         server_connections: 0,
         stats: SwarmStats::default(),
@@ -1439,12 +1560,15 @@ pub async fn spawn(
         server_engine,
         passive_hp_event_tx,
         server_establishment_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_SERVER_ESTABLISHMENTS)),
+        server_establishments: tokio::task::JoinSet::new(),
+        server_establishment_error: None,
     };
 
     // Keep the DHT runtime alive for the swarm's lifetime.
     // We must await dht_join AFTER actor.run() (which calls dht.destroy()),
     // so the DhtNode finishes closing its IO sockets before we drop the runtime.
     let join = tokio::spawn(async move {
+        let _dht_owner = dht_owner;
         actor
             .run(
                 cmd_rx,
@@ -1462,6 +1586,8 @@ pub async fn spawn(
     });
 
     let handle = SwarmHandle {
+        #[cfg(windows)]
+        owned_dht,
         cmd_tx,
         dht: handle_dht,
         key_pair: handle_key_pair,
@@ -1516,6 +1642,11 @@ impl SwarmActor {
                         self.handle_passive_holepunch_event(event).await;
                     }
                 }
+                outcome = self.server_establishments.join_next(), if !self.server_establishments.is_empty() => {
+                    self.record_server_establishment_join(outcome);
+                }
+                _ = std::future::poll_fn(|cx| Self::poll_network_probes(&mut self.network_probes, cx)),
+                    if !self.network_probes.is_empty() => {}
                 event = network_change_rx.recv() => {
                     if let Ok(generation) = event {
                         let _ = self.do_network_changed(generation, &connect_result_tx).await;
@@ -1529,6 +1660,8 @@ impl SwarmActor {
         // stop the persistent public-key listener before destroying the DHT.
         let _ = self.clear_topics().await;
         self.stop_listening().await;
+        self.destroy_inflight_holepunches();
+        let _ = self.stop_server_establishments().await;
         self.destroy_connections();
         self.dht
             .unsubscribe_server_events(&self.server_event_target);
@@ -1545,6 +1678,54 @@ impl SwarmActor {
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) -> bool {
         match cmd {
+            #[cfg(feature = "owned-relay-fixture")]
+            SwarmCommand::AdmitOwnedRelay {
+                peer,
+                initiator,
+                reply,
+            } => {
+                let mut peer = *peer;
+                let key = peer.remote_public_key;
+                let control = peer.transport_control();
+                let admitted = peer.is_relayed()
+                    && !self.suspended
+                    && !self.connections.has(&key)
+                    && self.can_accept_server_connection(&key);
+                let slot = admitted
+                    .then(|| {
+                        self.reserve_connection_slot(
+                            key,
+                            initiator,
+                            true,
+                            Some(control.clone()),
+                            Some(peer.keep_alive_handle()),
+                        )
+                    })
+                    .flatten();
+                let result = if let Some(id) = slot {
+                    if initiator {
+                        self.client_connections += 1
+                    } else {
+                        self.server_connections += 1
+                    }
+                    self.watch_connection_close(&mut peer, key, id, initiator);
+                    self.conn_tx
+                        .try_send(SwarmConnection {
+                            peer,
+                            is_initiator: initiator,
+                            topics: Vec::new(),
+                            _runtime: self.dht.shared_runtime(),
+                        })
+                        .map_err(|_| SwarmError::ChannelClosed)
+                } else {
+                    Err(SwarmError::ChannelClosed)
+                };
+                if result.is_err() {
+                    control.destroy();
+                }
+                let _ = reply.send(result);
+                false
+            }
             SwarmCommand::Join {
                 topic,
                 server,
@@ -1742,6 +1923,7 @@ impl SwarmActor {
                 let cleanup = self.clear_topics_for_destroy(!force).await;
                 self.stop_listening().await;
                 self.destroy_inflight_holepunches();
+                let establishments = self.stop_server_establishments().await;
                 self.destroy_connections();
                 let destroy = self
                     .dht
@@ -1749,7 +1931,7 @@ impl SwarmActor {
                     .await
                     .map_err(SwarmError::from);
                 self.dht_destroyed = true;
-                let result = cleanup.and(destroy);
+                let result = cleanup.and(establishments).and(destroy);
                 let _ = reply_tx.send(result);
                 true
             }
@@ -1870,7 +2052,7 @@ impl SwarmActor {
             let _ = cancel.send(());
         }
         if let Some(task) = self.listener_task.take() {
-            let _ = task.await;
+            join_owned_task(task).await;
         }
         if self.server_registered {
             let target = hash(&self.key_pair.public_key);
@@ -1902,6 +2084,7 @@ impl SwarmActor {
         self.client_connections = 0;
         self.server_connections = 0;
         self.active_connects = 0;
+        self.pending_connects.clear();
         self.stats.connects.client.closed = self
             .stats
             .connects
@@ -1970,6 +2153,26 @@ impl SwarmActor {
         Ok(())
     }
 
+    fn poll_network_probes(
+        network_probes: &mut HashMap<u64, NetworkProbe>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut completed = false;
+        network_probes.retain(|_, probe| {
+            if probe.as_mut().poll(cx).is_ready() {
+                completed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if completed {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
     async fn do_network_changed(
         &mut self,
         generation: u64,
@@ -1996,9 +2199,21 @@ impl SwarmActor {
         // live connection before refreshing discovery. This starts UDX's
         // reliable liveness detection now instead of waiting for the next
         // periodic keepalive tick on a stale route.
-        for keep_alive in self.connections.keep_alive_handles() {
-            let _ = keep_alive.send().await;
+        for (id, keep_alive) in self.connections.keep_alive_handles() {
+            self.network_probes.entry(id).or_insert_with(|| {
+                Box::pin(async move {
+                    let _ = keep_alive.send().await;
+                })
+            });
         }
+        // Admit unblocked probes immediately, but retain backpressured frames
+        // without blocking discovery, close events, or actor commands. A pending
+        // encrypted frame is never cancelled just because the peer reads slowly.
+        std::future::poll_fn(|cx| {
+            let _ = Self::poll_network_probes(&mut self.network_probes, cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
 
         // HyperDHT refreshes every listening server when the local network
         // changes. Topic discovery alone is insufficient: PEER_HANDSHAKE
@@ -2200,7 +2415,7 @@ impl SwarmActor {
             if let Some(cancel) = old.cancel_tx.take() {
                 let _ = cancel.send(unannounce);
             }
-            let _ = old.task.await;
+            join_owned_task(old.task).await;
         }
 
         let generation = self.next_topic_generation;
@@ -2258,7 +2473,7 @@ impl SwarmActor {
             if let Some(cancel) = old.cancel_tx.take() {
                 let _ = cancel.send(unannounce);
             }
-            let _ = old.task.await;
+            join_owned_task(old.task).await;
         }
 
         let generation = self.next_topic_generation;
@@ -2307,7 +2522,7 @@ impl SwarmActor {
             if let Some(cancel) = state.cancel_tx.take() {
                 let _ = cancel.send(unannounce);
             }
-            let _ = state.task.await;
+            join_owned_task(state.task).await;
             // Hyperswarm keeps PeerInfo.topics as historical metadata. A
             // left topic remains in that list, while retry/queue decisions
             // consult the currently active discovery map.
@@ -2526,6 +2741,36 @@ impl SwarmActor {
         }
     }
 
+    fn record_server_establishment_join(
+        &mut self,
+        outcome: Option<Result<(), tokio::task::JoinError>>,
+    ) {
+        if let Some(Err(error)) = outcome
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "owned responder materializer failed");
+            self.server_establishment_error
+                .get_or_insert_with(|| error.to_string());
+        }
+    }
+
+    async fn stop_server_establishments(&mut self) -> Result<(), SwarmError> {
+        // Do not await natural completion: a task can be waiting for the actor's
+        // ServerOpened reply or an absent peer. Drop requests setup destruction;
+        // the DHT registry retains and joins the exact raw processor afterward.
+        self.server_establishments.abort_all();
+        while let Some(outcome) = self.server_establishments.join_next().await {
+            self.record_server_establishment_join(Some(outcome));
+        }
+        match &self.server_establishment_error {
+            Some(error) => Err(hyperdht::HyperDhtError::StreamEstablishment(format!(
+                "responder materializer failed: {error}"
+            ))
+            .into()),
+            None => Ok(()),
+        }
+    }
+
     fn destroy_inflight_holepunches(&mut self) {
         self.server_engine.clear_passive_holepunches();
     }
@@ -2534,12 +2779,14 @@ impl SwarmActor {
         for control in self.connections.controls() {
             control.destroy();
         }
+        // Only terminal transports may cancel an incomplete encrypted probe.
+        self.network_probes.clear();
     }
 
     fn gc_peers(&mut self) {
         let connections = &self.connections;
         self.peers
-            .retain(|pk, info| connections.has(pk) || !info.should_gc());
+            .retain(|pk, info| connections.has(pk) || info.connecting || !info.should_gc());
     }
 
     fn cache_firewall_ban(&mut self, public_key: [u8; 32]) {
@@ -2570,24 +2817,44 @@ impl SwarmActor {
         control: Option<libudx::UdxStreamControl>,
         keep_alive: Option<SecretStreamKeepAlive>,
     ) -> Option<u64> {
-        let mut replaced_open_client = false;
-        if let Some((existing_is_initiator, existing_opened, existing_control)) =
-            self.connections.get(&public_key).map(|existing| {
-                (
-                    existing.is_initiator,
-                    existing.opened,
-                    existing.control.clone(),
-                )
-            })
+        // Materialization and actor admission are separate events. A candidate
+        // may close while queued; never let it evict the current live mapping.
+        if control
+            .as_ref()
+            .is_some_and(libudx::UdxStreamControl::is_closed)
         {
-            let existing_is_outdated = existing_control.as_ref().is_some_and(|control| {
-                control.raw_bytes_read() > 0 && control.raw_bytes_written() > 0
-            });
+            return None;
+        }
+        let mut replaced_open_client = false;
+        if let Some((
+            existing_is_initiator,
+            existing_opened,
+            existing_control,
+            existing_is_closed,
+            existing_id,
+        )) = self.connections.get(&public_key).map(|existing| {
+            (
+                existing.is_initiator,
+                existing.opened,
+                existing.control.clone(),
+                existing
+                    .control
+                    .as_ref()
+                    .is_some_and(libudx::UdxStreamControl::is_closed),
+                existing.id,
+            )
+        }) {
+            // Exchanged traffic proves use, not that the old transport died.
+            // Both ends must apply the same tie-break while it is live: an
+            // incoming loser can complete after Hello while its outgoing end
+            // is rejected by the remote actor. Only observed transport closure
+            // permits replacing the old mapping regardless of initiator role;
+            // its identity-stale Closed event may still be queued.
             if !should_replace_duplicate(
                 &self.key_pair.public_key,
                 &public_key,
                 existing_is_initiator,
-                existing_is_outdated,
+                existing_is_closed,
                 is_initiator,
             ) {
                 return None;
@@ -2616,6 +2883,7 @@ impl SwarmActor {
                 control.destroy();
             }
             self.connections.remove(&public_key);
+            self.network_probes.remove(&existing_id);
         }
 
         // In Hyperswarm, replacing an opened outgoing stream runs that
@@ -2752,6 +3020,7 @@ impl SwarmActor {
             };
 
             self.active_connects += 1;
+            self.pending_connects.insert(pk, self.network_generation);
             self.stats.connects.client.attempted =
                 self.stats.connects.client.attempted.saturating_add(1);
             self.stats.updates = self.stats.updates.saturating_add(1);
@@ -2807,16 +3076,49 @@ impl SwarmActor {
         result: ConnectAttemptResult,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) {
-        if result.network_generation != self.network_generation || self.suspended {
+        // Suspend clears reservations before a later resume can dial the same
+        // peer. A late result must never release that replacement's budget or
+        // clear its connecting flag.
+        if self.pending_connects.get(&result.public_key) != Some(&result.network_generation) {
             if let Ok((conn, _runtime)) = result.result {
                 conn.transport_control().destroy();
             }
             return;
         }
+        self.pending_connects.remove(&result.public_key);
         self.active_connects = self.active_connects.saturating_sub(1);
 
         if let Some(info) = self.peers.get_mut(&result.public_key) {
             info.connecting = false;
+        }
+
+        if result.network_generation != self.network_generation || self.suspended {
+            if let Ok((conn, _runtime)) = result.result {
+                conn.transport_control().destroy();
+            }
+            // A handover invalidates the route, not the peer. Release the old
+            // reservation and retry wanted peers without charging a failure.
+            let pk = result.public_key;
+            if !self.suspended
+                && !self.connections.has(&pk)
+                && let Some(info) = self.peers.get_mut(&pk)
+            {
+                let wanted = info.explicit
+                    || info
+                        .topics
+                        .iter()
+                        .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+                if wanted && info.update_priority() {
+                    info.queued = true;
+                    if !self.queue.contains(&pk) {
+                        self.queue.push(pk);
+                    }
+                }
+            }
+            self.gc_peers();
+            self.attempt_connections(connect_result_tx);
+            self.check_flush_waiters();
+            return;
         }
 
         match result.result {
@@ -2976,6 +3278,7 @@ impl SwarmActor {
                 if !self.connections.remove_if_id(&public_key, connection_id) {
                     return;
                 }
+                self.network_probes.remove(&connection_id);
                 if is_initiator {
                     self.client_connections = self.client_connections.saturating_sub(1);
                     self.stats.connects.client.closed =
@@ -3026,7 +3329,7 @@ impl SwarmActor {
         });
     }
 
-    async fn nat_firewall(&self) -> u64 {
+    async fn nat_firewall(&mut self) -> u64 {
         if self.config.legacy_firewall != FIREWALL_UNKNOWN {
             self.config.legacy_firewall
         } else {
@@ -3034,7 +3337,7 @@ impl SwarmActor {
         }
     }
 
-    async fn handshake_firewall(&self) -> u64 {
+    async fn handshake_firewall(&mut self) -> u64 {
         let has_remote_address = self.dht.remote_address().await.ok().flatten().is_some();
         server_advertised_firewall(self.config.legacy_firewall, has_remote_address)
     }
@@ -3246,9 +3549,10 @@ impl SwarmActor {
         // `dht.io.serverSocket`, and the client probes them with a DHT ping.
         // Advertising the puncher's port makes that ping target a socket
         // that does not speak DHT and breaks same-LAN connection upgrades.
+        let share_local_address = true;
         let addresses4 = self
             .server_engine
-            .server_noise_addresses4(self.local_port, true)
+            .server_noise_addresses4(self.local_port, share_local_address)
             .await;
 
         let holepunch_info = holepunch_setup.map(|id| {
@@ -3280,17 +3584,18 @@ impl SwarmActor {
             relay_addresses: (!server_relay_addresses.is_empty()).then_some(server_relay_addresses),
         };
 
-        let (reply_bytes, nw_result) = match handshake.finish(&reply_payload) {
-            Ok(result) => result,
-            Err(e) => {
-                tracing::debug!(err = %e, "server handshake: noise reply failed");
-                if let Some(id) = holepunch_setup {
-                    self.server_engine.remove_passive_holepunch(id);
+        let (reply_bytes, nw_result) =
+            match handshake.finish_with_local_policy(&reply_payload, share_local_address) {
+                Ok(result) => result,
+                Err(e) => {
+                    tracing::debug!(err = %e, "server handshake: noise reply failed");
+                    if let Some(id) = holepunch_setup {
+                        self.server_engine.remove_passive_holepunch(id);
+                    }
+                    let _ = reply_tx.send(None);
+                    return;
                 }
-                let _ = reply_tx.send(None);
-                return;
-            }
-        };
+            };
 
         if let Some(id) = holepunch_setup {
             // HyperDHT's server sets `replyFromPuncher` when the reply
@@ -3347,7 +3652,7 @@ impl SwarmActor {
                     relay_stream_id,
                 );
                 let event_tx = self.passive_hp_event_tx.clone();
-                tokio::spawn(async move {
+                self.server_establishments.spawn(async move {
                     match relay_fut.await {
                         Ok((conn, runtime)) => {
                             if let Err(err) = event_tx.send(ServerRouteEvent::RelayReady {
@@ -3400,7 +3705,7 @@ impl SwarmActor {
                 nw_result,
                 local_stream_id,
             );
-            tokio::spawn(async move {
+            self.server_establishments.spawn(async move {
                 let _establishment_permit = establishment_permit;
                 match relay_fut.await {
                     Ok((mut conn, runtime)) => {
@@ -3482,7 +3787,7 @@ impl SwarmActor {
                     reusable_socket,
                 )),
             };
-            tokio::spawn(async move {
+            self.server_establishments.spawn(async move {
                 let _establishment_permit = establishment_permit;
                 match direct_fut.await {
                     Ok((mut conn, runtime)) => {
@@ -3804,6 +4109,707 @@ mod tests {
         config
     }
 
+    // No public bootstrap, interface watcher, public routing, or actor loop:
+    // tests deliberately control delivery of real local DHT dial completions.
+    async fn lifecycle_test_actor() -> (
+        SwarmActor,
+        UdxRuntime,
+        JoinHandle<Result<(), peeroxide_dht::hyperdht::HyperDhtError>>,
+        AbortOwnedTaskOnDrop,
+    ) {
+        let mut config = offline_swarm_config();
+        config.dht = HyperDhtConfig::isolated();
+        config.dht.dht.host = "127.0.0.1".into();
+        config.dht.dht.ephemeral = Some(true);
+        config.dht.network_watch_interval = None;
+        config.backoffs = Some([Duration::from_secs(3600); 4]);
+        config.jitter = Duration::ZERO;
+        let key_pair = KeyPair::generate();
+        let runtime = UdxRuntime::new().unwrap();
+        let (dht_join, dht, _server_events) =
+            hyperdht::spawn(&runtime, config.dht.clone()).await.unwrap();
+        let owner = AbortOwnedTaskOnDrop(Some(dht_join.abort_handle()));
+        dht.bootstrapped().await.unwrap();
+        let local_port = dht.local_port().await.unwrap();
+        let server_event_target = hash(&key_pair.public_key);
+        let server_engine = HyperDhtServerEngine::new_with_handshake_clear_wait(
+            key_pair.clone(),
+            &dht,
+            &runtime,
+            config.handshake_clear_wait,
+        );
+        let (conn_tx, _conn_rx) = mpsc::channel(config.max_peers.max(1));
+        let (discovery_event_tx, _discovery_rx) = mpsc::channel(MAX_DISCOVERY_EVENT_BACKLOG);
+        let (connection_event_tx, _connection_rx) = mpsc::channel(MAX_CONNECTION_EVENT_BACKLOG);
+        let (passive_hp_event_tx, _passive_rx) = mpsc::unbounded_channel();
+        let retry_delays = build_retry_delays(config.backoffs, config.jitter);
+        let actor = SwarmActor {
+            key_pair,
+            dht,
+            server_event_target,
+            config: ActorConfig {
+                max_peers: config.max_peers,
+                max_parallel: config.max_parallel,
+                max_client_connections: config.max_client_connections,
+                max_server_connections: config.max_server_connections,
+                retry_delays,
+                peer_firewall: config.peer_firewall.clone(),
+                legacy_firewall: config.firewall,
+                relay_through: config.relay_through,
+                relay_through_candidates: config.relay_through_candidates,
+                relay_through_policy: config.relay_through_policy,
+                relay_address: config.relay_address,
+                local_connection: config.local_connection,
+                reusable_socket: config.reusable_socket,
+            },
+            runtime_handle: runtime.handle(),
+            // HyperDHT advertises LAN addresses on dht.io.serverSocket, whose
+            // port is the DHT listen port even while outgoing traffic uses the
+            // separate firewalled client socket.
+            local_port,
+            topics: HashMap::new(),
+            legacy_topics: HashMap::new(),
+            topic_sessions: HashMap::new(),
+            topic_limits: HashMap::new(),
+            discovery_event_tx,
+            peers: HashMap::new(),
+            firewall_bans: VecDeque::new(),
+            connections: ConnectionSet::new(),
+            network_probes: HashMap::new(),
+            queue: Vec::new(),
+            conn_tx,
+            server_registered: false,
+            listen_requested: false,
+            listener_cancel_tx: None,
+            listener_refresh_tx: None,
+            listener_task: None,
+            active_connects: 0,
+            pending_connects: HashMap::new(),
+            client_connections: 0,
+            server_connections: 0,
+            stats: SwarmStats::default(),
+            dht_destroyed: false,
+            suspended: false,
+            network_generation: 1,
+            last_network_notification: 1,
+            next_topic_generation: 1,
+            next_discovery_session_id: 1,
+            next_connection_id: 1,
+            flush_waiters: Vec::new(),
+            session_flush_waiters: HashMap::new(),
+            connection_event_tx,
+            server_engine,
+            passive_hp_event_tx,
+            server_establishment_slots: Arc::new(Semaphore::new(
+                MAX_INFLIGHT_SERVER_ESTABLISHMENTS,
+            )),
+            server_establishments: tokio::task::JoinSet::new(),
+            server_establishment_error: None,
+        };
+        (actor, runtime, dht_join, owner)
+    }
+
+    async fn stop_lifecycle_test_actor(
+        actor: SwarmActor,
+        runtime: UdxRuntime,
+        dht_join: JoinHandle<Result<(), peeroxide_dht::hyperdht::HyperDhtError>>,
+        _owner: AbortOwnedTaskOnDrop,
+    ) {
+        let dht = actor.dht.clone();
+        drop(actor);
+        dht.destroy().await.unwrap();
+        dht_join.await.unwrap().unwrap();
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn network_handover_releases_old_dials_and_retries_wanted_peers() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let peers = [[11; 32], [12; 32], [13; 32]];
+            for pk in peers {
+                actor.do_join_peer(pk, Vec::new(), &tx).unwrap();
+            }
+            assert_eq!(actor.active_connects, 3);
+            let old_epoch = actor.network_generation;
+            actor.do_network_changed(2, &tx).await.unwrap();
+            assert_ne!(actor.network_generation, old_epoch);
+            // Hold automatic replacement admission until all old completions
+            // have been observed, so leaked reservations cannot hide in a sum.
+            actor.config.max_parallel = 0;
+            for _ in peers {
+                let result = rx.recv().await.unwrap();
+                assert_eq!(result.network_generation, old_epoch);
+                assert!(result.result.is_err());
+                actor.handle_connect_result(result, &tx);
+            }
+            assert_eq!(
+                actor.active_connects, 0,
+                "handover leaked dial reservations"
+            );
+            for pk in peers {
+                let info = &actor.peers[&pk];
+                assert!(!info.connecting);
+                assert!(info.queued);
+                assert_eq!(info.attempts, 0, "local handover is not a peer failure");
+            }
+            actor.config.max_parallel = 3;
+            actor.attempt_connections(&tx);
+            assert_eq!(actor.active_connects, 3);
+            assert_eq!(actor.stats.connects.client.attempted, 6);
+            for pk in peers {
+                assert!(actor.peers[&pk].connecting);
+            }
+            // A duplicate late result cannot retire one of those new dials.
+            actor.handle_connect_result(
+                ConnectAttemptResult {
+                    public_key: peers[0],
+                    network_generation: old_epoch,
+                    result: Err(SwarmError::Destroyed),
+                },
+                &tx,
+            );
+            assert_eq!(actor.active_connects, 3);
+            assert!(actor.peers[&peers[0]].connecting);
+            stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+        })
+        .await
+        .expect("isolated handover must complete without public discovery");
+    }
+
+    #[tokio::test]
+    async fn late_pre_suspend_result_cannot_retire_resumed_dial() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let pk = [21; 32];
+            actor.do_join_peer(pk, Vec::new(), &tx).unwrap();
+            let old_result = rx.recv().await.unwrap();
+            actor.do_suspend().await.unwrap();
+            actor.do_resume(&tx).await.unwrap();
+            assert_eq!(actor.active_connects, 1);
+            assert!(actor.peers[&pk].connecting);
+            actor.handle_connect_result(old_result, &tx);
+            assert_eq!(actor.active_connects, 1);
+            assert!(actor.peers[&pk].connecting);
+            let current_result = rx.recv().await.unwrap();
+            assert_eq!(current_result.network_generation, actor.network_generation);
+            actor.handle_connect_result(current_result, &tx);
+            assert_eq!(actor.active_connects, 0);
+            assert!(!actor.peers[&pk].connecting);
+            assert!(actor.peers[&pk].is_waiting());
+            stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+        })
+        .await
+        .expect("isolated suspend/resume must complete");
+    }
+
+    #[tokio::test]
+    async fn failed_dial_does_not_collect_another_discovered_dial() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let topic = [31; 32];
+            actor.do_join(topic, false, true, None).await.unwrap();
+            let generation = actor.topics[&topic].generation;
+            let peers = [[32; 32], [33; 32]];
+            for pk in peers {
+                actor.handle_discovery_event(
+                    DiscoveryEvent::PeerFound {
+                        public_key: pk,
+                        relay_addresses: Vec::new(),
+                        topic,
+                        generation,
+                    },
+                    &tx,
+                );
+            }
+            actor
+                .handle_discovery_event(DiscoveryEvent::RefreshComplete { topic, generation }, &tx);
+            assert_eq!(actor.active_connects, 2);
+            let first = rx.recv().await.unwrap();
+            assert!(first.result.is_err());
+            let second_pk = *peers.iter().find(|pk| **pk != first.public_key).unwrap();
+            actor.handle_connect_result(first, &tx);
+            let second = actor
+                .peers
+                .get(&second_pk)
+                .expect("another peer's failure must not collect an in-flight dial");
+            assert!(second.connecting);
+            assert_eq!(second.topics, vec![topic]);
+            let completion = rx.recv().await.unwrap();
+            assert_eq!(completion.public_key, second_pk);
+            actor.handle_connect_result(completion, &tx);
+            let second = &actor.peers[&second_pk];
+            assert!(!second.connecting);
+            assert!(
+                second.is_waiting(),
+                "discovered peer must retain its retry route"
+            );
+            assert_eq!(second.attempts, 1);
+            stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+        })
+        .await
+        .expect("isolated concurrent dial failures must complete");
+    }
+
+    // Insert inside swarm.rs's private test module, after lifecycle_test_actor and
+    // stop_lifecycle_test_actor from peeroxide-dial-lifecycle17n-proposal.
+    // These are real loopback UDX + SecretStream transports with controlled actor
+    // event order, not a timing-dependent public-DHT simultaneous-connect test.
+    struct DuplicateTestEndpoint {
+        stream: peeroxide_dht::secret_stream::SecretStream<libudx::UdxAsyncStream>,
+        control: libudx::UdxStreamControl,
+        _socket: libudx::UdxSocket,
+    }
+
+    async fn materialized_duplicate_test_pair(
+        runtime_a: &UdxRuntime,
+        runtime_b: &UdxRuntime,
+        key_a: [u8; 32],
+        key_b: [u8; 32],
+        stream_id: u32,
+        a_is_initiator: bool,
+    ) -> (DuplicateTestEndpoint, DuplicateTestEndpoint) {
+        use peeroxide_dht::secret_stream::SecretStream;
+
+        let socket_a = runtime_a.create_socket().await.unwrap();
+        let socket_b = runtime_b.create_socket().await.unwrap();
+        socket_a.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        socket_b.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let stream_a = runtime_a.create_stream(stream_id).await.unwrap();
+        let stream_b = runtime_b.create_stream(stream_id + 1).await.unwrap();
+        stream_a
+            .connect(
+                &socket_a,
+                stream_id + 1,
+                socket_b.local_addr().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        stream_b
+            .connect(&socket_b, stream_id, socket_a.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        let control_a = stream_a.control();
+        let control_b = stream_b.control();
+        let (stream_a, stream_b) = tokio::try_join!(
+            SecretStream::from_session(
+                a_is_initiator,
+                stream_a.into_async_stream(),
+                [41; 32],
+                [42; 32],
+                [stream_id as u8; 64],
+                key_b,
+            ),
+            SecretStream::from_session(
+                !a_is_initiator,
+                stream_b.into_async_stream(),
+                [42; 32],
+                [41; 32],
+                [stream_id as u8; 64],
+                key_a,
+            ),
+        )
+        .unwrap();
+        (
+            DuplicateTestEndpoint {
+                stream: stream_a,
+                control: control_a,
+                _socket: socket_a,
+            },
+            DuplicateTestEndpoint {
+                stream: stream_b,
+                control: control_b,
+                _socket: socket_b,
+            },
+        )
+    }
+
+    fn admit_duplicate_test_endpoint(
+        actor: &mut SwarmActor,
+        endpoint: &mut DuplicateTestEndpoint,
+    ) -> Option<u64> {
+        let public_key = *endpoint.stream.remote_public_key();
+        let is_initiator = endpoint.stream.is_initiator();
+        let keep_alive = endpoint.stream.keep_alive_handle();
+        if !is_initiator {
+            // Exercise the actual materialized-inbound actor event, including its
+            // destruction of a rejected candidate and server-open accounting.
+            let (accepted_tx, mut accepted_rx) = oneshot::channel();
+            let (connect_tx, _connect_rx) = mpsc::unbounded_channel();
+            actor.handle_connection_event(
+                ConnectionEvent::ServerOpened {
+                    public_key,
+                    control: endpoint.control.clone(),
+                    keep_alive,
+                    accepted_tx,
+                },
+                &connect_tx,
+            );
+            return accepted_rx.try_recv().unwrap().map(|(id, _)| id);
+        }
+
+        // The outbound dial is already materialized. Call the same production
+        // reservation operation used by handle_connect_result, without inventing
+        // a PeerConnection or running an unrelated discovery/retry actor loop.
+        let admitted = actor.reserve_connection_slot(
+            public_key,
+            true,
+            true,
+            Some(endpoint.control.clone()),
+            Some(keep_alive),
+        );
+        if admitted.is_some() {
+            actor.client_connections += 1;
+            actor.stats.connects.client.opened += 1;
+        } else {
+            endpoint.control.destroy();
+        }
+        admitted
+    }
+
+    async fn assert_duplicate_winner_exchanges_frames(
+        a: &mut DuplicateTestEndpoint,
+        b: &mut DuplicateTestEndpoint,
+    ) {
+        a.stream.write(b"surviving A to B").await.unwrap();
+        assert_eq!(b.stream.read().await.unwrap().unwrap(), b"surviving A to B");
+        b.stream.write(b"surviving B to A").await.unwrap();
+        assert_eq!(a.stream.read().await.unwrap().unwrap(), b"surviving B to A");
+    }
+
+    #[tokio::test]
+    async fn crossed_materialized_streams_keep_one_encrypted_connection() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (mut actor_a, runtime_a, dht_a, owner_a) = lifecycle_test_actor().await;
+            let (mut actor_b, runtime_b, dht_b, owner_b) = lifecycle_test_actor().await;
+            let key_a = actor_a.key_pair.public_key;
+            let key_b = actor_b.key_pair.public_key;
+            let a_should_initiate = key_a > key_b;
+            let (mut first_a, mut first_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 51, true)
+                    .await;
+            let (mut second_a, mut second_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 61, false)
+                    .await;
+            for endpoint in [&mut first_a, &mut first_b, &mut second_a, &mut second_b] {
+                assert!(endpoint.control.raw_bytes_read() > 0);
+                assert!(endpoint.control.raw_bytes_written() > 0);
+                assert!(!endpoint.stream.keep_alive_handle().has_exchanged_frames());
+            }
+
+            // Both sides see the remote-initiated connection first. Only the ID
+            // handshake has occurred, so those slots are not established-old peers.
+            let old_a = admit_duplicate_test_endpoint(&mut actor_a, &mut second_a).unwrap();
+            let old_b = admit_duplicate_test_endpoint(&mut actor_b, &mut first_b).unwrap();
+            let outgoing_a = admit_duplicate_test_endpoint(&mut actor_a, &mut first_a);
+            let outgoing_b = admit_duplicate_test_endpoint(&mut actor_b, &mut second_b);
+            assert_eq!(outgoing_a.is_some(), a_should_initiate);
+            assert_eq!(outgoing_b.is_some(), !a_should_initiate);
+            assert_eq!(
+                actor_a.connections.get(&key_b).unwrap().id,
+                outgoing_a.unwrap_or(old_a)
+            );
+            assert_eq!(
+                actor_b.connections.get(&key_a).unwrap().id,
+                outgoing_b.unwrap_or(old_b)
+            );
+            if a_should_initiate {
+                assert_duplicate_winner_exchanges_frames(&mut first_a, &mut first_b).await;
+            } else {
+                assert_duplicate_winner_exchanges_frames(&mut second_a, &mut second_b).await;
+            }
+            drop((first_a, first_b, second_a, second_b));
+            stop_lifecycle_test_actor(actor_a, runtime_a, dht_a, owner_a).await;
+            stop_lifecycle_test_actor(actor_b, runtime_b, dht_b, owner_b).await;
+        })
+        .await
+        .expect("crossed local materialized streams must retain an encrypted winner");
+    }
+
+    #[tokio::test]
+    async fn established_stream_allows_reconnect_against_initiator_preference() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let first = lifecycle_test_actor().await;
+            let second = lifecycle_test_actor().await;
+            let ((mut actor_a, runtime_a, dht_a, owner_a), (actor_b, runtime_b, dht_b, owner_b)) =
+                if first.0.key_pair.public_key > second.0.key_pair.public_key {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+            let key_a = actor_a.key_pair.public_key;
+            let key_b = actor_b.key_pair.public_key;
+            assert!(key_a > key_b);
+            let old_role = true;
+            let (mut old_a, mut old_b) = materialized_duplicate_test_pair(
+                &runtime_a, &runtime_b, key_a, key_b, 71, old_role,
+            )
+            .await;
+            let old_id = admit_duplicate_test_endpoint(&mut actor_a, &mut old_a).unwrap();
+            assert_duplicate_winner_exchanges_frames(&mut old_a, &mut old_b).await;
+            assert!(old_a.stream.keep_alive_handle().has_exchanged_frames());
+
+            // The old transport is closed but its actor Closed event is still
+            // queued. Preserve reconnect against the ordinary role preference
+            // on actual stale-transport evidence, not on prior exchanged bytes.
+            old_b.control.destroy();
+            old_a.control.closed().await;
+            assert!(old_a.control.is_closed());
+            let (mut new_a, mut new_b) = materialized_duplicate_test_pair(
+                &runtime_a, &runtime_b, key_a, key_b, 81, !old_role,
+            )
+            .await;
+            let new_id = admit_duplicate_test_endpoint(&mut actor_a, &mut new_a)
+                .expect("established stale mapping must allow the remote reconnect");
+            assert_ne!(new_id, old_id);
+            let (connect_tx, _connect_rx) = mpsc::unbounded_channel();
+            actor_a.handle_connection_event(
+                ConnectionEvent::Closed {
+                    public_key: key_b,
+                    connection_id: old_id,
+                    is_initiator: old_role,
+                },
+                &connect_tx,
+            );
+            assert_eq!(actor_a.connections.get(&key_b).unwrap().id, new_id);
+            assert_duplicate_winner_exchanges_frames(&mut new_a, &mut new_b).await;
+            drop((old_a, old_b, new_a, new_b));
+            stop_lifecycle_test_actor(actor_a, runtime_a, dht_a, owner_a).await;
+            stop_lifecycle_test_actor(actor_b, runtime_b, dht_b, owner_b).await;
+        })
+        .await
+        .expect("reconnect must replace an established mapping without losing its new stream");
+    }
+
+    #[tokio::test]
+    async fn late_incoming_loser_preserves_live_authenticated_winner_at_both_ends() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for incoming_first in [true, false] {
+                let first = lifecycle_test_actor().await;
+                let second = lifecycle_test_actor().await;
+                let (
+                    (mut actor_a, runtime_a, dht_a, owner_a),
+                    (mut actor_b, runtime_b, dht_b, owner_b),
+                ) = if first.0.key_pair.public_key > second.0.key_pair.public_key {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let key_a = actor_a.key_pair.public_key;
+                let key_b = actor_b.key_pair.public_key;
+                let (mut winner_a, mut winner_b) = materialized_duplicate_test_pair(
+                    &runtime_a, &runtime_b, key_a, key_b, 111, true,
+                )
+                .await;
+                let (mut loser_a, mut loser_b) = materialized_duplicate_test_pair(
+                    &runtime_a, &runtime_b, key_a, key_b, 121, false,
+                )
+                .await;
+                let winner_a_id =
+                    admit_duplicate_test_endpoint(&mut actor_a, &mut winner_a).unwrap();
+                let winner_b_id =
+                    admit_duplicate_test_endpoint(&mut actor_b, &mut winner_b).unwrap();
+                assert_duplicate_winner_exchanges_frames(&mut winner_a, &mut winner_b).await;
+                assert!(winner_a.stream.keep_alive_handle().has_exchanged_frames());
+                assert!(winner_b.stream.keep_alive_handle().has_exchanged_frames());
+                assert!(!winner_a.control.is_closed() && !winner_b.control.is_closed());
+                assert!(!loser_a.control.is_closed() && !loser_b.control.is_closed());
+
+                // Both authenticated candidates are already materialized. Process
+                // the competing endpoint admissions in each order, including the
+                // incoming event before its remote outgoing rejection can close it.
+                if incoming_first {
+                    assert!(admit_duplicate_test_endpoint(&mut actor_a, &mut loser_a).is_none());
+                    assert!(admit_duplicate_test_endpoint(&mut actor_b, &mut loser_b).is_none());
+                } else {
+                    assert!(admit_duplicate_test_endpoint(&mut actor_b, &mut loser_b).is_none());
+                    assert!(admit_duplicate_test_endpoint(&mut actor_a, &mut loser_a).is_none());
+                }
+                assert_eq!(actor_a.connections.get(&key_b).unwrap().id, winner_a_id);
+                assert_eq!(actor_b.connections.get(&key_a).unwrap().id, winner_b_id);
+                assert_duplicate_winner_exchanges_frames(&mut winner_a, &mut winner_b).await;
+                drop((winner_a, winner_b, loser_a, loser_b));
+                stop_lifecycle_test_actor(actor_a, runtime_a, dht_a, owner_a).await;
+                stop_lifecycle_test_actor(actor_b, runtime_b, dht_b, owner_b).await;
+            }
+        })
+        .await
+        .expect("late incoming loser must not destroy a live authenticated winner");
+    }
+
+    #[tokio::test]
+    async fn delayed_outgoing_loser_cannot_replace_established_winner() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let first = lifecycle_test_actor().await;
+            let second = lifecycle_test_actor().await;
+            let (
+                (mut actor_a, runtime_a, dht_a, owner_a),
+                (mut actor_b, runtime_b, dht_b, owner_b),
+            ) = if first.0.key_pair.public_key > second.0.key_pair.public_key {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let key_a = actor_a.key_pair.public_key;
+            let key_b = actor_b.key_pair.public_key;
+            assert!(key_a > key_b);
+            let (mut first_a, mut first_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 91, true)
+                    .await;
+            let (second_a, mut second_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 101, false)
+                    .await;
+            // A's incoming ServerOpened for the second pair remains queued. Its
+            // materialized counterpart stays open while B processes the first pair.
+            let winner_b = admit_duplicate_test_endpoint(&mut actor_b, &mut first_b).unwrap();
+            admit_duplicate_test_endpoint(&mut actor_a, &mut first_a).unwrap();
+
+            // Only A processes its outgoing completion initially. Its preferred
+            // stream and B's incoming stream now exchange actual encrypted frames.
+            assert_duplicate_winner_exchanges_frames(&mut first_a, &mut first_b).await;
+            assert!(first_b.stream.keep_alive_handle().has_exchanged_frames());
+            // This outgoing candidate was created before the existing mapping and
+            // remains live. The terminal-candidate guard cannot mask a missing
+            // incoming-only restriction on established-stream replacement.
+            assert!(!second_a.control.is_closed());
+            assert!(!second_b.control.is_closed());
+            assert!(admit_duplicate_test_endpoint(&mut actor_b, &mut second_b).is_none());
+            assert_eq!(actor_b.connections.get(&key_a).unwrap().id, winner_b);
+            assert_duplicate_winner_exchanges_frames(&mut first_a, &mut first_b).await;
+            drop((first_a, first_b, second_a, second_b));
+            stop_lifecycle_test_actor(actor_a, runtime_a, dht_a, owner_a).await;
+            stop_lifecycle_test_actor(actor_b, runtime_b, dht_b, owner_b).await;
+        })
+        .await
+        .expect("late outgoing materialization must not evict the established winner");
+    }
+
+    #[tokio::test]
+    async fn closed_incoming_candidate_cannot_evict_established_stream() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let first = lifecycle_test_actor().await;
+            let second = lifecycle_test_actor().await;
+            let ((mut actor_a, runtime_a, dht_a, owner_a), (actor_b, runtime_b, dht_b, owner_b)) =
+                if first.0.key_pair.public_key > second.0.key_pair.public_key {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+            let key_a = actor_a.key_pair.public_key;
+            let key_b = actor_b.key_pair.public_key;
+            let (mut old_a, mut old_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 111, true)
+                    .await;
+            let old_id = admit_duplicate_test_endpoint(&mut actor_a, &mut old_a).unwrap();
+            assert_duplicate_winner_exchanges_frames(&mut old_a, &mut old_b).await;
+            assert!(old_a.stream.keep_alive_handle().has_exchanged_frames());
+            let clients_before = actor_a.client_connections;
+            let servers_before = actor_a.server_connections;
+            let client_closed_before = actor_a.stats.connects.client.closed;
+            let server_closed_before = actor_a.stats.connects.server.closed;
+
+            let (mut candidate_a, candidate_b) =
+                materialized_duplicate_test_pair(&runtime_a, &runtime_b, key_a, key_b, 121, false)
+                    .await;
+            // The real transport is materialized, but closes before its queued
+            // ServerOpened event reaches the actor. Existing activity would make
+            // this incoming reconnect eligible if terminal status were ignored.
+            candidate_a.control.destroy();
+            candidate_a.control.closed().await;
+            assert!(candidate_a.control.is_closed());
+            assert!(admit_duplicate_test_endpoint(&mut actor_a, &mut candidate_a).is_none());
+            assert_eq!(actor_a.connections.get(&key_b).unwrap().id, old_id);
+            assert_eq!(actor_a.client_connections, clients_before);
+            assert_eq!(actor_a.server_connections, servers_before);
+            assert_eq!(actor_a.stats.connects.client.closed, client_closed_before);
+            assert_eq!(actor_a.stats.connects.server.closed, server_closed_before);
+            assert_duplicate_winner_exchanges_frames(&mut old_a, &mut old_b).await;
+            drop((old_a, old_b, candidate_a, candidate_b));
+            stop_lifecycle_test_actor(actor_a, runtime_a, dht_a, owner_a).await;
+            stop_lifecycle_test_actor(actor_b, runtime_b, dht_b, owner_b).await;
+        })
+        .await
+        .expect("closed incoming materialization must preserve the established stream");
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_join_aborts_its_extracted_task() {
+        for poll_before_cancel in [false, true] {
+            let task = tokio::spawn(std::future::pending::<()>());
+            let abort = task.abort_handle();
+            let mut join = Box::pin(join_owned_task(task));
+            if poll_before_cancel {
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(join.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            drop(join);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !abort.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled worker join must not detach its extracted task");
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_swarm_owner_releases_its_private_dht_runtime() {
+        let mut config = offline_swarm_config();
+        config.dht.dht.host = "127.0.0.1".into();
+        config.dht.network_watch_interval = Some(Duration::from_secs(3600));
+        let (task, swarm, connections) = crate::spawn(config).await.unwrap();
+        let runtime = swarm.dht().shared_runtime();
+        let weak = Arc::downgrade(&runtime.handle());
+        drop(runtime);
+        drop(swarm);
+        drop(connections);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted swarm must release its owned DHT and socket workers");
+    }
+
+    #[tokio::test]
+    async fn aborting_swarm_releases_its_target_without_destroying_injected_dht() {
+        let runtime = UdxRuntime::new().unwrap();
+        let mut dht_config = HyperDhtConfig::isolated();
+        dht_config.dht.host = "127.0.0.1".into();
+        dht_config.dht.ephemeral = Some(true);
+        dht_config.network_watch_interval = None;
+        let (dht_task, dht, _unscoped_events) =
+            hyperdht::spawn(&runtime, dht_config).await.unwrap();
+        let mut config = offline_swarm_config();
+        config.dht_instance = Some(dht.clone());
+        let (task, swarm, connections) = crate::spawn(config).await.unwrap();
+        swarm.listen().await.unwrap();
+        let target = hash(&swarm.key_pair().public_key);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(swarm);
+        drop(connections);
+
+        // A cancelled swarm releases only its own registration and event route.
+        dht.local_port().await.unwrap();
+        dht.try_register_server(&target).unwrap();
+        let _events = dht.subscribe_server_events(target).unwrap();
+        dht.unregister_server(&target);
+        dht.unsubscribe_server_events(&target);
+        dht.destroy().await.unwrap();
+        dht_task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn injected_live_dht_is_reused_and_destroyed_with_swarm() {
         let runtime = UdxRuntime::new().unwrap();
@@ -3825,6 +4831,71 @@ mod tests {
         swarm.destroy().await.unwrap();
         swarm_task.await.unwrap();
         dht_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_runtime_rejects_foreign_dht_without_destroying_it() {
+        let runtime = UdxRuntime::new().unwrap();
+        let other = UdxRuntime::new().unwrap();
+        let other_observer = UdxRuntime::shared(other.handle());
+        let mut dht_config = HyperDhtConfig::isolated();
+        dht_config.dht.host = "127.0.0.1".into();
+        dht_config.dht.ephemeral = Some(true);
+        dht_config.network_watch_interval = None;
+        let (dht_task, dht, _events) = hyperdht::spawn(&runtime, dht_config).await.unwrap();
+        let mut config = offline_swarm_config();
+        config.dht_instance = Some(dht.clone());
+        let result = spawn_with_runtime(config, other).await;
+        let mismatch = matches!(&result, Err(SwarmError::RuntimeMismatch));
+        if let Ok((task, swarm, connections)) = result {
+            drop(connections);
+            let _ = swarm.destroy().await;
+            let _ = task.await;
+        }
+        let dht_retained = dht.local_port().await.is_ok();
+        let unused_runtime_packets = other_observer.stats().packets_transmitted;
+        let cleanup = dht.destroy().await;
+        let joined = dht_task.await;
+        assert!(cleanup.is_ok(), "owned DHT cleanup: {cleanup:?}");
+        assert!(matches!(joined, Ok(Ok(()))), "owned DHT join: {joined:?}");
+        assert!(
+            mismatch,
+            "explicit foreign runtime must not be silently ignored"
+        );
+        assert!(
+            dht_retained,
+            "rejected spawn must preserve the supplied live DHT"
+        );
+        assert_eq!(unused_runtime_packets, 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_runtime_accepts_exact_shared_dht_context() {
+        let runtime = UdxRuntime::new().unwrap();
+        let supplied = UdxRuntime::shared(runtime.handle());
+        let mut dht_config = HyperDhtConfig::isolated();
+        dht_config.dht.host = "127.0.0.1".into();
+        dht_config.dht.ephemeral = Some(true);
+        dht_config.network_watch_interval = None;
+        let (dht_task, dht, _events) = hyperdht::spawn(&runtime, dht_config).await.unwrap();
+        let mut config = offline_swarm_config();
+        config.dht_instance = Some(dht.clone());
+        let result = spawn_with_runtime(config, supplied).await;
+        let mut matched = false;
+        if let Ok((task, swarm, connections)) = result {
+            matched = swarm.dht().is_same_instance(&dht)
+                && swarm.dht().shared_runtime().same_runtime(&runtime);
+            drop(connections);
+            swarm.destroy().await.unwrap();
+            task.await.unwrap();
+        } else {
+            dht.destroy().await.unwrap();
+        }
+        dht_task.await.unwrap().unwrap();
+        assert!(
+            matched,
+            "explicit runtime identity must survive swarm construction"
+        );
     }
 
     #[test]
@@ -4053,8 +5124,8 @@ mod tests {
         assert!(!should_replace_duplicate(&high, &low, true, false, false));
         // Replace a server-role existing connection with the expected client.
         assert!(should_replace_duplicate(&high, &low, false, false, true));
-        // Once the existing stream exchanged bytes both ways, the new server
-        // candidate wins even if the old role was the deterministic winner.
+        // A closed old transport permits reconnect even when its actor close
+        // event has not removed the mapping and the new role loses the tie-break.
         assert!(should_replace_duplicate(&high, &low, true, true, false));
 
         // Low local key expects the remote to initiate (server role locally).
@@ -4288,6 +5359,250 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_only_initial_no_peer_refresh_finds_later_publication() {
+        use std::future::{Future, poll_fn};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::task::Poll;
+
+        async fn join_owned<T>(mut task: JoinHandle<T>) -> Result<T, String> {
+            match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    Err("owned task did not close normally within 5 seconds".into())
+                }
+            }
+        }
+
+        let bootstrap_runtime = UdxRuntime::new().expect("owned bootstrap runtime");
+        let mut dht_owners = Vec::new();
+        let mut swarm_owners = Vec::new();
+        // Catch test-body panics as well as timeout/errors before joining the
+        // retained owners. No assertion may bypass the cleanup below.
+        let scenario_started = std::time::Instant::now();
+        let result = {
+            let scenario = async {
+                let mut bootstrap_config = HyperDhtConfig::isolated();
+                bootstrap_config.dht.host = "127.0.0.1".into();
+                bootstrap_config.dht.firewalled = false;
+                bootstrap_config.dht.ephemeral = Some(false);
+                bootstrap_config.network_watch_interval = None;
+                dht_owners.push(hyperdht::spawn(&bootstrap_runtime, bootstrap_config).await?);
+                let bootstrap = &dht_owners[0].1;
+                bootstrap.bootstrapped().await?;
+                let bootstrap_addr = format!("127.0.0.1:{}", bootstrap.local_port().await?);
+                for _ in 0..2 {
+                    let mut dht_config = HyperDhtConfig::isolated();
+                    dht_config.dht.host = "127.0.0.1".into();
+                    dht_config.dht.bootstrap = vec![bootstrap_addr.clone()];
+                    dht_config.dht.firewalled = false;
+                    dht_config.dht.ephemeral = Some(false);
+                    dht_config.network_watch_interval = None;
+                    dht_owners.push(hyperdht::spawn(&bootstrap_runtime, dht_config).await?);
+                    let dht = dht_owners.last().unwrap().1.clone();
+                    dht.bootstrapped().await?;
+                    // The fixture owns this DHT task separately, including if
+                    // swarm startup is cancelled before returning its task.
+                    let mut config = offline_swarm_config();
+                    config.dht_instance = Some(dht);
+                    swarm_owners.push(crate::spawn(config).await?);
+                }
+                let server = swarm_owners[0].1.clone();
+                let client = swarm_owners[1].1.clone();
+                let topic = [0xB7; 32];
+                if server.status(topic).await?.is_some() {
+                    return Err(std::io::Error::other(
+                        "server published before the no-peer refresh",
+                    )
+                    .into());
+                }
+                client
+                    .join(
+                        topic,
+                        JoinOpts {
+                            server: false,
+                            client: true,
+                            limit: None,
+                        },
+                    )
+                    .await?;
+                client.flush().await?;
+                let status = client.status(topic).await?.ok_or_else(|| {
+                    std::io::Error::other("client discovery disappeared before publication")
+                })?;
+                if !status.refreshed
+                    || status.server
+                    || !status.client
+                    || !client.peers().is_empty().await?
+                    || !client.connections().is_empty().await?
+                    || client.stats().await?.connects.client.attempted != 0
+                    || !matches!(
+                        swarm_owners[1].2.try_recv(),
+                        Err(mpsc::error::TryRecvError::Empty)
+                    )
+                {
+                    return Err(std::io::Error::other(
+                        "first client-only refresh did not complete with no peers",
+                    )
+                    .into());
+                }
+
+                // Publish only after a completed refresh has produced no peers.
+                // Nothing refreshes, rejoins, or manually dials from the client.
+                server
+                    .join(
+                        topic,
+                        JoinOpts {
+                            server: true,
+                            client: false,
+                            limit: None,
+                        },
+                    )
+                    .await?;
+                server.flush().await?;
+                let client_connection = swarm_owners[1]
+                    .2
+                    .recv()
+                    .await
+                    .ok_or_else(|| std::io::Error::other("client connection channel closed"))?;
+                let server_connection = swarm_owners[0]
+                    .2
+                    .recv()
+                    .await
+                    .ok_or_else(|| std::io::Error::other("server connection channel closed"))?;
+                let live = client
+                    .connections()
+                    .get(&server.key_pair().public_key)
+                    .await?
+                    .ok_or_else(|| std::io::Error::other("client has no retained connection"))?;
+                if client_connection.remote_public_key() != &server.key_pair().public_key
+                    || server_connection.remote_public_key() != &client.key_pair().public_key
+                    || !live.is_initiator
+                    || !live.connected()
+                {
+                    return Err(std::io::Error::other(
+                        "automatic discovery did not connect the owned peers",
+                    )
+                    .into());
+                }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            };
+            let mut scenario = std::pin::pin!(scenario);
+            let caught =
+                poll_fn(
+                    |cx| match catch_unwind(AssertUnwindSafe(|| scenario.as_mut().poll(cx))) {
+                        Ok(Poll::Pending) => Poll::Pending,
+                        Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
+                        Err(panic) => Poll::Ready(Err(panic)),
+                    },
+                );
+            // This is the existing startup oracle's bound, not a latency target.
+            tokio::time::timeout(Duration::from_secs(90), caught).await
+        };
+
+        let scenario_outcome = match &result {
+            Ok(Ok(Ok(()))) => "passed",
+            Ok(Ok(Err(_))) => "failed",
+            Ok(Err(_)) => "panicked",
+            Err(_) => "timed out",
+        };
+        eprintln!(
+            "late publication scenario {scenario_outcome}; elapsed={:?}",
+            scenario_started.elapsed()
+        );
+        let mut cleanup_errors = Vec::new();
+        // Retire the sole advertiser while every routing peer is still live.
+        // Its topic and listener unannounce before its DHT is destroyed.
+        for (index, (task, swarm, connections)) in swarm_owners.into_iter().enumerate() {
+            let role = if index == 0 { "server" } else { "client" };
+            drop(connections);
+            eprintln!(
+                "cleanup {role} swarm destroy begin; dht_destroyed={}",
+                swarm.dht().destroyed()
+            );
+            let started = std::time::Instant::now();
+            let destroyed = tokio::time::timeout(Duration::from_secs(5), swarm.destroy()).await;
+            eprintln!(
+                "cleanup {role} swarm destroy end; elapsed={:?}; result={destroyed:?}; dht_destroyed={}",
+                started.elapsed(),
+                swarm.dht().destroyed()
+            );
+            match destroyed {
+                Ok(Ok(())) => {}
+                other => cleanup_errors.push(format!("{role} swarm destroy: {other:?}")),
+            }
+            eprintln!(
+                "cleanup {role} swarm join begin; task_finished={}",
+                task.is_finished()
+            );
+            let started = std::time::Instant::now();
+            let joined = join_owned(task).await;
+            eprintln!(
+                "cleanup {role} swarm join end; elapsed={:?}; result={joined:?}",
+                started.elapsed()
+            );
+            if let Err(error) = joined {
+                cleanup_errors.push(format!("{role} swarm join: {error}"));
+            }
+        }
+        while let Some((task, dht, connections)) = dht_owners.pop() {
+            let role = match dht_owners.len() {
+                2 => "client",
+                1 => "server",
+                _ => "bootstrap",
+            };
+            drop(connections);
+            // Normal swarm destruction also destroys its injected DHT. If
+            // startup or cleanup failed earlier, the fixture still owns it.
+            eprintln!(
+                "cleanup {role} DHT destroy admission; already_destroyed={}",
+                dht.destroyed()
+            );
+            if !dht.destroyed() {
+                let started = std::time::Instant::now();
+                let destroyed = tokio::time::timeout(Duration::from_secs(5), dht.destroy()).await;
+                eprintln!(
+                    "cleanup {role} DHT destroy end; elapsed={:?}; result={destroyed:?}",
+                    started.elapsed()
+                );
+                match destroyed {
+                    Ok(Ok(())) => {}
+                    other => cleanup_errors.push(format!("{role} DHT destroy: {other:?}")),
+                }
+            }
+            eprintln!(
+                "cleanup {role} DHT join begin; task_finished={}",
+                task.is_finished()
+            );
+            let started = std::time::Instant::now();
+            let joined = join_owned(task).await;
+            eprintln!(
+                "cleanup {role} DHT join end; elapsed={:?}; result={joined:?}",
+                started.elapsed()
+            );
+            match joined {
+                Ok(Ok(())) => {}
+                other => cleanup_errors.push(format!("{role} DHT join: {other:?}")),
+            }
+        }
+        drop(bootstrap_runtime);
+        if !cleanup_errors.is_empty() {
+            eprintln!("owned fixture cleanup: {cleanup_errors:?}");
+        }
+        match result {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => panic!("late publication regression: {error}"),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(error) => panic!("late publication regression timed out: {error}"),
+        }
+        assert!(
+            cleanup_errors.is_empty(),
+            "owned fixture cleanup: {cleanup_errors:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn discovery_sessions_close_independently() {
         let (_task, handle, _conn_rx) = crate::spawn(offline_swarm_config()).await.unwrap();
         let topic = [0xAD; 32];
@@ -4465,6 +5780,155 @@ mod tests {
         observer.destroy().await.unwrap();
         swarm.destroy().await.unwrap();
         bootstrap.destroy().await.unwrap();
+    }
+
+    async fn backpressured_network_probe(shutdown_while_blocked: bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut actor, runtime, dht_join, dht_owner) = lifecycle_test_actor().await;
+            let remote_runtime = UdxRuntime::new().unwrap();
+            let remote_key = KeyPair::generate().public_key;
+            let (mut local, mut remote) = materialized_duplicate_test_pair(
+                &runtime,
+                &remote_runtime,
+                actor.key_pair.public_key,
+                remote_key,
+                610,
+                true,
+            )
+            .await;
+            admit_duplicate_test_endpoint(&mut actor, &mut local).unwrap();
+            let control = local.control.clone();
+            let initial_written = control.stats().raw_bytes_written;
+            let initial_read = remote.control.stats().raw_bytes_read;
+
+            // Exceed the actual 4 MiB receive window plus 8 MiB local send
+            // budget. Keep the framed write alive; cancelling it would close
+            // the transport and would hide the actor's backpressure defect.
+            let payload = vec![0x5a; 14 * 1024 * 1024];
+            let mut write = Box::pin(local.stream.write(&payload));
+            let mut last_written = 0;
+            let mut stable_samples = 0;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        result = &mut write => panic!("large write completed without a reader: {result:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                            let stats = control.stats();
+                            if stats.raw_bytes_written > initial_written + 8 * 1024 * 1024
+                                && stats.inflight == 0
+                                && stats.raw_bytes_written == last_written
+                            {
+                                stable_samples += 1;
+                            } else {
+                                stable_samples = 0;
+                            }
+                            last_written = stats.raw_bytes_written;
+                            if stable_samples == 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("real ordered stream must reach stable receive-window backpressure");
+            let received = remote.control.stats().raw_bytes_read;
+            assert!(received > initial_read, "receiver must have accepted real stream bytes");
+            assert!(received < initial_read + payload.len() as u64, "whole frame must remain blocked");
+            assert!(!control.is_closed());
+
+            // Run the actual actor/select loop, not a mock of its probe path.
+            let (cmd_tx, cmd_rx) = mpsc::channel(16);
+            let (discovery_tx, discovery_rx) = mpsc::channel(16);
+            actor.discovery_event_tx = discovery_tx;
+            let (_server_tx, server_rx) = mpsc::unbounded_channel();
+            let (connection_tx, connection_rx) = mpsc::channel(16);
+            actor.connection_event_tx = connection_tx;
+            let (passive_tx, passive_rx) = mpsc::unbounded_channel();
+            actor.passive_hp_event_tx = passive_tx;
+            let network_rx = actor.dht.subscribe_network_changes();
+            let handle = SwarmHandle {
+                #[cfg(windows)]
+                owned_dht: None,
+                cmd_tx,
+                dht: actor.dht.clone(),
+                key_pair: actor.key_pair.clone(),
+            };
+            let actor_task = tokio::spawn(actor.run(
+                cmd_rx,
+                discovery_rx,
+                server_rx,
+                connection_rx,
+                passive_rx,
+                network_rx,
+            ));
+            let actor_owner = AbortOwnedTaskOnDrop(Some(actor_task.abort_handle()));
+
+            for generation in 2..=4 {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                handle
+                    .cmd_tx
+                    .send(SwarmCommand::NetworkChanged { generation, reply_tx })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(1), reply_rx)
+                    .await
+                    .expect("network-change actor stalled behind a full ordered stream")
+                    .unwrap()
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), handle.stats())
+                .await
+                .expect("backpressured probe blocked unrelated actor commands")
+                .unwrap();
+            assert!(!control.is_closed(), "slow readers must not be disconnected");
+
+            if shutdown_while_blocked {
+                tokio::time::timeout(Duration::from_secs(2), handle.destroy_force(true))
+                    .await
+                    .expect("pending network probe blocked actor shutdown")
+                    .unwrap();
+                assert!(write.await.is_err());
+                assert!(control.is_closed());
+            } else {
+                let (written, received) = tokio::join!(&mut write, remote.stream.read());
+                written.unwrap();
+                assert_eq!(received.unwrap().unwrap(), payload);
+                drop(write);
+                // One completed application frame plus one coalesced empty
+                // encrypted probe (17-byte tag + 3-byte length for each).
+                let expected = initial_written + payload.len() as u64 + 40;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while control.stats().raw_bytes_written < expected {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("retained probe did not finish after receive capacity returned");
+                assert_eq!(control.stats().raw_bytes_written, expected);
+                // Reading through the queued keepalive must preserve framing
+                // and cipher order; subsequent data still decrypts both ways.
+                assert_duplicate_winner_exchanges_frames(&mut local, &mut remote).await;
+                handle.destroy_force(true).await.unwrap();
+            }
+            actor_task.await.unwrap();
+            drop(actor_owner);
+            dht_join.await.unwrap().unwrap();
+            drop(dht_owner);
+            drop((local, remote, runtime, remote_runtime));
+        })
+        .await
+        .expect("isolated backpressured network-change lifecycle must complete");
+    }
+
+    #[tokio::test]
+    async fn network_change_progresses_and_delivers_after_ordered_backpressure() {
+        backpressured_network_probe(false).await;
+    }
+
+    #[tokio::test]
+    async fn network_change_probe_does_not_block_owned_shutdown() {
+        backpressured_network_probe(true).await;
     }
 
     #[tokio::test]

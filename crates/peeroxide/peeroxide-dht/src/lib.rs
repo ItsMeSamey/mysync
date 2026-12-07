@@ -69,6 +69,8 @@ pub mod hyperdht;
 /// Wire-format message types for HyperDHT peer handshake, holepunch, and relay
 /// operations.
 pub mod hyperdht_messages;
+mod lan_candidates;
+mod lan_preference;
 /// DHT RPC request/response message encoding and decoding.
 pub mod messages;
 /// Noise IK handshake for establishing shared secrets between peers.
@@ -81,6 +83,7 @@ pub mod protomux;
 /// matched pairings over raw UDX streams (see [`blind_relay`] for the
 /// protocol-only engine this wires up to real transport).
 pub mod relay_service;
+mod route_observation;
 /// DHT RPC transport layer: request dispatch, reply handling, and node communication.
 pub mod rpc;
 /// Noise-encrypted bidirectional byte stream over any `AsyncRead + AsyncWrite` transport.

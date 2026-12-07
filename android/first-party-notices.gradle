@@ -1,0 +1,49 @@
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
+
+@DisableCachingByDefault(because = "Copies the two project license notices")
+abstract class StageCenteralNotices extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getNoticeFiles()
+
+    @OutputDirectory
+    abstract DirectoryProperty getAssetsDirectory()
+
+    @Inject
+    abstract FileSystemOperations getFileOperations()
+
+    @TaskAction
+    void stage() {
+        fileOperations.sync {
+            into(assetsDirectory)
+            from(noticeFiles) { into("notices/centeral") }
+        }
+    }
+}
+
+def projectRoot = layout.projectDirectory.dir("../..")
+def notices = providers.provider {
+    def files = ["LICENSE", "NOTICE"].collect { projectRoot.file(it).asFile }
+    if (files.any { !it.isFile() || java.nio.file.Files.isSymbolicLink(it.toPath()) || it.length() == 0 }) {
+        throw new GradleException("Provide the project-root LICENSE and NOTICE files")
+    }
+    files
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def stageNotices = tasks.register("stage${variant.name.capitalize()}CenteralNotices", StageCenteralNotices) {
+        noticeFiles.from(notices)
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(stageNotices) { it.assetsDirectory }
+}

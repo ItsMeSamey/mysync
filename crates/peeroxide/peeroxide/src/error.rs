@@ -16,6 +16,10 @@ pub enum SwarmError {
     #[error("UDX error: {0}")]
     Udx(#[from] libudx::UdxError),
 
+    /// An explicitly supplied runtime differs from the supplied live DHT runtime.
+    #[error("supplied DHT does not share the explicitly selected runtime")]
+    RuntimeMismatch,
+
     /// The swarm has been destroyed and can no longer process commands.
     #[error("swarm destroyed")]
     Destroyed,

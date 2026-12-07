@@ -816,81 +816,93 @@ pub(crate) fn parse_bootstrap_str(s: &str) -> Option<(String, u16)> {
 /// `suggestedIP@hostname:port` form. The suggested address remains the first
 /// address queried; callers can activate the fallback if that request times
 /// out, matching dht-rpc's stale-suggested-IP recovery behavior.
+#[cfg(test)]
 pub(crate) async fn resolve_bootstrap_nodes_with_fallbacks(
     raw: &[String],
 ) -> (Vec<String>, HashMap<(String, u16), (String, u16)>) {
+    let runtime = libudx::UdxRuntime::new().expect("default resolver runtime");
+    resolve_bootstrap_nodes_with_fallbacks_on_runtime(raw, &runtime)
+        .await
+        .expect("default resolver retains optional DNS failures")
+}
+
+/// Bootstrap DNS is admitted by the same runtime as the DHT sockets. Protected
+/// resolver failures propagate; the default runtime keeps optional-name behavior.
+pub(crate) async fn resolve_bootstrap_nodes_with_fallbacks_on_runtime(
+    raw: &[String],
+    runtime: &libudx::UdxRuntime,
+) -> Result<(Vec<String>, HashMap<(String, u16), (String, u16)>), libudx::UdxError> {
     let mut resolved = Vec::with_capacity(raw.len());
     let mut fallbacks = HashMap::new();
-
-    for s in raw {
-        let Some(last_colon) = s.rfind(':') else {
+    for entry in raw {
+        let Some(last_colon) = entry.rfind(':') else {
             continue;
         };
-        let host_part = &s[..last_colon];
-        let Ok(port) = s[last_colon + 1..].parse::<u16>() else {
+        let host_part = &entry[..last_colon];
+        let Ok(port) = entry[last_colon + 1..].parse::<u16>() else {
             continue;
         };
-
         let Some(at_pos) = host_part.find('@') else {
-            if let Some((host, port)) = resolve_one_bootstrap(s).await {
+            let address = if host_part.parse::<std::net::IpAddr>().is_ok() {
+                Some((host_part.to_string(), port))
+            } else {
+                dns_resolve_on_runtime(runtime, host_part, port).await?
+            };
+            if let Some((host, port)) = address {
                 resolved.push(format!("{host}:{port}"));
             }
             continue;
         };
-
         let suggested = &host_part[..at_pos];
         let fallback_host = &host_part[at_pos + 1..];
         if suggested.parse::<std::net::IpAddr>().is_err() {
-            if let Some((host, port)) = dns_resolve(fallback_host, port).await {
+            if let Some((host, port)) = dns_resolve_on_runtime(runtime, fallback_host, port).await?
+            {
                 resolved.push(format!("{host}:{port}"));
             }
             continue;
         }
-
         resolved.push(format!("{suggested}:{port}"));
-        if let Some((fallback, fallback_port)) = dns_resolve(fallback_host, port).await
-            && fallback != suggested
+        if let Some((fallback, fallback_port)) =
+            dns_resolve_on_runtime(runtime, fallback_host, port)
+                .await?
+                .filter(|(fallback, _)| fallback != suggested)
         {
             fallbacks.insert((suggested.to_string(), port), (fallback, fallback_port));
         }
     }
-
-    (resolved, fallbacks)
+    Ok((resolved, fallbacks))
 }
 
-async fn resolve_one_bootstrap(s: &str) -> Option<(String, u16)> {
-    let last_colon = s.rfind(':')?;
-    let host_part = &s[..last_colon];
-    let port: u16 = s[last_colon + 1..].parse().ok()?;
-
-    if let Some(at_pos) = host_part.find('@') {
-        let ip = &host_part[..at_pos];
-        let hostname = &host_part[at_pos + 1..];
-
-        if ip.parse::<std::net::IpAddr>().is_ok() {
-            return Some((ip.to_string(), port));
+async fn dns_resolve_on_runtime(
+    runtime: &libudx::UdxRuntime,
+    hostname: &str,
+    port: u16,
+) -> Result<Option<(String, u16)>, libudx::UdxError> {
+    match runtime.resolve_underlay(hostname, port).await {
+        Ok(addrs) => {
+            // HyperDHT's RPC routing table accepts IPv4 bootstrap addresses.
+            Ok(addrs
+                .into_iter()
+                .find(|address| address.is_ipv4())
+                .map(|address| (address.ip().to_string(), address.port())))
         }
-
-        dns_resolve(hostname, port).await
-    } else if host_part.parse::<std::net::IpAddr>().is_ok() {
-        Some((host_part.to_string(), port))
-    } else {
-        dns_resolve(host_part, port).await
+        Err(error) if bootstrap_dns_must_fail(&error, runtime.underlay_requires_protection()) => {
+            Err(error)
+        }
+        Err(error) => {
+            tracing::warn!(%hostname, %error, "DNS resolution failed for bootstrap node");
+            Ok(None)
+        }
     }
 }
 
-async fn dns_resolve(hostname: &str, port: u16) -> Option<(String, u16)> {
-    match tokio::net::lookup_host(format!("{hostname}:{port}")).await {
-        Ok(mut addrs) => {
-            let addr = addrs.find(|a| a.is_ipv4()).or_else(|| addrs.next())?;
-            tracing::debug!(%hostname, %addr, "resolved bootstrap node via DNS");
-            Some((addr.ip().to_string(), addr.port()))
-        }
-        Err(e) => {
-            tracing::warn!(%hostname, err = %e, "DNS resolution failed for bootstrap node");
-            None
-        }
-    }
+// Windows carries the original admission decision in the error. A newer
+// operation must not retroactively change an ordinary optional DNS failure.
+// Unix still reports its protected resolver failures as I/O errors.
+fn bootstrap_dns_must_fail(error: &libudx::UdxError, protection_required: bool) -> bool {
+    matches!(error, libudx::UdxError::ProtectedDnsUnavailable)
+        || (cfg!(unix) && protection_required)
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -899,6 +911,17 @@ async fn dns_resolve(hostname: &str, port: u16) -> Option<(String, u16)> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bootstrap_dns_error_uses_original_admission() {
+        let ordinary = std::io::Error::new(std::io::ErrorKind::NotFound, "no address").into();
+        assert!(!bootstrap_dns_must_fail(&ordinary, true));
+        assert!(bootstrap_dns_must_fail(
+            &libudx::UdxError::ProtectedDnsUnavailable,
+            false
+        ));
+    }
 
     fn make_table() -> Arc<Mutex<RoutingTable>> {
         Arc::new(Mutex::new(RoutingTable::new([0u8; 32])))
@@ -1396,5 +1419,84 @@ mod tests {
             fallbacks.get(&("192.0.2.10".to_string(), 9999)),
             Some(&("127.0.0.1".to_string(), 9999))
         );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_missing_dns_fails_before_dht_socket_admission() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct NoSocketExpected(Arc<AtomicUsize>);
+        impl libudx::UnderlayProtector for NoSocketExpected {
+            fn protect(
+                &self,
+                socket: std::os::fd::OwnedFd,
+                _epoch: u64,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = libudx::UnderlayProtectionResult>
+                        + Send
+                        + 'static,
+                >,
+            > {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    drop(socket);
+                    libudx::UnderlayProtectionResult::Failed {
+                        error: std::io::Error::other("unexpected bootstrap socket admission"),
+                        pending: None,
+                    }
+                })
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let runtime = libudx::UdxRuntime::new().unwrap();
+            let socket_calls = Arc::new(AtomicUsize::new(0));
+            let policy = Arc::new(libudx::UnderlayPolicy::new(
+                71,
+                Arc::new(NoSocketExpected(socket_calls.clone())),
+                None,
+            ));
+            let (mut lease, incomplete) = match runtime.prepare_underlay(policy).await.unwrap() {
+                libudx::UnderlayCoverageAttempt::Incomplete { lease, .. } => (lease, true),
+                libudx::UnderlayCoverageAttempt::Ready(lease) => (lease, false),
+                _ => panic!("unrecognized coverage outcome"),
+            };
+            // localhost would resolve through the ordinary OS. A failed policy
+            // must not use that path, even with a usable suggested IP present.
+            let names = vec!["127.0.0.1@localhost:9999".to_string()];
+            assert!(runtime.lookup_any("fe80::1%1").await.is_err());
+            let resolution =
+                resolve_bootstrap_nodes_with_fallbacks_on_runtime(&names, &runtime).await;
+            let mut config = crate::rpc::DhtConfig::default();
+            config.bootstrap = names;
+            config.host = "127.0.0.1".into();
+            config.port = 0;
+            config.ephemeral = Some(false);
+            let started = crate::rpc::spawn(&runtime, config).await;
+            let rejected_before_bind = started.is_err();
+            if let Ok((task, handle)) = started {
+                let _ = handle.destroy().await;
+                let _ = task.await;
+            }
+            let protection_required = runtime.underlay_requires_protection();
+            let incorrectly_ready = lease.is_ready();
+            let admitted_sockets = socket_calls.load(Ordering::SeqCst);
+            let transmitted = runtime.stats().packets_transmitted;
+            // This fixture never installs VPN routes; release only its own
+            // incomplete policy, preserving normal resolver/socket defaults.
+            let released = lease.release().await.unwrap();
+            assert!(released);
+            assert!(incomplete && protection_required && !incorrectly_ready);
+            assert!(
+                resolution.is_err(),
+                "protected DNS must not use OS fallback"
+            );
+            assert!(rejected_before_bind);
+            assert_eq!(admitted_sockets, 0, "DNS must fail before Io::bind");
+            assert_eq!(transmitted, 0);
+            assert!(!runtime.underlay_requires_protection());
+        })
+        .await
+        .expect("owned missing-DNS fixture timed out");
     }
 }

@@ -35,12 +35,13 @@ class SyncSharingProjectionTest {
                 else folderSharingSummary(folder, listOf(parsed), true), folderSharingOverview(folder, listOf(parsed), true))
             if (count in 1..2) assertEquals("Sharing needs attention", folderGroupAccessLabel(folder, parsed))
             val available = AvailableSet(folder.id, folder.name, account, canWrite = false)
+            val display = availableFolderSharing(available, listOf(parsed), account, true, expanded = true)
             assertEquals(folderSharingOverview(folder, listOf(parsed), true),
-                availableFolderSharingOverview(available, listOf(parsed), account, true))
+                display.overview)
             assertEquals(folderSharingSummary(folder, listOf(parsed), true),
-                availableFolderSharingSummary(available, listOf(parsed), account, true))
+                display.summary)
             assertEquals(if (count == 0) emptyList() else listOf(parsed to if (count == 3) "Shared" else "Sharing needs attention"),
-                availableFolderSharingGroups(available, listOf(parsed), account, true))
+                display.details)
             // Group administration is not proof that every folder resource is writable.
             assertEquals("Folder access: Read only", availableFolderAccessLabel(available, account, true))
         }
@@ -59,8 +60,9 @@ class SyncSharingProjectionTest {
         val bounded = folderSharingOverview(folder, many.reversed(), true)
         assertEquals("Shared with 32 groups\nGroups: Shared documents Shared …, Shared documents Shared … · +30 more", bounded)
         assertEquals(bounded, folderSharingOverview(folder, many, true))
-        assertEquals(bounded, availableFolderSharingOverview(AvailableSet(folder.id, folder.name, account, true), many, account, true))
-        assertEquals(32, availableFolderSharingGroups(AvailableSet(folder.id, folder.name, account, true), many, account, true).size)
+        val display = availableFolderSharing(AvailableSet(folder.id, folder.name, account, true), many, account, true, expanded = true)
+        assertEquals(bounded, display.overview)
+        assertEquals(32, display.details.size)
         assertEquals("Shared with 1 group\nGroup: Unnamed group",
             folderSharingOverview(folder, listOf(complete.copy(name = " \n\t ")), true))
         assertEquals("Shared with 1 group\nGroup: Family research",
@@ -87,10 +89,90 @@ class SyncSharingProjectionTest {
         assertEquals("Folder access not confirmed", availableFolderAccessLabel(available.copy(canWrite = null), account, true))
         for ((currentAccount, known) in listOf(account to false, "c".repeat(64) to true, null to true)) {
             assertEquals("Folder access not confirmed", availableFolderAccessLabel(available, currentAccount, known))
-            assertEquals("Group sharing status unavailable", availableFolderSharingOverview(available, listOf(complete), currentAccount, known))
-            assertTrue(availableFolderSharingGroups(available, listOf(complete), currentAccount, known).isEmpty())
+            val display = availableFolderSharing(available, listOf(complete), currentAccount, known, expanded = true)
+            assertEquals("Group sharing status unavailable", display.overview)
+            assertTrue(display.details.isEmpty())
         }
-        assertTrue(availableFolderSharingGroups(available, listOf(foreign, missing), account, true).isEmpty())
+        assertTrue(availableFolderSharing(available, listOf(foreign, missing), account, true, expanded = true).details.isEmpty())
+    }
+
+    @Test fun offerReadsEachScopeOnceAndKeepsStableExpandedOrder() {
+        val offer = AvailableSet(folder.id, folder.name, account, canWrite = false)
+        val keys = syncResourceKinds(folder.id).keys.toList()
+        val probes = mutableListOf<String>()
+        fun observed(values: Set<String>) = object : Set<String> by values {
+            override fun contains(element: String): Boolean {
+                probes.add(element)
+                return element in values
+            }
+        }
+        val full = observed(keys.toSet())
+        val spaced = Group("z", " Zulu", grantedResourceIds = full) // raw name sorts before Alpha
+        val partial = Group("b", "Alpha", grantedResourceIds = observed(setOf(keys[2])))
+        val middle = partial.copy(grantedResourceIds = full)
+        val equal = middle.copy()
+        val early = middle.copy(id = "a")
+        val absent = Group("x", "Absent", grantedResourceIds = observed(emptySet()))
+        val missing = Group("y", "Unconfirmed", grantedResourceIds = null)
+        val source = listOf(partial, middle, equal, absent, missing, early, spaced)
+        var visits = 0
+        val input = object : AbstractList<Group>() {
+            override val size: Int get() = source.size
+            override fun get(index: Int): Group {
+                visits++
+                return source[index]
+            }
+        }
+        val summary = "Shared with 4 groups; sharing needs attention; other access unavailable"
+        for (expanded in listOf(false, true)) {
+            probes.clear()
+            visits = 0
+            val result = availableFolderSharing(offer, input, account, true, expanded)
+            assertEquals(summary, result.summary)
+            assertEquals("$summary\nGroups: Zulu, Alpha · +2 more", result.overview)
+            if (expanded) {
+                val expected = listOf(spaced, early, partial, middle, equal)
+                assertEquals(expected.size, result.details.size)
+                expected.forEachIndexed { i, group ->
+                    assertSame(group, result.details[i].first) // stable (name,id) ties, including equal data
+                    assertEquals(if (group === partial) "Sharing needs attention" else "Shared", result.details[i].second)
+                }
+            } else assertTrue(result.details.isEmpty())
+            // Exactly the same three derived key objects, once per reported (non-null) scope.
+            assertEquals(source.size, visits)
+            assertEquals(6 * keys.size, probes.size)
+            for (i in probes.indices) {
+                assertEquals(keys[i % keys.size], probes[i])
+                assertSame(probes[i % keys.size], probes[i])
+            }
+        }
+    }
+
+    @Test fun unknownOfferDoesNotReadGroupsAndKnownOffersDoNotShareVerdicts() {
+        val offer = AvailableSet(folder.id, folder.name, account, canWrite = null)
+        val unreadable = object : AbstractList<Group>() {
+            override val size: Int get() = error("Unknown context read groups")
+            override fun get(index: Int): Group = error("Unknown context read a group")
+        }
+        for ((owner, known) in listOf(account to false, "other" to true, null to true, " " to true)) {
+            for (expanded in listOf(false, true)) {
+                val display = availableFolderSharing(offer, unreadable, owner, known, expanded)
+                assertEquals("Group sharing status unavailable", display.summary)
+                assertEquals(display.summary, display.overview)
+                assertTrue(display.details.isEmpty())
+            }
+        }
+        val observed = syncResourceKinds(offer.id).keys.toMutableSet()
+        val groups = listOf(Group("g", "First", grantedResourceIds = observed))
+        fun display(item: AvailableSet) = availableFolderSharing(item, groups, account, true, expanded = true)
+        val first = display(offer)
+        assertEquals("Shared with 1 group\nGroup: First", first.overview)
+        assertEquals("Not shared with a group", display(offer.copy(id = "c".repeat(32))).overview)
+        observed.clear() // same offer and list objects on a new render; verdict must not be cached
+        val later = display(offer)
+        assertEquals("Not shared with a group", later.summary)
+        assertTrue(later.details.isEmpty())
+        assertEquals("Shared with 1 group", first.summary)
     }
 
     @Test fun compactConfiguredSummaryRequiresCompleteKnownSharing() {

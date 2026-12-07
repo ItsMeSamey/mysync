@@ -98,8 +98,10 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     }
 
     private lateinit var backend: Backend
-    private lateinit var screen: NativeSyncScreen
-    private lateinit var host: ActivityController<ComponentActivity>
+    private var ownedScreen: NativeSyncScreen? = null
+    private var ownedHost: ActivityController<ComponentActivity>? = null
+    private val screen get() = checkNotNull(ownedScreen)
+    private val host get() = checkNotNull(ownedHost)
     private val root get() = screen.view
     private val set = SyncSet("1".repeat(32), "Shared research and reference archive",
         "content://test.documents/tree/root", emptySet(), lastSyncMs = 123456789L, accountId = TEST_SYNC_ACCOUNT,
@@ -115,14 +117,16 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         val app = RuntimeEnvironment.getApplication()
         AppInitializer.getInstance(app).initializeComponent(WorkManagerInitializer::class.java)
         backend = Backend(snapshot)
-        host = Robolectric.buildActivity(ComponentActivity::class.java).create()
+        check(ownedHost == null && ownedScreen == null)
+        ownedHost = Robolectric.buildActivity(ComponentActivity::class.java)
+        host.create()
         val activity = host.get()
         val owner = ViewModelProvider(activity, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T = SyncForegroundOwner(backend) as T
         })[SyncForegroundOwner::class.java]
         owner.embeddedPresentationAttached()
-        screen = NativeSyncScreen(activity, owner, saved, embedded = true)
+        ownedScreen = NativeSyncScreen(activity, owner, saved, embedded = true)
         if (externalToolbar) activity.setContentView(LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(screen.takeToolbarActions())
@@ -138,15 +142,29 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     }
 
     @After fun close() {
-        if (::screen.isInitialized) {
-            screen.onPause()
-            screen.close()
+        val s = ownedScreen
+        val h = ownedHost
+        ownedScreen = null
+        ownedHost = null
+        var first: Throwable? = null
+        fun release(step: () -> Unit) {
+            try { step() } catch (error: Throwable) {
+                val primary = first
+                if (primary == null) first = error else if (primary !== error) primary.addSuppressed(error)
+            }
         }
-        if (::host.isInitialized) {
-            host.pause().stop().destroy()
-            WorkManager.getInstance(RuntimeEnvironment.getApplication()).cancelUniqueWork("centeralsync")
-                .result.get(5, TimeUnit.SECONDS)
+        if (s != null) {
+            release { s.onPause() }
+            release { s.close() }
         }
+        if (h != null) {
+            release { h.pause() }
+            release { h.stop() }
+            release { h.destroy() }
+            release { WorkManager.getInstance(RuntimeEnvironment.getApplication()).cancelUniqueWork("centeralsync")
+                .result.get(5, TimeUnit.SECONDS) }
+        }
+        first?.let { throw it }
     }
 
     private fun show(view: View) {
@@ -185,6 +203,197 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
     private fun enter() {
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
             assertTrue(host.get().dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+    }
+
+    @Test @Config(sdk = [35], qualifiers = "w360dp-h640dp-port-notnight-mdpi")
+    fun manageSharingSectionsRetainGroupIdentityAndRetireDemotedAction() {
+        val original = RuntimeEnvironment.getQualifiers()
+        val scale = RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        java.io.Closeable { RuntimeEnvironment.setFontScale(scale) }.use {
+            java.io.Closeable { RuntimeEnvironment.setQualifiers(original) }.use {
+                for ((width, font) in listOf(360 to 1.5f, 320 to 1f, 320 to 2f, 520 to 1f, 520 to 2f)) {
+                    RuntimeEnvironment.setQualifiers("en-rUS-ldltr-w${width}dp-h640dp-port-notnight-mdpi")
+                    java.io.Closeable { close() }.use { verifySharingCell(width, font) }
+                }
+            }
+        }
+    }
+
+    private fun verifySharingCell(width: Int, font: Float) {
+        val a = Group("0123456789abcdef".repeat(4), "Alpha", true, emptySet())
+        // Keep the original 360dp/1.5x no-grant case; also exercise Revoke in the four added cells.
+        val betaGrants = if (width == 360) emptySet() else setOf("sync/${set.id}/files")
+        val b = Group("fedcba9876543210".repeat(4), "Beta", true, betaGrants)
+        val missing = "9".repeat(64)
+        val folder = set.copy(mode = SyncMode.SendOnly, groupIds = setOf(missing))
+        val first = initial.copy(sets = listOf(folder), groups = listOf(b, a))
+        open(first, font)
+        val activityDecor = host.get().window.decorView
+        await("Real Activity dimensions for $width/$font") { activityDecor.width == width && activityDecor.height == 640 }
+        assertEquals(width, root.resources.configuration.screenWidthDp)
+        assertEquals(font, root.resources.configuration.fontScale, 0f)
+        fun openAction(description: String) {
+            await("Missing configured-folder action: $description") { button(root, description) != null }
+            val action = requireNotNull(button(root, description))
+            show(action)
+            assertTrue(action.performClick())
+        }
+        openAction("Details & sharing")
+        openAction("Manage sharing")
+        await("Manage sharing chooser did not mount") {
+            ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let {
+                it.isAttachedToWindow && text(it, "Sharing · ${folder.name}") != null
+            } == true
+        }
+        val panel = requireNotNull(ShadowDialog.getLatestDialog())
+        val decor = requireNotNull(panel.window).decorView
+        // Same initial dialog-focus admission as the other native-window cases.
+        host.windowFocusChanged(false)
+        val windowRoot = requireNotNull(ReflectionHelpers.callInstanceMethod<Any?>(decor, "getViewRootImpl"))
+        Shadow.extract<ShadowViewRootImpl>(windowRoot).callWindowFocusChanged(true)
+        val surface = decor.descendants().filterIsInstance<smallthingz.ui.components.NativeFloatingPanelSurface>().single()
+        await("Original sharing panel did not settle") {
+            panel.isShowing && decor.hasWindowFocus() && surface.isLaidOut && !surface.isLayoutRequested &&
+                surface.alpha == 1f && surface.translationX == 0f && surface.translationY == 0f && !screen.refreshing
+        }
+
+        fun section(key: String): SyncRows {
+            val matches = decor.descendants().filter { it.tag == "card:$key" }.toList()
+            assertEquals("Exactly one section for $key", 1, matches.size)
+            assertTrue("Must be a retained row scope, not the old inset card", matches.single() is SyncRows)
+            return matches.single() as SyncRows
+        }
+        assertEquals(width, decor.width)
+        assertEquals(width, decor.resources.configuration.screenWidthDp)
+        assertEquals(font, decor.resources.configuration.fontScale, 0f)
+        val alpha = section(a.id)
+        val beta = section(b.id)
+        val absent = section("missing:$missing")
+        assertTrue("Section must be directly in the dialog body", alpha.parent is SyncRows)
+        val body = alpha.parent as SyncRows
+        val bodyViewport = body.parent as ScrollView
+        val bounded = surface.descendants().filterIsInstance<smallthingz.ui.components.NativeBoundedDialogContentLayout>().single()
+        assertSame(bounded, bodyViewport.parent)
+        val footerViewport = (0 until bounded.childCount).map(bounded::getChildAt)
+            .filterIsInstance<ScrollView>().single { it !== bodyViewport }
+        assertEquals(1, footerViewport.childCount)
+        val footer = footerViewport.getChildAt(0) as SyncRows
+        assertNotSame(body, footer)
+        fun sections() = (0 until body.childCount).map(body::getChildAt).filterIsInstance<SyncRows>()
+        assertEquals(listOf(alpha, beta, absent), sections())
+        fun gaps(rows: SyncRows) {
+            await("Sharing list geometry did not settle") { rows.isLaidOut && !rows.isLayoutRequested }
+            var bottom = rows.paddingTop
+            for (index in 0 until rows.childCount) {
+                val row = rows.getChildAt(index)
+                assertEquals("flat gap at $index", bottom + if (index == 0) 0 else rows.context.dp(8), row.top)
+                bottom = row.bottom
+            }
+            assertEquals("no trailing list gap", bottom + rows.paddingBottom, rows.height)
+        }
+        fun placement(rows: SyncRows, action: NativeMaterialButtonView, end: Boolean = false, shortAction: Boolean = false) {
+            val wrapper = action.parent as NativeButtonTouchTarget
+            assertSame(rows, wrapper.parent)
+            show(wrapper)
+            val lo = rows.paddingLeft
+            val hi = rows.width - rows.paddingRight
+            val minimum = action.context.dp(action.minimumTouchTargetDp)
+            assertTrue(action.width > 0 && action.width <= hi - lo)
+            assertEquals(minOf(hi - lo, maxOf(minimum, action.width)), wrapper.width)
+            assertTrue(wrapper.height >= minimum && action.left >= 0 && action.right <= wrapper.width)
+            if (width == 520 && shortAction) assertTrue("Expected spare width outside the short action target",
+                hi - lo > wrapper.width)
+            val lp = wrapper.layoutParams as LinearLayout.LayoutParams
+            assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, lp.width)
+            assertEquals(if (end) android.view.Gravity.END else android.view.Gravity.START, lp.gravity)
+            if (end != (rows.layoutDirection == View.LAYOUT_DIRECTION_RTL)) assertEquals(hi, wrapper.right)
+            else assertEquals(lo, wrapper.left)
+        }
+        fun verifySection(s: SyncRows, id: String): TextView {
+            assertSame(body, s.parent)
+            assertNull("No nested settings-card background", s.background)
+            val dividers = s.descendants().filterIsInstance<smallthingz.ui.components.NativeHorizontalSeparator>().toList()
+            assertEquals("One real separator in group $id", 1, dividers.size)
+            val divider = dividers.single()
+            assertSame(divider, s.getChildAt(0))
+            show(divider)
+            assertTrue(divider.isShown && divider.width == s.width && divider.height == s.context.dp(1))
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, divider.importantForAccessibility)
+            assertFalse(divider.isClickable || divider.isFocusable)
+            val label = requireNotNull(text(s, "Group ID: $id"))
+            assertSame(s, label.parent)
+            show(label)
+            assertEquals(body.width - body.paddingLeft - body.paddingRight, s.width)
+            assertEquals(s.width - s.paddingLeft - s.paddingRight, label.width)
+            assertTrue(label.isTextSelectable)
+            fullyLaidOut(label)
+            val layout = requireNotNull(label.layout)
+            if (width <= 360 || font == 2f) assertTrue("Exercise a wrapped, not abbreviated, group ID", layout.lineCount > 1)
+            assertTrue("Last line must fit inside the revealed label",
+                layout.getLineBottom(layout.lineCount - 1) <= label.height - label.compoundPaddingTop - label.compoundPaddingBottom)
+            return label
+        }
+        val alphaId = verifySection(alpha, a.id)
+        val betaId = verifySection(beta, b.id)
+        verifySection(absent, missing)
+        assertNotNull(text(absent, "Required group unavailable"))
+        assertFalse(absent.descendants().any { it is NativeMaterialButtonView })
+        val share = "Share folder…"
+        val retired = requireNotNull(button(alpha, share))
+        val surviving = requireNotNull(button(beta, share))
+        assertNotSame(retired, surviving)
+        gaps(body)
+        for (s in sections()) gaps(s)
+        placement(body, requireNotNull(button(body, "Refresh sharing")), shortAction = true)
+        placement(alpha, retired)
+        placement(beta, surviving)
+        val stop = button(beta, "Stop sharing…")
+        if (betaGrants.isEmpty()) assertNull(stop) else placement(beta, requireNotNull(stop))
+        // Locate Done from the dialog's footer slot, never infer its expected container from Done.
+        val done = requireNotNull(button(footer, "Done"))
+        assertSame(done, button(decor, "Done"))
+        assertEquals(footerViewport.paddingLeft, footer.left)
+        assertEquals(footerViewport.width - footerViewport.paddingRight, footer.right)
+        placement(footer, done, end = true, shortAction = true)
+        val baseline = backend.actions.toList()
+        assertFalse(baseline.any { it is SyncForegroundAction.ReviewGroupSharing || it is SyncForegroundAction.ApplySharing })
+
+        // Change both the displayed folder value and the sort order; neither button is positional.
+        val revised = folder.copy(name = "Rebound archive")
+        val renamed = a.copy(name = "Zulu")
+        val next = first.copy(sets = listOf(revised), groups = listOf(renamed, b))
+        backend.publish(next)
+        await("Reordered sections did not bind to this same dialog") {
+            text(decor, "Sharing · ${revised.name}") != null && text(alpha, renamed.name) != null &&
+                sections() == listOf(beta, alpha, absent) && !screen.refreshing
+        }
+        assertSame(panel, ShadowDialog.getLatestDialog())
+        assertSame(alphaId, text(alpha, "Group ID: ${a.id}"))
+        assertSame(betaId, text(beta, "Group ID: ${b.id}"))
+        assertSame(retired, button(alpha, share))
+        assertSame(surviving, button(beta, share))
+        assertSame(stop, button(beta, "Stop sharing…"))
+        gaps(body)
+        gaps(beta)
+        if (stop != null) placement(beta, stop)
+
+        backend.publish(next.copy(groups = listOf(renamed.copy(canShareNewSpace = false), b)))
+        await("Demotion did not retire the original group action") {
+            text(alpha, "Only a current group administrator can change sharing.") != null &&
+                !retired.isAttachedToWindow && !screen.refreshing
+        }
+        assertFalse(alpha.descendants().any { it is NativeMaterialButtonView })
+        assertFalse("Old peer must refuse activation", retired.performClick())
+        assertTrue(panel.isShowing)
+        assertEquals(baseline, backend.actions)
+        assertSame(surviving, button(beta, share))
+        show(surviving)
+        assertTrue(surviving.hasWindowFocus() && surviving.performClick())
+        val expected = baseline + SyncForegroundAction.ReviewGroupSharing(revised, b.id, false)
+        await("Expected only the current group's review request, followed by chooser dismissal") {
+            backend.actions == expected && !screen.refreshing && !panel.isShowing
+        }
+        assertEquals(expected, backend.actions)
     }
 
     private fun openExpandedRemove(displayed: SyncSet): NativeMaterialButtonView {
@@ -1397,6 +1606,37 @@ class NativeSyncWorkspaceTest : NativeSyncFrameTest() {
         assertNull(button(root, "Sync now: ${set.name}"))
         assertNull(button(root, "Pause sync for ${set.name}"))
         assertNull(text(root, timestamp))
+    }
+
+    @Test fun externalToolbarStacksOnlyBelowTheExactBoundedPairWidth() {
+        open(initial, 1f, externalToolbar = true)
+        val pair = requireNotNull(screen.embeddedActions)
+        val row = pair.getChildAt(0) as LinearLayout
+        val first = row.getChildAt(0) as NativeButtonTouchTarget
+        val second = row.getChildAt(1) as NativeButtonTouchTarget
+        assertEquals("Refresh and sync", first.button.contentDescription.toString())
+        assertEquals("Add folder", second.button.contentDescription.toString())
+        val gap = row.context.dp(smallthingz.ui.components.NativeScreenSpacing.CONTROL_GAP_DP)
+        val minimum = row.context.dp(48)
+        val fit = maxOf(minimum, first.button.preferredWidth(false)) +
+            maxOf(minimum, second.button.preferredWidth(false)) + gap
+        fun measure(mode: Int, width: Int, stacked: Boolean) {
+            row.forceLayout()
+            row.measure(View.MeasureSpec.makeMeasureSpec(width, mode),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            assertEquals(if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL, row.orientation)
+            val margins = second.layoutParams as LinearLayout.LayoutParams
+            assertEquals(if (stacked) 0 else gap, margins.marginStart)
+            assertEquals(if (stacked) gap else 0, margins.topMargin)
+            assertTrue(row.measuredHeight > 0)
+            assertSame(first, row.getChildAt(0))
+            assertSame(second, row.getChildAt(1))
+        }
+        measure(View.MeasureSpec.AT_MOST, fit - 1, true)
+        measure(View.MeasureSpec.UNSPECIFIED, 0, false)
+        measure(View.MeasureSpec.AT_MOST, fit, false)
+        measure(View.MeasureSpec.EXACTLY, fit - 1, true)
+        measure(View.MeasureSpec.EXACTLY, fit, false)
     }
 
     @Test fun compactToolbarRetainsActionsAcrossAdmission() = toolbar(2f)

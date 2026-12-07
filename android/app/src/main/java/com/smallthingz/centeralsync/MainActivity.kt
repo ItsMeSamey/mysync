@@ -109,10 +109,18 @@ internal fun unavailableFolderGroupControls(
     canChooseNewFolder: Boolean,
     onRemove: (String) -> Unit,
 ): List<UnavailableFolderGroupControl> {
-    val availableIds = groups.mapTo(HashSet()) { it.id }
-    return selectedGroups.filterNot { it in availableIds }.sorted().map { id ->
-        UnavailableFolderGroupControl(id, { onRemove(id) }.takeIf { canChooseNewFolder })
+    val selectedCount = selectedGroups.size
+    if (selectedCount == 0) return emptyList()
+    val found = HashSet<String>()
+    for (group in groups) {
+        if (group.id in selectedGroups && found.add(group.id) && found.size == selectedCount) return emptyList()
     }
+    val missing = ArrayList<UnavailableFolderGroupControl>()
+    for (id in selectedGroups) {
+        if (id !in found) missing.add(UnavailableFolderGroupControl(id, if (canChooseNewFolder) ({ onRemove(id) }) else null))
+    }
+    missing.sortBy { it.id }
+    return missing
 }
 
 internal fun syncConflictHistory(set: SyncSet, locale: Locale): String? {

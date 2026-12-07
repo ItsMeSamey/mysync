@@ -494,6 +494,41 @@ class SyncForegroundOwnerTest {
         assertEquals(preparation.operation, checkNotNull(owner().state.value.pickerLaunchRequest).operation)
     }
 
+    @Test fun unavailableGroupProjectionSkipsEmptySelectionAndStopsAtLastSelectedMatch() {
+        val untouched = object : AbstractList<Group>() {
+            override val size: Int get() = error("Empty selection inspected the catalog")
+            override fun get(index: Int): Group = error("Empty selection read group $index")
+        }
+        assertTrue(unavailableFolderGroupControls(untouched, emptySet(), true) {
+            error("Projection removed $it")
+        }.isEmpty())
+
+        val ids = linkedSetOf("first", "last")
+        val selected = object : Set<String> by ids {
+            // Complete coverage needs exact membership probes, not a copy of the whole draft.
+            override fun iterator(): Iterator<String> = error("Complete coverage enumerated the draft")
+        }
+        var reads = 0
+        val catalog = object : AbstractList<Group>() {
+            override val size = 4096
+            override fun get(index: Int): Group {
+                check(index == reads++)
+                val id = when (index) {
+                    0 -> "last"
+                    in 1..63 -> "other-$index"
+                    64 -> "first"
+                    else -> error("Read beyond the last required group")
+                }
+                return Group(id, "Same display name")
+            }
+        }
+        assertTrue(unavailableFolderGroupControls(catalog, selected, false) {
+            error("Projection removed $it")
+        }.isEmpty())
+        assertEquals(65, reads)
+        assertEquals(setOf("first", "last"), ids)
+    }
+
     @Test fun unavailableGroupControlsRetainBlockedAndRediscoveredSelections() {
         val member = Group("member", "Existing member group", canShareNewSpace = false)
         val selected = setOf("member", "missing")

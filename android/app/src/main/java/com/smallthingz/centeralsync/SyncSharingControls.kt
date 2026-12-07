@@ -1,11 +1,53 @@
 package com.smallthingz.centeralsync
 
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.LinearLayout
+import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeHorizontalSeparator
+
+/** The chooser body is one vertical list even though each group owns a retained row scope. */
+internal enum class SharingChooserLayout {
+    CONTENT, FOOTER;
+
+    fun place(child: View, first: Boolean) {
+        val button = child is NativeButtonTouchTarget
+        val desiredWidth = if (button) WRAP_CONTENT else MATCH_PARENT
+        val desiredGravity = if (!button) -1 else if (this == FOOTER) Gravity.END else Gravity.START
+        val top = when {
+            this == FOOTER -> child.context.dp(4) // Keep the original footer clearance.
+            first -> 0 // No leading gap for the hint, or a second gap inside a group before its separator.
+            else -> child.context.dp(8)
+        }
+        val old = child.layoutParams as? LinearLayout.LayoutParams
+        if (old != null && old.width == desiredWidth && old.height == WRAP_CONTENT && old.gravity == desiredGravity &&
+            old.topMargin == top) return
+        child.layoutParams = (old ?: LinearLayout.LayoutParams(desiredWidth, WRAP_CONTENT)).apply {
+            width = desiredWidth
+            height = WRAP_CONTENT
+            gravity = desiredGravity
+            topMargin = top
+        }
+    }
+}
+
+// Keep the group's retained row scope, not a second card surface inside the dialog.
+private fun SyncRows.sharingSection(key: String, content: SyncRows.() -> Unit) {
+    retain("card:$key") { SyncRows(theme, sharingLayout = SharingChooserLayout.CONTENT) }.update {
+        retain("separator") { NativeHorizontalSeparator(context) }.setColor(theme.colors.outlineVariant)
+        content(this)
+    }
+}
+
 internal fun NativeSyncScreen.bindSharingOptions(set: SyncSet) {
     val screen = this
     val belongs = controlsReady && set.accountId != null && set.accountId == snapshot.accountId
     val allowed = belongs && !busy
     val known = belongs && snapshot.sharingProjectionAvailable
-    modal("sharing:${set.accountId}:${set.id}", "Sharing · ${set.name}", cancel = ::closeRoute, content = {
+    modal("sharing:${set.accountId}:${set.id}", "Sharing · ${set.name}", sharingEntry = draft.route as? SyncDialogRoute.Sharing,
+        cancel = ::closeRoute, content = {
         label("hint", "Choose a group to share this folder, or review current access. Changes require confirmation.")
         action("refresh", "Refresh sharing", allowed) { owner.submit(SyncForegroundAction.RefreshSharing) }
         if (!known) label("unknown", "Access could not be confirmed. Refresh sharing before reviewing a change.")
@@ -13,7 +55,7 @@ internal fun NativeSyncScreen.bindSharingOptions(set: SyncSet) {
             val groups = snapshot.groups
             if (groups.isEmpty()) label("empty", "No groups are available. Create or join a group in Centeral, then refresh sharing.")
             groups.sortedWith(compareBy<Group> { it.name }.thenBy { it.id }).forEach { group ->
-                card(group.id) {
+                sharingSection(group.id) {
                     label("name", group.name.ifBlank { "Unnamed group" }, title = true)
                     label("access", folderGroupAccessLabel(set, group))
                     label("id", "Group ID: ${group.id}", selectable = true)
@@ -32,7 +74,7 @@ internal fun NativeSyncScreen.bindSharingOptions(set: SyncSet) {
                 }
             }
             (set.groupIds - groups.map { it.id }.toSet()).sorted().forEach { id ->
-                card("missing:$id") {
+                sharingSection("missing:$id") {
                     label("unavailable", "Required group unavailable", title = true)
                     label("id", "Group ID: $id", selectable = true)
                     label("hint", "Current access is unknown. Refresh sharing or restore access to this group.")

@@ -1,6 +1,19 @@
 package com.smallthingz.centeralsync
 
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.LinearLayout
+import androidx.core.view.ViewCompat
+import com.smallthingz.centeralsync.ui.theme.SyncTheme
+import smallthingz.ui.components.NativeDecorativeIconView
+import smallthingz.ui.components.NativeText
+import smallthingz.ui.components.NativeTextRole
+import smallthingz.ui.components.NativeTextStyle
+import smallthingz.ui.icons.MaterialRoundedIcon
+import smallthingz.ui.icons.MaterialRoundedIconDrawable
 
 internal fun NativeSyncScreen.bindWorkspace(toolbar: SyncRows, feedback: SyncRows, list: SyncRows, bottom: SyncRows) {
     val screen = this
@@ -56,7 +69,7 @@ internal fun NativeSyncScreen.bindWorkspace(toolbar: SyncRows, feedback: SyncRow
     list.update {
         if (sets.isEmpty() && offers.isEmpty()) {
             card("empty") {
-                label("empty-title", "Choose what stays together", title = true)
+                retain("empty-heading") { EmptyFolderHeading(theme) }.bindPalette()
                 backup.bind(this)
                 if (!embedded) action("empty-refresh", "Refresh and sync", !busy, click = refresh)
                 action("new", "Add a folder", canChoose, theme.appearance.buttons.filled, click = add)
@@ -103,7 +116,9 @@ private fun NativeSyncScreen.bindOffer(rows: SyncRows, item: AvailableSet) {
         label("name", folderName, title = true)
         label("status", "Not set up here")
         label("access", availableFolderAccessLabel(item, account, accessKnown))
-        label("sharing", availableFolderSharingOverview(item, snapshot.groups, account, sharingKnown))
+        val open = key in expanded
+        val sharing = availableFolderSharing(item, snapshot.groups, account, sharingKnown, open)
+        label("sharing", sharing.overview)
         if (item.accountId != account) label("account-warning", "Switch to this folder's account and refresh before choosing a local folder.")
         else if (confirmed == null) label("access-warning", "Refresh and sync to confirm access before setting up this folder.")
         action("setup", "Set up folder", canChoose && confirmed != null, theme.appearance.buttons.filled,
@@ -116,7 +131,6 @@ private fun NativeSyncScreen.bindOffer(rows: SyncRows, item: AvailableSet) {
                 screen.invalidate()
             }
         }.tag = "setup:${item.accountId}:${item.id}"
-        val open = key in expanded
         action("details", if (open) "Hide folder details" else "Folder details",
             description = "Folder details for $folderName", expanded = open) {
             if (open) expanded.remove(key) else expanded.add(key)
@@ -125,11 +139,93 @@ private fun NativeSyncScreen.bindOffer(rows: SyncRows, item: AvailableSet) {
         if (open) {
             label("space", "Space ID: ${item.id}", selectable = true)
             item.accountId?.let { label("account", "Access account ID: $it", selectable = true) }
-            label("sharing-details", availableFolderSharingSummary(item, snapshot.groups, account, sharingKnown))
-            availableFolderSharingGroups(item, snapshot.groups, account, sharingKnown).forEach { (group, status) ->
+            label("sharing-details", sharing.summary)
+            sharing.details.forEach { (group, status) ->
                 label("group:${group.id}", "Group: ${group.name.ifBlank { "Unnamed group" }}\n$status\nGroup ID: ${group.id}", selectable = true)
             }
         }
+    }
+}
+
+/** The empty card still owns the backup notice and actions; center only its heading. */
+private class EmptyFolderHeading(private val theme: SyncTheme) : LinearLayout(theme.context) {
+    private var primary = theme.colors.primary
+    private val icon = NativeDecorativeIconView(context,
+        MaterialRoundedIconDrawable(MaterialRoundedIcon.Folder, theme.density.density, primary), primary)
+    private val title = NativeText(context, theme.colors.pageControls,
+        NativeTextStyle(20f, 26f, 600), NativeTextRole.CONTENT).apply {
+        tag = "text:empty-title"
+        setTextIsSelectable(false)
+        maxLines = Int.MAX_VALUE
+        ViewCompat.setAccessibilityHeading(this, true)
+        text = "Choose what stays together"
+    }
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        val size = context.dp(24)
+        addView(icon, LayoutParams(size, size))
+        addView(title, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
+    }
+
+    fun bindPalette() {
+        val colors = theme.colors
+        if (primary != colors.primary) {
+            primary = colors.primary
+            icon.setColor(primary)
+        }
+        title.applyPalette(colors.pageControls)
+    }
+}
+
+/** Only the attached folder's heading; the folder card continues to own its actions. */
+private class AttachedFolderHeading(private val theme: SyncTheme) : LinearLayout(theme.context) {
+    private var primary = theme.colors.primary
+    private val icon = NativeDecorativeIconView(context,
+        MaterialRoundedIconDrawable(MaterialRoundedIcon.Folder, theme.density.density, primary), primary)
+    private val nameText = NativeText(context, theme.colors.pageControls,
+        NativeTextStyle(20f, 26f, 600), NativeTextRole.CONTENT).apply {
+        tag = "text:name"
+        setTextIsSelectable(false)
+        maxLines = Int.MAX_VALUE
+        ViewCompat.setAccessibilityHeading(this, true)
+    }
+    private val locationText = NativeText(context, theme.colors.pageControls,
+        NativeTextStyle(14f, 20f), NativeTextRole.MUTED).apply {
+        tag = "text:location"
+        setTextIsSelectable(false)
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    init {
+        orientation = HORIZONTAL
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        isBaselineAligned = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        val size = context.dp(24)
+        addView(icon, LayoutParams(size, size))
+        val labels = LinearLayout(context).apply {
+            orientation = VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(nameText, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(locationText, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        }
+        addView(labels, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = context.dp(12) })
+    }
+
+    fun bind(name: String, location: String, locationLines: Int) {
+        val colors = theme.colors
+        if (primary != colors.primary) {
+            primary = colors.primary
+            icon.setColor(primary)
+        }
+        nameText.applyPalette(colors.pageControls)
+        locationText.applyPalette(colors.pageControls)
+        if (locationText.maxLines != locationLines) locationText.maxLines = locationLines
+        if (!TextUtils.equals(nameText.text, name)) nameText.text = name
+        if (!TextUtils.equals(locationText.text, location)) locationText.text = location
     }
 }
 
@@ -151,8 +247,8 @@ private fun NativeSyncScreen.bindFolder(rows: SyncRows, set: SyncSet) {
     val location = runCatching { "Folder: ${folderRootLabel(set.treeUri)}" }.getOrDefault("Folder location unavailable")
     val key = "attached:${set.id}:${set.accountId}:${set.treeUri}"
     with(rows) {
-        label("name", displayName, title = true)
-        label("location", location, maxLines = if (activity == null) 1 else 2)
+        retain("folder-heading") { AttachedFolderHeading(theme) }
+            .bind(displayName, location, if (activity == null) 1 else 2)
         if (activity == null) {
             label("enabled", if (set.enabled) "Automatic sync enabled" else "Paused on this device")
         } else {

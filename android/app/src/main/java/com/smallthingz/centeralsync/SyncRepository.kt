@@ -1911,6 +1911,7 @@ class SyncRepository internal constructor(
             override fun close() = scanAccess("close folder listing", prefix) { cursor.close() }
         }
         scanningCursor.trackedUse {
+            val childNames = mutableSetOf<String>()
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
             var visitedRows = 0
             while (scanAccess("read folder listing", prefix) { it.moveToNext() }) {
@@ -1919,6 +1920,7 @@ class SyncRepository internal constructor(
                 val id = scanAccess("read folder entry", prefix) { it.getString(0) }
                 val name = scanAccess("read folder entry", prefix) { it.getString(1) }
                     ?: error("Provider returned an unnamed document")
+                require('/' !in name) { "Provider returned a display name containing a path separator" }
                 if (reservedSegment(name)) {
                     val lowerName = name.lowercase()
                     if (onRecoveryDocument != null && (lowerName.startsWith(".centeralsync-backup-") ||
@@ -1929,6 +1931,7 @@ class SyncRepository internal constructor(
                     }
                     continue
                 }
+                check(childNames.add(name)) { "Folder contains duplicate document names" }
                 val path = if (prefix.isEmpty()) name else "$prefix/$name"
                 val mime = scanAccess("read folder entry", path) { it.getString(2) }
                 val modified = scanAccess("read folder entry", path) { it.getLong(3) }

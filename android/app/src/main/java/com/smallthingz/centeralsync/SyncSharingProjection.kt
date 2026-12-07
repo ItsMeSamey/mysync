@@ -21,10 +21,7 @@ internal fun JSONObject.syncGroup(accountId: String, appId: String): Group {
 
 /** The saved groupIds are sync requirements, not proof of the current remote grant. */
 internal fun sharedFolderResourceCount(set: SyncSet, group: Group): Int? =
-    sharedFolderResourceCount(set.id, group)
-
-private fun sharedFolderResourceCount(spaceId: String, group: Group): Int? =
-    group.grantedResourceIds?.let { ids -> syncResourceKinds(spaceId).keys.count { it in ids } }
+    group.grantedResourceIds?.let { ids -> syncResourceKinds(set.id).keys.count { it in ids } }
 
 internal fun folderGroupAccessLabel(set: SyncSet, group: Group): String = when (sharedFolderResourceCount(set, group)) {
     null -> "Sharing needs attention"
@@ -34,14 +31,9 @@ internal fun folderGroupAccessLabel(set: SyncSet, group: Group): String = when (
 }
 
 internal fun folderSharingSummary(set: SyncSet, groups: List<Group>, sharingKnown: Boolean): String =
-    folderSharingSummary(set.id, groups, sharingKnown)
+    sharingDisplay(set.id, groups, sharingKnown, SharingFields.Summary).summary
 
-private fun folderSharingSummary(spaceId: String, groups: List<Group>, sharingKnown: Boolean): String {
-    if (!sharingKnown) return "Group sharing status unavailable"
-    val counts = groups.map { sharedFolderResourceCount(spaceId, it) }
-    val complete = counts.count { it == 3 }
-    val partial = counts.count { it == 1 || it == 2 }
-    val missing = counts.any { it == null }
+private fun sharingSummary(complete: Int, partial: Int, missing: Boolean): String {
     val confirmed = when {
         complete == 1 -> "Shared with 1 group"
         complete > 1 -> "Shared with $complete groups"
@@ -65,23 +57,75 @@ internal fun completeConfiguredSharingGroups(set: SyncSet, groups: List<Group>, 
 
 /** Labels for confirmed group sharing, never connected peers or new access authority. */
 internal fun folderSharingOverview(set: SyncSet, groups: List<Group>, sharingKnown: Boolean): String =
-    folderSharingOverview(set.id, groups, sharingKnown)
+    sharingDisplay(set.id, groups, sharingKnown, SharingFields.Overview).overview
 
-private fun folderSharingOverview(spaceId: String, groups: List<Group>, sharingKnown: Boolean): String {
-    val summary = folderSharingSummary(spaceId, groups, sharingKnown)
-    if (!sharingKnown) return summary
-    val shared = groups.filter { sharedFolderResourceCount(spaceId, it) == 3 }
-        .sortedWith(compareBy<Group> { it.name }.thenBy { it.id })
-    if (shared.isEmpty()) return summary
-    val names = shared.take(2).joinToString(", ") { group ->
-        val name = group.name.map { if (it.isWhitespace()) ' ' else it }.joinToString("")
-            .trim().replace(Regex(" +"), " ").ifBlank { "Unnamed group" }
-        val end = name.offsetByCodePoints(0, minOf(24, name.codePointCount(0, name.length)))
-        name.take(end) + if (end < name.length) "…" else ""
+private fun overviewGroupName(group: Group): String {
+    val name = group.name.map { if (it.isWhitespace()) ' ' else it }.joinToString("")
+        .trim().replace(Regex(" +"), " ").ifBlank { "Unnamed group" }
+    val end = name.offsetByCodePoints(0, minOf(24, name.codePointCount(0, name.length)))
+    return name.take(end) + if (end < name.length) "…" else ""
+}
+
+internal class FolderSharingDisplay(
+    val summary: String, val overview: String, val details: List<Pair<Group, String>>,
+)
+
+private enum class SharingFields { Summary, Overview, Expanded }
+private val sharingOrder = compareBy<Group> { it.name }.thenBy { it.id }
+
+// One observed occurrence contributes once, even if another Group compares equal.
+// Only an expanded card needs the full ordered list; the overview needs two names.
+private fun sharingDisplay(
+    spaceId: String, groups: List<Group>, known: Boolean, fields: SharingFields,
+): FolderSharingDisplay {
+    if (!known) {
+        val unavailable = "Group sharing status unavailable"
+        return FolderSharingDisplay(unavailable, unavailable, emptyList())
     }
-    val remaining = if (shared.size > 2) " · +${shared.size - 2} more" else ""
-    val label = if (shared.size == 1) "Group" else "Groups"
-    return "$summary\n$label: $names$remaining"
+    var required: Array<String>? = null
+    var complete = 0
+    var partial = 0
+    var missing = false
+    var first: Group? = null
+    var second: Group? = null
+    val details = if (fields == SharingFields.Expanded) mutableListOf<Pair<Group, String>>() else null
+    for (group in groups) {
+        val ids = group.grantedResourceIds
+        if (ids == null) {
+            missing = true
+            continue
+        }
+        val keys = required ?: syncResourceKinds(spaceId).keys.toTypedArray().also { required = it }
+        when (keys.count { it in ids }) {
+            3 -> {
+                complete++
+                if (fields != SharingFields.Summary) {
+                    if (first == null || sharingOrder.compare(group, first) < 0) {
+                        second = first
+                        first = group
+                    } else if (second == null || sharingOrder.compare(group, second) < 0) {
+                        second = group
+                    }
+                }
+                details?.add(group to "Shared")
+            }
+            1, 2 -> {
+                partial++
+                details?.add(group to "Sharing needs attention")
+            }
+        }
+    }
+    details?.sortWith { left, right -> sharingOrder.compare(left.first, right.first) }
+    val summary = sharingSummary(complete, partial, missing)
+    val lead = first
+    val overview = if (lead == null) summary else buildString {
+        append(summary)
+        append(if (complete == 1) "\nGroup: " else "\nGroups: ")
+        append(overviewGroupName(lead))
+        second?.let { append(", "); append(overviewGroupName(it)) }
+        if (complete > 2) append(" · +${complete - 2} more")
+    }
+    return FolderSharingDisplay(summary, overview, details.orEmpty())
 }
 
 private fun availableContextKnown(item: AvailableSet, accountId: String?, discoveryKnown: Boolean): Boolean =
@@ -104,20 +148,10 @@ internal fun availableFolderAccessLabel(item: AvailableSet, accountId: String?, 
         null -> "Folder access not confirmed"
     }
 
-internal fun availableFolderSharingOverview(item: AvailableSet, groups: List<Group>, accountId: String?, discoveryKnown: Boolean): String =
-    folderSharingOverview(item.id, groups, availableContextKnown(item, accountId, discoveryKnown))
-
-internal fun availableFolderSharingSummary(item: AvailableSet, groups: List<Group>, accountId: String?, discoveryKnown: Boolean): String =
-    folderSharingSummary(item.id, groups, availableContextKnown(item, accountId, discoveryKnown))
-
-/** Association from observed resource grants, not a folder creator, sender or connected peer. */
-internal fun availableFolderSharingGroups(item: AvailableSet, groups: List<Group>, accountId: String?, discoveryKnown: Boolean): List<Pair<Group, String>> {
-    if (!availableContextKnown(item, accountId, discoveryKnown)) return emptyList()
-    return groups.mapNotNull { group ->
-        when (sharedFolderResourceCount(item.id, group)) {
-            3 -> group to "Shared"
-            1, 2 -> group to "Sharing needs attention"
-            else -> null
-        }
-    }.sortedWith(compareBy<Pair<Group, String>> { it.first.name }.thenBy { it.first.id })
-}
+/** Observed sharing labels only; setup and write admission use the live owner. */
+internal fun availableFolderSharing(
+    item: AvailableSet, groups: List<Group>, accountId: String?, discoveryKnown: Boolean, expanded: Boolean,
+): FolderSharingDisplay = sharingDisplay(
+    item.id, groups, availableContextKnown(item, accountId, discoveryKnown),
+    if (expanded) SharingFields.Expanded else SharingFields.Overview,
+)

@@ -1,0 +1,16 @@
+[package]
+name = "native-ui-iced"
+version = "0.5.1"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+repository = "https://github.com/SmallThingz/native-ui"
+publish = false
+
+# Desktop host adapter; do not resolve Iced in the native toolkit workspace.
+[workspace]
+resolver = "3"
+
+[dependencies]
+iced_core = { version = "=0.14.0", default-features = false }
+native-ui-panel-layout = { path = "../../crates/native-ui-panel-layout" }

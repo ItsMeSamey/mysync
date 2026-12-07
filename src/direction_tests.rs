@@ -585,3 +585,378 @@ pub(super) fn admitted_close_fixture(fails: bool) -> (State, Message) {
         )),
     )
 }
+
+/// Exercise the ordinary ready-app view and widget operations, not the
+/// optional saved-folders binary. No provider, window or disk mutation.
+#[test]
+fn review_footer_stays_reachable_while_the_real_detail_view_pages() {
+    use super::super::tests::apply_focus_task;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{
+        Id,
+        operation::{Focusable, Scrollable},
+    };
+
+    const TICKET: u64 = (1_u64 << 32) + 7;
+    #[derive(Default)]
+    struct Bounds {
+        body: Option<(Rectangle, f32, f32)>,
+        cancel: Option<Rectangle>,
+    }
+    impl Operation for Bounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            offset: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == Some(&Id::new("sync-direction-details")) {
+                assert!(content.height > bounds.height);
+                assert!(
+                    self.body
+                        .replace((bounds, offset.y, content.height))
+                        .is_none()
+                );
+            }
+        }
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+            if id == Some(&Id::from(format!("sync-direction-cancel:{TICKET}"))) {
+                assert!(self.cancel.replace(bounds).is_none());
+            }
+        }
+    }
+
+    fn paint(
+        ui: &mut iced_runtime::UserInterface<'_, Message, Theme, iced::Renderer>,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+    ) -> Vec<u8> {
+        ui.draw(
+            renderer,
+            theme,
+            &renderer::Style {
+                text_color: theme.palette().text,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let rgba = renderer.screenshot(Size::new(562, 481), 1.0, theme.palette().background);
+        assert_eq!(rgba.len(), 562 * 481 * 4);
+        rgba
+    }
+
+    // An already completed save whose refresh failed can have arbitrarily
+    // long diagnostics. Feed its genuine terminal message into the root.
+    let (mut state, completed) = admitted_close_fixture(false);
+    drop(super::super::update(&mut state, completed));
+    let review = state.direction.review.as_mut().unwrap();
+    assert_eq!(review.phase, Phase::Settled);
+    review.ticket = TICKET;
+    review
+        .error
+        .as_mut()
+        .unwrap()
+        .push_str(&"\nFolder refresh diagnostic.".repeat(40));
+    let size = Size::new(561.5, 480.25);
+    let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+        iced::Font::default(),
+        24.0.into(),
+        Some("tiny-skia"),
+    ))
+    .unwrap();
+    let mut ui = iced_runtime::UserInterface::build(
+        super::super::view(&state),
+        size,
+        Default::default(),
+        &mut renderer,
+    );
+    let mut first = Bounds::default();
+    ui.operate(&renderer, &mut first);
+    let (viewport, initial_offset, content_height) = first.body.unwrap();
+    let button = first.cancel.unwrap();
+    assert!(viewport.y + viewport.height <= button.y && button.y + button.height <= size.height);
+
+    let first_frame = paint(&mut ui, &mut renderer, &theme(&state));
+    let cache = ui.into_cache();
+    let task = super::super::update(&mut state, Message::PageConfirmation(true));
+    let mut ui =
+        iced_runtime::UserInterface::build(super::super::view(&state), size, cache, &mut renderer);
+    apply_focus_task(&mut ui, &renderer, task);
+    let mut after = Bounds::default();
+    ui.operate(&renderer, &mut after);
+    let (now, offset, _) = after.body.unwrap();
+    assert_eq!(now, viewport);
+    assert!(offset > initial_offset);
+    assert_eq!(after.cancel, Some(button));
+    let paged = paint(&mut ui, &mut renderer, &theme(&state));
+    let footer_bytes = (button.y.ceil() as usize) * 562 * 4;
+    assert_ne!(
+        first_frame[..footer_bytes],
+        paged[..footer_bytes],
+        "the real body moves"
+    );
+    assert_eq!(
+        first_frame[footer_bytes..],
+        paged[footer_bytes..],
+        "paging must not repaint different footer pixels"
+    );
+
+    // The stock scrollbar has a ten-unit vertical rail, zero margin and
+    // a thumb proportional to the real content. Enter the thumb where it
+    // actually is AFTER paging, then leave the viewport without letting go.
+    let thumb = |offset: f32| {
+        let ratio = viewport.height / content_height;
+        iced::Point::new(
+            viewport.x + viewport.width - 5.0,
+            viewport.y + offset * ratio + (viewport.height * ratio).max(2.0) / 2.0,
+        )
+    };
+    let bottom = content_height - viewport.height;
+    assert!(
+        offset < bottom,
+        "the cross-slot motion, not PageDown, must reach the end"
+    );
+    let send = |ui: &mut iced_runtime::UserInterface<'_, Message, Theme, iced::Renderer>,
+                renderer: &mut iced::Renderer,
+                event,
+                at| {
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[event],
+            mouse::Cursor::Available(at),
+            renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "the held thumb must not activate a footer button"
+        );
+    };
+    let position = button.center();
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        thumb(offset),
+    );
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+        position,
+    );
+    let mut dragged = Bounds::default();
+    ui.operate(&renderer, &mut dragged);
+    assert!((dragged.body.unwrap().1 - bottom).abs() < 0.5);
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        position,
+    );
+
+    // A later unheld move must not scroll. A second real touch drag to the
+    // top followed by cancellation over the footer must clear its grab too.
+    let top = iced::Point::new(viewport.x + viewport.width - 5.0, viewport.y - 2.0);
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Mouse(mouse::Event::CursorMoved { position: top }),
+        top,
+    );
+    let mut released = Bounds::default();
+    ui.operate(&renderer, &mut released);
+    assert!((released.body.unwrap().1 - bottom).abs() < 0.5);
+    let finger = iced::touch::Finger(1);
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Touch(iced::touch::Event::FingerPressed {
+            id: finger,
+            position: thumb(bottom),
+        }),
+        thumb(bottom),
+    );
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Touch(iced::touch::Event::FingerMoved {
+            id: finger,
+            position: top,
+        }),
+        top,
+    );
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Touch(iced::touch::Event::FingerLost {
+            id: finger,
+            position,
+        }),
+        position,
+    );
+    send(
+        &mut ui,
+        &mut renderer,
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+        position,
+    );
+    let mut cancelled = Bounds::default();
+    ui.operate(&renderer, &mut cancelled);
+    assert_eq!(cancelled.body.unwrap().1, 0.0);
+
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(button.center()),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Direction(DirectionMessage::Cancel(TICKET))]
+    ));
+    drop(ui);
+    drop(super::super::update(&mut state, messages.pop().unwrap()));
+    assert!(state.direction.review.is_none());
+}
+
+#[test]
+fn whole_choice_review_routes_its_three_keys_but_cannot_save_without_the_provider() {
+    use super::super::tests::apply_focus_task;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Id, operation::Focusable};
+    use iced::keyboard::{self as keys, key};
+
+    #[derive(Default)]
+    struct Presentation {
+        focusables: Vec<Id>,
+        captions: Vec<String>,
+        save: Option<Rectangle>,
+        reading: bool,
+    }
+    impl Operation for Presentation {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, _: &mut dyn Focusable) {
+            self.focusables.extend(id.cloned());
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+            match value.strip_prefix("Selected: ").unwrap_or(value) {
+                "Send and receive" | "Send only" | "Receive only" => self.captions.push(value.into()),
+                "Checking the current account..." => self.reading = true,
+                "Save this direction" => assert!(self.save.replace(bounds).is_none()),
+                _ => {}
+            }
+        }
+    }
+
+    const TICKET: u64 = (1 << 32) + 29;
+    let mut state = fixture_state();
+    let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+        iced::Font::default(), 16.0.into(), Some("tiny-skia"),
+    ))
+    .unwrap();
+    let enter = iced::Event::Keyboard(keys::Event::KeyPressed {
+        key: keys::Key::Named(key::Named::Enter),
+        modified_key: keys::Key::Named(key::Named::Enter),
+        physical_key: key::Physical::Code(key::Code::Enter),
+        location: keys::Location::Standard,
+        modifiers: keys::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let expected_ids = [
+        Id::from(format!("sync-direction-choice:{TICKET}:SendReceive")),
+        Id::from(format!("sync-direction-choice:{TICKET}:SendOnly")),
+        Id::from(format!("sync-direction-choice:{TICKET}:ReceiveOnly")),
+        Id::from(format!("sync-direction-cancel:{TICKET}")),
+    ];
+    // Open via the production reducer; its unpolled task must not contact a Provider.
+    state.direction.sequence = TICKET - 1;
+    let expected = state.sets[0].clone();
+    drop(super::super::update(
+        &mut state,
+        Message::Direction(DirectionMessage::Open(expected)),
+    ));
+    assert!(state.direction.reading.is_some());
+    let mut loading = iced_runtime::UserInterface::build(
+        super::super::view(&state), Size::new(560.0, 680.0), Default::default(), &mut renderer,
+    );
+    let mut reading = Presentation::default();
+    loading.operate(&renderer, &mut reading);
+    assert!(reading.reading && reading.save.is_some());
+    assert_eq!(reading.focusables, vec![expected_ids[3].clone()]);
+    apply_focus_task(&mut loading, &renderer, keyboard::focus(expected_ids[3].clone()));
+    let mut cancel = Vec::new();
+    let _ = loading.update(
+        std::slice::from_ref(&enter), mouse::Cursor::Unavailable, &mut renderer,
+        &mut iced::advanced::clipboard::Null, &mut cancel,
+    );
+    assert!(matches!(cancel.as_slice(), [Message::Direction(DirectionMessage::Cancel(TICKET))]));
+    drop(loading);
+    drop(super::super::update(&mut state, cancel.pop().unwrap()));
+    assert!(state.direction.review.is_none() && state.direction.reading.is_none());
+
+    let mut state = fixture_state();
+    // Same negative state as direction_cannot_confirm_without_owned_provider_pin_or_after_result.
+    // Exercise the real review/controls without inventing an authenticated Provider.
+    state.direction.review = Some(Review {
+        ticket: TICKET,
+        expected: state.sets[0].clone(),
+        chosen: SyncMode::SendReceive,
+        provider: None,
+        phase: Phase::Ready,
+        error: None,
+        outcome: None,
+    });
+    let names = ["Send and receive", "Send only", "Receive only"];
+    let mut selected = 0;
+    let mut cache = Default::default();
+    for (index, mode) in [(1, SyncMode::SendOnly), (2, SyncMode::ReceiveOnly), (0, SyncMode::SendReceive)] {
+        let mut ui = iced_runtime::UserInterface::build(
+            super::super::view(&state), Size::new(560.0, 680.0), cache, &mut renderer,
+        );
+        let mut seen = Presentation::default();
+        ui.operate(&renderer, &mut seen);
+        assert_eq!(seen.focusables.as_slice(), &expected_ids[..]);
+        let captions: Vec<_> = names.iter().enumerate().map(|(i, name)| {
+            if i == selected { format!("Selected: {name}") } else { (*name).to_owned() }
+        }).collect();
+        assert_eq!(seen.captions, captions);
+
+        let mut out = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(seen.save.unwrap().center()),
+            &mut renderer, &mut iced::advanced::clipboard::Null, &mut out,
+        );
+        assert!(out.is_empty(), "a visible Save label cannot authorize a missing pin");
+        apply_focus_task(&mut ui, &renderer, keyboard::focus(expected_ids[index].clone()));
+        let _ = ui.update(
+            std::slice::from_ref(&enter), mouse::Cursor::Unavailable,
+            &mut renderer, &mut iced::advanced::clipboard::Null, &mut out,
+        );
+        assert!(matches!(out.as_slice(),
+            [Message::Direction(DirectionMessage::Choose(TICKET, got))] if *got == mode));
+        cache = ui.into_cache();
+        drop(super::super::update(&mut state, out.pop().unwrap()));
+        assert_eq!(state.direction.review.as_ref().unwrap().chosen, mode);
+        selected = index;
+    }
+    assert_eq!(update(&mut state, DirectionMessage::Confirm(TICKET)).units(), 0);
+    assert_eq!(state.direction.review.as_ref().unwrap().phase, Phase::Ready);
+}

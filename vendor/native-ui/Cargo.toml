@@ -1,0 +1,13 @@
+# Downstream workspace for the imported panel crate, not the whole native-ui toolkit.
+[workspace]
+resolver = "3"
+members = ["crates/native-ui-panel-layout"]
+exclude = ["adapters/iced"]
+
+[workspace.package]
+version = "0.5.1"
+repository = "https://github.com/SmallThingz/native-ui"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }

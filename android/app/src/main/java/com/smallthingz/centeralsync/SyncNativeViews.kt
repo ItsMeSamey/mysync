@@ -33,7 +33,9 @@ internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value)
 
 /** Reconcile by domain identity before moving children. Stable rows keep Android focus, text
  * selection, input connections and the scroll anchor during snapshots and progress updates. */
-internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(theme.context), AutoCloseable {
+internal class SyncRows(val theme: SyncTheme, inset: Int = 0,
+    private val sharingLayout: SharingChooserLayout? = null,
+) : LinearLayout(theme.context), AutoCloseable {
     private val rows = mutableMapOf<String, View>()
     private val actionRevisions = mutableMapOf<String, Any?>()
     private val order = linkedSetOf<String>()
@@ -50,6 +52,23 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
         order.clear()
         inlineResult = null
         content()
+        sharingLayout?.let { placement ->
+            var first = true
+            for (key in order) {
+                placement.place(rows.getValue(key), first)
+                first = false
+            }
+        }
+        // Binding is complete. Skip reconciliation only for the exact mounted roster.
+        val count = order.size
+        if (rows.size == count && childCount == count) {
+            var index = 0
+            for (key in order) {
+                if (rows[key] !== getChildAt(index)) break
+                index++
+            }
+            if (index == count) return
+        }
         val obsolete = rows.keys - order
         obsolete.forEach { key ->
             val row = rows.remove(key)!!
@@ -60,9 +79,12 @@ internal class SyncRows(val theme: SyncTheme, inset: Int = 0) : LinearLayout(the
         val orderedRows = order.map(rows::getValue)
         for ((index, row) in orderedRows.withIndex()) {
             // Insert in place: a new status or folder must not move every retained row after it.
-            if (row.parent == null) addView(row, index, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                topMargin = context.dp(4)
-            })
+            if (row.parent == null) {
+                if (sharingLayout != null) addView(row, index) // Use the params placed above.
+                else addView(row, index, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    topMargin = context.dp(4)
+                })
+            }
         }
         // The desired prefix can stay in place even when displaced rows precede it.
         // Moving only the remaining suffix to the end puts that prefix at the front.
@@ -284,11 +306,12 @@ internal class SyncActionPair(private val theme: SyncTheme, toolbar: Boolean = f
             val gap = context.dp(smallthingz.ui.components.NativeScreenSpacing.CONTROL_GAP_DP)
             val row = object : LinearLayout(context) {
                 override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                    val required = listOf(first, second).sumOf {
-                        maxOf(it.button.preferredWidth(false), context.dp(48))
-                    } + gap
-                    val stack = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+                    val stack = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) false else {
+                        val minimum = context.dp(48)
+                        val required = maxOf(first.button.preferredWidth(false), minimum) +
+                            maxOf(second.button.preferredWidth(false), minimum) + gap
                         required > MeasureSpec.getSize(widthMeasureSpec)
+                    }
                     orientation = if (stack) VERTICAL else HORIZONTAL
                     val direction = layoutDirection
                     (second.layoutParams as LinearLayout.LayoutParams).apply {

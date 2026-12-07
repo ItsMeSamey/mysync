@@ -36,6 +36,18 @@ FONT_SHA256 = "cd2f8455099d37a7962b71dac82e9af434b7095f18c28d507c6f951eae25470a"
 FONT_NOTICE_SHA256 = "564ce565c371c5e5bbf286006565a7c9aa55a9f56e7ca58d56e05d649dd61a72"
 WGPU_NOTICE = ROOT / "distribution/iced-wgpu-0.14.0-notice.json"
 
+# The sibling Main build and the UI import are distinct sources of attribution.
+UI_SOURCES = "distribution/ui-sources.json"
+UI_SOURCE_SHA256 = "0e9a36c14c9c3280409ca2a86f4761be719235b07a522884ed1cfbc024a413d6"
+SCREEN = "smallthingz-sync-choice-review"
+ADAPTER = "native-ui-iced"
+PANEL = "native-ui-panel-layout"
+UI_PACKAGES = {
+    SCREEN: ("native-ui-components/app/centeralsync/linux", "0.1.0"),
+    ADAPTER: ("native-ui/adapters/iced", "0.5.1"),
+    PANEL: ("native-ui/crates/native-ui-panel-layout", "0.5.1"),
+}
+
 
 def json_bytes(value) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -52,6 +64,90 @@ def regular_bytes(path: Path) -> bytes:
     if not data.strip():
         raise ValueError(f"Empty input: {path}")
     return data
+
+
+def ui_sources(root):
+    """Verify this exact import before Cargo, including every namespace entry."""
+    record = root / UI_SOURCES
+    if record.resolve() != record:
+        raise ValueError("Aliased UI source inventory")
+    raw = regular_bytes(record)
+    if sha(raw) != UI_SOURCE_SHA256:
+        raise ValueError("Unreviewed UI source inventory")
+    sources = json.loads(raw)
+    vendor = root / "vendor"
+    remaining = {
+        vendor / supplier / path: digest
+        for supplier, origin in sources.items()
+        for group in ("files", "downstream") for path, digest in origin.get(group, {}).items()
+    }
+    dirs = {d for path in remaining for d in path.parents if d.is_relative_to(vendor)}
+    pending = [vendor]
+    while pending:
+        directory = pending.pop()
+        if not stat.S_ISDIR(directory.lstat().st_mode) or directory.resolve() != directory:
+            raise ValueError(f"Invalid UI source directory: {directory}")
+        for path in directory.iterdir():
+            if path in dirs:
+                pending.append(path)
+                continue
+            expected = remaining.pop(path, None)
+            if expected is None:
+                raise ValueError(f"Unexpected UI source entry: {path}")
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & stat.S_IXUSR
+                    or info.st_nlink != 1 or sha(path.read_bytes()) != expected):
+                raise ValueError(f"Changed UI source: {path}")
+    if remaining:
+        raise ValueError(f"Missing UI source: {min(remaining)}")
+    app = tomllib.loads(regular_bytes(root / "Cargo.toml").decode())
+    path, version = UI_PACKAGES[SCREEN]
+    # The root package is implicit. An explicit "." member overrides every
+    # nested exclusion during Cargo's workspace-root search for inherited fields.
+    workspace = app["workspace"]
+    if (set(workspace["members"]) != {"crates/centeralsync-core", "crates/centeralsync-mode"}
+            or set(workspace.get("exclude", [])) != {"vendor/" + rel for rel, _ in UI_PACKAGES.values()}):
+        raise ValueError("Expected Sync members and reviewed vendor exclusions")
+    if app["dependencies"].get(SCREEN) != {"version": "=" + version, "path": "vendor/" + path}:
+        raise ValueError("Unreviewed Sync UI source binding")
+    return sources
+
+
+def ui_origin(package, root):
+    """None for unrelated crates. A partial match is a refusal, not a fallback."""
+    name = package["name"]
+    manifest = Path(package["manifest_path"])
+    vendor = root / "vendor"
+    if name not in UI_PACKAGES:
+        if manifest.is_relative_to(vendor) or manifest.resolve().is_relative_to(vendor):
+            raise ValueError(f"Unknown vendored UI package: {manifest}")
+        return None
+    path, version = UI_PACKAGES[name]
+    if (package["source"] is not None or package["version"] != version
+            or package["license"] != "Apache-2.0"
+            or manifest != vendor / path / "Cargo.toml" or manifest.resolve() != manifest):
+        raise ValueError(f"Unreviewed source for UI package {name}")
+    return path.split("/", 1)[0]
+
+
+def ui_graph(packages, graph, root_id, root):
+    # Cargo owns the spelling of its package IDs (including path URL escaping).
+    # Establish identity from the actual package and verified physical manifest.
+    ids = {}
+    for key, package in packages.items():
+        if ui_origin(package, root) is not None:
+            name = package["name"]
+            if name in ids or package["id"] != key:
+                raise ValueError(f"Ambiguous UI package identity: {name}")
+            ids[name] = key
+    core = f"{CRATES_IO}#iced_core@0.14.0"
+    widget = f"{CRATES_IO}#iced_widget@0.14.2"
+    if (ids.keys() != UI_PACKAGES.keys() or not set(ids.values()) <= graph.keys()
+            or set(graph[root_id]["dependencies"]).intersection(ids.values()) != {ids[SCREEN]}
+            or set(graph[ids[SCREEN]]["dependencies"]) != {core, widget, ids[ADAPTER]}
+            or set(graph[ids[ADAPTER]]["dependencies"]) != {core, ids[PANEL]}
+            or graph[ids[PANEL]]["dependencies"]):
+        raise ValueError("Expected the reviewed Sync UI dependency chain")
 
 
 def main_collector():
@@ -237,7 +333,17 @@ def registry_notices(package, checksum: str, collector):
     return files
 
 
-def local_notices(package, collector):
+def local_notices(package, collector, ui, root=ROOT):
+    supplier = ui_origin(package, root)
+    if supplier is not None:
+        origin = ui[supplier]
+        notices = {}
+        for name in origin["notices"]:
+            text = regular_bytes(root / "vendor" / supplier / name)
+            if sha(text) != origin["files"][name]:
+                raise ValueError(f"UI notice differs from its reviewed source: {supplier}/{name}")
+            notices["upstream/" + name] = text
+        return notices
     directory = Path(package["manifest_path"]).resolve().parent
     if not (directory.is_relative_to(ROOT) or directory.is_relative_to(MAIN)):
         raise ValueError(f"Unreviewed local crate root: {directory}")
@@ -262,17 +368,59 @@ def local_notices(package, collector):
     return {name: regular_bytes(path) for name, path in paths.items()}
 
 
-def collect(packages, graph, collector, lock: bytes):
+def sync_mode_notice_refs(package, root, files):
+    """The maintained Sync mode crate shares the Sync repository's own grant."""
+    directory = root / "crates/centeralsync-mode"
+    manifest = Path(package["manifest_path"])
+    expected = directory / "Cargo.toml"
+    if package["name"] != "centeralsync-mode" and manifest != expected and manifest.resolve() != expected:
+        return None
+    if (package["name"] != "centeralsync-mode" or package["version"] != "0.1.0-alpha"
+            or package["source"] is not None or package["license"] != "GPL-3.0-only"
+            or manifest != expected or manifest.resolve() != expected):
+        raise ValueError("Unreviewed centeralsync-mode source or grant")
+    # These are first-party files, not an arbitrary local package with a GPL label.
+    owned = {
+        "Cargo.toml": "f06edf8cbb8bdff70dd133fddee0408ef0f0149b2ebcda7e01a8046f0456e5f0",
+        "src/lib.rs": "2b7dbed3821d0d533e1961bdf6625e6bbb572adf569e124747f99e2aa3b44ba2",
+    }
+    if ({p.name for p in directory.iterdir()} != {"src", "Cargo.toml"}
+            or (directory / "src").resolve() != directory / "src"
+            or {p.name for p in (directory / "src").iterdir()} != {"lib.rs"}
+            or any(sha(regular_bytes(directory / n)) != digest for n, digest in owned.items())):
+        raise ValueError("Changed first-party mode crate")
+    refs = []
+    for name, digest in (
+        ("LICENSE", "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"),
+        ("NOTICE", "75442504dff4a3d6da892a917cb9d209be6c6f8545e26da8a08766874ad2a895"),
+    ):
+        path = "notices/centeralsync/" + name
+        if path not in files or sha(files[path]) != digest:
+            raise ValueError(f"Unreviewed first-party mode notice: {name}")
+        refs.append({"path": path, "sha256": digest})
+    return refs
+
+
+def collect(packages, graph, collector, lock: bytes, ui):
     locked = {(item.get("source"), item["name"], item["version"]): item.get("checksum")
               for item in tomllib.loads(lock.decode("utf-8"))["package"]}
     files = {}
+    first_party = runpy.run_path(str(ROOT / "scripts/package-sync-notices.py"))
+    notices = first_party["approved_notices"](ROOT)
+    if not {"LICENSE", "NOTICE"} <= notices.keys():
+        raise ValueError("Sync's first-party notice list must include LICENSE and NOTICE")
+    files.update({first_party["NAMESPACE"] + name: data for name, data in notices.items()})
     gaps = []
     for key, info in sorted(graph.items()):
         package = packages[key]
         source = package["source"]
         try:
+            refs = sync_mode_notice_refs(package, ROOT, files)
+            if refs is not None:
+                info["notice_files"] = refs  # Refer to the actual bundled files; do not duplicate them.
+                continue
             if source is None:
-                notices = local_notices(package, collector)
+                notices = local_notices(package, collector, ui)
             elif source == CRATES_IO:
                 expected = f'{source}#{package["name"]}@{package["version"]}'
                 checksum = locked.get((source, package["name"], package["version"]))
@@ -293,11 +441,6 @@ def collect(packages, graph, collector, lock: bytes):
             gaps.append(f"{key}: {exc}")
     if gaps:
         raise ValueError("Incomplete dependency attribution:\n" + "\n".join(gaps))
-    first_party = runpy.run_path(str(ROOT / "scripts/package-sync-notices.py"))
-    notices = first_party["approved_notices"](ROOT)
-    if not {"LICENSE", "NOTICE"} <= notices.keys():
-        raise ValueError("Sync's first-party notice list must include LICENSE and NOTICE")
-    files.update({first_party["NAMESPACE"] + name: data for name, data in notices.items()})
     font_notice = regular_bytes(MAIN / "assets/OFL-SpaceGrotesk.txt")
     if sha(font_notice) != FONT_NOTICE_SHA256:
         raise ValueError("Expected the pinned Space Grotesk license and attribution")
@@ -360,14 +503,19 @@ def main():
 
     lock_path = ROOT / "Cargo.lock"
     lock = regular_bytes(lock_path)
+    ui = ui_sources(ROOT)
     collector = main_collector()
     flags = ["--offline", "--locked", "--no-default-features"]
     metadata_args = ["cargo", "metadata", *flags, "--format-version", "1", "--filter-platform", args.target]
     metadata_bytes = subprocess.check_output(metadata_args, cwd=ROOT)
     metadata = json.loads(metadata_bytes)
     packages, selected, root = resolved_graph(metadata, collector)
+    ui_graph(packages, selected, root, ROOT)
+    expected_members = {ROOT / p / "Cargo.toml" for p in (".", "crates/centeralsync-core", "crates/centeralsync-mode")}
+    if {Path(packages[k]["manifest_path"]) for k in metadata["workspace_members"]} != expected_members:
+        raise ValueError("Unexpected Sync workspace members")
     if args.check_notices:
-        files = collect(packages, selected, collector, lock)
+        files = collect(packages, selected, collector, lock, ui)
         print(f"Notice sources verified: {len(selected)} candidate packages, {len(files)} notice files ({args.target}).")
         return
 
@@ -383,9 +531,13 @@ def main():
     binary, compiled = read_build_output(build, root, args.target)
     binary_hash = validate_elf(binary, args.target)
     packages, selected, _ = resolved_graph(metadata, collector, compiled)
-    files = collect(packages, selected, collector, lock)
+    ui_graph(packages, selected, root, ROOT)
+    files = collect(packages, selected, collector, lock, ui_sources(ROOT))
     if lock != regular_bytes(lock_path) or sha(regular_bytes(font)) != FONT_SHA256:
         raise ValueError("The lockfile or embedded font changed during release packaging")
+    files["notices/ui-sources.json"] = regular_bytes(ROOT / UI_SOURCES)
+    if sha(files["notices/ui-sources.json"]) != UI_SOURCE_SHA256:
+        raise ValueError("UI source inventory changed during packaging")
     files["manifest.json"] = json_bytes({
         "format": "centeralsync.linux.v1",
         "target": args.target,
@@ -396,6 +548,8 @@ def main():
         "cargo_build_command": command,
         "root_package": root,
         "embedded_font_sha256": FONT_SHA256,
+        "ui_source_inventory": "notices/ui-sources.json",
+        "ui_source_inventory_sha256": UI_SOURCE_SHA256,
         "packages": selected,
         "files": {path: sha(content) for path, content in files.items()},
     })

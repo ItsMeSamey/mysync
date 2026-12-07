@@ -341,6 +341,7 @@ class ApplicationFolderSyncTest {
         endpoint.provision(CenteralClient.APP_ID, SPACE, "Native folder")
         val events = mutableListOf<String>()
         val peer = NativeFolderPeerTarget(ACCOUNT, "d".repeat(64), 1)
+        var failBegin = false
         var targetsGate: Gate? = null
         var checkGate: Gate? = null
         var checkedSample: NativeCompletedDetails? = null
@@ -370,6 +371,7 @@ class ApplicationFolderSyncTest {
                         }
                         override fun begin(): NativeFolderRun {
                             events += "begin"
+                            check(!failBegin) { "Injected begin failure" }
                             assertFalse(ShadowSyncLocalSocket.boundNames().isEmpty())
                             return object : NativeFolderRun {
                                 override fun request(requestJson: String): String = checkNotNull(syncProviderTransport.request(requestJson, ACCOUNT))
@@ -482,6 +484,18 @@ class ApplicationFolderSyncTest {
             assertMissingReportingSession() // A background completion does not create a foreground owner.
             repository.sync(repository.sets().single())
             assertFalse(repository.nativeCompletedViews(repository.sets(), ACCOUNT, OWNER_ONE).isEmpty())
+            val beforeFailure = events.size
+            failBegin = true
+            val failure = runCatching { repository.sync(repository.sets().single()) }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException && failure.message == "Injected begin failure")
+            assertEquals(listOf("begin", "retire"), events.drop(beforeFailure))
+            assertNull(repository.folderActivity(repository.sets(), ACCOUNT, OWNER_ONE))
+            assertTrue(repository.nativeCompletedViews(repository.sets(), ACCOUNT, OWNER_ONE).isEmpty())
+            failBegin = false
+            val beforeRetry = events.size
+            repository.sync(repository.sets().single())
+            assertEquals(listOf("open", "begin", "completed"), events.drop(beforeRetry))
+            assertNotNull(repository.nativeCompletedViews(repository.sets(), ACCOUNT, OWNER_ONE).getValue(SPACE).local)
             assertTrue(repository.nativeCompletedViews(repository.sets(), ACCOUNT, "f".repeat(64)).isEmpty())
             assertMissingReportingSession() // Retired Provider-bound ownership is not silently restored.
         } finally {

@@ -1,6 +1,6 @@
 //! Map a font-free window before discovering the complete system font database.
 use crate::ui;
-use iced::widget::{Space, button, column, container, row};
+use iced::widget::{Space, container, row};
 use iced::{Border, Color, Element, Subscription, Task, Theme};
 use std::borrow::Cow;
 use std::thread::{self, JoinHandle};
@@ -219,10 +219,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
         },
         ..Default::default()
     });
-    container(mark)
-        .center_x(iced::Fill)
-        .center_y(iced::Fill)
-        .into()
+    smallthingz_sync_choice_review::startup_surface::waiting(mark.into())
 }
 
 pub fn subscription(state: &State) -> Subscription<Message> {
@@ -248,80 +245,11 @@ pub fn subscription(state: &State) -> Subscription<Message> {
 }
 
 fn failure_view(color: Color) -> Element<'static, Message> {
-    // Keep both the error symbol and Close control independent of font loading.
-    let fill = move |width: f32, height: f32| {
-        container(Space::new())
-            .width(width)
-            .height(height)
-            .style(move |_| container::Style {
-                background: Some(color.into()),
-                ..Default::default()
-            })
-    };
-    let error = container(
-        column![fill(6.0, 22.0), Space::new().height(6), fill(6.0, 6.0)]
-            .align_x(iced::Alignment::Center),
-    )
-    .center_x(64)
-    .center_y(64)
-    .style(move |_| container::Style {
-        border: Border {
-            color,
-            width: 3.0,
-            radius: 12.into(),
-        },
-        ..Default::default()
-    });
-    let cross = column((0_u16..11).map(|index| {
-        let inset = f32::from(index.min(10 - index)) * 2.0;
-        let span = 24.0 - 2.0 * inset;
-        let strokes: Element<'static, Message> = if span <= 8.0 {
-            fill(span, 2.0).into()
-        } else {
-            row![
-                fill(4.0, 2.0),
-                Space::new().width(span - 8.0),
-                fill(4.0, 2.0)
-            ]
-            .into()
-        };
-        row![
-            Space::new().width(inset),
-            strokes,
-            Space::new().width(inset)
-        ]
-        .into()
-    }));
-    let close = ui::keyboard::keyboard_control(
-        "sync-startup-close",
-        Some(Message::CloseButton),
-        container(
-            button(container(cross).center_x(iced::Fill).center_y(iced::Fill))
-                .on_press(Message::CloseButton)
-                .padding(0)
-                .width(48)
-                .height(48)
-                .style(move |theme: &Theme, status| button::Style {
-                    background: Some(theme.palette().background.into()),
-                    border: Border {
-                        color,
-                        width: 2.0,
-                        radius: 8.into(),
-                    },
-                    ..button::secondary(theme, status)
-                }),
-        )
-        .padding(4),
-    );
     ui::keyboard::navigation(
         None,
-        container(
-            column![error, close]
-                .spacing(16)
-                .align_x(iced::Alignment::Center),
-        )
-        .center_x(iced::Fill)
-        .center_y(iced::Fill),
+        smallthingz_sync_choice_review::startup_surface::failed(color, Message::CloseButton, |msg, child| {
+            ui::keyboard::keyboard_control("sync-startup-close", Some(msg), child)
+        }),
     )
 }
 
@@ -523,54 +451,56 @@ mod tests {
         }
     }
 
+    use iced::advanced::widget::Id;
+    use iced::advanced::widget::operation::{Focusable, Operation};
+    use iced::keyboard::{self as keys, key};
+    use iced::Rectangle;
+
+    #[derive(Default)]
+    struct Controls(Vec<(Id, Rectangle, bool)>);
+    impl Operation for Controls {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+            if let Some(id) = id {
+                self.0.push((id.clone(), bounds, state.is_focused()));
+            }
+        }
+    }
+
+    fn key_events(named: key::Named) -> [iced::Event; 2] {
+        let code = match named {
+            key::Named::Tab => key::Code::Tab,
+            key::Named::Enter => key::Code::Enter,
+            key::Named::Space => key::Code::Space,
+            _ => unreachable!("the failed view only exercises navigation and activation"),
+        };
+        [
+            iced::Event::Keyboard(keys::Event::KeyPressed {
+                key: keys::Key::Named(named),
+                modified_key: keys::Key::Named(named),
+                physical_key: key::Physical::Code(code),
+                location: keys::Location::Standard,
+                modifiers: keys::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            iced::Event::Keyboard(keys::Event::KeyReleased {
+                key: keys::Key::Named(named),
+                modified_key: keys::Key::Named(named),
+                physical_key: key::Physical::Code(code),
+                location: keys::Location::Standard,
+                modifiers: keys::Modifiers::empty(),
+            }),
+        ]
+    }
+
     #[tokio::test]
     async fn failed_view_close_is_reachable_by_keyboard_and_pointer() {
         use iced::advanced::renderer::Headless;
-        use iced::advanced::widget::Id;
-        use iced::advanced::widget::operation::{Focusable, Operation};
-        use iced::keyboard::{self as keys, key};
-        use iced::{Point, Rectangle, Renderer, Size, mouse};
-
-        #[derive(Default)]
-        struct Controls(Vec<(Id, Rectangle, bool)>);
-        impl Operation for Controls {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-
-            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
-                if let Some(id) = id {
-                    self.0.push((id.clone(), bounds, state.is_focused()));
-                }
-            }
-        }
-
-        fn key_events(named: key::Named) -> [iced::Event; 2] {
-            let code = match named {
-                key::Named::Tab => key::Code::Tab,
-                key::Named::Enter => key::Code::Enter,
-                key::Named::Space => key::Code::Space,
-                _ => unreachable!("the failed view only exercises navigation and activation"),
-            };
-            [
-                iced::Event::Keyboard(keys::Event::KeyPressed {
-                    key: keys::Key::Named(named),
-                    modified_key: keys::Key::Named(named),
-                    physical_key: key::Physical::Code(code),
-                    location: keys::Location::Standard,
-                    modifiers: keys::Modifiers::empty(),
-                    text: None,
-                    repeat: false,
-                }),
-                iced::Event::Keyboard(keys::Event::KeyReleased {
-                    key: keys::Key::Named(named),
-                    modified_key: keys::Key::Named(named),
-                    physical_key: key::Physical::Code(code),
-                    location: keys::Location::Standard,
-                    modifiers: keys::Modifiers::empty(),
-                }),
-            ]
-        }
+        use iced::{Point, Renderer, Size, mouse};
 
         let mut renderer =
             <Renderer as Headless>::new(iced::Font::default(), 16.0.into(), Some("tiny-skia"))
@@ -658,6 +588,105 @@ mod tests {
             }
             assert_eq!(started.load(Ordering::SeqCst), 0);
             assert!(state.deferred_boot.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_nonready_view_withdraws_failed_hit_and_paints_the_current_phase() {
+        use iced::advanced::renderer::Headless;
+        use iced::{Point, Renderer, Size, mouse};
+        type Root<'a> = iced_runtime::UserInterface<'a, Message, Theme, Renderer>;
+
+        fn deliver(
+            root: &mut Root<'_>, renderer: &mut Renderer, events: &[iced::Event], cursor: mouse::Cursor,
+        ) -> (Vec<Message>, Vec<iced::event::Status>) {
+            let mut messages = Vec::new();
+            let (_, statuses) = root.update(events, cursor, renderer, &mut iced::advanced::clipboard::Null, &mut messages);
+            (messages, statuses)
+        }
+
+        // Integer points deep inside solid strokes/gaps, not anti-aliased corners.
+        fn check_paint(root: &mut Root<'_>, renderer: &mut Renderer, theme: &Theme, failed: bool) {
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now()));
+            assert!(deliver(root, renderer, &[redraw], mouse::Cursor::Unavailable).0.is_empty());
+            root.draw(renderer, theme, &iced::advanced::renderer::Style { text_color: theme.palette().text },
+                mouse::Cursor::Unavailable);
+            let bytes = renderer.screenshot(Size::new(560, 480), 1.0, theme.palette().background);
+            assert_eq!(bytes.len(), 560 * 480 * 4);
+            let ink = theme.palette().text.into_rgba8();
+            let bg = theme.palette().background.into_rgba8();
+            assert!(theme.palette().text.relative_contrast(theme.palette().background) > 3.0);
+            let check = |x: usize, y: usize, expected: [u8; 4]| {
+                let i = (560 * y + x) * 4;
+                assert!(bytes[i..i + 4].iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 3),
+                    "({x},{y}): {:?} expected {expected:?}", &bytes[i..i + 4]);
+            };
+            if failed {
+                check(280, 196, ink); check(280, 212, bg); check(280, 217, ink);
+                check(257, 280, ink); check(280, 280, ink); check(280, 270, bg);
+            } else {
+                check(267, 240, ink); check(276, 240, bg); check(290, 240, ink);
+                check(280, 280, bg);
+            }
+        }
+
+        let mut renderer = <Renderer as Headless>::new(iced::Font::default(), 16.0.into(), Some("tiny-skia"))
+            .await.expect("existing CPU renderer");
+        let size = Size::new(560.0, 480.0);
+        for dark in [false, true] {
+            let (mut state, started) = pending();
+            state.app.system_dark = dark;
+            let actual_theme = theme(&state);
+            let mut root = Root::build(view(&state), size, Default::default(), &mut renderer);
+            let mut controls = Controls::default();
+            root.operate(&renderer, &mut controls);
+            assert!(controls.0.is_empty());
+            assert!(deliver(&mut root, &mut renderer, &key_events(key::Named::Tab), mouse::Cursor::Unavailable).0.is_empty());
+            check_paint(&mut root, &mut renderer, &actual_theme, false);
+            let cache = root.into_cache();
+
+            assert!(actions(update(&mut state, Message::FontsLoaded(Err("fixture".into())))).await.is_empty());
+            assert!(title(&state).contains("fixture"));
+            let mut root = Root::build(view(&state), size, cache, &mut renderer);
+            check_paint(&mut root, &mut renderer, &actual_theme, true);
+            root.operate(&renderer, &mut controls);
+            let [(id, frame, focused)] = controls.0.as_slice() else { panic!("one failed close owner") };
+            assert_eq!(id, &Id::new("sync-startup-close"));
+            assert!(!*focused);
+            assert_eq!((frame.width, frame.height), (56.0, 56.0));
+            let left = mouse::Button::Left;
+            let down = iced::Event::Mouse(mouse::Event::ButtonPressed(left));
+            let up = iced::Event::Mouse(mouse::Event::ButtonReleased(left));
+            let outside_hit = mouse::Cursor::Available(Point::new(frame.x + 2.0, frame.center_y()));
+            assert!(deliver(&mut root, &mut renderer, &[down.clone(), up.clone()], outside_hit).0.is_empty());
+            let mut padding_focus = Controls::default();
+            root.operate(&renderer, &mut padding_focus);
+            assert!(matches!(padding_focus.0.as_slice(), [(focused_id, _, true)] if focused_id == id));
+            let inside_hit = mouse::Cursor::Available(Point::new(frame.x + 5.0, frame.center_y()));
+            let (messages, statuses) = deliver(&mut root, &mut renderer, std::slice::from_ref(&down), inside_hit);
+            assert!(messages.is_empty());
+            assert_eq!(statuses.as_slice(), [iced::event::Status::Captured]);
+            assert!(matches!(deliver(&mut root, &mut renderer, std::slice::from_ref(&up), inside_hit).0.as_slice(),
+                [Message::CloseButton]));
+
+            let (messages, statuses) = deliver(&mut root, &mut renderer, &[down], inside_hit);
+            assert!(messages.is_empty());
+            assert_eq!(statuses.as_slice(), [iced::event::Status::Captured]);
+            let cache = root.into_cache();
+            let window = iced::window::Id::unique();
+            assert_close(&actions(update(&mut state, Message::Close(window))).await, window);
+            assert!(matches!(state.phase, Phase::Closing));
+            let mut root = Root::build(view(&state), size, cache, &mut renderer);
+            assert!(deliver(&mut root, &mut renderer, &[up], inside_hit).0.is_empty());
+            let mut closing = Controls::default();
+            root.operate(&renderer, &mut closing);
+            assert!(closing.0.is_empty());
+            check_paint(&mut root, &mut renderer, &actual_theme, false);
+            drop(root);
+            assert!(actions(update(&mut state, Message::FontsLoaded(Ok(())))).await.is_empty());
+            assert!(actions(update(&mut state, Message::CloseButton)).await.is_empty());
+            assert!(state.deferred_boot.is_none());
+            assert_eq!(started.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -754,6 +783,8 @@ mod tests {
     #[tokio::test]
     async fn ready_close_keeps_syncs_immediate_window_close() {
         let (mut state, started) = pending();
+        let window = iced::window::Id::unique();
+        let queued_close = Message::Close(window); // delivered only after Ready
         let ready = actions(update(&mut state, Message::FontsLoaded(Ok(())))).await;
         assert!(matches!(
             ready.actions.as_slice(),
@@ -764,11 +795,7 @@ mod tests {
                 .await
                 .is_empty()
         );
-        let window = iced::window::Id::unique();
-        assert_close(
-            &actions(update(&mut state, Message::Close(window))).await,
-            window,
-        );
+        assert_close(&actions(update(&mut state, queued_close)).await, window);
         assert!(
             actions(update(&mut state, Message::App(ui::Message::Refresh)))
                 .await

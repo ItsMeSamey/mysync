@@ -1,0 +1,18 @@
+[package]
+name = "smallthingz-sync-choice-review"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "choice_review.rs"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+iced_core = { version = "=0.14.0", default-features = false }
+iced_widget = { version = "=0.14.2", default-features = false }
+native-ui-iced = { version = "=0.5.1", path = "../../../../native-ui/adapters/iced" }

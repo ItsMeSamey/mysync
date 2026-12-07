@@ -2,9 +2,9 @@ package com.smallthingz.centeralsync
 
 import android.content.SharedPreferences
 import android.net.Uri
-import android.provider.DocumentsContract
 import org.json.JSONArray
 import org.json.JSONObject
+import org.smallthingz.ui.SafTreeObservation
 import java.util.UUID
 
 // Serialize acquiring/persisting picker ownership with release after a set is removed.
@@ -82,9 +82,9 @@ internal class PendingFolderPicker(
     fun receiveResult(tree: Uri) = synchronized(folderGrantLock) {
         val json = saved() ?: error("Folder selection has no saved create or attach intent; choose the folder again")
         PendingFolderOperation.parse(json)
-        validateTree(tree)
+        val observed = observe(tree)
         check(!json.has("uri") && !json.has("grant_journal")) { "Folder selection was already received" }
-        save(json.put("uri", tree.toString()).put("grant_journal",
+        save(json.put("uri", observed.literal()).put("grant_journal",
             JSONObject().put("version", 1).put("state", "received")).toString())
     }
 
@@ -222,7 +222,7 @@ internal class PendingFolderPicker(
     private fun tree(json: JSONObject): Uri {
         val value = json.get("uri")
         require(value is String) { "Invalid saved folder result" }
-        return Uri.parse(value).also(::validateTree)
+        return Uri.parse(value).also { observe(it) }
     }
 
     private fun journal(json: JSONObject, tree: Uri): JSONObject? {
@@ -242,12 +242,13 @@ internal class PendingFolderPicker(
     private fun before(journal: JSONObject, tree: Uri): Map<String, Int> {
         val result = linkedMapOf<String, Int>()
         val values = journal.getJSONArray("before")
+        val selected = observe(tree)
         for (index in 0 until values.length()) {
             val row = values.getJSONObject(index)
             val value = row.get("uri")
             val flags = row.get("modes")
             require(value is String && flags is Int && flags in 1..modes &&
-                identity(Uri.parse(value)) == identity(tree) && !result.containsKey(value)) {
+                selected.sameTree(observe(Uri.parse(value))) && !result.containsKey(value)) {
                 "Cannot verify pending folder access ownership"
             }
             result[value] = flags
@@ -256,12 +257,13 @@ internal class PendingFolderPicker(
     }
 
     private fun currentGrants(tree: Uri, grants: FolderGrantAccess): Map<String, Int> {
-        val selected = identity(tree)
+        val selected = observe(tree)
         val result = linkedMapOf<String, Int>()
         grants.persisted().forEach { (uri, flags) ->
-            if (runCatching { identity(uri) }.getOrNull() == selected) {
+            val observed = runCatching { observe(uri) }.getOrNull() ?: return@forEach
+            if (selected.sameTree(observed)) {
                 require(flags in 1..modes) { "Cannot verify current folder access modes" }
-                val value = uri.toString()
+                val value = observed.literal()
                 require(!result.containsKey(value)) { "Cannot verify duplicate folder access" }
                 result[value] = flags
             }
@@ -272,17 +274,9 @@ internal class PendingFolderPicker(
     private fun hasAccess(tree: Uri, grants: FolderGrantAccess) =
         currentGrants(tree, grants)[tree.toString()] == modes
 
-    private fun identity(tree: Uri): Pair<String, String> {
-        validateTree(tree)
-        return tree.authority!! to DocumentsContract.getTreeDocumentId(tree)
-    }
-
-    private fun validateTree(tree: Uri) {
-        require(tree.scheme == "content" && !tree.authority.isNullOrBlank() && DocumentsContract.isTreeUri(tree)) {
-            "Folder result has no valid document provider authority"
-        }
-        require(DocumentsContract.getTreeDocumentId(tree).isNotEmpty()) { "Folder result has no tree identity" }
-    }
+    private fun observe(tree: Uri) = SafTreeObservation.observe(
+        tree, "Folder result has no valid document provider authority", "Folder result has no tree identity",
+    )
 
     private fun save(value: String?) {
         val previous = prefs.getString(key, null)

@@ -345,6 +345,9 @@ internal class NativeSyncScreen(
                 remove("route")
                 remove("new_space_name_editing_account")
                 remove("folder-body-y")
+            } else if (dialog?.isClosingCurrentSharing() == true) {
+                // The chooser owns this accepted exit, but not editor, body-scroll or opener-focus restoration.
+                remove("route")
             }
         }
     }
@@ -580,13 +583,14 @@ internal class NativeSyncScreen(
     }
 
     fun modal(key: String, title: String, guarded: Boolean = false, dismissible: Boolean = true,
-              folderRoute: SyncDialogRoute? = null, cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
-        if (dialog?.key != key || dialog?.folderRoute != folderRoute) {
+              folderRoute: SyncDialogRoute? = null, sharingEntry: SyncDialogRoute.Sharing? = null,
+              cancel: () -> Unit, content: SyncRows.() -> Unit, actions: SyncRows.() -> Unit) {
+        if (dialog?.key != key || dialog?.folderRoute != folderRoute || dialog?.sharingEntry !== sharingEntry) {
             cancelSetupFocusReturn()
             retireDialog()
             dialogInputRevision = inputRevision
             val offset = pendingFolderScroll?.takeIf { it.first == folderRoute }?.second
-            dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel, folderRoute, offset)
+            dialog = SyncNativeDialog(key, view, guarded, theme, { draft.editingAccount = null }, cancel, folderRoute, offset, sharingEntry)
             if (folderRoute != null) pendingFolderScroll = null
         }
         val bodyReady = folderRoute !is SyncDialogRoute.Add ||
@@ -599,8 +603,13 @@ internal class NativeSyncScreen(
         draft.editingAccount = null
     }
 
+    private fun SyncNativeDialog.isClosingCurrentSharing() =
+        sharingEntry != null && sharingEntry === draft.route && isDismissalRequested
+
     fun retireDialog() {
         dialog?.let { current ->
+            // Disposal cancels delivery of the exit callback. Do not reopen that same dismissed chooser.
+            if (current.isClosingCurrentSharing()) draft.route = null
             current.folderRoute?.takeIf { it == draft.route }?.let { pendingFolderScroll = it to current.bodyY }
         }
         field?.captureSelection()

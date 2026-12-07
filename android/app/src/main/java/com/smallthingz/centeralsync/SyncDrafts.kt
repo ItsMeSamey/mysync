@@ -127,7 +127,7 @@ internal class SyncNameField(private val theme: SyncTheme, private val draft: Sy
 
     init {
         addView(group.view)
-        editor.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        editor.inputType = InputType.TYPE_CLASS_TEXT
         editor.setSingleLine(true)
         editor.imeOptions = EditorInfo.IME_ACTION_DONE
         editor.setText(draft.name)

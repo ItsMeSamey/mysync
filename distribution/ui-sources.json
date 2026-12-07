@@ -1,0 +1,60 @@
+{
+  "native-ui": {
+    "repository": "https://github.com/SmallThingz/native-ui",
+    "base_commit": "62be19ef4e5f7addbd4588a145bfa591b7ee0400",
+    "source_tree": "884b8e197e08aca03b4c052c50b2e4f2edbf3a42",
+    "files": {
+      "LICENSE-APACHE": "3758798c35fa6aa351da1b9eb5769a67e850cf5b414a6fb19c9f9b6ca3ad49a8",
+      "LICENSE-MIT": "dc51ca6634394df53bd15a4cd589d13cc2fd5b6b9ed3dfe2b7a44cfeec2977bd",
+      "adapters/iced/Cargo.lock": "1e19974c9f88c13fe5805a3d6ae634d943440594b5912440e6f79eb09c709657",
+      "adapters/iced/Cargo.toml": "70e52db13a42041ebad8358d55f0ec6437542f5af6aca76ca7f9543c79171443",
+      "adapters/iced/src/lib.rs": "8905604a4ab54c22c612524afe506df3f39383431427ad122a7822468508d5b8",
+      "adapters/iced/tests/review_panel.rs": "5bf624cc71d4ceba5a3ed8f1282c4429e76a9a27affb7b9615695ba12dec9c9c",
+      "crates/native-ui-panel-layout/Cargo.toml": "36c2e1db3e9772ffec09cc9b51d41c7dbacd40d5d443412213cbfedf037490b0",
+      "crates/native-ui-panel-layout/src/lib.rs": "97b4ca05f12b32d3754cedb746dc53f18f39a06d722eb23ff7ad38da303a6b59"
+    },
+    "notices": [
+      "LICENSE-APACHE",
+      "LICENSE-MIT"
+    ],
+    "downstream": {
+      "Cargo.toml": "e230a410ae1edeae9ab758216b445e6a62906912385f2cec9eb3d57d87ab1364"
+    }
+  },
+  "native-ui-components": {
+    "repository": "https://github.com/SmallThingz/native-ui-components",
+    "base_commit": "34bf31aff8d93bbb9a23d580f624fe136497c2d9",
+    "source_tree": "cd531a96976ae3771f5f0ceaefdb0d066ce68973",
+    "delivery": "vendored-path",
+    "package_trees": {
+      "app/centeralsync/linux": "c951ad85435bb5eb7017c3ea62094090cf189632"
+    },
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "LICENSES/GPL-3.0.txt": "12ac5047f2af0522f06798b1589ffc4599bc29c91f954d7874e0320634e777c0",
+      "NOTICE": "2cea872b0e0d81e63b9f4039128e2ca5ef47c3fd49a708f318ea4bd3ea4460e0",
+      "app/centeralsync/linux/browse.rs": "1e4985db439865d511a5847d394856feb893de4dc74ae561ca3d5fd7b45be8cd",
+      "app/centeralsync/linux/choice_review.rs": "e296743e1bc9d79635da03aa3b62e03b8c21b7e9272c3ba23811052c2e9f9b80",
+      "app/centeralsync/linux/create_form.rs": "7c6d923c11e0341043ccde449526abdf00488b2b6aefa67d58800a009b16bdcb",
+      "app/centeralsync/linux/desktop_shell.rs": "bc84ec759537445142e4d67875c9b60714a64cd61012c0ccf68e3ea878868e57",
+      "app/centeralsync/linux/setup.rs": "c18bdc31a7d30bd4257e58e55f2632a6a72149c5d9ade836c1c675ba2b510417",
+      "app/centeralsync/linux/startup_surface.rs": "95a5ffdbef5fee71652131813928af84b4a2fe18dbc782e1fde5a0bdc761f900"
+    },
+    "notices": [
+      "LICENSE",
+      "NOTICE",
+      "LICENSES/GPL-3.0.txt"
+    ],
+    "downstream": {
+      "app/centeralsync/linux/Cargo.toml": "ce566e46392e6737a8d0428a8ee8b3c5e4b421d987aa997d5a23029b283669cd"
+    },
+    "upstream_manifests": {
+      "app/centeralsync/linux/Cargo.toml": {
+        "sha256": "8fe937b33f9268e2bed9c11bdf68e32b93ef2dd32ddf903cdf157c39f78e6443",
+        "dependency": "native-ui-iced",
+        "original": "native-ui-iced = { version = \"=0.5.1\", git = \"https://github.com/SmallThingz/native-ui.git\", rev = \"62be19ef4e5f7addbd4588a145bfa591b7ee0400\" }",
+        "replacement": "native-ui-iced = { version = \"=0.5.1\", path = \"../../../../native-ui/adapters/iced\" }"
+      }
+    }
+  }
+}

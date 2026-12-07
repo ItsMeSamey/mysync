@@ -2366,6 +2366,121 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
     }
 
+    @Test fun availableOfferRetainsDetailsAcrossSharingRefreshAndLossOfGroupAccess() {
+        val id = "e".repeat(32)
+        val name = "Shared project"
+        fun group(key: String, label: String, grants: Int?) =
+            JSONObject().put("id", key).put("name", label).apply {
+                grants?.let { count ->
+                    put("resources", JSONArray(listOf("files", "manifest", "entries").take(count).map {
+                        JSONObject().put("app_id", CenteralClient.APP_ID).put("resource_id", "sync/$id/$it")
+                    }))
+                }
+            }
+        lateinit var provider: AccountTestProvider
+        val host = standalone {
+            provider = it
+            it.canWrite = false
+            it.availableResources = syncFixtureResources(app, mapOf(id to name))
+            it.groups = JSONArray().put(group("z", "Zulu", 3)).put(group("b", "Beta   Team", 3))
+                .put(group("zero", "Hidden", 0)).put(group("p", "Aardvark", 1))
+                .put(group("a", "Alpha", 3)).put(group("missing", "Unknown scope", null))
+        }
+        val root = host.get().window.decorView
+        val foreground = owner(host)
+        val cardTag = "card:offer:$TEST_SYNC_ACCOUNT:$id"
+        val initial = "Shared with 3 groups; sharing needs attention; other access unavailable"
+        val preview = "$initial\nGroups: Alpha, Beta Team · +1 more"
+        await("Collapsed available offer did not publish the complete-group preview") {
+            val row = root.findViewWithTag<View>(cardTag)
+            !foreground.state.value.busy && row != null && text(row, preview) != null &&
+                button(row, "Set up folder $name") != null
+        }
+        val card = requireNotNull(root.findViewWithTag<View>(cardTag))
+        val setup = requireNotNull(button(card, "Set up folder $name"))
+        val details = requireNotNull(button(card, "Folder details for $name"))
+        fun label(key: String): TextView? = card.findViewWithTag("text:$key")
+        fun shownText(key: String): String? = label(key)?.takeIf { it.isShown }?.text?.toString()
+        fun groupRows() = card.descendants().filterIsInstance<TextView>()
+            .filter { (it.tag as? String)?.startsWith("text:group:") == true }.toList()
+        fun sameOffer() {
+            assertSame(card, root.findViewWithTag<View>(cardTag))
+            assertSame(details, button(card, "Folder details for $name"))
+            assertSame(setup, button(card, "Set up folder $name"))
+            assertEquals("Folder access: Read only", shownText("access"))
+        }
+        sameOffer()
+        assertEquals(preview, shownText("sharing"))
+        assertNull(label("space"))
+        assertNull(label("account"))
+        assertNull(label("sharing-details"))
+        assertTrue(groupRows().isEmpty())
+
+        val beforeExpand = provider.mutations
+        click(card, "Folder details for $name")
+        await("Offer details did not open on the card") { shownText("sharing-details") == initial }
+        sameOffer()
+        assertEquals(preview, shownText("sharing"))
+        assertEquals(initial, shownText("sharing-details"))
+        assertEquals("Space ID: $id", shownText("space"))
+        assertEquals("Access account ID: $TEST_SYNC_ACCOUNT", shownText("account"))
+        val partial = "Group: Aardvark\nSharing needs attention\nGroup ID: p"
+        val alpha = "Group: Alpha\nShared\nGroup ID: a"
+        val beta = "Group: Beta   Team\nShared\nGroup ID: b"
+        val zulu = "Group: Zulu\nShared\nGroup ID: z"
+        assertEquals(listOf(partial, alpha, beta, zulu), groupRows().map { it.text.toString() })
+        assertTrue(groupRows().all { it.isShown && it.isTextSelectable })
+        assertEquals(beforeExpand, provider.mutations)
+
+        provider.groups = JSONArray().put(group("b", "Beta   Team", 2)).put(group("p", "Aardvark", 3))
+        click(root, "Refresh and sync")
+        val changed = "Shared with 1 group; sharing needs attention"
+        await("Expanded offer did not adopt the changed group grants") {
+            !foreground.state.value.busy && shownText("sharing-details") == changed
+        }
+        sameOffer()
+        assertEquals("$changed\nGroup: Aardvark", shownText("sharing"))
+        assertEquals(listOf("Group: Aardvark\nShared\nGroup ID: p",
+            "Group: Beta   Team\nSharing needs attention\nGroup ID: b"), groupRows().map { it.text.toString() })
+        assertTrue(groupRows().all { it.isShown && it.isTextSelectable })
+
+        provider.beforeRead = { operation ->
+            if (operation == "list_groups") throw SecurityException("This operation is outside the app's approved permissions.")
+        }
+        click(root, "Refresh and sync")
+        val unavailable = "Group sharing status unavailable"
+        await("A group-only refusal did not update the still-expanded offer") {
+            val state = foreground.state.value
+            !state.busy && !state.snapshot.sharingProjectionAvailable && state.snapshot.availableAccessCurrent &&
+                shownText("sharing") == unavailable && shownText("sharing-details") == unavailable
+        }
+        sameOffer()
+        assertEquals(unavailable, shownText("sharing"))
+        assertNotSame(label("sharing"), label("sharing-details"))
+        assertEquals("Access account ID: $TEST_SYNC_ACCOUNT", shownText("account"))
+        assertTrue(groupRows().isEmpty())
+        click(card, "Folder details for $name")
+        await("Collapsing the unavailable offer left expanded identity rows") { label("sharing-details") == null }
+        sameOffer()
+        assertEquals(unavailable, shownText("sharing"))
+        assertNull(label("space"))
+        assertNull(label("account"))
+
+        provider.beforeRead = {}
+        provider.groups = JSONArray()
+        click(root, "Refresh and sync")
+        await("A successful empty group read was treated as unavailable") {
+            val state = foreground.state.value
+            !state.busy && state.snapshot.sharingProjectionAvailable &&
+                shownText("sharing") == "Not shared with a group"
+        }
+        sameOffer()
+        assertNull(label("sharing-details"))
+        assertTrue(groupRows().isEmpty())
+        assertFalse(PendingFolderPicker(prefs).hasPending())
+        assertTrue(SyncRepository(app).sets().isEmpty())
+    }
+
     @Test fun catalogRenameInsertionAndBackRetainTheExactLauncherAndSetupChoice() {
         val id = "e".repeat(32)
         val neighbor = "d".repeat(32)
@@ -2645,6 +2760,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
         assertEquals("", name.text.toString())
         assertTrue("One initial Name focus request is required", name.requestFocus())
         val draft = "R28 held draft"
+        val edited = "$draft!"
         val input = requireNotNull(name.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
         assertTrue("The real Name editor accepts the initial draft", input.commitText(draft, 1))
 
@@ -2713,6 +2829,27 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
                 assertTrue("Unrelated held refresh must keep Name enabled while Choose is disabled", name.isEnabled)
                 assertTrue("Name must keep editing focus during held refresh", name.hasFocus() && decor.findFocus() === name)
                 assertNull("Name must not depart focus during the held interval", firstDeparture)
+
+                // Use the focus owner after the disabled-Choose bind; do not refocus or repair its caret.
+                val focused = requireNotNull(decor.findFocus())
+                assertSame(name, focused)
+                val heldInput = requireNotNull(focused.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+                fun held() = entered.count == 0L && release.count == 1L && providerHeld.get() &&
+                    refreshOwner.state.value.busy && refreshOwner.state.value.completionRevision == revision &&
+                    chooseButton() === choose && !choose.isEnabled && decor.findFocus() === name && name.isEnabled
+                assertTrue("Provider must still be blocked at input dispatch", held())
+                assertTrue("Focused Name accepts input during unrelated refresh", heldInput.commitText("!", 1))
+                await("Held edit appears at the untouched insertion point while refresh still owns the response") {
+                    held() && name.text.toString() == edited && name.selectionStart == edited.length &&
+                        name.selectionEnd == edited.length
+                }
+                requireSameEditor()
+                requireDraft("Edited before release", edited)
+                assertNull(firstDeparture)
+                assertEquals(folders, prefs.getString("sets", null))
+                assertFalse(PendingFolderPicker(prefs).hasPending())
+                assertNull(shadowOf(activity).peekNextStartedActivityForResult())
+                assertTrue("Held edit was observed before releasing the provider", held())
             } catch (failure: Throwable) {
                 firstFailure = failure
             } finally {
@@ -2739,7 +2876,7 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
             }
             firstFailure?.let { throw it }
 
-            requireDraft("Released refresh", draft)
+            requireDraft("Released refresh", edited)
             assertTrue("Selection and input must continue without focus repair", name.isEnabled && decor.findFocus() === name)
             val keyboard = android.view.inputmethod.BaseInputConnection(decor, false)
             val down = android.os.SystemClock.uptimeMillis()
@@ -2748,9 +2885,9 @@ class NativeSyncUiTest : NativeSyncFrameTest() {
                     android.view.KeyEvent.KEYCODE_Z, 0, 0, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
                     android.view.InputDevice.SOURCE_KEYBOARD))
             }
-            await("One unassisted key extends the same draft") { name.text.toString() == "${draft}z" }
+            await("One unassisted key extends the same draft") { name.text.toString() == "${edited}z" }
             requireSameEditor()
-            requireDraft("Unassisted continuation", "${draft}z")
+            requireDraft("Unassisted continuation", "${edited}z")
             assertTrue(name.hasFocus() && decor.findFocus() === name)
             assertNull(firstDeparture)
         } finally {

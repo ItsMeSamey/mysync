@@ -86,6 +86,43 @@ class DocumentSafetyTest {
         provider.add("original.txt", original)
     }
 
+    @Test fun scanRejectsDisplayNameThatInventsAnAncestor() {
+        provider.add("injected/child.txt", incoming)
+        assertThrows(IllegalArgumentException::class.java) { visiblePaths() }
+        assertArrayEquals(incoming, provider.bytes("injected/child.txt"))
+    }
+
+    @Test fun scanRejectsDuplicateFoldersWithDisjointChildren() {
+        val first = provider.addDirectory("docs")
+        val second = provider.addDirectory("docs")
+        provider.add("one.txt", original, first)
+        provider.add("two.txt", incoming, second)
+        assertThrows(IllegalStateException::class.java) { visiblePaths() }
+        assertArrayEquals(original, provider.bytes("one.txt"))
+        assertArrayEquals(incoming, provider.bytes("two.txt"))
+    }
+
+    @Test fun duplicateReservedNamesLeaveOrdinaryFileVisibleAndReportBothBackupIds() {
+        provider.add(".centeralsync-cache", original)
+        provider.add(".centeralsync-cache", incoming)
+        val backupName = ".centeralsync-backup-retained"
+        val first = provider.add(backupName, original)
+        val second = provider.add(backupName, incoming)
+        val reported = mutableListOf<String>()
+
+        val documents = runBlocking {
+            repository.scanTree(tree) { id, name, directory ->
+                assertEquals(backupName, name)
+                assertFalse(directory)
+                reported.add(id)
+            }
+        }
+
+        assertEquals(listOf("original.txt"), documents.map { it.path })
+        assertEquals(listOf(first, second).sorted(), reported.sorted())
+        assertArrayEquals(original, provider.bytes("original.txt"))
+    }
+
     private fun entry(bytes: ByteArray) = Entry(sha256(bytes), bytes.size.toLong(), 123, false, origin,
         chunkCount(bytes.size.toLong(), CHUNK_SIZE), "${sha256(bytes)}-$CHUNK_SIZE")
 

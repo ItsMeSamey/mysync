@@ -380,7 +380,7 @@ fn pending_confirmation_keeps_both_actions_inside_minimum_window() {
     #[derive(Default)]
     struct Probe {
         controls: Vec<(Id, Rectangle)>,
-        texts: Vec<String>,
+        texts: Vec<(String, Rectangle)>,
     }
     impl Operation for Probe {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -391,8 +391,8 @@ fn pending_confirmation_keeps_both_actions_inside_minimum_window() {
                 self.controls.push((id.clone(), bounds));
             }
         }
-        fn text(&mut self, _: Option<&Id>, _: Rectangle, value: &str) {
-            self.texts.push(value.to_string());
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+            self.texts.push((value.to_string(), bounds));
         }
     }
     let expected = pending_fixture(true);
@@ -439,27 +439,26 @@ fn pending_confirmation_keeps_both_actions_inside_minimum_window() {
                 );
                 assert!(bounds.x + bounds.width <= 520.5 && bounds.y + bounds.height <= 480.5);
             }
-            assert!(
-                probe
-                    .texts
-                    .iter()
-                    .any(|text| text.contains("/owned/pending-fixture"))
-            );
+            let field = |prefix: &str| {
+                let mut fields = probe.texts.iter().filter(|(text, _)| text.starts_with(prefix));
+                let found = fields.next().unwrap_or_else(|| panic!("missing {prefix}"));
+                assert!(fields.next().is_none(), "duplicate {prefix}");
+                found
+            };
+            let identity = field("Folder: /owned/pending-fixture");
+            let groups = field("Selected groups: ");
+            assert!(identity.0.contains("\nSpace ID: ") && identity.0.contains("\nAccount: "));
+            assert!(identity.1.y < groups.1.y);
             if action == Action::Retry {
-                assert!(
-                    probe
-                        .texts
-                        .iter()
-                        .any(|text| text.contains(&"b2".repeat(32)))
-                );
+                let account = field("Account to confirm: ");
+                let warning = field("Finish this exact saved setup?");
+                assert!(account.0.ends_with(&"b2".repeat(32)));
+                assert!(groups.1.y < account.1.y && account.1.y < warning.1.y);
             } else {
-                assert!(
-                    probe
-                        .texts
-                        .iter()
-                        .any(|text| text.contains("no grant is revoked"))
-                );
-                assert!(!probe.texts.iter().any(|text| text.contains("was restored")));
+                let warning = field("Cancel this pending setup?");
+                assert!(groups.1.y < warning.1.y);
+                assert!(warning.0.contains("no grant is revoked"));
+                assert!(!probe.texts.iter().any(|(text, _)| text.contains("was restored")));
             }
         }
     }
@@ -489,4 +488,131 @@ pub(super) fn admitted_close_fixture(fails: bool) -> (State, Message) {
         },
     ));
     (state, completion)
+}
+
+
+pub(in crate::ui) fn setup_pair_for_sharing() -> (State, [PendingSyncCreation; 2]) {
+    let origin = pending_fixture_phase(false, true);
+    let replacement = pending_fixture_nonce(false, true, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd");
+    assert!(origin.ready_for_sharing() && replacement.ready_for_sharing());
+    (state_with(&origin), [origin, replacement])
+}
+
+#[test]
+fn setup_flow_pending_review_disables_confirmation_after_account_or_nonce_changes() {
+    use super::super::tests::apply_focus_task;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Id, operation::Focusable};
+    use iced::keyboard::{self as keys, key};
+
+    #[derive(Default)]
+    struct Probe {
+        confirm: Option<Rectangle>,
+        focusable: Vec<Id>,
+        focused: Vec<Id>,
+    }
+    impl Operation for Probe {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, label: &str) {
+            if label == "Finish folder setup" {
+                assert!(self.confirm.replace(bounds).is_none());
+            }
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, control: &mut dyn Focusable) {
+            if let Some(id) = id {
+                self.focusable.push(id.clone());
+                if control.is_focused() {
+                    self.focused.push(id.clone());
+                }
+            }
+        }
+    }
+    fn enter() -> iced::Event {
+        iced::Event::Keyboard(keys::Event::KeyPressed {
+            key: keys::Key::Named(key::Named::Enter),
+            modified_key: keys::Key::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            location: keys::Location::Standard,
+            modifiers: keys::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    let expected = pending_fixture(true);
+    let replacement = pending_fixture_nonce(true, false, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd");
+    assert_eq!(expected.set, replacement.set);
+    assert_ne!(expected, replacement);
+    let mut state = state_with(&expected);
+    let account = state.account_id.clone();
+    let sets = state.sets.clone();
+    state.pending_setup.sequence = 1 << 32;
+    let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+        iced::Font::default(), 16.0.into(), Some("tiny-skia"),
+    ))
+    .unwrap();
+    let size = Size::new(520.0, 480.0);
+    let mut clipboard = iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+    let mut panel = iced_runtime::UserInterface::build(
+        super::super::view(&state), size, Default::default(), &mut renderer,
+    );
+    apply_focus_task(&mut panel, &renderer, keyboard::focus(format!("sync-pending-retry:{expected:?}")));
+    let _ = panel.update(&[enter()], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+    assert!(matches!(messages.as_slice(),
+        [Message::Pending(PendingMessage::Review(row, Action::Retry))] if row == &expected));
+    let cache = panel.into_cache();
+    drop(super::super::update(&mut state, messages.pop().unwrap()));
+    let ticket = (1u64 << 32) + 1;
+    let confirm_id = Id::from(format!("sync-pending-confirm:{ticket}"));
+    let mut review = iced_runtime::UserInterface::build(super::super::view(&state), size, cache, &mut renderer);
+    apply_focus_task(&mut review, &renderer, keyboard::focus(confirm_id.clone()));
+    let _ = review.update(&[enter()], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+    assert!(matches!(messages.as_slice(),
+        [Message::Pending(PendingMessage::Confirm(full))] if *full == ticket));
+    let confirm = messages.pop().unwrap(); // Observe; do not dispatch the current confirmation.
+    let mut cache = review.into_cache();
+    assert_eq!(super::super::update(&mut state, Message::Pending(
+        PendingMessage::Confirm(u64::from(ticket as u32)),
+    )).units(), 0);
+
+    for (account, row) in [(Some("c3".repeat(32)), &expected), (account, &replacement)] {
+        state.account_id = account;
+        observe(&mut state, Ok(vec![row.clone()]));
+        let mut review = iced_runtime::UserInterface::build(super::super::view(&state), size, cache, &mut renderer);
+        apply_focus_task(&mut review, &renderer, keyboard::focus(confirm_id.clone()));
+        let mut probe = Probe::default();
+        review.operate(&renderer, &mut probe);
+        assert!(!probe.focusable.contains(&confirm_id));
+        assert!(probe.focused.is_empty(), "disabled confirmation must not retain focus");
+        let cursor = mouse::Cursor::Available(probe.confirm.unwrap().center());
+        let _ = review.update(
+            &[enter(),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+            cursor, &mut renderer, &mut clipboard, &mut messages,
+        );
+        assert!(messages.is_empty(), "disabled confirmation emitted {messages:?}");
+        cache = review.into_cache();
+        assert_eq!(super::super::update(&mut state, confirm.clone()).units(), 0);
+        assert!(!state.busy && state.pending_setup.operation.is_none());
+        assert_eq!(state.pending_setup.items.as_slice(), std::slice::from_ref(row));
+        assert_eq!(state.sets, sets);
+    }
+
+    let mut review = iced_runtime::UserInterface::build(super::super::view(&state), size, cache, &mut renderer);
+    apply_focus_task(&mut review, &renderer, keyboard::focus(format!("sync-pending-back:{ticket}")));
+    let _ = review.update(&[enter()], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+    assert!(matches!(messages.as_slice(),
+        [Message::Pending(PendingMessage::Back(full))] if *full == ticket));
+    let cache = review.into_cache();
+    let focus = super::super::update(&mut state, messages.pop().unwrap());
+    assert!(state.pending_setup.open && state.pending_setup.review.is_none());
+    let mut panel = iced_runtime::UserInterface::build(super::super::view(&state), size, cache, &mut renderer);
+    apply_focus_task(&mut panel, &renderer, focus);
+    let mut probe = Probe::default();
+    panel.operate(&renderer, &mut probe);
+    assert_eq!(probe.focused, [Id::new("sync-pending-close")]);
 }

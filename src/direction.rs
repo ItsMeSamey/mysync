@@ -484,84 +484,33 @@ pub(super) fn draft_choices(state: &State) -> Element<'_, Message> {
 }
 
 pub(super) fn view(state: &State) -> Element<'_, Message> {
-    let review = state
-        .direction
-        .review
-        .as_ref()
-        .expect("direction review mounted");
-    let mut body = column![
-        text("Review folder direction").size(24),
-        text(format!(
-            "Folder: {}\nSpace ID: {}\nAccount: {}",
-            review.expected.local_root.display(),
-            review.expected.id,
-            review
-                .expected
-                .account_id
-                .as_deref()
-                .unwrap_or("Unconfirmed")
-        ))
-        .wrapping(text::Wrapping::Glyph),
-        text(format!(
-            "Current direction: {}",
-            label(review.expected.mode)
-        ))
-        .size(14),
-    ]
-    .spacing(12)
-    .width(Length::Fill);
-    for mode in [
+    use iced::advanced::widget::Id;
+    use std::borrow::Cow;
+
+    let review = state.direction.review.as_ref().expect("direction review mounted");
+
+    let modes = [
         SyncMode::SendReceive,
         SyncMode::SendOnly,
         SyncMode::ReceiveOnly,
-    ] {
-        let action =
-            (!state.busy && review.phase == Phase::Ready && current(state, &review.expected))
-                .then_some(Message::Direction(DirectionMessage::Choose(
-                    review.ticket,
-                    mode,
-                )));
-        body = body.push(keyboard::keyboard_control(
-            format!("sync-direction-choice:{}:{mode:?}", review.ticket),
-            action.clone(),
-            button(
-                text(format!(
-                    "{}{}",
-                    if review.chosen == mode {
-                        "Selected: "
-                    } else {
-                        ""
-                    },
-                    label(mode)
-                ))
-                .size(14),
-            )
-            .width(Length::Fill)
-            .style(button::secondary)
-            .on_press_maybe(action),
-        ));
-    }
-    body = body.push(
-        text(explanation(review.chosen))
-            .size(13)
-            .wrapping(text::Wrapping::WordOrGlyph),
+    ];
+    let choices = modes.map(|mode| {
+        if review.chosen == mode {
+            Cow::Owned(format!("Selected: {}", label(mode)))
+        } else {
+            Cow::Borrowed(label(mode))
+        }
+    });
+    let title = "Review folder direction";
+    let facts = format!(
+        "Folder: {}\nSpace ID: {}\nAccount: {}",
+        review.expected.local_root.display(),
+        review.expected.id,
+        review.expected.account_id.as_deref().unwrap_or("Unconfirmed")
     );
-    body = body.push(
-        text(COMPATIBILITY)
-            .size(13)
-            .wrapping(text::Wrapping::WordOrGlyph),
-    );
-    body = body.push(text("This changes local sync policy, not sharing permissions. Enabled folders resume ordinary syncing with this direction after the review closes.").size(13));
-    if let Some(outcome) = &review.outcome {
-        body = body.push(text(outcome).wrapping(text::Wrapping::WordOrGlyph));
-    }
-    if let Some(error) = &review.error {
-        body = body.push(
-            text(error)
-                .color(theme(state).palette().danger)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        );
-    }
+    let current_caption = format!("Current direction: {}", label(review.expected.mode));
+    let explanation = explanation(review.chosen);
+    let policy = "This changes local sync policy, not sharing permissions. Enabled folders resume ordinary syncing with this direction after the review closes.";
     let status = match review.phase {
         Phase::Reading => "Checking the current account...",
         Phase::Saving if state.direction.deferred_close.is_some() => {
@@ -570,55 +519,66 @@ pub(super) fn view(state: &State) -> Element<'_, Message> {
         Phase::Saving => "Saving direction...",
         _ => "",
     };
-    body = body.push(text(status).size(13));
-    let cancel = (review.phase != Phase::Saving)
-        .then_some(Message::Direction(DirectionMessage::Cancel(review.ticket)));
-    let confirm = (!state.busy
-        && review.phase == Phase::Ready
-        && review.provider.is_some()
-        && review.chosen != review.expected.mode
-        && current(state, &review.expected))
-    .then_some(Message::Direction(DirectionMessage::Confirm(review.ticket)));
-    let controls = column![
-        keyboard::keyboard_control(
-            format!("sync-direction-cancel:{}", review.ticket),
-            cancel.clone(),
-            button(if review.phase == Phase::Settled {
-                "Close review"
-            } else {
-                "Cancel"
-            })
-            .width(Length::Fill)
-            .style(button::secondary)
-            .on_press_maybe(cancel)
-        ),
-        keyboard::keyboard_control(
-            format!("sync-direction-confirm:{}", review.ticket),
-            confirm.clone(),
-            button("Save this direction")
-                .width(Length::Fill)
-                .style(primary_button_style)
-                .on_press_maybe(confirm)
-        ),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-    keyboard::navigation(
-        None,
-        container(
-            column![
-                scrollable(body)
-                    .id("sync-direction-details")
-                    .height(Length::Fill),
-                controls
-            ]
-            .spacing(12)
-            .height(Length::Fill)
-            .width(Length::Fill),
+    let cancel_caption = if review.phase == Phase::Settled {
+        "Close review"
+    } else {
+        "Cancel"
+    };
+    let confirm_caption = "Save this direction";
+    // Admission is shared by keyboard and pointer for this view only. The
+    // reducer rechecks the ticket, provider, phase and folder on delivery.
+    let ready = !state.busy && review.phase == Phase::Ready && current(state, &review.expected);
+    let ticket = review.ticket;
+    let choose = |mode| (
+        Id::from(format!("sync-direction-choice:{ticket}:{mode:?}")),
+        ready.then_some(Message::Direction(DirectionMessage::Choose(ticket, mode))),
+    );
+    let cancel = || (
+        Id::from(format!("sync-direction-cancel:{ticket}")),
+        (review.phase != Phase::Saving).then_some(Message::Direction(DirectionMessage::Cancel(ticket))),
+    );
+    let confirm = || (
+        Id::from(format!("sync-direction-confirm:{ticket}")),
+        (ready && review.provider.is_some() && review.chosen != review.expected.mode)
+            .then_some(Message::Direction(DirectionMessage::Confirm(ticket))),
+    );
+    let scroll = Id::new("sync-direction-details");
+
+    let surface = {
+        use smallthingz_sync_choice_review::{Control, Labels, Styles, review as screen};
+
+        screen(
+            Labels {
+                title,
+                facts: facts.into(),
+                current: current_caption.into(),
+                choices,
+                explanation,
+                compatibility: COMPATIBILITY,
+                policy,
+                outcome: review.outcome.as_deref(),
+                error: review.error.as_deref(),
+                status,
+                cancel: cancel_caption,
+                confirm: confirm_caption,
+            },
+            Styles {
+                secondary: button::secondary,
+                primary: primary_button_style,
+                surface: raised_surface,
+                danger: theme(state).palette().danger,
+            },
+            scroll,
+            |role| match role {
+                Control::First => choose(modes[0]),
+                Control::Second => choose(modes[1]),
+                Control::Third => choose(modes[2]),
+                Control::Cancel => cancel(),
+                Control::Confirm => confirm(),
+            },
+            keyboard::keyboard_control,
         )
-        .padding(20)
-        .style(raised_surface)
-        .height(Length::Fill)
-        .width(Length::Fill),
-    )
+    };
+
+    keyboard::navigation(None, surface)
 }

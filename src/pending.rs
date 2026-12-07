@@ -1,11 +1,12 @@
 //! Pending setup stays separate from configured folders and automatic sync.
 use super::*;
 use centeralsync_core::PendingSyncCreation;
-use iced::widget::column;
+use iced::advanced::widget::Id;
+use smallthingz_sync_choice_review::setup;
 
 #[cfg(test)]
 #[path = "pending_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 pub type PendingLoad = Result<Vec<PendingSyncCreation>, String>;
 
@@ -182,31 +183,19 @@ pub(super) fn return_from_sharing(
     })
 }
 
-pub(super) fn banner(state: &State) -> Element<'_, Message> {
+pub(super) fn banner_command(state: &State) -> Option<setup::Command<'static, Message>> {
     if state.pending_setup.items.is_empty() && state.pending_setup.load_error.is_none() {
-        return Space::new().height(0).into();
+        return None;
     }
-    let label = if state.pending_setup.load_error.is_some() {
-        "Pending setup needs attention".to_string()
+    let caption = if state.pending_setup.load_error.is_some() {
+        "Pending setup needs attention".into()
     } else {
-        format!("Pending setup ({})", state.pending_setup.items.len())
+        format!("Pending setup ({})", state.pending_setup.items.len()).into()
     };
-    let action = (!state.busy).then_some(Message::Pending(PendingMessage::Open));
-    keyboard::keyboard_control_with_temporary_disable(
-        "sync-pending-open",
-        action.clone(),
-        state.syncing,
-        button(text(label).size(13))
-            .style(button::secondary)
-            .width(Length::Fill)
-            .on_press_maybe(action),
-    )
-}
-
-pub(super) fn header<'a>(state: &'a State, header: Element<'a, Message>) -> Element<'a, Message> {
-    // Keep the header at the same widget-tree position when a refresh adds or
-    // clears the pending-setup banner, preserving the user's existing focus.
-    column![header, banner(state)].spacing(8).into()
+    Some(setup::Command {
+        id: "sync-pending-open".into(), caption,
+        message: (!state.busy).then_some(Message::Pending(PendingMessage::Open)),
+    })
 }
 
 pub(super) fn update(state: &mut State, message: PendingMessage) -> Task<Message> {
@@ -428,202 +417,140 @@ pub(super) fn take_completed_close(state: &mut State) -> Option<iced::window::Id
     state.pending_setup.completed_close.take()
 }
 
-fn pending_details(expected: &PendingSyncCreation) -> Element<'_, Message> {
-    column![
-        text(&expected.set.name).size(20),
-        text(format!(
+fn pending_details(expected: &PendingSyncCreation) -> setup::Folder<'_> {
+    setup::Folder {
+        name: &expected.set.name,
+        identity: format!(
             "Folder: {}\nSpace ID: {}\nAccount: {}",
             expected.set.local_root.display(),
             expected.set.id,
             expected.set.account_id.as_deref().unwrap_or("Unconfirmed")
-        ))
-        .wrapping(text::Wrapping::Glyph),
-        text(format!(
+        )
+        .into(),
+        groups: format!(
             "Selected groups: {}",
             if expected.set.group_ids.is_empty() {
                 "None".into()
             } else {
                 expected.set.group_ids.join(", ")
             }
-        ))
-        .wrapping(text::Wrapping::Glyph),
-        text(
-            "This saved setup may need recovery. Finishing setup does not approve new group access."
         )
-        .size(13),
-    ]
-    .spacing(12)
-    .width(Length::Fill)
-    .into()
+        .into(),
+        recovery: "This saved setup may need recovery. Finishing setup does not approve new group access.",
+    }
 }
 
 pub(super) fn view(state: &State) -> Element<'_, Message> {
-    let mut body = column![text("Pending folder setup").size(24)]
-        .spacing(16)
-        .width(Length::Fill);
-    if let Some(error) = &state.pending_setup.load_error {
-        body = body.push(
-            text(format!(
-                "Pending setup could not be read: {error}. Close and refresh to reload it."
-            ))
-            .wrapping(text::Wrapping::WordOrGlyph),
-        );
-    }
-    let mut controls = column![].spacing(8).width(Length::Fill);
-    if let Some(review) = &state.pending_setup.review {
-        body = body.push(pending_details(&review.expected));
-        if review.action == Action::Retry && review.expected.requires_account_confirmation() {
-            body = body.push(
-                text(format!(
-                    "Account to confirm: {}",
-                    review.account.as_deref().unwrap_or("Unavailable")
-                ))
-                .wrapping(text::Wrapping::Glyph),
-            );
-        }
-        body = body.push(text(match review.action {
-            Action::Retry => "Finish this exact saved setup? Centeral will verify the account, folder and resource identities before making it active.",
-            Action::Cancel if review.expected.restores_unconfirmed_attachment() => "Cancel this account confirmation? Local files and existing folder attachments will be kept. Any Provider resources already created and sharing already approved remain active; no grant is revoked.",
-            Action::Cancel => "Cancel this pending setup? Only its local pending record is removed. Local files and any Provider resources already created will be kept. Any sharing already approved remains active; no grant is revoked.",
-        }).size(14).wrapping(text::Wrapping::WordOrGlyph));
-        if let Some(outcome) = &state.pending_setup.outcome {
-            body = body.push(
-                text(outcome)
-                    .color(if state.pending_setup.failed {
-                        theme(state).palette().danger
-                    } else {
-                        theme(state).palette().text
-                    })
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            );
-        }
-        if state.pending_setup.deferred_close.is_some() {
-            body = body.push(text("Waiting for the setup operation before closing..."));
-        }
-        let back = state
-            .pending_setup
-            .operation
-            .is_none()
-            .then_some(Message::Pending(PendingMessage::Back(review.ticket)));
-        let confirm = (!state.busy
+    let pending = &state.pending_setup;
+    let page = setup::Page {
+        title: "Pending folder setup",
+        scroll: Id::new("sync-pending-details"),
+        secondary: button::secondary,
+        primary: primary_button_style,
+        surface: raised_surface,
+    };
+    let load_error = pending.load_error.as_ref().map(|error| {
+        format!("Pending setup could not be read: {error}. Close and refresh to reload it.").into()
+    });
+
+    let surface = if let Some(review) = &pending.review {
+        let ticket = review.ticket;
+        let retry = review.action == Action::Retry;
+        let confirm = !state.busy
             && !review.consumed
             && current(state, &review.expected, review.action)
-            && (review.action != Action::Retry || review.account == state.account_id))
-            .then_some(Message::Pending(PendingMessage::Confirm(review.ticket)));
-        controls = controls.push(keyboard::keyboard_control(
-            format!("sync-pending-back:{}", review.ticket),
-            back.clone(),
-            button("Back to pending setup")
-                .width(Length::Fill)
-                .style(button::secondary)
-                .on_press_maybe(back),
-        ));
-        controls = controls.push(keyboard::keyboard_control(
-            format!("sync-pending-confirm:{}", review.ticket),
-            confirm.clone(),
-            button(match review.action {
-                Action::Retry => "Finish folder setup",
-                Action::Cancel if review.expected.restores_unconfirmed_attachment() => {
-                    "Cancel account confirmation"
-                }
-                Action::Cancel => "Cancel pending setup",
-            })
-            .width(Length::Fill)
-            .style(primary_button_style)
-            .on_press_maybe(confirm),
-        ));
-    } else {
-        if state.pending_setup.items.is_empty() && state.pending_setup.load_error.is_none() {
-            body = body.push(text("No pending folder setup."));
-        }
-        for expected in &state.pending_setup.items {
-            let retry = (!state.busy && current(state, expected, Action::Retry))
-                .then(|| Message::Pending(PendingMessage::Review(expected.clone(), Action::Retry)));
-            let cancel = (!state.busy && current(state, expected, Action::Cancel)).then(|| {
-                Message::Pending(PendingMessage::Review(expected.clone(), Action::Cancel))
-            });
-            body = body.push(pending_details(expected));
-            if expected.ready_for_sharing() {
-                body = body.push(text("Review each selected group's access, then finish this setup. Existing sharing is not revoked.").size(13));
-                for group_id in &expected.set.group_ids {
-                    let share = (!state.busy && sharing_origin_current(state, expected, group_id))
-                        .then(|| {
-                            Message::Pending(PendingMessage::Share(
-                                expected.clone(),
-                                group_id.clone(),
-                            ))
-                        });
-                    body = body.push(keyboard::keyboard_control(
-                        sharing_control(expected, group_id),
-                        share.clone(),
-                        button(
-                            text(format!("Review sharing\nGroup ID: {group_id}"))
-                                .wrapping(text::Wrapping::Glyph),
-                        )
-                        .style(button::secondary)
-                        .width(Length::Fill)
-                        .on_press_maybe(share),
-                    ));
-                }
-            }
-            body = body.push(keyboard::keyboard_control(
-                format!("sync-pending-retry:{expected:?}"),
-                retry.clone(),
-                button("Review and finish setup")
-                    .style(button::secondary)
-                    .width(Length::Fill)
-                    .on_press_maybe(retry),
-            ));
-            body = body.push(keyboard::keyboard_control(
-                format!("sync-pending-discard:{expected:?}"),
-                cancel.clone(),
-                button(if expected.restores_unconfirmed_attachment() {
-                    "Review canceling account confirmation"
-                } else {
-                    "Review canceling setup"
-                })
-                .style(button::secondary)
-                .width(Length::Fill)
-                .on_press_maybe(cancel),
-            ));
-            if !current(state, expected, Action::Retry) {
-                body = body.push(
-                    text("Refresh Centeral and review the account before finishing this setup.")
-                        .size(12),
-                );
-            }
-            body = body.push(rule::horizontal(1));
-        }
-        let close = state
-            .pending_setup
-            .operation
-            .is_none()
-            .then_some(Message::Pending(PendingMessage::Close));
-        controls = controls.push(keyboard::keyboard_control(
-            "sync-pending-close",
-            close.clone(),
-            button("Close")
-                .style(button::secondary)
-                .width(Length::Fill)
-                .on_press_maybe(close),
-        ));
-    }
-    keyboard::navigation(
-        None,
-        container(
-            column![
-                scrollable(body)
-                    .id("sync-pending-details")
-                    .height(Length::Fill),
-                controls
-            ]
-            .spacing(12)
-            .height(Length::Fill)
-            .width(Length::Fill),
+            && (!retry || review.account == state.account_id);
+        setup::pending_confirmation(
+            page,
+            load_error,
+            setup::Confirmation {
+                folder: pending_details(&review.expected),
+                account: (retry && review.expected.requires_account_confirmation()).then(|| {
+                    format!(
+                        "Account to confirm: {}",
+                        review.account.as_deref().unwrap_or("Unavailable")
+                    )
+                    .into()
+                }),
+                question: match review.action {
+                    Action::Retry => "Finish this exact saved setup? Centeral will verify the account, folder and resource identities before making it active.",
+                    Action::Cancel if review.expected.restores_unconfirmed_attachment() => "Cancel this account confirmation? Local files and existing folder attachments will be kept. Any Provider resources already created and sharing already approved remain active; no grant is revoked.",
+                    Action::Cancel => "Cancel this pending setup? Only its local pending record is removed. Local files and any Provider resources already created will be kept. Any sharing already approved remains active; no grant is revoked.",
+                },
+                outcome: pending.outcome.as_deref().map(|outcome| {
+                    let palette = theme(state).palette();
+                    (outcome, if pending.failed { palette.danger } else { palette.text })
+                }),
+                waiting: pending.deferred_close.is_some()
+                    .then_some("Waiting for the setup operation before closing..."),
+                back: setup::Command {
+                    id: Id::from(format!("sync-pending-back:{ticket}")),
+                    caption: "Back to pending setup".into(),
+                    message: pending.operation.is_none()
+                        .then_some(Message::Pending(PendingMessage::Back(ticket))),
+                },
+                confirm: setup::Command {
+                    id: Id::from(format!("sync-pending-confirm:{ticket}")),
+                    caption: match review.action {
+                        Action::Retry => "Finish folder setup",
+                        Action::Cancel if review.expected.restores_unconfirmed_attachment() => {
+                            "Cancel account confirmation"
+                        }
+                        Action::Cancel => "Cancel pending setup",
+                    }.into(),
+                    message: confirm.then_some(Message::Pending(PendingMessage::Confirm(ticket))),
+                },
+            },
+            keyboard::keyboard_control,
         )
-        .padding(20)
-        .style(raised_surface)
-        .height(Length::Fill)
-        .width(Length::Fill),
-    )
+    } else {
+        let rows = pending.items.iter().map(|expected| {
+            let retry_current = current(state, expected, Action::Retry);
+            let can_cancel = !state.busy && current(state, expected, Action::Cancel);
+            let review = |action| Message::Pending(PendingMessage::Review(expected.clone(), action));
+            setup::Item {
+                folder: pending_details(expected),
+                sharing_hint: expected.ready_for_sharing().then_some(
+                    "Review each selected group's access, then finish this setup. Existing sharing is not revoked.",
+                ),
+                groups: expected.set.group_ids.iter().map(move |group_id| setup::Command {
+                    id: Id::from(sharing_control(expected, group_id)),
+                    caption: format!("Review sharing\nGroup ID: {group_id}").into(),
+                    message: (!state.busy && sharing_origin_current(state, expected, group_id))
+                        .then(|| Message::Pending(PendingMessage::Share(expected.clone(), group_id.clone()))),
+                }),
+                retry: setup::Command {
+                    id: Id::from(format!("sync-pending-retry:{expected:?}")),
+                    caption: "Review and finish setup".into(),
+                    message: (!state.busy && retry_current).then(|| review(Action::Retry)),
+                },
+                discard: setup::Command {
+                    id: Id::from(format!("sync-pending-discard:{expected:?}")),
+                    caption: if expected.restores_unconfirmed_attachment() {
+                        "Review canceling account confirmation"
+                    } else {
+                        "Review canceling setup"
+                    }.into(),
+                    message: can_cancel.then(|| review(Action::Cancel)),
+                },
+                unavailable: (!retry_current)
+                    .then_some("Refresh Centeral and review the account before finishing this setup."),
+            }
+        });
+        setup::pending_list(
+            page,
+            load_error,
+            (pending.items.is_empty() && pending.load_error.is_none())
+                .then_some("No pending folder setup."),
+            rows,
+            setup::Command {
+                id: Id::new("sync-pending-close"),
+                caption: "Close".into(),
+                message: pending.operation.is_none()
+                    .then_some(Message::Pending(PendingMessage::Close)),
+            },
+            keyboard::keyboard_control,
+        )
+    };
+    keyboard::navigation(None, surface)
 }

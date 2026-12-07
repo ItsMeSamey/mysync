@@ -35,6 +35,22 @@ impl Drop for ReleaseReadOnDrop {
     }
 }
 
+// Copy only the synthetic provider's durable data when modelling a restarted process.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProviderImage {
+    resources: BTreeMap<String, ResourceRecord>,
+    records: BTreeMap<String, Vec<Vec<u8>>>,
+    objects: BTreeMap<(String, String), Vec<u8>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mutation {
+    App,
+    Resource,
+    Append,
+    Put,
+}
+
 #[derive(Default)]
 struct RemoteState {
     resources: BTreeMap<String, ResourceRecord>,
@@ -48,13 +64,29 @@ struct RemoteState {
     account_id: Option<String>,
     swap_endpoint_on_identity: Option<(PathBuf, Vec<u8>)>,
     fail_registration: bool,
-    mutations: usize,
+    mutations: Vec<Mutation>,
 }
 
 #[derive(Clone, Default)]
 struct FakeProvider(Arc<Mutex<RemoteState>>);
 
 impl FakeProvider {
+    fn image(&self) -> ProviderImage {
+        let s = self.0.lock().unwrap();
+        ProviderImage {
+            resources: s.resources.clone(),
+            records: s.records.clone(),
+            objects: s.objects.clone(),
+        }
+    }
+
+    fn restore(&self, image: &ProviderImage) {
+        let mut s = self.0.lock().unwrap();
+        s.resources.clone_from(&image.resources);
+        s.records.clone_from(&image.records);
+        s.objects.clone_from(&image.objects);
+    }
+
     fn publish(&self, set_id: &str, path: &str, entry: &ManifestEntry, bytes: Option<&[u8]>) {
         validate_manifest(&Manifest {
             entries: BTreeMap::from([(path.to_owned(), entry.clone())]),
@@ -176,14 +208,15 @@ impl Handler for FakeProvider {
         if state.requests > 512 {
             return rejected("bounded fixture request limit exceeded");
         }
-        if matches!(
-            &request,
-            Request::RegisterApp(_)
-                | Request::RegisterResource(_)
-                | Request::LogAppend { .. }
-                | Request::FilePut { .. }
-        ) {
-            state.mutations += 1;
+        let mutation = match &request {
+            Request::RegisterApp(_) => Some(Mutation::App),
+            Request::RegisterResource(_) => Some(Mutation::Resource),
+            Request::LogAppend { .. } => Some(Mutation::Append),
+            Request::FilePut { .. } => Some(Mutation::Put),
+            _ => None,
+        };
+        if let Some(mutation) = mutation {
+            state.mutations.push(mutation);
         }
         match request {
             Request::Ping => Response::Pong,
@@ -1741,20 +1774,28 @@ where
 
 #[tokio::test]
 async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
-    with_provider(|fixture| async move {
+    with_two_providers(|fixture, source| async move {
+        // A real, independently created bundle can be restored after the absent-bundle check.
+        let (_, existing, _) = source.seed(&[("remote.txt", b"existing bytes")]).await;
+        let image = source.remote.image();
         fixture.write_at("keep.txt", b"local bytes", 10);
         let mut engine = fixture.open();
         let set = engine
-            .add_set(
+            .attach_set(
+                existing.id.clone(),
                 "legacy",
                 fixture.folder.path().canonicalize().unwrap(),
                 vec![],
             )
             .unwrap();
+        assert!(!set.resource_creation_pending);
+        assert!(engine.pending_creations().unwrap().is_empty());
         let config_path = fixture.config.path().join("config.json");
         let mut old: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-        old["sets"][0].as_object_mut().unwrap().remove("account_id");
+        let row = old["sets"][0].as_object_mut().unwrap();
+        row.remove("account_id");
+        row.remove("resource_creation_pending");
         std::fs::write(&config_path, serde_json::to_vec(&old).unwrap()).unwrap();
         drop(engine);
         let before = std::fs::read(&config_path).unwrap();
@@ -1774,14 +1815,22 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
         assert_eq!(std::fs::read(&config_path).unwrap(), before);
         engine.set_enabled(&set.id, false).unwrap();
         let changed = std::fs::read(&config_path).unwrap();
-        assert!(
-            engine
-                .confirm_account(&shown, &"a".repeat(64))
-                .await
-                .is_err()
-        );
+        let stale = engine.confirm_account(&shown, &"a".repeat(64)).await.unwrap_err();
+        assert!(matches!(stale, Error::Centeral(ref s) if s.contains("pending folder setup changed")), "{stale}");
         assert_eq!(std::fs::read(&config_path).unwrap(), changed);
         let reviewed = engine.sets()[0].clone();
+        let error = engine
+            .confirm_account(&reviewed, &"a".repeat(64))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Centeral(ref s) if s.contains("Retry alone cannot create missing legacy resources")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), changed);
+        assert_eq!(fixture.remote.image(), ProviderImage::default());
+        assert!(fixture.remote.0.lock().unwrap().mutations.is_empty());
+        fixture.remote.restore(&image);
         let owned = engine
             .confirm_account(&reviewed, &"a".repeat(64))
             .await
@@ -1792,6 +1841,9 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
             "confirmation must not synchronize"
         );
         let confirmed = std::fs::read(&config_path).unwrap();
+        // Publication registers the app, not the three existing resources or any user data.
+        assert_eq!(fixture.remote.0.lock().unwrap().mutations, [Mutation::App]);
+        assert_eq!(fixture.remote.image(), image);
         assert!(
             engine
                 .confirm_account(&owned, &"b".repeat(64))
@@ -1799,10 +1851,11 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
                 .is_err()
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), confirmed);
-        assert_eq!(fixture.remote.0.lock().unwrap().mutations, 0);
+        assert_eq!(fixture.remote.0.lock().unwrap().mutations, [Mutation::App]);
         engine.endpoint_path = Some(fixture.config.path().join("offline-endpoint"));
         engine.remove_set(&set.id).unwrap();
         assert!(fixture.open().sets().is_empty());
+        assert_eq!(fixture.remote.image(), image);
         assert_eq!(
             std::fs::read(fixture.folder.path().join("keep.txt")).unwrap(),
             b"local bytes"
@@ -1917,7 +1970,7 @@ async fn account_turnover_rejects_saved_sync_and_captured_attach_without_mutatio
             b"account a bytes"
         );
         let other = replacement.remote.0.lock().unwrap();
-        assert_eq!(other.mutations, 0);
+        assert!(other.mutations.is_empty());
         assert!(other.resources.is_empty() && other.objects.is_empty() && other.records.is_empty());
     })
     .await;
@@ -1925,7 +1978,8 @@ async fn account_turnover_rejects_saved_sync_and_captured_attach_without_mutatio
 
 #[tokio::test]
 async fn one_sync_stays_pinned_and_a_same_account_restart_gets_a_fresh_pin() {
-    for same_account in [false, true] {
+    // A new endpoint, the same account, and the same resource identities are distinct facts.
+    for (same_account, same_bundle) in [(false, true), (true, false), (true, true)] {
         with_two_providers(move |first, replacement| async move {
             replacement.remote.0.lock().unwrap().account_id =
                 Some(if same_account { "a" } else { "b" }.repeat(64));
@@ -1944,23 +1998,59 @@ async fn one_sync_stays_pinned_and_a_same_account_restart_gets_a_fresh_pin() {
                 expected.content_hash,
                 digest(b"changed while endpoint is replaced")
             );
-            assert_eq!(
-                replacement.remote.0.lock().unwrap().mutations,
-                0,
-                "an endpoint-file replacement during identity must not redirect later requests"
+            assert!(
+                replacement.remote.0.lock().unwrap().mutations.is_empty(),
+                "the in-flight run must not send writes to the replacement"
             );
-            let result = engine.sync(&set.id).await;
-            if same_account {
-                assert_eq!(result.unwrap().uploaded, 1);
-                assert_eq!(
-                    replacement.remote.reduced(&set.id).entries["keep.txt"],
-                    expected
-                );
-                assert!(replacement.remote.0.lock().unwrap().mutations > 0);
-            } else {
-                assert!(matches!(result, Err(Error::AccountMismatch { .. })));
-                assert_eq!(replacement.remote.0.lock().unwrap().mutations, 0);
+            let first_image = first.remote.image();
+            let first_requests = first.remote.0.lock().unwrap().requests;
+            if same_bundle {
+                replacement.remote.restore(&first_image);
             }
+            let replacement_before = replacement.remote.image();
+            let next_bytes = b"a different edit after the endpoint changed";
+            first.write_at("keep.txt", next_bytes, 80);
+            let config = first.config.path().join("config.json");
+            let state = engine.state_dir().unwrap();
+            let pins = format!("{}.bundle.json", set.id);
+            let pins_before = storage::read_optional(&state, &pins).unwrap().unwrap();
+            let config_before = std::fs::read(&config).unwrap();
+            let manifest = format!("{}.json", set.id);
+            let manifest_before = storage::read_optional(&state, &manifest).unwrap().unwrap();
+            let applied = format!("applied-{}.json", set.id);
+            let applied_before = storage::read_optional(&state, &applied).unwrap();
+
+            let result = engine.sync(&set.id).await;
+            if same_account && same_bundle {
+                assert_eq!(result.unwrap().uploaded, 1);
+                let after = replacement.remote.reduced(&set.id);
+                let newest = &after.entries["keep.txt"];
+                assert_eq!(newest.content_hash, digest(next_bytes));
+                assert_ne!(newest, &expected);
+                let s = replacement.remote.0.lock().unwrap();
+                assert_eq!(s.mutations, [Mutation::App, Mutation::Put, Mutation::Append]);
+                assert_eq!(s.resources, first_image.resources);
+                let object = (files_resource(&set.id), chunk_path("keep.txt", newest, 0));
+                assert_eq!(s.objects[&object].as_slice(), next_bytes);
+            } else {
+                let error = result.unwrap_err();
+                if same_account {
+                    assert!(matches!(error, Error::Centeral(ref s) if s.contains("a previously bound resource is missing")), "{error}");
+                    // App registration precedes bundle validation; no resource registration or data write.
+                    assert_eq!(replacement.remote.0.lock().unwrap().mutations, [Mutation::App]);
+                } else {
+                    assert!(matches!(error, Error::AccountMismatch { .. }), "{error}");
+                    assert!(replacement.remote.0.lock().unwrap().mutations.is_empty());
+                }
+                assert_eq!(replacement.remote.image(), replacement_before);
+                assert_eq!(std::fs::read(&config).unwrap(), config_before);
+                assert_eq!(storage::read_optional(&state, &manifest).unwrap().unwrap(), manifest_before);
+                assert_eq!(storage::read_optional(&state, &applied).unwrap(), applied_before);
+            }
+            assert_eq!(storage::read_optional(&state, &pins).unwrap().unwrap(), pins_before);
+            assert_eq!(std::fs::read(first.folder.path().join("keep.txt")).unwrap(), next_bytes);
+            assert_eq!(first.remote.image(), first_image);
+            assert_eq!(first.remote.0.lock().unwrap().requests, first_requests);
             assert_eq!(
                 engine.sets()[0].account_id.as_deref(),
                 Some("a".repeat(64).as_str())

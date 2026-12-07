@@ -6,7 +6,12 @@ publish = false
 license = "GPL-3.0-only"
 
 [workspace]
-members = [".", "crates/centeralsync-core", "crates/centeralsync-mode"]
+members = ["crates/centeralsync-core", "crates/centeralsync-mode"]
+exclude = [
+    "vendor/native-ui-components/app/centeralsync/linux",
+    "vendor/native-ui/adapters/iced",
+    "vendor/native-ui/crates/native-ui-panel-layout",
+]
 
 [features]
 qa-app-id = ["centeralsync-core/qa-app-id"]
@@ -27,6 +32,7 @@ mundy = { version = "0.2.3", default-features = false, features = ["accent-color
 rfd = "0.15"
 tokio.workspace = true
 futures = "0.3"
+smallthingz-sync-choice-review = { version = "=0.1.0", path = "vendor/native-ui-components/app/centeralsync/linux" }
 
 [dev-dependencies]
 # Exercise the real focus Task against the rebuilt widget tree. Already locked.

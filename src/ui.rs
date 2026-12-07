@@ -21,7 +21,7 @@ use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::theme::Palette;
 use iced::widget::{
-    Sensor, Space, button, checkbox, column, container, row, rule, scrollable, text, text_input,
+    button, container, scrollable, text, text_input,
 };
 use iced::{
     Border, Color, Element, Length, Rectangle, Shadow, Size, Subscription, Task, Theme, Vector,
@@ -1306,42 +1306,6 @@ fn draft_identity(state: &State) -> String {
     }
 }
 
-fn account_status_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
-    let status = match (&set.account_id, &state.account_id) {
-        (Some(saved), Some(current)) if saved == current => format!("Account: {saved}"),
-        (Some(saved), Some(current)) => format!("Saved account: {saved}\nCurrent account: {current}\nSync is paused. Switch Centeral back to the saved account."),
-        (Some(saved), None) => format!("Saved account: {saved}\nSync is paused until this account is available in Centeral."),
-        (None, _) => "Account not confirmed. This folder will not sync automatically. Review the folder and account before enabling sync.".into(),
-    };
-    let mut content = column![
-        text(status)
-            .size(12)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::Glyph)
-    ]
-    .spacing(10);
-    if set.account_id.is_none() {
-        if let Some(account_id) = &state.account_id {
-            let review = AccountConfirmation {
-                set: set.clone(),
-                account_id: account_id.clone(),
-            };
-            let action = (!state.busy).then_some(Message::ReviewAccount(review));
-            content = content.push(keyboard::keyboard_control(
-                format!("sync-review-account:{}:{}", set.id, account_id),
-                action.clone(),
-                button("Review account…")
-                    .style(button::secondary)
-                    .on_press_maybe(action),
-            ));
-        } else {
-            content =
-                content.push(text("Connect Centeral, then refresh to review an account.").size(12));
-        }
-    }
-    content.width(Length::Fill).into()
-}
-
 fn confirmation_control_id(review: &AccountConfirmation) -> String {
     // Bind a retained press to the entire displayed row and the explicit account.
     format!(
@@ -1350,67 +1314,27 @@ fn confirmation_control_id(review: &AccountConfirmation) -> String {
     )
 }
 
-fn account_review_view<'a>(
-    state: &'a State,
-    review: &'a AccountConfirmation,
-) -> Element<'a, Message> {
-    let fields = column![
-        text("Confirm account for this folder").size(24),
-        text("This folder has no saved account. Confirm only if this account owns the intended sync space. Confirmation enables ordinary automatic sync for an enabled folder. Files may be uploaded, downloaded or removed during that sync.").size(14),
-        text(format!("Folder: {}", review.set.local_root.display())).wrapping(text::Wrapping::Glyph),
-        text(format!("Space: {}\nSpace ID: {}", review.set.name, review.set.id)).wrapping(text::Wrapping::Glyph),
-        text(format!("Account: {}", review.account_id)).wrapping(text::Wrapping::Glyph),
-        text(if review_is_current(state, review) { String::new() } else { "The account or saved folder changed. Cancel and review the current folder again.".into() }).size(13),
-        text(state.notice.as_deref().unwrap_or_default()).size(13).wrapping(text::Wrapping::Glyph),
-        container(Space::new().height(0)),
-    ].spacing(16).width(Length::Fill);
-    let cancel = state
-        .confirming_account
-        .is_none()
-        .then_some(Message::CancelAdd);
-    let confirm = (!state.busy && review_is_current(state, review))
-        .then(|| Message::ConfirmAccount(review.clone()));
-    let controls = column![
-        keyboard::keyboard_control(
-            "sync-account-cancel",
-            cancel.clone(),
-            button("Cancel")
-                .style(button::secondary)
-                .on_press_maybe(cancel)
-                .width(Length::Fill)
-        ),
-        keyboard::keyboard_control(
-            confirmation_control_id(review),
-            confirm.clone(),
-            button(text(if state.confirming_account.is_some() {
-                "Confirming…"
-            } else {
-                "Confirm this account"
-            }))
-            .style(primary_button_style)
-            .on_press_maybe(confirm)
-            .width(Length::Fill)
-        ),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-    container(
-        column![
-            scrollable(fields)
-                .id("sync-account-details")
-                .height(Length::Fill),
-            controls
-        ]
-        .spacing(16)
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .max_width(620),
-    )
-    .padding(24)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(raised_surface)
-    .into()
+fn account_review_view<'a>(state: &'a State, review: &'a AccountConfirmation) -> Element<'a, Message> {
+    use smallthingz_sync_choice_review::{desktop_shell, setup::Command};
+    let current = review_is_current(state, review);
+    desktop_shell::account(desktop_shell::Account {
+        title: "Confirm account for this folder",
+        warning: "This folder has no saved account. Confirm only if this account owns the intended sync space. Confirmation enables ordinary automatic sync for an enabled folder. Files may be uploaded, downloaded or removed during that sync.",
+        folder: format!("Folder: {}", review.set.local_root.display()),
+        space: format!("Space: {}\nSpace ID: {}", review.set.name, review.set.id),
+        account: format!("Account: {}", review.account_id),
+        stale: if current { "" } else { "The account or saved folder changed. Cancel and review the current folder again." },
+        notice: state.notice.as_deref().unwrap_or_default(), scroll: "sync-account-details".into(),
+        cancel: Command {
+            id: "sync-account-cancel".into(), caption: "Cancel".into(),
+            message: state.confirming_account.is_none().then_some(Message::CancelAdd),
+        },
+        confirm: Command {
+            id: confirmation_control_id(review).into(),
+            caption: (if state.confirming_account.is_some() { "Confirming…" } else { "Confirm this account" }).into(),
+            message: (!state.busy && current).then(|| Message::ConfirmAccount(review.clone())),
+        },
+    }, primary_button_style, raised_surface, |id, msg, b| keyboard::keyboard_control(id, msg, b))
 }
 
 async fn confirm_account(review: AccountConfirmation) -> Result<Loaded, String> {
@@ -1462,107 +1386,40 @@ const MAIN_VIEW_PADDING: f32 = 20.0;
 const COMPACT_WINDOW_WIDTH: f32 = 850.0;
 
 fn main_header<'a>(
-    state: &'a State,
-    current_theme: &Theme,
-    available_width: f32,
+    state: &'a State, current_theme: &Theme, available_width: f32,
 ) -> Element<'a, Message> {
-    let identity = row![
-        row![
-            logo(state.accent),
-            text(centeralsync_core::APP_DISPLAY_NAME).size(18)
-        ]
-        .spacing(10),
-        Space::new().width(Length::Fill),
-        text(if state.discovering {
-            "Checking Centeral…"
-        } else if state.online {
-            "Centeral ready"
-        } else {
-            "Centeral offline"
-        })
-        .size(12)
-        .color(if state.discovering {
-            readable_neutral_text(
-                current_theme,
-                current_theme.extended_palette().background.weak.text,
-            )
-        } else if state.online {
-            readable_neutral_text(current_theme, state.accent)
-        } else {
-            readable_neutral_text(current_theme, current_theme.palette().danger)
-        }),
-    ]
-    .align_y(iced::Alignment::Center)
-    .spacing(12);
-    let actions = row![
-        {
-            let action = (!state.busy).then_some(Message::Refresh);
-            keyboard::keyboard_control_with_temporary_disable(
-                "sync-refresh",
-                action.clone(),
-                state.syncing
-                    || (state.busy && state.pending_control == Some(PendingControl::Refresh)),
-                button(
-                    text(if state.discovering {
-                        "Checking…"
-                    } else {
-                        "Refresh"
-                    })
-                    .size(13),
-                )
-                .style(button::secondary)
-                .on_press_maybe(action),
-            )
+    use smallthingz_sync_choice_review::{desktop_shell, setup::Command};
+    let (status, requested) = if state.discovering {
+        ("Checking Centeral…", current_theme.extended_palette().background.weak.text)
+    } else if state.online {
+        ("Centeral ready", state.accent)
+    } else {
+        ("Centeral offline", current_theme.palette().danger)
+    };
+    let add = (!state.busy || state.syncing).then_some(Message::Add);
+    let h = desktop_shell::Header {
+        logo: logo(state.accent), name: centeralsync_core::APP_DISPLAY_NAME,
+        status, color: readable_neutral_text(current_theme, requested),
+        refresh: Command {
+            id: "sync-refresh".into(),
+            caption: (if state.discovering { "Checking…" } else { "Refresh" }).into(),
+            message: (!state.busy).then_some(Message::Refresh),
         },
-        {
-            let action = (!state.busy && state.account_review.is_none() && has_sync_targets(state))
-                .then_some(Message::SyncAll);
-            keyboard::keyboard_control_with_temporary_disable(
-                format!("centeralsync-control-0:{:?}", state.account_id),
-                action.clone(),
-                state.syncing,
-                button(text("Sync now").size(13))
-                    .style(button::secondary)
-                    .on_press_maybe(action),
-            )
+        sync: Command {
+            id: format!("centeralsync-control-0:{:?}", state.account_id).into(),
+            caption: "Sync now".into(),
+            message: (!state.busy && state.account_review.is_none() && has_sync_targets(state)).then_some(Message::SyncAll),
         },
-        {
-            let action = (!state.busy || state.syncing).then_some(Message::Add);
-            keyboard::keyboard_control(
-                format!(
-                    "centeralsync-control-1:{}",
-                    keyboard_target(action.as_ref())
-                ),
-                action.clone(),
-                button(text("Add folder").size(13))
-                    .style(move |theme, status| {
-                        if state.online {
-                            primary_button_style(theme, status)
-                        } else {
-                            button::secondary(theme, status)
-                        }
-                    })
-                    .on_press_maybe(action),
-            )
+        add: Command {
+            id: format!("centeralsync-control-1:{}", keyboard_target(add.as_ref())).into(),
+            caption: "Add folder".into(), message: add,
         },
-    ]
-    .align_y(iced::Alignment::Center)
-    .spacing(12);
-    // The canvas has already applied its horizontal insets. Keep the same
-    // children in both layouts so Iced can retain the toolbar's widget state.
-    let header_content: Element<'_, Message> =
-        if available_width < COMPACT_WINDOW_WIDTH - 2.0 * MAIN_VIEW_PADDING {
-            column![identity, actions].spacing(12).into()
-        } else {
-            row![identity.width(Length::Fill), actions]
-                .spacing(12)
-                .align_y(iced::Alignment::Center)
-                .into()
-        };
-    container(header_content)
-        .padding([12, 16])
-        .style(floating_bar)
-        .into()
+        keep_refresh_focus: state.syncing || (state.busy && state.pending_control == Some(PendingControl::Refresh)),
+        keep_sync_focus: state.syncing,
+    };
+    desktop_shell::header(h, available_width < COMPACT_WINDOW_WIDTH - 2.0 * MAIN_VIEW_PADDING,
+        floating_bar, if state.online { primary_button_style } else { button::secondary },
+        |id, msg, retain, b| keyboard::keyboard_control_with_temporary_disable(id, msg, retain, b))
 }
 
 fn main_body<'a>(
@@ -1574,34 +1431,19 @@ fn main_body<'a>(
     let detail = if let Some(review) = &state.account_review {
         account_review_view(state, review)
     } else if state.creating {
-        create_view(state)
+        create_view(state, current_theme)
     } else if let Some(set) = selected_set(state) {
         detail_view(state, set, current_theme, compact)
     } else {
         empty_view(state, current_theme)
     };
-    let body: Element<'_, Message> = if ((state.creating || state.account_review.is_some()) && compact)
-        || (state.sets.is_empty() && state.available.is_empty())
-    {
-        // Keep detail at child 1 across responsive and discovery changes.
-        // from_vec retains the zero-width slot that Row::push would discard.
-        iced::widget::Row::from_vec(vec![Space::new().width(0).into(), detail])
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .into()
-    } else if compact {
-        column![sidebar(state, current_theme, compact), detail]
-            .spacing(16)
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .into()
-    } else {
-        row![sidebar(state, current_theme, compact), detail]
-            .spacing(24)
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .into()
-    };
+    let has_rows = !state.sets.is_empty() || !state.available.is_empty();
+    let show_list = has_rows && !(compact && (state.creating || state.account_review.is_some()));
+    let body = smallthingz_sync_choice_review::browse::panes(
+        compact,
+        show_list.then(|| sidebar(state, current_theme, compact)),
+        detail,
+    );
 
     Element::new(BrowseViewportMemory {
         phase: if state.account_review.is_some()
@@ -1639,23 +1481,11 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .height(Length::Shrink);
     let body = iced::widget::responsive(move |size| main_body(state, &current_theme, size.width))
         .height(Length::Fill);
-    keyboard::navigation(
-        None,
-        container(
-            column![
-                column![pending::header(state, header.into()), body]
-                    .spacing(20)
-                    .height(Length::Fill),
-                foreground_error_view(state),
-            ]
-            .spacing(if state.action_error.is_some() { 8 } else { 0 })
-            .height(Length::Fill),
-        )
-        .padding(MAIN_VIEW_PADDING)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(canvas),
-    )
+    keyboard::navigation(None, smallthingz_sync_choice_review::desktop_shell::frame(
+        header.into(), pending::banner_command(state), body.into(), foreground_error_view(state),
+        MAIN_VIEW_PADDING, canvas,
+        |id, msg, b| keyboard::keyboard_control_with_temporary_disable(id, msg, state.syncing, b),
+    ))
 }
 
 // Only the two browsing viewports survive an abandoned Add form. Widget trees,
@@ -2239,144 +2069,64 @@ impl Widget<Message, Theme, iced::Renderer> for SidebarRows<'_> {
 }
 
 fn sidebar<'a>(state: &'a State, current_theme: &Theme, compact: bool) -> Element<'a, Message> {
+    use smallthingz_sync_choice_review::browse::list;
+
     let palette = current_theme.extended_palette();
-    let muted = muted_color(state, current_theme, palette.background.base.color);
-    let selected_muted = muted_color(state, current_theme, palette.background.strong.color);
-    let mut list = column![section_label("SYNC SPACES")].spacing(6);
-    for set in &state.sets {
-        let selected = state.selected.as_deref() == Some(&set.id) && !state.creating;
-        let initial = set.name.chars().next().unwrap_or('S').to_string();
-        let item = {
-            let action = state
-                .form_operation
-                .is_none()
-                .then_some(())
-                .filter(|_| state.confirming_account.is_none())
-                .map(|_| Message::Select(set.id.clone()));
-            keyboard::keyboard_control(
-                format!(
-                    "centeralsync-control-2:{}",
-                    keyboard_target(action.as_ref())
-                ),
-                action.clone(),
-                button(
-                    row![
-                        container(text(initial).size(13))
-                            .width(32)
-                            .height(32)
-                            .center_x(32)
-                            .center_y(32)
-                            .style(move |theme| monogram(theme, selected)),
-                        column![
-                            text(&set.name)
-                                .size(14)
-                                .wrapping(text::Wrapping::WordOrGlyph),
-                            text(format!(
-                                "Account: {}",
-                                set.account_id.as_deref().unwrap_or("not confirmed")
-                            ))
-                            .size(11)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::Glyph)
-                            .color(if selected {
-                                selected_muted
-                            } else {
-                                muted
-                            }),
-                            text(short_path(&set.local_root))
-                                .size(11)
-                                .color(if selected { selected_muted } else { muted }),
-                            text(format!("Space ID: {}", set.id))
-                                .size(11)
-                                .width(Length::Fill)
-                                .wrapping(text::Wrapping::Glyph)
-                                .color(if selected { selected_muted } else { muted }),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        text(if set.enabled { "↕" } else { "—" }).color(state.accent),
-                    ]
-                    .align_y(iced::Alignment::Center)
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding(9)
-                .style(move |theme, status| nav_button(theme, status, selected))
-                .on_press_maybe(action),
-            )
-        };
-        list = list.push(item);
-    }
-    if !state.available.is_empty() {
-        list = list
-            .push(Space::new().height(14))
-            .push(section_label("AVAILABLE"));
-        for available in &state.available {
-            list = list.push({
-                let action = (!state.busy
-                    && state.account_id.as_deref() == Some(available.account_id.as_str()))
-                .then(|| Message::Attach(available.clone()));
-                keyboard::keyboard_control_with_temporary_disable(
-                    format!(
-                        "centeralsync-control-3:{}:{}",
-                        available.account_id, available.id
-                    ),
-                    action.clone(),
-                    state.syncing,
-                    button(
-                        row![
-                            text("＋").color(state.accent),
-                            column![
-                                text(&available.name)
-                                    .size(13)
-                                    .wrapping(text::Wrapping::WordOrGlyph),
-                                text(format!("Account: {}", available.account_id))
-                                    .size(11)
-                                    .width(Length::Fill)
-                                    .wrapping(text::Wrapping::Glyph)
-                                    .color(muted),
-                                text(format!("Space ID: {}", available.id))
-                                    .size(11)
-                                    .width(Length::Fill)
-                                    .wrapping(text::Wrapping::Glyph)
-                                    .color(muted),
-                            ]
-                            .spacing(3)
-                            .width(Length::Fill),
-                            text("Attach").size(11).color(muted),
-                        ]
-                        .spacing(9),
-                    )
-                    .padding(9)
-                    .width(Length::Fill)
-                    .style(button::text)
-                    .on_press_maybe(action),
-                )
-            });
+    let styles = list::Styles {
+        muted: muted_color(state, current_theme, palette.background.base.color),
+        selected_muted: muted_color(state, current_theme, palette.background.strong.color),
+        accent: state.accent,
+        monogram,
+        saved: nav_button,
+        available: button::text,
+    };
+    let saved = state.sets.iter().map(|set| {
+        let action = (state.form_operation.is_none() && state.confirming_account.is_none())
+            .then(|| Message::Select(set.id.clone()));
+        list::Saved {
+            labels: list::Labels {
+                name: &set.name,
+                account: format!("Account: {}", set.account_id.as_deref().unwrap_or("not confirmed")).into(),
+                identity: format!("Space ID: {}", set.id).into(),
+            },
+            initial: set.name.chars().next().unwrap_or('S'),
+            path: short_path(&set.local_root).into(),
+            indicator: if set.enabled { "↕" } else { "—" },
+            selected: state.selected.as_deref() == Some(&set.id) && !state.creating,
+            command: list::Command {
+                id: format!("centeralsync-control-2:{}", keyboard_target(action.as_ref())).into(),
+                action,
+                retain_focus: false,
+            },
         }
-    }
+    });
+    let available = state.available.iter().map(|set| list::Available {
+        labels: list::Labels {
+            name: &set.name,
+            account: format!("Account: {}", set.account_id).into(),
+            identity: format!("Space ID: {}", set.id).into(),
+        },
+        glyph: "＋",
+        caption: "Attach",
+        command: list::Command {
+            id: format!("centeralsync-control-3:{}:{}", set.account_id, set.id).into(),
+            action: (!state.busy && state.account_id.as_deref() == Some(set.account_id.as_str()))
+                .then(|| Message::Attach(set.clone())),
+            retain_focus: state.syncing,
+        },
+    });
+    let content = list::rows(
+        list::Headings { saved: "SYNC SPACES", available: "AVAILABLE" },
+        styles,
+        saved,
+        available,
+        keyboard::keyboard_control_with_temporary_disable,
+    );
     let rows = Element::new(SidebarRows {
         keys: sidebar_row_keys(state),
-        content: list.into(),
+        content,
     });
-    container(
-        scrollable(rows)
-            .id("sync-sidebar-scroll")
-            .height(Length::Fill),
-    )
-    .id("sync-sidebar")
-    .width(if compact {
-        Length::Fill
-    } else {
-        300.into()
-    })
-    .height(if compact {
-        120.into()
-    } else {
-        Length::Fill
-    })
-    .padding([8, 4])
-    .into()
+    list::viewport("sync-sidebar".into(), "sync-sidebar-scroll".into(), compact, rows)
 }
 
 fn detail_view<'a>(
@@ -2385,9 +2135,17 @@ fn detail_view<'a>(
     current_theme: &Theme,
     compact: bool,
 ) -> Element<'a, Message> {
+    use smallthingz_sync_choice_review::browse::detail;
+
     let palette = current_theme.extended_palette();
-    let muted = muted_color(state, current_theme, palette.background.weak.color);
-    let notice_muted = muted_color(state, current_theme, palette.background.strong.color);
+    let styles = detail::Styles {
+        accent: state.accent,
+        muted: muted_color(state, current_theme, palette.background.weak.color),
+        notice_muted: muted_color(state, current_theme, palette.background.strong.color),
+        icon: accent_well,
+        notice: soft_surface,
+        surface: raised_surface,
+    };
     let groups = set
         .group_ids
         .iter()
@@ -2400,7 +2158,7 @@ fn detail_view<'a>(
         .map(|group| group.name.as_str())
         .collect::<Vec<_>>();
     let group_selection = if set.group_ids.is_empty() {
-        "None".to_string()
+        "None".into()
     } else if groups.len() != set.group_ids.len() {
         format!("{} selected groups", set.group_ids.len())
     } else {
@@ -2410,182 +2168,107 @@ fn detail_view<'a>(
         .last_sync_ms
         .map(relative_time)
         .unwrap_or_else(|| "Not synced yet".into());
-    let heading = row![
-        container(text("↕").size(28).color(state.accent))
-            .width(60)
-            .height(60)
-            .center_x(60)
-            .center_y(60)
-            .style(accent_well),
-        column![
-            text(&set.name)
-                .size(28)
-                .wrapping(text::Wrapping::WordOrGlyph),
-            text(set.local_root.display().to_string())
-                .size(12)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .color(muted),
-            text(format!("Space ID: {}", set.id))
-                .size(12)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::Glyph)
-                .color(muted),
-        ]
-        .spacing(5)
-        .width(Length::Fill),
-    ]
-    .align_y(iced::Alignment::Center)
-    .spacing(16)
-    .width(Length::Fill);
+    let account = match (&set.account_id, &state.account_id) {
+        (Some(saved), Some(current)) if saved == current => format!("Account: {saved}").into(),
+        (Some(saved), Some(current)) => format!("Saved account: {saved}\nCurrent account: {current}\nSync is paused. Switch Centeral back to the saved account.").into(),
+        (Some(saved), None) => format!("Saved account: {saved}\nSync is paused until this account is available in Centeral.").into(),
+        (None, _) => "Account not confirmed. This folder will not sync automatically. Review the folder and account before enabling sync.".into(),
+    };
+    let account_action = match (&set.account_id, &state.account_id) {
+        (None, Some(account_id)) => {
+            let action = (!state.busy).then_some(());
+            let button = detail::action("Review account…", action, button::secondary);
+            detail::AccountAction::Review(keyboard::keyboard_control(
+                format!("sync-review-account:{}:{}", set.id, account_id),
+                action,
+                button,
+            ).map(move |()| Message::ReviewAccount(AccountConfirmation {
+                set: set.clone(), account_id: account_id.clone(),
+            })))
+        }
+        (None, None) => detail::AccountAction::Prompt(
+            "Connect Centeral, then refresh to review an account.",
+        ),
+        _ => detail::AccountAction::None,
+    };
     let sync = {
         let label = sync_action_label(state, set);
         let action = (!state.busy && can_sync(set, state.account_id.as_deref()))
             .then(|| Message::Sync(set.id.clone()));
+        let discovering = state.discovering;
+        let button = detail::action(label, action.clone(), move |theme, status| {
+            sync_button_style(theme, status, label, discovering)
+        });
         keyboard::keyboard_control_with_temporary_disable(
             format!("centeralsync-control-4:{}:{:?}", set.id, set.account_id),
-            action.clone(),
+            action,
             state.syncing,
-            button(text(label))
-                .style(move |theme, status| {
-                    sync_button_style(theme, status, label, state.discovering)
-                })
-                .on_press_maybe(action),
+            button,
         )
     };
-    let hero: Element<'_, Message> = if compact {
-        column![heading, sync]
-            .spacing(16)
-            .width(Length::Fill)
-            .into()
-    } else {
-        row![heading, sync]
-            .align_y(iced::Alignment::Center)
-            .spacing(16)
-            .width(Length::Fill)
-            .into()
+    let open = {
+        let action = Some(Message::OpenFolder(set.local_root.clone()));
+        let button = detail::action("Open folder", action.clone(), button::secondary);
+        keyboard::keyboard_control(open_folder_control_id(set), action, button)
     };
-    let metrics: Element<'_, Message> = if compact {
-        column![
-            metric("GROUPS SELECTED HERE", group_selection),
-            metric("LAST SYNC", last_sync),
-            metric("MODE", set.mode.to_string()),
-        ]
-        .spacing(16)
-        .into()
-    } else {
-        row![
-            metric("GROUPS SELECTED HERE", group_selection),
-            metric("LAST SYNC", last_sync),
-            metric("MODE", set.mode.to_string()),
-        ]
-        .spacing(36)
-        .into()
-    };
-    let notice: Element<'_, Message> = state.notice.as_ref().map_or_else(
-        || Space::new().height(0).into(),
-        |notice| {
-            container(
-                text(if state.syncing && !state.discovering {
-                    format!("Previous status: {notice}")
-                } else {
-                    notice.clone()
-                })
-                .size(12)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .color(notice_muted),
-            )
-            .padding([10, 12])
-            .style(soft_surface)
-            .into()
-        },
-    );
-    let guidance = text("Downloads are verified before replacing your files. Linked devices are included when syncing; existing Centeral group shares remain active.")
-        .size(11)
-        .color(muted)
-        .width(Length::Fill);
+    let path = set.local_root.display().to_string();
     let remove = {
         let action = (!state.busy).then_some(());
         keyboard::keyboard_control_with_temporary_disable(
             remove_control_id(set),
             action,
             retain_remove_focus(state, set),
-            button(
-                column![
-                    text(format!("Remove “{}” from this device", set.name))
-                        .size(12)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text(set.local_root.display().to_string())
-                        .size(11)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::Glyph),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .style(button::danger)
-            .on_press_maybe(action),
+            detail::remove_button(
+                format!("Remove “{}” from this device", set.name),
+                path.clone(),
+                action,
+                button::danger,
+            ),
         )
-        // Both pointer and keyboard activation capture the row shown by this
-        // control. Clone its snapshot only when a removal is requested.
         .map(move |()| Message::Remove(set.clone()))
     };
-    let footer: Element<'_, Message> = if compact {
-        column![guidance, remove]
-            .spacing(12)
-            .width(Length::Fill)
-            .into()
-    } else {
-        row![guidance, remove]
-            .spacing(12)
-            .align_y(iced::Alignment::Center)
-            .width(Length::Fill)
-            .into()
-    };
-    let content = column![
-        hero,
-        account_status_view(state, set),
-        Space::new().height(18),
-        rule::horizontal(1),
-        Space::new().height(18),
-        metrics,
-        direction::entry(state, set),
-        sharing::choices(state, set),
-        Space::new().height(22),
-        notice,
-        container(Space::new().height(0)),
-        text(if set.preserved_copies.is_empty() {
-            String::new()
+    let notice = state.notice.as_deref().map(|notice| {
+        if state.syncing && !state.discovering {
+            format!("Previous status: {notice}").into()
         } else {
-            let copy_label = if set.preserved_copies.len() == 1 { "copy" } else { "copies" };
-            format!("{} prior {copy_label} recorded for review. Show hidden files in this folder to inspect .centeralsync-preserved-* directories.", set.preserved_copies.len())
-        }).size(12),
-        {
-            let action = Some(Message::OpenFolder(set.local_root.clone()));
-            keyboard::keyboard_control(
-                open_folder_control_id(set),
-                action.clone(),
-                button("Open folder").style(button::secondary).on_press_maybe(action),
-            )
+            notice.into()
+        }
+    });
+    let preserved = if set.preserved_copies.is_empty() {
+        "".into()
+    } else {
+        let copy_label = if set.preserved_copies.len() == 1 { "copy" } else { "copies" };
+        format!("{} prior {copy_label} recorded for review. Show hidden files in this folder to inspect .centeralsync-preserved-* directories.", set.preserved_copies.len()).into()
+    };
+
+    detail::view(
+        detail::Labels {
+            glyph: "↕",
+            title: &set.name,
+            path,
+            identity: format!("Space ID: {}", set.id),
+            account,
+            metrics: [
+                ("GROUPS SELECTED HERE", group_selection),
+                ("LAST SYNC", last_sync),
+                ("MODE", set.mode.to_string()),
+            ],
+            notice,
+            preserved,
+            guidance: "Downloads are verified before replacing your files. Linked devices are included when syncing; existing Centeral group shares remain active.",
         },
-        Space::new().height(18),
-        footer,
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-    container(
-        scrollable(content)
-            .id(folder_detail_scroll_id(set))
-            .spacing(0),
+        detail::Parts {
+            sync,
+            account_action,
+            direction: direction::entry(state, set),
+            sharing: sharing::choices(state, set),
+            open,
+            remove,
+        },
+        styles,
+        iced::advanced::widget::Id::from(folder_detail_scroll_id(set)),
+        compact,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(28)
-    .style(raised_surface)
-    .into()
 }
 
 fn can_choose_group(state: &State, group: &GroupRecord) -> bool {
@@ -2596,238 +2279,83 @@ fn can_choose_group(state: &State, group: &GroupRecord) -> bool {
             .is_some_and(|account| can_share_new_space(group, account))
 }
 
-fn create_view(state: &State) -> Element<'_, Message> {
-    let current_theme = theme(state);
-    let title = if state.pending_attach.is_some() {
-        "Attach sync space"
-    } else {
-        "New sync space"
+fn create_view<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> {
+    use smallthingz_sync_choice_review::{
+        create_form::{self, Actions, Fields, Group, Styles},
+        setup::Command,
     };
-    let folder_action_label = match state.form_operation {
-        Some(FormOperation::Choosing(_)) => "Choosing folder…",
-        Some(FormOperation::Saving(_)) if state.draft_account_id.is_some() => "Saving and syncing…",
-        Some(FormOperation::Saving(_)) => "Saving folder…",
-        None => "Choose folder…",
-    };
-    let mut groups = column![
-        section_label("ADD GROUP SHARES"),
-        text("Save your group choices, then review sharing on the folder page. Saving does not grant access; existing group shares stay active.")
-            .size(12)
-            .width(Length::Fill),
-    ]
-    .spacing(8);
-    groups = groups.push(
-        row![
-            text("Your linked devices").size(13),
-            Space::new().width(Length::Fill),
-            text("Always")
-                .size(11)
-                .color(readable_neutral_text(&current_theme, state.accent)),
-        ]
-        .align_y(iced::Alignment::Center),
-    );
-    for group in &state.draft_available_groups {
-        let selected = state.draft_groups.contains(&group.id);
-        let can_choose = can_choose_group(state, group);
-        let enabled = state.form_operation.is_none() && (selected || can_choose);
-        groups = groups.push(keyboard::keyboard_control(
-            format!("share-group:{}", group.id),
-            enabled.then(|| Message::ToggleGroup(group.id.clone(), !selected)),
-            checkbox(selected)
-                .label(format!("{}\nGroup ID: {}", group.name, group.id))
-                .text_wrapping(text::Wrapping::Glyph)
-                .width(Length::Fill)
-                .on_toggle_maybe(enabled.then(|| {
-                    let id = group.id.clone();
-                    move |selected| Message::ToggleGroup(id.clone(), selected)
-                })),
-        ));
-        if !can_choose {
-            groups = groups.push(
-                text("Sharing a new sync space requires group admin access.")
-                    .size(12)
-                    .width(Length::Fill)
-                    .color(readable_neutral_text(&current_theme, state.accent)),
-            );
-        }
-    }
-    let error: Element<'_, Message> = state.form_error.as_ref().map_or_else(
-        || Space::new().height(0).into(),
-        |error| {
-            text(error)
-                .size(12)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .color(readable_neutral_text(
-                    &current_theme,
-                    current_theme.palette().danger,
-                ))
-                .into()
-        },
-    );
-    let retry_is_primary = state.draft_path.is_some();
-    let submit = if retry_is_primary {
-        Message::RetrySave
-    } else {
-        Message::ChooseFolder
-    };
-    let name_input = text_input("Name (optional)", &state.draft_name)
+
+    let accent = readable_neutral_text(current_theme, state.accent);
+    let idle = state.form_operation.is_none();
+    let local = local_folder_actions_available(state);
+    let submit = if state.draft_path.is_some() { Message::RetrySave } else { Message::ChooseFolder };
+    let name = text_input("Name (optional)", &state.draft_name)
         .id("sync-name")
         .style(name_input_style)
-        .on_input_maybe(state.form_operation.is_none().then_some(Message::DraftName))
-        .on_submit_maybe(local_folder_actions_available(state).then_some(submit))
+        .on_input_maybe(idle.then_some(Message::DraftName))
+        .on_submit_maybe(local.then_some(submit))
         .padding(12);
-    let name_input: Element<'_, Message> = Element::new(ChooserNameInput {
+    let name = Element::new(ChooserNameInput {
         generation: state.form_generation,
         value: &state.draft_name,
-        content: name_input.into(),
+        content: name.into(),
     });
-    let name_input = if state.form_operation.is_none() {
-        name_input
-    } else {
-        keyboard::disabled(name_input)
+
+    let fields = Fields {
+        title: if state.pending_attach.is_some() { "Attach sync space" } else { "New sync space" },
+        scroll: format!("sync-create-fields:{}", state.form_generation).into(),
+        name: ("Name (optional)", if idle { name } else { keyboard::disabled(name) }),
+        error: state.form_error.as_deref().map(|msg| (msg, readable_neutral_text(current_theme, current_theme.palette().danger))),
+        group_title: "ADD GROUP SHARES",
+        group_explanation: "Save your group choices, then review sharing on the folder page. Saving does not grant access; existing group shares stay active.",
+        device: ("Your linked devices", "Always", accent),
+        direction: direction::draft_choices(state),
+        notice: state.notice.as_deref().map(|msg| ("SYNC STATUS", msg)),
+        attachment: state.pending_attach.as_ref().map(|set| (
+            format!("Space ID: {}", set.id).into(),
+            readable_neutral_text(current_theme, current_theme.extended_palette().background.weak.text),
+        )),
+        identity: draft_identity(state).into(),
+        path: state.draft_path.as_ref().map(|p| format!("Chosen folder: {}", p.display())).unwrap_or_default().into(),
     };
-    let operation_notice: Element<'_, Message> = state.notice.as_ref().map_or_else(
-        || Space::new().height(0).into(),
-        |notice| {
-            container(
-                column![
-                    section_label("SYNC STATUS"),
-                    text(notice)
-                        .size(12)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::Glyph),
-                ]
-                .spacing(6)
-                .width(Length::Fill),
-            )
-            .padding([10, 12])
-            .width(Length::Fill)
-            .style(soft_surface)
-            .into()
+    let choices = state.draft_available_groups.iter().map(|group| {
+        let selected = state.draft_groups.contains(&group.id);
+        let can_choose = can_choose_group(state, group);
+        Group {
+            id: format!("share-group:{}", group.id).into(),
+            caption: format!("{}\nGroup ID: {}", group.name, group.id).into(),
+            selected,
+            toggle: (idle && (selected || can_choose)).then_some(move |value| Message::ToggleGroup(group.id.clone(), value)),
+            hint: (!can_choose).then_some(("Sharing a new sync space requires group admin access.", accent)),
+        }
+    });
+    let cancel = idle.then_some(Message::CancelAdd);
+    let choose = local.then_some(Message::ChooseFolder);
+    let actions = Actions {
+        cancel: Command {
+            id: format!("centeralsync-control-7:{}", keyboard_target(cancel.as_ref())).into(),
+            caption: "Cancel".into(), message: cancel,
         },
-    );
-    let attach_identity: Element<'_, Message> = state.pending_attach.as_ref().map_or_else(
-        || Space::new().height(0).into(),
-        |available| {
-            text(format!("Space ID: {}", available.id))
-                .size(12)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::Glyph)
-                .color(readable_neutral_text(
-                    &current_theme,
-                    current_theme.extended_palette().background.weak.text,
-                ))
-                .into()
+        choose: Command {
+            id: format!("centeralsync-control-8:{}", keyboard_target(choose.as_ref())).into(),
+            caption: match state.form_operation {
+                Some(FormOperation::Choosing(_)) => "Choosing folder…",
+                Some(FormOperation::Saving(_)) if state.draft_account_id.is_some() => "Saving and syncing…",
+                Some(FormOperation::Saving(_)) => "Saving folder…",
+                None => "Choose folder…",
+            }.into(),
+            message: choose,
         },
-    );
-    let mut name_field = column![text("Name (optional)").size(12), name_input]
-        .spacing(6)
-        .width(Length::Fill);
-    if state.form_error.is_some() {
-        name_field = name_field.push(error);
-    }
-    // Keep the outer slots stable while placing failure feedback beside the focused input.
-    let fields = column![
-        name_field,
-        groups,
-        direction::draft_choices(state),
-        operation_notice,
-        container(Space::new().height(0)),
-        attach_identity,
-        text(draft_identity(state))
-            .size(12)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::WordOrGlyph),
-        text(
-            state
-                .draft_path
-                .as_ref()
-                .map(|path| format!("Chosen folder: {}", path.display()))
-                .unwrap_or_default()
-        )
-        .size(12)
-        .width(Length::Fill)
-        .wrapping(text::Wrapping::Glyph)
-    ]
-    .spacing(18)
-    .width(Length::Fill);
-    let actions = row![
-        {
-            let action = state.form_operation.is_none().then_some(Message::CancelAdd);
-            keyboard::keyboard_control(
-                format!(
-                    "centeralsync-control-7:{}",
-                    keyboard_target(action.as_ref())
-                ),
-                action.clone(),
-                button(text("Cancel"))
-                    .style(button::text)
-                    .on_press_maybe(action),
-            )
-        },
-        Space::new().width(Length::Fill),
-        {
-            let action = local_folder_actions_available(state).then_some(Message::ChooseFolder);
-            keyboard::keyboard_control_with_temporary_disable(
-                format!(
-                    "centeralsync-control-8:{}",
-                    keyboard_target(action.as_ref())
-                ),
-                action.clone(),
-                state.syncing,
-                button(text(folder_action_label))
-                    .style(move |theme, status| {
-                        if retry_is_primary {
-                            button::secondary(theme, status)
-                        } else {
-                            primary_button_style(theme, status)
-                        }
-                    })
-                    .on_press_maybe(action),
-            )
-        },
-    ];
-    let content = column![
-        text(title).size(28),
-        scrollable(fields)
-            .id(format!("sync-create-fields:{}", state.form_generation))
-            .spacing(4)
-            .height(Length::Fill),
-        actions,
-        {
-            let retry: Element<'_, Message> = if state.draft_path.is_some() {
-                let action = (local_folder_actions_available(state) && state.draft_path.is_some())
-                    .then_some(Message::RetrySave);
-                keyboard::keyboard_control(
-                    "sync-retry-save",
-                    action.clone(),
-                    button(text("Retry saving chosen folder"))
-                        .style(move |theme, status| {
-                            if retry_is_primary {
-                                primary_button_style(theme, status)
-                            } else {
-                                button::secondary(theme, status)
-                            }
-                        })
-                        .on_press_maybe(action),
-                )
-            } else {
-                Space::new().height(0).into()
-            };
-            container(retry)
-        },
-    ]
-    .spacing(18)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .max_width(620);
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(32)
-        .style(raised_surface)
-        .into()
+        retain_choose_focus: state.syncing,
+        retry: state.draft_path.as_ref().map(|_| Command {
+            id: "sync-retry-save".into(),
+            caption: "Retry saving chosen folder".into(),
+            message: local.then_some(Message::RetrySave),
+        }),
+    };
+    create_form::form(fields, choices, actions, Styles {
+        primary: primary_button_style, surface: raised_surface, notice: soft_surface,
+    }, |id, msg, retain, content| keyboard::keyboard_control_with_temporary_disable(id, msg, retain, content))
 }
 
 // Only the matching chooser-cancel operation opts into cursor-preserving focus.
@@ -3353,223 +2881,76 @@ impl Widget<Message, Theme, iced::Renderer> for ErrorOccurrence<'_> {
     }
 }
 
-fn foreground_error_view(state: &State) -> Element<'_, Message> {
-    let content: Element<'_, Message> = if let Some(error) = &state.action_error {
-        let generation = state.action_error_generation;
-        let current_theme = theme(state);
-        let up = state
-            .action_error_scroll
-            .can_scroll(false)
-            .then(|| Message::ScrollActionError(error.clone(), false, generation));
-        let down = state
-            .action_error_scroll
-            .can_scroll(true)
-            .then(|| Message::ScrollActionError(error.clone(), true, generation));
-        let dismiss = Message::DismissActionError(error.clone(), generation);
-        let feedback = container(
-            Sensor::new(
-                scrollable(
-                    Sensor::new(
-                        text(format!("Previous action failed: {error}"))
-                            .size(12)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .color(readable_neutral_text(
-                                &current_theme,
-                                current_theme.palette().danger,
-                            )),
-                    )
-                    .on_resize(Message::ActionErrorContentResized),
-                )
-                .id(action_error_scroll_id(generation))
-                .width(Length::Fill)
-                .height(Length::Shrink)
-                .on_scroll(move |viewport| {
-                    Message::ActionErrorScrolled(
-                        error.clone(),
-                        viewport.absolute_offset().y,
-                        generation,
-                    )
-                }),
-            )
-            .on_resize(Message::ActionErrorViewportResized),
-        )
-        .width(Length::Fill)
-        .max_height(48);
-        let overflowing = up.is_some() || down.is_some();
-        let up_content: Element<'_, Message> = if overflowing {
-            button(text("Scroll up").size(12))
-                .style(button::secondary)
-                .padding([3, 8])
-                .on_press_maybe(up.clone())
-                .into()
-        } else {
-            Space::new().width(0).height(0).into()
-        };
-        let down_content: Element<'_, Message> = if overflowing {
-            button(text("Scroll down").size(12))
-                .style(button::secondary)
-                .padding([3, 8])
-                .on_press_maybe(down.clone())
-                .into()
-        } else {
-            Space::new().width(0).height(0).into()
-        };
-        // Keep only the actionless focus owners until the layout-aware handoff
-        // runs; unfocused hidden wrappers are skipped by keyboard traversal.
-        let paging: Element<'_, Message> = iced::widget::Row::from_vec(vec![
-            keyboard::keyboard_control_with_temporary_disable(
-                format!("sync-error-up:{error}"),
-                up,
-                true,
-                error_occurrence(generation, up_content),
-            ),
-            keyboard::keyboard_control_with_temporary_disable(
-                format!("sync-error-down:{error}"),
-                down,
-                true,
-                error_occurrence(generation, down_content),
-            ),
-        ])
-        .spacing(8)
-        .width(160)
-        .into();
-        // Retain the collapsed slot so Dismiss keeps its position and widget state.
-        let controls = iced::widget::Row::from_vec(vec![
-            paging,
-            keyboard::keyboard_control(
-                format!("sync-dismiss-error:{error}"),
-                Some(dismiss.clone()),
-                error_occurrence(
-                    generation,
-                    button(text("Dismiss error").size(12))
-                        .style(button::secondary)
-                        .padding([3, 8])
-                        .on_press(dismiss),
-                ),
-            ),
-        ])
-        .spacing(8);
-        container(column![feedback, controls].spacing(4).width(Length::Fill))
-            .padding([4, 8])
-            .style(soft_surface)
-            .into()
-    } else {
-        Space::new().height(0).into()
+fn foreground_error_view(state: &State) -> Option<Element<'_, Message>> {
+    use smallthingz_sync_choice_review::{desktop_shell::feedback, setup::Command};
+
+    let error = state.action_error.as_ref()?;
+    let generation = state.action_error_generation;
+    let current_theme = theme(state);
+    let pager = |down, id: String, caption: &'static str| Command {
+        id: id.into(),
+        caption: caption.into(),
+        message: state.action_error_scroll.can_scroll(down)
+            .then(|| Message::ScrollActionError(error.clone(), down, generation)),
     };
-    // The outer slot is always present and is never inside a page's scrolling tree.
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .into()
+    Some(feedback::banner(
+        feedback::Banner {
+            text: format!("Previous action failed: {error}").into(),
+            color: readable_neutral_text(&current_theme, current_theme.palette().danger),
+            scroll: action_error_scroll_id(generation).into(),
+            up: pager(false, format!("sync-error-up:{error}"), "Scroll up"),
+            down: pager(true, format!("sync-error-down:{error}"), "Scroll down"),
+            dismiss: Command {
+                id: format!("sync-dismiss-error:{error}").into(),
+                caption: "Dismiss error".into(),
+                message: Some(Message::DismissActionError(error.clone(), generation)),
+            },
+            surface: soft_surface,
+        },
+        Message::ActionErrorContentResized,
+        Message::ActionErrorViewportResized,
+        move |y| Message::ActionErrorScrolled(error.clone(), y, generation),
+        |id, action, pager, child| {
+            let child = error_occurrence(generation, child);
+            if pager {
+                keyboard::keyboard_control_with_temporary_disable(id, action, true, child)
+            } else {
+                keyboard::keyboard_control(id, action, child)
+            }
+        },
+    ))
 }
 
 fn empty_view<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> {
-    let muted = muted_color(
-        state,
-        current_theme,
-        current_theme.extended_palette().background.weak.color,
-    );
-    let (title, description, primary_label, primary_action, secondary_label, secondary_action) =
-        if state.online {
-            (
-                "Choose what stays together",
-                "Pick a folder, then share it with your devices or a group.",
-                "Add a folder",
-                Message::Add,
-                "Check Centeral again",
-                Message::Refresh,
-            )
-        } else if state.discovering {
-            (
-                "Checking Centeral…",
-                "Loading saved folders and checking for available sync spaces.",
-                "Check Centeral again",
-                Message::Refresh,
-                "Choose a folder for later",
-                Message::Add,
-            )
-        } else {
-            (
-                "Connect to Centeral",
-                "Open Centeral and sign in, then check again. You can choose a local folder now and sync it later.",
-                "Check Centeral again",
-                Message::Refresh,
-                "Choose a folder for later",
-                Message::Add,
-            )
-        };
-    container(
-        scrollable(
-            container(
-                column![
-                    text("↕").size(42).color(state.accent),
-                    text(title).size(26),
-                    text(description).size(13).color(muted),
-                    text(state.notice.as_deref().unwrap_or_default())
-                        .size(12)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    container(Space::new().height(0)),
-                    {
-                        let enabled = !state.busy
-                            || (matches!(&primary_action, Message::Add)
-                                && background_discovery_can_yield(state));
-                        let action = enabled.then_some(primary_action);
-                        keyboard::keyboard_control_with_temporary_disable(
-                            if state.online {
-                                "sync-empty-primary:add"
-                            } else {
-                                "sync-empty-primary:refresh"
-                            },
-                            action.clone(),
-                            state.syncing,
-                            button(text(primary_label))
-                                .style(primary_button_style)
-                                .on_press_maybe(action),
-                        )
-                    },
-                    {
-                        let secondary: Element<'_, Message> =
-                            if !state.online || state.notice.is_some() {
-                                let enabled = !state.busy
-                                    || (matches!(&secondary_action, Message::Add)
-                                        && background_discovery_can_yield(state));
-                                let action = enabled.then_some(secondary_action);
-                                keyboard::keyboard_control_with_temporary_disable(
-                                    if state.online {
-                                        "sync-empty-secondary:refresh"
-                                    } else {
-                                        "sync-empty-secondary:add"
-                                    },
-                                    action.clone(),
-                                    state.syncing,
-                                    button(text(secondary_label).size(12))
-                                        .style(button::secondary)
-                                        .on_press_maybe(action),
-                                )
-                            } else {
-                                Space::new().height(0).into()
-                            };
-                        container(secondary)
-                    },
-                ]
-                .align_x(iced::Alignment::Center)
-                .spacing(13)
-                .max_width(460),
-            )
-            .center_x(Length::Fill),
-        )
-        .id("sync-empty-details")
-        .height(Length::Shrink),
-    )
-    .padding(24)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .style(raised_surface)
-    .into()
+    use smallthingz_sync_choice_review::{browse, setup::Command};
+    let (title, description, first, first_message, second, second_message) = if state.online {
+        ("Choose what stays together", "Pick a folder, then share it with your devices or a group.",
+         "Add a folder", Message::Add, "Check Centeral again", Message::Refresh)
+    } else if state.discovering {
+        ("Checking Centeral…", "Loading saved folders and checking for available sync spaces.",
+         "Check Centeral again", Message::Refresh, "Choose a folder for later", Message::Add)
+    } else {
+        ("Connect to Centeral",
+         "Open Centeral and sign in, then check again. You can choose a local folder now and sync it later.",
+         "Check Centeral again", Message::Refresh, "Choose a folder for later", Message::Add)
+    };
+    let command = |id: &'static str, caption: &'static str, msg: Message| {
+        let enabled = !state.busy
+            || (matches!(&msg, Message::Add) && background_discovery_can_yield(state));
+        Command { id: id.into(), caption: caption.into(), message: enabled.then_some(msg) }
+    };
+    browse::empty(browse::Empty {
+        icon: "↕", title, description, notice: state.notice.as_deref().unwrap_or_default(),
+        scroll: "sync-empty-details".into(), accent: state.accent,
+        muted: muted_color(state, current_theme, current_theme.extended_palette().background.weak.color),
+        primary: command(if state.online { "sync-empty-primary:add" } else { "sync-empty-primary:refresh" },
+                         first, first_message),
+        secondary: (!state.online || state.notice.is_some()).then(|| {
+            command(if state.online { "sync-empty-secondary:refresh" } else { "sync-empty-secondary:add" },
+                    second, second_message)
+        }),
+        primary_style: primary_button_style, surface: raised_surface,
+    }, |id, message, content| keyboard::keyboard_control_with_temporary_disable(id, message, state.syncing, content))
 }
 
 fn selected_set(state: &State) -> Option<&SyncSet> {
@@ -3586,16 +2967,6 @@ fn logo(accent: Color) -> Element<'static, Message> {
         .center_x(30)
         .center_y(30)
         .style(accent_well)
-        .into()
-}
-
-fn section_label(label: &str) -> Element<'_, Message> {
-    text(label).size(10).into()
-}
-
-fn metric<'a>(label: &'a str, value: impl Into<String>) -> Element<'a, Message> {
-    column![text(label).size(10), text(value.into()).size(14)]
-        .spacing(5)
         .into()
 }
 
@@ -5774,7 +5145,7 @@ mod tests {
         TestUi::build(view(state), Size::new(state.width, 760.0), cache, renderer)
     }
 
-    fn apply_focus_task(ui: &mut TestUi<'_>, renderer: &iced::Renderer, task: Task<Message>) {
+    pub(super) fn apply_focus_task(ui: &mut TestUi<'_>, renderer: &iced::Renderer, task: Task<Message>) {
         use futures::FutureExt;
         use iced::advanced::widget::operation::Outcome;
         let expected_actions = task.units();
@@ -5847,6 +5218,141 @@ mod tests {
             &mut messages,
         );
         messages
+    }
+
+    #[test]
+    fn ordinary_shell_keeps_review_and_feedback_independent_of_pending_attention() {
+        use iced::advanced::widget::{Id, operation::{Focusable, Scrollable}};
+        use iced_runtime::user_interface::Cache;
+
+        #[derive(Default)]
+        struct Seen {
+            controls: Vec<(Id, Rectangle)>,
+            scrolls: Vec<(Id, Rectangle, Rectangle, Vector)>,
+            attention: usize,
+        }
+        impl Operation for Seen {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn text(&mut self, _: Option<&Id>, _: Rectangle, label: &str) {
+                self.attention += usize::from(label == "Pending setup needs attention");
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if let Some(id) = id { self.controls.push((id.clone(), bounds)); }
+            }
+            fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle,
+                          translation: Vector, _: &mut dyn Scrollable) {
+                if let Some(id) = id { self.scrolls.push((id.clone(), bounds, content, translation)); }
+            }
+        }
+        impl Seen {
+            fn read(ui: &mut TestUi<'_>, r: &iced::Renderer) -> Self {
+                let mut seen = Self::default();
+                ui.operate(r, &mut seen);
+                seen
+            }
+            fn bounds(&self, id: &Id) -> Rectangle {
+                let mut matches = self.controls.iter().filter(|(key, _)| key == id);
+                let bounds = matches.next().expect("mounted control").1;
+                assert!(matches.next().is_none() && bounds.width > 0.0 && bounds.height > 0.0);
+                bounds
+            }
+            fn y(&self, id: &Id) -> f32 {
+                let mut matches = self.scrolls.iter().filter(|(key, ..)| key == id);
+                let (_, view, content, offset) = matches.next().expect("mounted scrollable");
+                assert!(matches.next().is_none() && content.height > view.height && view.height > 0.0);
+                offset.y
+            }
+        }
+        fn step(state: &mut State, cache: Cache, r: &mut iced::Renderer, size: Size,
+                message: Message) -> Cache {
+            let task = update(state, message);
+            let mut ui = TestUi::build(view(state), size, cache, r);
+            if task.units() > 0 { apply_focus_task(&mut ui, r, task); }
+            let cache = ui.into_cache();
+            settle_foreground_error(state, cache, r, size)
+        }
+
+        let (mut state, load) = boot();
+        drop(load);
+        let mut loaded = existing_space_outcome().loaded;
+        loaded.sets[0].account_id = None;
+        loaded.sets[0].local_root = PathBuf::from("review-component/".repeat(96));
+        let review = AccountConfirmation { set: loaded.sets[0].clone(), account_id: "account-a".into() };
+        drop(update(&mut state, Message::Loaded(Ok(loaded))));
+        let (wide, size) = (Size::new(1180.0, 480.0), Size::new(560.0, 480.0));
+        let mut r = focus_test_renderer();
+        let cache = step(&mut state, Cache::default(), &mut r, wide, Message::ReviewAccount(review.clone()));
+        let cache = step(&mut state, cache, &mut r, size, Message::Resized(size.width));
+        pending::observe(&mut state, Err("saved setup unreadable".into()));
+        let cache = step(&mut state, cache, &mut r, size,
+            Message::FolderOpened("folder".into(), Err("diagnostic line\n".repeat(32))));
+        let mut ui = TestUi::build(view(&state), size, cache, &mut r);
+        let error = state.action_error.as_ref().unwrap().clone();
+        let generation = state.action_error_generation;
+        let feedback = Id::from(action_error_scroll_id(generation));
+        let details = Id::from("sync-account-details");
+        let cancel = Id::from("sync-account-cancel");
+        let down = Id::from(format!("sync-error-down:{error}"));
+        let pending = Id::from("sync-pending-open");
+        let confirm = Id::from(confirmation_control_id(&review));
+        let dismiss = Id::from(format!("sync-dismiss-error:{error}"));
+        let fixed = |s: &Seen| [&pending, &cancel, &confirm, &down, &dismiss].map(|id| s.bounds(id));
+        let before = Seen::read(&mut ui, &r);
+        assert_eq!(before.attention, 1);
+        assert_eq!(focused_ids(&mut ui, &r), [cancel.clone()]);
+        let bounds = fixed(&before);
+        assert!(bounds.iter().all(|b| b.x >= 0.0 && b.y >= 0.0 &&
+            b.x + b.width <= size.width + 0.5 && b.y + b.height <= size.height + 0.5));
+        let page = key_event(keyboard::tests::page_key(true, iced::keyboard::Modifiers::empty()),
+                             iced::event::Status::Ignored, iced::window::Id::unique()).unwrap();
+        assert!(matches!(page, Message::PageConfirmation(true)));
+        let cache = ui.into_cache();
+        let cache = step(&mut state, cache, &mut r, size, page);
+        let mut ui = TestUi::build(view(&state), size, cache, &mut r);
+        let paged = Seen::read(&mut ui, &r);
+        assert!(paged.y(&details) > before.y(&details));
+        assert_eq!(paged.y(&feedback), before.y(&feedback));
+        assert_eq!(fixed(&paged), bounds);
+        assert_eq!(focused_ids(&mut ui, &r).as_slice(), std::slice::from_ref(&cancel));
+
+        apply_focus_task(&mut ui, &r, keyboard::focus(down.clone()));
+        let mut messages = press_enter(&mut ui, &mut r);
+        assert!(matches!(messages.as_slice(), [Message::ScrollActionError(s, true, g)]
+                         if s == &error && *g == generation));
+        let cache = ui.into_cache();
+        let cache = step(&mut state, cache, &mut r, size, messages.pop().unwrap());
+        let mut ui = TestUi::build(view(&state), size, cache, &mut r);
+        let scrolled = Seen::read(&mut ui, &r);
+        assert!(scrolled.y(&feedback) > paged.y(&feedback));
+        assert_eq!(scrolled.y(&details), paged.y(&details));
+        assert_eq!(fixed(&scrolled), bounds);
+        assert_eq!(focused_ids(&mut ui, &r), [down]);
+
+        apply_focus_task(&mut ui, &r, keyboard::focus("sync-refresh"));
+        assert_eq!(focused_ids(&mut ui, &r), [Id::from("sync-refresh")]);
+        let cache = ui.into_cache();
+        pending::observe(&mut state, Ok(Vec::new()));
+        let cache = settle_foreground_error(&mut state, cache, &mut r, size);
+        let mut ui = TestUi::build(view(&state), size, cache, &mut r);
+        let cleared = Seen::read(&mut ui, &r);
+        assert_eq!(cleared.attention, 0);
+        assert!(!cleared.controls.iter().any(|(id, _)| id == &pending));
+        assert_eq!(focused_ids(&mut ui, &r), [Id::from("sync-refresh")]);
+        assert_eq!(cleared.y(&feedback), scrolled.y(&feedback));
+        assert_eq!(state.account_review.as_ref(), Some(&review));
+        apply_focus_task(&mut ui, &r, keyboard::focus(dismiss.clone()));
+        let mut messages = press_enter(&mut ui, &mut r);
+        assert!(matches!(messages.as_slice(), [Message::DismissActionError(s, g)]
+                         if s == &error && *g == generation));
+        let cache = ui.into_cache();
+        let cache = step(&mut state, cache, &mut r, size, messages.pop().unwrap());
+        let mut ui = TestUi::build(view(&state), size, cache, &mut r);
+        let ended = Seen::read(&mut ui, &r);
+        assert!(!ended.controls.iter().any(|(id, _)| id == &dismiss));
+        assert_eq!(ended.attention, 0);
+        ended.bounds(&confirm);
+        assert!(state.action_error.is_none() && state.account_review.as_ref() == Some(&review));
+        assert!(!pending::active(&state) && !state.busy && state.confirming_account.is_none());
     }
 
     #[test]
@@ -5961,6 +5467,318 @@ mod tests {
             press_enter(&mut ui, &mut renderer).as_slice(),
             [Message::Refresh]
         ));
+    }
+
+    #[test]
+    fn mounted_browse_selects_exact_saved_rows_and_revalidates_account_review() {
+        use iced::advanced::widget::Id;
+        use iced::advanced::widget::operation::{Focusable, Scrollable};
+        use iced_runtime::user_interface::Cache;
+
+        #[derive(Default)]
+        struct Mount {
+            scrolls: Vec<(Id, Rectangle)>,
+            controls: Vec<(Id, Rectangle)>,
+            texts: Vec<(Rectangle, String)>,
+        }
+
+        impl Operation for Mount {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _: Rectangle,
+                _: Vector,
+                _: &mut dyn Scrollable,
+            ) {
+                if let Some(id) = id {
+                    self.scrolls.push((id.clone(), bounds));
+                }
+            }
+
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if let Some(id) = id {
+                    self.controls.push((id.clone(), bounds));
+                }
+            }
+
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                self.texts.push((bounds, value.to_owned()));
+            }
+        }
+
+        impl Mount {
+            fn scroll(&self, id: Id) -> Option<Rectangle> {
+                let mut matching = self.scrolls.iter().filter(|(key, _)| *key == id);
+                let bounds = matching.next().map(|(_, bounds)| *bounds);
+                assert!(matching.next().is_none(), "one viewport per identity: {id:?}");
+                bounds
+            }
+
+            fn control(&self, id: &Id) -> Option<Rectangle> {
+                let mut matches = self.controls.iter().filter(|(key, _)| key == id);
+                let result = matches.next().map(|(_, bounds)| *bounds);
+                assert!(matches.next().is_none());
+                result
+            }
+
+            fn contains_text(&self, pane: Rectangle, value: &str) -> bool {
+                self.texts.iter().any(|(bounds, text)| {
+                    text == value && bounds.x >= pane.x && bounds.x < pane.x + pane.width && bounds.y >= pane.y
+                        && bounds.y < pane.y + pane.height
+                })
+            }
+        }
+
+        fn inspect(ui: &mut TestUi<'_>, renderer: &iced::Renderer) -> Mount {
+            let mut mounted = Mount::default();
+            ui.operate(renderer, &mut mounted);
+            mounted
+        }
+
+        fn mounted<'a>(
+            state: &'a State,
+            width: f32,
+            cache: Cache,
+            renderer: &mut iced::Renderer,
+        ) -> TestUi<'a> {
+            TestUi::build(view(state), Size::new(width, 700.0), cache, renderer)
+        }
+
+        fn activate(ui: &mut TestUi<'_>, renderer: &mut iced::Renderer, id: Id) -> Message {
+            apply_focus_task(ui, renderer, keyboard::focus(id.clone()));
+            assert_eq!(focused_ids(ui, renderer), [id]);
+            let [message]: [Message; 1] = press_enter(ui, renderer).try_into().expect("one real control message");
+            message
+        }
+
+        fn observe(state: &mut State, account: &str, saved: &SyncSet, legacy: &SyncSet) {
+            let available = state.available.clone();
+            drop(update(state, Message::Loaded(Ok(Loaded {
+                pending: Ok(Vec::new()),
+                account_id: Some(account.into()),
+                sets: vec![saved.clone(), legacy.clone()],
+                groups: vec![],
+                available,
+                online: true,
+                error: None,
+            }))));
+        }
+
+        let saved = saved_space("same-caption-a", "Shared caption", "first/saved-folder");
+        let mut legacy = saved_space("same-caption-b", "Shared caption", "second/legacy-folder");
+        legacy.account_id = None;
+        let mut replacement = legacy.clone();
+        replacement.local_root = "second/replacement-folder".into();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            legacy.local_root = std::ffi::OsString::from_vec(b"second/legacy-\xff".to_vec()).into();
+            replacement.local_root = std::ffi::OsString::from_vec(b"second/legacy-\xfe".to_vec()).into();
+            assert_eq!(
+                legacy.local_root.to_string_lossy(),
+                replacement.local_root.to_string_lossy(),
+            );
+        }
+        let detail_id = |set: &SyncSet| {
+            Id::from(format!(
+                "sync-folder-details:{:?}:{:?}:{:?}",
+                set.account_id, set.id, set.local_root.as_os_str().as_encoded_bytes()
+            ))
+        };
+        assert_ne!(detail_id(&legacy), detail_id(&replacement));
+        let saved_row = Id::new("centeralsync-control-2:same-caption-a");
+        let legacy_row = Id::new("centeralsync-control-2:same-caption-b");
+        let offer_row = Id::new("centeralsync-control-3:account-a:mounted-offer");
+        let sidebar_id = Id::new("sync-sidebar-scroll");
+        let account_details = Id::new("sync-account-details");
+        let review_entry = Id::new("sync-review-account:same-caption-b:account-a");
+        let cancel = Id::new("sync-account-cancel");
+
+        let (mut state, startup) = boot();
+        drop(startup);
+        state.available = vec![available_space("account-a", "mounted-offer")];
+        observe(&mut state, "account-a", &saved, &legacy);
+        let mut renderer = focus_test_renderer();
+        let mut cache = Cache::default();
+
+        for (width, compact, stale_width) in [(849.0, true, 1180.0), (850.0, false, 520.0)] {
+            // Exactly 809 / 810 inside the canvas; the reducer's last width says the opposite.
+            state.width = stale_width;
+            let mut ui = mounted(&state, width, cache, &mut renderer);
+            for (row, set, other) in [(&saved_row, &saved, &legacy), (&legacy_row, &legacy, &saved)] {
+                let message = if compact {
+                    activate(&mut ui, &mut renderer, row.clone())
+                } else {
+                    let before = inspect(&mut ui, &renderer);
+                    let p = before.control(row).expect("keyed saved row").center();
+                    assert!(before.scroll(sidebar_id.clone()).unwrap().contains(p));
+                    let mut actions = Vec::new();
+                    let _ = ui.update(&[
+                        iced::Event::Mouse(mouse::Event::CursorMoved { position: p }),
+                        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    ], mouse::Cursor::Available(p), &mut renderer,
+                        &mut iced::advanced::clipboard::Null, &mut actions);
+                    let [action]: [Message; 1] = actions.try_into().expect("one stock pointer activation");
+                    action
+                };
+                assert!(matches!(&message, Message::Select(id) if id == &set.id));
+                let cache = ui.into_cache();
+                drop(update(&mut state, message));
+                assert_eq!(selected_set(&state), Some(set));
+                ui = mounted(&state, width, cache, &mut renderer);
+
+                let shown = inspect(&mut ui, &renderer);
+                let sidebar = shown.scroll(sidebar_id.clone()).expect("real sidebar viewport");
+                let detail = shown.scroll(detail_id(set)).expect("exact selected folder viewport");
+                assert!(shown.scroll(detail_id(other)).is_none());
+                assert!(shown.contains_text(detail, &set.name));
+                assert!(shown.contains_text(detail, set.local_root.to_string_lossy().as_ref()));
+                if compact {
+                    assert!(sidebar.y + sidebar.height < detail.y);
+                } else {
+                    assert!(sidebar.x + sidebar.width < detail.x);
+                    assert!(sidebar.y < detail.y + detail.height && detail.y < sidebar.y + sidebar.height);
+                }
+            }
+
+            let entry = activate(&mut ui, &mut renderer, review_entry.clone());
+            let Message::ReviewAccount(review) = &entry else { panic!("{entry:?}") };
+            assert_eq!(review.set, legacy);
+            assert_eq!(review.account_id, "account-a");
+            let browse_cache = ui.into_cache();
+            let focus = update(&mut state, entry.clone());
+            assert_eq!(state.account_review.as_ref(), Some(review));
+            let mut ui = mounted(&state, width, browse_cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [cancel.clone()]);
+            let shown = inspect(&mut ui, &renderer);
+            let review_pane = shown.scroll(account_details.clone()).expect("real account review viewport");
+            assert!(shown.contains_text(review_pane, "Confirm account for this folder"));
+            assert!(shown.scroll(detail_id(&legacy)).is_none());
+            assert_eq!(shown.scroll(sidebar_id.clone()).is_some(), !compact);
+            for id in [&saved_row, &legacy_row, &offer_row] {
+                assert_eq!(shown.control(id).is_some(), !compact, "sidebar control {id:?}");
+            }
+
+            let confirm = Id::from(confirmation_control_id(review));
+            let queued = activate(&mut ui, &mut renderer, confirm.clone());
+            assert!(matches!(&queued, Message::ConfirmAccount(snapshot) if snapshot == review));
+            let mut review_cache = ui.into_cache();
+            for (account, current) in [("account-a", &replacement), ("account-b", &legacy)] {
+                // Same saved ID, independently replace the path and switch the current account.
+                observe(&mut state, account, &saved, current);
+                assert_eq!(selected_set(&state), Some(current));
+                let generation = state.form_generation;
+                assert_eq!(update(&mut state, entry.clone()).units(), 0);
+                assert_eq!(update(&mut state, queued.clone()).units(), 0);
+                assert_eq!(state.form_generation, generation);
+                assert_eq!(state.account_review.as_ref(), Some(review));
+                assert!(!state.busy && state.confirming_account.is_none());
+                let mut stale = mounted(&state, width, review_cache, &mut renderer);
+                assert!(inspect(&mut stale, &renderer).control(&confirm).is_none());
+                review_cache = stale.into_cache();
+            }
+
+            // A fresh matching observation makes the original entry eligible again.
+            observe(&mut state, "account-a", &saved, &legacy);
+            let mut ui = mounted(&state, width, review_cache, &mut renderer);
+            let message = activate(&mut ui, &mut renderer, cancel.clone());
+            assert!(matches!(message, Message::CancelAdd));
+            let returned = ui.into_cache();
+            let focus = update(&mut state, message);
+            assert!(state.account_review.is_none() && !state.creating);
+            assert_eq!(selected_set(&state), Some(&legacy));
+            let mut ui = mounted(&state, width, returned, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [review_entry.clone()]);
+            let shown = inspect(&mut ui, &renderer);
+            assert!(shown.scroll(account_details.clone()).is_none());
+            assert!(shown.scroll(detail_id(&legacy)).is_some());
+            // Withdraw the *original configuration* with the same account, name and ID.
+            let second_entry = activate(&mut ui, &mut renderer, review_entry.clone());
+            let browse_cache = ui.into_cache();
+            drop(update(&mut state, second_entry.clone()));
+            observe(&mut state, "account-a", &saved, &replacement);
+            let mut stale = mounted(&state, width, browse_cache, &mut renderer);
+            let leave = activate(&mut stale, &mut renderer, cancel.clone());
+            assert!(matches!(leave, Message::CancelAdd));
+            let returned = stale.into_cache();
+            let focus = update(&mut state, leave);
+            assert!(state.account_review.is_none());
+            let mut ui = mounted(&state, width, returned, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("centeralsync-control-1:")]);
+            assert!(inspect(&mut ui, &renderer).scroll(detail_id(&replacement)).is_some());
+            cache = ui.into_cache();
+            assert_eq!(update(&mut state, second_entry).units(), 0);
+            assert!(state.account_review.is_none() && !state.busy);
+            observe(&mut state, "account-a", &saved, &legacy);
+        }
+    }
+
+    #[test]
+    fn offers_only_browse_keeps_the_empty_detail_and_scopes_attach_to_the_current_account() {
+        use iced::advanced::widget::{Id, operation::Scrollable};
+
+        #[derive(Default)]
+        struct Seen { list: Option<Rectangle>, empty: usize, offered: usize }
+        impl Operation for Seen {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+                if id == Some(&Id::new("sync-sidebar")) { assert!(self.list.replace(bounds).is_none()); }
+            }
+            fn text(&mut self, _: Option<&Id>, _: Rectangle, value: &str) {
+                if value == "AVAILABLE" { self.offered += 1; }
+            }
+            fn scrollable(&mut self, id: Option<&Id>, _: Rectangle, _: Rectangle,
+                          _: Vector, _: &mut dyn Scrollable) {
+                if id == Some(&Id::new("sync-empty-details")) { self.empty += 1; }
+            }
+        }
+        let mut state = responsive_empty_state(Instant::now());
+        state.online = true;
+        state.account_id = Some("account-a".into());
+        state.available.clear();
+        state.notice = None;
+        let mut renderer = focus_test_renderer();
+        let mut cache = iced_runtime::user_interface::Cache::default();
+        // The state.width does NOT select main_body's layout. The responsive child
+        // receives the actual 20px-inset canvas.
+        state.width = 1200.0;
+        for (width, offer) in [(849.0, false), (849.0, true), (850.0, true), (850.0, false)] {
+            let row = available_space("account-a", "offer");
+            state.available = if offer { vec![row.clone()] } else { vec![] };
+            let mut ui = TestUi::build(view(&state), Size::new(width, 760.0), cache, &mut renderer);
+            let mut seen = Seen::default();
+            ui.operate(&renderer, &mut seen);
+            assert_eq!(seen.empty, 1, "available rows are not a selected saved folder");
+            assert_eq!(seen.offered, if offer { 1 } else { 0 });
+            if offer {
+                let bounds = seen.list.expect("available-only sidebar");
+                if width < 850.0 { assert!((bounds.height - 120.0).abs() < 1.0); }
+                else { assert!((bounds.width - 300.0).abs() < 1.0); }
+                apply_focus_task(&mut ui, &renderer, keyboard::focus("centeralsync-control-3:account-a:offer"));
+                let emitted = press_enter(&mut ui, &mut renderer);
+                assert!(matches!(emitted.as_slice(), [Message::Attach(a)] if a == &row));
+                cache = ui.into_cache();
+                state.account_id = Some("account-b".into());
+                for message in emitted { drop(update(&mut state, message)); }
+                assert!(!state.creating && state.pending_attach.is_none());
+                state.account_id = Some("account-a".into());
+                state.notice = None;
+            } else {
+                assert!(seen.list.is_none(), "no hidden sidebar when both sets are empty");
+                apply_focus_task(&mut ui, &renderer, keyboard::focus("sync-empty-primary:add"));
+                assert!(matches!(press_enter(&mut ui, &mut renderer).as_slice(), [Message::Add]));
+                cache = ui.into_cache();
+            }
+        }
     }
 
     #[test]
@@ -6926,6 +6744,111 @@ mod tests {
             }],
             resources: vec![],
             created_at: 0,
+        }
+    }
+
+    #[test]
+    fn mounted_create_and_attach_keep_the_retry_editor_and_choose_button_distinct() {
+        use iced::advanced::widget::{Id, operation::Scrollable};
+
+        struct Parts {
+            scroll_id: Id,
+            scroll: Option<(Rectangle, Vector)>,
+            texts: Vec<(String, Rectangle)>,
+        }
+        impl Operation for Parts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+            fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+                self.texts.push((value.to_owned(), bounds));
+            }
+            fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle,
+                          offset: Vector, _: &mut dyn Scrollable) {
+                if id == Some(&self.scroll_id) {
+                    assert!(self.scroll.replace((bounds, offset)).is_none());
+                }
+            }
+        }
+        impl Parts {
+            fn one(&self, value: &str) -> Rectangle {
+                let mut matching = self.texts.iter().filter(|(s, _)| s == value);
+                let bounds = matching.next().expect(value).1;
+                assert!(matching.next().is_none(), "{value} appears twice");
+                assert!(bounds.width > 0.0 && bounds.height > 0.0);
+                bounds
+            }
+        }
+        fn parts(ui: &mut TestUi<'_>, renderer: &iced::Renderer, generation: u64) -> Parts {
+            let mut p = Parts { scroll_id: format!("sync-create-fields:{generation}").into(),
+                                scroll: None, texts: vec![] };
+            ui.operate(renderer, &mut p);
+            p
+        }
+        fn click(ui: &mut TestUi<'_>, renderer: &mut iced::Renderer, bounds: Rectangle) -> Vec<Message> {
+            let p = bounds.center();
+            let mut out = vec![];
+            let _ = ui.update(&[
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: p }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ], mouse::Cursor::Available(p), renderer, &mut iced::advanced::clipboard::Null, &mut out);
+            out
+        }
+
+        let mut renderer = focus_test_renderer();
+        for attach in [false, true] {
+            let mut state = editing_space(attach);
+            state.width = 560.0;
+            state.form_generation = (1 << 32) + 7;
+            // Reach retry through the real owner's failed configuration, without polling the work.
+            drop(update(&mut state, Message::ChooseFolder));
+            let first = state.form_generation;
+            drop(update(&mut state, Message::FolderChosen(first, Some("selected-folder".into()))));
+            let focus = update(&mut state, Message::Configured(first, Err("retry the selected folder".into())));
+            let size = Size::new(state.width, 480.0);
+            let mut ui = TestUi::build(view(&state), size, Default::default(), &mut renderer);
+            apply_focus_task(&mut ui, &renderer, focus);
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+            assert!(matches!(press_enter(&mut ui, &mut renderer).as_slice(), [Message::RetrySave]));
+            let p = parts(&mut ui, &renderer, first);
+            let (viewport, start) = p.scroll.unwrap();
+            p.one(if attach { "Attach sync space" } else { "New sync space" });
+            assert_eq!(p.texts.iter().any(|(s, _)| s == "Space ID: shared"), attach);
+            p.one("Chosen folder: selected-folder");
+            let choose = p.one("Choose folder…");
+            let retry = p.one("Retry saving chosen folder");
+            assert!(choose.y >= viewport.y + viewport.height && retry.y > choose.y);
+            let cache = ui.into_cache();
+            let page = update(&mut state, Message::PageConfirmation(true));
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, page);
+            let paged = parts(&mut ui, &renderer, first);
+            assert!(paged.scroll.unwrap().1.y > start.y);
+            assert_eq!((paged.one("Choose folder…"), paged.one("Retry saving chosen folder")), (choose, retry));
+            assert!(matches!(click(&mut ui, &mut renderer, retry).as_slice(), [Message::RetrySave]));
+            let actions = click(&mut ui, &mut renderer, choose);
+            assert!(matches!(actions.as_slice(), [Message::ChooseFolder]));
+            let cache = ui.into_cache();
+            for msg in actions { drop(update(&mut state, msg)); }
+            let second = state.form_generation;
+            assert_ne!(first, second);
+            // Neither a previous owner's result nor a truncated current ticket owns this chooser.
+            for stale in [first, u64::from(second as u32)] {
+                drop(update(&mut state, Message::FolderChosen(stale, Some("foreign-path".into()))));
+                assert_eq!(state.form_operation, Some(FormOperation::Choosing(second)));
+                assert_eq!(state.draft_path.as_deref(), Some(std::path::Path::new("selected-folder")));
+            }
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            let busy = parts(&mut ui, &renderer, second);
+            assert!(click(&mut ui, &mut renderer, busy.one("Choosing folder…")).is_empty());
+            assert!(click(&mut ui, &mut renderer, busy.one("Retry saving chosen folder")).is_empty());
+            let cache = ui.into_cache();
+            let back = update(&mut state, Message::FolderChosen(second, None));
+            let mut ui = TestUi::build(view(&state), size, cache, &mut renderer);
+            apply_focus_task(&mut ui, &renderer, back);
+            assert_eq!(focused_ids(&mut ui, &renderer), [Id::new("sync-name")]);
+            assert!(matches!(press_enter(&mut ui, &mut renderer).as_slice(), [Message::RetrySave]));
+            assert_eq!(state.draft_name, "unsaved Ω");
+            assert_eq!(state.pending_attach.is_some(), attach);
         }
     }
 

@@ -1,0 +1,12 @@
+[package]
+name = "native-ui-panel-layout"
+description = "Body and footer viewport measurement for bounded presentation surfaces"
+version.workspace = true
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

@@ -74,38 +74,48 @@ pub(super) fn accepts(message: &Message) -> bool {
     )
 }
 
+fn review_account<'a>(state: &State, expected: &'a SyncSet) -> Option<&'a str> {
+    let account = expected.account_id.as_deref()?;
+    if !state.online
+        || state.selected.as_deref() != Some(expected.id.as_str())
+        || !expected.mode.publishes()
+        || state.account_id.as_deref() != Some(account)
+    {
+        return None;
+    }
+    let mut matching = state.sets.iter().filter(|set| set.id == expected.id);
+    let found = matching.next()?;
+    (matching.next().is_none() && found == expected).then_some(account)
+}
+
+// Display uses the first matching record even when a duplicate rules out a review.
+fn group_choice<'a>(
+    state: &'a State,
+    expected: &SyncSet,
+    group_id: &'a str,
+    account: Option<&str>,
+) -> (&'a str, bool) {
+    let mut matching = state.groups.iter().filter(|group| group.id == group_id);
+    let Some(first) = matching.next() else {
+        return (group_id, false);
+    };
+    let allowed = account.is_some_and(|account| {
+        matching.next().is_none()
+            && expected
+                .group_ids
+                .iter()
+                .filter(|id| id.as_str() == group_id)
+                .take(2)
+                .count()
+                == 1
+            && can_share_new_space(first, account)
+    });
+    (first.name.as_str(), allowed)
+}
+
 fn reviewable(state: &State, expected: &SyncSet, group_id: &str) -> bool {
-    state.online
-        && state.selected.as_deref() == Some(expected.id.as_str())
-        && expected.mode.publishes()
-        && state.account_id.as_deref() == expected.account_id.as_deref()
-        && expected.account_id.is_some()
-        && state
-            .sets
-            .iter()
-            .filter(|set| set.id == expected.id)
-            .count()
-            == 1
-        && state.sets.iter().any(|set| set == expected)
-        && expected
-            .group_ids
-            .iter()
-            .filter(|id| id.as_str() == group_id)
-            .count()
-            == 1
-        && state
-            .groups
-            .iter()
-            .filter(|group| group.id == group_id)
-            .count()
-            == 1
-        && state.groups.iter().any(|group| {
-            group.id == group_id
-                && expected
-                    .account_id
-                    .as_deref()
-                    .is_some_and(|account| can_share_new_space(group, account))
-        })
+    review_account(state, expected)
+        .is_some_and(|account| group_choice(state, expected, group_id, Some(account)).1)
 }
 
 fn current(state: &State, session: &Session) -> bool {
@@ -130,18 +140,22 @@ pub(super) fn choices<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Mes
         text("Selected groups are saved intentions. Review each group to share this folder's files, manifest and change log together. Existing grants stay active.")
             .size(12).wrapping(text::Wrapping::WordOrGlyph),
     ].spacing(8).width(Length::Fill);
+    let account = if (!state.busy || state.syncing)
+        && !set.group_ids.is_empty()
+        && !state.groups.is_empty()
+    {
+        review_account(state, set)
+    } else {
+        None
+    };
     for group_id in &set.group_ids {
-        let name = state
-            .groups
-            .iter()
-            .find(|group| group.id == *group_id)
-            .map_or(group_id.as_str(), |group| group.name.as_str());
-        let action = (!state.busy && reviewable(state, set, group_id))
+        let (name, allowed) = group_choice(state, set, group_id, account);
+        let action = (!state.busy && allowed)
             .then(|| Message::Sharing(SharingMessage::Review(set.clone(), group_id.clone())));
         choices = choices.push(keyboard::keyboard_control_with_temporary_disable(
             control_id(set, group_id),
             action.clone(),
-            state.syncing && reviewable(state, set, group_id),
+            state.syncing && allowed,
             button(
                 text(format!("Review sharing with {name}\nGroup ID: {group_id}"))
                     .size(13)
@@ -406,78 +420,75 @@ pub(super) fn take_completed_close(state: &mut State) -> Option<iced::window::Id
     state.sharing.completed_close.take()
 }
 
-fn description_view(description: &SyncSharingDescription) -> Element<'_, Message> {
-    let mut body = column![
-        text(format!("Folder: {}\nSpace ID: {}\nAccount: {}", description.expected_set.local_root.display(), description.expected_set.id,
-            description.expected_set.account_id.as_deref().unwrap_or("Unconfirmed"))).wrapping(text::Wrapping::Glyph),
-        text(format!("Group: {}\nGroup ID: {}", description.group.group.name, description.group.group.id)).wrapping(text::Wrapping::Glyph),
-        text("Read & write permits changing and deleting data. Admin also manages the group's members and resources. Roles cover all group resources, including future additions. Future members receive this folder too. Other grants remain effective.").size(13),
-        text("Group members").size(16),
-    ].spacing(12).width(Length::Fill);
-    for member in &description.group.group.members {
-        let role = match member.role {
-            GroupRole::Spectator => "Read only",
-            GroupRole::Member => "Read & write",
-            GroupRole::Admin => "Admin: read, write and manage this group",
-        };
-        body = body
-            .push(text(format!("{}\n{role}", member.public_key)).wrapping(text::Wrapping::Glyph));
-    }
-    body = body.push(text("Existing group resources").size(16));
-    for resource in &description.group.group.resources {
-        body = body.push(
-            text(format!("{} / {}", resource.app_id, resource.resource_id))
-                .wrapping(text::Wrapping::Glyph),
-        );
-    }
-    body = body.push(text("Folder bundle to share together").size(16));
-    for resource in &description.bundle {
-        body = body.push(
-            text(format!(
-                "{} / {}\nPublic key: {}",
-                centeralsync_core::APP_ID,
-                resource.resource_id,
-                resource.expected_public_key
-            ))
-            .wrapping(text::Wrapping::Glyph),
-        );
-    }
-    body.into()
-}
-
 pub(super) fn view(state: &State) -> Element<'_, Message> {
+    use iced::advanced::widget::Id;
+    use smallthingz_sync_choice_review::setup;
+
     let session = state
         .sharing
         .session
         .as_ref()
         .expect("active sharing review");
-    let mut body = column![text("Review folder sharing").size(24)]
-        .spacing(16)
-        .width(Length::Fill);
-    if let Some(description) = &session.description {
-        body = body.push(description_view(description));
-    }
-    if let Some(error) = &session.error {
-        body = body.push(text(error).size(14).wrapping(text::Wrapping::WordOrGlyph));
-    }
-    body = body.push(
-        text(match session.phase {
-            Phase::Reading => "Reading the current account, folder bundle and group access...",
-            Phase::Ready if current(state, session) => {
-                "Confirm only if this audience and access are correct."
-            }
-            Phase::Ready => "This review is stale. Cancel and review current sharing again.",
-            Phase::Applying if state.sharing.deferred_close.is_some() => {
-                "Waiting for the sharing result before closing..."
-            }
-            Phase::Applying => "Applying the reviewed folder grant...",
-            Phase::Settled if session.error.is_none() && session.pending.is_some() => "Folder access updated. Return to pending setup and finish setup after reviewing every selected group.",
+    let description = session.description.as_ref().map(|description| setup::Audience {
+        folder: format!(
+            "Folder: {}\nSpace ID: {}\nAccount: {}",
+            description.expected_set.local_root.display(),
+            description.expected_set.id,
+            description.expected_set.account_id.as_deref().unwrap_or("Unconfirmed"),
+        )
+        .into(),
+        group: format!(
+            "Group: {}\nGroup ID: {}",
+            description.group.group.name, description.group.group.id,
+        )
+        .into(),
+        scope: "Read & write permits changing and deleting data. Admin also manages the group's members and resources. Roles cover all group resources, including future additions. Future members receive this folder too. Other grants remain effective.",
+        members: (
+            "Group members",
+            description.group.group.members.iter().map(|member| {
+                let role = match member.role {
+                    GroupRole::Spectator => "Read only",
+                    GroupRole::Member => "Read & write",
+                    GroupRole::Admin => "Admin: read, write and manage this group",
+                };
+                format!("{}\n{role}", member.public_key).into()
+            }),
+        ),
+        existing: (
+            "Existing group resources",
+            description.group.group.resources.iter().map(|resource| {
+                format!("{} / {}", resource.app_id, resource.resource_id).into()
+            }),
+        ),
+        bundle: (
+            "Folder bundle to share together",
+            description.bundle.iter().map(|resource| {
+                format!(
+                    "{} / {}\nPublic key: {}",
+                    centeralsync_core::APP_ID,
+                    resource.resource_id,
+                    resource.expected_public_key,
+                )
+                .into()
+            }),
+        ),
+    });
+    let status = match session.phase {
+        Phase::Reading => "Reading the current account, folder bundle and group access...",
+        Phase::Ready if current(state, session) => {
+            "Confirm only if this audience and access are correct."
+        }
+        Phase::Ready => "This review is stale. Cancel and review current sharing again.",
+        Phase::Applying if state.sharing.deferred_close.is_some() => {
+            "Waiting for the sharing result before closing..."
+        }
+        Phase::Applying => "Applying the reviewed folder grant...",
+        Phase::Settled if session.error.is_none() && session.pending.is_some() => {
+            "Folder access updated. Return to pending setup and finish setup after reviewing every selected group."
+        }
         Phase::Settled if session.error.is_none() => "Folder sharing updated.",
-            Phase::Settled => "No automatic retry will be sent.",
-        })
-        .size(13)
-        .wrapping(text::Wrapping::WordOrGlyph),
-    );
+        Phase::Settled => "No automatic retry will be sent.",
+    };
     let cancel = (session.phase != Phase::Applying)
         .then_some(Message::Sharing(SharingMessage::Cancel(session.ticket)));
     let confirm = (!state.busy
@@ -485,48 +496,35 @@ pub(super) fn view(state: &State) -> Element<'_, Message> {
         && session.capability.is_some()
         && current(state, session))
     .then_some(Message::Sharing(SharingMessage::Confirm(session.ticket)));
-    let controls = column![
-        keyboard::keyboard_control(
-            format!("sync-sharing-cancel:{}", session.ticket),
-            cancel.clone(),
-            button(if session.phase == Phase::Settled {
+    let surface = setup::sharing_review(
+        setup::Page {
+            title: "Review folder sharing",
+            scroll: Id::new("sync-sharing-details"),
+            secondary: button::secondary,
+            primary: primary_button_style,
+            surface: raised_surface,
+        },
+        description,
+        session.error.as_deref(),
+        status,
+        setup::Command {
+            id: Id::from(format!("sync-sharing-cancel:{}", session.ticket)),
+            caption: (if session.phase == Phase::Settled {
                 "Close review"
             } else {
                 "Cancel"
             })
-            .style(button::secondary)
-            .width(Length::Fill)
-            .on_press_maybe(cancel)
-        ),
-        keyboard::keyboard_control(
-            format!("sync-sharing-confirm:{}", session.ticket),
-            confirm.clone(),
-            button("Share folder with this group")
-                .style(primary_button_style)
-                .width(Length::Fill)
-                .on_press_maybe(confirm)
-        ),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-    keyboard::navigation(
-        None,
-        container(
-            column![
-                scrollable(body)
-                    .id("sync-sharing-details")
-                    .height(Length::Fill),
-                controls,
-            ]
-            .spacing(12)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .padding(20)
-        .style(raised_surface)
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
+            .into(),
+            message: cancel,
+        },
+        setup::Command {
+            id: Id::from(format!("sync-sharing-confirm:{}", session.ticket)),
+            caption: "Share folder with this group".into(),
+            message: confirm,
+        },
+        keyboard::keyboard_control,
+    );
+    keyboard::navigation(None, surface)
 }
 
 // Append within ui::sharing. These fixtures never open a Provider or poll boot work.

@@ -3627,6 +3627,88 @@ mod tests {
     }
 
     #[test]
+    fn offline_listing_preserves_history_and_appends_first_journal_occurrences_per_set() {
+        let store = tempfile::tempdir().unwrap();
+        let config = store.path().canonicalize().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let roots_dir = roots.path().canonicalize().unwrap();
+        let mut engine = crate::SyncEngine::open(config.clone()).unwrap();
+        let a = engine
+            .attach_set(SET, "first", roots_dir.join("a"), vec![])
+            .unwrap();
+        let b = engine.add_set("second", roots_dir.join("b"), vec![]).unwrap();
+        let strings = |paths: &[&str]| paths.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        engine.config.sets[0].preserved_copies = strings(&["old", "shared", "old"]);
+        engine.config.sets[1].preserved_copies = strings(&["z"]);
+        engine.persist_config().unwrap();
+        let history = engine.sets().to_vec();
+        let cfg = config.join("config.json");
+        let initial = std::fs::read(&cfg).unwrap();
+
+        // Use the normal checkpoint writer and decoder. Multiple effects may
+        // refer to one location; location ordering is not journal-key ordering.
+        let state = engine.state_dir().unwrap();
+        let make_log = |set: &crate::SyncSet, groups: &[(&str, &[&str])]| {
+            let root = storage::directory(&set.local_root, false).unwrap();
+            let mut journal = Progress::open(&state, &set.id, &root, &Manifest::default())
+                .unwrap()
+                .journal;
+            for &(key, paths) in groups {
+                journal.applied.insert(
+                    key.into(),
+                    Effect { before: None, applied: tombstone(20), preserved: strings(paths) },
+                );
+            }
+            let mut bytes = Vec::new();
+            write_checkpoint(&mut bytes, &FramePlan::new(0, &journal).unwrap()).unwrap();
+            (config.join("state").join(format!("applied-{}.json", set.id)), bytes)
+        };
+        let (first_log, first_bytes) = make_log(
+            &a,
+            &[("b", &["a", "Z", "e\u{301}", "é"]), ("a", &["z", "shared", "a", "z"])],
+        );
+        let (second_log, second_bytes) = make_log(&b, &[("a", &["z"])]);
+        std::fs::write(&first_log, &first_bytes).unwrap();
+        std::fs::write(&second_log, &first_bytes).unwrap(); // Valid earlier set, wrong identity in the second.
+        let error = engine.reload_config().unwrap_err().to_string();
+        assert!(error.contains(&b.id) && error.contains("recovery data has been kept"), "{error}");
+        assert_eq!(engine.sets(), history.as_slice(), "no partially projected config");
+        assert_eq!(std::fs::read(&second_log).unwrap(), first_bytes);
+        std::fs::write(&second_log, &second_bytes).unwrap();
+        drop(engine);
+
+        std::fs::rename(&a.local_root, roots_dir.join("offline")).unwrap();
+        let mut expected = history;
+        expected[0].preserved_copies.extend(strings(&["z", "a", "Z", "e\u{301}", "é"]));
+        let mut reopened = crate::SyncEngine::open(config.clone()).unwrap();
+        assert_eq!(reopened.sets(), expected.as_slice());
+        assert!(reopened.reload_config().unwrap(), "first set changed; second did not");
+        assert_eq!(reopened.into_sets(), expected);
+        assert_eq!(std::fs::read(&cfg).unwrap(), initial);
+        assert_eq!(std::fs::read(&first_log).unwrap(), first_bytes);
+        assert_eq!(std::fs::read(&second_log).unwrap(), second_bytes);
+        assert!(!a.local_root.exists());
+
+        // Simulate materialization, then a later catalog edit while the same logs remain.
+        let mut current = crate::SyncEngine::open(config).unwrap();
+        current.persist_config().unwrap();
+        assert!(!current.reload_config().unwrap(), "all recovered locations already listed");
+        current.config.sets[1].preserved_copies.clear();
+        current.persist_config().unwrap();
+        assert!(current.reload_config().unwrap(), "singleton missing only from its own set");
+        assert_eq!(current.sets(), expected.as_slice());
+
+        // Both projections must run even after the first set reports a change.
+        assert_eq!(current.config.sets[0].preserved_copies.pop().as_deref(), Some("é"));
+        current.config.sets[1].preserved_copies.clear();
+        current.persist_config().unwrap();
+        let writes = storage::durability_writes::Recorder::start();
+        assert!(current.reload_config().unwrap());
+        assert_eq!(writes.bytes(), 0);
+        assert_eq!(current.into_sets(), expected);
+    }
+
+    #[test]
     fn idle_without_a_record_stays_absent_but_existing_records_finish() {
         let name = format!("applied-{SET}.json");
         for baseline in [Manifest::default(), manifest(entry(b"unchanged", 10))] {

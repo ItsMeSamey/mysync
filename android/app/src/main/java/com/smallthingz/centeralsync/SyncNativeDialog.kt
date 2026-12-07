@@ -29,6 +29,7 @@ internal class SyncNativeDialog(
     val key: String, private val anchor: View, private val guarded: Boolean, private val hostTheme: SyncTheme,
     private val onInput: () -> Unit, dismiss: () -> Unit,
     val folderRoute: SyncDialogRoute? = null, private var pendingBodyY: Int? = null,
+    val sharingEntry: SyncDialogRoute.Sharing? = null,
 ) : AutoCloseable {
     private companion object {
         val scrollAccessibilityActions = setOf(
@@ -82,8 +83,10 @@ internal class SyncNativeDialog(
 
     private fun panel(context: Context): NativeFloatingPanelSurface {
         val theme = SyncTheme(context).apply { updateDark(hostTheme.dark) }
-        body = SyncRows(theme)
-        footer = SyncRows(theme)
+        // Only the Manage sharing chooser; the guarded "sharing-review:" is a different window.
+        val chooser = key.startsWith("sharing:")
+        body = SyncRows(theme, sharingLayout = if (chooser) SharingChooserLayout.CONTENT else null)
+        footer = SyncRows(theme, sharingLayout = if (chooser) SharingChooserLayout.FOOTER else null)
         header = NativeText(context, theme.colors.pageControls, NativeTextStyle(22f, 28f, 600))
         if (key.startsWith("setup:") || folderRoute is SyncDialogRoute.Mode) {
             header.maxLines = if (context.resources.configuration.screenHeightDp <= 480) 1 else 2

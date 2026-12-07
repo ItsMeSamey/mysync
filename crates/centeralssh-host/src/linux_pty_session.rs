@@ -301,3 +301,7 @@ impl SessionMembers {
         let _ = self.signal_kill();
     }
 }
+
+#[cfg(test)]
+#[path = "linux_pty_session_tests.rs"]
+mod tests;

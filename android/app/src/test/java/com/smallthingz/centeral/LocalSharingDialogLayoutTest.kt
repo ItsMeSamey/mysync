@@ -3,6 +3,9 @@ package com.smallthingz.centeral
 import android.app.Application
 import android.graphics.Rect
 import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
@@ -126,6 +129,40 @@ class LocalSharingDialogLayoutTest {
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
                     return view
                 }
+                fun pressReview(terminalAction: Int) {
+                    val review = footerButton("Review sharing")
+                    assertTrue(review.isEnabled)
+                    val bounds = review.nativeLocalBounds()
+                    val window = decor.nativeLocalBounds()
+                    val finger = MotionEvent.PointerProperties().apply {
+                        id = 0
+                        toolType = MotionEvent.TOOL_TYPE_FINGER
+                    }
+                    val point = MotionEvent.PointerCoords().apply {
+                        x = bounds.exactCenterX()
+                        y = bounds.exactCenterY()
+                        pressure = 1f
+                        size = 1f
+                    }
+                    val down = SystemClock.uptimeMillis()
+                    fun dispatch(action: Int) {
+                        val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1,
+                            arrayOf(finger), arrayOf(point), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                        try {
+                            // Keep the raw point on screen and deliver local coordinates to the dialog.
+                            event.offsetLocation(-window.left.toFloat(), -window.top.toFloat())
+                            assertTrue("Review touch ${MotionEvent.actionToString(action)}", sheet.dispatchTouchEvent(event))
+                        } finally {
+                            event.recycle()
+                        }
+                    }
+                    val before = reads
+                    dispatch(MotionEvent.ACTION_DOWN)
+                    fixture.advanceFrame()
+                    assertEquals("Review must wait for release", before, reads)
+                    point.pressure = 0f
+                    dispatch(terminalAction)
+                }
                 fun click(view: View) {
                     assertTrue(view.nativeLocalLabel(), view.isEnabled)
                     assertTrue(view.nativeLocalLabel(), view.performClick())
@@ -183,7 +220,15 @@ class LocalSharingDialogLayoutTest {
                 clickBodyAction("Choose: Browser settings")
                 clickBodyAction("Choose: Collaborators")
                 clickBodyAction("Choose: ${action.title}")
-                click(footerButton("Review sharing"))
+                if (cancelWhileReading) {
+                    click(footerButton("Review sharing"))
+                } else {
+                    pressReview(MotionEvent.ACTION_CANCEL)
+                    fixture.advanceFrame()
+                    assertEquals("A cancelled press cannot start a review", 0, reads)
+                    assertTrue(sheet.acceptsContentActions)
+                    pressReview(MotionEvent.ACTION_UP)
+                }
                 settle("Pending review") { reads == 1 }
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
@@ -225,7 +270,7 @@ class LocalSharingDialogLayoutTest {
                 clickBodyAction("Choose: Reading list")
                 clickBodyAction("Choose: ${share.title}")
                 assertEquals(1, reads)
-                click(footerButton("Review sharing"))
+                pressReview(MotionEvent.ACTION_UP)
                 settle("Pending second review") { reads == 2 }
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)

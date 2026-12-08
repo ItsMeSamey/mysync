@@ -59,6 +59,25 @@ import kotlin.math.roundToInt
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class LocalSharingDialogLayoutTest {
+    // ViewRootImpl may try a preferred width before offering a WRAP_CONTENT window its
+    // full width. These are measurement inputs, not the resulting window or title bounds.
+    private fun dialogWidthContext(window: android.view.Window): JSONObject {
+        val res = window.decorView.resources
+        val config = res.configuration
+        val id = res.getIdentifier("config_prefDialogWidth", "dimen", "android")
+        val preferred = if (id == 0) null else try {
+            val value = android.util.TypedValue()
+            res.getValue(id, value, true)
+            if (value.type == android.util.TypedValue.TYPE_DIMENSION) value.getDimension(res.displayMetrics).toInt() else 0
+        } catch (_: android.content.res.Resources.NotFoundException) {
+            null
+        }
+        return JSONObject().put("requestedWidth", window.attributes.width)
+            .put("orientation", config.orientation).put("smallestScreenWidthDp", config.smallestScreenWidthDp)
+            .put("screenSizeClass", config.screenLayout and android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
+            .put("preferredWidthPx", preferred ?: JSONObject.NULL)
+    }
+
     @Test fun sharingHeadingsAndFooterAtDefaultScale() = checkReview(1f)
 
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
@@ -948,6 +967,7 @@ class LocalSharingDialogLayoutTest {
                     val viewport = bodyViewport(title)
                     val geometry = JSONObject().put("host", host).put("configuration", qualifiers).put("sample", state).put("label", title.getText())
                         .put("fontScale", paragraph.paragraphIntrinsics.density.fontScale.toDouble())
+                        .put("dialogWidthContext", dialogWidthContext(requireNotNull(sheet.window)))
                         .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
                         .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))
                         .put("rootOffsetInWindowPx", JSONArray(listOf(0, 0)))

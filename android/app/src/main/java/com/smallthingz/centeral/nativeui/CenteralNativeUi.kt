@@ -9,6 +9,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -69,6 +70,27 @@ internal enum class CenteralTextTone {
 
 // Stock Centeral uses an untextured Material AlertDialog, whose title inherits headlineSmall.
 private object SharingReviewSheet {
+    private val dimAttrs = intArrayOf(android.R.attr.backgroundDimAmount, android.R.attr.windowIsFloating,
+        android.R.attr.backgroundDimEnabled)
+
+    fun dimAmount(context: Context): Float {
+        // The retained activity uses Theme.Material.NoActionBar in both palette modes. Its
+        // AlertDialog inherits platform window dimming, not a Material bottom-sheet scrim.
+        val theme = context.resources.newTheme()
+        theme.applyStyle(android.R.style.Theme_Material_NoActionBar, true)
+        val dialogTheme = TypedValue()
+        if (theme.resolveAttribute(android.R.attr.dialogTheme, dialogTheme, true) && dialogTheme.resourceId != 0) {
+            theme.applyStyle(dialogTheme.resourceId, true)
+        }
+        val attrs = theme.obtainStyledAttributes(dimAttrs)
+        return try {
+            // PhoneWindow defaults to dimming floating windows unless the theme overrides it.
+            if (attrs.getBoolean(2, attrs.getBoolean(1, false))) attrs.getFloat(0, 0.5f).coerceIn(0f, 1f) else 0f
+        } finally {
+            attrs.recycle()
+        }
+    }
+
     val appearance = ReverbDesign.appearance.let { base ->
         base.copy(
             modals = base.modals.copy(sheet = base.modals.sheet.copy(
@@ -272,13 +294,16 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             background = if (darkTheme) 0xFF1D3036.toInt() else Color.WHITE,
             onSurface = sharingActionPalette.content,
             onSurfaceVariant = sharingActionPalette.muted,
+            scrim = Color.BLACK,
         )
         val density = environment.textDensity
         val style = SharingReviewSheet.appearance.actionSheetStyle(density, environment.sharedFontResolver, colors)
         // Stock leaves 16dp below the title. The bounded body already supplies a reclaimable
         // top inset. Subtract its rounded pixels so fractional display densities stay exact.
         val gapPx = dp(16f) - dp(NativeScreenSpacing.CONTROL_GAP_DP.toFloat())
-        return style.copy(recipe = style.recipe.copy(bodyGapDp = gapPx / density.density))
+        return style.copy(recipe = style.recipe.copy(
+            bodyGapDp = gapPx / density.density, scrimAlpha = SharingReviewSheet.dimAmount(context),
+        ))
     }
 
     fun sharingProgress(): NativeCircularProgress = track(

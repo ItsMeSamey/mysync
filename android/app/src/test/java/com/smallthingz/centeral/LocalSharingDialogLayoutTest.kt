@@ -981,6 +981,25 @@ class LocalSharingDialogLayoutTest {
                     assertFalse(footerButton("Review sharing").isEnabled)
                     assertTrue(footerButton("Cancel").isEnabled)
                     captureHeading(packageHeading, "package", "Review sharing")
+                    // This API 35 window has room to sample outside the panel and its shadow.
+                    // Draw to transparent, so an opaque gray substitute cannot pass for a dim.
+                    val sampleX = (panel.nativeLocalBounds().left - decor.nativeLocalBounds().left) / 2
+                    assertTrue("Need a clear backdrop sample", sampleX > 16f * density)
+                    val window = requireNotNull(sheet.window).attributes
+                    assertFalse("The sharing backdrop must not dim the activity twice",
+                        window.flags and android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND != 0 && window.dimAmount > 0f)
+                    assertEquals("API 35 Material dialog dim", 0.6f, sheet.style.recipe.scrimAlpha, 0.0001f)
+                    val pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                    try {
+                        val canvas = Canvas(pixel).apply { translate(-sampleX.toFloat(), -(decor.height / 2).toFloat()) }
+                        settle("Settled sharing backdrop") {
+                            pixel.eraseColor(Color.TRANSPARENT)
+                            decor.draw(canvas)
+                            pixel.getPixel(0, 0) == Color.argb(153, 0, 0, 0)
+                        }
+                    } finally {
+                        pixel.recycle()
+                    }
                     pressFooter("Cancel", MotionEvent.ACTION_UP)
                     settle("Wide review dismissed") { !sheet.isShowing && dismissals == 1 }
                     assertEquals(0, reads)

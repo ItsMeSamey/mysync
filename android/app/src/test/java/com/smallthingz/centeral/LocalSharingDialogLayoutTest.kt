@@ -66,13 +66,17 @@ class LocalSharingDialogLayoutTest {
         fun resource(id: String, label: String, publicKey: String) = JSONObject()
             .put("key", JSONObject().put("app_id", packageName).put("resource_id", id))
             .put("display_name", label).put("kind", "key_value").put("public_key", publicKey)
-        val settings = resource("settings", "Browser settings", "d".repeat(64))
-        val readingList = resource("reading-list", "Reading list", "e".repeat(64))
+        val settingsId = if (finish == Finish.Save) "123456789🍎-primary-abcdefghij" else "settings"
+        val otherId = if (finish == Finish.Save) "123456789🍎-backup-abcdefghij" else "reading-list"
+        val settings = resource(settingsId, "Browser settings", "d".repeat(64))
+        val readingList = resource(otherId, if (finish == Finish.Save) "Browser settings" else "Reading list", "e".repeat(64))
+        // In the ambiguous case only the second resource belongs to the group.
+        val resources = if (finish == Finish.Save) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
         val group = JSONObject().put("id", "group-1").put("name", "Collaborators")
             .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
             .put("resources", JSONArray().put(settings.getJSONObject("key")))
         val snapshot = JSONObject().put("local_public_key", owner.accountId)
-            .put("resources", JSONArray().put(settings).put(readingList)).put("groups", JSONArray().put(group))
+            .put("resources", resources).put("groups", JSONArray().put(group))
         val response = JSONObject().put("result", "group_access_snapshot")
             .put("provider_generation", owner.providerGeneration)
             .put("data", JSONObject().put("revision", "reviewed").put("group", group))
@@ -100,6 +104,8 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(Finish.Save, finish)
                     assertSame(preparedReview, submitted)
                     assertSame(preparedChoice, choice)
+                    assertEquals(settingsId, submitted.approval.resources.single().resourceId)
+                    assertEquals(settingsId, choice.resources.single().resourceId)
                     saves++
                 }, onDismiss = { dismissals++ }).use review@{ dialog ->
                 dialog.bind(enabled = true, busy = false, error = null)
@@ -345,7 +351,19 @@ class LocalSharingDialogLayoutTest {
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)
-                clickBodyAction("Choose: Browser settings")
+                if (finish == Finish.Save) {
+                    fun resourceButton(label: String, id: String) = decor.nativeLocalActions().single { button ->
+                        button.nativeLocalParagraphs().flatMap { it.getText().lines() } == listOf(label, "\"$id\"")
+                    }
+                    val second = resourceButton("Choose: Browser settings", settingsId)
+                    reveal(second)
+                    second.nativeLocalParagraphs().forEach { assertNativeLocalCompleteText(it, it.getText()) }
+                    click(second)
+                    assertTrue(resourceButton("Selected: Browser settings", settingsId).isEnabled)
+                    assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
+                } else {
+                    clickBodyAction("Choose: Browser settings")
+                }
                 clickBodyAction("Choose: Collaborators")
                 clickBodyAction("Choose: ${action.title}")
                 if (finish != Finish.KeyboardCancel) {

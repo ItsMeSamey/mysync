@@ -38,18 +38,6 @@ internal fun localResourceSubtitles(choices: List<LocalResourceChoice>): Map<Loc
     }
 }
 
-internal fun localPermissionDisplayId(value: String): String = buildString {
-    append('"')
-    for (character in value) when {
-        character == '"' || character == '\\' -> { append('\\'); append(character) }
-        character.isISOControl() || Character.getType(character) == Character.FORMAT.toInt() -> {
-            append("\\u"); append(character.code.toString(16).padStart(4, '0'))
-        }
-        else -> append(character)
-    }
-    append('"')
-}
-
 /** Built only from a fresh internal Provider snapshot; folder choices retain the real three keys. */
 internal fun localResourceChoices(snapshot: JSONObject, packageName: String): List<LocalResourceChoice> {
     val all = snapshot.getJSONArray("resources")

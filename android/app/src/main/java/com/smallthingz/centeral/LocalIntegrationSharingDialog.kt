@@ -235,13 +235,3 @@ private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, S
 
 private fun sharingChoiceNeedsId(label: String, counts: Map<String, Int>): Boolean =
     label.isBlank() || label in setOf("Resource", "Shared folder") || (counts[label] ?: 0) > 1
-
-private fun sharingShortIds(ids: List<String>): Map<String, String> {
-    fun short(value: String): String = if (value.length <= 24) value else value.take(10) + "..." + value.takeLast(10)
-    val unique = ids.distinct()
-    val counts = unique.groupingBy(::short).eachCount()
-    return unique.associateWith { id ->
-        val shortened = short(id)
-        localPermissionDisplayId(if (counts.getValue(shortened) > 1) id else shortened)
-    }
-}

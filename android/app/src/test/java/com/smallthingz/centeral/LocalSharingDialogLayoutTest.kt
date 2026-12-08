@@ -179,6 +179,9 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(text, LineHeightStyle.Trim.None, style.lineHeightStyle?.trim)
                     assertEquals(text, false, style.platformStyle?.includeFontPadding)
                 }
+                // Independent expected colors from stock CenteralTheme, not the candidate platform palette.
+                val lightSupportingInk = Color.rgb(0x52, 0x65, 0x67)
+                val darkSupportingInk = Color.rgb(0xa3, 0xb9, 0xb7)
                 fun heading(text: String, role: NativeTypographyRole, mustWrap: Boolean = false): ParagraphView {
                     val view = headings(text).single()
                     reveal(view)
@@ -216,7 +219,7 @@ class LocalSharingDialogLayoutTest {
                         }
                     }
                     if (!cancelWhileReading) {
-                        assertParagraphPainted(view, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
+                        assertParagraphPainted(view, sheet.contentView, lightSupportingInk)
                     }
                     return view
                 }
@@ -638,6 +641,26 @@ class LocalSharingDialogLayoutTest {
                     clickBodyAction("Change selection")
                     settle("Return to choices") { !actionHeading.isAttachedToWindow }
                     checkTightViewport(packageHeading, "Review sharing")
+                    reveal(packageHeading)
+                    val size = packageHeading.width to packageHeading.height
+                    val probe = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
+                    val pixels = IntArray(size.first * size.second)
+                    try {
+                        for ((dark, ink) in listOf(true to darkSupportingInk, false to lightSupportingInk)) {
+                            fixture.ui.setDark(dark)
+                            settle("Sharing text color, dark=$dark") {
+                                probe.eraseColor(Color.TRANSPARENT)
+                                packageHeading.draw(Canvas(probe))
+                                probe.getPixels(pixels, 0, size.first, 0, 0, size.first, size.second)
+                                ink in pixels
+                            }
+                            assertSame(packageHeading, headings(packageName).single())
+                            assertEquals(size, packageHeading.width to packageHeading.height)
+                            assertParagraphPainted(packageHeading, sheet.contentView, ink)
+                        }
+                    } finally {
+                        probe.recycle()
+                    }
                     assertEquals(1, reads)
                     assertEquals(0, saves)
                     assertEquals(0, dismissals)
@@ -655,7 +678,7 @@ class LocalSharingDialogLayoutTest {
                     val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Saving permission..." }
                     reveal(status)
                     assertNativeLocalCompleteText(status, "Saving permission...")
-                    assertParagraphPainted(status, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
+                    assertParagraphPainted(status, sheet.contentView, lightSupportingInk)
                     for (label in listOf("Save approval", "Cancel")) {
                         val button = footerButton(label)
                         assertFalse(label, button.isEnabled)

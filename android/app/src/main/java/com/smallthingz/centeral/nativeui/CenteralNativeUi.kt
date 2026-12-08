@@ -51,12 +51,14 @@ import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 internal enum class CenteralTextTone {
-    DEFAULT, MUTED, ERROR;
+    DEFAULT, MUTED, ERROR, SHARING_SUPPORTING;
 
-    fun color(palette: NativeColorScheme): Int = when (this) {
+    fun color(palette: NativeColorScheme, dark: Boolean): Int = when (this) {
         DEFAULT -> palette.ink
         MUTED -> palette.muted
         ERROR -> palette.error
+        // The original Centeral theme fixes the AlertDialog supporting ink in both modes.
+        SHARING_SUPPORTING -> if (dark) 0xFFA3B9B7.toInt() else 0xFF526567.toInt()
     }
 }
 
@@ -181,8 +183,8 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         role: NativeTypographyRole = NativeTypographyRole.BODY_LARGE,
         tone: CenteralTextTone = CenteralTextTone.DEFAULT,
         style: TextStyle? = null,
-    ): ParagraphView = track(environment.paragraph(context, text, role, tone.color(environment.palette))) { view, next ->
-        val color = tone.color(next.palette)
+    ): ParagraphView = track(environment.paragraph(context, text, role, tone.color(environment.palette, darkTheme))) { view, next ->
+        val color = tone.color(next.palette, darkTheme)
         if (style == null) {
             next.bindParagraphStyle(view, role, color)
         } else {
@@ -199,7 +201,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             setTextIsSelectable(true)
         }
         return track(view, rebind = { label, next ->
-            label.setTextColor(tone.color(next.palette))
+            label.setTextColor(tone.color(next.palette, darkTheme))
             label.highlightColor = next.appearance.outlinedField.selectionColor(next.palette.primary)
         })
     }

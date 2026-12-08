@@ -111,6 +111,12 @@ internal class NativeLocalContent(
             muted -> CenteralTextTone.MUTED
             else -> CenteralTextTone.DEFAULT
         }
+        return tonedText(value, role, tone, style, key)
+    }
+
+    fun tonedText(value: String, role: NativeTypographyRole, tone: CenteralTextTone,
+        style: TextStyle? = null, key: Any = value,
+    ): ParagraphView {
         val label = retain("text", TextKey(key, role, tone, style)) { Row(ui.text(value, role, tone, style)) }.view as ParagraphView
         label.setText(value)
         ViewCompat.setAccessibilityHeading(label, role == NativeTypographyRole.TITLE_LARGE ||

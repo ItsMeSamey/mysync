@@ -2,6 +2,7 @@ package com.smallthingz.centeral
 
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
+import com.smallthingz.centeral.nativeui.CenteralTextTone
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -278,16 +279,17 @@ private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.
 )
 
 private fun NativeLocalContent.sharingHeading(value: String) =
-    text(value, NativeTypographyRole.TITLE_MEDIUM, muted = true, style = sharingTitleStyle)
+    tonedText(value, NativeTypographyRole.TITLE_MEDIUM, CenteralTextTone.SHARING_SUPPORTING, style = sharingTitleStyle)
 
 private fun NativeLocalContent.sectionTitle(value: String) =
-    text(value, NativeTypographyRole.TITLE_SMALL, muted = true)
+    tonedText(value, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.SHARING_SUPPORTING)
 
 private fun NativeLocalContent.bodyText(value: String, error: Boolean = false) =
-    text(value, NativeTypographyRole.BODY_MEDIUM, muted = !error, error = error, style = sharingBodyStyle)
+    tonedText(value, NativeTypographyRole.BODY_MEDIUM,
+        if (error) CenteralTextTone.ERROR else CenteralTextTone.SHARING_SUPPORTING, style = sharingBodyStyle)
 
 private fun NativeLocalContent.detail(value: String) =
-    text(value, NativeTypographyRole.BODY_SMALL, muted = true, style = sharingDetailStyle)
+    tonedText(value, NativeTypographyRole.BODY_SMALL, CenteralTextTone.SHARING_SUPPORTING, style = sharingDetailStyle)
 
 private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, String> {
     val titles = mutableMapOf<Pair<String, String>, String>()

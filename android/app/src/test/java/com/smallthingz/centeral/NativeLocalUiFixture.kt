@@ -13,11 +13,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowChoreographer
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.components.NativeToggleRow
 import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.util.closePreservingPrimaryFailure
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.TimeUnit
@@ -32,14 +34,28 @@ internal class NativeLocalUiFixture(
     private val previousScale = RuntimeEnvironment.getApplication().resources.configuration.fontScale
     private val paused = ShadowChoreographer.isPaused()
     private val frameDelay = ShadowChoreographer.getFrameDelay()
-    private val controller = run {
-        RuntimeEnvironment.setFontScale(fontScale)
-        ShadowChoreographer.setPaused(true)
-        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-        Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
-    }
+    private val controller: ActivityController<ComponentActivity>
     val activity: ComponentActivity get() = controller.get()
-    val ui = CenteralNativeUi(activity, dark)
+    val ui: CenteralNativeUi
+    private var closed = false
+
+    init {
+        var acquired: ActivityController<ComponentActivity>? = null
+        try {
+            RuntimeEnvironment.setFontScale(fontScale)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            val created = Robolectric.buildActivity(ComponentActivity::class.java)
+            acquired = created
+            controller = created.setup().visible()
+            ui = CenteralNativeUi(activity, dark)
+        } catch (failure: Throwable) {
+            // use {} cannot close a fixture whose constructor failed.
+            closePreservingPrimaryFailure(failure) { acquired?.close() }
+            restoreSettings(failure)
+            throw failure
+        }
+    }
 
     fun mount(root: View) {
         activity.setContentView(root)
@@ -76,21 +92,22 @@ internal class NativeLocalUiFixture(
         }
     }
 
+    private fun restoreSettings(primary: Throwable?): Throwable? {
+        var failure = closePreservingPrimaryFailure(primary) { ShadowChoreographer.setFrameDelay(frameDelay) }
+        failure = closePreservingPrimaryFailure(failure) { ShadowChoreographer.setPaused(paused) }
+        return closePreservingPrimaryFailure(failure) { RuntimeEnvironment.setFontScale(previousScale) }
+    }
+
     override fun close() {
-        try {
-            ui.close()
-        } finally {
-            try {
-                controller.pause().stop().destroy()
-                // Let the process-wide Kotlin-UI dispatcher finish canceled frame work before
-                // Robolectric resets the platform callback queue for the next test method.
-                repeat(3) { advanceFrame() }
-            } finally {
-                ShadowChoreographer.setFrameDelay(frameDelay)
-                ShadowChoreographer.setPaused(paused)
-                RuntimeEnvironment.setFontScale(previousScale)
-            }
+        if (closed) return
+        closed = true
+        var failure = closePreservingPrimaryFailure(null, ui::close)
+        failure = closePreservingPrimaryFailure(failure) {
+            controller.pause().stop().destroy()
+            // Drain canceled frame work only after normal activity teardown.
+            repeat(3) { advanceFrame() }
         }
+        restoreSettings(failure)?.let { throw it }
     }
 }
 

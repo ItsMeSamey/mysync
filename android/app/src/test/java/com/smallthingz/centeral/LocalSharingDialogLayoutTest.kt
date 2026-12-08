@@ -575,6 +575,18 @@ class LocalSharingDialogLayoutTest {
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
                     val initialLayout = headingLayout()
+                    // For these mdpi Latin titleMedium samples, 2x maps 16sp to 28px.
+                    // The 24sp line height keeps the 24:16 ratio (42px), not 24sp scaled independently.
+                    val baselineStep = when (fontScale) {
+                        1f -> 24f
+                        2f -> 42f
+                        else -> error("Unknown sharing fixture font scale: $fontScale")
+                    }
+                    val lines = initialLayout.second
+                    for (line in 1 until lines.size) {
+                        assertEquals("${title.getText()} line $line baseline advance at ${fontScale}x", baselineStep,
+                            lines[line].baseline - lines[line - 1].baseline, 0f)
+                    }
                     val before = Triple(reads, saves, dismissals)
                     fun controls() = sheet.contentView.nativeLocalActions().map { it.nativeLocalLabel() to it.isEnabled }.toList()
                     val initialControls = controls()

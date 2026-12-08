@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """No-device regressions for the physical qualification safety boundary."""
 import importlib.util
+import io
 import json
 import shlex
 from pathlib import Path
@@ -116,13 +117,18 @@ class SafetyTests(unittest.TestCase):
             proof.Android.finish(android, "d" * 32)
 
     def test_artifact_paths_reject_escape_and_symlink(self):
-        with self.assertRaises(RuntimeError):
+        relative_error = "^paths must be repository-relative without parent traversal$"
+        with self.assertRaisesRegex(RuntimeError, relative_error):
             proof.checked_path("../escape", True)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, relative_error):
             proof.checked_path(Path.cwd(), True)
-        link = Path(self.temporary.name) / "link"
+        root = Path(self.temporary.name).relative_to(Path.cwd())
+        self.assertEqual(root.parts[0], ".tmp")
+        ordinary = root / "ordinary" / "result.json"
+        self.assertEqual(proof.checked_path(ordinary, True), ordinary)
+        link = root / "link"
         link.symlink_to("missing")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "^qualification paths must not traverse symlinks$"):
             proof.checked_path(link / "result.json", True)
 
     def test_reset_or_secret_export_commands_are_never_admitted(self):
@@ -131,6 +137,103 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "allowlist"):
                 proof.Android.begin(android, command)
 
+
+
+
+    def test_begin_rejects_reserved_control_extras_before_dispatch(self):
+        for command in ("bootstrap", "join-device", "request"):
+            for extras in ({"command": "fixture-command"}, {"request_id": "fixture-id"},
+                           [], "fixture-not-an-object"):
+                android = FakeAndroid(self.evidence, [])
+                with patch.object(proof.uuid, "uuid4", side_effect=AssertionError(
+                        "request identity allocated before extras validation")) as allocate, \
+                        patch.object(android, "remote", side_effect=AssertionError(
+                            "transport reached before extras validation")) as remote, \
+                        patch.object(proof, "write_json", side_effect=AssertionError(
+                            "receipt written before extras validation")) as write:
+                    with self.assertRaisesRegex(RuntimeError, "extras must be an object"):
+                        proof.Android.begin(android, command, extras)
+                allocate.assert_not_called()
+                remote.assert_not_called()
+                write.assert_not_called()
+
+    def test_begin_preserves_legitimate_extras_and_host_fields(self):
+        request_id = "d" * 32
+        for command, extras in (
+            ("bootstrap", None),
+            ("join-device", {"invite_base64": "Zml4dHVyZQ==", "device_name": "Fixture device"}),
+            ("request", {"app_id": "com.centeral.fixture", "request_file": "fixture.json"}),
+        ):
+            android = FakeAndroid(self.evidence, [])
+            original = None if extras is None else dict(extras)
+            with patch.object(proof.uuid, "uuid4") as allocate, \
+                    patch.object(android, "remote", return_value=subprocess.CompletedProcess(
+                        [], 0, b"", b"")) as remote:
+                allocate.return_value.hex = request_id
+                self.assertEqual(proof.Android.begin(android, command, extras), request_id)
+            expected = ["am", "start", "-W", "-n", proof.PACKAGE + "/.DebugCommandActivity",
+                        "--es", "command", command, "--es", "request_id", request_id]
+            for key, value in (extras or {}).items():
+                expected += ["--es", key, str(value)]
+            remote.assert_called_once_with(expected)
+            self.assertEqual(extras, original)
+            pending = json.loads((self.evidence / (request_id + ".pending.json")).read_text())
+            self.assertEqual(pending["request_id"], request_id)
+            self.assertEqual(pending["command"], command)
+
+
+
+    def test_begin_entry_rejects_reserved_extras_before_dispatch(self):
+        for reserved in ("command", "request_id"):
+            spec = Path(self.temporary.name) / "begin.json"
+            spec.write_text(json.dumps({"command": "bootstrap",
+                                        "extras": {reserved: "fixture-value"}}))
+            self.assertEqual(spec.relative_to(Path.cwd()).parts[0], ".tmp")
+            android = FakeAndroid(self.evidence, [])
+            android.begin = proof.Android.begin.__get__(android)
+            with patch.object(proof, "Android", return_value=android), \
+                    patch.object(proof.sys, "argv", ["android-proof.py", "begin", str(spec.relative_to(Path.cwd()))]), \
+                    patch.object(proof.sys, "stdout", io.StringIO()) as output, \
+                    patch.object(proof.uuid, "uuid4", side_effect=AssertionError(
+                        "entry allocated request identity before validating extras")) as allocate, \
+                    patch.object(android, "remote", side_effect=AssertionError(
+                        "entry reached transport before validating extras")) as remote:
+                with self.assertRaisesRegex(RuntimeError, "reserved command or request_id"):
+                    proof.main()
+            allocate.assert_not_called()
+            remote.assert_not_called()
+            self.assertEqual(output.getvalue(), "")
+            self.assertFalse(self.evidence.exists())
+
+    def test_begin_entry_encodes_pairing_data_and_keeps_correlation(self):
+        spec = Path(self.temporary.name) / "begin.json"
+        data = json.dumps({"command": "join-device", "invite": "fixture-invite",
+                           "extras": {"device_name": "Fixture device", "platform": "fixture"}})
+        spec.write_text(data)
+        self.assertEqual(spec.relative_to(Path.cwd()).parts[0], ".tmp")
+        android = FakeAndroid(self.evidence, [])
+        android.begin = proof.Android.begin.__get__(android)
+        request_id = "d" * 32
+        with patch.object(proof, "Android", return_value=android), \
+                patch.object(proof.sys, "argv", ["android-proof.py", "begin", str(spec.relative_to(Path.cwd()))]), \
+                patch.object(proof.sys, "stdout", io.StringIO()) as output, \
+                patch.object(proof.uuid, "uuid4") as allocate, \
+                patch.object(android, "remote", return_value=subprocess.CompletedProcess(
+                    [], 0, b"", b"")) as remote:
+            allocate.return_value.hex = request_id
+            proof.main()
+        remote.assert_called_once_with([
+            "am", "start", "-W", "-n", proof.PACKAGE + "/.DebugCommandActivity",
+            "--es", "command", "join-device", "--es", "request_id", request_id,
+            "--es", "device_name", "Fixture device", "--es", "platform", "fixture",
+            "--es", "invite_base64", "Zml4dHVyZS1pbnZpdGU=",
+        ])
+        self.assertEqual(output.getvalue(),
+                         json.dumps({"request_id": request_id}, separators=(",", ":")) + "\n")
+        pending = json.loads((self.evidence / (request_id + ".pending.json")).read_text())
+        self.assertEqual(pending["command"], "join-device")
+        self.assertEqual(pending["request_id"], request_id)
+        self.assertEqual(spec.read_text(), data)
 
 
 class HostedImportTests(unittest.TestCase):

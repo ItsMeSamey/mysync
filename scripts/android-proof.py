@@ -151,10 +151,13 @@ class Android:
     def begin(self, command, extras=None):
         if command not in {"bootstrap", "join-device", "request"}:
             raise RuntimeError("command is outside the non-resetting qualification allowlist")
+        extras = {} if extras is None else extras
+        if not isinstance(extras, dict) or {"command", "request_id"}.intersection(extras):
+            raise RuntimeError("extras must be an object without reserved command or request_id fields")
         request_id = uuid.uuid4().hex
         args = ["am", "start", "-W", "-n", PACKAGE + "/.DebugCommandActivity",
                 "--es", "command", command, "--es", "request_id", request_id]
-        for key, value in (extras or {}).items():
+        for key, value in extras.items():
             args += ["--es", key, str(value)]
         started = self.remote(args)
         output = started.stdout.decode(errors="replace")

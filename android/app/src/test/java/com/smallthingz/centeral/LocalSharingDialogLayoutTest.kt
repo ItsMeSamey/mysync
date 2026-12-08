@@ -194,7 +194,7 @@ class LocalSharingDialogLayoutTest {
         var saves = 0
         var dismissals = 0
 
-        val stackedOffsets = mutableListOf<Triple<String, Int, Int>>()
+        val footerPlacementChecks = mutableListOf<() -> Unit>()
         val wide = finish == Finish.Wide
         val viewportWidth = if (wide) 720 else 320
         NativeLocalUiFixture(viewportWidth, 640, fontScale, useWindowLayout = true).use { fixture ->
@@ -678,10 +678,15 @@ class LocalSharingDialogLayoutTest {
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
                     val (primaryBounds, cancelBounds) = initialFooter
-                    if (primaryBounds.bottom <= cancelBounds.top) {
-                        // The retained FlowRow reverses its lines but not their measured cross-axis offsets.
-                        val gap = (12 * viewport.resources.displayMetrics.density).roundToInt()
-                        stackedOffsets += Triple(primary, cancelBounds.height() + gap, cancelBounds.top - primaryBounds.top)
+                    val footer = bodyViewport(actionView(primary))
+                    val footerArea = footer.nativeLocalBounds().apply {
+                        left += footer.paddingLeft
+                        right -= footer.paddingRight
+                    }
+                    val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    val density = footer.resources.displayMetrics.density
+                    footerPlacementChecks += {
+                        assertMeasuredFooterPlacement(primary, primaryBounds, cancelBounds, footerArea, footerRtl, density)
                     }
                     val initialLayout = title.headingLayout()
                     // For these mdpi Latin titleMedium samples, 2x maps 16sp to 28px.
@@ -1931,8 +1936,27 @@ class LocalSharingDialogLayoutTest {
             }
         }
         // Report placement after the gesture/capture sequence, not in the middle of its first drag.
-        for ((action, expected, actual) in stackedOffsets) {
-            assertEquals("$action: stacked Cancel offset", expected, actual)
+        footerPlacementChecks.forEach { it() }
+    }
+
+    private fun assertMeasuredFooterPlacement(action: String, primary: Rect, cancel: Rect, available: Rect,
+        rtl: Boolean, density: Float,
+    ) {
+        val gap = (8 * density).roundToInt()
+        val end = if (rtl) available.left else available.right
+        fun endOf(box: Rect) = if (rtl) box.left else box.right
+        assertEquals("$action: primary at the logical end of the footer", end, endOf(primary))
+        if (cancel.width() + gap + primary.width() <= available.width()) {
+            assertEquals("$action: both measured targets fit on one line", primary.top, cancel.top)
+            // In the retained FlowRow the spacing is part of Cancel's allocation; RTL reverses
+            // the allocations and places at their physical left edges, not with placeRelative.
+            val separation = if (rtl) cancel.left - primary.right else primary.left - cancel.right
+            assertEquals("$action: single-line Cancel/primary spacing", if (rtl) 0 else gap, separation)
+        } else {
+            assertEquals("$action: stacked Cancel aligned to the same end", end, endOf(cancel))
+            // Lines reverse, but their measured cross-axis offsets do not.
+            assertEquals("$action: stacked Cancel offset", cancel.height() + (12 * density).roundToInt(),
+                cancel.top - primary.top)
         }
     }
 

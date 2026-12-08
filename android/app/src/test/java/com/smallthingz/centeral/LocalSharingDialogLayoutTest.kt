@@ -935,7 +935,26 @@ class LocalSharingDialogLayoutTest {
                         val waiting = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
                         val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
                         val review = footerButton("Review sharing")
-                        assertTrue(cancel.performClick())
+                        if (readAfterReopen) {
+                            assertTrue(cancel.performClick())
+                        } else {
+                            // An aborted press at the lower edge of Cancel must leave the read
+                            // pending. Only a fresh tap there should start the exit.
+                            fun pressCancel(terminalAction: Int) =
+                                pressFooter("Cancel", terminalAction) { it.bottom - 1f }
+                            pressCancel(MotionEvent.ACTION_CANCEL)
+                            fixture.advanceFrame()
+                            assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                            assertSame(cancel, footerButton("Cancel"))
+                            assertFalse(review.isEnabled)
+                            assertFalse(readJob.isCompleted)
+                            assertEquals(1, reads)
+                            assertEquals(0, saves)
+                            assertEquals(0, dismissals)
+                            pressCancel(MotionEvent.ACTION_UP)
+                            // Dispatch any posted click without stepping the animated exit.
+                            shadowOf(Looper.getMainLooper()).idle()
+                        }
                         assertFalse(sheet.acceptsContentActions)
                         fun interruptExit() {
                             dialog.bind(enabled = true, busy = true, error = null)

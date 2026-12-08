@@ -78,6 +78,9 @@ internal class NativeLocalSharingDialog(
     }.apply {
         // The stock scrolling text column has no platform scrollbar over its content.
         (body.view.parent as? ScrollView)?.isVerticalScrollBarEnabled = false
+        // Keep the pinned actions scrollable when they cannot fit, but don't stretch them
+        // or consume rotary ticks just for edge feedback at either end of the footer.
+        (actions.view.parent as? ScrollView)?.overScrollMode = View.OVER_SCROLL_NEVER
         setMinimumMeasuredBodyHeight {
             maxOf(packageHeading?.measuredHeight ?: 0, actionHeading?.measuredHeight ?: 0)
         }

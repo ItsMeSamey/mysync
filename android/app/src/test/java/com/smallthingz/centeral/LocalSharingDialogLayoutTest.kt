@@ -874,6 +874,21 @@ class LocalSharingDialogLayoutTest {
                         dragTo(first, towardEnd = false)
                         assertFalse(cancel.nativeLocalFullyVisibleIn(footer))
                         if (primary == "Save approval") {
+                            // Exercise the scrollport's own handler, independently of window focus routing.
+                            fun rotate(steps: Float): Boolean {
+                                val now = SystemClock.uptimeMillis()
+                                val coords = MotionEvent.PointerCoords().apply { setAxisValue(MotionEvent.AXIS_SCROLL, steps) }
+                                val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1,
+                                    arrayOf(MotionEvent.PointerProperties().apply { id = 0 }), arrayOf(coords),
+                                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_ROTARY_ENCODER, 0)
+                                return try { footer.onGenericMotionEvent(event) } finally { event.recycle() }
+                            }
+                            fun checkRotaryBoundary(steps: Float) {
+                                val from = footer.scrollY
+                                assertFalse("Rotary tick past the footer edge was consumed", rotate(steps))
+                                assertEquals(from, footer.scrollY)
+                                checkReviewUnchanged()
+                            }
                             // Paging the confirmed footer must not scroll the review or activate either button.
                             fun pageTo(target: View, forward: Boolean) {
                                 val action = if (forward) AccessibilityAction.ACTION_SCROLL_FORWARD
@@ -899,7 +914,14 @@ class LocalSharingDialogLayoutTest {
                                 assertTrue(target.nativeLocalFullyVisibleIn(footer))
                             }
                             pageTo(cancel, forward = true)
+                            checkRotaryBoundary(-1f)
                             pageTo(first, forward = false)
+                            checkRotaryBoundary(1f)
+                            val from = footer.scrollY
+                            assertTrue(rotate(-1f))
+                            assertTrue(footer.scrollY > from)
+                            checkReviewUnchanged()
+                            dragTo(first, towardEnd = false)
                         }
                         dragTo(cancel, towardEnd = true)
                         assertTrue("Cancel at the end of the stack must scroll the footer", footer.scrollY > 0)

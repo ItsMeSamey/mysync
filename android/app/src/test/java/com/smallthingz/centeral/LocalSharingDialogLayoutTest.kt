@@ -565,11 +565,11 @@ class LocalSharingDialogLayoutTest {
                     return view
                 }
                 fun clickBodyAction(text: String) = click(revealedBodyAction(text))
-                fun choose(label: String, readyAfterRelease: Boolean) {
+                fun choose(label: String, readyAfterRelease: Boolean): Long? {
                     val choice = revealedBodyAction("Choose: $label")
                     if (finish != Finish.KeyboardCancel || rtl) {
                         click(choice)
-                        return
+                        return null
                     }
                     val review = footerButton("Review sharing")
                     val readyBefore = review.isEnabled
@@ -578,12 +578,15 @@ class LocalSharingDialogLayoutTest {
                         assertSame(choice, actionView("Choose: $label"))
                         assertEquals(readyBefore, review.isEnabled)
                     })
+                    // Time the existing observation from the end of UP dispatch, not from DOWN.
+                    val upMs = SystemClock.uptimeMillis()
                     settle("Selection released: $label") {
                         choice.nativeLocalLabel() == "Selected: $label" && review.isEnabled == readyAfterRelease
                     }
                     assertSame(choice, actionView("Selected: $label"))
                     assertSame(review, footerButton("Review sharing"))
                     assertEquals(counts, Triple(reads, saves, dismissals))
+                    return if (!readyBefore && readyAfterRelease) upMs else null
                 }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
@@ -911,7 +914,7 @@ class LocalSharingDialogLayoutTest {
                     }
                     if (bounded.isAttachedToWindow) settle("Restore footer host") { bounded.height == originalHeight }
                 }
-                fun captureHeading(title: ParagraphView, state: String, primary: String) {
+                fun captureHeading(title: ParagraphView, state: String, primary: String, selectionUpMs: Long? = null) {
                     val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
                     val name = "sharing-$state-heading-${viewportWidth}x640-${fontScale.toInt()}x" + if (rtl) "-rtl" else ""
                     val sidecar = Paths.get(directory, "$name.json")
@@ -991,6 +994,7 @@ class LocalSharingDialogLayoutTest {
                         .put("lineEnds", JSONArray(List(paragraph.lineCount) { paragraph.getLineEnd(it) }))
                         .put("ellipsized", JSONArray(List(paragraph.lineCount) { paragraph.isLineEllipsized(it) }))
                         .put("footer", footer)
+                    if (selectionUpMs != null) geometry.put("msSinceSelectionUp", SystemClock.uptimeMillis() - selectionUpMs)
                     fixture.capture(decor, name)
                     Files.newBufferedWriter(sidecar, Charsets.UTF_8, CREATE_NEW).use { it.write(geometry.toString(2)) }
                 }
@@ -1128,7 +1132,11 @@ class LocalSharingDialogLayoutTest {
                     choose("Browser settings", readyAfterRelease = false)
                 }
                 choose("Collaborators", readyAfterRelease = false)
-                choose(action.title, readyAfterRelease = true)
+                val selectionUpMs = choose(action.title, readyAfterRelease = true)
+                if (selectionUpMs != null && System.getenv("CENTERAL_TEST_CAPTURE_REVIEW_READY") == "1" &&
+                    !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
+                    captureHeading(packageHeading, "review-ready", "Review sharing", selectionUpMs = selectionUpMs)
+                }
                 if (finish == Finish.Save) {
                     fun focusState(): JSONObject {
                         val view = decor.findFocus()

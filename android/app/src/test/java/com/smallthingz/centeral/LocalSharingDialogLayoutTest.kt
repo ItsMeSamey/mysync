@@ -36,6 +36,8 @@ import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.font.FontFamily
+import smallthingz.ui.text.style.LineHeightStyle
 import smallthingz.ui.text.Paragraph
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.unit.TextUnit
@@ -179,6 +181,12 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(text.length, paragraph.getLineEnd(paragraph.lineCount - 1, visibleEnd = true))
                     if (mustWrap) assertTrue(text, paragraph.lineCount > 1)
                     if (role == NativeTypographyRole.TITLE_MEDIUM && !cancelWhileReading) {
+                        assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                        assertTrue(text, style.letterSpacing.isSp)
+                        assertEquals(text, 0.2f, style.letterSpacing.value, 0f)
+                        assertEquals(text, LineHeightStyle.Alignment.Center, style.lineHeightStyle?.alignment)
+                        assertEquals(text, LineHeightStyle.Trim.None, style.lineHeightStyle?.trim)
+                        assertEquals(text, false, style.platformStyle?.includeFontPadding)
                         val body = view.parent as View
                         val availableWidth = body.width - body.paddingLeft - body.paddingRight
                         val intrinsicWidth = view.maxIntrinsicTextWidth() + view.paddingLeft + view.paddingRight
@@ -188,7 +196,7 @@ class LocalSharingDialogLayoutTest {
                         } else {
                             assertEquals(text, body.paddingLeft, view.left)
                         }
-                        assertTitlePainted(view, sheet.contentView, fixture.ui.environment.palette.ink)
+                        assertTitlePainted(view, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
                     }
                     return view
                 }

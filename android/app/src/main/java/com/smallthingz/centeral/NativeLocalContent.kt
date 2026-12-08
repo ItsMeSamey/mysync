@@ -22,6 +22,7 @@ import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.components.NativeToggleRow
 import smallthingz.ui.reverb.onboarding.ReverbOnboardingScreenLayout
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.TextStyle
 import smallthingz.ui.text.view.ParagraphView
 
 /** Retains control instances, text selection and focus across binds of a review's visible rows. */
@@ -32,6 +33,7 @@ internal class NativeLocalContent(
     private val wrapContentGravity: Int? = null,
 ) : AutoCloseable {
     private data class RowKey(val kind: String, val id: Any, val occurrence: Int)
+    private data class TextKey(val id: Any, val role: NativeTypographyRole, val tone: CenteralTextTone, val style: TextStyle?)
     private class Row(
         val view: View,
         val section: NativeLocalContent? = null,
@@ -102,14 +104,14 @@ internal class NativeLocalContent(
     }
 
     fun text(value: String, role: NativeTypographyRole = NativeTypographyRole.BODY_MEDIUM,
-        key: Any = value, muted: Boolean = false, error: Boolean = false,
+        key: Any = value, muted: Boolean = false, error: Boolean = false, style: TextStyle? = null,
     ): ParagraphView {
         val tone = when {
             error -> CenteralTextTone.ERROR
             muted -> CenteralTextTone.MUTED
             else -> CenteralTextTone.DEFAULT
         }
-        val label = retain("text", Triple(key, role, tone)) { Row(ui.text(value, role, tone)) }.view as ParagraphView
+        val label = retain("text", TextKey(key, role, tone, style)) { Row(ui.text(value, role, tone, style)) }.view as ParagraphView
         label.setText(value)
         ViewCompat.setAccessibilityHeading(label, role == NativeTypographyRole.TITLE_LARGE ||
             role == NativeTypographyRole.TITLE_MEDIUM || role == NativeTypographyRole.TITLE_SMALL)

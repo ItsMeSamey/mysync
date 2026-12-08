@@ -5,8 +5,13 @@ import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import smallthingz.ui.text.NativeTypography
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.PlatformTextStyle
+import smallthingz.ui.text.font.FontFamily
+import smallthingz.ui.text.style.LineHeightStyle
 import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.unit.sp
 
 /** The read worker is cancelable. Confirmed permission work belongs to Main's retained owner. */
 internal class NativeLocalSharingDialog(
@@ -101,7 +106,7 @@ internal class NativeLocalSharingDialog(
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
         modal.body.render {
-            packageHeading = text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
+            packageHeading = sharingHeading(permission.principal.packageName)
             text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             detail("Saving updates this app's permissions and may close its active connections or published services.")
             action(if (verificationDetails) "Hide verification details" else "Show verification details",
@@ -158,7 +163,7 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             } else {
-                actionHeading = text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
+                actionHeading = sharingHeading(confirmed.approval.action.title)
                 title(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
                     detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
@@ -229,6 +234,17 @@ internal class NativeLocalSharingDialog(
         modal.close()
     }
 }
+
+// Material 3 titleMedium in the stock AlertDialog text slot.
+private val sharingTitleStyle = NativeTypography.Default[NativeTypographyRole.TITLE_MEDIUM].copy(
+    fontFamily = FontFamily.SansSerif,
+    letterSpacing = 0.2.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+)
+
+private fun NativeLocalContent.sharingHeading(value: String) =
+    text(value, NativeTypographyRole.TITLE_MEDIUM, muted = true, style = sharingTitleStyle)
 
 private fun NativeLocalContent.detail(value: String) = text(value, NativeTypographyRole.BODY_SMALL)
 

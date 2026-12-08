@@ -46,6 +46,7 @@ import smallthingz.ui.components.NativeWindowInsetsBinding
 import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbEnvironment
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.TextStyle
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
@@ -179,8 +180,16 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         text: String,
         role: NativeTypographyRole = NativeTypographyRole.BODY_LARGE,
         tone: CenteralTextTone = CenteralTextTone.DEFAULT,
-    ): ParagraphView = track(environment.paragraph(context, text, role, tone.color(environment.palette)),
-        rebind = { view, next -> next.bindParagraphStyle(view, role, tone.color(next.palette)) })
+        style: TextStyle? = null,
+    ): ParagraphView = track(environment.paragraph(context, text, role, tone.color(environment.palette))) { view, next ->
+        val color = tone.color(next.palette)
+        if (style == null) {
+            next.bindParagraphStyle(view, role, color)
+        } else {
+            view.setTypography(style, next.textDensity, next.sharedFontResolver)
+            view.animateTextColor(color)
+        }
+    }
 
     fun selectableText(text: String, tone: CenteralTextTone = CenteralTextTone.DEFAULT): TextView {
         val metrics = NativeTypographyRole.BODY_LARGE.style

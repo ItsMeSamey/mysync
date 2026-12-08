@@ -363,7 +363,7 @@ class LocalSharingDialogLayoutTest {
                     val window = decor.nativeLocalBounds()
                     fun bounds(view: View, clipped: Boolean = false): JSONArray {
                         val box = Rect(0, 0, view.width, view.height)
-                        if (clipped) check(view.getLocalVisibleRect(box))
+                        if (clipped && !view.getLocalVisibleRect(box)) box.setEmpty()
                         val position = view.nativeLocalBounds()
                         box.offset(position.left - window.left, position.top - window.top)
                         return JSONArray(listOf(box.left, box.top, box.right, box.bottom))
@@ -373,7 +373,7 @@ class LocalSharingDialogLayoutTest {
                         val button = actionView(label)
                         footer.put(label, JSONObject().put("layout", bounds(button)).put("clipped", bounds(button, clipped = true))
                             .put("touchTarget", bounds(touchTarget(button)))
-                            .put("enabled", button.isEnabled))
+                            .put("enabled", button.isEnabled).put("inputFocused", button.isFocused))
                     }
                     val paragraph = requireNotNull(title.currentParagraph)
                     // The draw paragraph may shrink to its intrinsic width. The original layout retains the offered width.
@@ -388,7 +388,7 @@ class LocalSharingDialogLayoutTest {
                         .put("fontScale", config.fontScale.toDouble())
                         .put("boundsOnScreenPx", JSONArray(listOf(hostBounds.left, hostBounds.top, hostBounds.right, hostBounds.bottom)))
                     val viewport = bodyViewport(title)
-                    val geometry = JSONObject().put("host", host).put("configuration", qualifiers).put("label", title.getText())
+                    val geometry = JSONObject().put("host", host).put("configuration", qualifiers).put("sample", state).put("label", title.getText())
                         .put("fontScale", paragraph.paragraphIntrinsics.density.fontScale.toDouble())
                         .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
                         .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))
@@ -397,6 +397,7 @@ class LocalSharingDialogLayoutTest {
                         .put("panel", bounds(sheet.contentView)).put("viewportLayout", bounds(viewport))
                         .put("bodyScrollYPx", viewport.scrollY)
                         .put("viewport", bounds(viewport, clipped = true)).put("title", bounds(title))
+                        .put("titleClip", bounds(title, clipped = true)).put("inTouchMode", decor.isInTouchMode)
                         .put("textWidthPx", title.width - title.paddingLeft - title.paddingRight)
                         .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", semanticsParagraph.constraints.maxWidth)
                         .put("drawOriginInTitlePx", JSONArray(listOf(title.paddingLeft, title.paddingTop)))
@@ -465,8 +466,21 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 assertTrue(releaseRead.complete(Unit))
-                settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
+                val captureInitialConfirmation =
+                    finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&
+                        !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()
+                settle("Completed review") {
+                    decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } &&
+                        (!captureInitialConfirmation || sheet.contentView.nativeLocalParagraphs().any {
+                            it.getText() == action.title && it.width > 0 && it.height > 0 && it.currentParagraph != null
+                        })
+                }
                 assertEquals(1, reads)
+                if (captureInitialConfirmation) {
+                    // Observe the confirmed body before heading() requests that the scroll view reveal it.
+                    val initialTitle = sheet.contentView.nativeLocalParagraphs().single { it.getText() == action.title }
+                    captureHeading(initialTitle, "action-on-confirmation", "Save approval")
+                }
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)

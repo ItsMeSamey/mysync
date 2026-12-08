@@ -33,6 +33,9 @@ internal class NativeLocalSharingDialog(
 ) : AutoCloseable {
     private enum class Failure { Read, Save }
 
+    // Fixed body controls must not share retained button identities with opaque group IDs.
+    private enum class BodyControl { VerificationDetails, ChangeSelection }
+
     private var choice: LocalResourceChoice? = null
     private var groupId: String? = null
     private var action: LocalSharingAction? = null
@@ -161,7 +164,7 @@ internal class NativeLocalSharingDialog(
             bodyText("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             detail("Saving updates this app's permissions and may close its active connections or published services.")
             sharingAction(if (verificationDetails) "Hide verification details" else "Show verification details",
-                !busy && !loading, key = "verification details") {
+                !busy && !loading, key = BodyControl.VerificationDetails) {
                 verificationDetails = !verificationDetails
             }
             if (verificationDetails) detail("Account: ${permission.owner.accountId}")
@@ -259,7 +262,7 @@ internal class NativeLocalSharingDialog(
                     bodyText("This app already has broader group-management and resource-sharing permissions. This approval does not reduce or replace them.", error = true)
                 }
                 if (confirmed.approval.action == LocalSharingAction.Unshare) detail("This removes only this group's grant. It does not delete files, settings or access provided by other grants.")
-                sharingAction("Change selection", !busy && !loading) {
+                sharingAction("Change selection", !busy && !loading, key = BodyControl.ChangeSelection) {
                     reviewed = null
                     consumed = false
                     readError = null

@@ -132,7 +132,9 @@ class LocalSharingDialogLayoutTest {
         val readingList = resource(otherId, if (finish == Finish.Save) "Browser settings" else "Reading list", "e".repeat(64))
         // In the ambiguous case only the second resource belongs to the group.
         val resources = if (finish == Finish.Save) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
-        val group = JSONObject().put("id", "group-1").put("name", "Collaborators")
+        // A valid opaque group ID can match a fixed button label on the next screen.
+        val groupId = if (finish == Finish.ReadFailure) "Change selection" else "group-1"
+        val group = JSONObject().put("id", groupId).put("name", "Collaborators")
             .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
             .put("resources", JSONArray().put(settings.getJSONObject("key")))
         val snapshot = JSONObject().put("local_public_key", owner.accountId)
@@ -1129,7 +1131,14 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(readingPosition, viewport.scrollY)
                     assertSame(status, decor.nativeLocalParagraphs().single { it.getText() == diagnostic })
                     assertEquals(pendingFooter, footerTargets())
-                    retryRestoredSelection { assertFalse(status.isAttachedToWindow) }
+                    val groupButton = actionView("Selected: Collaborators")
+                    retryRestoredSelection {
+                        assertFalse(status.isAttachedToWindow)
+                        assertSame(groupButton, actionView("Selected: Collaborators"))
+                    }
+                    assertEquals(groupId, preparedReview?.group?.id)
+                    assertNotSame(groupButton, actionView("Change selection"))
+                    assertFalse(groupButton.isAttachedToWindow)
                     pressFooter("Cancel", MotionEvent.ACTION_UP)
                     settle("Retried review dismissed") { !sheet.isShowing && dismissals == 1 }
                     assertEquals(2, reads)

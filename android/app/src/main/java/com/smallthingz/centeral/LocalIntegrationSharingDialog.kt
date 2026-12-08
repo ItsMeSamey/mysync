@@ -9,6 +9,7 @@ import smallthingz.ui.text.NativeTypography
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.PlatformTextStyle
 import smallthingz.ui.text.font.FontFamily
+import smallthingz.ui.text.font.FontWeight
 import smallthingz.ui.text.style.LineHeightStyle
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.unit.sp
@@ -212,18 +213,29 @@ internal class NativeLocalSharingDialog(
         modal.actions.render {
             val confirmed = reviewed
             if (confirmed == null) {
-                action("Review sharing", canChoose && selected != null && selectedGroup != null && selectedAction != null,
+                footerAction("Review sharing", canChoose && selected != null && selectedGroup != null && selectedAction != null,
                     tier = CenteralButtonTier.FILLED, onClick = ::read)
             } else {
-                action("Save approval", canChoose && !consumed && selected != null, tier = CenteralButtonTier.FILLED) {
+                footerAction("Save approval", canChoose && !consumed && selected != null, tier = CenteralButtonTier.FILLED) {
                     if (canChoose && !consumed && selected != null && reviewed === confirmed) {
                         consumed = true
                         onConfirm(confirmed, selected)
                     }
                 }
             }
-            action("Cancel", !busy, onClick = modal::requestDismiss)
+            footerAction("Cancel", !busy, onClick = modal::requestDismiss)
         }
+    }
+
+    private fun NativeLocalContent.footerAction(
+        label: String,
+        enabled: Boolean,
+        tier: CenteralButtonTier = CenteralButtonTier.TEXT,
+        onClick: () -> Unit,
+    ) {
+        val button = action(label, enabled, tier = tier, onClick = onClick)
+        val environment = this@NativeLocalSharingDialog.ui.environment
+        button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)
     }
 
     override fun close() {
@@ -241,6 +253,12 @@ private val sharingTitleStyle = NativeTypography.Default[NativeTypographyRole.TI
     letterSpacing = 0.2.sp,
     platformStyle = PlatformTextStyle(includeFontPadding = false),
     lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+)
+
+// Stock Button and TextButton use Material labelLarge, not Reverb's semibold label.
+private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.copy(
+    fontFamily = FontFamily.SansSerif,
+    fontWeight = FontWeight(500),
 )
 
 private fun NativeLocalContent.sharingHeading(value: String) =

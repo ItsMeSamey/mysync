@@ -41,6 +41,7 @@ import smallthingz.ui.text.style.LineHeightStyle
 import smallthingz.ui.text.Paragraph
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.unit.TextUnit
+import smallthingz.ui.unit.sp
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption.CREATE_NEW
@@ -220,7 +221,16 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("Short label should have finger space above and below its surface",
                             view.top > 0 && view.bottom < target.height)
                     }
-                    assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
+                    val label = view.nativeLocalParagraphs().single { it.getText() == text }
+                    assertNativeLocalCompleteText(label, text)
+                    val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
+                    val style = layout.style
+                    assertEquals(text, fontScale, layout.density.fontScale, 0f)
+                    assertEquals(text, 14.sp, style.fontSize)
+                    assertEquals(text, 20.sp, style.lineHeight)
+                    assertEquals(text, 0.1.sp, style.letterSpacing)
+                    assertEquals(text, 500, requireNotNull(style.fontWeight).weight)
+                    assertEquals(text, FontFamily.SansSerif, style.fontFamily)
                     return view
                 }
                 fun pressFooter(label: String, terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {

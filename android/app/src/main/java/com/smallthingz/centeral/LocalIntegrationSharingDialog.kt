@@ -286,12 +286,8 @@ internal class NativeLocalSharingDialog(
         } else tier
         val button = action(text, enabled, key = key, tier = buttonTier, onClick = onClick)
         val environment = this@NativeLocalSharingDialog.ui.environment
-        if (identity == null) {
-            button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)
-        } else {
-            // The current single-paragraph button has no separately styled ID caption.
-            button.bindTypography(environment.textDensity, environment.sharedFontResolver)
-        }
+        // Adding an ID must not restyle the choice title. The ID still shares its paragraph.
+        button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)
     }
 
     override fun close() {

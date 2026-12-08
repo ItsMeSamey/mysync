@@ -806,15 +806,21 @@ class LocalSharingDialogLayoutTest {
                     fun resourceButton(label: String, id: String) = decor.nativeLocalActions().single { button ->
                         button.nativeLocalParagraphs().flatMap { it.getText().lines() } == listOf(label, "\"$id\"")
                     }
+                    fun checkResourceTitle(button: View, title: String) {
+                        val text = button.nativeLocalParagraphs().single { it.getText().substringBefore('\n') == title }.getText()
+                        checkButtonLabel(button, text)
+                    }
                     val second = resourceButton("Choose: Browser settings", settingsId)
                     reveal(second)
                     checkChoiceOutline(second, hasId = true)
+                    checkResourceTitle(second, "Choose: Browser settings")
                     second.nativeLocalParagraphs().forEach { assertNativeLocalCompleteText(it, it.getText()) }
                     click(second)
                     val selected = resourceButton("Selected: Browser settings", settingsId)
                     assertSame(second, selected)
                     assertTrue(selected.isEnabled)
                     checkChoiceOutline(selected, hasId = true)
+                    checkResourceTitle(selected, "Selected: Browser settings")
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
                     clickBodyAction("Choose: Browser settings")

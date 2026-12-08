@@ -96,6 +96,9 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun canceledDetailsReadAtDoubleScaleRestoresReviewWithoutRetrying() = checkReview(2f, Finish.CanceledRead)
 
+    @Test fun busyReadFailureIsRevealedWhenTheSharingReviewBecomesIdle() =
+        checkReview(2f, Finish.ReadFailureWhileBusy)
+
     @Test fun failedReadAtDoubleScaleKeepsSelectionAndAllowsExplicitReview() = checkReview(2f, Finish.ReadFailure)
 
     @Test fun declinedSaveKeepsReviewRecoverableAtDefaultScale() = checkReview(1f, Finish.Save)
@@ -149,9 +152,10 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, CanceledRead }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, ReadFailureWhileBusy, CanceledRead }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
+        val failFirstRead = finish == Finish.ReadFailure || finish == Finish.ReadFailureWhileBusy
         val backDuringRead = finish == Finish.BackBeforeReadReturns
         val readAfterReopen = finish == Finish.ReadAfterReopen || backDuringRead
         val interruptedCancel = finish == Finish.InterruptedCancel || readAfterReopen
@@ -169,7 +173,7 @@ class LocalSharingDialogLayoutTest {
         // In the ambiguous case only the second resource belongs to the group.
         val resources = if (finish == Finish.Save) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
         // A valid opaque group ID can match a fixed button label on the next screen.
-        val groupId = if (finish == Finish.ReadFailure) "Change selection" else "group-1"
+        val groupId = if (failFirstRead) "Change selection" else "group-1"
         val group = JSONObject().put("id", groupId).put("name", "Collaborators")
             .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
             .put("resources", JSONArray().put(settings.getJSONObject("key")))
@@ -197,7 +201,7 @@ class LocalSharingDialogLayoutTest {
                     readJob = currentCoroutineContext().job
                     reads++
                     releaseRead.await()
-                    val result = if (finish == Finish.ReadFailure) {
+                    val result = if (failFirstRead) {
                         val reader = LocalSharingReader({ owner }, { permission.principal }, { snapshot }, { _, _ ->
                             if (reads == 1) JSONObject().put("result", "error").put("data", JSONObject()) else response
                         })
@@ -1400,35 +1404,54 @@ class LocalSharingDialogLayoutTest {
                         assertEquals(0, saves)
                         return@review
                     }
-                    if (finish != Finish.ReadFailure) assertTrue(releaseRead.complete(Unit))
+                    if (!failFirstRead) assertTrue(releaseRead.complete(Unit))
                 }
-                if (finish == Finish.ReadFailure) {
+                if (failFirstRead) {
                     val diagnostic = "The group review failed."
                     val lastChoice = actionView("Selected: ${action.title}")
                     val viewport = bodyViewport(lastChoice)
                     fun footerTargets() = listOf("Review sharing", "Cancel").map { touchTarget(footerButton(it)).nativeLocalBounds() }
                     val pendingFooter = footerTargets()
-                    val instrumentation = InstrumentationRegistry.getInstrumentation()
-                    val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
-                    try {
-                        instrumentation.setInTouchMode(false)
-                        val cancel = footerButton("Cancel")
-                        assertTrue(cancel.requestFocus())
-                        settle("Pinned Cancel focused") { decor.findFocus() === cancel }
-                        reveal(lastChoice)
-                        val loading = decor.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
-                        assertTrue("Failure must start outside the current reading position",
-                            loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
-                        assertSame(cancel, decor.findFocus())
-                        assertTrue(releaseRead.complete(Unit))
+                    fun waitForFailureInView() {
                         settle("Failure revealed without a fixture scroll") {
                             decor.nativeLocalParagraphs().any {
                                 it.getText() == diagnostic && it.nativeLocalFullyVisibleIn(viewport) && it.nativeLocalFullyVisibleIn(decor)
                             } && actionView("Review sharing").isEnabled
                         }
-                        assertSame(cancel, decor.findFocus())
-                    } finally {
-                        instrumentation.setInTouchMode(previousMode)
+                    }
+                    if (finish == Finish.ReadFailureWhileBusy) {
+                        dialog.bind(enabled = true, busy = true, error = null)
+                        settle("Busy during the pending read") { !actionView("Cancel").isEnabled }
+                        reveal(lastChoice)
+                        assertTrue(releaseRead.complete(Unit))
+                        settle("Read failed while the dialog is busy") {
+                            decor.nativeLocalParagraphs().any { it.getText() == diagnostic && it.isLaidOut } &&
+                                !actionView("Review sharing").isEnabled
+                        }
+                        val parked = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                        assertTrue("Busy must not scroll the failure into view",
+                            parked.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                        dialog.bind(enabled = true, busy = false, error = null)
+                        waitForFailureInView()
+                    } else {
+                        val instrumentation = InstrumentationRegistry.getInstrumentation()
+                        val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                        try {
+                            instrumentation.setInTouchMode(false)
+                            val cancel = footerButton("Cancel")
+                            assertTrue(cancel.requestFocus())
+                            settle("Pinned Cancel focused") { decor.findFocus() === cancel }
+                            reveal(lastChoice)
+                            val loading = decor.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
+                            assertTrue("Failure must start outside the current reading position",
+                                loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                            assertSame(cancel, decor.findFocus())
+                            assertTrue(releaseRead.complete(Unit))
+                            waitForFailureInView()
+                            assertSame(cancel, decor.findFocus())
+                        } finally {
+                            instrumentation.setInTouchMode(previousMode)
+                        }
                     }
                     val status = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
                     assertFailureNode(status, diagnostic)
@@ -1454,6 +1477,21 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(readingPosition, viewport.scrollY)
                     assertSame(status, decor.nativeLocalParagraphs().single { it.getText() == diagnostic })
                     assertEquals(pendingFooter, footerTargets())
+                    if (finish == Finish.ReadFailureWhileBusy) {
+                        dialog.bind(enabled = true, busy = true, error = null)
+                        settle("Busy after the failure was already shown") { !actionView("Cancel").isEnabled }
+                        reveal(lastChoice)
+                        dialog.bind(enabled = true, busy = false, error = null)
+                        settle("Return to the same chooser") { actionView("Review sharing").isEnabled }
+                        assertTrue("A later idle transition must not reveal the same failure twice",
+                            status.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                        assertEquals(pendingFooter, footerTargets())
+                        pressFooter("Cancel", MotionEvent.ACTION_UP)
+                        settle("Dismiss without retrying the failed read") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(1, reads)
+                        assertEquals(0, saves)
+                        return@review
+                    }
                     val groupButton = actionView("Selected: Collaborators")
                     retryRestoredSelection {
                         assertFalse(status.isAttachedToWindow)

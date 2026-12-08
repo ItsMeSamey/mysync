@@ -35,6 +35,9 @@ internal class NativeLocalSharingDialog(
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private enum class Failure { Read, Save }
+    private class ReadFailure(val message: String) {
+        var needsReveal = true
+    }
 
     // Fixed body controls must not share retained button identities with opaque group IDs.
     private enum class BodyControl { VerificationDetails, ChangeSelection }
@@ -45,7 +48,7 @@ internal class NativeLocalSharingDialog(
     private var reviewed: LocalSharingReview? = null
     private var loading = false
     private var consumed = false
-    private var readError: String? = null
+    private var readError: ReadFailure? = null
     private var verificationDetails = false
     private var enabled = false
     private var busy = false
@@ -97,10 +100,15 @@ internal class NativeLocalSharingDialog(
         // Back starts the sheet exit without going through the footer's Cancel callback.
         // Remember an accepted exit before the busy bind can interrupt it and reopen this sheet.
         if (busy && loading && modal.isDismissalPending) readDismissed = true
+        val resumeReadReveal = this.busy && !busy && readError?.needsReveal == true
         this.enabled = enabled
         this.busy = busy
         this.error = error
-        render(if (newRefusal) Failure.Save else null)
+        render(when {
+            newRefusal -> Failure.Save
+            resumeReadReveal -> Failure.Read
+            else -> null
+        })
     }
 
     private fun reviewIsOpen() = !closed && !modal.isDismissalPending
@@ -163,7 +171,7 @@ internal class NativeLocalSharingDialog(
             return
         }
         reviewed = result?.getOrNull()
-        readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
+        readError = result?.exceptionOrNull()?.let { ReadFailure(sharingReadFailureMessage(it.message)) }
         loading = false
         render(if (readError != null) Failure.Read else null)
     }
@@ -198,9 +206,13 @@ internal class NativeLocalSharingDialog(
                     detail("To review again, choose Change selection.")
                 } else bodyText(message, error = true)
             }
-            readError?.let { message ->
-                val status = failureStatus(Failure.Read, message)
-                if (reveal == Failure.Read) revealStatus(status) { readError == message }
+            readError?.let { failure ->
+                val status = failureStatus(Failure.Read, failure.message)
+                if (reveal == Failure.Read && !busy) {
+                    revealStatus(status, onReady = { failure.needsReveal = false }) {
+                        readError === failure && failure.needsReveal
+                    }
+                }
             }
             if (choices.isFailure || groups.isFailure) bodyText("Current folders, resources or groups could not be read. Close this dialog and refresh App access.", error = true)
             if (busy || loading) {
@@ -319,13 +331,16 @@ internal class NativeLocalSharingDialog(
 
     // A failure can arrive while the user is reading the end of the review.
     // Reveal it once in the scrolling body, without moving focus or the separate action footer.
-    private fun revealStatus(status: View, stillCurrent: () -> Boolean) {
+    private fun revealStatus(status: View, onReady: () -> Unit = {}, stillCurrent: () -> Boolean) {
         val body = modal.body.view
         body.doOnPreDraw {
             if (!reviewIsOpen() || busy || !stillCurrent() || status.parent !== body) return@doOnPreDraw
             val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
             val height = minOf(status.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
             if (!status.isShown || status.width <= 0 || height <= 0) return@doOnPreDraw
+            // A busy bind can arrive after scheduling and before this draw. Only consume a
+            // read failure's one-shot reveal after its actual view is eligible to be shown.
+            onReady()
             val bounds = Rect()
             if (status.getLocalVisibleRect(bounds) && bounds.contains(0, 0, status.width, height)) return@doOnPreDraw
             // For a message taller than the viewport, start at its first line rather than its end.

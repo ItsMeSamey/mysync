@@ -79,6 +79,12 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
+    private fun assertFailureNode(view: ParagraphView, message: String) {
+        val node = view.createAccessibilityNodeInfo()
+        assertEquals(message, node.text?.toString())
+        assertEquals(message, View.ACCESSIBILITY_LIVE_REGION_POLITE, node.liveRegion)
+    }
+
     private fun paragraphGeometry(paragraph: Paragraph): JSONObject {
         val lines = JSONArray()
         repeat(paragraph.lineCount) { line ->
@@ -931,6 +937,7 @@ class LocalSharingDialogLayoutTest {
                         instrumentation.setInTouchMode(previousMode)
                     }
                     val status = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                    assertFailureNode(status, diagnostic)
                     assertFalse(status.hasFocus())
                     assertEquals(pendingFooter, footerTargets())
                     assertNativeLocalCompleteText(status, diagnostic)
@@ -951,6 +958,7 @@ class LocalSharingDialogLayoutTest {
                     dialog.bind(enabled = true, busy = false, error = null)
                     settle("Selection retained on rebind") { lastChoice.isLaidOut && !viewport.isLayoutRequested }
                     assertEquals(readingPosition, viewport.scrollY)
+                    assertSame(status, decor.nativeLocalParagraphs().single { it.getText() == diagnostic })
                     assertEquals(pendingFooter, footerTargets())
                     releaseRead = CompletableDeferred()
                     pressFooter("Review sharing", MotionEvent.ACTION_UP)
@@ -1101,6 +1109,7 @@ class LocalSharingDialogLayoutTest {
                             visible.contains(0, 0, message.width, visibleHeight)
                     }
                     assertNativeLocalCompleteText(message, refusal)
+                    assertFailureNode(message, refusal)
                     assertFalse(message.hasFocus())
                     assertEquals(beforeRefusal, footerBounds())
                     val hint = "To review again, choose Change selection."
@@ -1115,7 +1124,11 @@ class LocalSharingDialogLayoutTest {
                     dialog.bind(enabled = true, busy = false, error = refusal)
                     fixture.advanceFrame()
                     assertEquals("An unchanged refusal must not steal the reading position", userScroll, viewport.scrollY)
+                    assertSame(message, decor.nativeLocalParagraphs().single { it.getText() == refusal })
                     clickBodyAction("Change selection")
+                    assertFalse(message.isAttachedToWindow)
+                    val ordinaryWarning = decor.nativeLocalParagraphs().single { it.getText() == refusal }
+                    assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, ordinaryWarning.createAccessibilityNodeInfo().liveRegion)
                     assertFalse(guidance.isAttachedToWindow)
                     assertTrue(footerButton("Review sharing").isEnabled)
                     assertEquals(1, reads)

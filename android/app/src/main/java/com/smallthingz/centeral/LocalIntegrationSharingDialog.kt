@@ -130,12 +130,14 @@ internal class NativeLocalSharingDialog(
             if (verificationDetails) detail("Account: ${permission.owner.accountId}")
             if (pending) bodyText("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.", error = true)
             error?.let { message ->
-                val status = bodyText(message, error = true)
-                if (reveal == Failure.Save) revealStatus(status) { consumed && error == message }
-                if (consumed && !busy) detail("To review again, choose Change selection.")
+                if (consumed && !busy) {
+                    val status = failureStatus(Failure.Save, message)
+                    if (reveal == Failure.Save) revealStatus(status) { consumed && error == message }
+                    detail("To review again, choose Change selection.")
+                } else bodyText(message, error = true)
             }
             readError?.let { message ->
-                val status = bodyText(message, error = true)
+                val status = failureStatus(Failure.Read, message)
                 if (reveal == Failure.Read) revealStatus(status) { readError == message }
             }
             if (choices.isFailure || groups.isFailure) bodyText("Current folders, resources or groups could not be read. Close this dialog and refresh App access.", error = true)
@@ -244,6 +246,15 @@ internal class NativeLocalSharingDialog(
         }
     }
 
+    // A changed failure updates the same text node. An ordinary warning with identical text
+    // must not inherit this live region when the user changes the selection.
+    private fun NativeLocalContent.failureStatus(source: Failure, message: String) =
+        bodyText(message, error = true, key = source).apply {
+            if (accessibilityLiveRegion != View.ACCESSIBILITY_LIVE_REGION_POLITE) {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+        }
+
     // A failure can arrive while the user is reading the end of the review.
     // Reveal it once in the scrolling body, without moving focus or the separate action footer.
     private fun revealStatus(status: View, stillCurrent: () -> Boolean) {
@@ -316,9 +327,9 @@ private fun NativeLocalContent.sharingHeading(value: String) =
 private fun NativeLocalContent.sectionTitle(value: String) =
     tonedText(value, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.SHARING_SUPPORTING)
 
-private fun NativeLocalContent.bodyText(value: String, error: Boolean = false) =
+private fun NativeLocalContent.bodyText(value: String, error: Boolean = false, key: Any = value) =
     tonedText(value, NativeTypographyRole.BODY_MEDIUM,
-        if (error) CenteralTextTone.ERROR else CenteralTextTone.SHARING_SUPPORTING, style = sharingBodyStyle)
+        if (error) CenteralTextTone.ERROR else CenteralTextTone.SHARING_SUPPORTING, style = sharingBodyStyle, key = key)
 
 private fun NativeLocalContent.detail(value: String) =
     tonedText(value, NativeTypographyRole.BODY_SMALL, CenteralTextTone.SHARING_SUPPORTING, style = sharingDetailStyle)

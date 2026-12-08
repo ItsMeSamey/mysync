@@ -422,8 +422,6 @@ class LocalSharingDialogLayoutTest {
                         target.width >= minimumTouchPx && target.height >= minimumTouchPx)
                     if (text == "Cancel" && fontScale == 1f) {
                         assertTrue("Cancel should use its content width", target.width < footer.width - footer.paddingLeft - footer.paddingRight)
-                        assertTrue("Short label should have finger space above and below its surface",
-                            view.top > 0 && view.bottom < target.height)
                     }
                     val label = checkButtonLabel(view, text)
                     // Stock uses the baseline Button (24dp per side), not the expressive small button.
@@ -433,6 +431,16 @@ class LocalSharingDialogLayoutTest {
                     assertEquals("$text natural width", maxOf(minimumWidth, label.maxIntrinsicTextWidth() + 2 * inset),
                         target.button.preferredWidth(false))
                     assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
+                    // A tall but reachable footer can still take space from the heading. Stock
+                    // pads the laid-out caption, then centers the surface in the independent target.
+                    val verticalInset = (8f * density).roundToInt()
+                    val surfaceHeight = maxOf((40f * density).roundToInt(), label.height + 2 * verticalInset)
+                    assertEquals("$text measured surface height", surfaceHeight, view.height)
+                    assertEquals("$text touch target height", maxOf(minimumTouchPx, surfaceHeight), target.height)
+                    assertEquals("$text surface in touch target", ((target.height - surfaceHeight) / 2f).roundToInt(), view.top)
+                    val captionBounds = Rect(0, 0, label.width, label.height)
+                    target.button.offsetDescendantRectToMyCoords(label, captionBounds)
+                    assertEquals("$text caption in surface", ((surfaceHeight - label.height) / 2f).roundToInt(), captionBounds.top)
                     return view
                 }
                 fun checkFooterEnd(primary: String) {

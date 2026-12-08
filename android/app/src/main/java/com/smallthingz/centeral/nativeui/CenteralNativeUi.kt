@@ -273,7 +273,12 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             onSurface = sharingActionPalette.content,
             onSurfaceVariant = sharingActionPalette.muted,
         )
-        return SharingReviewSheet.appearance.actionSheetStyle(environment.textDensity, environment.sharedFontResolver, colors)
+        val density = environment.textDensity
+        val style = SharingReviewSheet.appearance.actionSheetStyle(density, environment.sharedFontResolver, colors)
+        // Stock leaves 16dp below the title. The bounded body already supplies a reclaimable
+        // top inset. Subtract its rounded pixels so fractional display densities stay exact.
+        val gapPx = dp(16f) - dp(NativeScreenSpacing.CONTROL_GAP_DP.toFloat())
+        return style.copy(recipe = style.recipe.copy(bodyGapDp = gapPx / density.density))
     }
 
     fun sharingProgress(): NativeCircularProgress = track(

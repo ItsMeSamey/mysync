@@ -553,7 +553,8 @@ class LocalSharingDialogLayoutTest {
                     fun dialogTitleBounds(): Rect {
                         assertTrue("Dialog title is clipped", dialogTitle.nativeLocalFullyVisibleIn(decor))
                         return dialogTitle.nativeLocalBounds().also {
-                            assertTrue("Dialog title overlaps body viewport", it.bottom <= viewport.nativeLocalBounds().top)
+                            val expected = (16 * viewport.resources.displayMetrics.density).roundToInt()
+                            assertEquals("Dialog title to scrolling body", expected, viewport.nativeLocalBounds().top - it.bottom)
                         }
                     }
                     fun footerBounds(): List<Rect> {

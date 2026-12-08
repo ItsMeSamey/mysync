@@ -8,10 +8,12 @@ import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,6 +29,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowWindowManagerGlobal
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.scroll.NativeVerticalViewport
@@ -369,22 +372,47 @@ class LocalSharingDialogLayoutTest {
                 assertEquals(1, reads)
                 pressReview(MotionEvent.ACTION_UP) { it.bottom - 1f }
                 settle("Pending second review") { reads == 2 }
-                assertFalse(footerButton("Review sharing").isEnabled)
-                assertTrue(footerButton("Cancel").isEnabled)
-                assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                assertTrue(releaseRead.complete(Unit))
-                settle("Reviewed new selection") { headings(share.title).isNotEmpty() }
-                heading(share.title, NativeTypographyRole.TITLE_MEDIUM)
-                heading("Reading list", NativeTypographyRole.TITLE_SMALL)
-                assertTrue(headings(action.title).isEmpty())
-                val sharedResource = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Browser settings" }
-                assertFalse(ViewCompat.isAccessibilityHeading(sharedResource))
-                assertFalse(sheet.contentView.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" })
-                assertTrue(footerButton("Save approval").isEnabled)
-                click(footerButton("Cancel"))
-                settle("Cancel") { !sheet.isShowing && dismissals == 1 }
-                assertEquals(2, reads)
-                assertEquals(0, saves)
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                val previousTouchMode = ShadowWindowManagerGlobal.getInTouchMode()
+                try {
+                    instrumentation.setInTouchMode(false)
+                    val oldReview = footerButton("Review sharing")
+                    val heldCancel = footerButton("Cancel")
+                    assertFalse(oldReview.isEnabled)
+                    assertTrue(heldCancel.isEnabled)
+                    assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                    assertTrue(heldCancel.requestFocus())
+                    assertSame(heldCancel, decor.findFocus())
+                    val downTime = SystemClock.uptimeMillis()
+                    fun enter(action: Int) = KeyEvent(downTime, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                        .apply { source = InputDevice.SOURCE_KEYBOARD }
+                    assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
+                    fixture.advanceFrame()
+                    assertTrue(sheet.acceptsContentActions)
+                    assertEquals(0, dismissals)
+                    assertTrue(releaseRead.complete(Unit))
+                    settle("Reviewed new selection") { headings(share.title).isNotEmpty() }
+                    assertFalse(oldReview.isAttachedToWindow)
+                    assertSame(heldCancel, footerButton("Cancel"))
+                    assertSame(heldCancel, decor.findFocus())
+                    heading(share.title, NativeTypographyRole.TITLE_MEDIUM)
+                    heading("Reading list", NativeTypographyRole.TITLE_SMALL)
+                    assertTrue(headings(action.title).isEmpty())
+                    val sharedResource = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Browser settings" }
+                    assertFalse(ViewCompat.isAccessibilityHeading(sharedResource))
+                    assertFalse(sheet.contentView.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" })
+                    assertTrue(footerButton("Save approval").isEnabled)
+                    assertSame(heldCancel, decor.findFocus())
+                    assertTrue(sheet.acceptsContentActions)
+                    assertEquals(0, saves)
+                    assertEquals(0, dismissals)
+                    assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP)))
+                    settle("Cancel") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(2, reads)
+                    assertEquals(0, saves)
+                } finally {
+                    instrumentation.setInTouchMode(previousTouchMode)
+                }
             }
         }
     }

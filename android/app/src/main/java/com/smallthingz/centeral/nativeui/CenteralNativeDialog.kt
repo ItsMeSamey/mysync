@@ -187,9 +187,28 @@ internal class CenteralNativeDialog(
         private val inset = (NativeScreenSpacing.CONTROL_GAP_DP * density).roundToInt()
 
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            super.onMeasure(widthSpec, heightSpec)
+            val width = (MeasureSpec.getSize(widthSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
+            val params = bounded.layoutParams as LinearLayout.LayoutParams
+            // The sheet has already inset this host. Put only the bounded child's empty gutters
+            // outside it; keep its vertical inset and the minimum space reserved above the footer.
+            var outset = if (MeasureSpec.getMode(widthSpec) == MeasureSpec.EXACTLY && width > 0) inset else 0
+            while (true) {
+                params.leftMargin = -outset
+                params.rightMargin = -outset
+                // A cached size for an earlier width need not remeasure its nested scrollports.
+                if (outset > 0 && bounded.measuredWidth != width + 2 * outset) bounded.forceLayout()
+                super.onMeasure(widthSpec, heightSpec)
+                if (outset == 0) break
+                // The shared layout can shrink its gutters on a narrow window. Use the actual
+                // scrollport widths rather than copying its breakpoint or allowing clipped input.
+                val overflow = maxOf(
+                    (body.parent as View).measuredWidth, (actions.parent as View).measuredWidth,
+                ) - width
+                if (overflow <= 0) break
+                outset = (outset - (overflow + 1) / 2).coerceAtLeast(0)
+            }
             val floor = minimumMeasuredBodyHeight?.invoke() ?: 0
-            // The sole bounded child has no margins or weight. Its offered height can change even
+            // The sole bounded child has no vertical margins or weight. Its offered height can change even
             // when neither control changes (window/IME or a fixed-height caller).
             val spec = ViewGroup.getChildMeasureSpec(heightSpec, paddingTop + paddingBottom, bounded.layoutParams.height)
             val limit = if (MeasureSpec.getMode(spec) == MeasureSpec.UNSPECIFIED) availableHeight()

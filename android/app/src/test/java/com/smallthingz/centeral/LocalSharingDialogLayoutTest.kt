@@ -431,14 +431,22 @@ class LocalSharingDialogLayoutTest {
                     val host = bounded.parent as View
                     val content = host.parent as ViewGroup
                     val slot = content.nativeLocalDescendants().filterIsInstance<Space>().single()
+                    val contentBounds = content.nativeLocalBounds()
+                    val padding = (24f * footer.resources.displayMetrics.density).roundToInt()
+                    val body = bodyViewport(headings(packageName).single())
+                    for (area in listOf(dialogTitleView(), body, footer)) {
+                        assertTrue("$primary: clipped title or scrollport", area.nativeLocalFullyVisibleIn(content))
+                        val bounds = area.nativeLocalBounds()
+                        assertEquals("$primary left content inset", padding, bounds.left - contentBounds.left)
+                        assertEquals("$primary right content inset", padding, contentBounds.right - bounds.right)
+                    }
                     val end = footer.nativeLocalBounds().bottom
                     assertEquals("Real actions must reach the bottom of the bounded body", host.nativeLocalBounds().bottom, end)
                     // Exclude system/window insets. Only the sheet's bottom padding belongs below
                     // the real footer, even when both actions fit and the outer slot has spare room.
                     assertEquals("Empty outer action has no height", 0, slot.height)
                     if (slot.isLaidOut) assertEquals("Empty outer action adds no gap", end, slot.nativeLocalBounds().top)
-                    val trailing = content.nativeLocalBounds().bottom - end
-                    val padding = (24f * footer.resources.displayMetrics.density).roundToInt()
+                    val trailing = contentBounds.bottom - end
                     assertTrue("$primary: found ${trailing}px below the footer, expected at most ${padding}px", trailing in 0..padding)
                     assertEquals("Empty outer action slot", 0f, sheet.style.recipe.actionsGapDp, 0f)
                 }

@@ -162,6 +162,22 @@ class LocalSharingDialogLayoutTest {
                 fun headings(text: String) = sheet.contentView.nativeLocalParagraphs().filter {
                     it.getText() == text && ViewCompat.isAccessibilityHeading(it)
                 }
+                fun checkBodyText(text: String, size: TextUnit, leading: TextUnit, tracking: TextUnit) {
+                    val label = sheet.contentView.nativeLocalParagraphs().single { it.getText() == text }
+                    assertFalse(text, ViewCompat.isAccessibilityHeading(label))
+                    assertNativeLocalCompleteText(label, text)
+                    val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
+                    val style = layout.style
+                    assertEquals(text, fontScale, layout.density.fontScale, 0f)
+                    assertEquals(text, size, style.fontSize)
+                    assertEquals(text, leading, style.lineHeight)
+                    assertEquals(text, tracking, style.letterSpacing)
+                    assertEquals(text, 400, requireNotNull(style.fontWeight).weight)
+                    assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                    assertEquals(text, LineHeightStyle.Alignment.Center, style.lineHeightStyle?.alignment)
+                    assertEquals(text, LineHeightStyle.Trim.None, style.lineHeightStyle?.trim)
+                    assertEquals(text, false, style.platformStyle?.includeFontPadding)
+                }
                 fun heading(text: String, role: NativeTypographyRole, mustWrap: Boolean = false): ParagraphView {
                     val view = headings(text).single()
                     reveal(view)
@@ -197,12 +213,26 @@ class LocalSharingDialogLayoutTest {
                         } else {
                             assertEquals(text, body.paddingLeft, view.left)
                         }
-                        assertTitlePainted(view, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
+                    }
+                    if (!cancelWhileReading) {
+                        assertParagraphPainted(view, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
                     }
                     return view
                 }
                 fun actionView(text: String) = sheet.contentView.nativeLocalActions().single { it.nativeLocalLabel() == text }
                 fun touchTarget(view: View) = (view.parent as NativeButtonTouchTarget).also { assertSame(view, it.button) }
+                fun checkButtonLabel(view: View, text: String) {
+                    val label = view.nativeLocalParagraphs().single { it.getText() == text }
+                    assertNativeLocalCompleteText(label, text)
+                    val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
+                    val style = layout.style
+                    assertEquals(text, fontScale, layout.density.fontScale, 0f)
+                    assertEquals(text, 14.sp, style.fontSize)
+                    assertEquals(text, 20.sp, style.lineHeight)
+                    assertEquals(text, 0.1.sp, style.letterSpacing)
+                    assertEquals(text, 500, requireNotNull(style.fontWeight).weight)
+                    assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                }
                 fun footerButton(text: String): View {
                     val view = actionView(text)
                     val target = touchTarget(view)
@@ -236,16 +266,7 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("Short label should have finger space above and below its surface",
                             view.top > 0 && view.bottom < target.height)
                     }
-                    val label = view.nativeLocalParagraphs().single { it.getText() == text }
-                    assertNativeLocalCompleteText(label, text)
-                    val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
-                    val style = layout.style
-                    assertEquals(text, fontScale, layout.density.fontScale, 0f)
-                    assertEquals(text, 14.sp, style.fontSize)
-                    assertEquals(text, 20.sp, style.lineHeight)
-                    assertEquals(text, 0.1.sp, style.letterSpacing)
-                    assertEquals(text, 500, requireNotNull(style.fontWeight).weight)
-                    assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                    checkButtonLabel(view, text)
                     return view
                 }
                 fun pressFooter(label: String, terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
@@ -292,7 +313,7 @@ class LocalSharingDialogLayoutTest {
                 fun clickBodyAction(text: String) {
                     val view = actionView(text)
                     reveal(view)
-                    assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
+                    checkButtonLabel(view, text)
                     click(view)
                 }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
@@ -465,6 +486,10 @@ class LocalSharingDialogLayoutTest {
                 if (finish == Finish.KeyboardCancel) {
                     captureHeading(packageHeading, "package", "Review sharing")
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
+                    checkBodyText("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.",
+                        14.sp, 20.sp, 0.2.sp)
+                    checkBodyText("Saving updates this app's permissions and may close its active connections or published services.",
+                        12.sp, 16.sp, 0.4.sp)
                 }
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
                 assertFalse(footerButton("Review sharing").isEnabled)
@@ -614,6 +639,7 @@ class LocalSharingDialogLayoutTest {
                     val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Saving permission..." }
                     reveal(status)
                     assertNativeLocalCompleteText(status, "Saving permission...")
+                    assertParagraphPainted(status, sheet.contentView, fixture.ui.environment.palette.onSurfaceVariant)
                     for (label in listOf("Save approval", "Cancel")) {
                         val button = footerButton(label)
                         assertFalse(label, button.isEnabled)
@@ -729,20 +755,20 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
-    private fun assertTitlePainted(title: ParagraphView, surface: View, ink: Int) {
-        assertEquals("Expected opaque heading ink in this fixture", 255, Color.alpha(ink))
-        val paragraph = requireNotNull(title.currentParagraph)
-        val width = title.width
-        val height = title.height
+    private fun assertParagraphPainted(label: ParagraphView, surface: View, ink: Int) {
+        assertEquals("Expected opaque text ink in this fixture", 255, Color.alpha(ink))
+        val paragraph = requireNotNull(label.currentParagraph)
+        val width = label.width
+        val height = label.height
         val surfaceBounds = surface.nativeLocalBounds()
-        val bounds = title.nativeLocalBounds().apply { offset(-surfaceBounds.left, -surfaceBounds.top) }
+        val bounds = label.nativeLocalBounds().apply { offset(-surfaceBounds.left, -surfaceBounds.top) }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {
             val glyphs = IntArray(width * height)
-            title.draw(Canvas(bitmap))
+            label.draw(Canvas(bitmap))
             bitmap.getPixels(glyphs, 0, width, 0, 0, width, height)
 
-            // Draw the sheet through the actual body scroll clip, cropped to the title.
+            // Draw the sheet through the actual body scroll clip, cropped to the label.
             bitmap.eraseColor(Color.TRANSPARENT)
             val canvas = Canvas(bitmap)
             canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
@@ -751,9 +777,9 @@ class LocalSharingDialogLayoutTest {
             bitmap.getPixels(visible, 0, width, 0, 0, width, height)
 
             repeat(paragraph.lineCount) { line ->
-                val top = title.paddingTop + paragraph.getLineTop(line).roundToInt()
-                val bottom = title.paddingTop + paragraph.getLineBottom(line).roundToInt()
-                val description = "${title.getText()}, line ${line + 1}"
+                val top = label.paddingTop + paragraph.getLineTop(line).roundToInt()
+                val bottom = label.paddingTop + paragraph.getLineBottom(line).roundToInt()
+                val description = "${label.getText()}, line ${line + 1}"
                 assertTrue(description, top >= 0 && bottom > top && bottom <= height)
                 var solid = 0
                 var missing = 0

@@ -12,6 +12,7 @@ import smallthingz.ui.text.font.FontFamily
 import smallthingz.ui.text.font.FontWeight
 import smallthingz.ui.text.style.LineHeightStyle
 import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.unit.TextUnit
 import smallthingz.ui.unit.sp
 
 /** The read worker is cancelable. Confirmed permission work belongs to Main's retained owner. */
@@ -108,56 +109,56 @@ internal class NativeLocalSharingDialog(
         modal.setDismissalAllowed(!busy)
         modal.body.render {
             packageHeading = sharingHeading(permission.principal.packageName)
-            text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
+            bodyText("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             detail("Saving updates this app's permissions and may close its active connections or published services.")
-            action(if (verificationDetails) "Hide verification details" else "Show verification details",
+            sharingAction(if (verificationDetails) "Hide verification details" else "Show verification details",
                 !busy && !loading, key = "verification details") {
                 verificationDetails = !verificationDetails
             }
             if (verificationDetails) detail("Account: ${permission.owner.accountId}")
-            if (pending) error("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.")
+            if (pending) bodyText("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.", error = true)
             error?.let {
-                error(it)
+                bodyText(it, error = true)
                 if (consumed && !busy) detail("To review again, choose Change selection.")
             }
-            readError?.let { error(it) }
-            if (choices.isFailure || groups.isFailure) error("Current folders, resources or groups could not be read. Close this dialog and refresh App access.")
+            readError?.let { bodyText(it, error = true) }
+            if (choices.isFailure || groups.isFailure) bodyText("Current folders, resources or groups could not be read. Close this dialog and refresh App access.", error = true)
             if (busy || loading) {
                 progress(diameterDp = 40, decorative = false)
-                text(if (busy) "Saving permission..." else "Loading sharing details...")
+                bodyText(if (busy) "Saving permission..." else "Loading sharing details...")
             }
             val confirmed = reviewed
             if (confirmed == null) {
                 actionHeading = null
-                title("Folder or app data")
+                sectionTitle("Folder or app data")
                 detail("Folder access covers its files and sync information together. Incomplete folders are not available here.")
-                if (choices.getOrDefault(emptyList()).isEmpty()) text("No folders or app data are ready to share.")
+                if (choices.getOrDefault(emptyList()).isEmpty()) bodyText("No folders or app data are ready to share.")
                 for (item in choices.getOrDefault(emptyList())) {
                     val showChoiceId = sharingChoiceNeedsId(item.label, choiceLabelCounts)
                     val label = (if (choice == item) "Selected: " else "Choose: ") + item.label
                     val identity = if (showChoiceId) choiceDisplayIds.getValue(item.resources.minOf { it.resourceId }) else null
-                    action(listOfNotNull(label, identity).joinToString("\n"), canChoose, key = item) {
+                    sharingAction(label, canChoose, key = item, identity = identity) {
                         choice = item
                         readError = null
                     }
                     if (verificationDetails) item.resources.forEach { detail(localPermissionDisplayId(it.resourceId)) }
                 }
                 divider("groups")
-                title("Group")
-                if (groups.getOrDefault(emptyList()).isEmpty()) text("No groups you manage are available.")
+                sectionTitle("Group")
+                if (groups.getOrDefault(emptyList()).isEmpty()) bodyText("No groups you manage are available.")
                 for (group in groups.getOrDefault(emptyList())) {
                     val showChoiceId = group.name.isBlank() || (groupNameCounts[group.name] ?: 0) > 1
                     val label = (if (groupId == group.id) "Selected: " else "Choose: ") + group.name
                     val identity = if (showChoiceId) groupDisplayIds.getValue(group.id) else null
-                    action(listOfNotNull(label, identity).joinToString("\n"), canChoose, key = group.id) {
+                    sharingAction(label, canChoose, key = group.id, identity = identity) {
                         groupId = group.id
                         readError = null
                     }
                     if (verificationDetails) detail(localPermissionDisplayId(group.id))
                 }
-                title("Action")
+                sectionTitle("Action")
                 for (value in LocalSharingAction.entries) {
-                    action((if (action == value) "Selected: " else "Choose: ") + value.title,
+                    sharingAction((if (action == value) "Selected: " else "Choose: ") + value.title,
                         canChoose, key = value) {
                         action = value
                         readError = null
@@ -165,11 +166,11 @@ internal class NativeLocalSharingDialog(
                 }
             } else {
                 actionHeading = sharingHeading(confirmed.approval.action.title)
-                title(confirmed.bundleLabel)
+                sectionTitle(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
                     detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
                 }
-                text("Group: ${confirmed.group.name}")
+                bodyText("Group: ${confirmed.group.name}")
                 if (confirmed.group.name.isBlank() || (groupNameCounts[confirmed.group.name] ?: 0) > 1) {
                     detail(groupDisplayIds.getValue(confirmed.group.id))
                 }
@@ -181,13 +182,13 @@ internal class NativeLocalSharingDialog(
                     }
                 }
                 divider("reviewed access")
-                title("Who has access in this group")
+                sectionTitle("Who has access in this group")
                 confirmed.group.members.forEach { member ->
                     detail("${member.publicKey}\n${member.role.label}: ${member.role.description}")
                 }
                 detail("Roles apply to everything shared with this group. Other groups or grants can still provide access.")
-                title("Already shared with this group")
-                if (confirmed.group.resources.isEmpty()) text("Nothing is shared with this group yet.")
+                sectionTitle("Already shared with this group")
+                if (confirmed.group.resources.isEmpty()) bodyText("Nothing is shared with this group yet.")
                 confirmed.group.resources.forEach { resource ->
                     val title = resourceTitles[resource.appId to resource.resourceId] ?: "Unnamed app data"
                     detail(title)
@@ -200,10 +201,10 @@ internal class NativeLocalSharingDialog(
                 detail("The app can see this group's members, roles and shared data names while this approval is valid. It cannot read the contents through this permission.")
                 detail("Saving lets the app make this change; it does not change sharing now. If sharing or the group changes, review and approve again.")
                 if (existing?.policy?.let { LocalIntegrationScope.GroupAdmin in it.scopes && it.resources.any(LocalResourceGrant::share) } == true) {
-                    error("This app already has broader group-management and resource-sharing permissions. This approval does not reduce or replace them.")
+                    bodyText("This app already has broader group-management and resource-sharing permissions. This approval does not reduce or replace them.", error = true)
                 }
                 if (confirmed.approval.action == LocalSharingAction.Unshare) detail("This removes only this group's grant. It does not delete files, settings or access provided by other grants.")
-                action("Change selection", !busy && !loading) {
+                sharingAction("Change selection", !busy && !loading) {
                     reviewed = null
                     consumed = false
                     readError = null
@@ -213,29 +214,37 @@ internal class NativeLocalSharingDialog(
         modal.actions.render {
             val confirmed = reviewed
             if (confirmed == null) {
-                footerAction("Review sharing", canChoose && selected != null && selectedGroup != null && selectedAction != null,
+                sharingAction("Review sharing", canChoose && selected != null && selectedGroup != null && selectedAction != null,
                     tier = CenteralButtonTier.FILLED, onClick = ::read)
             } else {
-                footerAction("Save approval", canChoose && !consumed && selected != null, tier = CenteralButtonTier.FILLED) {
+                sharingAction("Save approval", canChoose && !consumed && selected != null, tier = CenteralButtonTier.FILLED) {
                     if (canChoose && !consumed && selected != null && reviewed === confirmed) {
                         consumed = true
                         onConfirm(confirmed, selected)
                     }
                 }
             }
-            footerAction("Cancel", !busy, onClick = modal::requestDismiss)
+            sharingAction("Cancel", !busy, onClick = modal::requestDismiss)
         }
     }
 
-    private fun NativeLocalContent.footerAction(
+    private fun NativeLocalContent.sharingAction(
         label: String,
         enabled: Boolean,
+        key: Any = label,
+        identity: String? = null,
         tier: CenteralButtonTier = CenteralButtonTier.TEXT,
         onClick: () -> Unit,
     ) {
-        val button = action(label, enabled, tier = tier, onClick = onClick)
+        val text = if (identity == null) label else "$label\n$identity"
+        val button = action(text, enabled, key = key, tier = tier, onClick = onClick)
         val environment = this@NativeLocalSharingDialog.ui.environment
-        button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)
+        if (identity == null) {
+            button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)
+        } else {
+            // The current single-paragraph button has no separately styled ID caption.
+            button.bindTypography(environment.textDensity, environment.sharedFontResolver)
+        }
     }
 
     override fun close() {
@@ -247,13 +256,17 @@ internal class NativeLocalSharingDialog(
     }
 }
 
-// Material 3 titleMedium in the stock AlertDialog text slot.
-private val sharingTitleStyle = NativeTypography.Default[NativeTypographyRole.TITLE_MEDIUM].copy(
+// The stock AlertDialog text slot uses Material typography, not the Reverb text overrides.
+private fun sharingTextStyle(role: NativeTypographyRole, tracking: TextUnit) = NativeTypography.Default[role].copy(
     fontFamily = FontFamily.SansSerif,
-    letterSpacing = 0.2.sp,
+    letterSpacing = tracking,
     platformStyle = PlatformTextStyle(includeFontPadding = false),
     lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
 )
+
+private val sharingTitleStyle = sharingTextStyle(NativeTypographyRole.TITLE_MEDIUM, 0.2.sp)
+private val sharingBodyStyle = sharingTextStyle(NativeTypographyRole.BODY_MEDIUM, 0.2.sp)
+private val sharingDetailStyle = sharingTextStyle(NativeTypographyRole.BODY_SMALL, 0.4.sp)
 
 // Stock Button and TextButton use Material labelLarge, not Reverb's semibold label.
 private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.copy(
@@ -264,7 +277,14 @@ private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.
 private fun NativeLocalContent.sharingHeading(value: String) =
     text(value, NativeTypographyRole.TITLE_MEDIUM, muted = true, style = sharingTitleStyle)
 
-private fun NativeLocalContent.detail(value: String) = text(value, NativeTypographyRole.BODY_SMALL)
+private fun NativeLocalContent.sectionTitle(value: String) =
+    text(value, NativeTypographyRole.TITLE_SMALL, muted = true)
+
+private fun NativeLocalContent.bodyText(value: String, error: Boolean = false) =
+    text(value, NativeTypographyRole.BODY_MEDIUM, muted = !error, error = error, style = sharingBodyStyle)
+
+private fun NativeLocalContent.detail(value: String) =
+    text(value, NativeTypographyRole.BODY_SMALL, muted = true, style = sharingDetailStyle)
 
 private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, String> {
     val titles = mutableMapOf<Pair<String, String>, String>()

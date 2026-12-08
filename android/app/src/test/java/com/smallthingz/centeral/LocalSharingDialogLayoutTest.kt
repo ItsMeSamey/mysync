@@ -119,6 +119,8 @@ class LocalSharingDialogLayoutTest {
     @Test fun interruptedBackDiscardsDetailsReturnedAfterSheetReopens() =
         checkReview(2f, Finish.BackBeforeReadReturns)
 
+    @Test fun mouseCanCancelFromTheEdgeOfTheScrolledSharingFooter() = checkReview(2f, Finish.MouseCancel)
+
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
     private fun assertFailureNode(view: ParagraphView, message: String) {
@@ -155,7 +157,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, MouseCancel, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
         val failFirstRead = finish in setOf(Finish.ReadFailure, Finish.ReadFailureWhileBusy, Finish.ReadFailureOnResize)
@@ -541,7 +543,7 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(label, button.isEnabled)
                     val bounds = touchTarget(button).nativeLocalBounds()
                     val x = screenX ?: bounds.exactCenterX()
-                    val finger = SharingTestFinger(sheet, x)
+                    val finger = SharingTestPointer(sheet, x)
                     val y = screenY(bounds)
                     fun dispatch(action: Int) {
                         val handled = finger.send(action, y)
@@ -1013,7 +1015,10 @@ class LocalSharingDialogLayoutTest {
                             checkReviewUnchanged()
                             dragTo(first, towardEnd = false)
                         }
-                        dragTo(cancel, towardEnd = true)
+                        if (finish == Finish.MouseCancel) {
+                            // Expose the last action without leaving a touch fling to intercept the mouse.
+                            footer.scrollTo(0, stack.height)
+                        } else dragTo(cancel, towardEnd = true)
                         assertTrue("Cancel at the end of the stack must scroll the footer", footer.scrollY > 0)
                         assertFalse(first.nativeLocalFullyVisibleIn(footer))
                         assertEquals(before, Triple(reads, saves, dismissals))
@@ -1151,6 +1156,30 @@ class LocalSharingDialogLayoutTest {
                     val column = group.parent as View
                     assertTrue(group.width in 1 until (column.width - column.paddingLeft - column.paddingRight))
                     assertEquals(column.width - column.paddingRight, group.right)
+                }
+                if (finish == Finish.MouseCancel) {
+                    val cancel = footerButton("Cancel")
+                    val footer = bodyViewport(cancel)
+                    checkOversizedFooter(packageHeading, "Review sharing") {
+                        assertTrue("Exercise an overflowing, scrolled footer", footer.canScrollVertically(-1))
+                        val bounds = cancel.nativeLocalBounds()
+                        assertTrue(cancel.nativeLocalFullyVisibleIn(footer))
+                        assertEquals("This compact LTR action meets the scrollbar edge",
+                            footer.nativeLocalBounds().right, bounds.right)
+                        // Mouse input hits the painted pill, not the larger finger-only target.
+                        val mouse = SharingTestPointer(sheet, bounds.right - 1f, mouse = true)
+                        val y = bounds.exactCenterY()
+                        assertTrue(mouse.send(MotionEvent.ACTION_DOWN, y))
+                        fixture.advanceFrame()
+                        assertTrue(sheet.acceptsContentActions && cancel.isEnabled)
+                        assertEquals(Triple(0, 0, 0), Triple(reads, saves, dismissals))
+                        assertTrue(mouse.send(MotionEvent.ACTION_UP, y))
+                        settle("Scrolled Cancel dismissed by primary mouse release") { !sheet.isShowing && dismissals == 1 }
+                        assertFalse("No scrollbar over the action surface", footer.isVerticalScrollBarEnabled)
+                        assertEquals(0, reads)
+                        assertEquals(0, saves)
+                    }
+                    return@review
                 }
                 if (wide) {
                     checkFooterEnd("Review sharing")
@@ -2072,22 +2101,24 @@ private fun View.sharingWindowBounds(window: Rect, clipped: Boolean): Rect {
     return box
 }
 
-/** A single on-screen finger, dispatched through the dialog window (not straight to a scroll view). */
-private class SharingTestFinger(private val dialog: Dialog, private val startX: Float) {
+/** Dispatch in screen coordinates through the dialog window, not directly to the button or scroll view. */
+private class SharingTestPointer(private val dialog: Dialog, private val startX: Float, private val mouse: Boolean = false) {
     private val origin = IntArray(2).also(requireNotNull(dialog.window).decorView::getLocationOnScreen)
     private val downTime = SystemClock.uptimeMillis()
     private val properties = arrayOf(MotionEvent.PointerProperties().apply {
         id = 0
-        toolType = MotionEvent.TOOL_TYPE_FINGER
+        toolType = if (mouse) MotionEvent.TOOL_TYPE_MOUSE else MotionEvent.TOOL_TYPE_FINGER
     })
     private val coords = arrayOf(MotionEvent.PointerCoords().apply { size = 1f })
 
     fun send(action: Int, screenY: Float, screenX: Float = startX): Boolean {
         coords[0].x = screenX
         coords[0].y = screenY
-        coords[0].pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
+        val released = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+        coords[0].pressure = if (released) 0f else 1f
         val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1,
-            properties, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            properties, coords, 0, if (mouse && !released) MotionEvent.BUTTON_PRIMARY else 0, 1f, 1f, 0, 0,
+            if (mouse) InputDevice.SOURCE_MOUSE else InputDevice.SOURCE_TOUCHSCREEN, 0)
         return try {
             event.offsetLocation(-origin[0].toFloat(), -origin[1].toFloat())
             dialog.dispatchTouchEvent(event)
@@ -2104,7 +2135,7 @@ private fun dragSharingWindow(
     val distance = endY - startY
     val dx = endX - x
     assertTrue("Gesture must exceed touch slop", maxOf(kotlin.math.abs(dx), kotlin.math.abs(distance)) > 2 * ViewConfiguration.get(dialog.context).scaledTouchSlop)
-    val finger = SharingTestFinger(dialog, x)
+    val finger = SharingTestPointer(dialog, x)
     assertTrue("Finger down in sharing window", finger.send(MotionEvent.ACTION_DOWN, startY))
     var y = startY
     var currentX = x

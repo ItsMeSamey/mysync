@@ -117,6 +117,9 @@ internal class NativeLocalSharingDialog(
         // Keep the pinned actions scrollable when they cannot fit, but don't stretch them
         // or consume rotary ticks just for edge feedback at either end of the footer.
         (actions.view.parent as? ScrollView)?.apply {
+            // A scrollbar thumb can intercept primary mouse presses on the end-aligned
+            // actions. The stock footer has no thumb; scrolling and paging stay enabled.
+            isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             keepReviewFocusVisible()
         }

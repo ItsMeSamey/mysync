@@ -94,6 +94,8 @@ class LocalSharingDialogLayoutTest {
     @Config(qualifiers = "w720dp-h640dp-land-mdpi")
     fun wideSharingReviewCapsThePanelWithoutLosingItsFooter() = checkReview(2f, Finish.Wide)
 
+    @Test fun canceledDetailsReadAtDoubleScaleRestoresReviewWithoutRetrying() = checkReview(2f, Finish.CanceledRead)
+
     @Test fun failedReadAtDoubleScaleKeepsSelectionAndAllowsExplicitReview() = checkReview(2f, Finish.ReadFailure)
 
     @Test fun declinedSaveKeepsReviewRecoverableAtDefaultScale() = checkReview(1f, Finish.Save)
@@ -147,7 +149,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, CanceledRead }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
         val backDuringRead = finish == Finish.BackBeforeReadReturns
@@ -1196,6 +1198,35 @@ class LocalSharingDialogLayoutTest {
                     assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
                     val cancel = footerButton("Cancel")
                     assertTrue(cancel.isEnabled)
+                    if (finish == Finish.CanceledRead) {
+                        val review = footerButton("Review sharing")
+                        val selected = listOf("Browser settings", "Collaborators", action.title).associateWith {
+                            actionView("Selected: $it")
+                        }
+                        // Cancel only the pending response, not the sheet, its scope, or the user's draft.
+                        releaseRead.cancel()
+                        settle("Canceled response releases the chooser") { readJob.isCancelled && review.isEnabled }
+                        assertSame(review, footerButton("Review sharing"))
+                        assertSame(cancel, footerButton("Cancel"))
+                        assertTrue(cancel.isEnabled)
+                        for ((label, button) in selected) {
+                            assertSame(button, actionView("Selected: $label"))
+                            assertTrue(button.isEnabled)
+                        }
+                        assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                        assertFalse(sheet.contentView.nativeLocalDescendants().any { it is NativeCircularProgress })
+                        assertFalse(sheet.contentView.nativeLocalParagraphs().any {
+                            it.getText() == "Loading sharing details..." || it.accessibilityLiveRegion == View.ACCESSIBILITY_LIVE_REGION_POLITE
+                        })
+                        assertEquals(0, dismissals)
+                        assertEquals(0, saves)
+                        retryRestoredSelection()
+                        pressFooter("Cancel", MotionEvent.ACTION_UP)
+                        settle("Explicitly retried review dismissed") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(2, reads)
+                        assertEquals(0, saves)
+                        return@review
+                    }
                     if (cancelWhileReading) {
                         val waiting = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
                         val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }

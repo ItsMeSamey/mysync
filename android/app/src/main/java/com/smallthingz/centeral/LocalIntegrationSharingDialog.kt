@@ -8,7 +8,9 @@ import androidx.core.view.doOnPreDraw
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import smallthingz.ui.text.NativeTypography
@@ -131,21 +133,32 @@ internal class NativeLocalSharingDialog(
         loading = true
         readDismissed = false
         reader = ui.scope.launch {
-            val result = readSharingDetailsIfOpen({ !readDismissed && reviewIsOpen() }) {
-                loadReview(selected, selectedGroup, selectedAction)
-            }
-            if (closed) return@launch
-            if (result == null && (!reviewIsOpen() || !modal.body.view.isAttachedToWindow)) {
-                discardedReadObserver = modal.body.view.viewTreeObserver.also {
-                    it.addOnPreDrawListener(finishDiscardedRead)
+            val result = try {
+                readSharingDetailsIfOpen({ !readDismissed && reviewIsOpen() }) {
+                    loadReview(selected, selectedGroup, selectedAction)
                 }
-                return@launch
+            } catch (canceled: CancellationException) {
+                // The provider can cancel a read without closing its chooser. Drop the spinner,
+                // not the selections; never display cancellation as an error or retry the read.
+                finishRead(null)
+                throw canceled
             }
-            reviewed = result?.getOrNull()
-            readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
-            loading = false
-            render(if (readError != null) Failure.Read else null)
+            finishRead(result)
         }
+    }
+
+    private fun finishRead(result: Result<LocalSharingReview>?) {
+        if (closed || !ui.scope.isActive) return
+        if (result == null && (!reviewIsOpen() || !modal.body.view.isAttachedToWindow)) {
+            discardedReadObserver = modal.body.view.viewTreeObserver.also {
+                it.addOnPreDrawListener(finishDiscardedRead)
+            }
+            return
+        }
+        reviewed = result?.getOrNull()
+        readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
+        loading = false
+        render(if (readError != null) Failure.Read else null)
     }
 
     private fun render() = render(null)

@@ -107,7 +107,7 @@ internal class NativeLocalSharingDialog(
             readError?.let { error(it) }
             if (choices.isFailure || groups.isFailure) error("Current folders, resources or groups could not be read. Close this dialog and refresh App access.")
             if (busy || loading) {
-                progress()
+                progress(diameterDp = 40, decorative = false)
                 text(if (busy) "Saving permission..." else "Loading sharing details...")
             }
             val confirmed = reviewed

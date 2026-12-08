@@ -207,12 +207,13 @@ internal class NativeLocalContent(
         retain("separator", key) { Row(ui.divider()) }
     }
 
-    fun progress() {
-        retain("progress", "busy") {
+    fun progress(diameterDp: Int = 24, decorative: Boolean = true) {
+        retain("progress", diameterDp to decorative) {
             val spinner: NativeCircularProgress =
                 ReverbOnboardingScreenLayout.createLoading(ui.context, ui.environment, ui.scope).apply {
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+                    if (decorative) importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    val diameter = dp(diameterDp)
+                    layoutParams = LinearLayout.LayoutParams(diameter, diameter)
                 }
             Row(spinner, cleanup = ui.observePalette {
                 ReverbOnboardingScreenLayout.bindLoading(spinner, ui.environment)

@@ -33,6 +33,7 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowWindowManagerGlobal
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.view.ParagraphView
 import java.nio.file.Files
@@ -383,6 +384,23 @@ class LocalSharingDialogLayoutTest {
                 assertEquals(1, reads)
                 pressReview(MotionEvent.ACTION_UP) { it.bottom - 1f }
                 settle("Pending second review") { reads == 2 }
+                val loading = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
+                val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
+                val pendingCancelBounds = touchTarget(footerButton("Cancel")).nativeLocalBounds()
+                reveal(loading)
+                val diameter = (40 * loading.resources.displayMetrics.density).roundToInt()
+                assertEquals(diameter, loading.width)
+                assertEquals(diameter, loading.height)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, loading.importantForAccessibility)
+                val node = loading.createAccessibilityNodeInfo()
+                assertEquals("android.widget.ProgressBar", node.className.toString())
+                assertNull(node.rangeInfo)
+                assertEquals(loading.resources.getString(smallthingz.ui.R.string.in_progress), node.stateDescription.toString())
+                assertFalse(node.isClickable)
+                assertFalse(node.isFocusable)
+                reveal(status)
+                assertNativeLocalCompleteText(status, "Loading sharing details...")
+                assertEquals(pendingCancelBounds, touchTarget(footerButton("Cancel")).nativeLocalBounds())
                 val instrumentation = InstrumentationRegistry.getInstrumentation()
                 val previousTouchMode = ShadowWindowManagerGlobal.getInTouchMode()
                 try {
@@ -403,6 +421,9 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(0, dismissals)
                     assertTrue(releaseRead.complete(Unit))
                     settle("Reviewed new selection") { headings(share.title).isNotEmpty() }
+                    assertFalse(loading.isAttachedToWindow)
+                    assertFalse(status.isAttachedToWindow)
+                    assertFalse(sheet.contentView.nativeLocalDescendants().any { it is NativeCircularProgress })
                     assertFalse(oldReview.isAttachedToWindow)
                     assertSame(heldCancel, footerButton("Cancel"))
                     assertSame(heldCancel, decor.findFocus())

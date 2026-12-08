@@ -69,7 +69,10 @@ internal enum class CenteralTextTone {
 private object SharingReviewSheet {
     val appearance = ReverbDesign.appearance.let { base ->
         base.copy(
-            modals = base.modals.copy(sheet = base.modals.sheet.copy(titleRole = NativeTypographyRole.HEADLINE_SMALL)),
+            modals = base.modals.copy(sheet = base.modals.sheet.copy(
+                titleRole = NativeTypographyRole.HEADLINE_SMALL,
+                maxWidthDp = 560f, // BasicAlertDialog's upper bound, not the generic sheet's 640dp.
+            )),
             backdrops = base.backdrops.copy(windowGrainSeed = null),
         )
     }

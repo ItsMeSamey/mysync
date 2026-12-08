@@ -57,6 +57,10 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
 
+    @Test
+    @Config(qualifiers = "w720dp-h640dp-land-mdpi")
+    fun wideSharingReviewCapsThePanelWithoutLosingItsFooter() = checkReview(2f, Finish.Wide)
+
     @Test fun declinedSaveKeepsReviewRecoverableAtDefaultScale() = checkReview(1f, Finish.Save)
 
     @Test fun declinedSaveKeepsReviewRecoverableAtDoubleScale() = checkReview(2f, Finish.Save)
@@ -83,7 +87,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport }
+    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport, Wide }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel) {
         val cancelWhileReading = finish == Finish.CancelDuringRead
@@ -116,7 +120,9 @@ class LocalSharingDialogLayoutTest {
         var saves = 0
         var dismissals = 0
 
-        NativeLocalUiFixture(320, 640, fontScale, useWindowLayout = true).use { fixture ->
+        val wide = finish == Finish.Wide
+        val viewportWidth = if (wide) 720 else 320
+        NativeLocalUiFixture(viewportWidth, 640, fontScale, useWindowLayout = true).use { fixture ->
             fixture.mount(FrameLayout(fixture.activity))
             NativeLocalSharingDialog(fixture.ui, permission, snapshot, existing = null,
                 loadReview = { choice, id, selected ->
@@ -510,7 +516,7 @@ class LocalSharingDialogLayoutTest {
 
                 fun captureHeading(title: ParagraphView, state: String, primary: String) {
                     val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
-                    val name = "sharing-$state-heading-320x640-${fontScale.toInt()}x"
+                    val name = "sharing-$state-heading-${viewportWidth}x640-${fontScale.toInt()}x"
                     val sidecar = Paths.get(directory, "$name.json")
                     check(!Files.exists(sidecar)) { "Sharing geometry already exists at $sidecar" }
                     val window = decor.nativeLocalBounds()
@@ -588,7 +594,26 @@ class LocalSharingDialogLayoutTest {
                 }
 
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
-                    mustWrap = fontScale == 2f && finish != Finish.TightViewport)
+                    mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
+                if (wide) {
+                    val panel = sheet.contentView
+                    val density = panel.resources.displayMetrics.density
+                    val host = fixture.activity.windowManager.currentWindowMetrics.bounds
+                    val genericCap = (640f * density).roundToInt()
+                    assertTrue("Wide fixture must distinguish 560dp from the generic cap",
+                        host.width() > genericCap && decor.width > genericCap)
+                    assertEquals((560f * density).roundToInt(), panel.width)
+                    assertTrue(panel.nativeLocalFullyVisibleIn(decor))
+                    checkDialogTitle(dark = false)
+                    assertFalse(footerButton("Review sharing").isEnabled)
+                    assertTrue(footerButton("Cancel").isEnabled)
+                    captureHeading(packageHeading, "package", "Review sharing")
+                    pressFooter("Cancel", MotionEvent.ACTION_UP)
+                    settle("Wide review dismissed") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(0, reads)
+                    assertEquals(0, saves)
+                    return@review
+                }
                 if (finish == Finish.TightViewport) checkTightViewport(packageHeading, "Review sharing")
                 if (finish == Finish.KeyboardCancel) {
                     checkDialogTitle(dark = false)

@@ -536,9 +536,13 @@ class LocalSharingDialogLayoutTest {
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
-                    fun lineEnds(): List<Int> {
-                        val paragraph = requireNotNull(title.currentParagraph)
-                        return List(paragraph.lineCount) { paragraph.getLineEnd(it) }
+                    data class HeadingLine(val end: Int, val left: Float, val right: Float, val baseline: Float)
+                    fun headingLayout(): Pair<Int, List<HeadingLine>> {
+                        val layout = requireNotNull(title.currentParagraph)
+                        return title.width to List(layout.lineCount) { line ->
+                            HeadingLine(layout.getLineEnd(line), layout.getLineLeft(line), layout.getLineRight(line),
+                                layout.getLineBaseline(line))
+                        }
                     }
                     val dialogTitle = dialogTitleView()
                     fun dialogTitleBounds(): Rect {
@@ -569,8 +573,7 @@ class LocalSharingDialogLayoutTest {
                     val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
-                    val initialWidth = title.width
-                    val initialLineEnds = lineEnds()
+                    val initialLayout = headingLayout()
                     val before = Triple(reads, saves, dismissals)
                     fun controls() = sheet.contentView.nativeLocalActions().map { it.nativeLocalLabel() to it.isEnabled }.toList()
                     val initialControls = controls()
@@ -581,6 +584,7 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("The body did not scroll under the finger", moved > 0)
                         assertFalse("Sharing text must scroll without a platform scrollbar", viewport.isVerticalScrollBarEnabled)
                         assertEquals(initialTitleTop - moved, title.nativeLocalBounds().top - viewport.nativeLocalBounds().top)
+                        assertEquals("Scrolling reflowed the heading: ${title.getText()}", initialLayout, headingLayout())
                         assertEquals(initialDialogTitle, dialogTitleBounds())
                         assertEquals(initialFooter, footerBounds())
                         assertEquals(before, Triple(reads, saves, dismissals))
@@ -611,8 +615,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
                     reveal(title)
-                    assertEquals(initialWidth, title.width)
-                    assertEquals(initialLineEnds, lineEnds())
+                    assertEquals(initialLayout, headingLayout())
                     assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
                 }

@@ -73,6 +73,8 @@ internal class NativeLocalSharingDialog(
     private var packageHeading: ParagraphView? = null
     private var actionHeading: ParagraphView? = null
 
+    private var revealAfterResize: (() -> Unit)? = null
+
     private val modal = NativeLocalModal(
         ui, "Allow a sharing change", wrapContentWidth = true, pinHeader = true,
         createActionTarget = ui::sharingActionTarget, sheetStyle = ui::sharingReviewSheetStyle,
@@ -81,7 +83,16 @@ internal class NativeLocalSharingDialog(
         if (!closed && !busy) onDismiss()
     }.apply {
         // The stock scrolling text column has no platform scrollbar over its content.
-        (body.view.parent as? ScrollView)?.isVerticalScrollBarEnabled = false
+        (body.view.parent as? ScrollView)?.apply {
+            isVerticalScrollBarEnabled = false
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val retry = revealAfterResize ?: return@addOnLayoutChangeListener
+                if (width > paddingLeft + paddingRight && height > paddingTop + paddingBottom) {
+                    revealAfterResize = null
+                    retry()
+                }
+            }
+        }
         // Keep the pinned actions scrollable when they cannot fit, but don't stretch them
         // or consume rotary ticks just for edge feedback at either end of the footer.
         (actions.view.parent as? ScrollView)?.apply {
@@ -332,11 +343,19 @@ internal class NativeLocalSharingDialog(
     // A failure can arrive while the user is reading the end of the review.
     // Reveal it once in the scrolling body, without moving focus or the separate action footer.
     private fun revealStatus(status: View, onReady: () -> Unit = {}, stillCurrent: () -> Boolean) {
+        revealAfterResize = null
         val body = modal.body.view
         body.doOnPreDraw {
             if (!reviewIsOpen() || busy || !stillCurrent() || status.parent !== body) return@doOnPreDraw
             val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
-            val height = minOf(status.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
+            val availableHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
+            if (availableHeight <= 0 || viewport.width <= viewport.paddingLeft + viewport.paddingRight) {
+                // Pinned actions can temporarily consume the entire pane. Resize alone
+                // doesn't rebind the review; retry on layout, not on every draw.
+                revealAfterResize = { revealStatus(status, onReady, stillCurrent) }
+                return@doOnPreDraw
+            }
+            val height = minOf(status.height, availableHeight)
             if (!status.isShown || status.width <= 0 || height <= 0) return@doOnPreDraw
             // A busy bind can arrive after scheduling and before this draw. Only consume a
             // read failure's one-shot reveal after its actual view is eligible to be shown.
@@ -369,6 +388,7 @@ internal class NativeLocalSharingDialog(
 
     override fun close() {
         closed = true
+        revealAfterResize = null
         stopWatchingExit()
         reader?.cancel()
         packageHeading = null

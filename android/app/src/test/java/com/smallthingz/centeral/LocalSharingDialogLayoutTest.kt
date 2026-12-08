@@ -96,6 +96,9 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun canceledDetailsReadAtDoubleScaleRestoresReviewWithoutRetrying() = checkReview(2f, Finish.CanceledRead)
 
+    @Test fun collapsedSharingBodyRevealsTheFailedReadWhenReopened() =
+        checkReview(2f, Finish.ReadFailureOnResize)
+
     @Test fun busyReadFailureIsRevealedWhenTheSharingReviewBecomesIdle() =
         checkReview(2f, Finish.ReadFailureWhileBusy)
 
@@ -152,10 +155,10 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, ReadFailureWhileBusy, CanceledRead }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
-        val failFirstRead = finish == Finish.ReadFailure || finish == Finish.ReadFailureWhileBusy
+        val failFirstRead = finish in setOf(Finish.ReadFailure, Finish.ReadFailureWhileBusy, Finish.ReadFailureOnResize)
         val backDuringRead = finish == Finish.BackBeforeReadReturns
         val readAfterReopen = finish == Finish.ReadAfterReopen || backDuringRead
         val interruptedCancel = finish == Finish.InterruptedCancel || readAfterReopen
@@ -1419,7 +1422,26 @@ class LocalSharingDialogLayoutTest {
                             } && actionView("Review sharing").isEnabled
                         }
                     }
-                    if (finish == Finish.ReadFailureWhileBusy) {
+                    if (finish == Finish.ReadFailureOnResize) {
+                        reveal(lastChoice)
+                        val loading = decor.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
+                        assertTrue(loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                        val bounded = viewport.parent as NativeBoundedDialogContentLayout
+                        val originalHeight = bounded.layoutParams.height
+                        try {
+                            bounded.layoutParams = bounded.layoutParams.apply { height = 0 }
+                            settle("Collapse the body before the result arrives") { viewport.height == 0 }
+                            assertTrue(releaseRead.complete(Unit))
+                            settle("Read failed while the body has no height") {
+                                viewport.height == 0 && decor.nativeLocalParagraphs().any {
+                                    it.getText() == diagnostic && it.isLaidOut
+                                }
+                            }
+                        } finally {
+                            bounded.layoutParams = bounded.layoutParams.apply { height = originalHeight }
+                        }
+                        waitForFailureInView()
+                    } else if (finish == Finish.ReadFailureWhileBusy) {
                         dialog.bind(enabled = true, busy = true, error = null)
                         settle("Busy during the pending read") { !actionView("Cancel").isEnabled }
                         reveal(lastChoice)

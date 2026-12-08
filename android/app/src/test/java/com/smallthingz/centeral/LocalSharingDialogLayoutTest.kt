@@ -31,6 +31,9 @@ import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.view.ParagraphView
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
@@ -237,9 +240,46 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(initialFooter, footerBounds())
                 }
 
+                fun captureHeading(title: ParagraphView, state: String, primary: String) {
+                    val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
+                    val name = "sharing-$state-heading-320x640-${fontScale.toInt()}x"
+                    val sidecar = Paths.get(directory, "$name.json")
+                    check(!Files.exists(sidecar)) { "Sharing geometry already exists at $sidecar" }
+                    val window = decor.nativeLocalBounds()
+                    fun bounds(view: View, clipped: Boolean = false): JSONArray {
+                        val box = Rect(0, 0, view.width, view.height)
+                        if (clipped) check(view.getLocalVisibleRect(box))
+                        val position = view.nativeLocalBounds()
+                        box.offset(position.left - window.left, position.top - window.top)
+                        return JSONArray(listOf(box.left, box.top, box.right, box.bottom))
+                    }
+                    val footer = JSONObject()
+                    for (label in listOf(primary, "Cancel")) {
+                        val button = actionView(label)
+                        footer.put(label, JSONObject().put("layout", bounds(button)).put("clipped", bounds(button, clipped = true))
+                            .put("enabled", button.isEnabled))
+                    }
+                    val paragraph = requireNotNull(title.currentParagraph)
+                    // The draw paragraph may shrink to its intrinsic width. The original layout retains the offered width.
+                    val maxWidth = requireNotNull(title.createOriginalSemanticsParagraph()).constraints.maxWidth
+                    val geometry = JSONObject().put("label", title.getText())
+                        .put("fontScale", paragraph.paragraphIntrinsics.density.fontScale.toDouble())
+                        .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
+                        .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))
+                        .put("rootOffsetInWindowPx", JSONArray(listOf(0, 0)))
+                        .put("viewport", bounds(bodyViewport(title), clipped = true)).put("title", bounds(title))
+                        .put("textWidthPx", title.width - title.paddingLeft - title.paddingRight)
+                        .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", maxWidth)
+                        .put("lineEnds", JSONArray(List(paragraph.lineCount) { paragraph.getLineEnd(it) }))
+                        .put("ellipsized", JSONArray(List(paragraph.lineCount) { paragraph.isLineEllipsized(it) }))
+                        .put("footer", footer)
+                    fixture.capture(decor, name)
+                    Files.newBufferedWriter(sidecar, Charsets.UTF_8, CREATE_NEW).use { it.write(geometry.toString(2)) }
+                }
+
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
                 if (!cancelWhileReading) {
-                    fixture.capture(decor, "sharing-package-heading-320x640-${fontScale.toInt()}x")
+                    captureHeading(packageHeading, "package", "Review sharing")
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
                 }
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
@@ -282,7 +322,7 @@ class LocalSharingDialogLayoutTest {
                 settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
-                fixture.capture(decor, "sharing-action-heading-320x640-${fontScale.toInt()}x")
+                captureHeading(actionHeading, "action", "Save approval")
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
                 assertTrue(footerButton("Save approval").isEnabled)

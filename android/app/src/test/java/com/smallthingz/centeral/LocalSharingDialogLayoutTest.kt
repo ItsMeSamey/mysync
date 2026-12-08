@@ -1085,13 +1085,36 @@ class LocalSharingDialogLayoutTest {
 
                     // An explicit refusal keeps the review open. An uncertain submission retires it in the owner.
                     val refusal = "Another account operation is finishing. Try again when it completes."
+                    val viewport = bodyViewport(status)
+                    val lastChoice = actionView("Change selection")
+                    reveal(lastChoice)
+                    assertTrue("The operation status should be above this reading position",
+                        status.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                    fun footerBounds() = listOf("Save approval", "Cancel").map { touchTarget(footerButton(it)).nativeLocalBounds() }
+                    val beforeRefusal = footerBounds()
                     dialog.bind(enabled = true, busy = false, error = refusal)
+                    val message = sheet.contentView.nativeLocalParagraphs().single { it.getText() == refusal }
+                    settle("Save refusal revealed without a fixture scroll") {
+                        val visible = Rect()
+                        val visibleHeight = minOf(message.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
+                        visibleHeight > 0 && message.width > 0 && message.getLocalVisibleRect(visible) &&
+                            visible.contains(0, 0, message.width, visibleHeight)
+                    }
+                    assertNativeLocalCompleteText(message, refusal)
+                    assertFalse(message.hasFocus())
+                    assertEquals(beforeRefusal, footerBounds())
                     val hint = "To review again, choose Change selection."
                     val guidance = sheet.contentView.nativeLocalParagraphs().single { it.getText() == hint }
                     reveal(guidance)
                     assertNativeLocalCompleteText(guidance, hint)
                     assertFalse(footerButton("Save approval").isEnabled)
                     assertTrue(footerButton("Cancel").isEnabled)
+                    reveal(lastChoice)
+                    val userScroll = viewport.scrollY
+                    assertTrue(message.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                    dialog.bind(enabled = true, busy = false, error = refusal)
+                    fixture.advanceFrame()
+                    assertEquals("An unchanged refusal must not steal the reading position", userScroll, viewport.scrollY)
                     clickBodyAction("Change selection")
                     assertFalse(guidance.isAttachedToWindow)
                     assertTrue(footerButton("Review sharing").isEnabled)

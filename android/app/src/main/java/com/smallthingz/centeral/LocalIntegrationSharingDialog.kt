@@ -30,6 +30,8 @@ internal class NativeLocalSharingDialog(
     private val onConfirm: (LocalSharingReview, LocalResourceChoice) -> Unit,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
+    private enum class Failure { Read, Save }
+
     private var choice: LocalResourceChoice? = null
     private var groupId: String? = null
     private var action: LocalSharingAction? = null
@@ -74,10 +76,11 @@ internal class NativeLocalSharingDialog(
     }
 
     fun bind(enabled: Boolean, busy: Boolean, error: String?) {
+        val newRefusal = consumed && !busy && error != null && (this.busy || this.error != error)
         this.enabled = enabled
         this.busy = busy
         this.error = error
-        render()
+        render(if (newRefusal) Failure.Save else null)
     }
 
     private fun reviewIsOpen() = !closed && !modal.isDismissalPending
@@ -99,13 +102,13 @@ internal class NativeLocalSharingDialog(
             reviewed = result?.getOrNull()
             readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
             loading = false
-            render(revealFailure = readError != null)
+            render(if (readError != null) Failure.Read else null)
         }
     }
 
-    private fun render() = render(revealFailure = false)
+    private fun render() = render(null)
 
-    private fun render(revealFailure: Boolean) {
+    private fun render(reveal: Failure?) {
         if (closed) return
         val selected = choice?.takeIf { it in availableChoices }
         val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } }
@@ -126,13 +129,14 @@ internal class NativeLocalSharingDialog(
             }
             if (verificationDetails) detail("Account: ${permission.owner.accountId}")
             if (pending) bodyText("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.", error = true)
-            error?.let {
-                bodyText(it, error = true)
+            error?.let { message ->
+                val status = bodyText(message, error = true)
+                if (reveal == Failure.Save) revealStatus(status) { consumed && error == message }
                 if (consumed && !busy) detail("To review again, choose Change selection.")
             }
             readError?.let { message ->
                 val status = bodyText(message, error = true)
-                if (revealFailure) revealReadFailure(status, message)
+                if (reveal == Failure.Read) revealStatus(status) { readError == message }
             }
             if (choices.isFailure || groups.isFailure) bodyText("Current folders, resources or groups could not be read. Close this dialog and refresh App access.", error = true)
             if (busy || loading) {
@@ -240,12 +244,12 @@ internal class NativeLocalSharingDialog(
         }
     }
 
-    // A review can finish while the last choice is on screen and this status is above it.
+    // A failure can arrive while the user is reading the end of the review.
     // Reveal it once in the scrolling body, without moving focus or the separate action footer.
-    private fun revealReadFailure(status: View, message: String) {
+    private fun revealStatus(status: View, stillCurrent: () -> Boolean) {
         val body = modal.body.view
         body.doOnPreDraw {
-            if (!reviewIsOpen() || busy || readError != message || status.parent !== body) return@doOnPreDraw
+            if (!reviewIsOpen() || busy || !stillCurrent() || status.parent !== body) return@doOnPreDraw
             val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
             val height = minOf(status.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
             if (!status.isShown || status.width <= 0 || height <= 0) return@doOnPreDraw

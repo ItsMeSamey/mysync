@@ -27,6 +27,7 @@ internal class NativeLocalUiFixture(
     val height: Int,
     fontScale: Float,
     dark: Boolean = false,
+    private val useWindowLayout: Boolean = false,
 ) : AutoCloseable {
     private val previousScale = RuntimeEnvironment.getApplication().resources.configuration.fontScale
     private val paused = ShadowChoreographer.isPaused()
@@ -43,7 +44,7 @@ internal class NativeLocalUiFixture(
     fun mount(root: View) {
         activity.setContentView(root)
         ui.bindWindow(root)
-        layout(activity.window.decorView)
+        if (!useWindowLayout) layout(activity.window.decorView)
         advanceFrame()
     }
 
@@ -59,7 +60,11 @@ internal class NativeLocalUiFixture(
     fun capture(root: View, name: String) {
         val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
         val path = File(directory, "$name.png").also { it.parentFile.mkdirs() }.toPath()
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(
+            if (useWindowLayout) root.width else width,
+            if (useWindowLayout) root.height else height,
+            Bitmap.Config.ARGB_8888,
+        )
         try {
             root.draw(Canvas(bitmap))
             java.nio.file.Files.newOutputStream(path, java.nio.file.StandardOpenOption.CREATE_NEW,

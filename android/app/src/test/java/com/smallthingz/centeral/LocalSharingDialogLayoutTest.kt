@@ -73,7 +73,7 @@ class LocalSharingDialogLayoutTest {
         var saves = 0
         var dismissals = 0
 
-        NativeLocalUiFixture(320, 640, fontScale).use { fixture ->
+        NativeLocalUiFixture(320, 640, fontScale, useWindowLayout = true).use { fixture ->
             fixture.mount(FrameLayout(fixture.activity))
             NativeLocalSharingDialog(fixture.ui, permission, snapshot, existing = null,
                 loadReview = { choice, id, selected ->
@@ -89,9 +89,8 @@ class LocalSharingDialogLayoutTest {
                 val decor = requireNotNull(sheet.window).decorView
                 fun settle(description: String, until: () -> Boolean) {
                     repeat(90) {
-                        if (sheet.isShowing) fixture.layout(decor)
                         fixture.advanceFrame()
-                        if (until()) return
+                        if ((!sheet.isShowing || (decor.isLaidOut && !decor.isLayoutRequested)) && until()) return
                     }
                     fail("$description did not settle at font scale $fontScale")
                 }
@@ -206,7 +205,6 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(view.nativeLocalLabel(), view.isEnabled)
                     assertTrue(view.nativeLocalLabel(), view.performClick())
                     fixture.advanceFrame()
-                    if (sheet.isShowing) fixture.layout(decor)
                 }
                 fun clickBodyAction(text: String) {
                     val view = actionView(text)
@@ -286,7 +284,13 @@ class LocalSharingDialogLayoutTest {
                     val paragraph = requireNotNull(title.currentParagraph)
                     // The draw paragraph may shrink to its intrinsic width. The original layout retains the offered width.
                     val maxWidth = requireNotNull(title.createOriginalSemanticsParagraph()).constraints.maxWidth
-                    val geometry = JSONObject().put("label", title.getText())
+                    val config = fixture.activity.resources.configuration
+                    val hostBounds = fixture.activity.windowManager.currentWindowMetrics.bounds
+                    val host = JSONObject().put("sdk", android.os.Build.VERSION.SDK_INT)
+                        .put("densityDpi", config.densityDpi).put("layoutDirection", config.layoutDirection)
+                        .put("fontScale", config.fontScale.toDouble())
+                        .put("boundsOnScreenPx", JSONArray(listOf(hostBounds.left, hostBounds.top, hostBounds.right, hostBounds.bottom)))
+                    val geometry = JSONObject().put("host", host).put("label", title.getText())
                         .put("fontScale", paragraph.paragraphIntrinsics.density.fontScale.toDouble())
                         .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
                         .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))

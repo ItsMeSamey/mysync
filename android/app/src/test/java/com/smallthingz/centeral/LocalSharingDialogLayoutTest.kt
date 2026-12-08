@@ -663,8 +663,8 @@ class LocalSharingDialogLayoutTest {
                     // Change only the panel cap: let the mounted host and both scrollports lay out.
                     val density = style.textDensity.density
                     val gutter = width - viewport.width
-                    val lineWidth = original.second.maxOf { it.right - it.left }
-                    val cap = gutter + lineWidth.toInt() - (8f * density).roundToInt()
+                    val meanLineWidth = original.second.sumOf { (it.right - it.left).toDouble() } / original.second.size
+                    val cap = gutter + meanLineWidth.toInt() - (8f * density).roundToInt()
                     assertTrue("Expected a narrower panel with room for both controls", cap in (gutter + 1) until width)
                     fun checkConfirmation() {
                         assertTrue(sheet.acceptsContentActions)
@@ -683,8 +683,18 @@ class LocalSharingDialogLayoutTest {
                         assertEquals(0, saves)
                         assertEquals(0, dismissals)
                     }
+                    val bounded = viewport.parent as NativeBoundedDialogContentLayout
+                    val originalParam = bounded.layoutParams.height
+                    val narrowStyle = style.copy(recipe = style.recipe.copy(maxWidthDp = cap / density))
+                    val preferredGap = (24f * density).roundToInt()
+                    val partialGap = preferredGap / 2
+                    fun checkGap(expected: Int) {
+                        assertEquals("Body to first footer target at panel width " + panel.width,
+                            expected, footerBounds().minOf { it.top } - viewport.nativeLocalBounds().bottom)
+                        assertTrue("The complete action heading must fit", title.height <= viewport.height)
+                    }
                     try {
-                        sheet.updateStyle(style.copy(recipe = style.recipe.copy(maxWidthDp = cap / density)))
+                        sheet.updateStyle(narrowStyle)
                         settle("Narrow confirmed panel") { panel.width == cap }
                         checkConfirmation()
                         assertEquals(cap - gutter, viewport.width)
@@ -692,7 +702,27 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("Action title did not get a narrower measure", narrow.first < original.first)
                         assertNotEquals("Action title kept its old line breaks at the narrower width",
                             original.second.map { it.end }, narrow.second.map { it.end })
+
+                        // First measure the narrow layout, then return to that same width AND
+                        // height after laying out the wide one. Cached scrollport dimensions
+                        // alone cannot tell the host how tall the heading and controls are now.
+                        val targets = footerBounds()
+                        val narrowNeed = title.height + targets.maxOf { it.bottom } - targets.minOf { it.top }
+                        val wideNeed = originalHeight + before.maxOf { it.bottom } - before.minOf { it.top }
+                        assertTrue("The narrow review must need more height", narrowNeed - wideNeed >= preferredGap - partialGap)
+                        val budget = viewport.top + narrowNeed + partialGap
+                        bounded.layoutParams = bounded.layoutParams.apply { height = budget }
+                        settle("Narrow review with partial footer clearance") { bounded.height == budget }
+                        checkGap(partialGap)
+                        sheet.updateStyle(style)
+                        settle("Wide review at the same height") { panel.width == width && bounded.height == budget }
+                        checkGap(preferredGap)
+                        sheet.updateStyle(narrowStyle)
+                        settle("Previously measured narrow review") { panel.width == cap && bounded.height == budget }
+                        checkGap(partialGap)
+                        checkConfirmation()
                     } finally {
+                        bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
                         sheet.updateStyle(style)
                     }
                     settle("Restore confirmed panel") { panel.width == width }

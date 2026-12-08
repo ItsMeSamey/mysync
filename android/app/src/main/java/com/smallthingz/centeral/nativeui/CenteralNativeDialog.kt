@@ -191,19 +191,27 @@ internal class CenteralNativeDialog(
             val params = bounded.layoutParams as LinearLayout.LayoutParams
             // The sheet has already inset this host. Put only the bounded child's empty gutters
             // outside it; keep its vertical inset and the minimum space reserved above the footer.
-            var outset = if (MeasureSpec.getMode(widthSpec) == MeasureSpec.EXACTLY && width > 0) inset else 0
+            val exactWidth = MeasureSpec.getMode(widthSpec) == MeasureSpec.EXACTLY
+            val bodyViewport = body.parent as View
+            val footerViewport = actions.parent as View
+            var outset = if (exactWidth && width > 0) inset else 0
             while (true) {
                 params.leftMargin = -outset
                 params.rightMargin = -outset
-                // A cached size for an earlier width need not remeasure its nested scrollports.
-                if (outset > 0 && bounded.measuredWidth != width + 2 * outset) bounded.forceLayout()
+                if (exactWidth && bounded.measuredWidth != width + 2 * outset) {
+                    // View.measure can restore a container's size without measuring its children
+                    // until layout. Both height reservations below need the *current* width now:
+                    // measure the footer content and visit the body's heading rows in this pass.
+                    footerViewport.forceLayout()
+                    body.forceLayout()
+                    bodyViewport.forceLayout()
+                    bounded.forceLayout()
+                }
                 super.onMeasure(widthSpec, heightSpec)
                 if (outset == 0) break
                 // The shared layout can shrink its gutters on a narrow window. Use the actual
                 // scrollport widths rather than copying its breakpoint or allowing clipped input.
-                val overflow = maxOf(
-                    (body.parent as View).measuredWidth, (actions.parent as View).measuredWidth,
-                ) - width
+                val overflow = maxOf(bodyViewport.measuredWidth, footerViewport.measuredWidth) - width
                 if (overflow <= 0) break
                 outset = (outset - (overflow + 1) / 2).coerceAtLeast(0)
             }

@@ -84,6 +84,9 @@ class LocalSharingDialogLayoutTest {
     @Test fun acceptedCancelStillDiscardsDetailsReturnedAfterSheetReopens() =
         checkReview(2f, Finish.ReadAfterReopen)
 
+    @Test fun interruptedBackDiscardsDetailsReturnedAfterSheetReopens() =
+        checkReview(2f, Finish.BackBeforeReadReturns)
+
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
     private fun assertFailureNode(view: ParagraphView, message: String) {
@@ -110,10 +113,11 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, ReadAfterReopen, Save, TightViewport, Wide, ReadFailure }
+    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
-        val readAfterReopen = finish == Finish.ReadAfterReopen
+        val backDuringRead = finish == Finish.BackBeforeReadReturns
+        val readAfterReopen = finish == Finish.ReadAfterReopen || backDuringRead
         val interruptedCancel = finish == Finish.InterruptedCancel || readAfterReopen
         val cancelWhileReading = finish == Finish.CancelDuringRead || interruptedCancel
         val packageName = if (finish == Finish.TightViewport) "org.app" else "org.example.collaboration.documents.integration"
@@ -961,7 +965,9 @@ class LocalSharingDialogLayoutTest {
                         val waiting = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
                         val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
                         val review = footerButton("Review sharing")
-                        if (readAfterReopen) {
+                        if (backDuringRead) {
+                            sheet.onBackPressedDispatcher.onBackPressed()
+                        } else if (readAfterReopen) {
                             assertTrue(cancel.performClick())
                         } else {
                             // An aborted press at the lower edge of Cancel must leave the read

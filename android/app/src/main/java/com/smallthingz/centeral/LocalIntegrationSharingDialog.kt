@@ -80,6 +80,9 @@ internal class NativeLocalSharingDialog(
 
     fun bind(enabled: Boolean, busy: Boolean, error: String?) {
         val newRefusal = consumed && !busy && error != null && (this.busy || this.error != error)
+        // Back starts the sheet exit without going through the footer's Cancel callback.
+        // Remember an accepted exit before the busy bind can interrupt it and reopen this sheet.
+        if (busy && loading && modal.isDismissalPending) readDismissed = true
         this.enabled = enabled
         this.busy = busy
         this.error = error

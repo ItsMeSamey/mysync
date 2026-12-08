@@ -1,5 +1,9 @@
 package com.smallthingz.centeral
 
+import android.graphics.Rect
+import android.view.View
+import android.widget.ScrollView
+import androidx.core.view.doOnPreDraw
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
@@ -95,11 +99,13 @@ internal class NativeLocalSharingDialog(
             reviewed = result?.getOrNull()
             readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
             loading = false
-            render()
+            render(revealFailure = readError != null)
         }
     }
 
-    private fun render() {
+    private fun render() = render(revealFailure = false)
+
+    private fun render(revealFailure: Boolean) {
         if (closed) return
         val selected = choice?.takeIf { it in availableChoices }
         val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } }
@@ -124,7 +130,10 @@ internal class NativeLocalSharingDialog(
                 bodyText(it, error = true)
                 if (consumed && !busy) detail("To review again, choose Change selection.")
             }
-            readError?.let { bodyText(it, error = true) }
+            readError?.let { message ->
+                val status = bodyText(message, error = true)
+                if (revealFailure) revealReadFailure(status, message)
+            }
             if (choices.isFailure || groups.isFailure) bodyText("Current folders, resources or groups could not be read. Close this dialog and refresh App access.", error = true)
             if (busy || loading) {
                 sharingProgress()
@@ -228,6 +237,23 @@ internal class NativeLocalSharingDialog(
                 }
             }
             sharingAction("Cancel", !busy, onClick = modal::requestDismiss)
+        }
+    }
+
+    // A review can finish while the last choice is on screen and this status is above it.
+    // Reveal it once in the scrolling body, without moving focus or the separate action footer.
+    private fun revealReadFailure(status: View, message: String) {
+        val body = modal.body.view
+        body.doOnPreDraw {
+            if (!reviewIsOpen() || busy || readError != message || status.parent !== body) return@doOnPreDraw
+            val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
+            val height = minOf(status.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
+            if (!status.isShown || status.width <= 0 || height <= 0) return@doOnPreDraw
+            val bounds = Rect()
+            if (status.getLocalVisibleRect(bounds) && bounds.contains(0, 0, status.width, height)) return@doOnPreDraw
+            // For a message taller than the viewport, start at its first line rather than its end.
+            bounds.set(status.left, status.top, status.right, status.top + height)
+            viewport.requestChildRectangleOnScreen(body, bounds, true)
         }
     }
 

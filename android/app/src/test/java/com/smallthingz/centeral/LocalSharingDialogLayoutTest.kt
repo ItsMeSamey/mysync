@@ -900,15 +900,39 @@ class LocalSharingDialogLayoutTest {
                         assertEquals(0, saves)
                         return@review
                     }
-                    assertTrue(releaseRead.complete(Unit))
+                    if (finish != Finish.ReadFailure) assertTrue(releaseRead.complete(Unit))
                 }
                 if (finish == Finish.ReadFailure) {
                     val diagnostic = "The group review failed."
-                    settle("Visible read failure and retry") {
-                        decor.nativeLocalParagraphs().any { it.getText() == diagnostic } && actionView("Review sharing").isEnabled
+                    val lastChoice = actionView("Selected: ${action.title}")
+                    val viewport = bodyViewport(lastChoice)
+                    fun footerTargets() = listOf("Review sharing", "Cancel").map { touchTarget(footerButton(it)).nativeLocalBounds() }
+                    val pendingFooter = footerTargets()
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                    try {
+                        instrumentation.setInTouchMode(false)
+                        val cancel = footerButton("Cancel")
+                        assertTrue(cancel.requestFocus())
+                        settle("Pinned Cancel focused") { decor.findFocus() === cancel }
+                        reveal(lastChoice)
+                        val loading = decor.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
+                        assertTrue("Failure must start outside the current reading position",
+                            loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                        assertSame(cancel, decor.findFocus())
+                        assertTrue(releaseRead.complete(Unit))
+                        settle("Failure revealed without a fixture scroll") {
+                            decor.nativeLocalParagraphs().any {
+                                it.getText() == diagnostic && it.nativeLocalFullyVisibleIn(viewport) && it.nativeLocalFullyVisibleIn(decor)
+                            } && actionView("Review sharing").isEnabled
+                        }
+                        assertSame(cancel, decor.findFocus())
+                    } finally {
+                        instrumentation.setInTouchMode(previousMode)
                     }
                     val status = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
-                    reveal(status)
+                    assertFalse(status.hasFocus())
+                    assertEquals(pendingFooter, footerTargets())
                     assertNativeLocalCompleteText(status, diagnostic)
                     assertFalse(ViewCompat.isAccessibilityHeading(status))
                     assertSame(packageHeading, headings(packageName).single())
@@ -920,6 +944,14 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(1, reads)
                     assertEquals(0, saves)
                     assertEquals(0, dismissals)
+                    // Returning to the choices is the user's scroll. An ordinary bind must not undo it.
+                    reveal(lastChoice)
+                    assertTrue(status.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+                    val readingPosition = viewport.scrollY
+                    dialog.bind(enabled = true, busy = false, error = null)
+                    settle("Selection retained on rebind") { lastChoice.isLaidOut && !viewport.isLayoutRequested }
+                    assertEquals(readingPosition, viewport.scrollY)
+                    assertEquals(pendingFooter, footerTargets())
                     releaseRead = CompletableDeferred()
                     pressFooter("Review sharing", MotionEvent.ACTION_UP)
                     settle("Pending explicit retry") { reads == 2 && !actionView("Review sharing").isEnabled }

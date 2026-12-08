@@ -273,13 +273,14 @@ internal class NativeLocalModal(
     anchor: View? = null,
     wrapContentWidth: Boolean = false,
     pinHeader: Boolean = false,
-    createFooterTarget: LocalButtonTargetFactory? = null,
+    createActionTarget: LocalButtonTargetFactory? = null,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader = pinHeader) {}
-    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentGravity = if (wrapContentWidth) Gravity.START else null)
+    val body = NativeLocalContent(ui, handle.body, gapDp = 10,
+        wrapContentGravity = if (wrapContentWidth) Gravity.START else null, createTarget = createActionTarget)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6,
-        wrapContentGravity = if (wrapContentWidth) Gravity.END else null, createTarget = createFooterTarget)
+        wrapContentGravity = if (wrapContentWidth) Gravity.END else null, createTarget = createActionTarget)
 
     fun setMinimumMeasuredBodyHeight(measure: () -> Int) {
         handle.minimumMeasuredBodyHeight = measure

@@ -291,8 +291,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
                     return view
                 }
-                fun checkFooterPaint(text: String, ink: Int, fill: Int? = null) {
-                    val button = footerButton(text)
+                fun checkActionPaint(text: String, ink: Int, fill: Int? = null, button: View = footerButton(text)) {
                     val label = button.nativeLocalParagraphs().single { it.getText() == text }
                     val bitmap = Bitmap.createBitmap(button.width, button.height, Bitmap.Config.ARGB_8888)
                     try {
@@ -367,6 +366,7 @@ class LocalSharingDialogLayoutTest {
                     reveal(view)
                     checkChoiceOutline(view, hasId = false)
                     checkButtonLabel(view, text)
+                    checkActionPaint(text, ink = 0xff087e82.toInt(), button = view)
                     click(view)
                 }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
@@ -549,8 +549,8 @@ class LocalSharingDialogLayoutTest {
                 if (finish == Finish.TightViewport) checkTightViewport(packageHeading, "Review sharing")
                 if (finish == Finish.KeyboardCancel) {
                     captureHeading(packageHeading, "package", "Review sharing")
-                    checkFooterPaint("Review sharing", ink = 0x61526567, fill = 0x1a172d30)
-                    checkFooterPaint("Cancel", ink = 0xff087e82.toInt())
+                    checkActionPaint("Review sharing", ink = 0x61526567, fill = 0x1a172d30)
+                    checkActionPaint("Cancel", ink = 0xff087e82.toInt())
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
                     checkBodyText("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.",
                         14.sp, 20.sp, 0.2.sp)
@@ -608,6 +608,10 @@ class LocalSharingDialogLayoutTest {
                         assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
                         assertTrue(footerButton("Cancel").isEnabled)
                         val pendingFocus = focusState()
+                        val verification = "Show verification details"
+                        val blockedVerification = actionView(verification)
+                        assertFalse(blockedVerification.isEnabled)
+                        checkActionPaint(verification, ink = 0x61526567, button = blockedVerification)
                         assertEquals(0, saves)
                         assertEquals(0, dismissals)
                         assertTrue(releaseRead.complete(Unit))
@@ -695,6 +699,8 @@ class LocalSharingDialogLayoutTest {
                     reveal(packageHeading)
                     val originalReview = footerButton("Review sharing")
                     val originalCancel = footerButton("Cancel")
+                    val verification = "Show verification details"
+                    val originalVerification = actionView(verification)
                     val size = packageHeading.width to packageHeading.height
                     val probe = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
                     val pixels = IntArray(size.first * size.second)
@@ -712,8 +718,11 @@ class LocalSharingDialogLayoutTest {
                             assertParagraphPainted(packageHeading, sheet.contentView, ink)
                             assertSame(originalReview, footerButton("Review sharing"))
                             assertSame(originalCancel, footerButton("Cancel"))
-                            checkFooterPaint("Cancel", ink = if (dark) 0xff76d3cc.toInt() else 0xff087e82.toInt())
-                            checkFooterPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
+                            assertSame(originalVerification, actionView(verification))
+                            val primaryInk = if (dark) 0xff76d3cc.toInt() else 0xff087e82.toInt()
+                            checkActionPaint(verification, ink = primaryInk, button = originalVerification)
+                            checkActionPaint("Cancel", ink = primaryInk)
+                            checkActionPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
                         }
                     } finally {
                         probe.recycle()
@@ -768,7 +777,7 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 captureHeading(actionHeading, "action", "Save approval")
-                checkFooterPaint("Save approval", ink = Color.WHITE)
+                checkActionPaint("Save approval", ink = Color.WHITE)
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
                 assertTrue(footerButton("Save approval").isEnabled)

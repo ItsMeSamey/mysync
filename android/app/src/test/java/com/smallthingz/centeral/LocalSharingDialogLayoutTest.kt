@@ -460,6 +460,13 @@ class LocalSharingDialogLayoutTest {
                         bitmap.recycle()
                     }
                 }
+                fun checkEnabledFooterPaint(text: String, ink: Int) {
+                    val button = footerButton(text)
+                    assertTrue(text, button.isEnabled)
+                    checkActionPaint(text, ink, button = button)
+                    val label = button.nativeLocalParagraphs().single { it.getText() == text }
+                    assertParagraphPainted(label, decor, ink, checkFooterBackdrop = true)
+                }
                 fun pressFooter(label: String, terminalAction: Int, insideTarget: Boolean = true,
                     screenY: (Rect) -> Float = { it.exactCenterY() },
                 ) {
@@ -819,7 +826,7 @@ class LocalSharingDialogLayoutTest {
                     checkDialogTitle(dark = false)
                     captureHeading(packageHeading, "package", "Review sharing")
                     checkActionPaint("Review sharing", ink = 0x61526567, fill = 0x1a172d30)
-                    checkActionPaint("Cancel", ink = 0xff087e82.toInt())
+                    checkEnabledFooterPaint("Cancel", ink = 0xff087e82.toInt())
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
                     checkBodyText("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.",
                         14.sp, 20.sp, 0.2.sp)
@@ -1106,8 +1113,8 @@ class LocalSharingDialogLayoutTest {
                             assertSame(originalVerification, actionView(verification))
                             val primaryInk = if (dark) 0xff76d3cc.toInt() else 0xff087e82.toInt()
                             checkActionPaint(verification, ink = primaryInk, button = originalVerification)
-                            checkActionPaint("Cancel", ink = primaryInk)
-                            checkActionPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
+                            checkEnabledFooterPaint("Cancel", ink = primaryInk)
+                            checkEnabledFooterPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
                             assertSame(originalDivider, checkSectionDivider("Group", dark))
                             reveal(packageHeading)
                         }
@@ -1230,7 +1237,7 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 captureHeading(actionHeading, "action", "Save approval")
-                checkActionPaint("Save approval", ink = Color.WHITE)
+                checkEnabledFooterPaint("Save approval", ink = Color.WHITE)
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 if (rtl) {
                     assertTrue(footerButton("Save approval").isEnabled)
@@ -1336,7 +1343,30 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
-    private fun assertParagraphPainted(label: ParagraphView, surface: View, ink: Int) {
+    // A white Save caption over a white panel can pass an ink-only comparison with no text drawn.
+    // Check the gaps between solid strokes on the same scanline, not unrelated padding or pill corners.
+    private fun assertFooterLineBackdrop(
+        description: String, glyphs: IntArray, visible: IntArray, ink: Int, width: Int, top: Int, bottom: Int,
+    ) {
+        var samples = 0
+        for (y in top until bottom) {
+            var first = y * width
+            var end = first + width
+            while (first < end && glyphs[first] != ink) first++
+            while (end > first && glyphs[end - 1] != ink) end--
+            for (i in first until end) {
+                if (glyphs[i] != Color.TRANSPARENT) continue // Ignore antialiased edges.
+                val backdrop = visible[i]
+                if (Color.alpha(backdrop) != 255 || backdrop == ink) fail("Missing footer contrast in $description")
+                samples++
+            }
+        }
+        assertTrue("No measurable gap between strokes in $description", samples > 0)
+    }
+
+    private fun assertParagraphPainted(
+        label: ParagraphView, surface: View, ink: Int, checkFooterBackdrop: Boolean = false,
+    ) {
         assertEquals("Expected opaque text ink in this fixture", 255, Color.alpha(ink))
         val paragraph = requireNotNull(label.currentParagraph)
         val width = label.width
@@ -1349,7 +1379,7 @@ class LocalSharingDialogLayoutTest {
             label.draw(Canvas(bitmap))
             bitmap.getPixels(glyphs, 0, width, 0, 0, width, height)
 
-            // Draw the sheet through the actual body scroll clip, cropped to the label.
+            // Crop the actual mounted surface to the label, retaining ancestor clipping and overlays.
             bitmap.eraseColor(Color.TRANSPARENT)
             val canvas = Canvas(bitmap)
             canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
@@ -1371,7 +1401,8 @@ class LocalSharingDialogLayoutTest {
                     }
                 }
                 assertTrue("No solid glyph ink in $description", solid > 0)
-                assertEquals("Viewport clipped glyph ink in $description", 0, missing)
+                assertEquals("Mounted surface lost glyph ink in $description", 0, missing)
+                if (checkFooterBackdrop) assertFooterLineBackdrop(description, glyphs, visible, ink, width, top, bottom)
             }
         } finally {
             bitmap.recycle()

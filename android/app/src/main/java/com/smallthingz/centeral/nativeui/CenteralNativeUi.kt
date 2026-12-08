@@ -28,10 +28,12 @@ import androidx.lifecycle.LifecycleOwner
 import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
+import smallthingz.ui.MotionDurationScale
 import smallthingz.ui.components.NativeActionSheetStyle
 import smallthingz.ui.components.NativeButtonColorRole
 import smallthingz.ui.components.NativeButtonPalette
 import smallthingz.ui.components.NativeButtonTouchTarget
+import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.components.NativeColorScheme
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeHorizontalSeparator
@@ -266,6 +268,11 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         )
         return SharingReviewSheet.appearance.actionSheetStyle(environment.textDensity, environment.sharedFontResolver, colors)
     }
+
+    fun sharingProgress(): NativeCircularProgress = track(
+        NativeCircularProgress(context, sharingActionPalette.accent, runtime.frames, scope,
+            { scope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f }, strokeWidthDp = 4f),
+    ) { indicator, _ -> indicator.setColor(sharingActionPalette.accent) }
 
     fun sharingActionTarget(
         label: String, enabled: Boolean, tier: CenteralButtonTier, onClick: () -> Unit,

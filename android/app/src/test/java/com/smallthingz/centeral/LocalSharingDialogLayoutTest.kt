@@ -875,6 +875,20 @@ class LocalSharingDialogLayoutTest {
                 val diameter = (40 * loading.resources.displayMetrics.density).roundToInt()
                 assertEquals(diameter, loading.width)
                 assertEquals(diameter, loading.height)
+                val frame = Bitmap.createBitmap(diameter, diameter, Bitmap.Config.ARGB_8888)
+                try {
+                    loading.draw(Canvas(frame))
+                    val pixels = IntArray(diameter * diameter)
+                    frame.getPixels(pixels, 0, diameter, 0, 0, diameter, diameter)
+                    // Stock indeterminate progress uses Centeral primary, not the system primary or material grain.
+                    val primaryInk = 0xff087e82.toInt()
+                    assertTrue("No solid active arc", primaryInk in pixels)
+                    assertTrue("Unexpected opaque paint on the indicator",
+                        pixels.all { Color.alpha(it) < 255 || it == primaryInk })
+                    assertEquals(Color.TRANSPARENT, frame.getPixel(diameter / 2, diameter / 2))
+                } finally {
+                    frame.recycle()
+                }
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, loading.importantForAccessibility)
                 val node = loading.createAccessibilityNodeInfo()
                 assertEquals("android.widget.ProgressBar", node.className.toString())

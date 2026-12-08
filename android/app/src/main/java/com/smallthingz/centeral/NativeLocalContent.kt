@@ -17,7 +17,6 @@ import smallthingz.ui.components.NativeActionSheetStyle
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeChoiceSemantics
 import smallthingz.ui.components.NativeChip
-import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.components.NativeLabeledTextField
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.components.NativeToggleRow
@@ -220,17 +219,25 @@ internal class NativeLocalContent(
         retain("separator", key) { Row(ui.divider()) }
     }
 
-    fun progress(diameterDp: Int = 24, decorative: Boolean = true) {
-        retain("progress", diameterDp to decorative) {
-            val spinner: NativeCircularProgress =
-                ReverbOnboardingScreenLayout.createLoading(ui.context, ui.environment, ui.scope).apply {
-                    if (decorative) importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    val diameter = dp(diameterDp)
-                    layoutParams = LinearLayout.LayoutParams(diameter, diameter)
-                }
+    fun progress(diameterDp: Int = 24, decorative: Boolean = true) =
+        progressRow("progress", diameterDp, decorative) {
+            val spinner = ReverbOnboardingScreenLayout.createLoading(ui.context, ui.environment, ui.scope)
             Row(spinner, cleanup = ui.observePalette {
                 ReverbOnboardingScreenLayout.bindLoading(spinner, ui.environment)
             })
+        }
+
+    fun sharingProgress() = progressRow("sharing progress", 40, decorative = false) {
+        Row(ui.sharingProgress())
+    }
+
+    private fun progressRow(kind: String, diameterDp: Int, decorative: Boolean, create: () -> Row) {
+        retain(kind, diameterDp to decorative) {
+            create().also { row ->
+                if (decorative) row.view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                val diameter = dp(diameterDp)
+                row.view.layoutParams = LinearLayout.LayoutParams(diameter, diameter)
+            }
         }
     }
 

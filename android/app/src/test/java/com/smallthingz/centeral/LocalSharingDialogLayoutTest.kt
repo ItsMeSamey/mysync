@@ -24,6 +24,7 @@ import org.robolectric.shadows.ShadowDialog
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.view.ParagraphView
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w320dp-h640dp-port-mdpi")
@@ -80,17 +81,19 @@ class LocalSharingDialogLayoutTest {
                 }
                 settle("Open sheet") { sheet.acceptsContentActions && sheet.contentView.nativeLocalFullyVisibleIn(decor) }
 
+                fun bodyViewport(view: View) = generateSequence(view.parent as? View) { it.parent as? View }
+                    .filterIsInstance<NativeVerticalViewport>().first()
+
                 fun reveal(view: View) {
                     settle("Layout of ${view.nativeLocalLabel()}") { view.isAttachedToWindow && view.width > 0 && view.height > 0 }
-                    val viewport = generateSequence(view.parent as? View) { it.parent as? View }
-                        .filterIsInstance<NativeVerticalViewport>().firstOrNull() ?: sheet.contentView
+                    val viewport = bodyViewport(view)
                     if (!view.nativeLocalFullyVisibleIn(viewport)) {
                         view.requestRectangleOnScreen(Rect(0, 0, view.width, view.height), true)
                         settle("Reveal ${view.nativeLocalLabel()}") { view.nativeLocalFullyVisibleIn(viewport) }
                     }
                     assertTrue(view.nativeLocalLabel(), view.nativeLocalFullyVisibleIn(decor))
                 }
-                fun heading(text: String, role: NativeTypographyRole, mustWrap: Boolean = false) {
+                fun heading(text: String, role: NativeTypographyRole, mustWrap: Boolean = false): ParagraphView {
                     val view = decor.nativeLocalParagraphs().single { it.getText() == text && ViewCompat.isAccessibilityHeading(it) }
                     reveal(view)
                     assertNativeLocalCompleteText(view, text)
@@ -109,34 +112,77 @@ class LocalSharingDialogLayoutTest {
                     }
                     assertEquals(text.length, paragraph.getLineEnd(paragraph.lineCount - 1, visibleEnd = true))
                     if (mustWrap) assertTrue(text, paragraph.lineCount > 1)
+                    return view
                 }
-                fun button(text: String): View {
-                    val view = decor.nativeLocalActions().single { it.nativeLocalLabel() == text }
-                    reveal(view)
+                fun actionView(text: String) = sheet.contentView.nativeLocalActions().single { it.nativeLocalLabel() == text }
+                fun footerButton(text: String): View {
+                    val view = actionView(text)
+                    assertTrue("$text must already be fully visible", view.nativeLocalFullyVisibleIn(sheet.contentView))
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
                     return view
                 }
-                fun click(text: String) {
-                    val view = button(text)
-                    assertTrue(text, view.isEnabled)
-                    assertTrue(text, view.performClick())
+                fun click(view: View) {
+                    assertTrue(view.nativeLocalLabel(), view.isEnabled)
+                    assertTrue(view.nativeLocalLabel(), view.performClick())
                     fixture.advanceFrame()
                     if (sheet.isShowing) fixture.layout(decor)
                 }
+                fun choose(text: String) {
+                    val view = actionView(text)
+                    reveal(view)
+                    assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
+                    click(view)
+                }
+                fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
+                    val viewport = bodyViewport(title)
+                    fun lineEnds(): List<Int> {
+                        val paragraph = requireNotNull(title.currentParagraph)
+                        return List(paragraph.lineCount) { paragraph.getLineEnd(it) }
+                    }
+                    fun footerBounds(): List<Rect> {
+                        val sheetBounds = sheet.contentView.nativeLocalBounds()
+                        val bodyBounds = viewport.nativeLocalBounds()
+                        return listOf(primary, "Cancel").map { text ->
+                            val bounds = footerButton(text).nativeLocalBounds()
+                            assertFalse("$text overlaps the scrolling body", Rect.intersects(bodyBounds, bounds))
+                            bounds.apply { offset(-sheetBounds.left, -sheetBounds.top) }
+                        }.also { (primaryBounds, cancelBounds) ->
+                            assertFalse("Footer controls overlap", Rect.intersects(primaryBounds, cancelBounds))
+                        }
+                    }
+                    val target = actionView(lastAction)
+                    assertSame(viewport, bodyViewport(target))
+                    val initialScroll = viewport.saveScrollPosition()
+                    val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
+                    val initialFooter = footerBounds()
+                    val initialWidth = title.width
+                    val initialLineEnds = lineEnds()
+                    reveal(target)
+                    assertTrue("Revealing $lastAction must scroll the body", viewport.saveScrollPosition() > initialScroll)
+                    assertTrue("Title must move with the body", title.nativeLocalBounds().top - viewport.nativeLocalBounds().top < initialTitleTop)
+                    assertEquals(initialFooter, footerBounds())
+                    reveal(title)
+                    assertEquals(initialWidth, title.width)
+                    assertEquals(initialLineEnds, lineEnds())
+                    assertEquals(initialFooter, footerBounds())
+                }
 
-                heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
-                if (!cancelWhileReading) fixture.capture(decor, "sharing-package-heading-320x640-${fontScale.toInt()}x")
+                val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                if (!cancelWhileReading) {
+                    fixture.capture(decor, "sharing-package-heading-320x640-${fontScale.toInt()}x")
+                    checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
+                }
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
-                assertFalse(button("Review sharing").isEnabled)
-                assertTrue(button("Cancel").isEnabled)
-                click("Choose: Browser settings")
-                click("Choose: Collaborators")
-                click("Choose: ${action.title}")
-                click("Review sharing")
+                assertFalse(footerButton("Review sharing").isEnabled)
+                assertTrue(footerButton("Cancel").isEnabled)
+                choose("Choose: Browser settings")
+                choose("Choose: Collaborators")
+                choose("Choose: ${action.title}")
+                click(footerButton("Review sharing"))
                 settle("Pending review") { reads == 1 }
-                assertFalse(button("Review sharing").isEnabled)
+                assertFalse(footerButton("Review sharing").isEnabled)
                 assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                val cancel = button("Cancel")
+                val cancel = footerButton("Cancel")
                 assertTrue(cancel.isEnabled)
                 if (cancelWhileReading) {
                     assertTrue(cancel.performClick())
@@ -156,11 +202,12 @@ class LocalSharingDialogLayoutTest {
                 assertTrue(releaseRead.complete(Unit))
                 settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
                 assertEquals(1, reads)
-                heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
                 fixture.capture(decor, "sharing-action-heading-320x640-${fontScale.toInt()}x")
+                checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
-                assertTrue(button("Save approval").isEnabled)
-                click("Cancel")
+                assertTrue(footerButton("Save approval").isEnabled)
+                click(footerButton("Cancel"))
                 settle("Cancel") { !sheet.isShowing && dismissals == 1 }
                 assertEquals(0, saves)
             }

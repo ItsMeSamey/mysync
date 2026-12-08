@@ -38,6 +38,7 @@ import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.Paragraph
 import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.unit.TextUnit
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption.CREATE_NEW
@@ -377,7 +378,19 @@ class LocalSharingDialogLayoutTest {
                             .put("touchTarget", bounds(touchTarget(button)))
                             .put("enabled", button.isEnabled).put("inputFocused", button.isFocused))
                     }
+                    fun unitValue(value: TextUnit): Any = when {
+                        value.isSp -> JSONObject().put("sp", value.value.toDouble())
+                        value.isEm -> JSONObject().put("em", value.value.toDouble())
+                        else -> JSONObject.NULL
+                    }
                     val paragraph = requireNotNull(title.currentParagraph)
+                    val style = paragraph.paragraphIntrinsics.style
+                    val inputStyle = JSONObject()
+                        .put("source", "nativeResolvedDrawParagraph")
+                        .put("fontSize", unitValue(style.fontSize))
+                        .put("lineHeight", unitValue(style.lineHeight))
+                        .put("letterSpacing", unitValue(style.letterSpacing))
+                        .put("fontWeight", style.fontWeight?.weight ?: JSONObject.NULL)
                     // The draw paragraph may shrink to its intrinsic width. The original layout retains the offered width.
                     val semanticsParagraph = requireNotNull(title.createOriginalSemanticsParagraph())
                     val config = fixture.activity.resources.configuration
@@ -400,6 +413,7 @@ class LocalSharingDialogLayoutTest {
                         .put("bodyScrollYPx", viewport.scrollY)
                         .put("viewport", bounds(viewport, clipped = true)).put("title", bounds(title))
                         .put("titleClip", bounds(title, clipped = true)).put("inTouchMode", decor.isInTouchMode)
+                        .put("layoutInputStyle", inputStyle)
                         .put("textWidthPx", title.width - title.paddingLeft - title.paddingRight)
                         .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", semanticsParagraph.constraints.maxWidth)
                         .put("drawOriginInTitlePx", JSONArray(listOf(title.paddingLeft, title.paddingTop)))

@@ -917,7 +917,26 @@ class LocalSharingDialogLayoutTest {
                             }
                             pageTo(cancel, forward = true)
                             checkRotaryBoundary(-1f)
-                            pageTo(first, forward = false)
+                            val instrumentation = InstrumentationRegistry.getInstrumentation()
+                            val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                            try {
+                                instrumentation.setInTouchMode(false)
+                                assertTrue(cancel.button.requestFocus())
+                                assertSame(cancel.button, decor.findFocus())
+                                val down = SystemClock.uptimeMillis()
+                                fun enter(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                                    .apply { source = InputDevice.SOURCE_KEYBOARD }
+                                assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
+                                pageTo(first, forward = false)
+                                assertTrue("Cancel must have left the footer viewport",
+                                    cancel.button.nativeLocalBounds().top >= footer.nativeLocalBounds().bottom)
+                                assertSame("Do not redirect focus to Save", footer, decor.findFocus())
+                                sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP))
+                                fixture.advanceFrame()
+                                checkReviewUnchanged()
+                            } finally {
+                                instrumentation.setInTouchMode(previousMode)
+                            }
                             checkRotaryBoundary(1f)
                             val from = footer.scrollY
                             assertTrue(rotate(-1f))

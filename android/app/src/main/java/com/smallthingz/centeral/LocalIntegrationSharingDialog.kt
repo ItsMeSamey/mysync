@@ -2,6 +2,7 @@ package com.smallthingz.centeral
 
 import android.graphics.Rect
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.ScrollView
 import androidx.core.view.doOnPreDraw
@@ -80,7 +81,10 @@ internal class NativeLocalSharingDialog(
         (body.view.parent as? ScrollView)?.isVerticalScrollBarEnabled = false
         // Keep the pinned actions scrollable when they cannot fit, but don't stretch them
         // or consume rotary ticks just for edge feedback at either end of the footer.
-        (actions.view.parent as? ScrollView)?.overScrollMode = View.OVER_SCROLL_NEVER
+        (actions.view.parent as? ScrollView)?.apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            keepFooterFocusVisible()
+        }
         setMinimumMeasuredBodyHeight {
             maxOf(packageHeading?.measuredHeight ?: 0, actionHeading?.measuredHeight ?: 0)
         }
@@ -355,6 +359,31 @@ internal class NativeLocalSharingDialog(
         packageHeading = null
         actionHeading = null
         modal.close()
+    }
+}
+
+// ScrollView handles off-screen focus during arrow navigation, but scrolling its
+// contents by other means need not transfer keyboard focus. Don't leave Enter
+// bound to an invisible action or silently redirect it to the opposite button.
+private fun ScrollView.keepFooterFocusVisible() {
+    val bounds = Rect()
+    setOnScrollChangeListener { _, _, y, _, oldY ->
+        if (y == oldY || isInTouchMode || height <= paddingTop + paddingBottom) return@setOnScrollChangeListener
+        val target = findFocus() ?: return@setOnScrollChangeListener
+        if (target === this) return@setOnScrollChangeListener
+        target.getDrawingRect(bounds)
+        if (bounds.isEmpty) return@setOnScrollChangeListener
+        offsetDescendantRectToMyCoords(target, bounds)
+        fun visibleAt(offset: Int) = bounds.bottom > offset + paddingTop && bounds.top < offset + height - paddingBottom
+        if (!visibleAt(oldY) || visibleAt(y)) return@setOnScrollChangeListener
+
+        val policy = descendantFocusability
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        try {
+            requestFocus()
+        } finally {
+            descendantFocusability = policy
+        }
     }
 }
 

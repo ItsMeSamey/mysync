@@ -46,6 +46,7 @@ internal class NativeLocalSharingDialog(
     private var error: String? = null
     private var closed = false
     private var reader: Job? = null
+    private var readDismissed = false
     private var discardedReadObserver: ViewTreeObserver? = null
 
     private val choices = runCatching { localSharingChoices(snapshot, permission.principal.packageName) }
@@ -105,6 +106,12 @@ internal class NativeLocalSharingDialog(
         observer.removeOnPreDrawListener(finishDiscardedRead)
     }
 
+    private fun cancelReview() {
+        modal.requestDismiss()
+        // An accepted Cancel abandons this read even if the sheet reopens before it returns.
+        if (loading && modal.isDismissalPending) readDismissed = true
+    }
+
     private fun read() {
         val selected = choice?.takeIf { it in availableChoices } ?: return
         val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } } ?: return
@@ -114,19 +121,20 @@ internal class NativeLocalSharingDialog(
         consumed = false
         readError = null
         loading = true
+        readDismissed = false
         reader = ui.scope.launch {
-            val result = readSharingDetailsIfOpen(::reviewIsOpen) {
+            val result = readSharingDetailsIfOpen({ !readDismissed && reviewIsOpen() }) {
                 loadReview(selected, selectedGroup, selectedAction)
             }
             if (closed) return@launch
-            if (result == null) {
+            if (result == null && (!reviewIsOpen() || !modal.body.view.isAttachedToWindow)) {
                 discardedReadObserver = modal.body.view.viewTreeObserver.also {
                     it.addOnPreDrawListener(finishDiscardedRead)
                 }
                 return@launch
             }
-            reviewed = result.getOrNull()
-            readError = result.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
+            reviewed = result?.getOrNull()
+            readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
             loading = false
             render(if (readError != null) Failure.Read else null)
         }
@@ -268,7 +276,7 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             }
-            sharingAction("Cancel", !busy, onClick = modal::requestDismiss)
+            sharingAction("Cancel", !busy, onClick = ::cancelReview)
         }
     }
 

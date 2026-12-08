@@ -81,6 +81,9 @@ class LocalSharingDialogLayoutTest {
     @Test fun interruptedCancelRestoresChoicesWithoutReusingDiscardedDetails() =
         checkReview(2f, Finish.InterruptedCancel)
 
+    @Test fun acceptedCancelStillDiscardsDetailsReturnedAfterSheetReopens() =
+        checkReview(2f, Finish.ReadAfterReopen)
+
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
     private fun assertFailureNode(view: ParagraphView, message: String) {
@@ -107,10 +110,12 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, Save, TightViewport, Wide, ReadFailure }
+    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, ReadAfterReopen, Save, TightViewport, Wide, ReadFailure }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
-        val cancelWhileReading = finish == Finish.CancelDuringRead || finish == Finish.InterruptedCancel
+        val readAfterReopen = finish == Finish.ReadAfterReopen
+        val interruptedCancel = finish == Finish.InterruptedCancel || readAfterReopen
+        val cancelWhileReading = finish == Finish.CancelDuringRead || interruptedCancel
         val packageName = if (finish == Finish.TightViewport) "org.app" else "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
@@ -925,23 +930,33 @@ class LocalSharingDialogLayoutTest {
                         val review = footerButton("Review sharing")
                         assertTrue(cancel.performClick())
                         assertFalse(sheet.acceptsContentActions)
+                        fun interruptExit() {
+                            dialog.bind(enabled = true, busy = true, error = null)
+                            settle("Busy owner interrupts dismissal") { sheet.isShowing && sheet.acceptsContentActions }
+                            dialog.bind(enabled = true, busy = false, error = null)
+                        }
+                        if (readAfterReopen) {
+                            interruptExit()
+                            assertFalse(readJob.isCompleted)
+                            assertFalse(review.isEnabled)
+                        }
                         assertTrue(releaseRead.complete(Unit))
-                        // Drain the read continuation without advancing the exit animation.
+                        // Drain the real read without advancing any pending exit animation.
                         shadowOf(Looper.getMainLooper()).idle()
                         assertTrue(readJob.isCompleted)
                         assertFalse(readJob.isCancelled)
                         assertEquals("The dismissed read must return a valid review", action, preparedReview?.approval?.action)
                         assertTrue(sheet.isShowing)
-                        assertFalse(sheet.acceptsContentActions)
-                        assertSame(waiting, sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single())
-                        assertSame(status, sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." })
-                        assertSame(review, actionView("Review sharing"))
-                        assertFalse(review.isEnabled)
+                        if (!readAfterReopen) {
+                            assertFalse(sheet.acceptsContentActions)
+                            assertSame(waiting, sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single())
+                            assertSame(status, sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." })
+                            assertSame(review, actionView("Review sharing"))
+                            assertFalse(review.isEnabled)
+                        }
                         assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                        if (finish == Finish.InterruptedCancel) {
-                            dialog.bind(enabled = true, busy = true, error = null)
-                            settle("Busy owner interrupts dismissal") { sheet.isShowing && sheet.acceptsContentActions }
-                            dialog.bind(enabled = true, busy = false, error = null)
+                        if (interruptedCancel) {
+                            if (!readAfterReopen) interruptExit()
                             settle("Original choices restored after interrupted exit") {
                                 review.isEnabled && !waiting.isAttachedToWindow && !status.isAttachedToWindow
                             }

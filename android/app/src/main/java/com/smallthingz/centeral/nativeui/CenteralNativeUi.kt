@@ -28,6 +28,7 @@ import androidx.lifecycle.LifecycleOwner
 import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
+import smallthingz.ui.components.NativeActionSheetStyle
 import smallthingz.ui.components.NativeButtonColorRole
 import smallthingz.ui.components.NativeButtonPalette
 import smallthingz.ui.components.NativeButtonTouchTarget
@@ -61,6 +62,16 @@ internal enum class CenteralTextTone {
         ERROR -> palette.error
         // The original Centeral theme fixes the AlertDialog supporting ink in both modes.
         SHARING_SUPPORTING -> if (dark) 0xFFA3B9B7.toInt() else 0xFF526567.toInt()
+    }
+}
+
+// Stock Centeral uses an untextured Material AlertDialog, whose title inherits headlineSmall.
+private object SharingReviewSheet {
+    val appearance = ReverbDesign.appearance.let { base ->
+        base.copy(
+            modals = base.modals.copy(sheet = base.modals.sheet.copy(titleRole = NativeTypographyRole.HEADLINE_SMALL)),
+            backdrops = base.backdrops.copy(windowGrainSeed = null),
+        )
     }
 }
 
@@ -243,6 +254,16 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
     ): NativeButtonTouchTarget =
         NativeButtonTouchTarget(createButton(label, enabled, tier, separateTouchTarget = true, onClick = onClick))
 
+    fun sharingReviewSheetStyle(): NativeActionSheetStyle {
+        // The sheet recipe reads its fill from background; stock AlertDialog reads surfaceContainerHigh.
+        val colors = environment.palette.copy(
+            background = if (darkTheme) 0xFF1D3036.toInt() else Color.WHITE,
+            onSurface = sharingActionPalette.content,
+            onSurfaceVariant = sharingActionPalette.muted,
+        )
+        return SharingReviewSheet.appearance.actionSheetStyle(environment.textDensity, environment.sharedFontResolver, colors)
+    }
+
     fun sharingActionTarget(
         label: String, enabled: Boolean, tier: CenteralButtonTier, onClick: () -> Unit,
     ): NativeButtonTouchTarget {
@@ -350,6 +371,11 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         anchor: View? = null,
         pinHeader: Boolean = false,
         content: CenteralNativeDialog.() -> Unit,
+    ): CenteralNativeDialog = dialog(title, onDismiss, anchor, pinHeader, null, content)
+
+    fun dialog(
+        title: String, onDismiss: () -> Unit, anchor: View?, pinHeader: Boolean,
+        sheetStyle: (() -> NativeActionSheetStyle)?, content: CenteralNativeDialog.() -> Unit,
     ): CenteralNativeDialog {
         checkOpen()
         val launchAnchor = requireNotNull(anchor ?: dialogs.lastOrNull()?.body ?: windowBinding?.root) {
@@ -357,7 +383,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         }
         require(launchAnchor.isAttachedToWindow) { "Attach the activity or parent sheet before opening a dialog" }
         val parent = dialogs.lastOrNull { it.contains(launchAnchor) }
-        val handle = CenteralNativeDialog(this, launchAnchor, parent, title, onDismiss, pinHeader)
+        val handle = CenteralNativeDialog(this, launchAnchor, parent, title, onDismiss, pinHeader, sheetStyle)
         dialogs.add(handle)
         try {
             handle.content()

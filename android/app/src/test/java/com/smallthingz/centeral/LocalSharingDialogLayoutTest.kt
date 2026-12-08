@@ -160,6 +160,49 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(view.nativeLocalLabel(), view.nativeLocalFullyVisibleIn(decor))
                 }
                 fun dialogTitleView() = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Allow a sharing change" }
+                fun checkDialogTitle(dark: Boolean) {
+                    val label = dialogTitleView()
+                    val text = label.getText()
+                    assertNativeLocalCompleteText(label, text)
+                    val intrinsics = requireNotNull(label.currentParagraph).paragraphIntrinsics
+                    assertEquals(text, fontScale, intrinsics.density.fontScale, 0f)
+                    assertEquals(text, 24.sp, intrinsics.style.fontSize)
+                    assertEquals(text, 32.sp, intrinsics.style.lineHeight)
+                    assertEquals(text, 400, requireNotNull(intrinsics.style.fontWeight).weight)
+                    assertEquals(text, FontFamily.SansSerif, intrinsics.style.fontFamily)
+                    assertEquals(text, LineHeightStyle.Alignment.Center, intrinsics.style.lineHeightStyle?.alignment)
+                    assertEquals(text, LineHeightStyle.Trim.None, intrinsics.style.lineHeightStyle?.trim)
+                    val ink = if (dark) 0xffe7f0ef.toInt() else 0xff172d30.toInt()
+                    val paper = if (dark) 0xff1d3036.toInt() else Color.WHITE
+                    val w = label.width
+                    val h = label.height
+                    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val glyphs = IntArray(w * h)
+                    val pixels = IntArray(glyphs.size)
+                    try {
+                        settle("Visible headline and untextured background, dark=$dark") {
+                            bitmap.eraseColor(Color.TRANSPARENT)
+                            label.draw(Canvas(bitmap))
+                            bitmap.getPixels(glyphs, 0, w, 0, 0, w, h)
+                            bitmap.eraseColor(Color.TRANSPARENT)
+                            val bounds = label.nativeLocalBounds()
+                            val root = sheet.contentView.nativeLocalBounds()
+                            sheet.contentView.draw(Canvas(bitmap).apply {
+                                translate((root.left - bounds.left).toFloat(), (root.top - bounds.top).toFloat())
+                            })
+                            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                            ink in glyphs && Color.TRANSPARENT in glyphs && glyphs.indices.all { i ->
+                                when (glyphs[i]) {
+                                    ink -> pixels[i] == ink
+                                    Color.TRANSPARENT -> pixels[i] == paper
+                                    else -> true // Antialiased glyph edges are neither solid ink nor bare panel.
+                                }
+                            }
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
                 fun headings(text: String) = sheet.contentView.nativeLocalParagraphs().filter {
                     it.getText() == text && ViewCompat.isAccessibilityHeading(it)
                 }
@@ -548,6 +591,7 @@ class LocalSharingDialogLayoutTest {
                     mustWrap = fontScale == 2f && finish != Finish.TightViewport)
                 if (finish == Finish.TightViewport) checkTightViewport(packageHeading, "Review sharing")
                 if (finish == Finish.KeyboardCancel) {
+                    checkDialogTitle(dark = false)
                     captureHeading(packageHeading, "package", "Review sharing")
                     checkActionPaint("Review sharing", ink = 0x61526567, fill = 0x1a172d30)
                     checkActionPaint("Cancel", ink = 0xff087e82.toInt())
@@ -701,6 +745,7 @@ class LocalSharingDialogLayoutTest {
                     val originalCancel = footerButton("Cancel")
                     val verification = "Show verification details"
                     val originalVerification = actionView(verification)
+                    val originalTitle = dialogTitleView()
                     val size = packageHeading.width to packageHeading.height
                     val probe = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
                     val pixels = IntArray(size.first * size.second)
@@ -713,6 +758,8 @@ class LocalSharingDialogLayoutTest {
                                 probe.getPixels(pixels, 0, size.first, 0, 0, size.first, size.second)
                                 ink in pixels
                             }
+                            assertSame(originalTitle, dialogTitleView())
+                            checkDialogTitle(dark)
                             assertSame(packageHeading, headings(packageName).single())
                             assertEquals(size, packageHeading.width to packageHeading.height)
                             assertParagraphPainted(packageHeading, sheet.contentView, ink)

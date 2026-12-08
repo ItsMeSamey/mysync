@@ -13,6 +13,7 @@ import com.smallthingz.centeral.nativeui.CenteralTextTone
 import com.smallthingz.centeral.nativeui.CenteralNativeDialog
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import smallthingz.ui.common.NativeSurfaceInputAdmission
+import smallthingz.ui.components.NativeActionSheetStyle
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeChoiceSemantics
 import smallthingz.ui.components.NativeChip
@@ -274,9 +275,10 @@ internal class NativeLocalModal(
     wrapContentWidth: Boolean = false,
     pinHeader: Boolean = false,
     createActionTarget: LocalButtonTargetFactory? = null,
+    sheetStyle: (() -> NativeActionSheetStyle)? = null,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
-    private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader = pinHeader) {}
+    private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader, sheetStyle) {}
     val body = NativeLocalContent(ui, handle.body, gapDp = 10,
         wrapContentGravity = if (wrapContentWidth) Gravity.START else null, createTarget = createActionTarget)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6,

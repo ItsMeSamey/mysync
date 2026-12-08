@@ -10,6 +10,8 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import android.widget.Space
 import smallthingz.ui.common.NativeSurfaceInputAdmission
+import smallthingz.ui.components.NativeActionSheet
+import smallthingz.ui.components.NativeActionSheetStyle
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.geometry.Size
@@ -17,6 +19,7 @@ import smallthingz.ui.input.NativeAndroidInteropHost
 import smallthingz.ui.input.NativeAndroidInteropRequests
 import smallthingz.ui.input.phase.NativeAndroidInteropNode
 import smallthingz.ui.input.phase.NativeViewPointerHitLayout
+import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbTheme
 import smallthingz.ui.reverb.bindReverbTheme
 import smallthingz.ui.reverb.createReverbActionSheet
@@ -33,10 +36,17 @@ internal class CenteralNativeDialog(
     private var title: String,
     private var onDismiss: () -> Unit,
     private val pinHeader: Boolean,
+    private val sheetStyle: (() -> NativeActionSheetStyle)? = null,
 ) : AutoCloseable {
     private var closed = false
     private var dismissalAllowed = true
-    private val sheet = createReverbActionSheet(anchor, ui.environment.theme, title, ::completeDismissal)
+    private val anchorContext = anchor.context
+    private val sheet = if (sheetStyle == null) {
+        createReverbActionSheet(anchor, ui.environment.theme, title, ::completeDismissal)
+    } else {
+        NativeActionSheet.create(anchor, sheetStyle.invoke(), title, ::completeDismissal,
+            statusBarProtection = ReverbDesign.statusBarProtection(anchorContext, ui.environment.theme))
+    }
     private val sheetHeader = DialogLayout(sheet.context, ::acceptsInput)
     private val sheetBody = DialogLayout(sheet.context, ::acceptsInput)
     private val sheetActions = DialogLayout(sheet.context, ::acceptsInput)
@@ -113,7 +123,13 @@ internal class CenteralNativeDialog(
     }
 
     internal fun bindTheme(theme: ReverbTheme) {
-        if (!closed) sheet.bindReverbTheme(theme)
+        if (closed) return
+        if (sheetStyle == null) {
+            sheet.bindReverbTheme(theme)
+        } else {
+            sheet.updateStyle(sheetStyle.invoke())
+            sheet.updateStatusBarProtection(ReverbDesign.statusBarProtection(anchorContext, theme))
+        }
     }
 
     internal fun contains(view: View): Boolean {

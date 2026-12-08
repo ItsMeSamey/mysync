@@ -12,3 +12,7 @@ internal suspend fun <T> readSharingDetailsIfOpen(isOpen: () -> Boolean, read: s
     currentCoroutineContext().ensureActive()
     return result.takeIf { isOpen() }
 }
+
+/** Provider diagnostics are optional. A failed read must never leave an empty status row. */
+internal fun sharingReadFailureMessage(detail: Any?): String =
+    (detail as? String)?.takeIf { it.isNotBlank() } ?: "The group review failed."

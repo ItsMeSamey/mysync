@@ -87,7 +87,9 @@ internal class LocalSharingReader(
         }
         checkOwner()
         val response = requestGroup(permission, groupId)
-        if (response.optString("result") == "error") throw IllegalStateException(response.optJSONObject("data")?.optString("message") ?: "The group review failed.")
+        if (response.optString("result") == "error") {
+            throw IllegalStateException(sharingReadFailureMessage(response.optJSONObject("data")?.opt("message")))
+        }
         val fresh = snapshot()
         checkOwner()
         return localPrepareSharingReview(permission, fresh, choice, groupId, response, action)

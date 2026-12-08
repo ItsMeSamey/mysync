@@ -11,6 +11,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalSharingReviewReadTest {
+    @Test fun failedReadAlwaysHasVisibleTextWithoutChangingProviderDetail() = runBlocking {
+        val failure = IllegalStateException()
+        val result = readSharingDetailsIfOpen({ true }) { throw failure }
+        assertSame(failure, result?.exceptionOrNull())
+        for (detail in listOf(result?.exceptionOrNull()?.message, "", " \n\t", 0, Any())) {
+            assertEquals("The group review failed.", sharingReadFailureMessage(detail))
+        }
+        val detail = " Revision changed. Open the review again. "
+        assertEquals(detail, sharingReadFailureMessage(detail))
+    }
+
     @Test fun acceptedExitBeforeDispatchSkipsRead() = runBlocking {
         var reads = 0
         assertNull(readSharingDetailsIfOpen({ false }) { ++reads })

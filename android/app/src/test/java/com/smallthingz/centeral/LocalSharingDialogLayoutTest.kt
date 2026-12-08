@@ -69,6 +69,8 @@ class LocalSharingDialogLayoutTest {
     @Config(qualifiers = "w720dp-h640dp-land-mdpi")
     fun wideSharingReviewCapsThePanelWithoutLosingItsFooter() = checkReview(2f, Finish.Wide)
 
+    @Test fun failedReadAtDoubleScaleKeepsSelectionAndAllowsExplicitReview() = checkReview(2f, Finish.ReadFailure)
+
     @Test fun declinedSaveKeepsReviewRecoverableAtDefaultScale() = checkReview(1f, Finish.Save)
 
     @Test fun declinedSaveKeepsReviewRecoverableAtDoubleScale() = checkReview(2f, Finish.Save)
@@ -95,7 +97,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport, Wide }
+    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport, Wide, ReadFailure }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
         val cancelWhileReading = finish == Finish.CancelDuringRead
@@ -137,7 +139,13 @@ class LocalSharingDialogLayoutTest {
                     readJob = currentCoroutineContext().job
                     reads++
                     releaseRead.await()
-                    localPrepareSharingReview(permission, snapshot, choice, id, response, selected).also {
+                    val result = if (finish == Finish.ReadFailure) {
+                        val reader = LocalSharingReader({ owner }, { permission.principal }, { snapshot }, { _, _ ->
+                            if (reads == 1) JSONObject().put("result", "error").put("data", JSONObject()) else response
+                        })
+                        reader.readOwned(permission, choice, id, selected)
+                    } else localPrepareSharingReview(permission, snapshot, choice, id, response, selected)
+                    result.also {
                         preparedReview = it
                         preparedChoice = choice
                     }
@@ -893,6 +901,40 @@ class LocalSharingDialogLayoutTest {
                         return@review
                     }
                     assertTrue(releaseRead.complete(Unit))
+                }
+                if (finish == Finish.ReadFailure) {
+                    val diagnostic = "The group review failed."
+                    settle("Visible read failure and retry") {
+                        decor.nativeLocalParagraphs().any { it.getText() == diagnostic } && actionView("Review sharing").isEnabled
+                    }
+                    val status = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                    reveal(status)
+                    assertNativeLocalCompleteText(status, diagnostic)
+                    assertFalse(ViewCompat.isAccessibilityHeading(status))
+                    assertSame(packageHeading, headings(packageName).single())
+                    for (selected in listOf("Browser settings", "Collaborators", action.title)) {
+                        assertTrue(actionView("Selected: $selected").isEnabled)
+                    }
+                    assertTrue(footerButton("Cancel").isEnabled)
+                    assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                    assertEquals(1, reads)
+                    assertEquals(0, saves)
+                    assertEquals(0, dismissals)
+                    releaseRead = CompletableDeferred()
+                    pressFooter("Review sharing", MotionEvent.ACTION_UP)
+                    settle("Pending explicit retry") { reads == 2 && !actionView("Review sharing").isEnabled }
+                    assertFalse(status.isAttachedToWindow)
+                    assertTrue(releaseRead.complete(Unit))
+                    settle("Confirmed retry") {
+                        decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled && it.width > 0 }
+                    }
+                    heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = true)
+                    assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
+                    pressFooter("Cancel", MotionEvent.ACTION_UP)
+                    settle("Retried review dismissed") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(2, reads)
+                    assertEquals(0, saves)
+                    return@review
                 }
                 val captureInitialConfirmation =
                     !rtl && finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&

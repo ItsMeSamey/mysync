@@ -93,7 +93,7 @@ internal class NativeLocalSharingDialog(
             }
             if (closed) return@launch
             reviewed = result?.getOrNull()
-            readError = result?.exceptionOrNull()?.message
+            readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
             loading = false
             render()
         }

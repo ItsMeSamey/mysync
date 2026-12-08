@@ -10,11 +10,13 @@ import androidx.core.view.doOnPreDraw
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
+import java.util.function.LongSupplier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import smallthingz.ui.components.NativeModalPaintedSurface
 import smallthingz.ui.interaction.view.isNativeClickActivationKey
 import smallthingz.ui.text.NativeTypography
 import smallthingz.ui.text.NativeTypographyRole
@@ -129,6 +131,19 @@ internal class NativeLocalSharingDialog(
         body.onInteraction = ::render
         actions.onInteraction = ::render
     }
+
+    // Main adds these labels after the sheet binds its initial content. Both sit on the
+    // same flat, retained panel; read its current fill rather than the destination theme.
+    private val headingSurface = generateSequence<View>(modal.body.view) { it.parent as? View }
+        .takeWhile { it.background == null }
+        .filterIsInstance<NativeModalPaintedSurface>()
+        .firstOrNull()?.let { panel -> LongSupplier { panel.paintedTextSurface } }
+
+    private fun NativeLocalContent.sharingHeading(value: String): ParagraphView =
+        tonedText(value, NativeTypographyRole.TITLE_MEDIUM, CenteralTextTone.SHARING_SUPPORTING,
+            style = sharingTitleStyle).also { label ->
+            if (label.paintedTextSurface == null) label.paintedTextSurface = headingSurface
+        }
 
     fun bind(enabled: Boolean, busy: Boolean, error: String?) {
         val newRefusal = consumed && !busy && error != null && (this.busy || this.error != error)
@@ -463,9 +478,6 @@ private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.
     fontFamily = FontFamily.SansSerif,
     fontWeight = FontWeight(500),
 )
-
-private fun NativeLocalContent.sharingHeading(value: String) =
-    tonedText(value, NativeTypographyRole.TITLE_MEDIUM, CenteralTextTone.SHARING_SUPPORTING, style = sharingTitleStyle)
 
 private fun NativeLocalContent.sectionTitle(value: String) =
     tonedText(value, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.SHARING_SUPPORTING)

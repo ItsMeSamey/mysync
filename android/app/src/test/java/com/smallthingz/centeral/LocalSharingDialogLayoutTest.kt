@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.Space
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
@@ -1687,6 +1688,14 @@ class LocalSharingDialogLayoutTest {
                     checkConfirmedWidthChange(actionHeading)
                     checkTightViewport(actionHeading, "Save approval")
                     checkOversizedFooter(actionHeading, "Save approval")
+                    fun changeHeadingTheme(label: ParagraphView, dark: Boolean, ink: Int) {
+                        reveal(label)
+                        checkHeadingTransition(label, sheet.contentView, ink,
+                            if (dark) Color.rgb(0x1d, 0x30, 0x36) else Color.WHITE,
+                            { fixture.ui.setDark(dark) }, { fixture.advanceFrame() })
+                    }
+                    changeHeadingTheme(actionHeading, true, darkSupportingInk)
+                    changeHeadingTheme(actionHeading, false, lightSupportingInk)
                     changeSelectionAfterBodyScroll()
                     settle("Return to choices") { !actionHeading.isAttachedToWindow }
                     for (selection in listOf("Browser settings", "Collaborators", action.title)) {
@@ -1701,34 +1710,22 @@ class LocalSharingDialogLayoutTest {
                     val originalTitle = dialogTitleView()
                     val originalDivider = sectionDivider("Group")
                     val size = packageHeading.width to packageHeading.height
-                    val probe = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
-                    val pixels = IntArray(size.first * size.second)
-                    try {
-                        for ((dark, ink) in listOf(true to darkSupportingInk, false to lightSupportingInk)) {
-                            fixture.ui.setDark(dark)
-                            settle("Sharing text color, dark=$dark") {
-                                probe.eraseColor(Color.TRANSPARENT)
-                                packageHeading.draw(Canvas(probe))
-                                probe.getPixels(pixels, 0, size.first, 0, 0, size.first, size.second)
-                                ink in pixels
-                            }
-                            assertSame(originalTitle, dialogTitleView())
-                            checkDialogTitle(dark)
-                            assertSame(packageHeading, headings(packageName).single())
-                            assertEquals(size, packageHeading.width to packageHeading.height)
-                            assertParagraphPainted(packageHeading, sheet.contentView, ink)
-                            assertSame(originalReview, footerButton("Review sharing"))
-                            assertSame(originalCancel, footerButton("Cancel"))
-                            assertSame(originalVerification, actionView(verification))
-                            val primaryInk = if (dark) 0xff76d3cc.toInt() else 0xff087e82.toInt()
-                            checkActionPaint(verification, ink = primaryInk, button = originalVerification)
-                            checkEnabledFooterPaint("Cancel", ink = primaryInk)
-                            checkEnabledFooterPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
-                            assertSame(originalDivider, checkSectionDivider("Group", dark))
-                            reveal(packageHeading)
-                        }
-                    } finally {
-                        probe.recycle()
+                    for ((dark, ink) in listOf(true to darkSupportingInk, false to lightSupportingInk)) {
+                        changeHeadingTheme(packageHeading, dark, ink)
+                        assertSame(originalTitle, dialogTitleView())
+                        checkDialogTitle(dark)
+                        assertSame(packageHeading, headings(packageName).single())
+                        assertEquals(size, packageHeading.width to packageHeading.height)
+                        assertParagraphPainted(packageHeading, sheet.contentView, ink)
+                        assertSame(originalReview, footerButton("Review sharing"))
+                        assertSame(originalCancel, footerButton("Cancel"))
+                        assertSame(originalVerification, actionView(verification))
+                        val primaryInk = if (dark) 0xff76d3cc.toInt() else 0xff087e82.toInt()
+                        checkActionPaint(verification, ink = primaryInk, button = originalVerification)
+                        checkEnabledFooterPaint("Cancel", ink = primaryInk)
+                        checkEnabledFooterPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
+                        assertSame(originalDivider, checkSectionDivider("Group", dark))
+                        reveal(packageHeading)
                     }
                     assertEquals(1, reads)
                     assertEquals(0, saves)
@@ -2040,6 +2037,59 @@ class LocalSharingDialogLayoutTest {
             }
         }
         assertTrue("No measurable gap between strokes in $description", samples > 0)
+    }
+
+    // Use the isolated glyph mask only to choose coordinates. Both colors under test are
+    // sampled from the same composed frame, including ancestor clipping and the moving fill.
+    private fun checkHeadingTransition(
+        label: ParagraphView, panel: View, finalInk: Int, finalPaper: Int,
+        changeTheme: () -> Unit, advance: () -> Unit,
+    ) {
+        val width = label.width
+        val height = label.height
+        val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val glyphs = IntArray(width * height)
+            val paragraph = requireNotNull(label.currentParagraph)
+            val lines = List(paragraph.lineCount) { line ->
+                val top = label.paddingTop + paragraph.getLineTop(line).roundToInt()
+                val bottom = label.paddingTop + paragraph.getLineBottom(line).roundToInt()
+                top * width until bottom * width
+            }
+            assertTrue(lines.isNotEmpty())
+            val underlay = requireNotNull(label.paintedTextSurface) { "Heading has no panel paint binding" }
+            changeTheme()
+            repeat(90) { frame ->
+                advance()
+                image.eraseColor(Color.TRANSPARENT)
+                label.draw(Canvas(image))
+                image.getPixels(glyphs, 0, width, 0, 0, width, height)
+                val root = panel.nativeLocalBounds()
+                val box = label.nativeLocalBounds()
+                image.eraseColor(Color.TRANSPARENT)
+                panel.draw(Canvas(image).apply {
+                    translate((root.left - box.left).toFloat(), (root.top - box.top).toFloat())
+                })
+                var settled = true
+                for (line in lines) {
+                    val stroke = line.first { Color.alpha(glyphs[it]) == 255 }
+                    val gap = line.first { glyphs[it] == Color.TRANSPARENT }
+                    val ink = image.getPixel(stroke % width, stroke / width)
+                    val paper = image.getPixel(gap % width, gap / width)
+                    assertEquals("Clipped heading ink", glyphs[stroke], ink)
+                    assertEquals("Clipped heading background", 255, Color.alpha(paper))
+                    assertEquals("Expected the flat panel under this heading",
+                        smallthingz.ui.controls.textSurfaceRange(paper), underlay.asLong)
+                    assertTrue("${label.getText()} lost contrast in frame $frame",
+                        ColorUtils.calculateContrast(ink, paper) >= 4.5)
+                    if (ink != finalInk || paper != finalPaper) settled = false
+                }
+                if (settled) return
+            }
+            fail("Heading did not settle to stock ink and fill: ${label.getText()}")
+        } finally {
+            image.recycle()
+        }
     }
 
     private fun assertParagraphPainted(

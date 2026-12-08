@@ -283,12 +283,15 @@ internal class NativeLocalModal(
     pinHeader: Boolean = false,
     createActionTarget: LocalButtonTargetFactory? = null,
     sheetStyle: (() -> NativeActionSheetStyle)? = null,
+    bodyToActionsGapDp: Int = 0,
+    stackedActionGapDp: Int = 6,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
-    private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader, sheetStyle) {}
+    private val handle: CenteralNativeDialog =
+        ui.dialog(title, onDismiss, anchor, pinHeader, sheetStyle, bodyToActionsGapDp) {}
     val body = NativeLocalContent(ui, handle.body, gapDp = 10,
         wrapContentGravity = if (wrapContentWidth) Gravity.START else null, createTarget = createActionTarget)
-    val actions = NativeLocalContent(ui, handle.actions, gapDp = 6,
+    val actions = NativeLocalContent(ui, handle.actions, gapDp = stackedActionGapDp,
         wrapContentGravity = if (wrapContentWidth) Gravity.END else null, createTarget = createActionTarget)
 
     fun setMinimumMeasuredBodyHeight(measure: () -> Int) {

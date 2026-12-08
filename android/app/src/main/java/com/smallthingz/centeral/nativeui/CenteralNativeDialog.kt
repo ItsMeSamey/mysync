@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
@@ -24,6 +25,7 @@ import smallthingz.ui.reverb.ReverbTheme
 import smallthingz.ui.reverb.bindReverbTheme
 import smallthingz.ui.reverb.createReverbActionSheet
 import smallthingz.ui.util.closePreservingPrimaryFailure
+import kotlin.math.roundToInt
 
 /**
  * One retained Reverb sheet. The route owns its draft and any saved state.
@@ -60,24 +62,26 @@ internal class CenteralNativeDialog(
     /** Read by the bounded layout after measuring the scrolling content at its offered width. */
     var minimumMeasuredBodyHeight: (() -> Int)? = null
 
-    internal fun show() {
+    internal fun show(bodyToActionsGapDp: Int = 0) {
+        require(bodyToActionsGapDp >= 0 && (pinHeader || bodyToActionsGapDp == 0))
         check(!closed) { "Cannot show a closed dialog" }
         sheet.setAnimateCloseButton(true)
         sheet.setDismissalAdmission(::admitsDismissal)
         if (pinHeader) {
             val windowRoot = sheet.contentContext.inputRoot
+            fun availableHeight() = Rect().also(windowRoot::getWindowVisibleDisplayFrame).height()
             val bounded = NativeBoundedDialogContentLayout(
                 sheet.context,
                 body,
                 actions,
                 contentInsetDp = NativeScreenSpacing.CONTROL_GAP_DP,
-                availableHeight = { Rect().also(windowRoot::getWindowVisibleDisplayFrame).height() },
+                availableHeight = ::availableHeight,
                 header = header,
                 minimumMeasuredBodyHeight = { minimumMeasuredBodyHeight?.invoke() ?: 0 },
             )
-            val host = DialogLayout(sheet.context, ::acceptsInput).apply {
-                addView(bounded, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            }
+            val host = if (bodyToActionsGapDp == 0) DialogLayout(sheet.context, ::acceptsInput)
+                else SpacedContentHost(sheet.context, bounded, bodyToActionsGapDp, ::availableHeight)
+            host.addView(bounded, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             // The inner layout owns both ScrollViews and the footer. Keep the outer sheet body bounded.
             sheet.setContent(host, Space(sheet.context), listOf(bindInput(host)), scrollable = false)
         } else {
@@ -171,8 +175,42 @@ internal class CenteralNativeDialog(
         failure?.let { throw it }
     }
 
+    /** Spacing for the app's review, not another scroll container or footer layout. */
+    private inner class SpacedContentHost(
+        context: Context,
+        private val bounded: NativeBoundedDialogContentLayout,
+        preferredGapDp: Int,
+        private val availableHeight: () -> Int,
+    ) : DialogLayout(context, ::acceptsInput) {
+        private val density = context.resources.displayMetrics.density
+        private val preferred = (preferredGapDp * density).roundToInt()
+        private val inset = (NativeScreenSpacing.CONTROL_GAP_DP * density).roundToInt()
+
+        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            super.onMeasure(widthSpec, heightSpec)
+            val floor = minimumMeasuredBodyHeight?.invoke() ?: 0
+            // The sole bounded child has no margins or weight. Its offered height can change even
+            // when neither control changes (window/IME or a fixed-height caller).
+            val spec = ViewGroup.getChildMeasureSpec(heightSpec, paddingTop + paddingBottom, bounded.layoutParams.height)
+            val limit = if (MeasureSpec.getMode(spec) == MeasureSpec.UNSPECIFIED) availableHeight()
+                else MeasureSpec.getSize(spec)
+            val current = actions.paddingTop
+            val controlsHeight = actions.measuredHeight - current
+            // Keep the natural footer, the original bounded-layout inset and the taller title first.
+            // A clipped/scrolling footer never acquires a leading blank scroll region.
+            val spare = limit - header.measuredHeight - controlsHeight - inset - maxOf(inset, floor)
+            val gap = if (floor > 0 && actions.childCount > 0) spare.coerceIn(0, preferred) else 0
+            if (gap != current) {
+                actions.setPadding(actions.paddingLeft, gap, actions.paddingRight, actions.paddingBottom)
+                (actions.parent as View).forceLayout()
+                bounded.forceLayout()
+                super.onMeasure(widthSpec, heightSpec)
+            }
+        }
+    }
+
     /** The sheet owns pointer phases. These retained children use Android dispatch within a phase. */
-    private class DialogLayout(context: Context, private val active: () -> Boolean) :
+    private open class DialogLayout(context: Context, private val active: () -> Boolean) :
         LinearLayout(context), NativeAndroidInteropHost, NativeSurfaceInputAdmission {
         override val nativeInteropRequests = NativeAndroidInteropRequests()
 

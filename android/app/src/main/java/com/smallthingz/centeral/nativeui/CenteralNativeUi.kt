@@ -387,11 +387,11 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         anchor: View? = null,
         pinHeader: Boolean = false,
         content: CenteralNativeDialog.() -> Unit,
-    ): CenteralNativeDialog = dialog(title, onDismiss, anchor, pinHeader, null, content)
+    ): CenteralNativeDialog = dialog(title, onDismiss, anchor, pinHeader, null, content = content)
 
     fun dialog(
         title: String, onDismiss: () -> Unit, anchor: View?, pinHeader: Boolean,
-        sheetStyle: (() -> NativeActionSheetStyle)?, content: CenteralNativeDialog.() -> Unit,
+        sheetStyle: (() -> NativeActionSheetStyle)?, bodyToActionsGapDp: Int = 0, content: CenteralNativeDialog.() -> Unit,
     ): CenteralNativeDialog {
         checkOpen()
         val launchAnchor = requireNotNull(anchor ?: dialogs.lastOrNull()?.body ?: windowBinding?.root) {
@@ -403,7 +403,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         dialogs.add(handle)
         try {
             handle.content()
-            handle.show()
+            handle.show(bodyToActionsGapDp)
         } catch (failure: Throwable) {
             throw checkNotNull(closePreservingPrimaryFailure(failure, handle::close))
         }

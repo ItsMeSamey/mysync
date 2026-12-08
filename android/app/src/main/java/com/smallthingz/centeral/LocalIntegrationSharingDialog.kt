@@ -58,6 +58,7 @@ internal class NativeLocalSharingDialog(
     private val modal = NativeLocalModal(
         ui, "Allow a sharing change", wrapContentWidth = true, pinHeader = true,
         createActionTarget = ui::sharingActionTarget, sheetStyle = ui::sharingReviewSheetStyle,
+        bodyToActionsGapDp = 24, stackedActionGapDp = 12,
     ) {
         if (!closed && !busy) onDismiss()
     }.apply {

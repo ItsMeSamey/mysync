@@ -405,7 +405,9 @@ class LocalSharingDialogLayoutTest {
                         bitmap.recycle()
                     }
                 }
-                fun pressFooter(label: String, terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
+                fun pressFooter(label: String, terminalAction: Int, insideTarget: Boolean = true,
+                    screenY: (Rect) -> Float = { it.exactCenterY() },
+                ) {
                     val button = footerButton(label)
                     assertTrue(label, button.isEnabled)
                     val bounds = touchTarget(button).nativeLocalBounds()
@@ -427,7 +429,8 @@ class LocalSharingDialogLayoutTest {
                         try {
                             // Keep the raw point on screen and deliver local coordinates to the dialog.
                             event.offsetLocation(-window.left.toFloat(), -window.top.toFloat())
-                            assertTrue("$label touch ${MotionEvent.actionToString(action)}", sheet.dispatchTouchEvent(event))
+                            val handled = sheet.dispatchTouchEvent(event)
+                            if (insideTarget) assertTrue("$label touch ${MotionEvent.actionToString(action)}", handled)
                         } finally {
                             event.recycle()
                         }
@@ -474,6 +477,12 @@ class LocalSharingDialogLayoutTest {
                             assertFalse("$text overlaps the scrolling body", Rect.intersects(bodyBounds, bounds))
                             bounds
                         }.also { (primaryBounds, cancelBounds) ->
+                            val density = viewport.resources.displayMetrics.density
+                            assertEquals("Body to first action target", (24 * density).roundToInt(),
+                                minOf(primaryBounds.top, cancelBounds.top) - bodyBounds.bottom)
+                            if (primaryBounds.bottom <= cancelBounds.top) {
+                                assertEquals("Stacked target gap", (12 * density).roundToInt(), cancelBounds.top - primaryBounds.bottom)
+                            }
                             assertFalse("Footer controls overlap", Rect.intersects(primaryBounds, cancelBounds))
                         }
                     }
@@ -520,9 +529,15 @@ class LocalSharingDialogLayoutTest {
                     val originalHeight = bounded.height
                     val originalParam = bounded.layoutParams.height
                     val originalWidth = title.width
+                    val originalFooterScroll = footer.scrollY
                     val originalGap = viewport.top // This route has no content in the optional fixed header.
                     val titleHeight = title.measuredHeight
-                    val footerHeight = footer.height
+                    val first = touchTarget(footerButton(primary))
+                    val cancel = touchTarget(footerButton("Cancel"))
+                    fun clearance() = minOf(first.nativeLocalBounds().top, cancel.nativeLocalBounds().top) - viewport.nativeLocalBounds().bottom
+                    val preferred = (24 * viewport.resources.displayMetrics.density).roundToInt()
+                    assertEquals(preferred, clearance())
+                    val footerHeight = footer.height - preferred
                     assertTrue(originalGap >= 2)
                     assertTrue(originalHeight > titleHeight + footerHeight + originalGap / 2)
                     fun setHeight(requestedHeight: Int) {
@@ -530,24 +545,46 @@ class LocalSharingDialogLayoutTest {
                     }
                     try {
                         // Constrain only the mounted content. The dialog window keeps framework sizing.
-                        for (spare in listOf(originalGap / 2, 0, -1)) {
+                        for (spare in listOf(originalGap + preferred, originalGap + preferred / 2, originalGap / 2, 0, -1)) {
                             val budget = titleHeight + footerHeight + spare
                             setHeight(budget)
                             settle("Bounded content at $budget px") { bounded.height == budget }
                             assertEquals(originalWidth, title.width)
                             assertEquals(titleHeight, title.measuredHeight)
-                            assertEquals(maxOf(0, spare), viewport.top)
+                            val expectedClearance = (spare - originalGap).coerceIn(0, preferred)
+                            assertEquals(expectedClearance, clearance())
+                            assertEquals(spare.coerceIn(0, originalGap), viewport.top)
                             assertEquals(titleHeight + minOf(0, spare), viewport.height)
                             assertEquals(viewport.bottom, footer.top)
-                            assertEquals(footerHeight, footer.height)
+                            assertEquals(footerHeight + expectedClearance, footer.height)
+                            assertSame(first, touchTarget(footerButton(primary)))
+                            assertSame(cancel, touchTarget(footerButton("Cancel")))
+                            assertTrue(first.nativeLocalFullyVisibleIn(footer))
+                            assertTrue(cancel.nativeLocalFullyVisibleIn(footer))
                             footerButton(primary)
                             footerButton("Cancel")
                         }
+                        if (first.bottom <= cancel.top) {
+                            // Less than the intrinsic stack: scroll the real footer, not the body.
+                            val budget = maxOf(first.height, cancel.height) + 2 * originalGap + 2
+                            val before = Triple(reads, saves, dismissals)
+                            setHeight(budget)
+                            settle("Oversized sharing footer") { bounded.height == budget && footer.height < footerHeight }
+                            assertEquals(0, (first.parent as View).paddingTop)
+                            assertTrue(footer.height >= maxOf(first.height, cancel.height))
+                            reveal(first)
+                            reveal(cancel)
+                            assertTrue("Cancel at the end of the stack must scroll the footer", footer.scrollY > 0)
+                            assertFalse(first.nativeLocalFullyVisibleIn(footer))
+                            assertEquals(before, Triple(reads, saves, dismissals))
+                        }
                     } finally {
+                        footer.scrollTo(0, originalFooterScroll)
                         setHeight(originalParam)
                     }
                     settle("Restore content height") { bounded.height == originalHeight }
                     assertEquals(originalGap, viewport.top)
+                    assertEquals(preferred, clearance())
                 }
 
                 fun captureHeading(title: ParagraphView, state: String, primary: String) {
@@ -641,6 +678,10 @@ class LocalSharingDialogLayoutTest {
                     assertEquals((560f * density).roundToInt(), panel.width)
                     assertTrue(panel.nativeLocalFullyVisibleIn(decor))
                     checkDialogTitle(dark = false)
+                    val firstTargetTop = listOf("Review sharing", "Cancel").minOf {
+                        touchTarget(footerButton(it)).nativeLocalBounds().top
+                    }
+                    assertEquals((24 * density).roundToInt(), firstTargetTop - bodyViewport(packageHeading).nativeLocalBounds().bottom)
                     assertFalse(footerButton("Review sharing").isEnabled)
                     assertTrue(footerButton("Cancel").isEnabled)
                     captureHeading(packageHeading, "package", "Review sharing")
@@ -846,6 +887,16 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 if (finish == Finish.Save) {
+                    val bodyBottom = bodyViewport(actionHeading).nativeLocalBounds().bottom
+                    val firstTop = listOf("Save approval", "Cancel").minOf { touchTarget(footerButton(it)).nativeLocalBounds().top }
+                    assertEquals((24 * decor.resources.displayMetrics.density).roundToInt(), firstTop - bodyBottom)
+                    // The new clearance is inside the sheet but outside both live action targets.
+                    pressFooter("Save approval", MotionEvent.ACTION_UP, insideTarget = false) { (firstTop + bodyBottom) * .5f }
+                    fixture.advanceFrame()
+                    assertEquals(1, reads)
+                    assertEquals(0, saves)
+                    assertEquals(0, dismissals)
+                    assertTrue(sheet.isShowing && sheet.acceptsContentActions && footerButton("Save approval").isEnabled)
                     pressFooter("Save approval", MotionEvent.ACTION_UP)
                     settle("Consumed Save approval") { !saveEnabled() }
                     assertEquals(1, saves)

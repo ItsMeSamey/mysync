@@ -78,6 +78,9 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, Finish.CancelDuringRead)
 
+    @Test fun interruptedCancelRestoresChoicesWithoutReusingDiscardedDetails() =
+        checkReview(2f, Finish.InterruptedCancel)
+
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
     private fun assertFailureNode(view: ParagraphView, message: String) {
@@ -104,10 +107,10 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport, Wide, ReadFailure }
+    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, Save, TightViewport, Wide, ReadFailure }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
-        val cancelWhileReading = finish == Finish.CancelDuringRead
+        val cancelWhileReading = finish == Finish.CancelDuringRead || finish == Finish.InterruptedCancel
         val packageName = if (finish == Finish.TightViewport) "org.app" else "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
@@ -917,6 +920,9 @@ class LocalSharingDialogLayoutTest {
                     val cancel = footerButton("Cancel")
                     assertTrue(cancel.isEnabled)
                     if (cancelWhileReading) {
+                        val waiting = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
+                        val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }
+                        val review = footerButton("Review sharing")
                         assertTrue(cancel.performClick())
                         assertFalse(sheet.acceptsContentActions)
                         assertTrue(releaseRead.complete(Unit))
@@ -927,7 +933,29 @@ class LocalSharingDialogLayoutTest {
                         assertEquals("The dismissed read must return a valid review", action, preparedReview?.approval?.action)
                         assertTrue(sheet.isShowing)
                         assertFalse(sheet.acceptsContentActions)
+                        assertSame(waiting, sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single())
+                        assertSame(status, sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." })
+                        assertSame(review, actionView("Review sharing"))
+                        assertFalse(review.isEnabled)
                         assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                        if (finish == Finish.InterruptedCancel) {
+                            dialog.bind(enabled = true, busy = true, error = null)
+                            settle("Busy owner interrupts dismissal") { sheet.isShowing && sheet.acceptsContentActions }
+                            dialog.bind(enabled = true, busy = false, error = null)
+                            settle("Original choices restored after interrupted exit") {
+                                review.isEnabled && !waiting.isAttachedToWindow && !status.isAttachedToWindow
+                            }
+                            assertSame(review, footerButton("Review sharing"))
+                            assertSame(cancel, footerButton("Cancel"))
+                            assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                            for (label in listOf("Browser settings", "Collaborators", action.title)) {
+                                assertTrue(actionView("Selected: $label").isEnabled)
+                            }
+                            assertEquals(1, reads)
+                            assertEquals(0, saves)
+                            assertEquals(0, dismissals)
+                            pressFooter("Cancel", MotionEvent.ACTION_UP)
+                        }
                         settle("Accepted cancel") { !sheet.isShowing && dismissals == 1 }
                         assertEquals(0, saves)
                         return@review

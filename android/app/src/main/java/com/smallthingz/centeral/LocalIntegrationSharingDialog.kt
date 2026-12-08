@@ -2,6 +2,7 @@ package com.smallthingz.centeral
 
 import android.graphics.Rect
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.ScrollView
 import androidx.core.view.doOnPreDraw
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
@@ -45,6 +46,7 @@ internal class NativeLocalSharingDialog(
     private var error: String? = null
     private var closed = false
     private var reader: Job? = null
+    private var discardedReadObserver: ViewTreeObserver? = null
 
     private val choices = runCatching { localSharingChoices(snapshot, permission.principal.packageName) }
     private val groups = runCatching { localSharingGroups(snapshot, permission.owner.accountId) }
@@ -85,6 +87,24 @@ internal class NativeLocalSharingDialog(
 
     private fun reviewIsOpen() = !closed && !modal.isDismissalPending
 
+    // A completed read discarded during an animated exit must not redraw the outgoing chooser.
+    // If that exit is interrupted, settle back to the choices on the first admitted draw.
+    private val finishDiscardedRead = ViewTreeObserver.OnPreDrawListener {
+        if (discardedReadObserver == null || !reviewIsOpen() || !modal.body.view.isAttachedToWindow) true else {
+            stopWatchingExit()
+            loading = false
+            render()
+            false // Lay out the restored chooser before displaying it.
+        }
+    }
+
+    private fun stopWatchingExit() {
+        val original = discardedReadObserver ?: return
+        discardedReadObserver = null
+        val observer = if (original.isAlive) original else modal.body.view.viewTreeObserver
+        observer.removeOnPreDrawListener(finishDiscardedRead)
+    }
+
     private fun read() {
         val selected = choice?.takeIf { it in availableChoices } ?: return
         val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } } ?: return
@@ -99,8 +119,14 @@ internal class NativeLocalSharingDialog(
                 loadReview(selected, selectedGroup, selectedAction)
             }
             if (closed) return@launch
-            reviewed = result?.getOrNull()
-            readError = result?.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
+            if (result == null) {
+                discardedReadObserver = modal.body.view.viewTreeObserver.also {
+                    it.addOnPreDrawListener(finishDiscardedRead)
+                }
+                return@launch
+            }
+            reviewed = result.getOrNull()
+            readError = result.exceptionOrNull()?.let { sharingReadFailureMessage(it.message) }
             loading = false
             render(if (readError != null) Failure.Read else null)
         }
@@ -292,6 +318,7 @@ internal class NativeLocalSharingDialog(
 
     override fun close() {
         closed = true
+        stopWatchingExit()
         reader?.cancel()
         packageHeading = null
         actionHeading = null

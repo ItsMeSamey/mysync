@@ -74,6 +74,7 @@ private object SharingReviewSheet {
             modals = base.modals.copy(sheet = base.modals.sheet.copy(
                 titleRole = NativeTypographyRole.HEADLINE_SMALL,
                 maxWidthDp = 560f, // BasicAlertDialog's upper bound, not the generic sheet's 640dp.
+                actionsGapDp = 0f, // Both review buttons are inside the bounded body, not the outer action slot.
             )),
             backdrops = base.backdrops.copy(windowGrainSeed = null),
         )

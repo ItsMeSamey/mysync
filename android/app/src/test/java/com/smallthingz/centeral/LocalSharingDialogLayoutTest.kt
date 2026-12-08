@@ -17,6 +17,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ScrollView
+import android.widget.Space
 import androidx.core.view.ViewCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
@@ -405,6 +406,23 @@ class LocalSharingDialogLayoutTest {
                     assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
                     return view
                 }
+                fun checkFooterEnd(primary: String) {
+                    val footer = bodyViewport(actionView(primary))
+                    val bounded = footer.parent as NativeBoundedDialogContentLayout
+                    val host = bounded.parent as View
+                    val content = host.parent as ViewGroup
+                    val slot = content.nativeLocalDescendants().filterIsInstance<Space>().single()
+                    val end = footer.nativeLocalBounds().bottom
+                    assertEquals("Real actions must reach the bottom of the bounded body", host.nativeLocalBounds().bottom, end)
+                    // Exclude system/window insets. Only the sheet's bottom padding belongs below
+                    // the real footer, even when both actions fit and the outer slot has spare room.
+                    assertEquals("Empty outer action has no height", 0, slot.height)
+                    if (slot.isLaidOut) assertEquals("Empty outer action adds no gap", end, slot.nativeLocalBounds().top)
+                    val trailing = content.nativeLocalBounds().bottom - end
+                    val padding = (24f * footer.resources.displayMetrics.density).roundToInt()
+                    assertTrue("$primary: found ${trailing}px below the footer, expected at most ${padding}px", trailing in 0..padding)
+                    assertEquals("Empty outer action slot", 0f, sheet.style.recipe.actionsGapDp, 0f)
+                }
                 fun checkActionPaint(text: String, ink: Int, fill: Int? = null, button: View = footerButton(text)) {
                     val label = button.nativeLocalParagraphs().single { it.getText() == text }
                     val bitmap = Bitmap.createBitmap(button.width, button.height, Bitmap.Config.ARGB_8888)
@@ -468,6 +486,7 @@ class LocalSharingDialogLayoutTest {
                     click(view)
                 }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
+                    checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
                     fun lineEnds(): List<Int> {
                         val paragraph = requireNotNull(title.currentParagraph)
@@ -761,6 +780,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(column.width - column.paddingRight, group.right)
                 }
                 if (wide) {
+                    checkFooterEnd("Review sharing")
                     val panel = sheet.contentView
                     val density = panel.resources.displayMetrics.density
                     val host = fixture.activity.windowManager.currentWindowMetrics.bounds

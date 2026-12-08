@@ -61,6 +61,7 @@ class LocalSharingDialogLayoutTest {
         var releaseRead = CompletableDeferred<Unit>()
         lateinit var readJob: Job
         var reads = 0
+        var preparedAction: LocalSharingAction? = null
         var saves = 0
         var dismissals = 0
 
@@ -71,7 +72,9 @@ class LocalSharingDialogLayoutTest {
                     readJob = currentCoroutineContext().job
                     reads++
                     releaseRead.await()
-                    localPrepareSharingReview(permission, snapshot, choice, id, response, selected)
+                    localPrepareSharingReview(permission, snapshot, choice, id, response, selected).also {
+                        preparedAction = it.approval.action
+                    }
                 }, onConfirm = { _, _ -> saves++ }, onDismiss = { dismissals++ }).use review@{ dialog ->
                 dialog.bind(enabled = true, busy = false, error = null)
                 val sheet = ShadowDialog.getShownDialogs().filterIsInstance<NativeActionSheet>().single { it.isShowing }
@@ -242,6 +245,7 @@ class LocalSharingDialogLayoutTest {
                     shadowOf(Looper.getMainLooper()).idle()
                     assertTrue(readJob.isCompleted)
                     assertFalse(readJob.isCancelled)
+                    assertEquals("The dismissed read must return a valid review", action, preparedAction)
                     assertTrue(sheet.isShowing)
                     assertFalse(sheet.acceptsContentActions)
                     assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })

@@ -63,6 +63,10 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
 
+    @Test fun tapCancelOnFirstConfirmationAtDefaultScale() = checkReview(1f, Finish.FirstConfirmedTap)
+
+    @Test fun tapCancelOnFirstConfirmationAtDoubleScale() = checkReview(2f, Finish.FirstConfirmedTap)
+
     @Test
     @Config(qualifiers = "ar-rEG-ldrtl-w320dp-h640dp-port-mdpi")
     fun sharingReviewInRtlAtDoubleScale() = checkReview(2f, rtl = true)
@@ -114,7 +118,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, ReadFailure }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
         val backDuringRead = finish == Finish.BackBeforeReadReturns
@@ -1036,7 +1040,7 @@ class LocalSharingDialogLayoutTest {
                         instrumentation.setInTouchMode(previousMode)
                     }
                 } else {
-                    if (finish != Finish.KeyboardCancel) {
+                    if (finish != Finish.KeyboardCancel && finish != Finish.FirstConfirmedTap) {
                         click(footerButton("Review sharing"))
                     } else {
                         pressFooter("Review sharing", MotionEvent.ACTION_CANCEL)
@@ -1210,6 +1214,29 @@ class LocalSharingDialogLayoutTest {
                     pressFooter("Cancel", MotionEvent.ACTION_UP)
                     settle("Retried review dismissed") { !sheet.isShowing && dismissals == 1 }
                     assertEquals(2, reads)
+                    assertEquals(0, saves)
+                    return@review
+                }
+                if (finish == Finish.FirstConfirmedTap) {
+                    // Do not reveal the heading or scroll to the footer before this tap.
+                    settle("First confirmation laid out") {
+                        val buttons = decor.nativeLocalActions()
+                        headings(action.title).singleOrNull()?.currentParagraph != null &&
+                            listOf("Save approval", "Cancel").all { label ->
+                                buttons.any { it.nativeLocalLabel() == label && it.isEnabled && it.width > 0 && it.height > 0 }
+                            }
+                    }
+                    val cancel = footerButton("Cancel")
+                    val save = footerButton("Save approval")
+                    pressButton(cancel, MotionEvent.ACTION_UP, whileDown = {
+                        assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                        assertSame(cancel, footerButton("Cancel"))
+                        assertSame(save, footerButton("Save approval"))
+                        assertTrue(cancel.isEnabled && save.isEnabled)
+                        assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                    })
+                    settle("Tap dismissed first confirmation") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(1, reads)
                     assertEquals(0, saves)
                     return@review
                 }

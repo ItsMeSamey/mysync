@@ -187,6 +187,7 @@ class LocalSharingDialogLayoutTest {
         var saves = 0
         var dismissals = 0
 
+        val stackedOffsets = mutableListOf<Triple<String, Int, Int>>()
         val wide = finish == Finish.Wide
         val viewportWidth = if (wide) 720 else 320
         NativeLocalUiFixture(viewportWidth, 640, fontScale, useWindowLayout = true).use { fixture ->
@@ -611,9 +612,6 @@ class LocalSharingDialogLayoutTest {
                             val density = viewport.resources.displayMetrics.density
                             assertEquals("Body to first action target", (24 * density).roundToInt(),
                                 minOf(primaryBounds.top, cancelBounds.top) - bodyBounds.bottom)
-                            if (primaryBounds.bottom <= cancelBounds.top) {
-                                assertEquals("Stacked target gap", (12 * density).roundToInt(), cancelBounds.top - primaryBounds.bottom)
-                            }
                             assertFalse("Footer controls overlap", Rect.intersects(primaryBounds, cancelBounds))
                         }
                     }
@@ -623,6 +621,12 @@ class LocalSharingDialogLayoutTest {
                     val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
+                    val (primaryBounds, cancelBounds) = initialFooter
+                    if (primaryBounds.bottom <= cancelBounds.top) {
+                        // The retained FlowRow reverses its lines but not their measured cross-axis offsets.
+                        val gap = (12 * viewport.resources.displayMetrics.density).roundToInt()
+                        stackedOffsets += Triple(primary, cancelBounds.height() + gap, cancelBounds.top - primaryBounds.top)
+                    }
                     val initialLayout = title.headingLayout()
                     // For these mdpi Latin titleMedium samples, 2x maps 16sp to 28px.
                     // The 24sp line height keeps the 24:16 ratio (42px), not 24sp scaled independently.
@@ -1084,12 +1088,20 @@ class LocalSharingDialogLayoutTest {
                     assertEquals((560f * density).roundToInt(), panel.width)
                     assertTrue(panel.nativeLocalFullyVisibleIn(decor))
                     checkDialogTitle(dark = false)
-                    val firstTargetTop = listOf("Review sharing", "Cancel").minOf {
-                        touchTarget(footerButton(it)).nativeLocalBounds().top
+                    val review = footerButton("Review sharing")
+                    val cancel = footerButton("Cancel")
+                    val reviewBounds = touchTarget(review).nativeLocalBounds()
+                    val cancelBounds = touchTarget(cancel).nativeLocalBounds()
+                    val footer = bodyViewport(review)
+                    val direction = footer.layoutDirection
+                    val available = footer.nativeLocalBounds().apply {
+                        left += footer.paddingLeft
+                        right -= footer.paddingRight
                     }
-                    assertEquals((24 * density).roundToInt(), firstTargetTop - bodyViewport(packageHeading).nativeLocalBounds().bottom)
-                    assertFalse(footerButton("Review sharing").isEnabled)
-                    assertTrue(footerButton("Cancel").isEnabled)
+                    assertEquals((24 * density).roundToInt(),
+                        minOf(reviewBounds.top, cancelBounds.top) - bodyViewport(packageHeading).nativeLocalBounds().bottom)
+                    assertFalse(review.isEnabled)
+                    assertTrue(cancel.isEnabled)
                     captureHeading(packageHeading, "package", "Review sharing")
                     // This API 35 window has room to sample outside the panel and its shadow.
                     // Draw to transparent, so an opaque gray substitute cannot pass for a dim.
@@ -1114,6 +1126,15 @@ class LocalSharingDialogLayoutTest {
                     settle("Wide review dismissed") { !sheet.isShowing && dismissals == 1 }
                     assertEquals(0, reads)
                     assertEquals(0, saves)
+                    // Keep capture and dismissal evidence even when the port chose the wrong layout.
+                    // Stock measures Cancel, then Review, and keeps the row at an exact fit, too.
+                    assertEquals("Wide fixture is LTR", View.LAYOUT_DIRECTION_LTR, direction)
+                    val gap = (8 * density).roundToInt()
+                    assertTrue("Wide fixture needs two targets that fit on one line: $cancelBounds, $reviewBounds in $available",
+                        cancelBounds.width() + gap + reviewBounds.width() <= available.width())
+                    assertEquals("Wide actions must share one line", reviewBounds.top, cancelBounds.top)
+                    assertEquals("Wide LTR row must end at the content edge", available.right, reviewBounds.right)
+                    assertEquals("Cancel must precede Review by 8dp", gap, reviewBounds.left - cancelBounds.right)
                     return@review
                 }
                 if (finish == Finish.TightViewport) {
@@ -1786,6 +1807,10 @@ class LocalSharingDialogLayoutTest {
                     instrumentation.setInTouchMode(previousTouchMode)
                 }
             }
+        }
+        // Report placement after the gesture/capture sequence, not in the middle of its first drag.
+        for ((action, expected, actual) in stackedOffsets) {
+            assertEquals("$action: stacked Cancel offset", expected, actual)
         }
     }
 

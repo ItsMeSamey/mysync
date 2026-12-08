@@ -235,7 +235,7 @@ class LocalSharingDialogLayoutTest {
                     assertTrue("Choice is too small to distinguish the two shapes", pill > small)
                     assertEquals(view.nativeLocalLabel(), if (hasId) small else pill, outline.radius, 0.01f)
                 }
-                fun checkButtonLabel(view: View, text: String) {
+                fun checkButtonLabel(view: View, text: String): ParagraphView {
                     val label = view.nativeLocalParagraphs().single { it.getText() == text }
                     assertNativeLocalCompleteText(label, text)
                     val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
@@ -246,6 +246,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(text, 0.1.sp, style.letterSpacing)
                     assertEquals(text, 500, requireNotNull(style.fontWeight).weight)
                     assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                    return label
                 }
                 fun footerButton(text: String): View {
                     val view = actionView(text)
@@ -280,7 +281,14 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("Short label should have finger space above and below its surface",
                             view.top > 0 && view.bottom < target.height)
                     }
-                    checkButtonLabel(view, text)
+                    val label = checkButtonLabel(view, text)
+                    // Stock uses the baseline Button (24dp per side), not the expressive small button.
+                    val density = view.resources.displayMetrics.density
+                    val inset = ((if (text == "Cancel") 12f else 24f) * density).roundToInt()
+                    val minimumWidth = (58f * density).roundToInt()
+                    assertEquals("$text natural width", maxOf(minimumWidth, label.maxIntrinsicTextWidth() + 2 * inset),
+                        target.button.preferredWidth(false))
+                    assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
                     return view
                 }
                 fun checkFooterPaint(text: String, ink: Int, fill: Int? = null) {
@@ -473,8 +481,19 @@ class LocalSharingDialogLayoutTest {
                     val footer = JSONObject()
                     for (label in listOf(primary, "Cancel")) {
                         val button = actionView(label)
+                        val caption = button.nativeLocalParagraphs().single { it.getText() == label }
+                        val drawn = caption.currentParagraph
+                        val semantics = caption.createOriginalSemanticsParagraph()
+                        // Don't advance the first confirmation frame to obtain a missing paragraph.
+                        if (state != "action-on-confirmation") {
+                            requireNotNull(drawn) { "Missing drawn footer label: $label" }
+                            requireNotNull(semantics) { "Missing semantics footer label: $label" }
+                        }
                         footer.put(label, JSONObject().put("layout", bounds(button)).put("clipped", bounds(button, clipped = true))
                             .put("touchTarget", bounds(touchTarget(button)))
+                            .put("labelLayout", bounds(caption)).put("labelClip", bounds(caption, clipped = true))
+                            .put("drawParagraph", drawn?.let(::paragraphGeometry) ?: JSONObject.NULL)
+                            .put("semanticsParagraph", semantics?.let(::paragraphGeometry) ?: JSONObject.NULL)
                             .put("enabled", button.isEnabled).put("inputFocused", button.isFocused))
                     }
                     fun unitValue(value: TextUnit): Any = when {

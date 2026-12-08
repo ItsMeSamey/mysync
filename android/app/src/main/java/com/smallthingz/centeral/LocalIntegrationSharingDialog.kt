@@ -1,6 +1,7 @@
 package com.smallthingz.centeral
 
 import android.graphics.Rect
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import smallthingz.ui.interaction.view.isNativeClickActivationKey
 import smallthingz.ui.text.NativeTypography
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.PlatformTextStyle
@@ -75,9 +77,27 @@ internal class NativeLocalSharingDialog(
 
     private var revealAfterResize: (() -> Unit)? = null
 
+    private val keyBounds = Rect()
+    private val ignoreClippedActivationKey = View.OnKeyListener { button, code, event ->
+        // Reflow can clip a still-focused action without changing scrollY. Retire a held
+        // key before it reaches the click controller; a partially visible button stays usable.
+        if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            isNativeClickActivationKey(code) &&
+            (!button.getLocalVisibleRect(keyBounds) || keyBounds.isEmpty)
+        ) {
+            button.cancelPendingInputEvents()
+            true
+        } else false
+    }
+
     private val modal = NativeLocalModal(
         ui, "Allow a sharing change", wrapContentWidth = true, pinHeader = true,
-        createActionTarget = ui::sharingActionTarget, sheetStyle = ui::sharingReviewSheetStyle,
+        createActionTarget = { label, enabled, tier, activate ->
+            ui.sharingActionTarget(label, enabled, tier, activate).also {
+                it.button.setOnKeyListener(ignoreClippedActivationKey)
+            }
+        },
+        sheetStyle = ui::sharingReviewSheetStyle,
         bodyToActionsGapDp = 24, stackedActionGapDp = 12,
     ) {
         if (!closed && !busy) onDismiss()

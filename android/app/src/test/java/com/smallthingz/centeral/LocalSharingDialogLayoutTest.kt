@@ -1740,6 +1740,37 @@ class LocalSharingDialogLayoutTest {
                         assertEquals(0, dismissals)
                     }
                     stillReviewing()
+                    // A size change, unlike a scroll, need not send the focused button a focus loss.
+                    val bounded = bodyViewport(save).parent as NativeBoundedDialogContentLayout
+                    val originalParam = bounded.layoutParams.height
+                    val originalHeight = bounded.height
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                    try {
+                        instrumentation.setInTouchMode(false)
+                        assertTrue(save.requestFocus())
+                        assertSame(save, decor.findFocus())
+                        val down = SystemClock.uptimeMillis()
+                        fun enter(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                            .apply { source = InputDevice.SOURCE_KEYBOARD }
+                        assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
+                        bounded.layoutParams = bounded.layoutParams.apply { height = 0 }
+                        val visible = Rect()
+                        settle("Collapse the footer while Enter is held on Save") {
+                            bounded.height == 0 && (!save.getLocalVisibleRect(visible) || visible.isEmpty)
+                        }
+                        assertTrue(save.isEnabled && save.isAttachedToWindow)
+                        sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP))
+                        fixture.advanceFrame()
+                        assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                    } finally {
+                        bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
+                        instrumentation.setInTouchMode(previousMode)
+                    }
+                    settle("Restore the confirmed review after the clipped key release") {
+                        bounded.height == originalHeight && save.nativeLocalFullyVisibleIn(decor)
+                    }
+                    stillReviewing()
                     // One DOWN on Cancel, then release over Save. Only a fresh Save tap may submit.
                     dragSharingWindow(sheet, from.exactCenterX(), from.exactCenterY(), to.exactCenterY(),
                         { fixture.advanceFrame() }, ::stillReviewing, endX = to.exactCenterX(), beforeCrossTargetRelease = ::stillReviewing)

@@ -475,12 +475,13 @@ class LocalSharingDialogLayoutTest {
                     assertParagraphPainted(label, decor, ink, checkFooterBackdrop = true)
                 }
                 fun pressButton(button: View, terminalAction: Int, insideTarget: Boolean = true,
-                    whileDown: () -> Unit = {}, screenY: (Rect) -> Float = { it.exactCenterY() },
+                    whileDown: () -> Unit = {}, screenX: Float? = null,
+                    screenY: (Rect) -> Float = { it.exactCenterY() },
                 ) {
                     val label = button.nativeLocalLabel()
                     assertTrue(label, button.isEnabled)
                     val bounds = touchTarget(button).nativeLocalBounds()
-                    val finger = SharingTestFinger(sheet, bounds.exactCenterX())
+                    val finger = SharingTestFinger(sheet, screenX ?: bounds.exactCenterX())
                     val y = screenY(bounds)
                     fun dispatch(action: Int) {
                         val handled = finger.send(action, y)
@@ -937,7 +938,26 @@ class LocalSharingDialogLayoutTest {
                     checkChoiceOutline(second, hasId = true)
                     checkResourceTitle(second, "Choose: Browser settings")
                     second.nativeLocalParagraphs().forEach { assertNativeLocalCompleteText(it, it.getText()) }
-                    click(second)
+                    // Both choices have the same title. Hit the differing part of the ID, not the row center.
+                    val caption = second.nativeLocalParagraphs().single { settingsId in it.getText() }
+                    val discriminator = caption.getText().indexOf("-primary-")
+                    assertTrue(discriminator >= 0)
+                    val glyph = requireNotNull(caption.currentParagraph).getBoundingBox(discriminator + 1)
+                    assertTrue(glyph.right > glyph.left && glyph.bottom > glyph.top)
+                    val localX = caption.paddingLeft + (glyph.left + glyph.right) / 2f
+                    val localY = caption.paddingTop + (glyph.top + glyph.bottom) / 2f
+                    val clip = Rect()
+                    assertTrue(caption.getLocalVisibleRect(clip))
+                    assertTrue("ID character outside the visible caption",
+                        localX >= clip.left && localX < clip.right && localY >= clip.top && localY < clip.bottom)
+                    val origin = caption.nativeLocalBounds()
+                    pressButton(second, MotionEvent.ACTION_UP, whileDown = {
+                        assertSame(second, resourceButton("Choose: Browser settings", settingsId))
+                        assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
+                    }, screenX = origin.left + localX, screenY = { origin.top + localY })
+                    settle("Resource selected by its ID caption") {
+                        second.nativeLocalParagraphs().any { it.getText().lineSequence().first() == "Selected: Browser settings" }
+                    }
                     val selected = resourceButton("Selected: Browser settings", settingsId)
                     assertSame(second, selected)
                     assertTrue(selected.isEnabled)

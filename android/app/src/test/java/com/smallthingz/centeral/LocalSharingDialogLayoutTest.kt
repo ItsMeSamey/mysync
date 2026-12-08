@@ -1,6 +1,9 @@
 package com.smallthingz.centeral
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -28,6 +31,7 @@ import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.view.ParagraphView
+import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w320dp-h640dp-port-mdpi")
@@ -123,6 +127,9 @@ class LocalSharingDialogLayoutTest {
                     }
                     assertEquals(text.length, paragraph.getLineEnd(paragraph.lineCount - 1, visibleEnd = true))
                     if (mustWrap) assertTrue(text, paragraph.lineCount > 1)
+                    if (role == NativeTypographyRole.TITLE_MEDIUM && !cancelWhileReading) {
+                        assertTitlePainted(view, bodyViewport(view), fixture.ui.environment.palette.ink)
+                    }
                     return view
                 }
                 fun actionView(text: String) = sheet.contentView.nativeLocalActions().single { it.nativeLocalLabel() == text }
@@ -293,6 +300,48 @@ class LocalSharingDialogLayoutTest {
                 assertEquals(2, reads)
                 assertEquals(0, saves)
             }
+        }
+    }
+
+    private fun assertTitlePainted(title: ParagraphView, viewport: NativeVerticalViewport, ink: Int) {
+        assertEquals("Expected opaque heading ink in this fixture", 255, Color.alpha(ink))
+        val paragraph = requireNotNull(title.currentParagraph)
+        val width = title.width
+        val height = title.height
+        val bounds = Rect(0, 0, width, height)
+        viewport.offsetDescendantRectToMyCoords(title, bounds)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val glyphs = IntArray(width * height)
+            title.draw(Canvas(bitmap))
+            bitmap.getPixels(glyphs, 0, width, 0, 0, width, height)
+
+            // Draw through the real scroll clip, cropping the viewport to the title's coordinates.
+            bitmap.eraseColor(Color.TRANSPARENT)
+            val canvas = Canvas(bitmap)
+            canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
+            viewport.draw(canvas)
+            val visible = IntArray(glyphs.size)
+            bitmap.getPixels(visible, 0, width, 0, 0, width, height)
+
+            repeat(paragraph.lineCount) { line ->
+                val top = title.paddingTop + paragraph.getLineTop(line).roundToInt()
+                val bottom = title.paddingTop + paragraph.getLineBottom(line).roundToInt()
+                val description = "${title.getText()}, line ${line + 1}"
+                assertTrue(description, top >= 0 && bottom > top && bottom <= height)
+                var solid = 0
+                var missing = 0
+                for (pixel in top * width until bottom * width) {
+                    if (glyphs[pixel] == ink) {
+                        solid++
+                        if (visible[pixel] != ink) missing++
+                    }
+                }
+                assertTrue("No solid glyph ink in $description", solid > 0)
+                assertEquals("Viewport clipped glyph ink in $description", 0, missing)
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 }

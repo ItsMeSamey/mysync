@@ -1,6 +1,7 @@
 package com.smallthingz.centeral
 
 import android.content.Context
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -27,6 +28,7 @@ internal class NativeLocalContent(
     private val ui: CenteralNativeUi,
     val view: LinearLayout = ui.column(),
     private val gapDp: Int = 8,
+    private val wrapActionWidth: Boolean = false,
 ) : AutoCloseable {
     private data class RowKey(val kind: String, val id: Any, val occurrence: Int)
     private class Row(
@@ -120,7 +122,13 @@ internal class NativeLocalContent(
             Unit
         }
         val slot = retain("action", key to tier) {
-            Row(ButtonSlot(ui.context, ui.button(label, enabled, tier, activate)))
+            val slot = ButtonSlot(ui.context, ui.button(label, enabled, tier, activate))
+            if (wrapActionWidth) {
+                slot.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { gravity = Gravity.START }
+            }
+            Row(slot)
         }.view as ButtonSlot
         val button = slot.button
         ui.bindButton(button, label, enabled, activate)
@@ -243,10 +251,11 @@ internal class NativeLocalModal(
     ui: CenteralNativeUi,
     title: String,
     anchor: View? = null,
+    wrapBodyActionWidth: Boolean = false,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor) {}
-    val body = NativeLocalContent(ui, handle.body, gapDp = 10)
+    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapActionWidth = wrapBodyActionWidth)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6)
 
     fun setTitle(title: String) = handle.setTitle(title)

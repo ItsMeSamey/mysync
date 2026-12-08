@@ -213,6 +213,21 @@ class LocalSharingDialogLayoutTest {
                     val initialWidth = title.width
                     val initialLineEnds = lineEnds()
                     reveal(target)
+                    val body = title.parent as View
+                    val available = body.nativeLocalBounds().apply {
+                        left += body.paddingLeft
+                        right -= body.paddingRight
+                    }
+                    val buttonBounds = target.nativeLocalBounds()
+                    if (body.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                        assertEquals(lastAction, available.right, buttonBounds.right)
+                    } else {
+                        assertEquals(lastAction, available.left, buttonBounds.left)
+                    }
+                    assertTrue(lastAction, buttonBounds.width() <= available.width())
+                    if (lastAction == "Change selection" && fontScale == 1f) {
+                        assertTrue("Short body action should wrap its label", buttonBounds.width() < available.width())
+                    }
                     assertTrue("Revealing $lastAction must scroll the body", viewport.saveScrollPosition() > initialScroll)
                     assertTrue("Title must move with the body", title.nativeLocalBounds().top - viewport.nativeLocalBounds().top < initialTitleTop)
                     assertEquals(initialFooter, footerBounds())

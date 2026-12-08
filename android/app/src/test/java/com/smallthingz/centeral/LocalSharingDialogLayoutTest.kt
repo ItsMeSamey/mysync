@@ -469,18 +469,26 @@ class LocalSharingDialogLayoutTest {
                 val captureInitialConfirmation =
                     finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&
                         !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()
-                settle("Completed review") {
-                    decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } &&
-                        (!captureInitialConfirmation || sheet.contentView.nativeLocalParagraphs().any {
-                            it.getText() == action.title && it.width > 0 && it.height > 0 && it.currentParagraph != null
-                        })
+                fun saveEnabled() = decor.nativeLocalActions().any {
+                    it.nativeLocalLabel() == "Save approval" && it.isEnabled
                 }
-                assertEquals(1, reads)
                 if (captureInitialConfirmation) {
-                    // Observe the confirmed body before heading() requests that the scroll view reveal it.
+                    fun measuredAction(label: String) = decor.nativeLocalActions().any {
+                        it.nativeLocalLabel() == label && it.width > 0 && it.height > 0
+                    }
+                    settle("Measured confirmed review") {
+                        measuredAction("Save approval") && measuredAction("Cancel") &&
+                            sheet.contentView.nativeLocalParagraphs().any {
+                                it.getText() == action.title && it.width > 0 && it.height > 0 && it.currentParagraph != null
+                            }
+                    }
                     val initialTitle = sheet.contentView.nativeLocalParagraphs().single { it.getText() == action.title }
                     captureHeading(initialTitle, "action-on-confirmation", "Save approval")
                 }
+                if (!captureInitialConfirmation || !saveEnabled()) {
+                    settle("Enabled Save approval", ::saveEnabled)
+                }
+                assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)

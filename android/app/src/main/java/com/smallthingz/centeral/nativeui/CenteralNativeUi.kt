@@ -60,7 +60,7 @@ internal enum class CenteralTextTone {
     }
 }
 
-internal enum class CenteralButtonTier { FILLED, OUTLINED, TEXT, ERROR_TEXT }
+internal enum class CenteralButtonTier { FILLED, OUTLINED, TEXT, ERROR_TEXT, TEXT_SMALL_CORNERS }
 
 internal fun NativeMaterialButtonView.decorateMergedAccessibility(
     onFocusHandled: (() -> Unit)? = null,
@@ -230,6 +230,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         val baseRecipe = when (tier) {
             CenteralButtonTier.FILLED -> recipes.filled
             CenteralButtonTier.OUTLINED -> recipes.text.copy(surface = recipes.filled.surface)
+            CenteralButtonTier.TEXT_SMALL_CORNERS -> recipes.text.copy(surface = recipes.text.surface.copy(radiusDp = 8f))
             CenteralButtonTier.TEXT, CenteralButtonTier.ERROR_TEXT -> recipes.text
         }
         // A bare button owns its full hit area. A touch target can leave the surface at its natural height.

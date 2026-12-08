@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -221,6 +222,16 @@ class LocalSharingDialogLayoutTest {
                 }
                 fun actionView(text: String) = sheet.contentView.nativeLocalActions().single { it.nativeLocalLabel() == text }
                 fun touchTarget(view: View) = (view.parent as NativeButtonTouchTarget).also { assertSame(view, it.button) }
+                fun checkChoiceOutline(view: View, hasId: Boolean) {
+                    val outline = Outline().also { requireNotNull(view.outlineProvider).getOutline(view, it) }
+                    val bounds = Rect()
+                    assertTrue("Expected a rounded rectangle", outline.getRect(bounds))
+                    assertEquals(Rect(0, 0, view.width, view.height), bounds)
+                    val small = 8f * view.resources.displayMetrics.density
+                    val pill = minOf(view.width, view.height) / 2f
+                    assertTrue("Choice is too small to distinguish the two shapes", pill > small)
+                    assertEquals(view.nativeLocalLabel(), if (hasId) small else pill, outline.radius, 0.01f)
+                }
                 fun checkButtonLabel(view: View, text: String) {
                     val label = view.nativeLocalParagraphs().single { it.getText() == text }
                     assertNativeLocalCompleteText(label, text)
@@ -313,6 +324,7 @@ class LocalSharingDialogLayoutTest {
                 fun clickBodyAction(text: String) {
                     val view = actionView(text)
                     reveal(view)
+                    checkChoiceOutline(view, hasId = false)
                     checkButtonLabel(view, text)
                     click(view)
                 }
@@ -500,9 +512,13 @@ class LocalSharingDialogLayoutTest {
                     }
                     val second = resourceButton("Choose: Browser settings", settingsId)
                     reveal(second)
+                    checkChoiceOutline(second, hasId = true)
                     second.nativeLocalParagraphs().forEach { assertNativeLocalCompleteText(it, it.getText()) }
                     click(second)
-                    assertTrue(resourceButton("Selected: Browser settings", settingsId).isEnabled)
+                    val selected = resourceButton("Selected: Browser settings", settingsId)
+                    assertSame(second, selected)
+                    assertTrue(selected.isEnabled)
+                    checkChoiceOutline(selected, hasId = true)
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
                     clickBodyAction("Choose: Browser settings")

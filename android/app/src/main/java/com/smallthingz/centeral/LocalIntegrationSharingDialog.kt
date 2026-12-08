@@ -237,7 +237,10 @@ internal class NativeLocalSharingDialog(
         onClick: () -> Unit,
     ) {
         val text = if (identity == null) label else "$label\n$identity"
-        val button = action(text, enabled, key = key, tier = tier, onClick = onClick)
+        val buttonTier = if (identity != null && tier == CenteralButtonTier.TEXT) {
+            CenteralButtonTier.TEXT_SMALL_CORNERS
+        } else tier
+        val button = action(text, enabled, key = key, tier = buttonTier, onClick = onClick)
         val environment = this@NativeLocalSharingDialog.ui.environment
         if (identity == null) {
             button.bindTypography(sharingButtonLabelStyle, environment.textDensity, environment.sharedFontResolver)

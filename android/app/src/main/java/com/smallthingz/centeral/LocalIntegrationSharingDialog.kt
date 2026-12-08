@@ -85,6 +85,7 @@ internal class NativeLocalSharingDialog(
         // The stock scrolling text column has no platform scrollbar over its content.
         (body.view.parent as? ScrollView)?.apply {
             isVerticalScrollBarEnabled = false
+            keepReviewFocusVisible()
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 val retry = revealAfterResize ?: return@addOnLayoutChangeListener
                 if (width > paddingLeft + paddingRight && height > paddingTop + paddingBottom) {
@@ -97,7 +98,7 @@ internal class NativeLocalSharingDialog(
         // or consume rotary ticks just for edge feedback at either end of the footer.
         (actions.view.parent as? ScrollView)?.apply {
             overScrollMode = View.OVER_SCROLL_NEVER
-            keepFooterFocusVisible()
+            keepReviewFocusVisible()
         }
         setMinimumMeasuredBodyHeight {
             maxOf(packageHeading?.measuredHeight ?: 0, actionHeading?.measuredHeight ?: 0)
@@ -399,8 +400,8 @@ internal class NativeLocalSharingDialog(
 
 // ScrollView handles off-screen focus during arrow navigation, but scrolling its
 // contents by other means need not transfer keyboard focus. Don't leave Enter
-// bound to an invisible action or silently redirect it to the opposite button.
-private fun ScrollView.keepFooterFocusVisible() {
+// bound to an invisible choice or footer action, or redirect it to another action.
+private fun ScrollView.keepReviewFocusVisible() {
     val bounds = Rect()
     setOnScrollChangeListener { _, _, y, _, oldY ->
         if (y == oldY || isInTouchMode || height <= paddingTop + paddingBottom) return@setOnScrollChangeListener

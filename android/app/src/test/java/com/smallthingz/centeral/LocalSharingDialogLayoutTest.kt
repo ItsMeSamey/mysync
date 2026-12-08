@@ -575,6 +575,52 @@ class LocalSharingDialogLayoutTest {
                     return view
                 }
                 fun clickBodyAction(text: String) = click(revealedBodyAction(text))
+                fun changeSelectionAfterBodyScroll() {
+                    val mode = ShadowWindowManagerGlobal.getInTouchMode()
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    try {
+                        instrumentation.setInTouchMode(false)
+                        val change = revealedBodyAction("Change selection")
+                        val viewport = bodyViewport(change)
+                        val save = footerButton("Save approval")
+                        val cancel = footerButton("Cancel")
+                        fun footerBounds() = listOf(save, cancel).map { touchTarget(it).nativeLocalBounds() }
+                        val pinned = footerBounds()
+                        val counts = Triple(reads, saves, dismissals)
+                        fun enter(action: Int, down: Long) = sheet.dispatchKeyEvent(
+                            KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                                .apply { source = InputDevice.SOURCE_KEYBOARD })
+
+                        assertTrue(change.requestFocus())
+                        assertSame(change, decor.findFocus())
+                        val down = SystemClock.uptimeMillis()
+                        assertTrue(enter(KeyEvent.ACTION_DOWN, down))
+                        val page = viewport.height - viewport.paddingTop - viewport.paddingBottom
+                        val previousPage = (viewport.scrollY - page).coerceAtLeast(0)
+                        assertTrue(viewport.performAccessibilityAction(
+                            AccessibilityAction.ACTION_SCROLL_BACKWARD.id, null))
+                        settle("Page the focused Change selection out of the review") {
+                            viewport.scrollY <= previousPage &&
+                                change.nativeLocalBounds().top >= viewport.nativeLocalBounds().bottom
+                        }
+                        assertSame("An offscreen action must release keyboard focus", viewport, decor.findFocus())
+                        enter(KeyEvent.ACTION_UP, down)
+                        fixture.advanceFrame()
+                        assertEquals(counts, Triple(reads, saves, dismissals))
+                        assertSame(change, actionView("Change selection"))
+                        assertSame(save, footerButton("Save approval"))
+                        assertSame(cancel, footerButton("Cancel"))
+                        assertEquals(pinned, footerBounds())
+
+                        reveal(change)
+                        assertTrue(change.requestFocus())
+                        val fresh = SystemClock.uptimeMillis()
+                        assertTrue(enter(KeyEvent.ACTION_DOWN, fresh))
+                        assertTrue(enter(KeyEvent.ACTION_UP, fresh))
+                    } finally {
+                        instrumentation.setInTouchMode(mode)
+                    }
+                }
                 val firstCancelChoiceTaps = if (finish == Finish.FirstConfirmedTap) JSONArray() else null
                 fun choose(label: String, readyAfterRelease: Boolean): Long? {
                     val choice = revealedBodyAction("Choose: $label")
@@ -1606,7 +1652,7 @@ class LocalSharingDialogLayoutTest {
                     checkConfirmedWidthChange(actionHeading)
                     checkTightViewport(actionHeading, "Save approval")
                     checkOversizedFooter(actionHeading, "Save approval")
-                    clickBodyAction("Change selection")
+                    changeSelectionAfterBodyScroll()
                     settle("Return to choices") { !actionHeading.isAttachedToWindow }
                     for (selection in listOf("Browser settings", "Collaborators", action.title)) {
                         assertTrue(actionView("Selected: $selection").isEnabled)

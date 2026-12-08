@@ -208,10 +208,25 @@ class LocalSharingDialogLayoutTest {
                     val target = touchTarget(view)
                     assertTrue("$text must already be fully visible", target.nativeLocalFullyVisibleIn(sheet.contentView))
                     val footer = target.parent as View
-                    if (footer.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
-                        assertEquals(text, footer.paddingLeft, target.left)
+                    val peer = touchTarget(footer.nativeLocalActions().single { it !== view })
+                    assertSame(footer, peer.parent)
+                    val cancel = if (text == "Cancel") target else peer
+                    val primary = if (text == "Cancel") peer else target
+                    assertEquals("Cancel", cancel.button.nativeLocalLabel())
+                    val rtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    fun assertAtEnd(button: View) {
+                        if (rtl) assertEquals(text, footer.paddingLeft, button.left)
+                        else assertEquals(text, footer.width - footer.paddingRight, button.right)
+                    }
+                    assertAtEnd(primary)
+                    // Material aligns each line, not each button. Cancel leads in a row but follows in a stack.
+                    if (primary.top < cancel.bottom && cancel.top < primary.bottom) {
+                        assertEquals("Controls on the same line must share a top edge", primary.top, cancel.top)
+                        assertTrue("Cancel must precede the primary action without overlap",
+                            if (rtl) primary.right <= cancel.left else cancel.right <= primary.left)
                     } else {
-                        assertEquals(text, footer.width - footer.paddingRight, target.right)
+                        assertTrue("The primary action must be above Cancel", primary.bottom <= cancel.top)
+                        assertAtEnd(cancel)
                     }
                     val minimumTouchPx = (48f * view.resources.displayMetrics.density).roundToInt()
                     assertTrue("$text touch target is ${target.width}×${target.height}, expected at least ${minimumTouchPx}px per side",

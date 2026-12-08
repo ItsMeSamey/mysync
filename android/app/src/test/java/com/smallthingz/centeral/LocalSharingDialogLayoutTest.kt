@@ -62,6 +62,10 @@ class LocalSharingDialogLayoutTest {
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
 
     @Test
+    @Config(qualifiers = "ar-rEG-ldrtl-w320dp-h640dp-port-mdpi")
+    fun sharingReviewInRtlAtDoubleScale() = checkReview(2f, rtl = true)
+
+    @Test
     @Config(qualifiers = "w720dp-h640dp-land-mdpi")
     fun wideSharingReviewCapsThePanelWithoutLosingItsFooter() = checkReview(2f, Finish.Wide)
 
@@ -93,7 +97,7 @@ class LocalSharingDialogLayoutTest {
 
     private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport, Wide }
 
-    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel) {
+    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
         val cancelWhileReading = finish == Finish.CancelDuringRead
         val packageName = if (finish == Finish.TightViewport) "org.app" else "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
@@ -296,6 +300,14 @@ class LocalSharingDialogLayoutTest {
                         assertEquals(text, LineHeightStyle.Trim.None, style.lineHeightStyle?.trim)
                         assertEquals(text, false, style.platformStyle?.includeFontPadding)
                         val body = view.parent as View
+                        if (rtl) {
+                            val config = view.resources.configuration
+                            assertEquals("ar", config.locales[0].language)
+                            assertEquals("EG", config.locales[0].country)
+                            for (mounted in listOf(bodyViewport(view), body, view)) {
+                                assertEquals(text, View.LAYOUT_DIRECTION_RTL, mounted.layoutDirection)
+                            }
+                        }
                         val availableWidth = body.width - body.paddingLeft - body.paddingRight
                         val intrinsicWidth = view.maxIntrinsicTextWidth() + view.paddingLeft + view.paddingRight
                         assertEquals(text, minOf(intrinsicWidth, availableWidth), view.width)
@@ -345,9 +357,10 @@ class LocalSharingDialogLayoutTest {
                     val cancel = if (text == "Cancel") target else peer
                     val primary = if (text == "Cancel") peer else target
                     assertEquals("Cancel", cancel.button.nativeLocalLabel())
-                    val rtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    if (rtl) assertTrue("Mounted footer must use RTL", footerRtl)
                     fun assertAtEnd(button: View) {
-                        if (rtl) assertEquals(text, footer.paddingLeft, button.left)
+                        if (footerRtl) assertEquals(text, footer.paddingLeft, button.left)
                         else assertEquals(text, footer.width - footer.paddingRight, button.right)
                     }
                     assertAtEnd(primary)
@@ -355,7 +368,7 @@ class LocalSharingDialogLayoutTest {
                     if (primary.top < cancel.bottom && cancel.top < primary.bottom) {
                         assertEquals("Controls on the same line must share a top edge", primary.top, cancel.top)
                         assertTrue("Cancel must precede the primary action without overlap",
-                            if (rtl) primary.right <= cancel.left else cancel.right <= primary.left)
+                            if (footerRtl) primary.right <= cancel.left else cancel.right <= primary.left)
                     } else {
                         assertTrue("The primary action must be above Cancel", primary.bottom <= cancel.top)
                         assertAtEnd(cancel)
@@ -643,7 +656,7 @@ class LocalSharingDialogLayoutTest {
                 }
                 fun captureHeading(title: ParagraphView, state: String, primary: String) {
                     val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
-                    val name = "sharing-$state-heading-${viewportWidth}x640-${fontScale.toInt()}x"
+                    val name = "sharing-$state-heading-${viewportWidth}x640-${fontScale.toInt()}x" + if (rtl) "-rtl" else ""
                     val sidecar = Paths.get(directory, "$name.json")
                     check(!Files.exists(sidecar)) { "Sharing geometry already exists at $sidecar" }
                     val window = decor.nativeLocalBounds()
@@ -704,6 +717,10 @@ class LocalSharingDialogLayoutTest {
                         .put("rootOffsetInWindowPx", JSONArray(listOf(0, 0)))
                         .put("dialogTitle", bounds(dialogTitleView()))
                         .put("panel", bounds(sheet.contentView)).put("viewportLayout", bounds(viewport))
+                        .apply {
+                            if (rtl) put("mountedRtl", title.layoutDirection == View.LAYOUT_DIRECTION_RTL &&
+                                viewport.layoutDirection == View.LAYOUT_DIRECTION_RTL)
+                        }
                         .put("bodyScrollYPx", viewport.scrollY)
                         .put("viewport", bounds(viewport, clipped = true)).put("title", bounds(title))
                         .put("titleClip", bounds(title, clipped = true)).put("inTouchMode", decor.isInTouchMode)
@@ -722,6 +739,13 @@ class LocalSharingDialogLayoutTest {
 
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
                     mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
+                if (rtl) {
+                    // A full-width package name alone cannot distinguish START from LEFT.
+                    val group = headings("Group").single()
+                    val column = group.parent as View
+                    assertTrue(group.width in 1 until (column.width - column.paddingLeft - column.paddingRight))
+                    assertEquals(column.width - column.paddingRight, group.right)
+                }
                 if (wide) {
                     val panel = sheet.contentView
                     val density = panel.resources.displayMetrics.density
@@ -871,7 +895,7 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(releaseRead.complete(Unit))
                 }
                 val captureInitialConfirmation =
-                    finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&
+                    !rtl && finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&
                         !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()
                 fun saveEnabled() = decor.nativeLocalActions().any {
                     it.nativeLocalLabel() == "Save approval" && it.isEnabled
@@ -1008,6 +1032,14 @@ class LocalSharingDialogLayoutTest {
                 captureHeading(actionHeading, "action", "Save approval")
                 checkActionPaint("Save approval", ink = Color.WHITE)
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
+                if (rtl) {
+                    assertTrue(footerButton("Save approval").isEnabled)
+                    pressFooter("Cancel", MotionEvent.ACTION_UP)
+                    settle("RTL confirmed review dismissed") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(1, reads)
+                    assertEquals(0, saves)
+                    return@review
+                }
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
                 assertTrue(footerButton("Save approval").isEnabled)
                 clickBodyAction("Change selection")

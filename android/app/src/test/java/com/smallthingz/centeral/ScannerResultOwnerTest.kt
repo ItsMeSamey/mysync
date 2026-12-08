@@ -1,6 +1,10 @@
 package com.smallthingz.centeral
 
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -99,6 +103,43 @@ class ScannerResultOwnerTest {
             f.drain()
             assertTrue(f.delivered.isEmpty())
             assertFalse(f.submit("after cancel"))
+        }
+    }
+
+    @Test
+    fun closeDuringDispatchDropsOldFrameAfterReplacementOnSameQueue() {
+        val queue = LinkedBlockingQueue<() -> Unit>()
+        val enteredDispatch = CountDownLatch(1)
+        val allowPost = CountDownLatch(1)
+        val delivered = mutableListOf<String>()
+        val decoder = Executors.newSingleThreadExecutor()
+        val old = ScannerResultOwner(
+            dispatch = { callback ->
+                enteredDispatch.countDown()
+                check(allowPost.await(5, TimeUnit.SECONDS))
+                queue.add(callback)
+            },
+            isCurrent = { error("A closed scanner must reject delivery before checking its Activity") },
+        )
+        try {
+            val decoding = decoder.submit<Boolean> { old.submit { delivered.add("old") } }
+            assertTrue(enteredDispatch.await(5, TimeUnit.SECONDS))
+            old.close()
+            ScannerResultOwner(dispatch = { queue.add(it) }, isCurrent = { true }).use { replacement ->
+                assertTrue(replacement.submit { delivered.add("replacement") })
+                allowPost.countDown()
+                assertTrue(decoding.get(5, TimeUnit.SECONDS))
+                assertEquals(2, queue.size)
+                queue.remove().invoke()
+                queue.remove().invoke()
+                assertEquals(listOf("replacement"), delivered)
+                assertFalse(old.accepting)
+            }
+        } finally {
+            allowPost.countDown()
+            old.close()
+            decoder.shutdownNow()
+            assertTrue(decoder.awaitTermination(5, TimeUnit.SECONDS))
         }
     }
 

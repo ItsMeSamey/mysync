@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import smallthingz.ui.text.NativeTypographyRole
 
 /** The read worker is cancelable. Confirmed permission work belongs to Main's retained owner. */
 internal class NativeLocalSharingDialog(
@@ -91,7 +92,7 @@ internal class NativeLocalSharingDialog(
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
         modal.body.render {
-            title(permission.principal.packageName)
+            text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
             text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             small("Saving updates this app's permissions and may close its active connections or published services.")
             action(if (verificationDetails) "Hide verification details" else "Show verification details",
@@ -144,7 +145,7 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             } else {
-                title(confirmed.approval.action.title)
+                text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
                 title(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
                     small(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))

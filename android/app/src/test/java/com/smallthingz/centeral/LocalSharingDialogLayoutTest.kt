@@ -136,10 +136,13 @@ class LocalSharingDialogLayoutTest {
                 fun footerButton(text: String): View {
                     val view = actionView(text)
                     assertTrue("$text must already be fully visible", view.nativeLocalFullyVisibleIn(sheet.contentView))
+                    val minimumTouchPx = (48f * view.resources.displayMetrics.density).roundToInt()
+                    assertTrue("$text touch target is ${view.width}×${view.height}, expected at least ${minimumTouchPx}px per side",
+                        view.width >= minimumTouchPx && view.height >= minimumTouchPx)
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
                     return view
                 }
-                fun pressReview(terminalAction: Int) {
+                fun pressReview(terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
                     val review = footerButton("Review sharing")
                     assertTrue(review.isEnabled)
                     val bounds = review.nativeLocalBounds()
@@ -150,7 +153,7 @@ class LocalSharingDialogLayoutTest {
                     }
                     val point = MotionEvent.PointerCoords().apply {
                         x = bounds.exactCenterX()
-                        y = bounds.exactCenterY()
+                        y = screenY(bounds)
                         pressure = 1f
                         size = 1f
                     }
@@ -237,7 +240,7 @@ class LocalSharingDialogLayoutTest {
                     fixture.advanceFrame()
                     assertEquals("A cancelled press cannot start a review", 0, reads)
                     assertTrue(sheet.acceptsContentActions)
-                    pressReview(MotionEvent.ACTION_UP)
+                    pressReview(MotionEvent.ACTION_UP) { it.top + 1f }
                 }
                 settle("Pending review") { reads == 1 }
                 assertFalse(footerButton("Review sharing").isEnabled)
@@ -281,7 +284,7 @@ class LocalSharingDialogLayoutTest {
                 clickBodyAction("Choose: Reading list")
                 clickBodyAction("Choose: ${share.title}")
                 assertEquals(1, reads)
-                pressReview(MotionEvent.ACTION_UP)
+                pressReview(MotionEvent.ACTION_UP) { it.bottom - 1f }
                 settle("Pending second review") { reads == 2 }
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)

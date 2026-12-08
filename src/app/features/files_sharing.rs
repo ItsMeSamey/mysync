@@ -619,6 +619,7 @@ pub(super) fn view<'a>(state: &'a State) -> Element<'a, Message> {
             "This group remains a saved requirement for sending. If you enable sending later, its complete grant must be restored. This action does not change the folder direction."
         };
         body = body.push(text(detail).size(13));
+        semantic.push(' ');
         semantic.push_str(detail);
     }
     for member in &description.group.group.members {
@@ -677,6 +678,7 @@ pub(super) fn view<'a>(state: &'a State) -> Element<'a, Message> {
     };
     if review.capability.pending_creation().is_some() {
         let pending_detail = "This folder is still pending setup. Sharing does not start sync; Retry setup checks all selected groups before activation. Cancel setup keeps any grant already applied.";
+        semantic.push(' ');
         semantic.push_str(pending_detail);
         body = body.push(
             text(pending_detail)
@@ -684,6 +686,7 @@ pub(super) fn view<'a>(state: &'a State) -> Element<'a, Message> {
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
+    semantic.push(' ');
     semantic.push_str(state_detail);
     body = body.push(
         text(state_detail)
@@ -741,7 +744,12 @@ pub(super) fn actions<'a>(state: &'a State, owner: &Accessibility) -> Element<'a
             Message::RefreshSharing(id),
         )
     };
-    row![Space::new().width(Length::Fill), cancel, apply]
-        .spacing(8)
-        .into()
+    container(
+        row![cancel, apply]
+            .spacing(8)
+            .wrap()
+            .align_x(iced::alignment::Horizontal::Right),
+    )
+    .align_right(Length::Fill)
+    .into()
 }

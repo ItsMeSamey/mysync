@@ -1,8 +1,5 @@
 package com.smallthingz.centeral
 
-import android.view.Gravity
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.LinearLayout
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import kotlinx.coroutines.Job
@@ -46,7 +43,7 @@ internal class NativeLocalSharingDialog(
     private val pending = existing?.pending == true
     private val canChoose get() = enabled && !busy && !loading && !pending
 
-    private val modal = NativeLocalModal(ui, "Allow a sharing change", wrapBodyActionWidth = true) {
+    private val modal = NativeLocalModal(ui, "Allow a sharing change", wrapBodyContentWidth = true) {
         if (!closed && !busy) onDismiss()
     }.apply {
         body.onInteraction = ::render
@@ -95,14 +92,14 @@ internal class NativeLocalSharingDialog(
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
         modal.body.render {
-            reviewHeading(permission.principal.packageName)
+            text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
             text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
-            small("Saving updates this app's permissions and may close its active connections or published services.")
+            detail("Saving updates this app's permissions and may close its active connections or published services.")
             action(if (verificationDetails) "Hide verification details" else "Show verification details",
                 !busy && !loading, key = "verification details") {
                 verificationDetails = !verificationDetails
             }
-            if (verificationDetails) small("Account: ${permission.owner.accountId}")
+            if (verificationDetails) detail("Account: ${permission.owner.accountId}")
             if (pending) error("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.")
             error?.let { error(it) }
             readError?.let { error(it) }
@@ -114,7 +111,7 @@ internal class NativeLocalSharingDialog(
             val confirmed = reviewed
             if (confirmed == null) {
                 title("Folder or app data")
-                small("Folder access covers its files and sync information together. Incomplete folders are not available here.")
+                detail("Folder access covers its files and sync information together. Incomplete folders are not available here.")
                 if (choices.getOrDefault(emptyList()).isEmpty()) text("No folders or app data are ready to share.")
                 for (item in choices.getOrDefault(emptyList())) {
                     val showChoiceId = sharingChoiceNeedsId(item.label, choiceLabelCounts)
@@ -124,7 +121,7 @@ internal class NativeLocalSharingDialog(
                         choice = item
                         readError = null
                     }
-                    if (verificationDetails) item.resources.forEach { small(localPermissionDisplayId(it.resourceId)) }
+                    if (verificationDetails) item.resources.forEach { detail(localPermissionDisplayId(it.resourceId)) }
                 }
                 divider("groups")
                 title("Group")
@@ -137,7 +134,7 @@ internal class NativeLocalSharingDialog(
                         groupId = group.id
                         readError = null
                     }
-                    if (verificationDetails) small(localPermissionDisplayId(group.id))
+                    if (verificationDetails) detail(localPermissionDisplayId(group.id))
                 }
                 title("Action")
                 for (value in LocalSharingAction.entries) {
@@ -148,45 +145,45 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             } else {
-                reviewHeading(confirmed.approval.action.title)
+                text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
                 title(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
-                    small(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
+                    detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
                 }
                 text("Group: ${confirmed.group.name}")
                 if (confirmed.group.name.isBlank() || (groupNameCounts[confirmed.group.name] ?: 0) > 1) {
-                    small(groupDisplayIds.getValue(confirmed.group.id))
+                    detail(groupDisplayIds.getValue(confirmed.group.id))
                 }
                 if (verificationDetails) {
-                    small("Group ID: ${localPermissionDisplayId(confirmed.group.id)}")
-                    small("Reviewed revision: ${localPermissionDisplayId(confirmed.approval.expectedGroupRevision)}")
+                    detail("Group ID: ${localPermissionDisplayId(confirmed.group.id)}")
+                    detail("Reviewed revision: ${localPermissionDisplayId(confirmed.approval.expectedGroupRevision)}")
                     confirmed.approval.resources.forEach { resource ->
-                        small("${localPermissionDisplayId(resource.resourceId)}\n${resource.expectedPublicKey}")
+                        detail("${localPermissionDisplayId(resource.resourceId)}\n${resource.expectedPublicKey}")
                     }
                 }
                 divider("reviewed access")
                 title("Who has access in this group")
                 confirmed.group.members.forEach { member ->
-                    small("${member.publicKey}\n${member.role.label}: ${member.role.description}")
+                    detail("${member.publicKey}\n${member.role.label}: ${member.role.description}")
                 }
-                small("Roles apply to everything shared with this group. Other groups or grants can still provide access.")
+                detail("Roles apply to everything shared with this group. Other groups or grants can still provide access.")
                 title("Already shared with this group")
                 if (confirmed.group.resources.isEmpty()) text("Nothing is shared with this group yet.")
                 confirmed.group.resources.forEach { resource ->
                     val title = resourceTitles[resource.appId to resource.resourceId] ?: "Unnamed app data"
-                    small(title)
-                    small("App: ${localPermissionDisplayId(resource.appId)}")
+                    detail(title)
+                    detail("App: ${localPermissionDisplayId(resource.appId)}")
                     if (title == "Unnamed app data" || (sharedTitleCounts[resource.appId to title] ?: 0) > 1) {
-                        small(sharedDisplayIds.getValue(resource.resourceId))
+                        detail(sharedDisplayIds.getValue(resource.resourceId))
                     }
-                    if (verificationDetails) small("Resource: ${localPermissionDisplayId(resource.resourceId)}")
+                    if (verificationDetails) detail("Resource: ${localPermissionDisplayId(resource.resourceId)}")
                 }
-                small("The app can see this group's members, roles and shared data names while this approval is valid. It cannot read the contents through this permission.")
-                small("Saving lets the app make this change; it does not change sharing now. If sharing or the group changes, review and approve again.")
+                detail("The app can see this group's members, roles and shared data names while this approval is valid. It cannot read the contents through this permission.")
+                detail("Saving lets the app make this change; it does not change sharing now. If sharing or the group changes, review and approve again.")
                 if (existing?.policy?.let { LocalIntegrationScope.GroupAdmin in it.scopes && it.resources.any(LocalResourceGrant::share) } == true) {
                     error("This app already has broader group-management and resource-sharing permissions. This approval does not reduce or replace them.")
                 }
-                if (confirmed.approval.action == LocalSharingAction.Unshare) small("This removes only this group's grant. It does not delete files, settings or access provided by other grants.")
+                if (confirmed.approval.action == LocalSharingAction.Unshare) detail("This removes only this group's grant. It does not delete files, settings or access provided by other grants.")
                 action("Change selection", !busy && !loading) {
                     reviewed = null
                     consumed = false
@@ -218,14 +215,7 @@ internal class NativeLocalSharingDialog(
     }
 }
 
-private fun NativeLocalContent.reviewHeading(value: String) {
-    val heading = text(value, NativeTypographyRole.TITLE_MEDIUM)
-    if (heading.layoutParams == null) {
-        heading.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-            gravity = Gravity.START
-        }
-    }
-}
+private fun NativeLocalContent.detail(value: String) = text(value, NativeTypographyRole.BODY_SMALL)
 
 private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, String> {
     val titles = mutableMapOf<Pair<String, String>, String>()

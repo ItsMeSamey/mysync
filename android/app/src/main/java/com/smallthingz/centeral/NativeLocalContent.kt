@@ -28,7 +28,7 @@ internal class NativeLocalContent(
     private val ui: CenteralNativeUi,
     val view: LinearLayout = ui.column(),
     private val gapDp: Int = 8,
-    private val wrapActionWidth: Boolean = false,
+    private val wrapContentWidth: Boolean = false,
 ) : AutoCloseable {
     private data class RowKey(val kind: String, val id: Any, val occurrence: Int)
     private class Row(
@@ -55,9 +55,7 @@ internal class NativeLocalContent(
             if (view.getChildAt(index) !== child) {
                 val oldIndex = view.indexOfChild(child)
                 if (oldIndex >= 0) view.removeViewAt(oldIndex)
-                view.addView(child, index, child.layoutParams ?: LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ))
+                view.addView(child, index, child.layoutParams ?: rowLayoutParams(child))
             }
             val params = child.layoutParams as LinearLayout.LayoutParams
             val gap = if (index == 0) 0 else dp(gapDp)
@@ -65,6 +63,14 @@ internal class NativeLocalContent(
                 params.topMargin = gap
                 child.layoutParams = params
             }
+        }
+    }
+
+    private fun rowLayoutParams(child: View): LinearLayout.LayoutParams {
+        val wrap = wrapContentWidth && (child is ParagraphView || child is ButtonSlot)
+        val width = if (wrap) ViewGroup.LayoutParams.WRAP_CONTENT else ViewGroup.LayoutParams.MATCH_PARENT
+        return LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            if (wrap) gravity = Gravity.START
         }
     }
 
@@ -122,13 +128,7 @@ internal class NativeLocalContent(
             Unit
         }
         val slot = retain("action", key to tier) {
-            val slot = ButtonSlot(ui.context, ui.button(label, enabled, tier, activate))
-            if (wrapActionWidth) {
-                slot.layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { gravity = Gravity.START }
-            }
-            Row(slot)
+            Row(ButtonSlot(ui.context, ui.button(label, enabled, tier, activate)))
         }.view as ButtonSlot
         val button = slot.button
         ui.bindButton(button, label, enabled, activate)
@@ -251,11 +251,11 @@ internal class NativeLocalModal(
     ui: CenteralNativeUi,
     title: String,
     anchor: View? = null,
-    wrapBodyActionWidth: Boolean = false,
+    wrapBodyContentWidth: Boolean = false,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor) {}
-    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapActionWidth = wrapBodyActionWidth)
+    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentWidth = wrapBodyContentWidth)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6)
 
     fun setTitle(title: String) = handle.setTitle(title)

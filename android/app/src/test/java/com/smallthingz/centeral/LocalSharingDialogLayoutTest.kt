@@ -12,6 +12,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import androidx.core.view.ViewCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
@@ -32,7 +33,6 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowWindowManagerGlobal
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeButtonTouchTarget
-import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.view.ParagraphView
 import java.nio.file.Files
@@ -100,7 +100,7 @@ class LocalSharingDialogLayoutTest {
                 settle("Open sheet") { sheet.acceptsContentActions && sheet.contentView.nativeLocalFullyVisibleIn(decor) }
 
                 fun bodyViewport(view: View) = generateSequence(view.parent as? View) { it.parent as? View }
-                    .filterIsInstance<NativeVerticalViewport>().first()
+                    .filterIsInstance<ScrollView>().first()
 
                 fun reveal(view: View) {
                     settle("Layout of ${view.nativeLocalLabel()}") { view.isAttachedToWindow && view.width > 0 && view.height > 0 }
@@ -111,6 +111,7 @@ class LocalSharingDialogLayoutTest {
                     }
                     assertTrue(view.nativeLocalLabel(), view.nativeLocalFullyVisibleIn(decor))
                 }
+                fun dialogTitleView() = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Allow a sharing change" }
                 fun headings(text: String) = sheet.contentView.nativeLocalParagraphs().filter {
                     it.getText() == text && ViewCompat.isAccessibilityHeading(it)
                 }
@@ -143,7 +144,7 @@ class LocalSharingDialogLayoutTest {
                         } else {
                             assertEquals(text, body.paddingLeft, view.left)
                         }
-                        assertTitlePainted(view, bodyViewport(view), fixture.ui.environment.palette.ink)
+                        assertTitlePainted(view, sheet.contentView, fixture.ui.environment.palette.ink)
                     }
                     return view
                 }
@@ -221,21 +222,28 @@ class LocalSharingDialogLayoutTest {
                         val paragraph = requireNotNull(title.currentParagraph)
                         return List(paragraph.lineCount) { paragraph.getLineEnd(it) }
                     }
+                    val dialogTitle = dialogTitleView()
+                    fun dialogTitleBounds(): Rect {
+                        assertTrue("Dialog title is clipped", dialogTitle.nativeLocalFullyVisibleIn(decor))
+                        return dialogTitle.nativeLocalBounds().also {
+                            assertTrue("Dialog title overlaps body viewport", it.bottom <= viewport.nativeLocalBounds().top)
+                        }
+                    }
                     fun footerBounds(): List<Rect> {
-                        val sheetBounds = sheet.contentView.nativeLocalBounds()
                         val bodyBounds = viewport.nativeLocalBounds()
                         return listOf(primary, "Cancel").map { text ->
                             val bounds = touchTarget(footerButton(text)).nativeLocalBounds()
                             assertFalse("$text overlaps the scrolling body", Rect.intersects(bodyBounds, bounds))
-                            bounds.apply { offset(-sheetBounds.left, -sheetBounds.top) }
+                            bounds
                         }.also { (primaryBounds, cancelBounds) ->
                             assertFalse("Footer controls overlap", Rect.intersects(primaryBounds, cancelBounds))
                         }
                     }
                     val target = actionView(lastAction)
                     assertSame(viewport, bodyViewport(target))
-                    val initialScroll = viewport.saveScrollPosition()
+                    val initialScroll = viewport.scrollY
                     val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
+                    val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
                     val initialWidth = title.width
                     val initialLineEnds = lineEnds()
@@ -255,12 +263,14 @@ class LocalSharingDialogLayoutTest {
                     if (lastAction == "Change selection" && fontScale == 1f) {
                         assertTrue("Short body action should wrap its label", buttonBounds.width() < available.width())
                     }
-                    assertTrue("Revealing $lastAction must scroll the body", viewport.saveScrollPosition() > initialScroll)
+                    assertTrue("Revealing $lastAction must scroll the body", viewport.scrollY > initialScroll)
                     assertTrue("Title must move with the body", title.nativeLocalBounds().top - viewport.nativeLocalBounds().top < initialTitleTop)
+                    assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
                     reveal(title)
                     assertEquals(initialWidth, title.width)
                     assertEquals(initialLineEnds, lineEnds())
+                    assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
                 }
 
@@ -298,6 +308,7 @@ class LocalSharingDialogLayoutTest {
                         .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
                         .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))
                         .put("rootOffsetInWindowPx", JSONArray(listOf(0, 0)))
+                        .put("dialogTitle", bounds(dialogTitleView()))
                         .put("viewport", bounds(bodyViewport(title), clipped = true)).put("title", bounds(title))
                         .put("textWidthPx", title.width - title.paddingLeft - title.paddingRight)
                         .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", maxWidth)
@@ -417,24 +428,24 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
-    private fun assertTitlePainted(title: ParagraphView, viewport: NativeVerticalViewport, ink: Int) {
+    private fun assertTitlePainted(title: ParagraphView, surface: View, ink: Int) {
         assertEquals("Expected opaque heading ink in this fixture", 255, Color.alpha(ink))
         val paragraph = requireNotNull(title.currentParagraph)
         val width = title.width
         val height = title.height
-        val bounds = Rect(0, 0, width, height)
-        viewport.offsetDescendantRectToMyCoords(title, bounds)
+        val surfaceBounds = surface.nativeLocalBounds()
+        val bounds = title.nativeLocalBounds().apply { offset(-surfaceBounds.left, -surfaceBounds.top) }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {
             val glyphs = IntArray(width * height)
             title.draw(Canvas(bitmap))
             bitmap.getPixels(glyphs, 0, width, 0, 0, width, height)
 
-            // Draw through the real scroll clip, cropping the viewport to the title's coordinates.
+            // Draw the sheet through the actual body scroll clip, cropped to the title.
             bitmap.eraseColor(Color.TRANSPARENT)
             val canvas = Canvas(bitmap)
             canvas.translate(-bounds.left.toFloat(), -bounds.top.toFloat())
-            viewport.draw(canvas)
+            surface.draw(canvas)
             val visible = IntArray(glyphs.size)
             bitmap.getPixels(visible, 0, width, 0, 0, width, height)
 

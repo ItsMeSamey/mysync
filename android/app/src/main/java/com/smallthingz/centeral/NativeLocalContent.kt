@@ -259,9 +259,10 @@ internal class NativeLocalModal(
     title: String,
     anchor: View? = null,
     wrapContentWidth: Boolean = false,
+    pinHeader: Boolean = false,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
-    private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor) {}
+    private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader = pinHeader) {}
     val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentGravity = if (wrapContentWidth) Gravity.START else null)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6, wrapContentGravity = if (wrapContentWidth) Gravity.END else null)
 

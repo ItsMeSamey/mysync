@@ -43,7 +43,9 @@ internal class NativeLocalSharingDialog(
     private val pending = existing?.pending == true
     private val canChoose get() = enabled && !busy && !loading && !pending
 
-    private val modal = NativeLocalModal(ui, "Allow a sharing change", wrapContentWidth = true) {
+    private val modal = NativeLocalModal(
+        ui, "Allow a sharing change", wrapContentWidth = true, pinHeader = true,
+    ) {
         if (!closed && !busy) onDismiss()
     }.apply {
         body.onInteraction = ::render

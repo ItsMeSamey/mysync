@@ -50,9 +50,16 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
 
-    @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, cancelWhileReading = true)
+    @Test fun declinedSaveKeepsReviewRecoverableAtDefaultScale() = checkReview(1f, Finish.Save)
 
-    private fun checkReview(fontScale: Float, cancelWhileReading: Boolean = false) {
+    @Test fun declinedSaveKeepsReviewRecoverableAtDoubleScale() = checkReview(2f, Finish.Save)
+
+    @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, Finish.CancelDuringRead)
+
+    private enum class Finish { KeyboardCancel, CancelDuringRead, Save }
+
+    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel) {
+        val cancelWhileReading = finish == Finish.CancelDuringRead
         val packageName = "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
@@ -73,7 +80,8 @@ class LocalSharingDialogLayoutTest {
         var releaseRead = CompletableDeferred<Unit>()
         lateinit var readJob: Job
         var reads = 0
-        var preparedAction: LocalSharingAction? = null
+        var preparedReview: LocalSharingReview? = null
+        var preparedChoice: LocalResourceChoice? = null
         var saves = 0
         var dismissals = 0
 
@@ -85,9 +93,15 @@ class LocalSharingDialogLayoutTest {
                     reads++
                     releaseRead.await()
                     localPrepareSharingReview(permission, snapshot, choice, id, response, selected).also {
-                        preparedAction = it.approval.action
+                        preparedReview = it
+                        preparedChoice = choice
                     }
-                }, onConfirm = { _, _ -> saves++ }, onDismiss = { dismissals++ }).use review@{ dialog ->
+                }, onConfirm = { submitted, choice ->
+                    assertEquals(Finish.Save, finish)
+                    assertSame(preparedReview, submitted)
+                    assertSame(preparedChoice, choice)
+                    saves++
+                }, onDismiss = { dismissals++ }).use review@{ dialog ->
                 dialog.bind(enabled = true, busy = false, error = null)
                 val sheet = ShadowDialog.getShownDialogs().filterIsInstance<NativeActionSheet>().single { it.isShowing }
                 val decor = requireNotNull(sheet.window).decorView
@@ -324,7 +338,7 @@ class LocalSharingDialogLayoutTest {
                 }
 
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
-                if (!cancelWhileReading) {
+                if (finish == Finish.KeyboardCancel) {
                     captureHeading(packageHeading, "package", "Review sharing")
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
                 }
@@ -334,7 +348,7 @@ class LocalSharingDialogLayoutTest {
                 clickBodyAction("Choose: Browser settings")
                 clickBodyAction("Choose: Collaborators")
                 clickBodyAction("Choose: ${action.title}")
-                if (cancelWhileReading) {
+                if (finish != Finish.KeyboardCancel) {
                     click(footerButton("Review sharing"))
                 } else {
                     pressReview(MotionEvent.ACTION_CANCEL)
@@ -356,7 +370,7 @@ class LocalSharingDialogLayoutTest {
                     shadowOf(Looper.getMainLooper()).idle()
                     assertTrue(readJob.isCompleted)
                     assertFalse(readJob.isCancelled)
-                    assertEquals("The dismissed read must return a valid review", action, preparedAction)
+                    assertEquals("The dismissed read must return a valid review", action, preparedReview?.approval?.action)
                     assertTrue(sheet.isShowing)
                     assertFalse(sheet.acceptsContentActions)
                     assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
@@ -368,6 +382,48 @@ class LocalSharingDialogLayoutTest {
                 settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                if (finish == Finish.Save) {
+                    click(footerButton("Save approval"))
+                    assertEquals(1, saves)
+                    assertTrue(footerButton("Cancel").isEnabled)
+                    assertFalse(footerButton("Save approval").isEnabled)
+                    assertFalse(footerButton("Save approval").performClick())
+
+                    dialog.bind(enabled = true, busy = true, error = null)
+                    val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Saving permission..." }
+                    reveal(status)
+                    assertNativeLocalCompleteText(status, "Saving permission...")
+                    for (label in listOf("Save approval", "Cancel")) {
+                        val button = footerButton(label)
+                        assertFalse(label, button.isEnabled)
+                        assertFalse(label, button.performClick())
+                    }
+                    assertFalse(actionView("Change selection").isEnabled)
+                    sheet.onBackPressedDispatcher.onBackPressed()
+                    fixture.advanceFrame()
+                    assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                    assertEquals(0, dismissals)
+
+                    // An explicit refusal keeps the review open. An uncertain submission retires it in the owner.
+                    val refusal = "Another account operation is finishing. Try again when it completes."
+                    dialog.bind(enabled = true, busy = false, error = refusal)
+                    val hint = "To review again, choose Change selection."
+                    val guidance = sheet.contentView.nativeLocalParagraphs().single { it.getText() == hint }
+                    reveal(guidance)
+                    assertNativeLocalCompleteText(guidance, hint)
+                    assertFalse(footerButton("Save approval").isEnabled)
+                    assertTrue(footerButton("Cancel").isEnabled)
+                    clickBodyAction("Change selection")
+                    assertFalse(guidance.isAttachedToWindow)
+                    assertTrue(footerButton("Review sharing").isEnabled)
+                    assertEquals(1, reads)
+                    assertEquals(1, saves)
+                    sheet.onBackPressedDispatcher.onBackPressed()
+                    settle("Dismiss after declined Save") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(1, reads)
+                    assertEquals(1, saves)
+                    return@review
+                }
                 captureHeading(actionHeading, "action", "Save approval")
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)

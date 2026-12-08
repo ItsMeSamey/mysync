@@ -103,7 +103,10 @@ internal class NativeLocalSharingDialog(
             }
             if (verificationDetails) detail("Account: ${permission.owner.accountId}")
             if (pending) error("A permission change is unresolved. Reconcile it in Review permissions before creating another approval.")
-            error?.let { error(it) }
+            error?.let {
+                error(it)
+                if (consumed && !busy) detail("To review again, choose Change selection.")
+            }
             readError?.let { error(it) }
             if (choices.isFailure || groups.isFailure) error("Current folders, resources or groups could not be read. Close this dialog and refresh App access.")
             if (busy || loading) {

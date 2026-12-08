@@ -467,10 +467,10 @@ class LocalSharingDialogLayoutTest {
                     val label = button.nativeLocalParagraphs().single { it.getText() == text }
                     assertParagraphPainted(label, decor, ink, checkFooterBackdrop = true)
                 }
-                fun pressFooter(label: String, terminalAction: Int, insideTarget: Boolean = true,
-                    screenY: (Rect) -> Float = { it.exactCenterY() },
+                fun pressButton(button: View, terminalAction: Int, insideTarget: Boolean = true,
+                    whileDown: () -> Unit = {}, screenY: (Rect) -> Float = { it.exactCenterY() },
                 ) {
-                    val button = footerButton(label)
+                    val label = button.nativeLocalLabel()
                     assertTrue(label, button.isEnabled)
                     val bounds = touchTarget(button).nativeLocalBounds()
                     val finger = SharingTestFinger(sheet, bounds.exactCenterX())
@@ -485,21 +485,27 @@ class LocalSharingDialogLayoutTest {
                     fixture.advanceFrame()
                     assertEquals("$label started a read before release", readsBeforePress, reads)
                     assertEquals("$label submitted before release", savesBeforePress, saves)
+                    whileDown()
                     dispatch(terminalAction)
                 }
+                fun pressFooter(label: String, terminalAction: Int, insideTarget: Boolean = true,
+                    screenY: (Rect) -> Float = { it.exactCenterY() },
+                ) = pressButton(footerButton(label), terminalAction, insideTarget, screenY = screenY)
+
                 fun click(view: View) {
                     assertTrue(view.nativeLocalLabel(), view.isEnabled)
                     assertTrue(view.nativeLocalLabel(), view.performClick())
                     fixture.advanceFrame()
                 }
-                fun clickBodyAction(text: String) {
+                fun revealedBodyAction(text: String): View {
                     val view = actionView(text)
                     reveal(view)
                     checkChoiceOutline(view, hasId = false)
                     checkButtonLabel(view, text)
                     checkActionPaint(text, ink = 0xff087e82.toInt(), button = view)
-                    click(view)
+                    return view
                 }
+                fun clickBodyAction(text: String) = click(revealedBodyAction(text))
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
@@ -1267,8 +1273,20 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
-                assertTrue(footerButton("Save approval").isEnabled)
-                clickBodyAction("Change selection")
+                val saveBeforeChange = footerButton("Save approval")
+                assertTrue(saveBeforeChange.isEnabled)
+                val change = revealedBodyAction("Change selection")
+                pressButton(change, MotionEvent.ACTION_UP, whileDown = {
+                    assertSame(change, actionView("Change selection"))
+                    assertSame(saveBeforeChange, footerButton("Save approval"))
+                    assertTrue(saveBeforeChange.isEnabled)
+                    assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                })
+                settle("Change selection released in the review body") {
+                    !actionHeading.isAttachedToWindow &&
+                        decor.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" && it.isEnabled }
+                }
+                assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
                 assertTrue(headings(action.title).isEmpty())
                 assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
                 for (label in listOf("Browser settings", "Collaborators", action.title)) {

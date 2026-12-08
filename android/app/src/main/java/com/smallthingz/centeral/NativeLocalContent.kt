@@ -13,6 +13,7 @@ import com.smallthingz.centeral.nativeui.CenteralTextTone
 import com.smallthingz.centeral.nativeui.CenteralNativeDialog
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import smallthingz.ui.common.NativeSurfaceInputAdmission
+import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeChoiceSemantics
 import smallthingz.ui.components.NativeChip
 import smallthingz.ui.components.NativeCircularProgress
@@ -28,7 +29,7 @@ internal class NativeLocalContent(
     private val ui: CenteralNativeUi,
     val view: LinearLayout = ui.column(),
     private val gapDp: Int = 8,
-    private val wrapContentWidth: Boolean = false,
+    private val wrapContentGravity: Int? = null,
 ) : AutoCloseable {
     private data class RowKey(val kind: String, val id: Any, val occurrence: Int)
     private class Row(
@@ -67,11 +68,12 @@ internal class NativeLocalContent(
     }
 
     private fun rowLayoutParams(child: View): LinearLayout.LayoutParams {
-        val wrap = wrapContentWidth && (child is ParagraphView || child is ButtonSlot)
-        val width = if (wrap) ViewGroup.LayoutParams.WRAP_CONTENT else ViewGroup.LayoutParams.MATCH_PARENT
-        return LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            if (wrap) gravity = Gravity.START
+        if (wrapContentGravity != null && (child is ParagraphView || child is NativeButtonTouchTarget)) {
+            return LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = wrapContentGravity
+            }
         }
+        return LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
     private fun retain(kind: String, id: Any, create: () -> Row): Row {
@@ -128,9 +130,14 @@ internal class NativeLocalContent(
             Unit
         }
         val slot = retain("action", key to tier) {
-            Row(ButtonSlot(ui.context, ui.button(label, enabled, tier, activate)))
-        }.view as ButtonSlot
-        val button = slot.button
+            val target = if (wrapContentGravity == null) {
+                ButtonSlot(ui.context, ui.button(label, enabled, tier, activate))
+            } else {
+                ui.buttonTouchTarget(label, enabled, tier, activate)
+            }
+            Row(target)
+        }.view
+        val button = if (slot is NativeButtonTouchTarget) slot.button else (slot as ButtonSlot).button
         ui.bindButton(button, label, enabled, activate)
         button.contentDescription = accessibilityLabel
         return button
@@ -251,12 +258,12 @@ internal class NativeLocalModal(
     ui: CenteralNativeUi,
     title: String,
     anchor: View? = null,
-    wrapBodyContentWidth: Boolean = false,
+    wrapContentWidth: Boolean = false,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor) {}
-    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentWidth = wrapBodyContentWidth)
-    val actions = NativeLocalContent(ui, handle.actions, gapDp = 6)
+    val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentGravity = if (wrapContentWidth) Gravity.START else null)
+    val actions = NativeLocalContent(ui, handle.actions, gapDp = 6, wrapContentGravity = if (wrapContentWidth) Gravity.END else null)
 
     fun setTitle(title: String) = handle.setTitle(title)
 

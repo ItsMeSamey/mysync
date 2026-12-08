@@ -28,6 +28,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowDialog
 import smallthingz.ui.components.NativeActionSheet
+import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.view.ParagraphView
@@ -145,19 +146,32 @@ class LocalSharingDialogLayoutTest {
                     return view
                 }
                 fun actionView(text: String) = sheet.contentView.nativeLocalActions().single { it.nativeLocalLabel() == text }
+                fun touchTarget(view: View) = (view.parent as NativeButtonTouchTarget).also { assertSame(view, it.button) }
                 fun footerButton(text: String): View {
                     val view = actionView(text)
-                    assertTrue("$text must already be fully visible", view.nativeLocalFullyVisibleIn(sheet.contentView))
+                    val target = touchTarget(view)
+                    assertTrue("$text must already be fully visible", target.nativeLocalFullyVisibleIn(sheet.contentView))
+                    val footer = target.parent as View
+                    if (footer.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                        assertEquals(text, footer.paddingLeft, target.left)
+                    } else {
+                        assertEquals(text, footer.width - footer.paddingRight, target.right)
+                    }
                     val minimumTouchPx = (48f * view.resources.displayMetrics.density).roundToInt()
-                    assertTrue("$text touch target is ${view.width}×${view.height}, expected at least ${minimumTouchPx}px per side",
-                        view.width >= minimumTouchPx && view.height >= minimumTouchPx)
+                    assertTrue("$text touch target is ${target.width}×${target.height}, expected at least ${minimumTouchPx}px per side",
+                        target.width >= minimumTouchPx && target.height >= minimumTouchPx)
+                    if (text == "Cancel" && fontScale == 1f) {
+                        assertTrue("Cancel should use its content width", target.width < footer.width - footer.paddingLeft - footer.paddingRight)
+                        assertTrue("Short label should have finger space above and below its surface",
+                            view.top > 0 && view.bottom < target.height)
+                    }
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
                     return view
                 }
                 fun pressReview(terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
                     val review = footerButton("Review sharing")
                     assertTrue(review.isEnabled)
-                    val bounds = review.nativeLocalBounds()
+                    val bounds = touchTarget(review).nativeLocalBounds()
                     val window = decor.nativeLocalBounds()
                     val finger = MotionEvent.PointerProperties().apply {
                         id = 0
@@ -210,7 +224,7 @@ class LocalSharingDialogLayoutTest {
                         val sheetBounds = sheet.contentView.nativeLocalBounds()
                         val bodyBounds = viewport.nativeLocalBounds()
                         return listOf(primary, "Cancel").map { text ->
-                            val bounds = footerButton(text).nativeLocalBounds()
+                            val bounds = touchTarget(footerButton(text)).nativeLocalBounds()
                             assertFalse("$text overlaps the scrolling body", Rect.intersects(bodyBounds, bounds))
                             bounds.apply { offset(-sheetBounds.left, -sheetBounds.top) }
                         }.also { (primaryBounds, cancelBounds) ->
@@ -230,7 +244,7 @@ class LocalSharingDialogLayoutTest {
                         left += body.paddingLeft
                         right -= body.paddingRight
                     }
-                    val buttonBounds = target.nativeLocalBounds()
+                    val buttonBounds = touchTarget(target).nativeLocalBounds()
                     if (body.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
                         assertEquals(lastAction, available.right, buttonBounds.right)
                     } else {
@@ -266,6 +280,7 @@ class LocalSharingDialogLayoutTest {
                     for (label in listOf(primary, "Cancel")) {
                         val button = actionView(label)
                         footer.put(label, JSONObject().put("layout", bounds(button)).put("clipped", bounds(button, clipped = true))
+                            .put("touchTarget", bounds(touchTarget(button)))
                             .put("enabled", button.isEnabled))
                     }
                     val paragraph = requireNotNull(title.currentParagraph)

@@ -28,6 +28,7 @@ import androidx.lifecycle.LifecycleOwner
 import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
+import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeColorScheme
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeHorizontalSeparator
@@ -205,6 +206,15 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         enabled: Boolean = true,
         tier: CenteralButtonTier,
         onClick: () -> Unit,
+    ): NativeMaterialButtonView = createButton(label, enabled, tier, separateTouchTarget = false, onClick = onClick)
+
+    fun buttonTouchTarget(
+        label: String, enabled: Boolean, tier: CenteralButtonTier, onClick: () -> Unit,
+    ): NativeButtonTouchTarget =
+        NativeButtonTouchTarget(createButton(label, enabled, tier, separateTouchTarget = true, onClick = onClick))
+
+    private fun createButton(
+        label: String, enabled: Boolean, tier: CenteralButtonTier, separateTouchTarget: Boolean, onClick: () -> Unit,
     ): NativeMaterialButtonView {
         checkOpen()
         val recipes = environment.appearance.buttons
@@ -213,9 +223,8 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             CenteralButtonTier.OUTLINED -> recipes.text.copy(surface = recipes.filled.surface)
             CenteralButtonTier.TEXT, CenteralButtonTier.ERROR_TEXT -> recipes.text
         }
-        // Android parents dispatch inside the measured child bounds. Give the standalone
-        // button its full touch height while allowing wrapped labels to grow beyond it.
-        val recipe = baseRecipe.copy(surface = baseRecipe.surface.copy(
+        // A bare button owns its full hit area. A touch target can leave the surface at its natural height.
+        val recipe = if (separateTouchTarget) baseRecipe else baseRecipe.copy(surface = baseRecipe.surface.copy(
             minimumHeightDp = maxOf(baseRecipe.surface.minimumHeightDp, baseRecipe.minimumTouchTargetDp),
         ))
         val view = NativeMaterialButtonView(context, recipe, environment.textDensity,

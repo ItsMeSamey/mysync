@@ -705,10 +705,14 @@ class LocalSharingDialogLayoutTest {
                     fun controls() = sheet.contentView.nativeLocalActions().map { it.nativeLocalLabel() to it.isEnabled }.toList()
                     val initialControls = controls()
                     val box = viewport.nativeLocalBounds()
+                    val window = decor.nativeLocalBounds()
+                    val viewportInWindow = Rect(box).apply { offset(-window.left, -window.top) }
                     assertTrue(viewport.nativeLocalFullyVisibleIn(decor))
                     fun checkDrag() {
                         val moved = viewport.scrollY - initialScroll
                         assertTrue("The body did not scroll under the finger", moved > 0)
+                        assertEquals("Scrolling content must not move the captured viewport", viewportInWindow,
+                            viewport.sharingWindowBounds(window, clipped = true))
                         assertFalse("Sharing text must scroll without a platform scrollbar", viewport.isVerticalScrollBarEnabled)
                         assertEquals(initialTitleTop - moved, title.nativeLocalBounds().top - viewport.nativeLocalBounds().top)
                         assertEquals("Scrolling reflowed the heading: ${title.getText()}", initialLayout, title.headingLayout())
@@ -1031,10 +1035,7 @@ class LocalSharingDialogLayoutTest {
                     check(!Files.exists(sidecar)) { "Sharing geometry already exists at $sidecar" }
                     val window = decor.nativeLocalBounds()
                     fun bounds(view: View, clipped: Boolean = false): JSONArray {
-                        val box = Rect(0, 0, view.width, view.height)
-                        if (clipped && !view.getLocalVisibleRect(box)) box.setEmpty()
-                        val position = view.nativeLocalBounds()
-                        box.offset(position.left - window.left, position.top - window.top)
+                        val box = view.sharingWindowBounds(window, clipped)
                         return JSONArray(listOf(box.left, box.top, box.right, box.bottom))
                     }
                     val footer = JSONObject()
@@ -1092,7 +1093,7 @@ class LocalSharingDialogLayoutTest {
                             if (rtl) put("mountedRtl", title.layoutDirection == View.LAYOUT_DIRECTION_RTL &&
                                 viewport.layoutDirection == View.LAYOUT_DIRECTION_RTL)
                         }
-                        .put("bodyScrollYPx", viewport.scrollY)
+                        .put("bodyScrollYPx", viewport.scrollY).put("viewportClipCoordinates", "windowPx")
                         .put("viewport", bounds(viewport, clipped = true)).put("title", bounds(title))
                         .put("titleClip", bounds(title, clipped = true)).put("inTouchMode", decor.isInTouchMode)
                         .put("layoutInputStyle", inputStyle)
@@ -2056,6 +2057,19 @@ class LocalSharingDialogLayoutTest {
             bitmap.recycle()
         }
     }
+}
+
+// getLocalVisibleRect returns scrolled content coordinates, while getLocationOnScreen
+// locates the view's frame. Remove this view's scroll only: the location already
+// accounts for scrolling ancestors (including the parent of a heading).
+private fun View.sharingWindowBounds(window: Rect, clipped: Boolean): Rect {
+    val box = Rect(0, 0, width, height)
+    if (clipped) {
+        if (getLocalVisibleRect(box)) box.offset(-scrollX, -scrollY) else box.setEmpty()
+    }
+    val position = nativeLocalBounds()
+    box.offset(position.left - window.left, position.top - window.top)
+    return box
 }
 
 /** A single on-screen finger, dispatched through the dialog window (not straight to a scroll view). */

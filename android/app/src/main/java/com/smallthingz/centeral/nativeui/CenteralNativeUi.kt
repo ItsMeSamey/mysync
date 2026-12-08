@@ -28,6 +28,8 @@ import androidx.lifecycle.LifecycleOwner
 import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
+import smallthingz.ui.components.NativeButtonColorRole
+import smallthingz.ui.components.NativeButtonPalette
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeColorScheme
 import smallthingz.ui.components.NativeGroupLayout
@@ -64,6 +66,20 @@ internal enum class CenteralTextTone {
 
 internal enum class CenteralButtonTier { FILLED, OUTLINED, TEXT, ERROR_TEXT, TEXT_SMALL_CORNERS }
 
+// The stock sharing footer inherits Centeral's colors, not the system accent or window grain.
+private fun resolveSharingFooterPalette(palette: NativeColorScheme, dark: Boolean) = NativeButtonPalette(
+    accent = if (dark) 0xFF76D3CC.toInt() else 0xFF087E82.toInt(),
+    onAccent = if (dark) 0xFF172D30.toInt() else Color.WHITE,
+    content = if (dark) 0xFFE7F0EF.toInt() else 0xFF172D30.toInt(),
+    muted = CenteralTextTone.SHARING_SUPPORTING.color(palette, dark),
+    quietSurface = palette.buttonPalette.quietSurface,
+    tonalSurface = palette.buttonPalette.tonalSurface,
+    onTonal = palette.buttonPalette.onTonal,
+    errorSurface = palette.buttonPalette.errorSurface,
+    onError = palette.buttonPalette.onError,
+    raisedSurface = palette.buttonPalette.raisedSurface,
+)
+
 internal fun NativeMaterialButtonView.decorateMergedAccessibility(
     onFocusHandled: (() -> Unit)? = null,
     updateNode: (AccessibilityNodeInfo) -> Unit = {},
@@ -93,6 +109,8 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
     val scope: CoroutineScope get() = runtime.scope
 
     private var darkTheme = dark
+    private var sharingFooterPalette = resolveSharingFooterPalette(environment.palette, dark)
+
     private var closed = false
     private var windowBinding: WindowBinding? = null
     private val backdrop = ReverbDesign.windowBackdrop(environment.palette)
@@ -143,6 +161,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         darkTheme = dark
         val next = environment.withPalette(ReverbDesign.appearance.resolveColorScheme(context, dark))
         environment = next
+        sharingFooterPalette = resolveSharingFooterPalette(next.palette, dark)
         ReverbDesign.bindWindowBackdrop(backdrop, next.palette)
         windowBinding?.root?.let(::applyNavigationAppearance)
         for ((view, control) in controls.toMap()) {
@@ -224,8 +243,17 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
     ): NativeButtonTouchTarget =
         NativeButtonTouchTarget(createButton(label, enabled, tier, separateTouchTarget = true, onClick = onClick))
 
+    fun sharingFooterTarget(
+        label: String, enabled: Boolean, tier: CenteralButtonTier, onClick: () -> Unit,
+    ): NativeButtonTouchTarget {
+        require(tier == CenteralButtonTier.FILLED || tier == CenteralButtonTier.TEXT)
+        return NativeButtonTouchTarget(createButton(label, enabled, tier,
+            separateTouchTarget = true, sharingFooter = true, onClick = onClick))
+    }
+
     private fun createButton(
-        label: String, enabled: Boolean, tier: CenteralButtonTier, separateTouchTarget: Boolean, onClick: () -> Unit,
+        label: String, enabled: Boolean, tier: CenteralButtonTier, separateTouchTarget: Boolean,
+        sharingFooter: Boolean = false, onClick: () -> Unit,
     ): NativeMaterialButtonView {
         checkOpen()
         val recipes = environment.appearance.buttons
@@ -236,9 +264,16 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             CenteralButtonTier.TEXT, CenteralButtonTier.ERROR_TEXT -> recipes.text
         }
         // A bare button owns its full hit area. A touch target can leave the surface at its natural height.
-        val recipe = if (separateTouchTarget) baseRecipe else baseRecipe.copy(surface = baseRecipe.surface.copy(
-            minimumHeightDp = maxOf(baseRecipe.surface.minimumHeightDp, baseRecipe.minimumTouchTargetDp),
-        ))
+        val recipe = when {
+            sharingFooter -> baseRecipe.copy(disabledPaint = baseRecipe.disabledPaint.copy(
+                content = NativeButtonColorRole.MUTED,
+                containerOpacity = if (tier == CenteralButtonTier.FILLED) 0.1f else null,
+            ))
+            separateTouchTarget -> baseRecipe
+            else -> baseRecipe.copy(surface = baseRecipe.surface.copy(
+                minimumHeightDp = maxOf(baseRecipe.surface.minimumHeightDp, baseRecipe.minimumTouchTargetDp),
+            ))
+        }
         val view = NativeMaterialButtonView(context, recipe, environment.textDensity,
             environment.sharedFontResolver, onClick = {})
         val outline = if (tier == CenteralButtonTier.OUTLINED) GradientDrawable().also {
@@ -246,7 +281,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             it.setColor(Color.TRANSPARENT)
             view.background = it
         } else null
-        val control = ButtonControl(view, label, enabled, onClick, outline, tier)
+        val control = ButtonControl(view, label, enabled, onClick, outline, tier, sharingFooter)
         controls[view] = control
         control.rebind(environment)
         return view
@@ -434,6 +469,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         var onClick: () -> Unit,
         private val outline: GradientDrawable?,
         private val tier: CenteralButtonTier,
+        private val sharingFooter: Boolean,
     ) : Control {
         private var outlineWidth = -1
         private var outlineColor = 0
@@ -451,8 +487,11 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             }
             // The text recipe uses accent for its enabled label and indication. Removal
             // calls for error itself, not the destructive recipe's on-error-container ink.
-            val colors = if (tier == CenteralButtonTier.ERROR_TEXT && enabled)
-                palette.buttonPalette.copy(accent = palette.error) else palette.buttonPalette
+            val colors = when {
+                sharingFooter -> sharingFooterPalette
+                tier == CenteralButtonTier.ERROR_TEXT && enabled -> palette.buttonPalette.copy(accent = palette.error)
+                else -> palette.buttonPalette
+            }
             view.bind(label, enabled, colors) {
                 if (!closed && enabled && controls[view] === this) onClick()
             }

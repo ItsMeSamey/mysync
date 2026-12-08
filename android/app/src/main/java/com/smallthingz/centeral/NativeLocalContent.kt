@@ -25,12 +25,16 @@ import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.TextStyle
 import smallthingz.ui.text.view.ParagraphView
 
+internal typealias LocalButtonTargetFactory =
+    (String, Boolean, CenteralButtonTier, () -> Unit) -> NativeButtonTouchTarget
+
 /** Retains control instances, text selection and focus across binds of a review's visible rows. */
 internal class NativeLocalContent(
     private val ui: CenteralNativeUi,
     val view: LinearLayout = ui.column(),
     private val gapDp: Int = 8,
     private val wrapContentGravity: Int? = null,
+    private val createTarget: LocalButtonTargetFactory? = null,
 ) : AutoCloseable {
     private data class RowKey(val kind: String, val id: Any, val occurrence: Int)
     private data class TextKey(val id: Any, val role: NativeTypographyRole, val tone: CenteralTextTone, val style: TextStyle?)
@@ -138,10 +142,10 @@ internal class NativeLocalContent(
             Unit
         }
         val slot = retain("action", key to tier) {
-            val target = if (wrapContentGravity == null) {
-                ButtonSlot(ui.context, ui.button(label, enabled, tier, activate))
-            } else {
-                ui.buttonTouchTarget(label, enabled, tier, activate)
+            val target = when {
+                createTarget != null -> createTarget.invoke(label, enabled, tier, activate)
+                wrapContentGravity == null -> ButtonSlot(ui.context, ui.button(label, enabled, tier, activate))
+                else -> ui.buttonTouchTarget(label, enabled, tier, activate)
             }
             Row(target)
         }.view
@@ -269,11 +273,13 @@ internal class NativeLocalModal(
     anchor: View? = null,
     wrapContentWidth: Boolean = false,
     pinHeader: Boolean = false,
+    createFooterTarget: LocalButtonTargetFactory? = null,
     onDismiss: () -> Unit,
 ) : AutoCloseable {
     private val handle: CenteralNativeDialog = ui.dialog(title, onDismiss, anchor, pinHeader = pinHeader) {}
     val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentGravity = if (wrapContentWidth) Gravity.START else null)
-    val actions = NativeLocalContent(ui, handle.actions, gapDp = 6, wrapContentGravity = if (wrapContentWidth) Gravity.END else null)
+    val actions = NativeLocalContent(ui, handle.actions, gapDp = 6,
+        wrapContentGravity = if (wrapContentWidth) Gravity.END else null, createTarget = createFooterTarget)
 
     fun setMinimumMeasuredBodyHeight(measure: () -> Int) {
         handle.minimumMeasuredBodyHeight = measure

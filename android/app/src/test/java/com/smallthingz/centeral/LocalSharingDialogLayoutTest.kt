@@ -12,6 +12,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import androidx.core.view.ViewCompat
@@ -36,6 +37,7 @@ import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeCircularProgress
+import smallthingz.ui.components.NativeHorizontalSeparator
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.font.FontFamily
 import smallthingz.ui.text.style.LineHeightStyle
@@ -211,6 +213,40 @@ class LocalSharingDialogLayoutTest {
                 }
                 fun headings(text: String) = sheet.contentView.nativeLocalParagraphs().filter {
                     it.getText() == text && ViewCompat.isAccessibilityHeading(it)
+                }
+                fun sectionDivider(nextTitle: String): NativeHorizontalSeparator {
+                    val title = headings(nextTitle).single()
+                    val column = title.parent as ViewGroup
+                    return column.getChildAt(column.indexOfChild(title) - 1) as NativeHorizontalSeparator
+                }
+                fun checkSectionDivider(nextTitle: String, dark: Boolean): NativeHorizontalSeparator {
+                    val line = sectionDivider(nextTitle)
+                    reveal(line)
+                    val column = line.parent as ViewGroup
+                    assertEquals(column.paddingLeft, line.left)
+                    assertEquals(column.width - column.paddingRight, line.right)
+                    val density = line.resources.displayMetrics.density
+                    assertEquals(density.roundToInt(), line.height)
+                    assertEquals((10 * density).roundToInt(), headings(nextTitle).single().top - line.bottom)
+                    // At mdpi both ends and the center of the actual visible rule must carry stock ink.
+                    val panel = sheet.contentView
+                    val panelRect = panel.nativeLocalBounds()
+                    val ruleRect = line.nativeLocalBounds()
+                    val bit = Bitmap.createBitmap(line.width, line.height, Bitmap.Config.ARGB_8888)
+                    val ink = if (dark) Color.rgb(0x30, 0x46, 0x4b) else Color.rgb(0xd6, 0xe0, 0xdd)
+                    try {
+                        settle("Painted divider before $nextTitle") {
+                            bit.eraseColor(Color.TRANSPARENT)
+                            panel.draw(Canvas(bit).apply {
+                                translate((panelRect.left - ruleRect.left).toFloat(), (panelRect.top - ruleRect.top).toFloat())
+                            })
+                            bit.getPixel(0, 0) == ink && bit.getPixel(bit.width / 2, 0) == ink &&
+                                bit.getPixel(bit.width - 1, 0) == ink
+                        }
+                    } finally {
+                        bit.recycle()
+                    }
+                    return line
                 }
                 fun checkBodyText(text: String, size: TextUnit, leading: TextUnit, tracking: TextUnit) {
                     val label = sheet.contentView.nativeLocalParagraphs().single { it.getText() == text }
@@ -626,6 +662,7 @@ class LocalSharingDialogLayoutTest {
                     checkBodyText("Saving updates this app's permissions and may close its active connections or published services.",
                         12.sp, 16.sp, 0.4.sp)
                 }
+                if (finish == Finish.KeyboardCancel) checkSectionDivider("Group", dark = false)
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)
@@ -759,6 +796,7 @@ class LocalSharingDialogLayoutTest {
                 }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                if (finish == Finish.Save) checkSectionDivider("Who has access in this group", dark = false)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)
                     checkTightViewport(actionHeading, "Save approval")
@@ -771,6 +809,7 @@ class LocalSharingDialogLayoutTest {
                     val verification = "Show verification details"
                     val originalVerification = actionView(verification)
                     val originalTitle = dialogTitleView()
+                    val originalDivider = sectionDivider("Group")
                     val size = packageHeading.width to packageHeading.height
                     val probe = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
                     val pixels = IntArray(size.first * size.second)
@@ -795,6 +834,8 @@ class LocalSharingDialogLayoutTest {
                             checkActionPaint(verification, ink = primaryInk, button = originalVerification)
                             checkActionPaint("Cancel", ink = primaryInk)
                             checkActionPaint("Review sharing", ink = if (dark) 0xff172d30.toInt() else Color.WHITE)
+                            assertSame(originalDivider, checkSectionDivider("Group", dark))
+                            reveal(packageHeading)
                         }
                     } finally {
                         probe.recycle()

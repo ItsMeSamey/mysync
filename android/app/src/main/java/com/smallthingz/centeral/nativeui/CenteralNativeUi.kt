@@ -241,8 +241,14 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         })
     }
 
-    fun divider(): View = track(NativeHorizontalSeparator(context),
-        rebind = { view, next -> view.setColor(next.palette.outlineVariant) })
+    fun divider(sharingReview: Boolean = false): View = track(NativeHorizontalSeparator(context)) { view, next ->
+        // Stock sharing uses CenteralTheme's outlineVariant, not the platform accent palette.
+        view.setColor(when {
+            !sharingReview -> next.palette.outlineVariant
+            darkTheme -> 0xFF30464B.toInt()
+            else -> 0xFFD6E0DD.toInt()
+        })
+    }
 
     fun button(label: String, enabled: Boolean = true, onClick: () -> Unit): NativeMaterialButtonView =
         button(label, enabled, CenteralButtonTier.FILLED, onClick)

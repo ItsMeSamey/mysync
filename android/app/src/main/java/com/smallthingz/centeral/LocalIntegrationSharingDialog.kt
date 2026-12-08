@@ -145,7 +145,7 @@ internal class NativeLocalSharingDialog(
                     }
                     if (verificationDetails) item.resources.forEach { detail(localPermissionDisplayId(it.resourceId)) }
                 }
-                divider("groups")
+                divider("groups", sharingReview = true)
                 sectionTitle("Group")
                 if (groups.getOrDefault(emptyList()).isEmpty()) bodyText("No groups you manage are available.")
                 for (group in groups.getOrDefault(emptyList())) {
@@ -183,7 +183,7 @@ internal class NativeLocalSharingDialog(
                         detail("${localPermissionDisplayId(resource.resourceId)}\n${resource.expectedPublicKey}")
                     }
                 }
-                divider("reviewed access")
+                divider("reviewed access", sharingReview = true)
                 sectionTitle("Who has access in this group")
                 confirmed.group.members.forEach { member ->
                     detail("${member.publicKey}\n${member.role.label}: ${member.role.description}")

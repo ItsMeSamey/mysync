@@ -215,8 +215,8 @@ internal class NativeLocalContent(
         if (identity.text.toString() != value) identity.text = value
     }
 
-    fun divider(key: Any) {
-        retain("separator", key) { Row(ui.divider()) }
+    fun divider(key: Any, sharingReview: Boolean = false) {
+        retain(if (sharingReview) "sharing-separator" else "separator", key) { Row(ui.divider(sharingReview)) }
     }
 
     fun progress(diameterDp: Int = 24, decorative: Boolean = true) =

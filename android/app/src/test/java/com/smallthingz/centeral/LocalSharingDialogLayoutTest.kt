@@ -579,6 +579,7 @@ class LocalSharingDialogLayoutTest {
                     fun checkDrag() {
                         val moved = viewport.scrollY - initialScroll
                         assertTrue("The body did not scroll under the finger", moved > 0)
+                        assertFalse("Sharing text must scroll without a platform scrollbar", viewport.isVerticalScrollBarEnabled)
                         assertEquals(initialTitleTop - moved, title.nativeLocalBounds().top - viewport.nativeLocalBounds().top)
                         assertEquals(initialDialogTitle, dialogTitleBounds())
                         assertEquals(initialFooter, footerBounds())

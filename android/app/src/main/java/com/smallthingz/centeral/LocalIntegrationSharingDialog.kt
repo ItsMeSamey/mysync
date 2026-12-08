@@ -74,6 +74,8 @@ internal class NativeLocalSharingDialog(
     ) {
         if (!closed && !busy) onDismiss()
     }.apply {
+        // The stock scrolling text column has no platform scrollbar over its content.
+        (body.view.parent as? ScrollView)?.isVerticalScrollBarEnabled = false
         setMinimumMeasuredBodyHeight {
             maxOf(packageHeading?.measuredHeight ?: 0, actionHeading?.measuredHeight ?: 0)
         }

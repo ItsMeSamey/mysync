@@ -100,6 +100,16 @@ class LocalSharingDialogLayoutTest {
         assertEquals(message, View.ACCESSIBILITY_LIVE_REGION_POLITE, node.liveRegion)
     }
 
+    private data class HeadingLine(val end: Int, val left: Float, val right: Float, val baseline: Float)
+
+    private fun ParagraphView.headingLayout(): Pair<Int, List<HeadingLine>> {
+        val layout = requireNotNull(currentParagraph)
+        return width to List(layout.lineCount) { line ->
+            HeadingLine(layout.getLineEnd(line), layout.getLineLeft(line), layout.getLineRight(line),
+                layout.getLineBaseline(line))
+        }
+    }
+
     private fun paragraphGeometry(paragraph: Paragraph): JSONObject {
         val lines = JSONArray()
         repeat(paragraph.lineCount) { line ->
@@ -549,14 +559,6 @@ class LocalSharingDialogLayoutTest {
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
-                    data class HeadingLine(val end: Int, val left: Float, val right: Float, val baseline: Float)
-                    fun headingLayout(): Pair<Int, List<HeadingLine>> {
-                        val layout = requireNotNull(title.currentParagraph)
-                        return title.width to List(layout.lineCount) { line ->
-                            HeadingLine(layout.getLineEnd(line), layout.getLineLeft(line), layout.getLineRight(line),
-                                layout.getLineBaseline(line))
-                        }
-                    }
                     val dialogTitle = dialogTitleView()
                     fun dialogTitleBounds(): Rect {
                         assertTrue("Dialog title is clipped", dialogTitle.nativeLocalFullyVisibleIn(decor))
@@ -587,7 +589,7 @@ class LocalSharingDialogLayoutTest {
                     val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
-                    val initialLayout = headingLayout()
+                    val initialLayout = title.headingLayout()
                     // For these mdpi Latin titleMedium samples, 2x maps 16sp to 28px.
                     // The 24sp line height keeps the 24:16 ratio (42px), not 24sp scaled independently.
                     val baselineStep = when (fontScale) {
@@ -610,7 +612,7 @@ class LocalSharingDialogLayoutTest {
                         assertTrue("The body did not scroll under the finger", moved > 0)
                         assertFalse("Sharing text must scroll without a platform scrollbar", viewport.isVerticalScrollBarEnabled)
                         assertEquals(initialTitleTop - moved, title.nativeLocalBounds().top - viewport.nativeLocalBounds().top)
-                        assertEquals("Scrolling reflowed the heading: ${title.getText()}", initialLayout, headingLayout())
+                        assertEquals("Scrolling reflowed the heading: ${title.getText()}", initialLayout, title.headingLayout())
                         assertEquals(initialDialogTitle, dialogTitleBounds())
                         assertEquals(initialFooter, footerBounds())
                         assertEquals(before, Triple(reads, saves, dismissals))
@@ -641,9 +643,63 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
                     reveal(title)
-                    assertEquals(initialLayout, headingLayout())
+                    assertEquals(initialLayout, title.headingLayout())
                     assertEquals(initialDialogTitle, dialogTitleBounds())
                     assertEquals(initialFooter, footerBounds())
+                }
+
+                fun checkConfirmedWidthChange(title: ParagraphView) {
+                    val panel = sheet.contentView
+                    val style = sheet.style
+                    val width = panel.width
+                    val viewport = bodyViewport(title)
+                    val original = title.headingLayout()
+                    val originalHeight = title.height
+                    val save = footerButton("Save approval")
+                    val cancel = footerButton("Cancel")
+                    fun footerBounds() = listOf(save, cancel).map { touchTarget(it).nativeLocalBounds() }
+                    val before = footerBounds()
+                    // Cross a real measured line break, not one guessed from sp or a font file.
+                    // Change only the panel cap: let the mounted host and both scrollports lay out.
+                    val density = style.textDensity.density
+                    val gutter = width - viewport.width
+                    val lineWidth = original.second.maxOf { it.right - it.left }
+                    val cap = gutter + lineWidth.toInt() - (8f * density).roundToInt()
+                    assertTrue("Expected a narrower panel with room for both controls", cap in (gutter + 1) until width)
+                    fun checkConfirmation() {
+                        assertTrue(sheet.acceptsContentActions)
+                        // Inspect the footer before revealing the title; scrolling to read it must not
+                        // be needed to recover Save or Cancel after remeasure.
+                        assertSame(save, footerButton("Save approval"))
+                        assertSame(cancel, footerButton("Cancel"))
+                        assertTrue(save.isEnabled && cancel.isEnabled)
+                        for (button in listOf(save, cancel)) {
+                            assertTrue(button.nativeLocalLabel(), touchTarget(button).nativeLocalFullyVisibleIn(decor))
+                        }
+                        checkFooterEnd("Save approval")
+                        assertSame(title, heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = true))
+                        assertSame(viewport, bodyViewport(title))
+                        assertEquals(1, reads)
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                    }
+                    try {
+                        sheet.updateStyle(style.copy(recipe = style.recipe.copy(maxWidthDp = cap / density)))
+                        settle("Narrow confirmed panel") { panel.width == cap }
+                        checkConfirmation()
+                        assertEquals(cap - gutter, viewport.width)
+                        val narrow = title.headingLayout()
+                        assertTrue("Action title did not get a narrower measure", narrow.first < original.first)
+                        assertNotEquals("Action title kept its old line breaks at the narrower width",
+                            original.second.map { it.end }, narrow.second.map { it.end })
+                    } finally {
+                        sheet.updateStyle(style)
+                    }
+                    settle("Restore confirmed panel") { panel.width == width }
+                    checkConfirmation()
+                    assertEquals(original, title.headingLayout())
+                    assertEquals(originalHeight, title.height)
+                    assertEquals(before, footerBounds())
                 }
 
                 fun checkTightViewport(title: ParagraphView, primary: String) {
@@ -1276,10 +1332,14 @@ class LocalSharingDialogLayoutTest {
                 if (finish == Finish.Save) checkSectionDivider("Who has access in this group", dark = false)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)
+                    checkConfirmedWidthChange(actionHeading)
                     checkTightViewport(actionHeading, "Save approval")
                     checkOversizedFooter(actionHeading, "Save approval")
                     clickBodyAction("Change selection")
                     settle("Return to choices") { !actionHeading.isAttachedToWindow }
+                    for (selection in listOf("Browser settings", "Collaborators", action.title)) {
+                        assertTrue(actionView("Selected: $selection").isEnabled)
+                    }
                     checkTightViewport(packageHeading, "Review sharing")
                     reveal(packageHeading)
                     val originalReview = footerButton("Review sharing")

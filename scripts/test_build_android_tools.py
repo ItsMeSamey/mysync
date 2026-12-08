@@ -718,5 +718,130 @@ class LocalPropertiesSdkTests(unittest.TestCase):
                         self.assert_build_handoff(helper, expected, configured, use_default=True)
 
 
+class AndroidBackupRuleTests(unittest.TestCase):
+    PRIVATE_DOMAINS = (
+        "root", "file", "database", "sharedpref", "external",
+        "device_root", "device_file", "device_database", "device_sharedpref",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.helper = load_helper("centeral")
+        resource_dir = cls.helper.ROOT / "android/app/src/main/res/xml"
+        cls.source_rules = {
+            name: (resource_dir / name).read_bytes()
+            for name in ("data_extraction_rules.xml", "backup_rules.xml")
+        }
+
+    def setUp(self):
+        temporary_root = FAMILY / "centeral" / ".tmp"
+        temporary_root.mkdir(exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix="backup-rules-", dir=temporary_root)
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        self.resource_dir = self.project / "android/app/src/main/res/xml"
+        self.resource_dir.mkdir(parents=True)
+        self.write_rules()
+
+    def write_rules(self):
+        for name, body in self.source_rules.items():
+            (self.resource_dir / name).write_bytes(body)
+
+    def validate_fixture(self):
+        with patch.object(self.helper, "ROOT", self.project):
+            self.helper.validate_android_backup_rules()
+
+    def test_current_backup_resources_exclude_all_private_domains(self):
+        self.assertEqual(set(self.PRIVATE_DOMAINS), self.helper.ANDROID_BACKUP_DOMAINS)
+        self.helper.validate_android_backup_rules()
+
+    def test_backup_rules_reject_unrecognized_document_roots(self):
+        for name, expected in (
+            ("data_extraction_rules.xml", "data-extraction-rules"),
+            ("backup_rules.xml", "full-backup-content"),
+        ):
+            for tag in ("backup-rules", "{urn:wrong-backup-format}" + expected):
+                with self.subTest(resource=name, root=tag):
+                    self.write_rules()
+                    path = self.resource_dir / name
+                    document = self.helper.ET.parse(path)
+                    document.getroot().tag = tag
+                    document.write(path, encoding="utf-8", xml_declaration=True)
+                    with self.assertRaisesRegex(SystemExit, "must use <" + expected + ">"):
+                        self.validate_fixture()
+
+    def test_backup_rules_require_all_private_domains_at_root(self):
+        for name, section, diagnostic in (
+            ("data_extraction_rules.xml", "cloud-backup", "Android cloud-backup"),
+            ("data_extraction_rules.xml", "device-transfer", "Android device-transfer"),
+            ("backup_rules.xml", None, "Android legacy backup rules"),
+        ):
+            for domain in self.PRIVATE_DOMAINS:
+                for mutation in ("remove", "narrow"):
+                    with self.subTest(resource=name, section=section, domain=domain, change=mutation):
+                        self.write_rules()
+                        path = self.resource_dir / name
+                        document = self.helper.ET.parse(path)
+                        root = document.getroot()
+                        parent = root if section is None else root.find(section)
+                        self.assertIsNotNone(parent)
+                        rule = next(node for node in parent.findall("exclude")
+                                    if node.get("domain") == domain and node.get("path") == ".")
+                        if mutation == "remove":
+                            parent.remove(rule)
+                        else:
+                            rule.set("path", "only-this-subdirectory")
+                        document.write(path, encoding="utf-8", xml_declaration=True)
+                        with self.assertRaisesRegex(SystemExit, diagnostic + ".*missing: " + domain):
+                            self.validate_fixture()
+
+    def test_backup_rules_require_both_transfer_sections(self):
+        for section in ("cloud-backup", "device-transfer"):
+            with self.subTest(section=section):
+                self.write_rules()
+                path = self.resource_dir / "data_extraction_rules.xml"
+                document = self.helper.ET.parse(path)
+                root = document.getroot()
+                node = root.find(section)
+                self.assertIsNotNone(node)
+                root.remove(node)
+                document.write(path, encoding="utf-8", xml_declaration=True)
+                with self.assertRaisesRegex(SystemExit, "missing " + section):
+                    self.validate_fixture()
+
+    def test_build_preflight_checks_backup_rules_before_sdk_access(self):
+        for relative in ("android/app/src/main/AndroidManifest.xml",
+                         "android/app/src/debug/AndroidManifest.xml"):
+            destination = self.project / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((self.helper.ROOT / relative).read_bytes())
+
+        boundary = RuntimeError("synthetic SDK boundary; no SDK access")
+        with patch.object(self.helper, "ROOT", self.project), patch.object(
+            self.helper, "android_sdk", side_effect=boundary
+        ) as sdk, patch.object(
+            self.helper.subprocess, "run", side_effect=AssertionError("external tool invoked")
+        ) as command:
+            with self.assertRaises(RuntimeError) as reached:
+                self.helper.build_android()
+            self.assertIs(reached.exception, boundary)
+            sdk.assert_called_once_with()
+            command.assert_not_called()
+            sdk.reset_mock()
+
+            for name, expected in (("data_extraction_rules.xml", "data-extraction-rules"),
+                                   ("backup_rules.xml", "full-backup-content")):
+                with self.subTest(resource=name):
+                    self.write_rules()
+                    path = self.resource_dir / name
+                    document = self.helper.ET.parse(path)
+                    document.getroot().tag = "backup-rules"
+                    document.write(path, encoding="utf-8", xml_declaration=True)
+                    with self.assertRaisesRegex(SystemExit, "must use <" + expected + ">"):
+                        self.helper.build_android()
+                    sdk.assert_not_called()
+                    command.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

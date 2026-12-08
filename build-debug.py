@@ -276,6 +276,8 @@ def validate_android_backup_rules() -> None:
         }
 
     data_rules = ET.parse(resource_dir / "data_extraction_rules.xml").getroot()
+    if data_rules.tag != "data-extraction-rules":
+        fail("Android data extraction rules must use <data-extraction-rules>")
     for section_name in ("cloud-backup", "device-transfer"):
         section = data_rules.find(section_name)
         if section is None:
@@ -288,6 +290,8 @@ def validate_android_backup_rules() -> None:
             )
 
     legacy_rules = ET.parse(resource_dir / "backup_rules.xml").getroot()
+    if legacy_rules.tag != "full-backup-content":
+        fail("Android legacy backup rules must use <full-backup-content>")
     missing = ANDROID_BACKUP_DOMAINS - excluded_domains(legacy_rules)
     if missing:
         fail(

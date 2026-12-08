@@ -815,6 +815,25 @@ class LocalSharingDialogLayoutTest {
                     Files.newBufferedWriter(sidecar, Charsets.UTF_8, CREATE_NEW).use { it.write(geometry.toString(2)) }
                 }
 
+                fun retryRestoredSelection(onPending: () -> Unit = {}) {
+                    val previousJob = readJob
+                    assertTrue(previousJob.isCompleted)
+                    assertEquals(1, reads)
+                    releaseRead = CompletableDeferred()
+                    pressFooter("Review sharing", MotionEvent.ACTION_UP)
+                    settle("Pending explicit retry") { reads == 2 && !actionView("Review sharing").isEnabled }
+                    assertNotSame(previousJob, readJob)
+                    assertFalse(readJob.isCompleted)
+                    assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                    onPending()
+                    assertTrue(releaseRead.complete(Unit))
+                    settle("Confirmed retry") {
+                        decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled && it.width > 0 }
+                    }
+                    heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = true)
+                    assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
+                }
+
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
                     mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
                 if (rtl) {
@@ -1027,9 +1046,32 @@ class LocalSharingDialogLayoutTest {
                             assertEquals(1, reads)
                             assertEquals(0, saves)
                             assertEquals(0, dismissals)
+                            if (backDuringRead) {
+                                val discarded = requireNotNull(preparedReview)
+                                assertEquals("reviewed", discarded.approval.expectedGroupRevision)
+                                // Same choices, different reply. Enabling Save alone can't distinguish stale details.
+                                response.getJSONObject("data").put("revision", "after-back")
+                                retryRestoredSelection()
+                                assertNotSame(discarded, preparedReview)
+                                assertEquals("after-back", preparedReview?.approval?.expectedGroupRevision)
+                                fun revisions() = sheet.contentView.nativeLocalParagraphs().filter {
+                                    it.getText().startsWith("Reviewed revision: ")
+                                }
+                                assertTrue(revisions().isEmpty())
+                                val disclosure = actionView("Show verification details")
+                                reveal(disclosure)
+                                pressButton(disclosure, MotionEvent.ACTION_UP)
+                                settle("Review revision disclosed") { revisions().size == 1 }
+                                val revision = revisions().single()
+                                reveal(revision)
+                                assertNativeLocalCompleteText(revision, "Reviewed revision: \"after-back\"")
+                                assertTrue(footerButton("Save approval").isEnabled)
+                                assertSame(cancel, footerButton("Cancel"))
+                            }
                             pressFooter("Cancel", MotionEvent.ACTION_UP)
                         }
                         settle("Accepted cancel") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(if (backDuringRead) 2 else 1, reads)
                         assertEquals(0, saves)
                         return@review
                     }
@@ -1087,16 +1129,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(readingPosition, viewport.scrollY)
                     assertSame(status, decor.nativeLocalParagraphs().single { it.getText() == diagnostic })
                     assertEquals(pendingFooter, footerTargets())
-                    releaseRead = CompletableDeferred()
-                    pressFooter("Review sharing", MotionEvent.ACTION_UP)
-                    settle("Pending explicit retry") { reads == 2 && !actionView("Review sharing").isEnabled }
-                    assertFalse(status.isAttachedToWindow)
-                    assertTrue(releaseRead.complete(Unit))
-                    settle("Confirmed retry") {
-                        decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled && it.width > 0 }
-                    }
-                    heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = true)
-                    assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
+                    retryRestoredSelection { assertFalse(status.isAttachedToWindow) }
                     pressFooter("Cancel", MotionEvent.ACTION_UP)
                     settle("Retried review dismissed") { !sheet.isShowing && dismissals == 1 }
                     assertEquals(2, reads)

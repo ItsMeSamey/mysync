@@ -1,5 +1,8 @@
 package com.smallthingz.centeral
 
+import android.view.Gravity
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.LinearLayout
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import kotlinx.coroutines.Job
@@ -92,7 +95,7 @@ internal class NativeLocalSharingDialog(
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
         modal.body.render {
-            text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
+            reviewHeading(permission.principal.packageName)
             text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             small("Saving updates this app's permissions and may close its active connections or published services.")
             action(if (verificationDetails) "Hide verification details" else "Show verification details",
@@ -145,7 +148,7 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             } else {
-                text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
+                reviewHeading(confirmed.approval.action.title)
                 title(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
                     small(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
@@ -212,6 +215,15 @@ internal class NativeLocalSharingDialog(
         closed = true
         reader?.cancel()
         modal.close()
+    }
+}
+
+private fun NativeLocalContent.reviewHeading(value: String) {
+    val heading = text(value, NativeTypographyRole.TITLE_MEDIUM)
+    if (heading.layoutParams == null) {
+        heading.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.START
+        }
     }
 }
 

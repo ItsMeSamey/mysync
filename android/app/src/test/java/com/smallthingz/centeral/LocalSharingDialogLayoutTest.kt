@@ -131,6 +131,15 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(text.length, paragraph.getLineEnd(paragraph.lineCount - 1, visibleEnd = true))
                     if (mustWrap) assertTrue(text, paragraph.lineCount > 1)
                     if (role == NativeTypographyRole.TITLE_MEDIUM && !cancelWhileReading) {
+                        val body = view.parent as View
+                        val availableWidth = body.width - body.paddingLeft - body.paddingRight
+                        val intrinsicWidth = view.maxIntrinsicTextWidth() + view.paddingLeft + view.paddingRight
+                        assertEquals(text, minOf(intrinsicWidth, availableWidth), view.width)
+                        if (body.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                            assertEquals(text, body.width - body.paddingRight, view.right)
+                        } else {
+                            assertEquals(text, body.paddingLeft, view.left)
+                        }
                         assertTitlePainted(view, bodyViewport(view), fixture.ui.environment.palette.ink)
                     }
                     return view

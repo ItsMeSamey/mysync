@@ -15,6 +15,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.Space
@@ -697,6 +698,12 @@ class LocalSharingDialogLayoutTest {
                         val panel = sheet.contentView.nativeLocalBounds()
                         val box = footer.nativeLocalBounds()
                         assertTrue(footer.nativeLocalFullyVisibleIn(decor))
+                        fun checkReviewUnchanged() {
+                            assertEquals(initialBody, viewport.scrollY)
+                            assertEquals(panel, sheet.contentView.nativeLocalBounds())
+                            assertEquals(before, Triple(reads, saves, dismissals))
+                            assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                        }
                         fun dragTo(target: View, towardEnd: Boolean) {
                             val low = box.top + .8f * box.height()
                             val high = box.top + .2f * box.height()
@@ -708,10 +715,7 @@ class LocalSharingDialogLayoutTest {
                                     val now = footer.scrollY
                                     assertTrue("Footer drag did not advance toward its target",
                                         if (towardEnd) now > previous else now < previous)
-                                    assertEquals(initialBody, viewport.scrollY)
-                                    assertEquals(panel, sheet.contentView.nativeLocalBounds())
-                                    assertEquals(before, Triple(reads, saves, dismissals))
-                                    assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                                    checkReviewUnchanged()
                                 }
                                 dragSharingWindow(sheet, box.exactCenterX(), if (towardEnd) low else high,
                                     if (towardEnd) high else low, { fixture.advanceFrame() }, ::checkProgress)
@@ -721,6 +725,34 @@ class LocalSharingDialogLayoutTest {
                         }
                         dragTo(first, towardEnd = false)
                         assertFalse(cancel.nativeLocalFullyVisibleIn(footer))
+                        if (primary == "Save approval") {
+                            // Paging the confirmed footer must not scroll the review or activate either button.
+                            fun pageTo(target: View, forward: Boolean) {
+                                val action = if (forward) AccessibilityAction.ACTION_SCROLL_FORWARD
+                                    else AccessibilityAction.ACTION_SCROLL_BACKWARD
+                                val page = footer.height - footer.paddingTop - footer.paddingBottom
+                                val end = if (forward) stack.height - page else 0
+                                assertTrue(page > 0)
+                                assertFalse(target.nativeLocalFullyVisibleIn(footer))
+                                while (footer.scrollY != end) {
+                                    val node = footer.createAccessibilityNodeInfo()
+                                    assertTrue(node.isScrollable && action in node.actionList)
+                                    val from = footer.scrollY
+                                    val next = if (forward) minOf(end, from + page) else maxOf(end, from - page)
+                                    assertTrue(footer.performAccessibilityAction(action.id, null))
+                                    settle("Footer accessibility page from $from toward $end") {
+                                        if (forward) footer.scrollY >= next else footer.scrollY <= next
+                                    }
+                                    assertTrue(if (forward) footer.scrollY in (from + 1)..end
+                                        else footer.scrollY in end until from)
+                                    checkReviewUnchanged()
+                                }
+                                assertFalse(action in footer.createAccessibilityNodeInfo().actionList)
+                                assertTrue(target.nativeLocalFullyVisibleIn(footer))
+                            }
+                            pageTo(cancel, forward = true)
+                            pageTo(first, forward = false)
+                        }
                         dragTo(cancel, towardEnd = true)
                         assertTrue("Cancel at the end of the stack must scroll the footer", footer.scrollY > 0)
                         assertFalse(first.nativeLocalFullyVisibleIn(footer))

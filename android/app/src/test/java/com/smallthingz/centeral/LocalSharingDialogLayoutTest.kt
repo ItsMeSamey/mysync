@@ -214,10 +214,10 @@ class LocalSharingDialogLayoutTest {
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
                     return view
                 }
-                fun pressReview(terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
-                    val review = footerButton("Review sharing")
-                    assertTrue(review.isEnabled)
-                    val bounds = touchTarget(review).nativeLocalBounds()
+                fun pressFooter(label: String, terminalAction: Int, screenY: (Rect) -> Float = { it.exactCenterY() }) {
+                    val button = footerButton(label)
+                    assertTrue(label, button.isEnabled)
+                    val bounds = touchTarget(button).nativeLocalBounds()
                     val window = decor.nativeLocalBounds()
                     val finger = MotionEvent.PointerProperties().apply {
                         id = 0
@@ -236,15 +236,17 @@ class LocalSharingDialogLayoutTest {
                         try {
                             // Keep the raw point on screen and deliver local coordinates to the dialog.
                             event.offsetLocation(-window.left.toFloat(), -window.top.toFloat())
-                            assertTrue("Review touch ${MotionEvent.actionToString(action)}", sheet.dispatchTouchEvent(event))
+                            assertTrue("$label touch ${MotionEvent.actionToString(action)}", sheet.dispatchTouchEvent(event))
                         } finally {
                             event.recycle()
                         }
                     }
-                    val before = reads
+                    val readsBeforePress = reads
+                    val savesBeforePress = saves
                     dispatch(MotionEvent.ACTION_DOWN)
                     fixture.advanceFrame()
-                    assertEquals("Review must wait for release", before, reads)
+                    assertEquals("$label started a read before release", readsBeforePress, reads)
+                    assertEquals("$label submitted before release", savesBeforePress, saves)
                     point.pressure = 0f
                     dispatch(terminalAction)
                 }
@@ -438,11 +440,11 @@ class LocalSharingDialogLayoutTest {
                 if (finish != Finish.KeyboardCancel) {
                     click(footerButton("Review sharing"))
                 } else {
-                    pressReview(MotionEvent.ACTION_CANCEL)
+                    pressFooter("Review sharing", MotionEvent.ACTION_CANCEL)
                     fixture.advanceFrame()
                     assertEquals("A cancelled press cannot start a review", 0, reads)
                     assertTrue(sheet.acceptsContentActions)
-                    pressReview(MotionEvent.ACTION_UP) { it.top + 1f }
+                    pressFooter("Review sharing", MotionEvent.ACTION_UP) { it.top + 1f }
                 }
                 settle("Pending review") { reads == 1 }
                 assertFalse(footerButton("Review sharing").isEnabled)
@@ -502,7 +504,8 @@ class LocalSharingDialogLayoutTest {
                     return@review
                 }
                 if (finish == Finish.Save) {
-                    click(footerButton("Save approval"))
+                    pressFooter("Save approval", MotionEvent.ACTION_UP)
+                    settle("Consumed Save approval") { !saveEnabled() }
                     assertEquals(1, saves)
                     assertTrue(footerButton("Cancel").isEnabled)
                     assertFalse(footerButton("Save approval").isEnabled)
@@ -560,7 +563,7 @@ class LocalSharingDialogLayoutTest {
                 clickBodyAction("Choose: Reading list")
                 clickBodyAction("Choose: ${share.title}")
                 assertEquals(1, reads)
-                pressReview(MotionEvent.ACTION_UP) { it.bottom - 1f }
+                pressFooter("Review sharing", MotionEvent.ACTION_UP) { it.bottom - 1f }
                 settle("Pending second review") { reads == 2 }
                 val loading = sheet.contentView.nativeLocalDescendants().filterIsInstance<NativeCircularProgress>().single()
                 val status = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Loading sharing details..." }

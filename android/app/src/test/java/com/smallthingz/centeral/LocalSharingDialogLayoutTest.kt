@@ -1068,6 +1068,27 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(0, saves)
                     assertEquals(0, dismissals)
                     assertTrue(sheet.isShowing && sheet.acceptsContentActions && footerButton("Save approval").isEnabled)
+                    val cancel = footerButton("Cancel")
+                    val save = footerButton("Save approval")
+                    val from = touchTarget(cancel).nativeLocalBounds()
+                    val to = touchTarget(save).nativeLocalBounds()
+                    assertFalse(Rect.intersects(from, to))
+                    fun stillReviewing() {
+                        assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                        assertSame(cancel, footerButton("Cancel"))
+                        assertSame(save, footerButton("Save approval"))
+                        assertTrue(cancel.isEnabled && save.isEnabled)
+                        assertEquals(from, touchTarget(cancel).nativeLocalBounds())
+                        assertEquals(to, touchTarget(save).nativeLocalBounds())
+                        assertEquals(1, reads)
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                    }
+                    stillReviewing()
+                    // One DOWN on Cancel, then release over Save. Only a fresh Save tap may submit.
+                    dragSharingWindow(sheet, from.exactCenterX(), from.exactCenterY(), to.exactCenterY(),
+                        { fixture.advanceFrame() }, ::stillReviewing, endX = to.exactCenterX(), beforeCrossTargetRelease = ::stillReviewing)
+                    stillReviewing()
                     pressFooter("Save approval", MotionEvent.ACTION_UP)
                     settle("Consumed Save approval") { !saveEnabled() }
                     assertEquals(1, saves)
@@ -1290,16 +1311,17 @@ class LocalSharingDialogLayoutTest {
 }
 
 /** A single on-screen finger, dispatched through the dialog window (not straight to a scroll view). */
-private class SharingTestFinger(private val dialog: Dialog, screenX: Float) {
+private class SharingTestFinger(private val dialog: Dialog, private val startX: Float) {
     private val origin = IntArray(2).also(requireNotNull(dialog.window).decorView::getLocationOnScreen)
     private val downTime = SystemClock.uptimeMillis()
     private val properties = arrayOf(MotionEvent.PointerProperties().apply {
         id = 0
         toolType = MotionEvent.TOOL_TYPE_FINGER
     })
-    private val coords = arrayOf(MotionEvent.PointerCoords().apply { x = screenX; size = 1f })
+    private val coords = arrayOf(MotionEvent.PointerCoords().apply { size = 1f })
 
-    fun send(action: Int, screenY: Float): Boolean {
+    fun send(action: Int, screenY: Float, screenX: Float = startX): Boolean {
+        coords[0].x = screenX
         coords[0].y = screenY
         coords[0].pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
         val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1,
@@ -1315,30 +1337,40 @@ private class SharingTestFinger(private val dialog: Dialog, screenX: Float) {
 
 private fun dragSharingWindow(
     dialog: Dialog, x: Float, startY: Float, endY: Float, frame: () -> Unit, whileDown: () -> Unit,
+    endX: Float = x, beforeCrossTargetRelease: (() -> Unit)? = null,
 ) {
     val distance = endY - startY
-    assertTrue("Gesture must exceed touch slop", kotlin.math.abs(distance) > 2 * ViewConfiguration.get(dialog.context).scaledTouchSlop)
+    val dx = endX - x
+    assertTrue("Gesture must exceed touch slop", maxOf(kotlin.math.abs(dx), kotlin.math.abs(distance)) > 2 * ViewConfiguration.get(dialog.context).scaledTouchSlop)
     val finger = SharingTestFinger(dialog, x)
-    assertTrue("Finger down inside sharing viewport", finger.send(MotionEvent.ACTION_DOWN, startY))
+    assertTrue("Finger down in sharing window", finger.send(MotionEvent.ACTION_DOWN, startY))
     var y = startY
+    var currentX = x
+    fun send(action: Int) {
+        // A cancelled button press need not consume later events. Always deliver them.
+        val handled = finger.send(action, y, currentX)
+        if (beforeCrossTargetRelease == null) assertTrue("Finger " + MotionEvent.actionToString(action), handled)
+    }
     var active = true
     try {
         for (step in 1..6) {
             frame()
+            currentX = x + dx * step / 6
             y = startY + distance * step / 6
-            assertTrue("Finger move $step", finger.send(MotionEvent.ACTION_MOVE, y))
+            send(MotionEvent.ACTION_MOVE)
         }
         frame()
         whileDown() // Movement must already be visible; a fling after UP is not the oracle.
         repeat(8) { frame() }
-        assertTrue(finger.send(MotionEvent.ACTION_MOVE, y))
+        send(MotionEvent.ACTION_MOVE)
         frame()
+        beforeCrossTargetRelease?.invoke()
         active = false
-        assertTrue("Finger up after drag", finger.send(MotionEvent.ACTION_UP, y))
+        send(MotionEvent.ACTION_UP)
         frame()
     } catch (failure: Throwable) {
         if (active) try {
-            finger.send(MotionEvent.ACTION_CANCEL, y)
+            finger.send(MotionEvent.ACTION_CANCEL, y, currentX)
         } catch (cleanup: Throwable) {
             failure.addSuppressed(cleanup)
         }

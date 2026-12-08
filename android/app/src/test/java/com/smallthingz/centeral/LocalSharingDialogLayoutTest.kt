@@ -36,6 +36,7 @@ import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.Paragraph
 import smallthingz.ui.text.view.ParagraphView
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -58,6 +59,24 @@ class LocalSharingDialogLayoutTest {
     @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, Finish.CancelDuringRead)
 
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
+
+    private fun paragraphGeometry(paragraph: Paragraph): JSONObject {
+        val lines = JSONArray()
+        repeat(paragraph.lineCount) { line ->
+            lines.put(JSONObject()
+                .put("start", paragraph.getLineStart(line))
+                .put("end", paragraph.getLineEnd(line))
+                .put("visibleEnd", paragraph.getLineEnd(line, visibleEnd = true))
+                .put("ellipsized", paragraph.isLineEllipsized(line))
+                .put("topPx", paragraph.getLineTop(line).toDouble())
+                .put("baselinePx", paragraph.getLineBaseline(line).toDouble())
+                .put("bottomPx", paragraph.getLineBottom(line).toDouble())
+                .put("leftPx", paragraph.getLineLeft(line).toDouble())
+                .put("rightPx", paragraph.getLineRight(line).toDouble()))
+        }
+        return JSONObject().put("widthPx", paragraph.width.toDouble())
+            .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
+    }
 
     private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport }
 
@@ -358,15 +377,18 @@ class LocalSharingDialogLayoutTest {
                     }
                     val paragraph = requireNotNull(title.currentParagraph)
                     // The draw paragraph may shrink to its intrinsic width. The original layout retains the offered width.
-                    val maxWidth = requireNotNull(title.createOriginalSemanticsParagraph()).constraints.maxWidth
+                    val semanticsParagraph = requireNotNull(title.createOriginalSemanticsParagraph())
                     val config = fixture.activity.resources.configuration
                     val hostBounds = fixture.activity.windowManager.currentWindowMetrics.bounds
+                    val qualifiers = JSONObject().put("nightMode", config.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        .put("locales", config.locales.toLanguageTags())
+                        .put("screenWidthDp", config.screenWidthDp).put("screenHeightDp", config.screenHeightDp)
                     val host = JSONObject().put("sdk", android.os.Build.VERSION.SDK_INT)
                         .put("densityDpi", config.densityDpi).put("layoutDirection", config.layoutDirection)
                         .put("fontScale", config.fontScale.toDouble())
                         .put("boundsOnScreenPx", JSONArray(listOf(hostBounds.left, hostBounds.top, hostBounds.right, hostBounds.bottom)))
                     val viewport = bodyViewport(title)
-                    val geometry = JSONObject().put("host", host).put("label", title.getText())
+                    val geometry = JSONObject().put("host", host).put("configuration", qualifiers).put("label", title.getText())
                         .put("fontScale", paragraph.paragraphIntrinsics.density.fontScale.toDouble())
                         .put("windowPx", JSONArray(listOf(decor.width, decor.height)))
                         .put("windowOriginOnScreenPx", JSONArray(listOf(window.left, window.top)))
@@ -376,7 +398,10 @@ class LocalSharingDialogLayoutTest {
                         .put("bodyScrollYPx", viewport.scrollY)
                         .put("viewport", bounds(viewport, clipped = true)).put("title", bounds(title))
                         .put("textWidthPx", title.width - title.paddingLeft - title.paddingRight)
-                        .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", maxWidth)
+                        .put("paragraphWidthPx", paragraph.width.toDouble()).put("maxWidthPx", semanticsParagraph.constraints.maxWidth)
+                        .put("drawOriginInTitlePx", JSONArray(listOf(title.paddingLeft, title.paddingTop)))
+                        .put("drawParagraph", paragraphGeometry(paragraph))
+                        .put("semanticsParagraph", paragraphGeometry(semanticsParagraph))
                         .put("lineEnds", JSONArray(List(paragraph.lineCount) { paragraph.getLineEnd(it) }))
                         .put("ellipsized", JSONArray(List(paragraph.lineCount) { paragraph.isLineEllipsized(it) }))
                         .put("footer", footer)

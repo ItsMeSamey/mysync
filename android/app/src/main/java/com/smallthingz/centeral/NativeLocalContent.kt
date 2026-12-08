@@ -251,6 +251,8 @@ internal class NativeLocalModal(
 
     fun setTitle(title: String) = handle.setTitle(title)
 
+    val isDismissalPending: Boolean get() = handle.isDismissalPending
+
     fun requestDismiss() = handle.requestDismiss()
 
     fun setDismissalAllowed(allowed: Boolean) = handle.setDismissalAllowed(allowed)

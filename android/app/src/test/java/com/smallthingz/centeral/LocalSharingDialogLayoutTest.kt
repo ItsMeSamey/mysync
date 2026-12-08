@@ -2,16 +2,21 @@ package com.smallthingz.centeral
 
 import android.app.Application
 import android.graphics.Rect
+import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
@@ -29,7 +34,9 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun sharingHeadingsAndFooterAtDoubleScale() = checkReview(2f)
 
-    private fun checkReview(fontScale: Float) {
+    @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, cancelWhileReading = true)
+
+    private fun checkReview(fontScale: Float, cancelWhileReading: Boolean = false) {
         val packageName = "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
@@ -46,6 +53,7 @@ class LocalSharingDialogLayoutTest {
             .put("data", JSONObject().put("revision", "reviewed").put("group", group))
         val action = LocalSharingAction.Unshare
         val releaseRead = CompletableDeferred<Unit>()
+        lateinit var readJob: Job
         var reads = 0
         var saves = 0
         var dismissals = 0
@@ -54,10 +62,11 @@ class LocalSharingDialogLayoutTest {
             fixture.mount(FrameLayout(fixture.activity))
             NativeLocalSharingDialog(fixture.ui, permission, snapshot, existing = null,
                 loadReview = { choice, id, selected ->
+                    readJob = currentCoroutineContext().job
                     reads++
                     releaseRead.await()
                     localPrepareSharingReview(permission, snapshot, choice, id, response, selected)
-                }, onConfirm = { _, _ -> saves++ }, onDismiss = { dismissals++ }).use { dialog ->
+                }, onConfirm = { _, _ -> saves++ }, onDismiss = { dismissals++ }).use review@{ dialog ->
                 dialog.bind(enabled = true, busy = false, error = null)
                 val sheet = ShadowDialog.getShownDialogs().filterIsInstance<NativeActionSheet>().single { it.isShowing }
                 val decor = requireNotNull(sheet.window).decorView
@@ -116,7 +125,7 @@ class LocalSharingDialogLayoutTest {
                 }
 
                 heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
-                fixture.capture(decor, "sharing-package-heading-320x640-${fontScale.toInt()}x")
+                if (!cancelWhileReading) fixture.capture(decor, "sharing-package-heading-320x640-${fontScale.toInt()}x")
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
                 assertFalse(button("Review sharing").isEnabled)
                 assertTrue(button("Cancel").isEnabled)
@@ -127,7 +136,23 @@ class LocalSharingDialogLayoutTest {
                 settle("Pending review") { reads == 1 }
                 assertFalse(button("Review sharing").isEnabled)
                 assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                assertTrue(button("Cancel").isEnabled)
+                val cancel = button("Cancel")
+                assertTrue(cancel.isEnabled)
+                if (cancelWhileReading) {
+                    assertTrue(cancel.performClick())
+                    assertFalse(sheet.acceptsContentActions)
+                    assertTrue(releaseRead.complete(Unit))
+                    // Drain the read continuation without advancing the exit animation.
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertTrue(readJob.isCompleted)
+                    assertFalse(readJob.isCancelled)
+                    assertTrue(sheet.isShowing)
+                    assertFalse(sheet.acceptsContentActions)
+                    assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                    settle("Accepted cancel") { !sheet.isShowing && dismissals == 1 }
+                    assertEquals(0, saves)
+                    return@review
+                }
                 assertTrue(releaseRead.complete(Unit))
                 settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
                 assertEquals(1, reads)

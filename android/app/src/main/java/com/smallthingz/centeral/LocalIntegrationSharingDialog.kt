@@ -2,9 +2,7 @@ package com.smallthingz.centeral
 
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import smallthingz.ui.text.NativeTypographyRole
@@ -59,22 +57,24 @@ internal class NativeLocalSharingDialog(
         render()
     }
 
+    private fun reviewIsOpen() = !closed && !modal.isDismissalPending
+
     private fun read() {
         val selected = choice?.takeIf { it in availableChoices } ?: return
         val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } } ?: return
         val selectedAction = action ?: return
-        if (closed || !canChoose) return
+        if (!canChoose || !reviewIsOpen()) return
         reviewed = null
         consumed = false
         readError = null
         loading = true
         reader = ui.scope.launch {
-            val result = runCatching { loadReview(selected, selectedGroup, selectedAction) }
-            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-            ensureActive()
+            val result = readSharingDetailsIfOpen(::reviewIsOpen) {
+                loadReview(selected, selectedGroup, selectedAction)
+            }
             if (closed) return@launch
-            reviewed = result.getOrNull()
-            readError = result.exceptionOrNull()?.message
+            reviewed = result?.getOrNull()
+            readError = result?.exceptionOrNull()?.message
             loading = false
             render()
         }

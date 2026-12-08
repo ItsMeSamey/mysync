@@ -527,12 +527,13 @@ class LocalSharingDialogLayoutTest {
                 }
                 fun pressButton(button: View, terminalAction: Int, insideTarget: Boolean = true,
                     whileDown: () -> Unit = {}, screenX: Float? = null,
-                    screenY: (Rect) -> Float = { it.exactCenterY() },
+                    onDownAt: ((Float, Float) -> Unit)? = null, screenY: (Rect) -> Float = { it.exactCenterY() },
                 ) {
                     val label = button.nativeLocalLabel()
                     assertTrue(label, button.isEnabled)
                     val bounds = touchTarget(button).nativeLocalBounds()
-                    val finger = SharingTestFinger(sheet, screenX ?: bounds.exactCenterX())
+                    val x = screenX ?: bounds.exactCenterX()
+                    val finger = SharingTestFinger(sheet, x)
                     val y = screenY(bounds)
                     fun dispatch(action: Int) {
                         val handled = finger.send(action, y)
@@ -540,6 +541,7 @@ class LocalSharingDialogLayoutTest {
                     }
                     val readsBeforePress = reads
                     val savesBeforePress = saves
+                    onDownAt?.invoke(x, y)
                     dispatch(MotionEvent.ACTION_DOWN)
                     fixture.advanceFrame()
                     assertEquals("$label started a read before release", readsBeforePress, reads)
@@ -936,7 +938,9 @@ class LocalSharingDialogLayoutTest {
                     }
                     if (bounded.isAttachedToWindow) settle("Restore footer host") { bounded.height == originalHeight }
                 }
-                fun captureHeading(title: ParagraphView, state: String, primary: String, selectionUpMs: Long? = null) {
+                fun captureHeading(title: ParagraphView, state: String, primary: String, selectionUpMs: Long? = null,
+                    afterCapture: ((JSONObject) -> Unit)? = null,
+                ) {
                     val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
                     val name = "sharing-$state-heading-${viewportWidth}x640-${fontScale.toInt()}x" + if (rtl) "-rtl" else ""
                     val sidecar = Paths.get(directory, "$name.json")
@@ -956,7 +960,7 @@ class LocalSharingDialogLayoutTest {
                         val drawn = caption.currentParagraph
                         val semantics = caption.createOriginalSemanticsParagraph()
                         // Don't advance the first confirmation frame to obtain a missing paragraph.
-                        if (state != "action-on-confirmation") {
+                        if (state != "action-on-confirmation" && state != "first-cancel") {
                             requireNotNull(drawn) { "Missing drawn footer label: $label" }
                             requireNotNull(semantics) { "Missing semantics footer label: $label" }
                         }
@@ -1018,6 +1022,7 @@ class LocalSharingDialogLayoutTest {
                         .put("footer", footer)
                     if (selectionUpMs != null) geometry.put("msSinceSelectionUp", SystemClock.uptimeMillis() - selectionUpMs)
                     fixture.capture(decor, name)
+                    afterCapture?.invoke(geometry)
                     Files.newBufferedWriter(sidecar, Charsets.UTF_8, CREATE_NEW).use { it.write(geometry.toString(2)) }
                 }
 
@@ -1431,16 +1436,28 @@ class LocalSharingDialogLayoutTest {
                     }
                     val cancel = footerButton("Cancel")
                     val save = footerButton("Save approval")
-                    pressButton(cancel, MotionEvent.ACTION_UP, whileDown = {
-                        assertTrue(sheet.isShowing && sheet.acceptsContentActions)
-                        assertSame(cancel, footerButton("Cancel"))
-                        assertSame(save, footerButton("Save approval"))
-                        assertTrue(cancel.isEnabled && save.isEnabled)
-                        assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
-                    })
-                    settle("Tap dismissed first confirmation") { !sheet.isShowing && dismissals == 1 }
-                    assertEquals(1, reads)
-                    assertEquals(0, saves)
+                    fun tapCancel(frame: JSONObject?) {
+                        pressButton(cancel, MotionEvent.ACTION_UP, onDownAt = { x, y ->
+                            frame?.put("tapScreenPx", JSONArray(listOf(x.toDouble(), y.toDouble())))
+                        }, whileDown = {
+                            assertTrue(sheet.isShowing && sheet.acceptsContentActions)
+                            assertSame(cancel, footerButton("Cancel"))
+                            assertSame(save, footerButton("Save approval"))
+                            assertTrue(cancel.isEnabled && save.isEnabled)
+                            assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                        })
+                        settle("Tap dismissed first confirmation") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(1, reads)
+                        assertEquals(0, saves)
+                        frame?.put("afterCancel", JSONObject().put("reads", reads).put("saves", saves)
+                            .put("dismissals", dismissals).put("showing", sheet.isShowing))
+                    }
+                    // Commit the pre-tap frame metadata only after this same gesture dismisses.
+                    if (!System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
+                        captureHeading(headings(action.title).single(), "first-cancel", "Save approval", afterCapture = ::tapCancel)
+                    } else {
+                        tapCancel(null)
+                    }
                     return@review
                 }
                 val captureInitialConfirmation =

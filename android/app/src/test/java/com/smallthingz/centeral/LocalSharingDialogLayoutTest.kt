@@ -41,19 +41,21 @@ class LocalSharingDialogLayoutTest {
         val packageName = "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
-        val key = JSONObject().put("app_id", packageName).put("resource_id", "settings")
-        val resource = JSONObject().put("key", key).put("display_name", "Browser settings")
-            .put("kind", "key_value").put("public_key", "d".repeat(64))
+        fun resource(id: String, label: String, publicKey: String) = JSONObject()
+            .put("key", JSONObject().put("app_id", packageName).put("resource_id", id))
+            .put("display_name", label).put("kind", "key_value").put("public_key", publicKey)
+        val settings = resource("settings", "Browser settings", "d".repeat(64))
+        val readingList = resource("reading-list", "Reading list", "e".repeat(64))
         val group = JSONObject().put("id", "group-1").put("name", "Collaborators")
             .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
-            .put("resources", JSONArray().put(key))
+            .put("resources", JSONArray().put(settings.getJSONObject("key")))
         val snapshot = JSONObject().put("local_public_key", owner.accountId)
-            .put("resources", JSONArray().put(resource)).put("groups", JSONArray().put(group))
+            .put("resources", JSONArray().put(settings).put(readingList)).put("groups", JSONArray().put(group))
         val response = JSONObject().put("result", "group_access_snapshot")
             .put("provider_generation", owner.providerGeneration)
             .put("data", JSONObject().put("revision", "reviewed").put("group", group))
         val action = LocalSharingAction.Unshare
-        val releaseRead = CompletableDeferred<Unit>()
+        var releaseRead = CompletableDeferred<Unit>()
         lateinit var readJob: Job
         var reads = 0
         var saves = 0
@@ -93,8 +95,11 @@ class LocalSharingDialogLayoutTest {
                     }
                     assertTrue(view.nativeLocalLabel(), view.nativeLocalFullyVisibleIn(decor))
                 }
+                fun headings(text: String) = sheet.contentView.nativeLocalParagraphs().filter {
+                    it.getText() == text && ViewCompat.isAccessibilityHeading(it)
+                }
                 fun heading(text: String, role: NativeTypographyRole, mustWrap: Boolean = false): ParagraphView {
-                    val view = decor.nativeLocalParagraphs().single { it.getText() == text && ViewCompat.isAccessibilityHeading(it) }
+                    val view = headings(text).single()
                     reveal(view)
                     assertNativeLocalCompleteText(view, text)
                     val paragraph = requireNotNull(view.currentParagraph)
@@ -127,7 +132,7 @@ class LocalSharingDialogLayoutTest {
                     fixture.advanceFrame()
                     if (sheet.isShowing) fixture.layout(decor)
                 }
-                fun choose(text: String) {
+                fun clickBodyAction(text: String) {
                     val view = actionView(text)
                     reveal(view)
                     assertNativeLocalCompleteText(view.nativeLocalParagraphs().single { it.getText() == text }, text)
@@ -175,9 +180,9 @@ class LocalSharingDialogLayoutTest {
                 heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)
-                choose("Choose: Browser settings")
-                choose("Choose: Collaborators")
-                choose("Choose: ${action.title}")
+                clickBodyAction("Choose: Browser settings")
+                clickBodyAction("Choose: Collaborators")
+                clickBodyAction("Choose: ${action.title}")
                 click(footerButton("Review sharing"))
                 settle("Pending review") { reads == 1 }
                 assertFalse(footerButton("Review sharing").isEnabled)
@@ -207,8 +212,36 @@ class LocalSharingDialogLayoutTest {
                 checkFooterAcrossBodyScroll(actionHeading, "Change selection", "Save approval")
                 heading("Browser settings", NativeTypographyRole.TITLE_SMALL)
                 assertTrue(footerButton("Save approval").isEnabled)
+                clickBodyAction("Change selection")
+                assertTrue(headings(action.title).isEmpty())
+                assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                for (label in listOf("Browser settings", "Collaborators", action.title)) {
+                    assertTrue(actionView("Selected: $label").isEnabled)
+                }
+                assertTrue(footerButton("Review sharing").isEnabled)
+
+                releaseRead = CompletableDeferred()
+                val share = LocalSharingAction.Share
+                clickBodyAction("Choose: Reading list")
+                clickBodyAction("Choose: ${share.title}")
+                assertEquals(1, reads)
+                click(footerButton("Review sharing"))
+                settle("Pending second review") { reads == 2 }
+                assertFalse(footerButton("Review sharing").isEnabled)
+                assertTrue(footerButton("Cancel").isEnabled)
+                assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                assertTrue(releaseRead.complete(Unit))
+                settle("Reviewed new selection") { headings(share.title).isNotEmpty() }
+                heading(share.title, NativeTypographyRole.TITLE_MEDIUM)
+                heading("Reading list", NativeTypographyRole.TITLE_SMALL)
+                assertTrue(headings(action.title).isEmpty())
+                val sharedResource = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Browser settings" }
+                assertFalse(ViewCompat.isAccessibilityHeading(sharedResource))
+                assertFalse(sheet.contentView.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" })
+                assertTrue(footerButton("Save approval").isEnabled)
                 click(footerButton("Cancel"))
                 settle("Cancel") { !sheet.isShowing && dismissals == 1 }
+                assertEquals(2, reads)
                 assertEquals(0, saves)
             }
         }

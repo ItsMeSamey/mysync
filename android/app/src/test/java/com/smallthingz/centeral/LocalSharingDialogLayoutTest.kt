@@ -1561,8 +1561,13 @@ class LocalSharingDialogLayoutTest {
                             assertTrue("Failure must start outside the current reading position",
                                 loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
                             assertSame(cancel, decor.findFocus())
+                            // The failure row is created with dark error ink while the retained
+                            // panel may still be light. Observe it as soon as the reveal lays it out.
+                            fixture.ui.setDark(true)
                             assertTrue(releaseRead.complete(Unit))
                             waitForFailureInView()
+                            val failure = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                            checkFailurePaintFromDark(failure, sheet.contentView, fixture)
                             assertSame(cancel, decor.findFocus())
                         } finally {
                             instrumentation.setInTouchMode(previousMode)
@@ -1690,9 +1695,9 @@ class LocalSharingDialogLayoutTest {
                     checkOversizedFooter(actionHeading, "Save approval")
                     fun changeHeadingTheme(label: ParagraphView, dark: Boolean, ink: Int) {
                         reveal(label)
-                        checkHeadingTransition(label, sheet.contentView, ink,
-                            if (dark) Color.rgb(0x1d, 0x30, 0x36) else Color.WHITE,
-                            { fixture.ui.setDark(dark) }, { fixture.advanceFrame() })
+                        fixture.ui.setDark(dark)
+                        checkPanelTextTransition(label, sheet.contentView, ink,
+                            if (dark) Color.rgb(0x1d, 0x30, 0x36) else Color.WHITE) { fixture.advanceFrame() }
                     }
                     changeHeadingTheme(actionHeading, true, darkSupportingInk)
                     changeHeadingTheme(actionHeading, false, lightSupportingInk)
@@ -1841,6 +1846,16 @@ class LocalSharingDialogLayoutTest {
                         val visibleHeight = minOf(message.height, viewport.height - viewport.paddingTop - viewport.paddingBottom)
                         visibleHeight > 0 && message.width > 0 && message.getLocalVisibleRect(visible) &&
                             visible.contains(0, 0, message.width, visibleHeight)
+                    }
+                    if (fontScale == 1f) {
+                        // A declined save remains a live status on the same confirmation, not a
+                        // new submission. Changing palette must not replace it or re-enable Save.
+                        assertTrue(message.nativeLocalFullyVisibleIn(viewport))
+                        fixture.ui.setDark(true)
+                        checkFailurePaintFromDark(message, sheet.contentView, fixture)
+                        assertSame(message, decor.nativeLocalParagraphs().single { it.getText() == refusal })
+                        assertFalse(footerButton("Save approval").isEnabled)
+                        assertEquals(1, saves)
                     }
                     assertNativeLocalCompleteText(message, refusal)
                     assertFailureNode(message, refusal)
@@ -2039,11 +2054,18 @@ class LocalSharingDialogLayoutTest {
         assertTrue("No measurable gap between strokes in $description", samples > 0)
     }
 
+    private fun checkFailurePaintFromDark(label: ParagraphView, panel: View, fixture: NativeLocalUiFixture) {
+        // Stock Centeral leaves Material's error role unchanged in both color schemes.
+        checkPanelTextTransition(label, panel, 0xfff2b8b5.toInt(), 0xff1d3036.toInt()) { fixture.advanceFrame() }
+        fixture.ui.setDark(false)
+        checkPanelTextTransition(label, panel, 0xffb3261e.toInt(), Color.WHITE) { fixture.advanceFrame() }
+    }
+
     // Use the isolated glyph mask only to choose coordinates. Both colors under test are
     // sampled from the same composed frame, including ancestor clipping and the moving fill.
-    private fun checkHeadingTransition(
+    private fun checkPanelTextTransition(
         label: ParagraphView, panel: View, finalInk: Int, finalPaper: Int,
-        changeTheme: () -> Unit, advance: () -> Unit,
+        advance: () -> Unit,
     ) {
         val width = label.width
         val height = label.height
@@ -2057,10 +2079,9 @@ class LocalSharingDialogLayoutTest {
                 top * width until bottom * width
             }
             assertTrue(lines.isNotEmpty())
-            val underlay = requireNotNull(label.paintedTextSurface) { "Heading has no panel paint binding" }
-            changeTheme()
+            val underlay = requireNotNull(label.paintedTextSurface) { "Text has no panel paint binding" }
             repeat(90) { frame ->
-                advance()
+                if (frame != 0) advance()
                 image.eraseColor(Color.TRANSPARENT)
                 label.draw(Canvas(image))
                 image.getPixels(glyphs, 0, width, 0, 0, width, height)
@@ -2076,9 +2097,9 @@ class LocalSharingDialogLayoutTest {
                     val gap = line.first { glyphs[it] == Color.TRANSPARENT }
                     val ink = image.getPixel(stroke % width, stroke / width)
                     val paper = image.getPixel(gap % width, gap / width)
-                    assertEquals("Clipped heading ink", glyphs[stroke], ink)
-                    assertEquals("Clipped heading background", 255, Color.alpha(paper))
-                    assertEquals("Expected the flat panel under this heading",
+                    assertEquals("Clipped text ink", glyphs[stroke], ink)
+                    assertEquals("Clipped text background", 255, Color.alpha(paper))
+                    assertEquals("Expected the flat panel under the text",
                         smallthingz.ui.controls.textSurfaceRange(paper), underlay.asLong)
                     assertTrue("${label.getText()} lost contrast in frame $frame",
                         ColorUtils.calculateContrast(ink, paper) >= 4.5)
@@ -2086,7 +2107,7 @@ class LocalSharingDialogLayoutTest {
                 }
                 if (settled) return
             }
-            fail("Heading did not settle to stock ink and fill: ${label.getText()}")
+            fail("Text did not settle to stock ink and fill: ${label.getText()}")
         } finally {
             image.recycle()
         }

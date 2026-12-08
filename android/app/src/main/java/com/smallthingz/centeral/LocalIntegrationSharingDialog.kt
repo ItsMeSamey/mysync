@@ -21,6 +21,7 @@ import smallthingz.ui.interaction.view.isNativeClickActivationKey
 import smallthingz.ui.text.NativeTypography
 import smallthingz.ui.text.NativeTypographyRole
 import smallthingz.ui.text.PlatformTextStyle
+import smallthingz.ui.text.TextStyle
 import smallthingz.ui.text.font.FontFamily
 import smallthingz.ui.text.font.FontWeight
 import smallthingz.ui.text.style.LineHeightStyle
@@ -132,18 +133,32 @@ internal class NativeLocalSharingDialog(
         actions.onInteraction = ::render
     }
 
-    // Main adds these labels after the sheet binds its initial content. Both sit on the
+    // Main adds the body rows after the sheet binds its initial content. They sit on the
     // same flat, retained panel; read its current fill rather than the destination theme.
-    private val headingSurface = generateSequence<View>(modal.body.view) { it.parent as? View }
+    private val bodyTextSurface = generateSequence<View>(modal.body.view) { it.parent as? View }
         .takeWhile { it.background == null }
         .filterIsInstance<NativeModalPaintedSurface>()
         .firstOrNull()?.let { panel -> LongSupplier { panel.paintedTextSurface } }
 
-    private fun NativeLocalContent.sharingHeading(value: String): ParagraphView =
-        tonedText(value, NativeTypographyRole.TITLE_MEDIUM, CenteralTextTone.SHARING_SUPPORTING,
-            style = sharingTitleStyle).also { label ->
-            if (label.paintedTextSurface == null) label.paintedTextSurface = headingSurface
-        }
+    private fun NativeLocalContent.reviewText(
+        value: String, role: NativeTypographyRole, style: TextStyle,
+        tone: CenteralTextTone = CenteralTextTone.SHARING_SUPPORTING, key: Any = value,
+    ): ParagraphView = tonedText(value, role, tone, style, key).also { label ->
+        if (label.paintedTextSurface == null) label.paintedTextSurface = bodyTextSurface
+    }
+
+    private fun NativeLocalContent.sharingHeading(value: String) =
+        reviewText(value, NativeTypographyRole.TITLE_MEDIUM, sharingTitleStyle)
+
+    private fun NativeLocalContent.sectionTitle(value: String) =
+        reviewText(value, NativeTypographyRole.TITLE_SMALL, NativeTypography.Default[NativeTypographyRole.TITLE_SMALL])
+
+    private fun NativeLocalContent.bodyText(value: String, error: Boolean = false, key: Any = value) =
+        reviewText(value, NativeTypographyRole.BODY_MEDIUM, sharingBodyStyle,
+            if (error) CenteralTextTone.ERROR else CenteralTextTone.SHARING_SUPPORTING, key)
+
+    private fun NativeLocalContent.detail(value: String) =
+        reviewText(value, NativeTypographyRole.BODY_SMALL, sharingDetailStyle)
 
     fun bind(enabled: Boolean, busy: Boolean, error: String?) {
         val newRefusal = consumed && !busy && error != null && (this.busy || this.error != error)
@@ -478,16 +493,6 @@ private val sharingButtonLabelStyle = NativeTypography.Default.buttonLabelStyle.
     fontFamily = FontFamily.SansSerif,
     fontWeight = FontWeight(500),
 )
-
-private fun NativeLocalContent.sectionTitle(value: String) =
-    tonedText(value, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.SHARING_SUPPORTING)
-
-private fun NativeLocalContent.bodyText(value: String, error: Boolean = false, key: Any = value) =
-    tonedText(value, NativeTypographyRole.BODY_MEDIUM,
-        if (error) CenteralTextTone.ERROR else CenteralTextTone.SHARING_SUPPORTING, style = sharingBodyStyle, key = key)
-
-private fun NativeLocalContent.detail(value: String) =
-    tonedText(value, NativeTypographyRole.BODY_SMALL, CenteralTextTone.SHARING_SUPPORTING, style = sharingDetailStyle)
 
 private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, String> {
     val titles = mutableMapOf<Pair<String, String>, String>()

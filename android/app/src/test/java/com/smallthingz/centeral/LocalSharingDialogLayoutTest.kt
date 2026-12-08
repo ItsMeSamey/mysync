@@ -568,16 +568,19 @@ class LocalSharingDialogLayoutTest {
                     return view
                 }
                 fun clickBodyAction(text: String) = click(revealedBodyAction(text))
+                val firstCancelChoiceTaps = if (finish == Finish.FirstConfirmedTap) JSONArray() else null
                 fun choose(label: String, readyAfterRelease: Boolean): Long? {
                     val choice = revealedBodyAction("Choose: $label")
-                    if (finish != Finish.KeyboardCancel || rtl) {
+                    if ((finish != Finish.KeyboardCancel && finish != Finish.FirstConfirmedTap) || rtl) {
                         click(choice)
                         return null
                     }
                     val review = footerButton("Review sharing")
                     val readyBefore = review.isEnabled
                     val counts = Triple(reads, saves, dismissals)
-                    pressButton(choice, MotionEvent.ACTION_UP, whileDown = {
+                    pressButton(choice, MotionEvent.ACTION_UP, onDownAt = { x, y ->
+                        firstCancelChoiceTaps?.put(JSONArray(listOf(label, x.toDouble(), y.toDouble())))
+                    }, whileDown = {
                         assertSame(choice, actionView("Choose: $label"))
                         assertEquals(readyBefore, review.isEnabled)
                     })
@@ -1200,7 +1203,7 @@ class LocalSharingDialogLayoutTest {
                 }
                 choose("Collaborators", readyAfterRelease = false)
                 val selectionUpMs = choose(action.title, readyAfterRelease = true)
-                if (selectionUpMs != null && System.getenv("CENTERAL_TEST_CAPTURE_REVIEW_READY") == "1" &&
+                if (finish == Finish.KeyboardCancel && selectionUpMs != null && System.getenv("CENTERAL_TEST_CAPTURE_REVIEW_READY") == "1" &&
                     !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
                     captureHeading(packageHeading, "review-ready", "Review sharing", selectionUpMs = selectionUpMs)
                 }
@@ -1489,6 +1492,8 @@ class LocalSharingDialogLayoutTest {
                         settle("Tap dismissed first confirmation") { !sheet.isShowing && dismissals == 1 }
                         assertEquals(1, reads)
                         assertEquals(0, saves)
+                        assertEquals("Reached this confirmation through three window taps", 3, requireNotNull(firstCancelChoiceTaps).length())
+                        frame?.put("choiceTapsOnScreen", firstCancelChoiceTaps)
                         frame?.put("afterCancel", JSONObject().put("reads", reads).put("saves", saves)
                             .put("dismissals", dismissals).put("showing", sheet.isShowing))
                     }

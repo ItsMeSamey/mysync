@@ -506,6 +506,26 @@ class LocalSharingDialogLayoutTest {
                     return view
                 }
                 fun clickBodyAction(text: String) = click(revealedBodyAction(text))
+                fun choose(label: String, readyAfterRelease: Boolean) {
+                    val choice = revealedBodyAction("Choose: $label")
+                    if (finish != Finish.KeyboardCancel || rtl) {
+                        click(choice)
+                        return
+                    }
+                    val review = footerButton("Review sharing")
+                    val readyBefore = review.isEnabled
+                    val counts = Triple(reads, saves, dismissals)
+                    pressButton(choice, MotionEvent.ACTION_UP, whileDown = {
+                        assertSame(choice, actionView("Choose: $label"))
+                        assertEquals(readyBefore, review.isEnabled)
+                    })
+                    settle("Selection released: $label") {
+                        choice.nativeLocalLabel() == "Selected: $label" && review.isEnabled == readyAfterRelease
+                    }
+                    assertSame(choice, actionView("Selected: $label"))
+                    assertSame(review, footerButton("Review sharing"))
+                    assertEquals(counts, Triple(reads, saves, dismissals))
+                }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
@@ -864,10 +884,10 @@ class LocalSharingDialogLayoutTest {
                     checkResourceTitle(selected, "Selected: Browser settings")
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
-                    clickBodyAction("Choose: Browser settings")
+                    choose("Browser settings", readyAfterRelease = false)
                 }
-                clickBodyAction("Choose: Collaborators")
-                clickBodyAction("Choose: ${action.title}")
+                choose("Collaborators", readyAfterRelease = false)
+                choose(action.title, readyAfterRelease = true)
                 if (finish == Finish.Save) {
                     fun focusState(): JSONObject {
                         val view = decor.findFocus()
@@ -1296,8 +1316,11 @@ class LocalSharingDialogLayoutTest {
 
                 releaseRead = CompletableDeferred()
                 val share = LocalSharingAction.Share
-                clickBodyAction("Choose: Reading list")
-                clickBodyAction("Choose: ${share.title}")
+                choose("Reading list", readyAfterRelease = true)
+                choose(share.title, readyAfterRelease = true)
+                assertTrue(actionView("Choose: Browser settings").isEnabled)
+                assertTrue(actionView("Choose: ${action.title}").isEnabled)
+                assertTrue(actionView("Selected: Collaborators").isEnabled)
                 assertEquals(1, reads)
                 pressFooter("Review sharing", MotionEvent.ACTION_UP) { it.bottom - 1f }
                 settle("Pending second review") { reads == 2 }

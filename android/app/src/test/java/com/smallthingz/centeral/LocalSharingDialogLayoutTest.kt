@@ -1053,6 +1053,7 @@ class LocalSharingDialogLayoutTest {
                         .put("lineEnds", JSONArray(List(paragraph.lineCount) { paragraph.getLineEnd(it) }))
                         .put("ellipsized", JSONArray(List(paragraph.lineCount) { paragraph.isLineEllipsized(it) }))
                         .put("footer", footer)
+                    if (state == "package") geometry.put("packageObservation", "beforeFixtureScroll")
                     if (selectionUpMs != null) geometry.put("msSinceSelectionUp", SystemClock.uptimeMillis() - selectionUpMs)
                     fixture.capture(decor, name)
                     afterCapture?.invoke(geometry)
@@ -1078,6 +1079,18 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
                 }
 
+                if (finish == Finish.KeyboardCancel || wide) {
+                    val opening = headings(packageName).single()
+                    val viewport = bodyViewport(opening)
+                    settle("Measure the opening package without scrolling") {
+                        opening.currentParagraph != null && opening.width > 0 && opening.height > 0 &&
+                            viewport.width > 0 && viewport.height > 0
+                    }
+                    // Record the user's initial reading position even if the placement assertion fails.
+                    captureHeading(opening, "package", "Review sharing")
+                    assertTrue("Opening package clipped before any fixture scroll",
+                        opening.nativeLocalFullyVisibleIn(viewport) && opening.nativeLocalFullyVisibleIn(decor))
+                }
                 val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
                     mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
                 if (rtl) {
@@ -1112,7 +1125,6 @@ class LocalSharingDialogLayoutTest {
                         minOf(reviewBounds.top, cancelBounds.top) - bodyViewport(packageHeading).nativeLocalBounds().bottom)
                     assertFalse(review.isEnabled)
                     assertTrue(cancel.isEnabled)
-                    captureHeading(packageHeading, "package", "Review sharing")
                     // This API 35 window has room to sample outside the panel and its shadow.
                     // Draw to transparent, so an opaque gray substitute cannot pass for a dim.
                     val sampleX = (panel.nativeLocalBounds().left - decor.nativeLocalBounds().left) / 2
@@ -1153,7 +1165,6 @@ class LocalSharingDialogLayoutTest {
                 }
                 if (finish == Finish.KeyboardCancel) {
                     checkDialogTitle(dark = false)
-                    captureHeading(packageHeading, "package", "Review sharing")
                     checkActionPaint("Review sharing", ink = 0x61526567, fill = 0x1a172d30)
                     checkEnabledFooterPaint("Cancel", ink = 0xff087e82.toInt())
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")

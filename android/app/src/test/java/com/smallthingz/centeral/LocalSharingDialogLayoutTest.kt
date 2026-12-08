@@ -451,37 +451,89 @@ class LocalSharingDialogLayoutTest {
                 }
                 clickBodyAction("Choose: Collaborators")
                 clickBodyAction("Choose: ${action.title}")
-                if (finish != Finish.KeyboardCancel) {
-                    click(footerButton("Review sharing"))
+                if (finish == Finish.Save) {
+                    fun focusState(): JSONObject {
+                        val view = decor.findFocus()
+                        val labels = JSONArray()
+                        view?.nativeLocalLabel()?.let { labels.put(it) }
+                        return JSONObject().put("viewClass", view?.javaClass?.name ?: JSONObject.NULL).put("inTouchMode", decor.isInTouchMode)
+                            .put("labels", labels)
+                    }
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                    try {
+                        instrumentation.setInTouchMode(false)
+                        val review = footerButton("Review sharing")
+                        assertTrue(review.requestFocus())
+                        settle("Review keyboard focus") { decor.findFocus() === review }
+                        val downTime = SystemClock.uptimeMillis()
+                        fun enter(action: Int) = KeyEvent(downTime, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                            .apply { source = InputDevice.SOURCE_KEYBOARD }
+                        assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
+                        fixture.advanceFrame()
+                        assertEquals(0, reads)
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                        assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP)))
+                        settle("disabled Review after Enter") { reads == 1 && !review.isEnabled }
+                        assertTrue(sheet.acceptsContentActions)
+                        assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                        assertTrue(footerButton("Cancel").isEnabled)
+                        val pendingFocus = focusState()
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                        assertTrue(releaseRead.complete(Unit))
+                        settle("enabled Save after keyboard review") {
+                            decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled && it.width > 0 }
+                        }
+                        assertFalse(review.isAttachedToWindow)
+                        val confirmedFocus = focusState()
+                        assertEquals(1, reads)
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                        System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
+                            val path = Files.createDirectories(Paths.get(directory))
+                                .resolve("sharing-review-key-focus-320x640-${fontScale.toInt()}x.json")
+                            val states = JSONObject().put("fontScale", fontScale.toDouble())
+                                .put("pending", pendingFocus).put("confirmed", confirmedFocus)
+                            Files.write(path, states.toString().toByteArray(Charsets.UTF_8), CREATE_NEW)
+                        }
+                    } finally {
+                        instrumentation.setInTouchMode(previousMode)
+                    }
                 } else {
-                    pressFooter("Review sharing", MotionEvent.ACTION_CANCEL)
-                    fixture.advanceFrame()
-                    assertEquals("A cancelled press cannot start a review", 0, reads)
-                    assertTrue(sheet.acceptsContentActions)
-                    pressFooter("Review sharing", MotionEvent.ACTION_UP) { it.top + 1f }
-                }
-                settle("Pending review") { reads == 1 }
-                assertFalse(footerButton("Review sharing").isEnabled)
-                assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                val cancel = footerButton("Cancel")
-                assertTrue(cancel.isEnabled)
-                if (cancelWhileReading) {
-                    assertTrue(cancel.performClick())
-                    assertFalse(sheet.acceptsContentActions)
-                    assertTrue(releaseRead.complete(Unit))
-                    // Drain the read continuation without advancing the exit animation.
-                    shadowOf(Looper.getMainLooper()).idle()
-                    assertTrue(readJob.isCompleted)
-                    assertFalse(readJob.isCancelled)
-                    assertEquals("The dismissed read must return a valid review", action, preparedReview?.approval?.action)
-                    assertTrue(sheet.isShowing)
-                    assertFalse(sheet.acceptsContentActions)
+                    if (finish != Finish.KeyboardCancel) {
+                        click(footerButton("Review sharing"))
+                    } else {
+                        pressFooter("Review sharing", MotionEvent.ACTION_CANCEL)
+                        fixture.advanceFrame()
+                        assertEquals("A cancelled press cannot start a review", 0, reads)
+                        assertTrue(sheet.acceptsContentActions)
+                        pressFooter("Review sharing", MotionEvent.ACTION_UP) { it.top + 1f }
+                    }
+                    settle("Pending review") { reads == 1 }
+                    assertFalse(footerButton("Review sharing").isEnabled)
                     assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
-                    settle("Accepted cancel") { !sheet.isShowing && dismissals == 1 }
-                    assertEquals(0, saves)
-                    return@review
+                    val cancel = footerButton("Cancel")
+                    assertTrue(cancel.isEnabled)
+                    if (cancelWhileReading) {
+                        assertTrue(cancel.performClick())
+                        assertFalse(sheet.acceptsContentActions)
+                        assertTrue(releaseRead.complete(Unit))
+                        // Drain the read continuation without advancing the exit animation.
+                        shadowOf(Looper.getMainLooper()).idle()
+                        assertTrue(readJob.isCompleted)
+                        assertFalse(readJob.isCancelled)
+                        assertEquals("The dismissed read must return a valid review", action, preparedReview?.approval?.action)
+                        assertTrue(sheet.isShowing)
+                        assertFalse(sheet.acceptsContentActions)
+                        assertFalse(decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" })
+                        settle("Accepted cancel") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(0, saves)
+                        return@review
+                    }
+                    assertTrue(releaseRead.complete(Unit))
                 }
-                assertTrue(releaseRead.complete(Unit))
                 val captureInitialConfirmation =
                     finish == Finish.KeyboardCancel && System.getenv("CENTERAL_TEST_CAPTURE_INITIAL_REVIEW") == "1" &&
                         !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()

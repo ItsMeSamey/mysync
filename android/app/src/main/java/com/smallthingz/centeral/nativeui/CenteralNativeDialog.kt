@@ -47,6 +47,9 @@ internal class CenteralNativeDialog(
     val body: LinearLayout get() = sheetBody
     val actions: LinearLayout get() = sheetActions
 
+    /** Read by the bounded layout after measuring the scrolling content at its offered width. */
+    var minimumMeasuredBodyHeight: (() -> Int)? = null
+
     internal fun show() {
         check(!closed) { "Cannot show a closed dialog" }
         sheet.setAnimateCloseButton(true)
@@ -60,6 +63,7 @@ internal class CenteralNativeDialog(
                 contentInsetDp = NativeScreenSpacing.CONTROL_GAP_DP,
                 availableHeight = { Rect().also(windowRoot::getWindowVisibleDisplayFrame).height() },
                 header = header,
+                minimumMeasuredBodyHeight = { minimumMeasuredBodyHeight?.invoke() ?: 0 },
             )
             val host = DialogLayout(sheet.context, ::acceptsInput).apply {
                 addView(bounded, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -135,6 +139,7 @@ internal class CenteralNativeDialog(
     override fun close() {
         if (closed) return
         closed = true
+        minimumMeasuredBodyHeight = null
         onDismiss = {}
         sheet.setOnKeyListener(null)
         var failure = closePreservingPrimaryFailure(null) { ui.removeDialog(this) }

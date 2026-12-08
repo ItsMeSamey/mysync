@@ -32,6 +32,7 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowWindowManagerGlobal
 import smallthingz.ui.components.NativeActionSheet
+import smallthingz.ui.components.NativeBoundedDialogContentLayout
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.text.NativeTypographyRole
@@ -56,11 +57,13 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, Finish.CancelDuringRead)
 
-    private enum class Finish { KeyboardCancel, CancelDuringRead, Save }
+    @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
+
+    private enum class Finish { KeyboardCancel, CancelDuringRead, Save, TightViewport }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel) {
         val cancelWhileReading = finish == Finish.CancelDuringRead
-        val packageName = "org.example.collaboration.documents.integration"
+        val packageName = if (finish == Finish.TightViewport) "org.app" else "org.example.collaboration.documents.integration"
         val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
         val permission = LocalPermissionReview(owner, LocalPackagePrincipal(packageName, 20001, setOf("a".repeat(64))), 0)
         fun resource(id: String, label: String, publicKey: String) = JSONObject()
@@ -295,6 +298,44 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(initialFooter, footerBounds())
                 }
 
+                fun checkTightViewport(title: ParagraphView, primary: String) {
+                    val viewport = bodyViewport(title)
+                    val bounded = viewport.parent as NativeBoundedDialogContentLayout
+                    val footer = bodyViewport(footerButton(primary))
+                    assertSame(bounded, footer.parent)
+                    val originalHeight = bounded.height
+                    val originalParam = bounded.layoutParams.height
+                    val originalWidth = title.width
+                    val originalGap = viewport.top // This route has no content in the optional fixed header.
+                    val titleHeight = title.measuredHeight
+                    val footerHeight = footer.height
+                    assertTrue(originalGap >= 2)
+                    assertTrue(originalHeight > titleHeight + footerHeight + originalGap / 2)
+                    fun setHeight(requestedHeight: Int) {
+                        bounded.layoutParams = bounded.layoutParams.apply { height = requestedHeight }
+                    }
+                    try {
+                        // Constrain only the mounted content. The dialog window keeps framework sizing.
+                        for (spare in listOf(originalGap / 2, 0, -1)) {
+                            val budget = titleHeight + footerHeight + spare
+                            setHeight(budget)
+                            settle("Bounded content at $budget px") { bounded.height == budget }
+                            assertEquals(originalWidth, title.width)
+                            assertEquals(titleHeight, title.measuredHeight)
+                            assertEquals(maxOf(0, spare), viewport.top)
+                            assertEquals(titleHeight + minOf(0, spare), viewport.height)
+                            assertEquals(viewport.bottom, footer.top)
+                            assertEquals(footerHeight, footer.height)
+                            footerButton(primary)
+                            footerButton("Cancel")
+                        }
+                    } finally {
+                        setHeight(originalParam)
+                    }
+                    settle("Restore content height") { bounded.height == originalHeight }
+                    assertEquals(originalGap, viewport.top)
+                }
+
                 fun captureHeading(title: ParagraphView, state: String, primary: String) {
                     val directory = System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() } ?: return
                     val name = "sharing-$state-heading-320x640-${fontScale.toInt()}x"
@@ -343,7 +384,9 @@ class LocalSharingDialogLayoutTest {
                     Files.newBufferedWriter(sidecar, Charsets.UTF_8, CREATE_NEW).use { it.write(geometry.toString(2)) }
                 }
 
-                val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
+                    mustWrap = fontScale == 2f && finish != Finish.TightViewport)
+                if (finish == Finish.TightViewport) checkTightViewport(packageHeading, "Review sharing")
                 if (finish == Finish.KeyboardCancel) {
                     captureHeading(packageHeading, "package", "Review sharing")
                     checkFooterAcrossBodyScroll(packageHeading, "Choose: ${action.title}", "Review sharing")
@@ -400,6 +443,17 @@ class LocalSharingDialogLayoutTest {
                 settle("Completed review") { decor.nativeLocalActions().any { it.nativeLocalLabel() == "Save approval" && it.isEnabled } }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                if (finish == Finish.TightViewport) {
+                    assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)
+                    checkTightViewport(actionHeading, "Save approval")
+                    clickBodyAction("Change selection")
+                    settle("Return to choices") { !actionHeading.isAttachedToWindow }
+                    checkTightViewport(packageHeading, "Review sharing")
+                    assertEquals(1, reads)
+                    assertEquals(0, saves)
+                    assertEquals(0, dismissals)
+                    return@review
+                }
                 if (finish == Finish.Save) {
                     click(footerButton("Save approval"))
                     assertEquals(1, saves)

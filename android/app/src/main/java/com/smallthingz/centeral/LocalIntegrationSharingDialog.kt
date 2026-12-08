@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.view.ParagraphView
 
 /** The read worker is cancelable. Confirmed permission work belongs to Main's retained owner. */
 internal class NativeLocalSharingDialog(
@@ -43,11 +44,17 @@ internal class NativeLocalSharingDialog(
     private val pending = existing?.pending == true
     private val canChoose get() = enabled && !busy && !loading && !pending
 
+    private var packageHeading: ParagraphView? = null
+    private var actionHeading: ParagraphView? = null
+
     private val modal = NativeLocalModal(
         ui, "Allow a sharing change", wrapContentWidth = true, pinHeader = true,
     ) {
         if (!closed && !busy) onDismiss()
     }.apply {
+        setMinimumMeasuredBodyHeight {
+            maxOf(packageHeading?.measuredHeight ?: 0, actionHeading?.measuredHeight ?: 0)
+        }
         body.onInteraction = ::render
         actions.onInteraction = ::render
     }
@@ -94,7 +101,7 @@ internal class NativeLocalSharingDialog(
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
         modal.body.render {
-            text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
+            packageHeading = text(permission.principal.packageName, NativeTypographyRole.TITLE_MEDIUM)
             text("Choose what this app may share and with whom. This does not give it access to the contents or permission to manage group members.")
             detail("Saving updates this app's permissions and may close its active connections or published services.")
             action(if (verificationDetails) "Hide verification details" else "Show verification details",
@@ -115,6 +122,7 @@ internal class NativeLocalSharingDialog(
             }
             val confirmed = reviewed
             if (confirmed == null) {
+                actionHeading = null
                 title("Folder or app data")
                 detail("Folder access covers its files and sync information together. Incomplete folders are not available here.")
                 if (choices.getOrDefault(emptyList()).isEmpty()) text("No folders or app data are ready to share.")
@@ -150,7 +158,7 @@ internal class NativeLocalSharingDialog(
                     }
                 }
             } else {
-                text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
+                actionHeading = text(confirmed.approval.action.title, NativeTypographyRole.TITLE_MEDIUM)
                 title(confirmed.bundleLabel)
                 if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
                     detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
@@ -216,6 +224,8 @@ internal class NativeLocalSharingDialog(
     override fun close() {
         closed = true
         reader?.cancel()
+        packageHeading = null
+        actionHeading = null
         modal.close()
     }
 }

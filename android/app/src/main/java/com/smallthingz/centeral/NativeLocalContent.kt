@@ -267,6 +267,11 @@ internal class NativeLocalModal(
     val body = NativeLocalContent(ui, handle.body, gapDp = 10, wrapContentGravity = if (wrapContentWidth) Gravity.START else null)
     val actions = NativeLocalContent(ui, handle.actions, gapDp = 6, wrapContentGravity = if (wrapContentWidth) Gravity.END else null)
 
+    fun setMinimumMeasuredBodyHeight(measure: () -> Int) {
+        handle.minimumMeasuredBodyHeight = measure
+        handle.body.requestLayout()
+    }
+
     fun setTitle(title: String) = handle.setTitle(title)
 
     val isDismissalPending: Boolean get() = handle.isDismissalPending

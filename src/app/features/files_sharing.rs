@@ -393,45 +393,52 @@ pub(super) fn cancel(state: &mut State, id: u64) -> Task<Message> {
     let review = state.sharing_review.take().unwrap();
     state.error = None;
     let description = review.capability.description();
+    let set = &description.expected_set;
+    let group = &description.group.group.id;
     let origin = if let Some(pending) = review.capability.pending_creation() {
-        if pending_setup::reviewable_group(state, pending, &description.group.group.id) {
-            format!(
-                "pending-sharing:{}:{}",
-                pending.set.id, description.group.group.id
-            )
-        } else if discovery_ready(state) {
-            "add".into()
-        } else {
-            "refresh".into()
-        }
-    } else if review.capability.is_revocation()
-        && can_review_unsharing(
-            state,
-            &description.expected_set.id,
-            &description.group.group.id,
-        )
-    {
-        format!(
-            "review-unsharing:{}:{}",
-            description.expected_set.id, description.group.group.id
-        )
-    } else if reviewable_set(
-        state,
-        &description.expected_set.id,
-        &description.group.group.id,
-    )
-    .is_some()
-    {
-        format!(
-            "review-sharing:{}:{}",
-            description.expected_set.id, description.group.group.id
-        )
-    } else if discovery_ready(state) {
-        "add".into()
+        pending_setup::reviewable_group(state, pending, group)
+            .then(|| format!("pending-sharing:{}:{group}", pending.set.id))
     } else {
-        "refresh".into()
-    };
+        let action =
+            if review.capability.is_revocation() && can_review_unsharing(state, &set.id, group) {
+                Some("review-unsharing")
+            } else {
+                reviewable_set(state, &set.id, group).map(|_| "review-sharing")
+            };
+        action.and_then(|action| active_return_origin(state, &review.context, set, group, action))
+    }
+    .unwrap_or_else(|| {
+        if discovery_ready(state) {
+            "add"
+        } else {
+            "refresh"
+        }
+        .into()
+    });
     keyboard::focus_if_present(control_id(state, &origin))
+}
+
+// A resize can replace the inspector with the folder list during review. Return
+// to the same folder's visible row, without reopening it or activating a control.
+fn active_return_origin(
+    state: &State,
+    context: &Context,
+    set: &SyncSet,
+    group: &str,
+    action: &str,
+) -> Option<String> {
+    if inspector_action_visible(state, &set.id) {
+        Some(format!("{action}:{}:{group}", set.id))
+    } else {
+        overview_folder_open_current(
+            state,
+            &context.account_id,
+            context.generation,
+            set,
+            compact_overview(state),
+        )
+        .then(|| format!("folder-overview:{}", set.id))
+    }
 }
 
 pub(super) fn can_refresh(state: &State, id: u64) -> bool {
@@ -752,4 +759,50 @@ pub(super) fn actions<'a>(state: &'a State, owner: &Accessibility) -> Element<'a
     )
     .align_right(Length::Fill)
     .into()
+}
+
+#[cfg(test)]
+mod return_focus_tests {
+    use super::*;
+
+    #[test]
+    fn resized_sharing_review_returns_to_the_same_visible_folder() {
+        let mut state = super::super::tests::ready();
+        let context = state.context.clone().unwrap();
+        let sets = &mut state.snapshot.as_mut().unwrap().sets;
+        let reviewed = sets[0].clone();
+        for id in ["second", "third"] {
+            sets.push(SyncSet {
+                id: id.into(),
+                ..reviewed.clone()
+            });
+        }
+        state.expanded_folder_details.insert(reviewed.id.clone());
+        let origin = |state: &State, action| {
+            active_return_origin(state, &context, &reviewed, "group", action)
+        };
+
+        assert_eq!(
+            origin(&state, "review-unsharing"),
+            Some(format!("review-unsharing:{}:group", reviewed.id))
+        );
+        assert!(resize_compact_overview(&mut state, true));
+        assert!(state.compact_inspection.is_none());
+        for action in ["review-sharing", "review-unsharing"] {
+            assert_eq!(
+                origin(&state, action),
+                Some(format!("folder-overview:{}", reviewed.id))
+            );
+        }
+        // A different generation, or a replacement folder at the same ID, must
+        // not receive the old review's return focus.
+        state.context.as_mut().unwrap().generation += 1;
+        assert_eq!(origin(&state, "review-sharing"), None);
+        state.context.as_mut().unwrap().generation = context.generation;
+        state.snapshot.as_mut().unwrap().sets[0]
+            .name
+            .push_str(" replacement");
+        assert_eq!(origin(&state, "review-sharing"), None);
+        assert!(state.compact_inspection.is_none());
+    }
 }

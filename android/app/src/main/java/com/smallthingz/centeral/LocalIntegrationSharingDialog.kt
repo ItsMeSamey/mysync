@@ -67,8 +67,10 @@ internal class NativeLocalSharingDialog(
     private val groups = runCatching { localSharingGroups(snapshot, permission.owner.accountId) }
     private val availableChoices = choices.getOrDefault(emptyList())
     private val availableGroups = groups.getOrDefault(emptyList())
-    private val choiceLabelCounts = availableChoices.groupingBy { it.label }.eachCount()
-    private val groupNameCounts = availableGroups.groupingBy { it.name }.eachCount()
+    // Leading and trailing whitespace do not distinguish names at the edge of a caption.
+    // Fold it for collision detection only; keep the original labels and IDs for actions.
+    private val choiceLabelCounts = availableChoices.groupingBy { it.label.trim() }.eachCount()
+    private val groupNameCounts = availableGroups.groupingBy { it.name.trim() }.eachCount()
     private val choiceDisplayIds = sharingShortIds(availableChoices.map { it.resources.minOf { resource -> resource.resourceId } })
     private val groupDisplayIds = sharingShortIds(availableGroups.map { it.id })
     private val resourceTitles = sharingDataTitles(snapshot)
@@ -250,7 +252,7 @@ internal class NativeLocalSharingDialog(
         val selectedAction = action
         val sharedResources = reviewed?.group?.resources.orEmpty()
         val sharedTitleCounts = sharedResources.groupingBy {
-            it.appId to (resourceTitles[it.appId to it.resourceId] ?: "Unnamed app data")
+            it.appId to (resourceTitles[it.appId to it.resourceId] ?: "Unnamed app data").trim()
         }.eachCount()
         val sharedDisplayIds = sharingShortIds(sharedResources.map { it.resourceId })
         modal.setDismissalAllowed(!busy)
@@ -291,7 +293,7 @@ internal class NativeLocalSharingDialog(
                 detail("Folder access covers its files and sync information together. Incomplete folders are not available here.")
                 if (choices.getOrDefault(emptyList()).isEmpty()) bodyText("No folders or app data are ready to share.")
                 for (item in choices.getOrDefault(emptyList())) {
-                    val showChoiceId = sharingChoiceNeedsId(item.label, choiceLabelCounts)
+                    val showChoiceId = sharingNameNeedsId(item.label, choiceLabelCounts, resource = true)
                     val label = (if (choice == item) "Selected: " else "Choose: ") + item.label
                     val identity = if (showChoiceId) choiceDisplayIds.getValue(item.resources.minOf { it.resourceId }) else null
                     sharingAction(label, canChoose, key = item, identity = identity) {
@@ -304,7 +306,7 @@ internal class NativeLocalSharingDialog(
                 sectionTitle("Group")
                 if (groups.getOrDefault(emptyList()).isEmpty()) bodyText("No groups you manage are available.")
                 for (group in groups.getOrDefault(emptyList())) {
-                    val showChoiceId = group.name.isBlank() || (groupNameCounts[group.name] ?: 0) > 1
+                    val showChoiceId = sharingNameNeedsId(group.name, groupNameCounts)
                     val label = (if (groupId == group.id) "Selected: " else "Choose: ") + group.name
                     val identity = if (showChoiceId) groupDisplayIds.getValue(group.id) else null
                     sharingAction(label, canChoose, key = group.id, identity = identity) {
@@ -324,14 +326,14 @@ internal class NativeLocalSharingDialog(
             } else {
                 actionHeading = sharingHeading(confirmed.approval.action.title)
                 sectionTitle(confirmed.bundleLabel)
-                if (sharingChoiceNeedsId(confirmed.bundleLabel, choiceLabelCounts)) {
+                if (sharingNameNeedsId(confirmed.bundleLabel, choiceLabelCounts, resource = true)) {
                     detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
                 }
                 bodyText("Group: ${confirmed.group.name}")
                 // The review has fresh group details; the chooser's name counts predate that read.
                 val selectedAs = selectedGroup?.takeIf { it.id == confirmed.group.id && it.name != confirmed.group.name }?.name
                 if (!selectedAs.isNullOrBlank()) detail("Selected as: $selectedAs")
-                if (selectedAs != null || confirmed.group.name.isBlank() || (groupNameCounts[confirmed.group.name] ?: 0) > 1) {
+                if (selectedAs != null || sharingNameNeedsId(confirmed.group.name, groupNameCounts)) {
                     detail(groupDisplayIds.getValue(confirmed.group.id))
                 }
                 if (verificationDetails) {
@@ -353,7 +355,8 @@ internal class NativeLocalSharingDialog(
                     val title = resourceTitles[resource.appId to resource.resourceId] ?: "Unnamed app data"
                     detail(title)
                     detail("App: ${localPermissionDisplayId(resource.appId)}")
-                    if (title == "Unnamed app data" || (sharedTitleCounts[resource.appId to title] ?: 0) > 1) {
+                    val titleKey = title.trim()
+                    if (titleKey == "Unnamed app data" || (sharedTitleCounts[resource.appId to titleKey] ?: 0) > 1) {
                         detail(sharedDisplayIds.getValue(resource.resourceId))
                     }
                     if (verificationDetails) detail("Resource: ${localPermissionDisplayId(resource.resourceId)}")
@@ -521,5 +524,7 @@ private fun sharingDataTitles(snapshot: JSONObject): Map<Pair<String, String>, S
     return titles
 }
 
-private fun sharingChoiceNeedsId(label: String, counts: Map<String, Int>): Boolean =
-    label.isBlank() || label in setOf("Resource", "Shared folder") || (counts[label] ?: 0) > 1
+private fun sharingNameNeedsId(label: String, counts: Map<String, Int>, resource: Boolean = false): Boolean {
+    val key = label.trim()
+    return key.isEmpty() || (counts[key] ?: 0) > 1 || (resource && (key == "Resource" || key == "Shared folder"))
+}

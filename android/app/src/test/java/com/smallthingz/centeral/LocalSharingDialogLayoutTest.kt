@@ -191,6 +191,9 @@ class LocalSharingDialogLayoutTest {
         val reviewedGroup = if (renamedGroup) {
             // A different selectable group already has the name returned by the fresh review.
             snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-2").put("name", "Readers"))
+            // These peers look identical at the line edge, before the user has made a choice.
+            snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-3").put("name", "Collaborators "))
+            resources.put(resource("spare", "Browser settings ", "f".repeat(64)))
             JSONObject(group.toString()).put("name", "Readers")
         } else group
         val response = JSONObject().put("result", "group_access_snapshot")
@@ -584,10 +587,10 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(view.nativeLocalLabel(), view.performClick())
                     fixture.advanceFrame()
                 }
-                fun revealedBodyAction(text: String): View {
+                fun revealedBodyAction(text: String, hasId: Boolean = false): View {
                     val view = actionView(text)
                     reveal(view)
-                    checkChoiceOutline(view, hasId = false)
+                    checkChoiceOutline(view, hasId)
                     checkButtonLabel(view, text)
                     checkActionPaint(text, ink = 0xff087e82.toInt(), button = view)
                     return view
@@ -641,8 +644,9 @@ class LocalSharingDialogLayoutTest {
                 }
                 val rtlChoicePresses = if (rtl) JSONArray() else null
                 val firstCancelChoiceTaps = if (finish == Finish.FirstConfirmedTap) JSONArray() else null
-                fun choose(label: String, readyAfterRelease: Boolean): Long? {
-                    val choice = revealedBodyAction("Choose: $label")
+                fun choose(label: String, readyAfterRelease: Boolean, id: String? = null): Long? {
+                    val caption = if (id == null) label else "$label\n${localPermissionDisplayId(id)}"
+                    val choice = revealedBodyAction("Choose: $caption", hasId = id != null)
                     if (finish != Finish.KeyboardCancel && finish != Finish.FirstConfirmedTap) {
                         click(choice)
                         return null
@@ -664,16 +668,16 @@ class LocalSharingDialogLayoutTest {
                             firstCancelChoiceTaps?.put(JSONArray(listOf(label, x.toDouble(), y.toDouble())))
                         },
                         whileDown = {
-                            assertSame(choice, actionView("Choose: $label"))
+                            assertSame(choice, actionView("Choose: $caption"))
                             assertEquals(readyBefore, review.isEnabled)
                         },
                     )
                     // Time the existing observation from the end of UP dispatch, not from DOWN.
                     val upMs = SystemClock.uptimeMillis()
                     settle("Selection released: $label") {
-                        choice.nativeLocalLabel() == "Selected: $label" && review.isEnabled == readyAfterRelease
+                        choice.nativeLocalLabel() == "Selected: $caption" && review.isEnabled == readyAfterRelease
                     }
-                    assertSame(choice, actionView("Selected: $label"))
+                    assertSame(choice, actionView("Selected: $caption"))
                     assertSame(review, footerButton("Review sharing"))
                     assertEquals(counts, Triple(reads, saves, dismissals))
                     return if (!rtl && !readyBefore && readyAfterRelease) upMs else null
@@ -1341,9 +1345,14 @@ class LocalSharingDialogLayoutTest {
                     checkResourceTitle(selected, "Selected: Browser settings")
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
-                    choose("Browser settings", readyAfterRelease = false)
+                    if (renamedGroup) {
+                        for ((label, id) in listOf("Browser settings " to "spare", "Collaborators " to "group-3")) {
+                            assertTrue(actionView("Choose: $label\n${localPermissionDisplayId(id)}").isEnabled)
+                        }
+                    }
+                    choose("Browser settings", readyAfterRelease = false, id = settingsId.takeIf { renamedGroup })
                 }
-                choose("Collaborators", readyAfterRelease = false)
+                choose("Collaborators", readyAfterRelease = false, id = groupId.takeIf { renamedGroup })
                 val selectionUpMs = choose(action.title, readyAfterRelease = true)
                 if (finish == Finish.KeyboardCancel && selectionUpMs != null && System.getenv("CENTERAL_TEST_CAPTURE_REVIEW_READY") == "1" &&
                     !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
@@ -1697,6 +1706,10 @@ class LocalSharingDialogLayoutTest {
                     val index = rows.indexOfChild(groupLine)
                     val idText = localPermissionDisplayId(groupId)
                     if (renamedGroup) {
+                        assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
+                        val bundle = headings("Browser settings").single()
+                        val idLine = rows.getChildAt(rows.indexOfChild(bundle) + 1) as ParagraphView
+                        assertNativeLocalCompleteText(idLine, localPermissionDisplayId(settingsId))
                         for ((offset, expected) in listOf("Selected as: Collaborators", idText).withIndex()) {
                             val line = rows.getChildAt(index + offset + 1) as ParagraphView
                             assertNativeLocalCompleteText(line, expected)

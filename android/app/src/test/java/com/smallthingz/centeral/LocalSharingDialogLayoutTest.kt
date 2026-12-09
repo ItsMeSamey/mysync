@@ -2075,6 +2075,7 @@ class LocalSharingDialogLayoutTest {
         description: String, glyphs: IntArray, visible: IntArray, ink: Int, width: Int, top: Int, bottom: Int,
     ) {
         var samples = 0
+        var lastBackdrop = Color.TRANSPARENT
         for (y in top until bottom) {
             var first = y * width
             var end = first + width
@@ -2083,7 +2084,12 @@ class LocalSharingDialogLayoutTest {
             for (i in first until end) {
                 if (glyphs[i] != Color.TRANSPARENT) continue // Ignore antialiased edges.
                 val backdrop = visible[i]
-                if (Color.alpha(backdrop) != 255 || backdrop == ink) fail("Missing footer contrast in $description")
+                if (samples == 0 || backdrop != lastBackdrop) {
+                    assertEquals("Missing footer backdrop in $description", 255, Color.alpha(backdrop))
+                    val contrast = ColorUtils.calculateContrast(ink, backdrop)
+                    assertTrue("$description: footer text contrast was $contrast", contrast >= 4.5)
+                    lastBackdrop = backdrop
+                }
                 samples++
             }
         }

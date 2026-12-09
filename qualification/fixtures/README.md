@@ -27,6 +27,18 @@ CENTERAL_PEER_OVERVIEW_ARM=candidate cargo test -p centeral --bin centeral app::
 
 Each Android patch wires its scenario into `PhysicalLayoutActivity` and `PhysicalLayoutInstrumentation` in the `layoutFixture` variant. Sharing selects `page=sharing-choices`. Send selects `page=send-lookup` and adds a test seam to the workspace in that checkout. These scenarios require a physical device, the fixture package and an operator controlling that device. The instrumentation expects a fresh `input_case` (32 lowercase hex digits) and an `input_deadline_elapsed_ms` using the device’s elapsed clock. The test source defines its action requests, short-lived grants and focus checks. A future operator must provide a controller that checks current device ownership and the focused fixture window before granting each requested input. The original host-specific controller and its run data are outside the source checkout.
 
+**Stock first Unshare / Cancel (Compose only).** In a disposable checkout of
+`4c9b6cc20e551848395fdfe49fceae24c50110ea`, check and apply its tracked
+`qualification/fixtures/sharing-choices.patch` first, then check and apply
+`stock-unshare-first-cancel.patch` from this directory. Do not apply to current
+Main. Build the opt-in `:app:assembleLayoutFixture` with
+`-PcenteralPhysicalLayoutFixture=true`. Select `arm=baseline`,
+`page=unshare-first-cancel`, `theme=light`, at `scale=2` then `scale=1`
+in separate cases on a physical API 34+ device. The first report records the
+prepared review before footer admission; it does not certify a tap or dismissal.
+The operator requirements above still apply, including explicit authorization
+for the single Cancel touch. Without a compatible controller, do not run.
+
 ## Current paused-transfer case
 
 The current Kotlin-UI source also includes a standalone paused-transfer case;

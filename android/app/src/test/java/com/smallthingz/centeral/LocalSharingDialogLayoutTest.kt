@@ -769,6 +769,19 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(counts, Triple(reads, saves, dismissals))
                     return if (!rtl && !readyBefore && readyAfterRelease) upMs else null
                 }
+                fun snapshotFooterPlacement(primary: String, primaryButton: View, bounds: List<Rect>): () -> Unit {
+                    val (primaryBounds, cancelBounds) = bounds
+                    val footer = bodyViewport(primaryButton)
+                    val footerArea = footer.nativeLocalBounds().apply {
+                        left += footer.paddingLeft
+                        right -= footer.paddingRight
+                    }
+                    val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    val density = footer.resources.displayMetrics.density
+                    return {
+                        assertMeasuredFooterPlacement(primary, primaryBounds, cancelBounds, footerArea, footerRtl, density)
+                    }
+                }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
                     val viewport = bodyViewport(title)
@@ -799,17 +812,7 @@ class LocalSharingDialogLayoutTest {
                     val initialTitleTop = title.nativeLocalBounds().top - viewport.nativeLocalBounds().top
                     val initialDialogTitle = dialogTitleBounds()
                     val initialFooter = footerBounds()
-                    val (primaryBounds, cancelBounds) = initialFooter
-                    val footer = bodyViewport(actionView(primary))
-                    val footerArea = footer.nativeLocalBounds().apply {
-                        left += footer.paddingLeft
-                        right -= footer.paddingRight
-                    }
-                    val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                    val density = footer.resources.displayMetrics.density
-                    footerPlacementChecks += {
-                        assertMeasuredFooterPlacement(primary, primaryBounds, cancelBounds, footerArea, footerRtl, density)
-                    }
+                    footerPlacementChecks += snapshotFooterPlacement(primary, actionView(primary), initialFooter)
                     val initialLayout = title.headingLayout()
                     // For these mdpi Latin titleMedium samples, 2x maps 16sp to 28px.
                     // The 24sp line height keeps the 24:16 ratio (42px), not 24sp scaled independently.
@@ -1844,6 +1847,8 @@ class LocalSharingDialogLayoutTest {
                     }
                     val cancel = footerButton("Cancel", rememberCaptionFailure)
                     val save = footerButton("Save approval", rememberCaptionFailure)
+                    val firstFooterPlacement = snapshotFooterPlacement("Save approval", save,
+                        listOf(save, cancel).map { touchTarget(it).nativeLocalBounds() })
                     val firstTitle = headings(action.title).single()
                     val firstParagraph = requireNotNull(firstTitle.currentParagraph)
                     val firstWidth = firstTitle.width
@@ -1914,15 +1919,23 @@ class LocalSharingDialogLayoutTest {
                     }
                     // A bad wrap must fail, but must not discard the pre-tap frame or skip Cancel.
                     // Inspect the retained first layout, not a view that dismissal has detached.
-                    try {
+                    val titleFailure = try {
                         assertDrawnText(action.title, firstParagraph, firstWidth, firstHeight, mustWrap = fontScale == 2f)
-                    } catch (titleFailure: AssertionError) {
-                        firstCaptionFailure?.let { footerFailure ->
-                            if (footerFailure !== titleFailure) titleFailure.addSuppressed(footerFailure)
-                        }
-                        throw titleFailure
+                        null
+                    } catch (failure: AssertionError) {
+                        failure
                     }
-                    firstCaptionFailure?.let { throw it }
+                    val placementFailure = try {
+                        firstFooterPlacement()
+                        null
+                    } catch (failure: AssertionError) {
+                        failure
+                    }
+                    val failures = listOfNotNull(titleFailure, firstCaptionFailure, placementFailure)
+                    failures.firstOrNull()?.let { first ->
+                        failures.drop(1).filter { it !== first }.forEach { first.addSuppressed(it) }
+                        throw first
+                    }
                     return@review
                 }
                 val captureInitialConfirmation =

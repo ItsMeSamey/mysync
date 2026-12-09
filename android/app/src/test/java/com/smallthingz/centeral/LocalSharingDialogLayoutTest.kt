@@ -143,12 +143,11 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
-    // Read the current draw layout without scrolling or advancing a frame. The first
-    // confirmation can be dismissed before the settled-heading checks ever run.
-    private fun assertDrawnHeading(text: String, paragraph: Paragraph, width: Int, height: Int, mustWrap: Boolean) {
+    // Inspect the current draw layout without scrolling or advancing a frame.
+    private fun assertDrawnText(text: String, paragraph: Paragraph, width: Int, height: Int, mustWrap: Boolean) {
         assertEquals(text, paragraph.paragraphIntrinsics.text)
         assertFalse(text, paragraph.didExceedMaxLines)
-        assertTrue("$text: expected a measured heading (mustWrap=$mustWrap)", paragraph.lineCount >= (if (mustWrap) 2 else 1))
+        assertTrue("$text: expected measured text (mustWrap=$mustWrap)", paragraph.lineCount >= (if (mustWrap) 2 else 1))
         var covered = 0
         var lastBaseline = Float.NEGATIVE_INFINITY
         repeat(paragraph.lineCount) { line ->
@@ -413,7 +412,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(role.style.lineHeightSp, style.lineHeight.value, 0f)
                     assertEquals(role.style.fontWeight, requireNotNull(style.fontWeight).weight)
                     assertEquals(fontScale, paragraph.paragraphIntrinsics.density.fontScale, 0f)
-                    assertDrawnHeading(text, paragraph, view.width, view.height, mustWrap)
+                    assertDrawnText(text, paragraph, view.width, view.height, mustWrap)
                     if (role == NativeTypographyRole.TITLE_MEDIUM && !cancelWhileReading) {
                         assertEquals(text, FontFamily.SansSerif, style.fontFamily)
                         assertTrue(text, style.letterSpacing.isSp)
@@ -1324,15 +1323,26 @@ class LocalSharingDialogLayoutTest {
                     fun resourceButton(label: String, id: String) = decor.nativeLocalActions().single { button ->
                         button.nativeLocalParagraphs().flatMap { it.getText().lines() } == listOf(label, "\"$id\"")
                     }
-                    fun checkResourceTitle(button: View, title: String) {
-                        val text = button.nativeLocalParagraphs().single { it.getText().substringBefore('\n') == title }.getText()
-                        checkButtonLabel(button, text)
+                    fun checkResourceCaption(button: View, title: String) {
+                        val labels = button.nativeLocalParagraphs()
+                        val titleText = labels.single { it.getText().substringBefore('\n') == title }.getText()
+                        val titleLabel = checkButtonLabel(button, titleText)
+                        val surface = button.nativeLocalBounds()
+                        // A tappable distinguishing glyph does not prove that the rest of the ID is drawn.
+                        // Check both the joined caption and a separate ID paragraph if the button supplies one.
+                        for (label in labels) {
+                            val text = label.getText()
+                            if (label !== titleLabel) assertNativeLocalCompleteText(label, text)
+                            assertTrue("Caption outside its button: $text", surface.contains(label.nativeLocalBounds()))
+                            assertDrawnText(text, requireNotNull(label.currentParagraph),
+                                label.width - label.paddingLeft - label.paddingRight,
+                                label.height - label.paddingTop - label.paddingBottom, mustWrap = '\n' in text)
+                        }
                     }
                     val second = resourceButton("Choose: Browser settings", settingsId)
                     reveal(second)
                     checkChoiceOutline(second, hasId = true)
-                    checkResourceTitle(second, "Choose: Browser settings")
-                    second.nativeLocalParagraphs().forEach { assertNativeLocalCompleteText(it, it.getText()) }
+                    checkResourceCaption(second, "Choose: Browser settings")
                     // Both choices have the same title. Hit the differing part of the ID, not the row center.
                     val caption = second.nativeLocalParagraphs().single { settingsId in it.getText() }
                     val discriminator = caption.getText().indexOf("-primary-")
@@ -1370,7 +1380,7 @@ class LocalSharingDialogLayoutTest {
                     assertSame(second, selected)
                     assertTrue(selected.isEnabled)
                     checkChoiceOutline(selected, hasId = true)
-                    checkResourceTitle(selected, "Selected: Browser settings")
+                    checkResourceCaption(selected, "Selected: Browser settings")
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
                     if (renamedGroup) {
@@ -1727,7 +1737,7 @@ class LocalSharingDialogLayoutTest {
                     val cancel = footerButton("Cancel")
                     val save = footerButton("Save approval")
                     val firstTitle = headings(action.title).single()
-                    assertDrawnHeading(action.title, requireNotNull(firstTitle.currentParagraph),
+                    assertDrawnText(action.title, requireNotNull(firstTitle.currentParagraph),
                         firstTitle.width, firstTitle.height, mustWrap = fontScale == 2f)
                     val confirmedName = if (renamedGroup) "Readers" else "Collaborators"
                     assertEquals(groupId, preparedReview?.group?.id)

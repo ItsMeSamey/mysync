@@ -2031,21 +2031,31 @@ class LocalSharingDialogLayoutTest {
                     assertFalse(oldReview.isAttachedToWindow)
                     assertSame(heldCancel, footerButton("Cancel"))
                     assertSame(heldCancel, decor.findFocus())
-                    heading(share.title, NativeTypographyRole.TITLE_MEDIUM)
-                    heading("Reading list", NativeTypographyRole.TITLE_SMALL)
-                    assertTrue(headings(action.title).isEmpty())
-                    val sharedResource = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Browser settings" }
-                    assertFalse(ViewCompat.isAccessibilityHeading(sharedResource))
-                    assertFalse(sheet.contentView.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" })
-                    assertTrue(footerButton("Save approval").isEnabled)
-                    assertSame(heldCancel, decor.findFocus())
-                    assertTrue(sheet.acceptsContentActions)
-                    assertEquals(0, saves)
-                    assertEquals(0, dismissals)
-                    assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP)))
-                    settle("Cancel") { !sheet.isShowing && dismissals == 1 }
-                    assertEquals(2, reads)
-                    assertEquals(0, saves)
+                    val sharedHeading = heading(share.title, NativeTypographyRole.TITLE_MEDIUM)
+                    fun releaseCancel(frame: JSONObject?) {
+                        heading("Reading list", NativeTypographyRole.TITLE_SMALL)
+                        assertTrue(headings(action.title).isEmpty())
+                        val sharedResource = sheet.contentView.nativeLocalParagraphs().single { it.getText() == "Browser settings" }
+                        assertFalse(ViewCompat.isAccessibilityHeading(sharedResource))
+                        assertFalse(sheet.contentView.nativeLocalActions().any { it.nativeLocalLabel() == "Review sharing" })
+                        assertTrue(footerButton("Save approval").isEnabled)
+                        assertSame(heldCancel, decor.findFocus())
+                        assertTrue(sheet.acceptsContentActions)
+                        assertEquals(0, saves)
+                        assertEquals(0, dismissals)
+                        assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP)))
+                        settle("Cancel") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals(2, reads)
+                        assertEquals(0, saves)
+                        frame?.put("afterKeyUp", JSONObject().put("reads", reads).put("saves", saves)
+                            .put("dismissals", dismissals).put("showing", sheet.isShowing))
+                    }
+                    if (System.getenv("CENTERAL_TEST_CAPTURE_RESELECTED") == "1" &&
+                        !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
+                        captureHeading(sharedHeading, "reselected-action", "Save approval", afterCapture = ::releaseCancel)
+                    } else {
+                        releaseCancel(null)
+                    }
                 } finally {
                     instrumentation.setInTouchMode(previousTouchMode)
                 }

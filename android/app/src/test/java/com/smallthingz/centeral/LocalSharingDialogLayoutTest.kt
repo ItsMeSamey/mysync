@@ -624,22 +624,35 @@ class LocalSharingDialogLayoutTest {
                         instrumentation.setInTouchMode(mode)
                     }
                 }
+                val rtlChoicePresses = if (rtl) JSONArray() else null
                 val firstCancelChoiceTaps = if (finish == Finish.FirstConfirmedTap) JSONArray() else null
                 fun choose(label: String, readyAfterRelease: Boolean): Long? {
                     val choice = revealedBodyAction("Choose: $label")
-                    if ((finish != Finish.KeyboardCancel && finish != Finish.FirstConfirmedTap) || rtl) {
+                    if (finish != Finish.KeyboardCancel && finish != Finish.FirstConfirmedTap) {
                         click(choice)
                         return null
                     }
                     val review = footerButton("Review sharing")
                     val readyBefore = review.isEnabled
                     val counts = Triple(reads, saves, dismissals)
-                    pressButton(choice, MotionEvent.ACTION_UP, onDownAt = { x, y ->
-                        firstCancelChoiceTaps?.put(JSONArray(listOf(label, x.toDouble(), y.toDouble())))
-                    }, whileDown = {
-                        assertSame(choice, actionView("Choose: $label"))
-                        assertEquals(readyBefore, review.isEnabled)
-                    })
+                    // Probe logical start in RTL rather than a center point invariant under mirroring.
+                    val box = if (rtl) choice.nativeLocalBounds() else null
+                    pressButton(choice, MotionEvent.ACTION_UP,
+                        screenX = box?.let { it.left + .75f * it.width() },
+                        screenY = { box?.exactCenterY() ?: it.exactCenterY() },
+                        onDownAt = { x, y ->
+                            if (box != null) {
+                                assertEquals(View.LAYOUT_DIRECTION_RTL, choice.layoutDirection)
+                                assertTrue(x > box.exactCenterX() && x < box.right && y >= box.top && y < box.bottom)
+                                rtlChoicePresses?.put(JSONArray(listOf(label, box.left, box.top, box.right, box.bottom, x, y)))
+                            }
+                            firstCancelChoiceTaps?.put(JSONArray(listOf(label, x.toDouble(), y.toDouble())))
+                        },
+                        whileDown = {
+                            assertSame(choice, actionView("Choose: $label"))
+                            assertEquals(readyBefore, review.isEnabled)
+                        },
+                    )
                     // Time the existing observation from the end of UP dispatch, not from DOWN.
                     val upMs = SystemClock.uptimeMillis()
                     settle("Selection released: $label") {
@@ -648,7 +661,7 @@ class LocalSharingDialogLayoutTest {
                     assertSame(choice, actionView("Selected: $label"))
                     assertSame(review, footerButton("Review sharing"))
                     assertEquals(counts, Triple(reads, saves, dismissals))
-                    return if (!readyBefore && readyAfterRelease) upMs else null
+                    return if (!rtl && !readyBefore && readyAfterRelease) upMs else null
                 }
                 fun checkFooterAcrossBodyScroll(title: ParagraphView, lastAction: String, primary: String) {
                     checkFooterEnd(primary)
@@ -1112,6 +1125,7 @@ class LocalSharingDialogLayoutTest {
                         .put("ellipsized", JSONArray(List(paragraph.lineCount) { paragraph.isLineEllipsized(it) }))
                         .put("footer", footer)
                     if (state == "package") geometry.put("packageObservation", "beforeFixtureScroll")
+                    if (rtl && state == "action") geometry.put("rtlChoicePresses", requireNotNull(rtlChoicePresses))
                     if (selectionUpMs != null) geometry.put("msSinceSelectionUp", SystemClock.uptimeMillis() - selectionUpMs)
                     fixture.capture(decor, name)
                     afterCapture?.invoke(geometry)

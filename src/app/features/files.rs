@@ -3559,11 +3559,22 @@ fn view_set<'a>(
                     0 => "Not shared",
                     _ => "Sharing needs attention",
                 };
-                sharing_body = sharing_body.push(
-                    text(format!("{name} · {status}"))
+                // This can be the only grant row for a group the viewer cannot manage.
+                // Identify the observed grant here, not just on an optional action button.
+                let mut grant_label = format!("{name} · {status}");
+                if let Some(id) = identity {
+                    grant_label.push_str("\nGroup ID: ");
+                    grant_label.push_str(id);
+                }
+                sharing_body = sharing_body.push(semantic_adapter::readable(
+                    state,
+                    &format!("group-grant:{}:{}:{}", set.id.len(), set.id, group.id),
+                    grant_label.clone(),
+                    false,
+                    text(grant_label)
                         .size(13)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                );
+                ));
                 if reviewable {
                     let label = if count == 0 {
                         format!("Share with {name}")

@@ -277,6 +277,61 @@ async fn equally_named_groups_have_distinct_sharing_button_labels() {
     assert!(target(&state, &Message::ToggleGroup(ids[1].into(), true)).is_none());
 }
 
+#[tokio::test]
+async fn read_only_group_status_identifies_each_observed_grant() {
+    use centeral_sdk::protocol::{GroupMember, GroupRole, ResourceKey};
+
+    let mut renderer = <Renderer as iced::advanced::renderer::Headless>::new(
+        iced::Font::default(),
+        16.0.into(),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("existing CPU renderer");
+    let mut state = ready();
+    let account = state.context.as_ref().unwrap().account_id.clone();
+    let snapshot = state.snapshot.as_mut().unwrap();
+    let set_id = snapshot.sets[0].id.clone();
+    state.expanded_folder_details.insert(set_id.clone());
+    snapshot.groups = [("full", 3), ("partial", 1)]
+        .map(|(id, count)| GroupRecord {
+            id: id.into(),
+            name: "Team".into(),
+            created_at: 1,
+            members: vec![GroupMember {
+                public_key: account.clone(),
+                role: GroupRole::Spectator,
+            }],
+            resources: ["files", "manifest", "entries"]
+                .into_iter()
+                .take(count)
+                .map(|suffix| ResourceKey {
+                    app_id: centeralsync_core::APP_ID.into(),
+                    resource_id: format!("sync/{set_id}/{suffix}"),
+                })
+                .collect(),
+        })
+        .to_vec();
+    let owner = Accessibility::new();
+    for size in [Size::new(520.0, 480.0), Size::new(900.0, 800.0)] {
+        let probe = inspect(&state, &owner, size, &mut renderer);
+        for (id, status) in [("full", "Shared"), ("partial", "Sharing needs attention")] {
+            let row = (format!("Team · {status}\nGroup ID: {id}"), false);
+            assert_eq!(probe.text.iter().filter(|entry| **entry == row).count(), 1);
+            assert!(target(&state, &Message::ReviewUnsharing(set_id.clone(), id.into())).is_none());
+            assert!(target(&state, &Message::ReviewSharing(set_id.clone(), id.into())).is_none());
+        }
+    }
+    state.snapshot.as_mut().unwrap().discovery_error = Some("offline".into());
+    let stale = inspect(&state, &owner, Size::new(520.0, 480.0), &mut renderer);
+    assert!(
+        !stale
+            .text
+            .iter()
+            .any(|(label, _)| label.starts_with("Team · "))
+    );
+}
+
 #[test]
 fn actual_files_widget_exposes_disabled_actions_group_state_and_optional_name() {
     let runtime = tokio::runtime::Builder::new_current_thread()

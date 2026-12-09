@@ -4353,10 +4353,47 @@ pub(crate) fn queued_save_fixture(
 }
 
 #[cfg(test)]
+fn sharing_review_documents(
+    root: &std::path::Path,
+    capture: Option<&std::path::Path>,
+) -> std::io::Result<PathBuf> {
+    if let Some(folder) = capture {
+        // Borrow this folder for the disabled set's read-only review. Never
+        // create it, put engine state in it, or take responsibility for cleanup.
+        if !folder.is_absolute() || !std::fs::metadata(folder)?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected an absolute directory",
+            ));
+        }
+        return folder.canonicalize();
+    }
+    let folder = root.join("documents");
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+#[cfg(test)]
 pub(crate) async fn sharing_render_fixture(
     pending_setup: bool,
 ) -> (tempfile::TempDir, State, Message) {
-    sharing_group_render_fixture(pending_setup, true, false).await
+    // The accepted review paints the full saved folder path. Let paired capture
+    // producers use the same real documents folder, not two random temp names.
+    let documents =
+        if !pending_setup && std::env::var_os("CENTERAL_MINIMUM_LAYOUT_CAPTURE_DIR").is_some() {
+            std::env::var_os("CENTERAL_FILES_SHARING_CAPTURE_DOCUMENTS").map(PathBuf::from)
+        } else {
+            None
+        };
+    sharing_group_render_fixture_inner(
+        pending_setup,
+        true,
+        false,
+        0,
+        SyncMode::SendReceive,
+        documents,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -4371,6 +4408,7 @@ pub(crate) async fn sharing_group_render_fixture(
         revoke,
         if revoke { 3 } else { 0 },
         SyncMode::SendReceive,
+        None,
     )
     .await
 }
@@ -4379,12 +4417,12 @@ pub(crate) async fn sharing_group_render_fixture(
 pub(crate) async fn sharing_partial_group_render_fixture(
     revoke: bool,
 ) -> (tempfile::TempDir, State, Message) {
-    sharing_group_render_fixture_inner(false, false, revoke, 1, SyncMode::SendReceive).await
+    sharing_group_render_fixture_inner(false, false, revoke, 1, SyncMode::SendReceive, None).await
 }
 
 #[cfg(test)]
 pub(crate) async fn sharing_receive_only_revoke_fixture() -> (tempfile::TempDir, State, Message) {
-    sharing_group_render_fixture_inner(false, true, true, 3, SyncMode::ReceiveOnly).await
+    sharing_group_render_fixture_inner(false, true, true, 3, SyncMode::ReceiveOnly, None).await
 }
 
 #[cfg(test)]
@@ -4394,7 +4432,12 @@ async fn sharing_group_render_fixture_inner(
     revoke: bool,
     grant_count: usize,
     mode: SyncMode,
+    capture_documents: Option<PathBuf>,
 ) -> (tempfile::TempDir, State, Message) {
+    assert!(
+        capture_documents.is_none()
+            || (!pending_setup && configured_group && !revoke && grant_count == 0)
+    );
     assert!(!pending_setup || (configured_group && !revoke));
     assert!(grant_count <= 3);
     use centeral_sdk::protocol::{
@@ -4470,6 +4513,9 @@ async fn sharing_group_render_fixture_inner(
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
+    let documents = sharing_review_documents(&root, capture_documents.as_deref()).expect(
+        "prepare review documents (capture override must be an existing absolute directory)",
+    );
     let endpoint_path = root.join("endpoint.json");
     let mut group = GroupAccessSnapshot {
         group: GroupRecord {
@@ -4537,10 +4583,9 @@ async fn sharing_group_render_fixture_inner(
             SyncEngine::open_with_endpoint(config_dir.clone(), endpoint_path.clone()).unwrap();
         // Load a real pre-mode attachment for the active case. The pending case
         // is created through the public staged-attachment API below.
-        std::fs::create_dir_all(root.join("documents")).unwrap();
         let set: SyncSet = serde_json::from_value(serde_json::json!({
             "id": "11".repeat(16), "name": "Owned documents",
-            "local_root": root.join("documents"), "account_id": context.account_id,
+            "local_root": documents, "account_id": context.account_id,
             "group_ids": if configured_group { vec![group.group.id.clone()] } else { vec![] }, "enabled": false,
             "mode": mode, "resource_creation_pending": false
         }))
@@ -4649,6 +4694,10 @@ async fn sharing_group_render_fixture_inner(
                 .unwrap(),
             None => engine.review_sharing(&set, &group.group.id).await.unwrap(),
         };
+        assert_eq!(
+            capability.description().expected_set.local_root,
+            set.local_root
+        );
         assert_eq!(capability.pending_creation(), pending.as_ref());
         assert_eq!(paths.iter().map(&read_optional).collect::<Vec<_>>(), before);
         assert_eq!(owned.lock().unwrap().registrations, registrations);
@@ -5135,6 +5184,36 @@ pub(crate) fn operational_run_result_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_captures_can_borrow_one_existing_folder_without_writing_it() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let common = tempfile::tempdir().unwrap();
+        let target = common.path().canonicalize().unwrap();
+        let existing = target.join("keep.txt");
+        std::fs::write(&existing, b"unchanged").unwrap();
+        for root in [a.path(), b.path()] {
+            assert_eq!(
+                sharing_review_documents(root, Some(&target)).unwrap(),
+                target
+            );
+            assert!(!root.join("documents").exists());
+        }
+        assert_eq!(target.read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"unchanged");
+        assert!(sharing_review_documents(a.path(), Some(&existing)).is_err());
+        let missing = target.join("missing");
+        assert!(sharing_review_documents(a.path(), Some(&missing)).is_err());
+        assert!(!missing.exists());
+        assert!(
+            sharing_review_documents(a.path(), Some(std::path::Path::new("relative"))).is_err()
+        );
+        assert_ne!(
+            sharing_review_documents(a.path(), None).unwrap(),
+            sharing_review_documents(b.path(), None).unwrap()
+        );
+    }
 
     #[test]
     fn current_group_grants_survive_reloaded_snapshot_without_saved_selection() {

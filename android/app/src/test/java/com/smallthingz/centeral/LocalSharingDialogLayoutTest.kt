@@ -6,9 +6,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -37,6 +42,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowView
 import org.robolectric.shadows.ShadowWindowManagerGlobal
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeBoundedDialogContentLayout
@@ -112,6 +118,8 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun declinedSaveKeepsReviewRecoverableAtDoubleScale() = checkReview(2f, Finish.Save)
 
+    @Test fun switchingBetweenSameNameResourcesRetainsBothChoiceButtons() = checkReview(2f, Finish.DuplicateSwitch)
+
     @Test fun acceptedCancelDiscardsDetailsBeforeSheetCloses() = checkReview(1f, Finish.CancelDuringRead)
 
     @Test fun interruptedCancelRestoresChoicesWithoutReusingDiscardedDetails() =
@@ -141,6 +149,38 @@ class LocalSharingDialogLayoutTest {
             HeadingLine(layout.getLineEnd(line), layout.getLineLeft(line), layout.getLineRight(line),
                 layout.getLineBaseline(line))
         }
+    }
+
+    private fun assertConfirmedTitleAdvance(view: ParagraphView, fontScale: Float) {
+        val title = "Remove this group's access"
+        assertEquals(title, view.getText())
+        assertEquals(1f, view.resources.displayMetrics.density, 0f)
+        val paragraph = requireNotNull(view.currentParagraph)
+        // Both carets are inside "Remove": no line-edge, bidi or trailing-space ambiguity.
+        val start = 1
+        val end = 5
+        assertTrue(paragraph.getLineEnd(0, visibleEnd = true) > end)
+        val actual = paragraph.getBoundingBox(end).left - paragraph.getBoundingBox(start).left
+        fun reference(sizePx: Float): Float {
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                density = 1f
+                hinting = Paint.HINTING_ON
+                isSubpixelText = false
+                isLinearText = false
+                typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+                textSize = sizePx
+                letterSpacing = 0.2f * fontScale / sizePx // At mdpi: 0.2px or 0.4px, expressed in em.
+            }
+            val layout = StaticLayout.Builder.obtain(title, 0, title.length, paint, paragraph.constraints.maxWidth)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .setIncludePad(false).build()
+            assertTrue(layout.getLineVisibleEnd(0) > end)
+            return layout.getPrimaryHorizontal(end) - layout.getPrimaryHorizontal(start)
+        }
+        val expected = reference(if (fontScale == 2f) 28f else 16f)
+        val tolerance = 1f // pixels; the two acceptance intervals must not overlap.
+        if (fontScale == 2f) assertTrue("Linear 32px must be distinguishable", reference(32f) - expected > 2 * tolerance)
+        assertEquals("$title: interior advance at ${fontScale}x (px)", expected, actual, tolerance)
     }
 
     // Inspect the current draw layout without scrolling or advancing a frame.
@@ -191,7 +231,7 @@ class LocalSharingDialogLayoutTest {
             .put("maxWidthPx", paragraph.constraints.maxWidth).put("lines", lines)
     }
 
-    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, MouseCancel, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
+    private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, DuplicateSwitch, TightViewport, Wide, MouseCancel, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
 
     private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false, renamedGroup: Boolean = false) {
         val failFirstRead = finish in setOf(Finish.ReadFailure, Finish.ReadFailureWhileBusy, Finish.ReadFailureOnResize)
@@ -205,12 +245,13 @@ class LocalSharingDialogLayoutTest {
         fun resource(id: String, label: String, publicKey: String) = JSONObject()
             .put("key", JSONObject().put("app_id", packageName).put("resource_id", id))
             .put("display_name", label).put("kind", "key_value").put("public_key", publicKey)
-        val settingsId = if (finish == Finish.Save) "123456789🍎-primary-abcdefghij" else "settings"
-        val otherId = if (finish == Finish.Save) "123456789🍎-backup-abcdefghij" else "reading-list"
+        val duplicateResources = finish == Finish.Save || finish == Finish.DuplicateSwitch
+        val settingsId = if (duplicateResources) "123456789🍎-primary-abcdefghij" else "settings"
+        val otherId = if (duplicateResources) "123456789🍎-backup-abcdefghij" else "reading-list"
         val settings = resource(settingsId, "Browser settings", "d".repeat(64))
-        val readingList = resource(otherId, if (finish == Finish.Save) "Browser settings" else "Reading list", "e".repeat(64))
+        val readingList = resource(otherId, if (duplicateResources) "Browser settings" else "Reading list", "e".repeat(64))
         // In the ambiguous case only the second resource belongs to the group.
-        val resources = if (finish == Finish.Save) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
+        val resources = if (duplicateResources) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
         // A valid opaque group ID can match a fixed button label on the next screen.
         val groupId = when {
             failFirstRead -> "Change selection"
@@ -455,20 +496,37 @@ class LocalSharingDialogLayoutTest {
                     assertTrue("Choice is too small to distinguish the two shapes", pill > small)
                     assertEquals(view.nativeLocalLabel(), if (hasId) small else pill, outline.radius, 0.01f)
                 }
-                fun checkButtonLabel(view: View, text: String): ParagraphView {
+                fun checkCaption(onFailure: ((AssertionError) -> Unit)?, check: () -> Unit) {
+                    if (onFailure == null) return check()
+                    try {
+                        check()
+                    } catch (failure: AssertionError) {
+                        onFailure(failure)
+                    }
+                }
+                fun checkButtonLabel(view: View, text: String,
+                    onCaptionFailure: ((AssertionError) -> Unit)? = null,
+                ): ParagraphView {
                     val label = view.nativeLocalParagraphs().single { it.getText() == text }
-                    assertNativeLocalCompleteText(label, text)
-                    val layout = requireNotNull(label.currentParagraph).paragraphIntrinsics
-                    val style = layout.style
-                    assertEquals(text, fontScale, layout.density.fontScale, 0f)
-                    assertEquals(text, 14.sp, style.fontSize)
-                    assertEquals(text, 20.sp, style.lineHeight)
-                    assertEquals(text, 0.1.sp, style.letterSpacing)
-                    assertEquals(text, 500, requireNotNull(style.fontWeight).weight)
-                    assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                    assertEquals(text, label.getText())
+                    checkCaption(onCaptionFailure) {
+                        assertNativeLocalCompleteTextLayout(label, text)
+                        val paragraph = label.currentParagraph
+                            ?: throw AssertionError("No drawn caption layout for $text")
+                        val layout = paragraph.paragraphIntrinsics
+                        val style = layout.style
+                        assertEquals(text, fontScale, layout.density.fontScale, 0f)
+                        assertEquals(text, 14.sp, style.fontSize)
+                        assertEquals(text, 20.sp, style.lineHeight)
+                        assertEquals(text, 0.1.sp, style.letterSpacing)
+                        val weight = style.fontWeight
+                            ?: throw AssertionError("No caption font weight for $text")
+                        assertEquals(text, 500, weight.weight)
+                        assertEquals(text, FontFamily.SansSerif, style.fontFamily)
+                    }
                     return label
                 }
-                fun footerButton(text: String): View {
+                fun footerButton(text: String, onCaptionFailure: ((AssertionError) -> Unit)? = null): View {
                     val view = actionView(text)
                     val target = touchTarget(view)
                     assertTrue("$text must already be fully visible", target.nativeLocalFullyVisibleIn(sheet.contentView))
@@ -500,24 +558,26 @@ class LocalSharingDialogLayoutTest {
                     if (text == "Cancel" && fontScale == 1f) {
                         assertTrue("Cancel should use its content width", target.width < footer.width - footer.paddingLeft - footer.paddingRight)
                     }
-                    val label = checkButtonLabel(view, text)
-                    // Stock uses the baseline Button (24dp per side), not the expressive small button.
-                    val density = view.resources.displayMetrics.density
-                    val inset = ((if (text == "Cancel") 12f else 24f) * density).roundToInt()
-                    val minimumWidth = (58f * density).roundToInt()
-                    assertEquals("$text natural width", maxOf(minimumWidth, label.maxIntrinsicTextWidth() + 2 * inset),
-                        target.button.preferredWidth(false))
-                    assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
-                    // A tall but reachable footer can still take space from the heading. Stock
-                    // pads the laid-out caption, then centers the surface in the independent target.
-                    val verticalInset = (8f * density).roundToInt()
-                    val surfaceHeight = maxOf((40f * density).roundToInt(), label.height + 2 * verticalInset)
-                    assertEquals("$text measured surface height", surfaceHeight, view.height)
-                    assertEquals("$text touch target height", maxOf(minimumTouchPx, surfaceHeight), target.height)
-                    assertEquals("$text surface in touch target", ((target.height - surfaceHeight) / 2f).roundToInt(), view.top)
-                    val captionBounds = Rect(0, 0, label.width, label.height)
-                    target.button.offsetDescendantRectToMyCoords(label, captionBounds)
-                    assertEquals("$text caption in surface", ((surfaceHeight - label.height) / 2f).roundToInt(), captionBounds.top)
+                    val label = checkButtonLabel(view, text, onCaptionFailure)
+                    checkCaption(onCaptionFailure) {
+                        // Stock uses the baseline Button (24dp per side), not the expressive small button.
+                        val density = view.resources.displayMetrics.density
+                        val inset = ((if (text == "Cancel") 12f else 24f) * density).roundToInt()
+                        val minimumWidth = (58f * density).roundToInt()
+                        assertEquals("$text natural width", maxOf(minimumWidth, label.maxIntrinsicTextWidth() + 2 * inset),
+                            target.button.preferredWidth(false))
+                        assertEquals("$text measured surface width", maxOf(minimumWidth, label.width + 2 * inset), view.width)
+                        // A tall but reachable footer can still take space from the heading. Stock
+                        // pads the laid-out caption, then centers the surface in the independent target.
+                        val verticalInset = (8f * density).roundToInt()
+                        val surfaceHeight = maxOf((40f * density).roundToInt(), label.height + 2 * verticalInset)
+                        assertEquals("$text measured surface height", surfaceHeight, view.height)
+                        assertEquals("$text touch target height", maxOf(minimumTouchPx, surfaceHeight), target.height)
+                        assertEquals("$text surface in touch target", ((target.height - surfaceHeight) / 2f).roundToInt(), view.top)
+                        val captionBounds = Rect(0, 0, label.width, label.height)
+                        target.button.offsetDescendantRectToMyCoords(label, captionBounds)
+                        assertEquals("$text caption in surface", ((surfaceHeight - label.height) / 2f).roundToInt(), captionBounds.top)
+                    }
                     return view
                 }
                 fun checkFooterEnd(primary: String) {
@@ -1197,6 +1257,47 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
                 }
 
+                fun resourceButton(label: String, id: String) = decor.nativeLocalActions().single { button ->
+                    button.nativeLocalParagraphs().flatMap { it.getText().lines() } == listOf(label, "\"$id\"")
+                }
+
+                if (finish == Finish.DuplicateSwitch) {
+                    fun choice(prefix: String, id: String) =
+                        resourceButton("$prefix: Browser settings", id).also { button ->
+                            assertTrue("$id must be actionable", button.isEnabled && button.isClickable && button.isFocusable)
+                            // touchTarget checks its button by identity. Neither wrapper nor role child
+                            // should add a second keyboard stop; the accessibility tree is separate.
+                            val stops = touchTarget(button).getFocusables(View.FOCUS_FORWARD)
+                            assertSame("$id must have just the button as a keyboard stop", button, stops.singleOrNull())
+                        }
+
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                    try {
+                        instrumentation.setInTouchMode(false)
+                        val ids = listOf(settingsId, otherId)
+                        val original = ids.associateWith { choice("Choose", it) }
+                        assertNotSame(original.getValue(settingsId), original.getValue(otherId))
+                        for (selectedId in ids) {
+                            val target = original.getValue(selectedId)
+                            reveal(target)
+                            assertTrue(target.requestFocus())
+                            assertSame(target, decor.findFocus())
+                            click(target)
+
+                            for ((id, before) in original) {
+                                val prefix = if (id == selectedId) "Selected" else "Choose"
+                                assertSame(id, before, choice(prefix, id))
+                            }
+                            assertSame("Selection must retain focus on $selectedId", target, decor.findFocus())
+                            assertEquals(Triple(0, 0, 0), Triple(reads, saves, dismissals))
+                        }
+                    } finally {
+                        instrumentation.setInTouchMode(previousMode)
+                    }
+                    return@review
+                }
+
                 if (finish == Finish.KeyboardCancel || wide) {
                     val opening = headings(packageName).single()
                     val viewport = bodyViewport(opening)
@@ -1209,8 +1310,12 @@ class LocalSharingDialogLayoutTest {
                     assertTrue("Opening package clipped before any fixture scroll",
                         opening.nativeLocalFullyVisibleIn(viewport) && opening.nativeLocalFullyVisibleIn(decor))
                 }
-                val packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
-                    mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
+                // FirstConfirmedTap skips the mode-specific reads below and returns before the later checks.
+                lateinit var packageHeading: ParagraphView
+                if (finish != Finish.FirstConfirmedTap) {
+                    packageHeading = heading(packageName, NativeTypographyRole.TITLE_MEDIUM,
+                        mustWrap = fontScale == 2f && finish != Finish.TightViewport && !wide)
+                }
                 if (rtl) {
                     // A full-width package name alone cannot distinguish START from LEFT.
                     val group = headings("Group").single()
@@ -1316,13 +1421,12 @@ class LocalSharingDialogLayoutTest {
                         12.sp, 16.sp, 0.4.sp)
                 }
                 if (finish == Finish.KeyboardCancel) checkSectionDivider("Group", dark = false)
-                heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
+                if (finish != Finish.FirstConfirmedTap) {
+                    heading("Folder or app data", NativeTypographyRole.TITLE_SMALL)
+                }
                 assertFalse(footerButton("Review sharing").isEnabled)
                 assertTrue(footerButton("Cancel").isEnabled)
                 if (finish == Finish.Save) {
-                    fun resourceButton(label: String, id: String) = decor.nativeLocalActions().single { button ->
-                        button.nativeLocalParagraphs().flatMap { it.getText().lines() } == listOf(label, "\"$id\"")
-                    }
                     fun checkResourceCaption(button: View, title: String) {
                         val labels = button.nativeLocalParagraphs()
                         val titleText = labels.single { it.getText().substringBefore('\n') == title }.getText()
@@ -1734,8 +1838,12 @@ class LocalSharingDialogLayoutTest {
                                 buttons.any { it.nativeLocalLabel() == label && it.isEnabled && it.width > 0 && it.height > 0 }
                             }
                     }
-                    val cancel = footerButton("Cancel")
-                    val save = footerButton("Save approval")
+                    var firstCaptionFailure: AssertionError? = null
+                    val rememberCaptionFailure: (AssertionError) -> Unit = { failure ->
+                        if (firstCaptionFailure == null) firstCaptionFailure = failure
+                    }
+                    val cancel = footerButton("Cancel", rememberCaptionFailure)
+                    val save = footerButton("Save approval", rememberCaptionFailure)
                     val firstTitle = headings(action.title).single()
                     val firstParagraph = requireNotNull(firstTitle.currentParagraph)
                     val firstWidth = firstTitle.width
@@ -1760,23 +1868,43 @@ class LocalSharingDialogLayoutTest {
                     } else {
                         assertFalse(decor.nativeLocalParagraphs().any { it.getText() == idText || it.getText().startsWith("Selected as:") })
                     }
-                    fun tapCancel(frame: JSONObject?) {
+                    fun dispatchCancelTap(frame: JSONObject?, clicks: List<View>) {
+                        var clicksWhileDown = -1
                         pressButton(cancel, MotionEvent.ACTION_UP, onDownAt = { x, y ->
                             frame?.put("tapScreenPx", JSONArray(listOf(x.toDouble(), y.toDouble())))
                         }, whileDown = {
                             assertTrue(sheet.isShowing && sheet.acceptsContentActions)
-                            assertSame(cancel, footerButton("Cancel"))
-                            assertSame(save, footerButton("Save approval"))
+                            assertSame(cancel, footerButton("Cancel", rememberCaptionFailure))
+                            assertSame(save, footerButton("Save approval", rememberCaptionFailure))
                             assertTrue(cancel.isEnabled && save.isEnabled)
                             assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                            clicksWhileDown = clicks.size
                         })
                         settle("Tap dismissed first confirmation") { !sheet.isShowing && dismissals == 1 }
+                        assertEquals("No sheet control may activate before UP", 0, clicksWhileDown)
+                    }
+                    fun tapCancel(frame: JSONObject?) {
+                        // Keep original sheet identities even if dismissal detaches a clicked view.
+                        val beforeTap = decor.nativeLocalDescendants().toList()
+                        val clicks = mutableListOf<View>()
+                        val observer = View.OnClickListener { clicked ->
+                            if (clicked.rootView === decor || beforeTap.any { it === clicked }) clicks.add(clicked)
+                        }
+                        ShadowView.addGlobalPerformClickListener(observer)
+                        try {
+                            dispatchCancelTap(frame, clicks)
+                        } finally {
+                            ShadowView.removeGlobalPerformClickListener(observer)
+                        }
+                        assertEquals("The tap must activate exactly one sheet control", 1, clicks.size)
+                        assertSame("Only the captured Cancel may activate", cancel, clicks.single())
                         assertEquals(1, reads)
                         assertEquals(0, saves)
                         assertEquals("Reached this confirmation through three window taps", 3, requireNotNull(firstCancelChoiceTaps).length())
                         frame?.put("choiceTapsOnScreen", firstCancelChoiceTaps)
                         frame?.put("afterCancel", JSONObject().put("reads", reads).put("saves", saves)
-                            .put("dismissals", dismissals).put("showing", sheet.isShowing))
+                            .put("dismissals", dismissals).put("showing", sheet.isShowing)
+                            .put("cancelClicks", clicks.size))
                     }
                     // Commit the pre-tap frame metadata only after this same gesture dismisses.
                     if (!renamedGroup && !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
@@ -1786,7 +1914,15 @@ class LocalSharingDialogLayoutTest {
                     }
                     // A bad wrap must fail, but must not discard the pre-tap frame or skip Cancel.
                     // Inspect the retained first layout, not a view that dismissal has detached.
-                    assertDrawnText(action.title, firstParagraph, firstWidth, firstHeight, mustWrap = fontScale == 2f)
+                    try {
+                        assertDrawnText(action.title, firstParagraph, firstWidth, firstHeight, mustWrap = fontScale == 2f)
+                    } catch (titleFailure: AssertionError) {
+                        firstCaptionFailure?.let { footerFailure ->
+                            if (footerFailure !== titleFailure) titleFailure.addSuppressed(footerFailure)
+                        }
+                        throw titleFailure
+                    }
+                    firstCaptionFailure?.let { throw it }
                     return@review
                 }
                 val captureInitialConfirmation =
@@ -1813,6 +1949,7 @@ class LocalSharingDialogLayoutTest {
                 }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
+                if (finish == Finish.KeyboardCancel && !rtl) assertConfirmedTitleAdvance(actionHeading, fontScale)
                 if (finish == Finish.Save) checkSectionDivider("Who has access in this group", dark = false)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)

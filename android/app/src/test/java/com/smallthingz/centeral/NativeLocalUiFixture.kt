@@ -147,7 +147,12 @@ internal fun View.nativeLocalFullyVisibleIn(viewport: View): Boolean {
 
 internal fun assertNativeLocalCompleteText(label: ParagraphView, expected: String) {
     assertEquals(expected, label.getText())
-    val paragraph = requireNotNull(label.createOriginalSemanticsParagraph()) { "No native layout for $expected" }
+    assertNativeLocalCompleteTextLayout(label, expected)
+}
+
+internal fun assertNativeLocalCompleteTextLayout(label: ParagraphView, expected: String) {
+    val paragraph = label.createOriginalSemanticsParagraph()
+        ?: throw AssertionError("No native semantics layout for $expected")
     assertTrue(expected, paragraph.lineCount > 0 && !paragraph.didExceedMaxLines && paragraph.height <= label.height)
     var covered = 0
     repeat(paragraph.lineCount) { line ->

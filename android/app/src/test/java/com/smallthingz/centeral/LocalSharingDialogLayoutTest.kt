@@ -1737,8 +1737,9 @@ class LocalSharingDialogLayoutTest {
                     val cancel = footerButton("Cancel")
                     val save = footerButton("Save approval")
                     val firstTitle = headings(action.title).single()
-                    assertDrawnText(action.title, requireNotNull(firstTitle.currentParagraph),
-                        firstTitle.width, firstTitle.height, mustWrap = fontScale == 2f)
+                    val firstParagraph = requireNotNull(firstTitle.currentParagraph)
+                    val firstWidth = firstTitle.width
+                    val firstHeight = firstTitle.height
                     val confirmedName = if (renamedGroup) "Readers" else "Collaborators"
                     assertEquals(groupId, preparedReview?.group?.id)
                     assertEquals(confirmedName, preparedReview?.group?.name)
@@ -1783,6 +1784,9 @@ class LocalSharingDialogLayoutTest {
                     } else {
                         tapCancel(null)
                     }
+                    // A bad wrap must fail, but must not discard the pre-tap frame or skip Cancel.
+                    // Inspect the retained first layout, not a view that dismissal has detached.
+                    assertDrawnText(action.title, firstParagraph, firstWidth, firstHeight, mustWrap = fontScale == 2f)
                     return@review
                 }
                 val captureInitialConfirmation =

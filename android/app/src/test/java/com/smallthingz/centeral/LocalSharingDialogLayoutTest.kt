@@ -143,6 +143,37 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
+    // Read the current draw layout without scrolling or advancing a frame. The first
+    // confirmation can be dismissed before the settled-heading checks ever run.
+    private fun assertDrawnHeading(text: String, paragraph: Paragraph, width: Int, height: Int, mustWrap: Boolean) {
+        assertEquals(text, paragraph.paragraphIntrinsics.text)
+        assertFalse(text, paragraph.didExceedMaxLines)
+        assertTrue("$text: expected a measured heading (mustWrap=$mustWrap)", paragraph.lineCount >= (if (mustWrap) 2 else 1))
+        var covered = 0
+        var lastBaseline = Float.NEGATIVE_INFINITY
+        repeat(paragraph.lineCount) { line ->
+            val start = paragraph.getLineStart(line)
+            val end = paragraph.getLineEnd(line)
+            val visible = paragraph.getLineEnd(line, visibleEnd = true)
+            assertEquals(text, covered, start)
+            assertTrue(text, start < visible && visible <= end && end <= text.length)
+            assertTrue(text, (start until visible).any { !text[it].isWhitespace() })
+            assertTrue(text, (visible until end).all { text[it].isWhitespace() })
+            assertFalse(text, paragraph.isLineEllipsized(line))
+            val left = paragraph.getLineLeft(line)
+            val right = paragraph.getLineRight(line)
+            val top = paragraph.getLineTop(line)
+            val bottom = paragraph.getLineBottom(line)
+            assertTrue(text, left >= -0.5f && left < right && right <= width + 0.5f)
+            assertTrue(text, top >= -0.5f && top < bottom && bottom <= height + 0.5f)
+            val baseline = paragraph.getLineBaseline(line)
+            assertTrue("$text: line $line must advance vertically", baseline.isFinite() && baseline > lastBaseline)
+            lastBaseline = baseline
+            covered = end
+        }
+        assertEquals(text.length, covered)
+    }
+
     private fun paragraphGeometry(paragraph: Paragraph): JSONObject {
         val lines = JSONArray()
         repeat(paragraph.lineCount) { line ->
@@ -377,15 +408,7 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(role.style.lineHeightSp, style.lineHeight.value, 0f)
                     assertEquals(role.style.fontWeight, requireNotNull(style.fontWeight).weight)
                     assertEquals(fontScale, paragraph.paragraphIntrinsics.density.fontScale, 0f)
-                    assertFalse(text, paragraph.didExceedMaxLines)
-                    assertTrue(text, paragraph.lineCount > 0)
-                    repeat(paragraph.lineCount) { line ->
-                        assertFalse(text, paragraph.isLineEllipsized(line))
-                        assertTrue(text, paragraph.getLineBottom(line) <= view.height + 0.5f)
-                        assertTrue(text, paragraph.getLineRight(line) <= view.width + 0.5f)
-                    }
-                    assertEquals(text.length, paragraph.getLineEnd(paragraph.lineCount - 1, visibleEnd = true))
-                    if (mustWrap) assertTrue(text, paragraph.lineCount > 1)
+                    assertDrawnHeading(text, paragraph, view.width, view.height, mustWrap)
                     if (role == NativeTypographyRole.TITLE_MEDIUM && !cancelWhileReading) {
                         assertEquals(text, FontFamily.SansSerif, style.fontFamily)
                         assertTrue(text, style.letterSpacing.isSp)
@@ -1698,6 +1721,9 @@ class LocalSharingDialogLayoutTest {
                     }
                     val cancel = footerButton("Cancel")
                     val save = footerButton("Save approval")
+                    val firstTitle = headings(action.title).single()
+                    assertDrawnHeading(action.title, requireNotNull(firstTitle.currentParagraph),
+                        firstTitle.width, firstTitle.height, mustWrap = fontScale == 2f)
                     val confirmedName = if (renamedGroup) "Readers" else "Collaborators"
                     assertEquals(groupId, preparedReview?.group?.id)
                     assertEquals(confirmedName, preparedReview?.group?.name)
@@ -1738,7 +1764,7 @@ class LocalSharingDialogLayoutTest {
                     }
                     // Commit the pre-tap frame metadata only after this same gesture dismisses.
                     if (!renamedGroup && !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
-                        captureHeading(headings(action.title).single(), "first-cancel", "Save approval", afterCapture = ::tapCancel)
+                        captureHeading(firstTitle, "first-cancel", "Save approval", afterCapture = ::tapCancel)
                     } else {
                         tapCancel(null)
                     }

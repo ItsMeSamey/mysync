@@ -113,6 +113,59 @@ fn inspect(state: &State, owner: &Accessibility, size: Size, renderer: &mut Rend
     ui.operate(renderer, &mut probe);
     probe
 }
+
+#[tokio::test]
+async fn long_sharing_names_reflow_inside_enabled_and_disabled_buttons() {
+    use iced::advanced::{layout::Limits, widget::Tree};
+    let renderer = <Renderer as iced::advanced::renderer::Headless>::new(
+        iced::Font::default(),
+        16.0.into(),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("existing CPU renderer");
+    let state = ready();
+    let owner = Accessibility::new();
+    let limits = Limits::new(Size::ZERO, Size::new(180.0, f32::INFINITY));
+    for enabled in [true, false] {
+        for stop in [false, true] {
+            let measure = |name: &str| {
+                let (prefix, message) = if stop {
+                    (
+                        "Stop sharing with",
+                        Message::ReviewUnsharing("set".into(), "group".into()),
+                    )
+                } else {
+                    (
+                        "Share with",
+                        Message::ReviewSharing("set".into(), "group".into()),
+                    )
+                };
+                let mut widget = control(
+                    &state,
+                    &owner,
+                    "group-action",
+                    &format!("{prefix} {name}"),
+                    enabled,
+                    message,
+                );
+                let mut tree = Tree::new(&widget);
+                widget
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &limits)
+                    .size()
+            };
+            let short = measure(&"W".repeat(32));
+            let long = measure(&"W".repeat(128));
+            assert!(long.width <= limits.max().width);
+            assert!(
+                long.height > short.height,
+                "longer unbroken names must get more lines"
+            );
+        }
+    }
+}
+
 #[test]
 fn actual_files_widget_exposes_disabled_actions_group_state_and_optional_name() {
     let runtime = tokio::runtime::Builder::new_current_thread()

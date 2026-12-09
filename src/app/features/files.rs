@@ -2016,6 +2016,14 @@ fn control_with_style(
     } else {
         label
     };
+    // Group names can be a single long word. Keep their full captions inside
+    // the button, including while a pending operation disables the action.
+    let wrapping = match &message {
+        Message::ReviewSharing(..)
+        | Message::ReviewUnsharing(..)
+        | Message::ReviewPendingSharing(..) => text::Wrapping::WordOrGlyph,
+        _ => text::Wrapping::default(),
+    };
     let available_while_pending = matches!(
         &message,
         Message::SetReviewFilter { .. } | Message::BackToFolderOverview { .. }
@@ -2046,7 +2054,7 @@ fn control_with_style(
             .into()
         }
     } else {
-        text(label.to_owned()).size(14).into()
+        text(label.to_owned()).size(14).wrapping(wrapping).into()
     };
     let content = button(label_text)
         .padding([9, 12])

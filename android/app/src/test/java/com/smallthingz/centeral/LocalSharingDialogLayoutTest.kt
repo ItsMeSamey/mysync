@@ -1306,6 +1306,19 @@ class LocalSharingDialogLayoutTest {
                     assertTrue("ID character outside the visible caption",
                         localX >= clip.left && localX < clip.right && localY >= clip.top && localY < clip.bottom)
                     val origin = caption.nativeLocalBounds()
+                    if (System.getenv("CENTERAL_TEST_CAPTURE_CHOICE_ID") == "1" &&
+                        !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
+                        // Observe the already-revealed ID before DOWN, without scrolling or a frame advance.
+                        val window = decor.nativeLocalBounds()
+                        val x = origin.left - window.left + caption.paddingLeft - caption.scrollX
+                        val y = origin.top - window.top + caption.paddingTop - caption.scrollY
+                        val visible = caption.sharingWindowBounds(window, clipped = true)
+                        val probe = JSONObject().put("character", caption.getText().substring(discriminator + 1, discriminator + 2))
+                            .put("id", settingsId).put("phase", "beforeDown")
+                            .put("glyph", JSONArray(listOf(x + glyph.left, y + glyph.top, x + glyph.right, y + glyph.bottom)))
+                            .put("clip", JSONArray(listOf(visible.left, visible.top, visible.right, visible.bottom)))
+                        captureHeading(packageHeading, "choice-id", "Review sharing") { it.put("choiceId", probe) }
+                    }
                     pressButton(second, MotionEvent.ACTION_UP, whileDown = {
                         assertSame(second, resourceButton("Choose: Browser settings", settingsId))
                         assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)

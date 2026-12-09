@@ -19429,6 +19429,13 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn files_sharing_review_full_scope_footer_and_cancel_are_keyboard_reachable() {
             use features::files::{self, Message as FMessage};
+            let window = iced::Program::window(&crate::desktop_application::application())
+                .expect("Main has an application window");
+            let size = window.min_size.expect("Main has a minimum size");
+            // Keep the existing capture set unchanged unless the producer budgets the startup-size pair.
+            let capture_default =
+                std::env::var("CENTERAL_FILES_SHARING_CAPTURE_DEFAULT").as_deref() == Ok("1")
+                    && std::env::var_os("CENTERAL_MINIMUM_LAYOUT_CAPTURE_DIR").is_some();
             for (mode, revoked, pending) in [
                 (ThemeMode::Light, false, false),
                 (ThemeMode::Dark, true, false),
@@ -19439,7 +19446,6 @@ pub(crate) mod tests {
                     files::sharing_render_fixture(pending).await;
                 let mut state = files_render_state(files::RenderFixture::Empty, mode);
                 state.files = reviewed;
-                let size = Size::new(520.0, 480.0);
                 let mut harness = Harness::with_bundled_font(size);
                 harness.settle(&mut state);
                 // Keep the actual list cache scrolled while the owned read-only review
@@ -19469,40 +19475,57 @@ pub(crate) mod tests {
                 let (review_id, cancel, confirm, origin) = files::sharing_render_ids(&state.files);
                 assert_eq!(harness.inspect(&state).focused, [Id::from(cancel.clone())]);
                 if !pending {
-                    // dispatch drains the real returned widget operations and settles
-                    // redraws; no corrective scroll is allowed before this assertion.
-                    let settled = harness.inspect(&state);
-                    let (viewport, _, offset) = files_render_viewport(&settled);
-                    let title = "Share Owned documents with Owned review group?";
-                    let bounds = settled
-                        .texts
-                        .iter()
-                        .find(|(label, _)| label == title)
-                        .expect("accepted review has its real folder and group question")
-                        .1;
-                    println!(
-                        "settled sharing review viewport={viewport:?} offset={offset:?} title={bounds:?}"
-                    );
-                    unified_visible(
-                        Rectangle {
-                            x: bounds.x - offset.x,
-                            y: bounds.y - offset.y,
-                            ..bounds
-                        },
-                        viewport,
-                        "accepted sharing review context is visible without corrective scrolling",
-                    );
                     let appearance = if matches!(mode, ThemeMode::Light) {
                         "light"
                     } else {
                         "dark"
                     };
-                    files_render_capture(
-                        &mut harness,
-                        &state,
-                        1,
-                        &format!("files-sharing-accepted-{appearance}-520x480.rgba"),
-                    );
+                    // Sample the same accepted review before the identity-scroll sequence. The
+                    // default-size sample is a resize of this open review, not a second submission.
+                    for sample in std::iter::once(size)
+                        .chain((capture_default && window.size != size).then_some(window.size))
+                    {
+                        if harness.size != sample {
+                            harness.size = sample;
+                            harness.settle(&mut state);
+                        }
+                        let settled = harness.inspect(&state);
+                        assert_eq!(settled.focused, [Id::from(cancel.clone())]);
+                        let (viewport, _, offset) = files_render_viewport(&settled);
+                        let title = "Share Owned documents with Owned review group?";
+                        let bounds = settled
+                            .texts
+                            .iter()
+                            .find(|(label, _)| label == title)
+                            .expect("accepted review has its real folder and group question")
+                            .1;
+                        println!(
+                            "settled sharing review at {sample:?} viewport={viewport:?} offset={offset:?} title={bounds:?}"
+                        );
+                        unified_visible(
+                            Rectangle {
+                                x: bounds.x - offset.x,
+                                y: bounds.y - offset.y,
+                                ..bounds
+                            },
+                            viewport,
+                            "accepted sharing review context is visible without corrective scrolling",
+                        );
+                        for id in [&cancel, &confirm] {
+                            let button = unified_control(&settled, id);
+                            unified_visible(button, Rectangle::with_size(sample), id);
+                            assert!(button.y >= viewport.y + viewport.height - 0.5);
+                        }
+                        files_render_capture(
+                            &mut harness,
+                            &state,
+                            1,
+                            &format!(
+                                "files-sharing-accepted-{appearance}-{}x{}.rgba",
+                                sample.width, sample.height
+                            ),
+                        );
+                    }
                 }
                 for size in [size, Size::new(1280.0, 720.0), size] {
                     harness.size = size;

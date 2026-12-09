@@ -496,7 +496,7 @@ class LocalSharingDialogLayoutTest {
                     assertTrue("Choice is too small to distinguish the two shapes", pill > small)
                     assertEquals(view.nativeLocalLabel(), if (hasId) small else pill, outline.radius, 0.01f)
                 }
-                fun checkCaption(onFailure: ((AssertionError) -> Unit)?, check: () -> Unit) {
+                fun checkOrRecord(onFailure: ((AssertionError) -> Unit)?, check: () -> Unit) {
                     if (onFailure == null) return check()
                     try {
                         check()
@@ -509,7 +509,7 @@ class LocalSharingDialogLayoutTest {
                 ): ParagraphView {
                     val label = view.nativeLocalParagraphs().single { it.getText() == text }
                     assertEquals(text, label.getText())
-                    checkCaption(onCaptionFailure) {
+                    checkOrRecord(onCaptionFailure) {
                         assertNativeLocalCompleteTextLayout(label, text)
                         val paragraph = label.currentParagraph
                             ?: throw AssertionError("No drawn caption layout for $text")
@@ -526,7 +526,10 @@ class LocalSharingDialogLayoutTest {
                     }
                     return label
                 }
-                fun footerButton(text: String, onCaptionFailure: ((AssertionError) -> Unit)? = null): View {
+                fun footerButton(text: String,
+                    onCaptionFailure: ((AssertionError) -> Unit)? = null,
+                    onLayoutFailure: ((AssertionError) -> Unit)? = null,
+                ): View {
                     val view = actionView(text)
                     val target = touchTarget(view)
                     assertTrue("$text must already be fully visible", target.nativeLocalFullyVisibleIn(sheet.contentView))
@@ -536,30 +539,39 @@ class LocalSharingDialogLayoutTest {
                     val cancel = if (text == "Cancel") target else peer
                     val primary = if (text == "Cancel") peer else target
                     assertEquals("Cancel", cancel.button.nativeLocalLabel())
-                    val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                    if (rtl) assertTrue("Mounted footer must use RTL", footerRtl)
-                    fun assertAtEnd(button: View) {
-                        if (footerRtl) assertEquals(text, footer.paddingLeft, button.left)
-                        else assertEquals(text, footer.width - footer.paddingRight, button.right)
+                    if (onLayoutFailure != null) {
+                        // A parity failure may be recorded, but do not tap ambiguous targets.
+                        assertFalse("Footer controls overlap",
+                            Rect.intersects(primary.nativeLocalBounds(), cancel.nativeLocalBounds()))
                     }
-                    assertAtEnd(primary)
-                    // Material aligns each line, not each button. Cancel leads in a row but follows in a stack.
-                    if (primary.top < cancel.bottom && cancel.top < primary.bottom) {
-                        assertEquals("Controls on the same line must share a top edge", primary.top, cancel.top)
-                        assertTrue("Cancel must precede the primary action without overlap",
-                            if (footerRtl) primary.right <= cancel.left else cancel.right <= primary.left)
-                    } else {
-                        assertTrue("The primary action must be above Cancel", primary.bottom <= cancel.top)
-                        assertAtEnd(cancel)
+                    checkOrRecord(onLayoutFailure) {
+                        val footerRtl = footer.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                        if (rtl) assertTrue("Mounted footer must use RTL", footerRtl)
+                        fun assertAtEnd(button: View) {
+                            if (footerRtl) assertEquals(text, footer.paddingLeft, button.left)
+                            else assertEquals(text, footer.width - footer.paddingRight, button.right)
+                        }
+                        assertAtEnd(primary)
+                        // Material aligns each line, not each button. Cancel leads in a row but follows in a stack.
+                        if (primary.top < cancel.bottom && cancel.top < primary.bottom) {
+                            assertEquals("Controls on the same line must share a top edge", primary.top, cancel.top)
+                            assertTrue("Cancel must precede the primary action without overlap",
+                                if (footerRtl) primary.right <= cancel.left else cancel.right <= primary.left)
+                        } else {
+                            assertTrue("The primary action must be above Cancel", primary.bottom <= cancel.top)
+                            assertAtEnd(cancel)
+                        }
                     }
                     val minimumTouchPx = (48f * view.resources.displayMetrics.density).roundToInt()
-                    assertTrue("$text touch target is ${target.width}×${target.height}, expected at least ${minimumTouchPx}px per side",
-                        target.width >= minimumTouchPx && target.height >= minimumTouchPx)
-                    if (text == "Cancel" && fontScale == 1f) {
-                        assertTrue("Cancel should use its content width", target.width < footer.width - footer.paddingLeft - footer.paddingRight)
+                    checkOrRecord(onLayoutFailure) {
+                        assertTrue("$text touch target is ${target.width}×${target.height}, expected at least ${minimumTouchPx}px per side",
+                            target.width >= minimumTouchPx && target.height >= minimumTouchPx)
+                        if (text == "Cancel" && fontScale == 1f) {
+                            assertTrue("Cancel should use its content width", target.width < footer.width - footer.paddingLeft - footer.paddingRight)
+                        }
                     }
                     val label = checkButtonLabel(view, text, onCaptionFailure)
-                    checkCaption(onCaptionFailure) {
+                    checkOrRecord(onCaptionFailure) {
                         // Stock uses the baseline Button (24dp per side), not the expressive small button.
                         val density = view.resources.displayMetrics.density
                         val inset = ((if (text == "Cancel") 12f else 24f) * density).roundToInt()
@@ -1845,8 +1857,12 @@ class LocalSharingDialogLayoutTest {
                     val rememberCaptionFailure: (AssertionError) -> Unit = { failure ->
                         if (firstCaptionFailure == null) firstCaptionFailure = failure
                     }
-                    val cancel = footerButton("Cancel", rememberCaptionFailure)
-                    val save = footerButton("Save approval", rememberCaptionFailure)
+                    var firstFooterLayoutFailure: AssertionError? = null
+                    fun firstTapFooterButton(text: String) = footerButton(text, rememberCaptionFailure) { failure ->
+                        if (firstFooterLayoutFailure == null) firstFooterLayoutFailure = failure
+                    }
+                    val cancel = firstTapFooterButton("Cancel")
+                    val save = firstTapFooterButton("Save approval")
                     val firstFooterPlacement = snapshotFooterPlacement("Save approval", save,
                         listOf(save, cancel).map { touchTarget(it).nativeLocalBounds() })
                     val firstTitle = headings(action.title).single()
@@ -1879,8 +1895,8 @@ class LocalSharingDialogLayoutTest {
                             frame?.put("tapScreenPx", JSONArray(listOf(x.toDouble(), y.toDouble())))
                         }, whileDown = {
                             assertTrue(sheet.isShowing && sheet.acceptsContentActions)
-                            assertSame(cancel, footerButton("Cancel", rememberCaptionFailure))
-                            assertSame(save, footerButton("Save approval", rememberCaptionFailure))
+                            assertSame(cancel, firstTapFooterButton("Cancel"))
+                            assertSame(save, firstTapFooterButton("Save approval"))
                             assertTrue(cancel.isEnabled && save.isEnabled)
                             assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
                             clicksWhileDown = clicks.size
@@ -1931,7 +1947,7 @@ class LocalSharingDialogLayoutTest {
                     } catch (failure: AssertionError) {
                         failure
                     }
-                    val failures = listOfNotNull(titleFailure, firstCaptionFailure, placementFailure)
+                    val failures = listOfNotNull(titleFailure, firstCaptionFailure, firstFooterLayoutFailure, placementFailure)
                     failures.firstOrNull()?.let { first ->
                         failures.drop(1).filter { it !== first }.forEach { first.addSuppressed(it) }
                         throw first

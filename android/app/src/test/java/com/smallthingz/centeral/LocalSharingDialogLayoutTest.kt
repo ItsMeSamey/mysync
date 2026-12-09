@@ -1544,6 +1544,16 @@ class LocalSharingDialogLayoutTest {
                                     it.getText() == diagnostic && it.isLaidOut
                                 }
                             }
+                            val notice = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                            val firstLineBottom = notice.paddingTop + requireNotNull(notice.currentParagraph).getLineBottom(0)
+                            bounded.layoutParams = bounded.layoutParams.apply { height = firstLineBottom.toInt() - 1 }
+                            settle("Partly reopen the body without room for the first error line") {
+                                val available = viewport.height - viewport.paddingTop - viewport.paddingBottom
+                                available > 0 && available < firstLineBottom
+                            }
+                            fixture.advanceFrame()
+                            assertTrue("A sliver must not scroll to the error and consume its pending reveal",
+                                notice.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
                         } finally {
                             bounded.layoutParams = bounded.layoutParams.apply { height = originalHeight }
                         }

@@ -396,16 +396,20 @@ internal class NativeLocalSharingDialog(
 
     // A failure can arrive while the user is reading the end of the review.
     // Reveal it once in the scrolling body, without moving focus or the separate action footer.
-    private fun revealStatus(status: View, onReady: () -> Unit = {}, stillCurrent: () -> Boolean) {
+    private fun revealStatus(status: ParagraphView, onReady: () -> Unit = {}, stillCurrent: () -> Boolean) {
         revealAfterResize = null
         val body = modal.body.view
         body.doOnPreDraw {
             if (!reviewIsOpen() || busy || !stillCurrent() || status.parent !== body) return@doOnPreDraw
             val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
             val availableHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
-            if (availableHeight <= 0 || viewport.width <= viewport.paddingLeft + viewport.paddingRight) {
-                // Pinned actions can temporarily consume the entire pane. Resize alone
-                // doesn't rebind the review; retry on layout, not on every draw.
+            val paragraph = status.currentParagraph
+            // The pinned footer can leave a positive sliver without one readable line.
+            // Keep the reveal pending until this message's first measured line fits.
+            if (viewport.width <= viewport.paddingLeft + viewport.paddingRight || availableHeight <= 0 ||
+                paragraph == null || paragraph.lineCount == 0 ||
+                availableHeight < status.paddingTop + paragraph.getLineBottom(0)
+            ) {
                 revealAfterResize = { revealStatus(status, onReady, stillCurrent) }
                 return@doOnPreDraw
             }

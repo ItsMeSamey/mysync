@@ -246,7 +246,7 @@ internal class NativeLocalSharingDialog(
     private fun render(reveal: Failure?) {
         if (closed) return
         val selected = choice?.takeIf { it in availableChoices }
-        val selectedGroup = groupId?.takeIf { id -> availableGroups.any { it.id == id } }
+        val selectedGroup = groupId?.let { id -> availableGroups.firstOrNull { it.id == id } }
         val selectedAction = action
         val sharedResources = reviewed?.group?.resources.orEmpty()
         val sharedTitleCounts = sharedResources.groupingBy {
@@ -328,7 +328,10 @@ internal class NativeLocalSharingDialog(
                     detail(choiceDisplayIds.getValue(confirmed.approval.resources.minOf { it.resourceId }))
                 }
                 bodyText("Group: ${confirmed.group.name}")
-                if (confirmed.group.name.isBlank() || (groupNameCounts[confirmed.group.name] ?: 0) > 1) {
+                // The review has fresh group details; the chooser's name counts predate that read.
+                val selectedAs = selectedGroup?.takeIf { it.id == confirmed.group.id && it.name != confirmed.group.name }?.name
+                if (!selectedAs.isNullOrBlank()) detail("Selected as: $selectedAs")
+                if (selectedAs != null || confirmed.group.name.isBlank() || (groupNameCounts[confirmed.group.name] ?: 0) > 1) {
                     detail(groupDisplayIds.getValue(confirmed.group.id))
                 }
                 if (verificationDetails) {

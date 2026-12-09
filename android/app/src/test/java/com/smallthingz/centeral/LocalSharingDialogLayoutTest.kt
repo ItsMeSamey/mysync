@@ -87,6 +87,9 @@ class LocalSharingDialogLayoutTest {
 
     @Test fun tapCancelOnFirstConfirmationAtDoubleScale() = checkReview(2f, Finish.FirstConfirmedTap)
 
+    @Test fun firstConfirmationIdentifiesGroupRenamedToAnotherChoice() =
+        checkReview(2f, Finish.FirstConfirmedTap, renamedGroup = true)
+
     @Test
     @Config(qualifiers = "ar-rEG-ldrtl-w320dp-h640dp-port-mdpi")
     fun sharingReviewInRtlAtDoubleScale() = checkReview(2f, rtl = true)
@@ -160,7 +163,7 @@ class LocalSharingDialogLayoutTest {
 
     private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, TightViewport, Wide, MouseCancel, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
 
-    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false) {
+    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false, renamedGroup: Boolean = false) {
         val failFirstRead = finish in setOf(Finish.ReadFailure, Finish.ReadFailureWhileBusy, Finish.ReadFailureOnResize)
         val backDuringRead = finish == Finish.BackBeforeReadReturns
         val readAfterReopen = finish == Finish.ReadAfterReopen || backDuringRead
@@ -185,9 +188,14 @@ class LocalSharingDialogLayoutTest {
             .put("resources", JSONArray().put(settings.getJSONObject("key")))
         val snapshot = JSONObject().put("local_public_key", owner.accountId)
             .put("resources", resources).put("groups", JSONArray().put(group))
+        val reviewedGroup = if (renamedGroup) {
+            // A different selectable group already has the name returned by the fresh review.
+            snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-2").put("name", "Readers"))
+            JSONObject(group.toString()).put("name", "Readers")
+        } else group
         val response = JSONObject().put("result", "group_access_snapshot")
             .put("provider_generation", owner.providerGeneration)
-            .put("data", JSONObject().put("revision", "reviewed").put("group", group))
+            .put("data", JSONObject().put("revision", "reviewed").put("group", reviewedGroup))
         val action = LocalSharingAction.Unshare
         var releaseRead = CompletableDeferred<Unit>()
         lateinit var readJob: Job
@@ -1681,6 +1689,22 @@ class LocalSharingDialogLayoutTest {
                     }
                     val cancel = footerButton("Cancel")
                     val save = footerButton("Save approval")
+                    val confirmedName = if (renamedGroup) "Readers" else "Collaborators"
+                    assertEquals(groupId, preparedReview?.group?.id)
+                    assertEquals(confirmedName, preparedReview?.group?.name)
+                    val groupLine = decor.nativeLocalParagraphs().single { it.getText() == "Group: $confirmedName" }
+                    val rows = groupLine.parent as ViewGroup
+                    val index = rows.indexOfChild(groupLine)
+                    val idText = localPermissionDisplayId(groupId)
+                    if (renamedGroup) {
+                        for ((offset, expected) in listOf("Selected as: Collaborators", idText).withIndex()) {
+                            val line = rows.getChildAt(index + offset + 1) as ParagraphView
+                            assertNativeLocalCompleteText(line, expected)
+                            assertEquals(expected, line.createAccessibilityNodeInfo().text?.toString())
+                        }
+                    } else {
+                        assertFalse(decor.nativeLocalParagraphs().any { it.getText() == idText || it.getText().startsWith("Selected as:") })
+                    }
                     fun tapCancel(frame: JSONObject?) {
                         pressButton(cancel, MotionEvent.ACTION_UP, onDownAt = { x, y ->
                             frame?.put("tapScreenPx", JSONArray(listOf(x.toDouble(), y.toDouble())))
@@ -1700,7 +1724,7 @@ class LocalSharingDialogLayoutTest {
                             .put("dismissals", dismissals).put("showing", sheet.isShowing))
                     }
                     // Commit the pre-tap frame metadata only after this same gesture dismisses.
-                    if (!System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
+                    if (!renamedGroup && !System.getenv("CENTERAL_TEST_CAPTURE_DIR").isNullOrBlank()) {
                         captureHeading(headings(action.title).single(), "first-cancel", "Save approval", afterCapture = ::tapCancel)
                     } else {
                         tapCancel(null)

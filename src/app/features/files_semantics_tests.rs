@@ -194,9 +194,21 @@ async fn equally_named_groups_have_distinct_sharing_button_labels() {
             }],
         })
         .to_vec();
+    let missing = "12345678-no-longer-present-0123";
+    snapshot.sets[0].group_ids = vec![ids[0].into(), ids[1].into(), missing.into()];
     let owner = Accessibility::new();
     for width in [520.0, 900.0] {
         let probe = inspect(&state, &owner, Size::new(width, 800.0), &mut renderer);
+        let summary = format!(
+            "Saved sharing requirements: Your devices + Team ({}), Team ({}), Group {missing}.",
+            ids[0], ids[1]
+        );
+        assert!(
+            probe
+                .groups
+                .iter()
+                .any(|description| description.contains(&summary))
+        );
         let choices: Vec<_> = probe
             .controls
             .iter()
@@ -210,6 +222,59 @@ async fn equally_named_groups_have_distinct_sharing_button_labels() {
             assert!(choices.contains(&format!("Share with Team\n{id}").as_str()));
         }
     }
+
+    drop(update(&mut state, Message::Add));
+    for selected in [None, Some(ids[1])] {
+        if let Some(id) = selected {
+            let action = target(&state, &Message::ToggleGroup(id.into(), true)).unwrap();
+            let message = action.resolve(&state).unwrap();
+            drop(update(&mut state, message));
+        }
+        for width in [520.0, 900.0] {
+            let probe = inspect(&state, &owner, Size::new(width, 800.0), &mut renderer);
+            for id in ids {
+                let expected = (
+                    format!("Team\n{id}"),
+                    ControlRole::CheckBox,
+                    true,
+                    Some(selected == Some(id)),
+                );
+                assert!(probe.controls.contains(&expected));
+            }
+        }
+    }
+    // Word-only wrapping can preserve the accessible name but clip an opaque
+    // ID visually. Measure the checkbox with its real text and keyboard wrapper.
+    let measure = |id: &str| {
+        use iced::advanced::{layout::Limits, widget::Tree};
+        let mut choice = group_choice(&state, &owner, id, format!("Team\n{id}"), true);
+        let mut tree = Tree::new(&choice);
+        choice
+            .as_widget_mut()
+            .layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, Size::new(180.0, f32::INFINITY)),
+            )
+            .size()
+    };
+    let short = measure("bbbb");
+    let long = measure(&"b".repeat(64));
+    assert!(long.width <= 180.0 && long.height > short.height);
+
+    state.snapshot.as_mut().unwrap().groups[1].members.clear();
+    let probe = inspect(&state, &owner, Size::new(520.0, 480.0), &mut renderer);
+    assert!(probe.controls.contains(&(
+        format!("Team - admin access unavailable\n{}", ids[1]),
+        ControlRole::CheckBox,
+        true,
+        Some(true)
+    )));
+    let action = target(&state, &Message::ToggleGroup(ids[1].into(), false)).unwrap();
+    let message = action.resolve(&state).unwrap();
+    drop(update(&mut state, message));
+    assert!(state.draft.as_ref().unwrap().groups.is_empty());
+    assert!(target(&state, &Message::ToggleGroup(ids[1].into(), true)).is_none());
 }
 
 #[test]

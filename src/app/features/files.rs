@@ -3494,6 +3494,12 @@ fn view_set<'a>(
         Space::new().height(0).into()
     };
     let details: Element<'_, Message> = if details_open {
+        let groups = state
+            .snapshot
+            .as_ref()
+            .filter(|_| own)
+            .map_or(&[][..], |snapshot| snapshot.groups.as_slice());
+        let captions = sharing::GroupCaptions::new(groups);
         let shared = if unconfirmed {
             "Confirm the account to review access".to_owned()
         } else if !own {
@@ -3505,12 +3511,13 @@ fn view_set<'a>(
                 "Your devices + {}",
                 set.group_ids
                     .iter()
-                    .map(|id| state
-                        .snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.groups.iter().find(|group| group.id == *id))
-                        .map(|group| group.name.clone())
-                        .unwrap_or_else(|| format!("Group {}", short_id(id))))
+                    .map(|id| match groups.iter().find(|group| group.id == *id) {
+                        Some(group) => match captions.for_group(group) {
+                            (name, Some(id)) => format!("{name} ({id})"),
+                            (name, None) => name.to_owned(),
+                        },
+                        None => format!("Group {id}"),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -3538,8 +3545,6 @@ fn view_set<'a>(
         .width(Length::Fill)
         .spacing(8);
         if own && discovery_ready(state) {
-            let groups = &state.snapshot.as_ref().unwrap().groups;
-            let captions = sharing::GroupCaptions::new(groups);
             let mut shown = false;
             for group in groups {
                 let count = sharing::granted_resources(group, set);
@@ -3918,9 +3923,12 @@ fn group_choice(
         control_id(state, &format!("group:{id}")),
         activation.clone(),
         !editable && state.context.is_some(),
-        checkbox(selected).label(label.clone()).on_toggle_maybe(
-            editable.then_some(move |value| Message::ToggleGroup(input_id.clone(), value)),
-        ),
+        checkbox(selected)
+            .label(label.clone())
+            .text_wrapping(text::Wrapping::WordOrGlyph)
+            .on_toggle_maybe(
+                editable.then_some(move |value| Message::ToggleGroup(input_id.clone(), value)),
+            ),
     );
     semantic_adapter::annotated(
         state,
@@ -4051,25 +4059,23 @@ fn view_draft<'a>(
             .push(text("Groups to review").size(15))
             .push(text("Your linked devices already have access. Selected group sharing requires a separate review after saving.").size(13));
         if let (Some(snapshot), Some(context)) = (&state.snapshot, &state.context) {
+            let captions = sharing::GroupCaptions::new(&snapshot.groups);
             let mut shown = BTreeSet::new();
             for group in &snapshot.groups {
-                if can_share_new_space(group, &context.account_id)
-                    || draft.groups.contains(&group.id)
-                {
+                let permitted = can_share_new_space(group, &context.account_id);
+                let selected = draft.groups.contains(&group.id);
+                if permitted || selected {
                     shown.insert(group.id.clone());
-                    let permitted = can_share_new_space(group, &context.account_id);
-                    let label = if permitted {
-                        group.name.clone()
-                    } else {
-                        format!("{} - admin access unavailable", group.name)
-                    };
-                    form = form.push(group_choice(
-                        state,
-                        owner,
-                        &group.id,
-                        label,
-                        draft.groups.contains(&group.id),
-                    ));
+                    let (name, identity) = captions.for_group(group);
+                    let mut label = name.to_owned();
+                    if !permitted {
+                        label.push_str(" - admin access unavailable");
+                    }
+                    if let Some(id) = identity {
+                        label.push('\n');
+                        label.push_str(id);
+                    }
+                    form = form.push(group_choice(state, owner, &group.id, label, selected));
                 }
             }
             for missing in draft.groups.difference(&shown) {
@@ -4077,10 +4083,7 @@ fn view_draft<'a>(
                     state,
                     owner,
                     missing,
-                    format!(
-                        "Unavailable group {} - deselect to continue",
-                        wrapped_id(missing)
-                    ),
+                    format!("Unavailable group {missing} - deselect to continue"),
                     true,
                 ));
             }

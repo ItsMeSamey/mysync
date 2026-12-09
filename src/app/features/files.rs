@@ -2850,6 +2850,14 @@ pub(in crate::app) fn resize_overview(state: &mut State, wide: bool) -> bool {
 }
 
 pub(in crate::app) fn overview_resize_focus_targets(state: &State) -> Vec<iced::widget::Id> {
+    if let Some(review) = &state.sharing_review {
+        // The review replaces the listing and toolbar. Never fall through to targets
+        // that might reappear if this resize operation outlives the review.
+        if state.pending.is_some() || state.context.as_ref() != Some(&review.context) {
+            return Vec::new();
+        }
+        return vec![control_id(state, &format!("sharing-cancel:{}", review.id)).into()];
+    }
     let mut targets = Vec::new();
     if !compact_overview(state)
         && let Some(set) = state
@@ -4750,6 +4758,21 @@ async fn sharing_group_render_fixture_inner(
         .expect("bounded read-only review")
         .expect("owned review task joins");
     (directory, state, completion)
+}
+
+#[cfg(test)]
+pub(crate) fn add_sharing_overview_neighbors(state: &mut State) {
+    let sets = &mut state.snapshot.as_mut().unwrap().sets;
+    assert_eq!(sets.len(), 1);
+    let original = sets[0].clone();
+    for (id, name) in [("22", "Reference"), ("33", "Archive")] {
+        let mut neighbor = original.clone();
+        neighbor.id = id.repeat(16);
+        neighbor.name = name.into();
+        neighbor.local_root = original.local_root.with_file_name(name);
+        neighbor.group_ids.clear();
+        sets.push(neighbor);
+    }
 }
 
 #[cfg(test)]

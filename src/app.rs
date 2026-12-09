@@ -19653,6 +19653,73 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn overview_resize_recovers_only_missing_sharing_review_focus() {
+            use features::files::{self, Message as FMessage};
+
+            let (_directory, mut reviewed, completion) =
+                files::sharing_group_render_fixture(false, true, false).await;
+            files::add_sharing_overview_neighbors(&mut reviewed);
+            let mut state = files_render_state(files::RenderFixture::Empty, ThemeMode::Light);
+            state.files = reviewed;
+            let breakpoint = DESKTOP_SIDEBAR_WIDTH
+                + f32::from(DESKTOP_WORKSPACE_PADDING) * 2.0
+                + FOLDER_DASHBOARD_WIDTH;
+            let mut harness = Harness::with_bundled_font(Size::new(520.0, 480.0));
+            harness.dispatch(&mut state, Message::Resized(520.0));
+            harness.dispatch(&mut state, Message::Files(completion));
+            let (review, cancel, confirm, _) = files::sharing_render_ids(&state.files);
+            assert_eq!(harness.inspect(&state).focused, [Id::from(cancel.clone())]);
+
+            const MENU: &str = "centeral-control-4:";
+            let menu = Id::new(MENU);
+            let compact = harness.inspect(&state);
+            assert_eq!(compact.controls.iter().filter(|id| *id == &menu).count(), 1);
+            harness.focus(&state, MENU);
+            assert!(!state.navigation_open);
+
+            // The wide rail replaces the compact topbar. Inspect the rebuilt tree
+            // before delivering the same resize's queued recovery operation.
+            harness.size = Size::new(1080.0, 720.0);
+            let window = iced::window::Id::unique();
+            let message = device_inspection::window_event((
+                window,
+                iced::window::Event::Resized(harness.size),
+            ))
+            .expect("window resize maps to an app message");
+            let resize = update_with_status_scroll(&mut state, message);
+            let wide = harness.inspect(&state);
+            assert!(!wide.controls.contains(&menu));
+            assert!(wide.focused.is_empty());
+            harness.apply(&state, resize);
+            assert_eq!(harness.inspect(&state).focused, [Id::from(cancel)]);
+            assert_eq!(files::sharing_render_ids(&state.files).0, review);
+
+            // Same shell, different overview layout: keep a surviving Confirm.
+            harness.size.width = breakpoint - 1.0;
+            harness.dispatch(&mut state, Message::Resized(breakpoint - 1.0));
+            harness.focus(&state, &confirm);
+            harness.size.width = breakpoint;
+            harness.dispatch(&mut state, Message::Resized(breakpoint));
+            assert_eq!(harness.inspect(&state).focused, [Id::from(confirm)]);
+
+            // Simulate an operation arriving after its review has closed. The generic
+            // list controls are mounted again but are not targets of this queued resize.
+            harness.size.width = breakpoint - 1.0;
+            let queued = update_with_status_scroll(&mut state, Message::Resized(breakpoint - 1.0));
+            harness.dispatch(&mut state, Message::Files(FMessage::CancelSharing(review)));
+            harness.apply(
+                &state,
+                iced::advanced::widget::operate(
+                    iced::advanced::widget::operation::focusable::unfocus(),
+                ),
+            );
+            assert!(harness.inspect(&state).focused.is_empty());
+            harness.apply(&state, queued);
+            assert!(harness.inspect(&state).focused.is_empty());
+            assert!(files::is_quiescent(&state.files));
+        }
+
+        #[tokio::test]
         async fn resized_open_files_review_cancels_on_enter_down_only() {
             use features::files::{self, Message as FMessage};
 

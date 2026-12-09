@@ -9,6 +9,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.text.LineBreakConfig
 import android.os.Looper
 import android.os.SystemClock
 import android.text.Layout
@@ -59,6 +60,7 @@ import smallthingz.ui.unit.sp
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
@@ -151,35 +153,64 @@ class LocalSharingDialogLayoutTest {
         }
     }
 
-    private fun assertConfirmedTitleAdvance(view: ParagraphView, fontScale: Float) {
+    private fun assertConfirmedTitleAdvance(
+        paragraph: Paragraph, fontScale: Float, hostDensity: Float, checkFirstLines: Boolean = false,
+    ) {
         val title = "Remove this group's access"
-        assertEquals(title, view.getText())
-        assertEquals(1f, view.resources.displayMetrics.density, 0f)
-        val paragraph = requireNotNull(view.currentParagraph)
+        val input = paragraph.paragraphIntrinsics
+        assertEquals(title, input.text)
+        assertEquals("Expected mdpi hosting view", 1f, hostDensity, 0f)
+        assertEquals(1f, input.density.density, 0f)
+        assertEquals(fontScale, input.density.fontScale, 0f)
         // Both carets are inside "Remove": no line-edge, bidi or trailing-space ambiguity.
         val start = 1
         val end = 5
         assertTrue(paragraph.getLineEnd(0, visibleEnd = true) > end)
         val actual = paragraph.getBoundingBox(end).left - paragraph.getBoundingBox(start).left
-        fun reference(sizePx: Float): Float {
+        fun reference(sizePx: Float): StaticLayout {
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 density = 1f
                 hinting = Paint.HINTING_ON
                 isSubpixelText = false
                 isLinearText = false
                 typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+                textLocale = Locale.US
                 textSize = sizePx
                 letterSpacing = 0.2f * fontScale / sizePx // At mdpi: 0.2px or 0.4px, expressed in em.
             }
-            val layout = StaticLayout.Builder.obtain(title, 0, title.length, paint, paragraph.constraints.maxWidth)
+            // Stock Compose LineBreak.Simple uses Normal strictness and default (not phrase) word breaks.
+            return StaticLayout.Builder.obtain(title, 0, title.length, paint, paragraph.constraints.maxWidth)
                 .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-                .setIncludePad(false).build()
+                .setLineBreakConfig(LineBreakConfig.Builder()
+                    .setLineBreakStyle(LineBreakConfig.LINE_BREAK_STYLE_NORMAL)
+                    .setLineBreakWordStyle(LineBreakConfig.LINE_BREAK_WORD_STYLE_NONE).build())
+                .setUseBoundsForWidth(false).setIncludePad(false).build()
+        }
+        fun advance(layout: StaticLayout): Float {
             assertTrue(layout.getLineVisibleEnd(0) > end)
             return layout.getPrimaryHorizontal(end) - layout.getPrimaryHorizontal(start)
         }
-        val expected = reference(if (fontScale == 2f) 28f else 16f)
+        val stock = reference(when (fontScale) {
+            1f -> 16f
+            2f -> 28f
+            else -> error("Unknown sharing fixture font scale: $fontScale")
+        })
+        if (checkFirstLines) {
+            assertEquals("$title: UTF-16 line ends at ${stock.width}px (${fontScale}x)",
+                List(stock.lineCount) { stock.getLineEnd(it) }, List(paragraph.lineCount) { paragraph.getLineEnd(it) })
+            assertEquals("$title: visible UTF-16 line ends at ${stock.width}px (${fontScale}x)",
+                List(stock.lineCount) { stock.getLineVisibleEnd(it) },
+                List(paragraph.lineCount) { paragraph.getLineEnd(it, visibleEnd = true) })
+            // Different roles can break on the same words at this width.
+            assertEquals(title, 16.sp, input.style.fontSize)
+            assertEquals(title, 24.sp, input.style.lineHeight)
+            assertEquals(title, FontFamily.SansSerif, input.style.fontFamily)
+            assertEquals(title, 500, input.style.fontWeight?.weight)
+            assertEquals(title, 0.2.sp, input.style.letterSpacing)
+        }
+        val expected = advance(stock)
         val tolerance = 1f // pixels; the two acceptance intervals must not overlap.
-        if (fontScale == 2f) assertTrue("Linear 32px must be distinguishable", reference(32f) - expected > 2 * tolerance)
+        if (fontScale == 2f) assertTrue("Linear 32px must be distinguishable", advance(reference(32f)) - expected > 2 * tolerance)
         assertEquals("$title: interior advance at ${fontScale}x (px)", expected, actual, tolerance)
     }
 
@@ -1867,6 +1898,8 @@ class LocalSharingDialogLayoutTest {
                         listOf(save, cancel).map { touchTarget(it).nativeLocalBounds() })
                     val firstTitle = headings(action.title).single()
                     val firstParagraph = requireNotNull(firstTitle.currentParagraph)
+                    val firstHostDensity = firstTitle.resources.displayMetrics.density
+                    val firstHostLocale = firstTitle.resources.configuration.locales[0]
                     val firstWidth = firstTitle.width
                     val firstHeight = firstTitle.height
                     val confirmedName = if (renamedGroup) "Readers" else "Collaborators"
@@ -1937,6 +1970,10 @@ class LocalSharingDialogLayoutTest {
                     // Inspect the retained first layout, not a view that dismissal has detached.
                     val titleFailure = try {
                         assertDrawnText(action.title, firstParagraph, firstWidth, firstHeight, mustWrap = fontScale == 2f)
+                        if (!rtl) {
+                            assertEquals("First confirmation host locale", Locale.US, firstHostLocale)
+                            assertConfirmedTitleAdvance(firstParagraph, fontScale, firstHostDensity, checkFirstLines = true)
+                        }
                         null
                     } catch (failure: AssertionError) {
                         failure
@@ -1978,7 +2015,10 @@ class LocalSharingDialogLayoutTest {
                 }
                 assertEquals(1, reads)
                 val actionHeading = heading(action.title, NativeTypographyRole.TITLE_MEDIUM, mustWrap = fontScale == 2f)
-                if (finish == Finish.KeyboardCancel && !rtl) assertConfirmedTitleAdvance(actionHeading, fontScale)
+                if (finish == Finish.KeyboardCancel && !rtl) {
+                    assertConfirmedTitleAdvance(requireNotNull(actionHeading.currentParagraph), fontScale,
+                        actionHeading.resources.displayMetrics.density)
+                }
                 if (finish == Finish.Save) checkSectionDivider("Who has access in this group", dark = false)
                 if (finish == Finish.TightViewport) {
                     assertTrue("Confirmed action must be taller than the short package name", actionHeading.height > packageHeading.height)

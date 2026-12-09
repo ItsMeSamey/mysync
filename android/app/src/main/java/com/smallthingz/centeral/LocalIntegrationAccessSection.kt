@@ -29,6 +29,19 @@ private data class PreparedLocalPermissions(
     val gate: LocalPermissionReviewGate = LocalPermissionReviewGate(review),
 )
 
+private const val UNCONFIRMED_PERMISSION_SUBMISSION =
+    "Permission submission was not confirmed. Refresh its status before another action."
+
+// A readable snapshot does not acknowledge the action, nor does a failed read undo it.
+internal fun localPermissionWorkError(submission: Result<*>, statusRead: Result<*>): String? {
+    submission.exceptionOrNull()?.let { failure ->
+        return failure.message?.takeIf { it.isNotBlank() } ?: UNCONFIRMED_PERMISSION_SUBMISSION
+    }
+    return statusRead.exceptionOrNull()?.let { failure ->
+        failure.message?.takeIf { it.isNotBlank() } ?: "Could not read the permission status after submission."
+    }
+}
+
 /** Main's account owner admits mutations. Admitted work can finish after this page closes. */
 internal class NativeLocalIntegrationAccessSection(private val ui: CenteralNativeUi) : AutoCloseable {
     private class Binding(
@@ -265,7 +278,7 @@ internal class NativeLocalIntegrationAccessSection(private val ui: CenteralNativ
                     if (!lifetime.get()) return@launch
                     busy = false
                     refreshed.onSuccess { state = it }
-                    error = result.exceptionOrNull()?.message ?: refreshed.exceptionOrNull()?.message
+                    error = localPermissionWorkError(result, refreshed)
                     // Never rebase an old resource/target snapshot onto a newer permission revision.
                     retireReview()
                     loadCatalog()
@@ -276,7 +289,7 @@ internal class NativeLocalIntegrationAccessSection(private val ui: CenteralNativ
                 selected.gate.complete()
                 retireReview()
                 busy = false
-                error = "Permission submission was not confirmed. Refresh its status before another action."
+                error = UNCONFIRMED_PERMISSION_SUBMISSION
                 loadCatalog()
             } else if (!admission.getOrThrow()) {
                 selected.gate.notAdmitted()

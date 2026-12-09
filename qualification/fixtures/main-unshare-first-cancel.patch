@@ -342,7 +342,7 @@ index c22a5f6dd5b5a8065cd3773b695f4cd60f677734..c1763fe08ea65bab3dd0732593742004
                      }
 diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..2c422f9a99ad7630e365d7c26b29418a31420e3a
+index 0000000000000000000000000000000000000000..a0690920e2a081002f2e61d389142f0d16220bf4
 --- /dev/null
 +++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt
 @@ -0,0 +1,402 @@
@@ -697,7 +697,6 @@ index 0000000000000000000000000000000000000000..2c422f9a99ad7630e365d7c26b29418a
 +    var handoffs = 0
 +    var accepted = 0
 +    report.putString("finger_screen_px",JSONArray(listOf(p.x,p.y)).toString())
-+    report.putString("evidence_type","one finger hit on retained Cancel and dismissal; not a performClick counter")
 +    try {
 +        for (action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)) {
 +            t.gate.checkWindow(b.id)
@@ -746,5 +745,6 @@ index 0000000000000000000000000000000000000000..2c422f9a99ad7630e365d7c26b29418a
 +        SystemClock.sleep(25)
 +    }
 +    report.putBoolean("same_cancel_hit_original_sheet_dismissed",true)
++    report.putString("evidence_type","paired finger injection and observed dismissal, not a click count")
 +    check(errors.isEmpty()) { errors.joinToString("; ") }
 +}

@@ -55,6 +55,13 @@ original dialog, do not resize it to that target. Other physical API 34+
 profiles are supplemental; host layouts are not physical measurements.
 The report separates the prepared frame, input handoffs and observed
 dismissal. Do not infer a click callback count from a hit and dismissal.
+For existing Main captures from the scenario published in `db675c13`,
+`evidence_type` can be present even on a partial failure. To establish the
+paired finger injection and observed dismissal, require
+`same_cancel_hit_original_sheet_dismissed=true`, two handoffs and two accepted
+finger phases, and terminal counts of one read, zero saves and one dismissal.
+Those observations do not establish a click count or a passing layout case.
+No rebuild or rerun is needed to interpret these reports.
 Assembly alone proves none of these outcomes. The arms share a package name;
 source applicability does not authorize an install, replacement or input grant.
 

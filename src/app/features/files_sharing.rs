@@ -4,6 +4,29 @@ use centeral_sdk::protocol::GroupRole;
 use centeralsync_core::SyncSharingReview;
 use iced::widget::column;
 
+// Count the names as displayed, including the fallback for blank names. Only
+// ambiguous choices need a second line; the original ID remains the action key.
+pub(super) struct GroupCaptions<'a>(std::collections::BTreeMap<&'a str, bool>);
+
+impl<'a> GroupCaptions<'a> {
+    pub(super) fn new(groups: &'a [GroupRecord]) -> Self {
+        let mut duplicates = std::collections::BTreeMap::new();
+        for group in groups {
+            duplicates
+                .entry(available_group_name(group).trim())
+                .and_modify(|duplicate| *duplicate = true)
+                .or_insert(false);
+        }
+        Self(duplicates)
+    }
+
+    pub(super) fn for_group<'g>(&self, group: &'g GroupRecord) -> (&'g str, Option<&'g str>) {
+        let name = available_group_name(group);
+        let ambiguous = group.name.trim().is_empty() || self.0.get(name.trim()) == Some(&true);
+        (name, ambiguous.then_some(group.id.as_str()))
+    }
+}
+
 pub(super) struct Review {
     pub id: u64,
     pub context: Context,
@@ -577,16 +600,14 @@ pub(super) fn view<'a>(state: &'a State) -> Element<'a, Message> {
     };
     let description = review.capability.description();
     let revoke = review.capability.is_revocation();
+    let group_name = available_group_name(&description.group.group);
     let title = if revoke {
         format!(
-            "Stop sharing {} with {}?",
-            description.expected_set.name, description.group.group.name
+            "Stop sharing {} with {group_name}?",
+            description.expected_set.name
         )
     } else {
-        format!(
-            "Share {} with {}?",
-            description.expected_set.name, description.group.group.name
-        )
+        format!("Share {} with {group_name}?", description.expected_set.name)
     };
     let scope = if revoke {
         "Remove all three folder resources from this group. Existing downloaded files are not deleted. Other grants and group roles stay unchanged; members may still have access through another group or their own devices."
@@ -764,6 +785,34 @@ pub(super) fn actions<'a>(state: &'a State, owner: &Accessibility) -> Element<'a
 #[cfg(test)]
 mod return_focus_tests {
     use super::*;
+
+    #[test]
+    fn sharing_choices_disambiguate_display_names_with_the_complete_group_id() {
+        let rows = [
+            ("12345678-primary-0123", "Team"),
+            ("12345678-other-0123", " Team "),
+            ("blank", "  "),
+            ("literal", "Unnamed group"),
+            ("unique", "Friends"),
+        ]
+        .map(|(id, name)| GroupRecord {
+            id: id.into(),
+            name: name.into(),
+            created_at: 0,
+            members: vec![],
+            resources: vec![],
+        });
+        let captions = GroupCaptions::new(&rows);
+        for group in &rows[..4] {
+            assert_eq!(captions.for_group(group).1, Some(group.id.as_str()));
+        }
+        assert_eq!(captions.for_group(&rows[2]).0, "Unnamed group");
+        assert_eq!(captions.for_group(&rows[4]), ("Friends", None));
+        assert_eq!(
+            GroupCaptions::new(&rows[..1]).for_group(&rows[0]),
+            ("Team", None)
+        );
+    }
 
     #[test]
     fn resized_sharing_review_returns_to_the_same_visible_folder() {

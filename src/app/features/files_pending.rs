@@ -225,6 +225,7 @@ pub(super) fn view<'a>(state: &'a State, owner: &Accessibility) -> Element<'a, M
                 .padding(12).width(Length::Fill).style(super::super::super::inline_error_style),
         ));
     }
+    let captions = std::cell::LazyCell::new(|| sharing::GroupCaptions::new(&snapshot.groups));
     for pending in &snapshot.pending_creations {
         let own = manageable(state, pending);
         let status = if !current(state, pending) {
@@ -296,20 +297,21 @@ pub(super) fn view<'a>(state: &'a State, owner: &Accessibility) -> Element<'a, M
         {
             card = card.push(text("Review configured groups as needed, then choose Retry setup. Retry checks current access before finishing; it never approves sharing for you.").size(13));
             for group_id in &pending.set.group_ids {
-                let name = snapshot
+                let (name, identity) = snapshot
                     .groups
                     .iter()
                     .find(|group| group.id == *group_id)
-                    .map(|group| group.name.clone())
-                    .unwrap_or_else(|| format!("Group {}", short_id(group_id)));
+                    .map(|group| captions.for_group(group))
+                    .unwrap_or(("Unavailable group", Some(group_id.as_str())));
                 description.push_str(&format!(" Configured group {name}, ID {group_id}; this is not proof of an effective grant."));
-                card = card.push(control(
+                card = card.push(control_with_style(
                     state,
                     owner,
                     &format!("pending-sharing:{}:{group_id}", pending.set.id),
-                    &format!("Review sharing with {name}"),
+                    (&format!("Review sharing with {name}"), identity),
                     no_form(state) && reviewable_group(state, pending, group_id),
                     Message::ReviewPendingSharing(pending.clone(), group_id.clone()),
+                    None,
                 ));
             }
         }

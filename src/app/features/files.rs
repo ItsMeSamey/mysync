@@ -1999,22 +1999,24 @@ fn control(
     eligible: bool,
     message: Message,
 ) -> Element<'static, Message> {
-    control_with_style(state, owner, id, label, eligible, message, None)
+    control_with_style(state, owner, id, (label, None), eligible, message, None)
 }
 
 fn control_with_style(
     state: &State,
     owner: &Accessibility,
     id: &str,
-    label: &str,
+    (label, identity): (&str, Option<&str>),
     eligible: bool,
     message: Message,
     style: Option<fn(&Theme, button::Status) -> button::Style>,
 ) -> Element<'static, Message> {
     let semantic_label = if matches!(&message, Message::SyncAll) && state.pending.is_none() {
-        "Sync all automatic folders for this account"
+        "Sync all automatic folders for this account".to_owned()
+    } else if let Some(id) = identity {
+        format!("{label}\n{id}")
     } else {
-        label
+        label.to_owned()
     };
     // Group names can be a single long word. Keep their full captions inside
     // the button, including while a pending operation disables the action.
@@ -2035,26 +2037,28 @@ fn control_with_style(
         && (available_while_pending || state.pending.is_none())
         && state.context.is_some())
     .then_some(message);
-    let label_text: Element<'static, Message> = if id.starts_with("completed-check:") {
+    let (title, detail, wrapping) = if id.starts_with("completed-check:") {
         let (title, detail) = label.split_once('\n').unwrap_or((label, ""));
-        let title = text(title.to_owned())
-            .size(14)
-            .wrapping(text::Wrapping::WordOrGlyph);
-        if detail.is_empty() {
-            title.into()
-        } else {
-            column![
-                title,
-                text(detail.to_owned())
-                    .size(12)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .style(crate::app::muted_text_style)
-            ]
-            .spacing(2)
-            .into()
-        }
+        (
+            title,
+            Some(detail).filter(|s| !s.is_empty()),
+            text::Wrapping::WordOrGlyph,
+        )
     } else {
-        text(label.to_owned()).size(14).wrapping(wrapping).into()
+        (label, identity, wrapping)
+    };
+    let title = text(title.to_owned()).size(14).wrapping(wrapping);
+    let label_text: Element<'static, Message> = match detail {
+        Some(detail) => column![
+            title,
+            text(detail.to_owned())
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .style(crate::app::muted_text_style)
+        ]
+        .spacing(2)
+        .into(),
+        None => title.into(),
     };
     let content = button(label_text)
         .padding([9, 12])
@@ -2083,7 +2087,7 @@ fn control_with_style(
         state,
         owner,
         id,
-        semantic_label.to_owned(),
+        semantic_label,
         action.as_ref(),
         (ControlRole::Button, None),
         keyboard,
@@ -3365,15 +3369,18 @@ fn view_set<'a>(
         state,
         owner,
         &format!("folder-details:{}", set.id),
-        if details_open {
-            "Hide details"
-        } else if failed_run {
-            "Review sync error"
-        } else if own {
-            "Details & sharing"
-        } else {
-            "Details"
-        },
+        (
+            if details_open {
+                "Hide details"
+            } else if failed_run {
+                "Review sync error"
+            } else if own {
+                "Details & sharing"
+            } else {
+                "Details"
+            },
+            None,
+        ),
         // Pending work disables activation in control while retaining existing focus.
         folder_disclosure_current(state, set),
         Message::ToggleFolderDetails(set.clone()),
@@ -3406,7 +3413,7 @@ fn view_set<'a>(
                 state,
                 owner,
                 &format!("sync:{}", set.id),
-                "Sync now",
+                ("Sync now", None),
                 set.enabled && no_form(state),
                 Message::Sync(set.id.clone()),
                 prioritize_recovery.then_some(folder_auxiliary_button_style),
@@ -3532,6 +3539,7 @@ fn view_set<'a>(
         .spacing(8);
         if own && discovery_ready(state) {
             let groups = &state.snapshot.as_ref().unwrap().groups;
+            let captions = sharing::GroupCaptions::new(groups);
             let mut shown = false;
             for group in groups {
                 let count = sharing::granted_resources(group, set);
@@ -3540,41 +3548,44 @@ fn view_set<'a>(
                     continue;
                 }
                 shown = true;
+                let (name, identity) = captions.for_group(group);
                 let status = match count {
                     3 => "Shared",
                     0 => "Not shared",
                     _ => "Sharing needs attention",
                 };
                 sharing_body = sharing_body.push(
-                    text(format!("{} · {status}", group.name))
+                    text(format!("{name} · {status}"))
                         .size(13)
                         .wrapping(text::Wrapping::WordOrGlyph),
                 );
                 if reviewable {
                     let label = if count == 0 {
-                        format!("Share with {}", group.name)
+                        format!("Share with {name}")
                     } else if count < 3 {
-                        format!("Repair sharing with {}", group.name)
+                        format!("Repair sharing with {name}")
                     } else {
-                        format!("Review sharing with {}", group.name)
+                        format!("Review sharing with {name}")
                     };
-                    sharing_body = sharing_body.push(control(
+                    sharing_body = sharing_body.push(control_with_style(
                         state,
                         owner,
                         &format!("review-sharing:{}:{}", set.id, group.id),
-                        &label,
+                        (&label, identity),
                         no_form(state),
                         Message::ReviewSharing(set.id.clone(), group.id.clone()),
+                        None,
                     ));
                 }
                 if count != 0 && sharing::can_review_unsharing(state, &set.id, &group.id) {
-                    sharing_body = sharing_body.push(control(
+                    sharing_body = sharing_body.push(control_with_style(
                         state,
                         owner,
                         &format!("review-unsharing:{}:{}", set.id, group.id),
-                        &format!("Stop sharing with {}", group.name),
+                        (&format!("Stop sharing with {name}"), identity),
                         no_form(state),
                         Message::ReviewUnsharing(set.id.clone(), group.id.clone()),
+                        None,
                     ));
                 } else if !reviewable {
                     let help = if !set.mode.publishes()

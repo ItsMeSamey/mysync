@@ -166,6 +166,52 @@ async fn long_sharing_names_reflow_inside_enabled_and_disabled_buttons() {
     }
 }
 
+#[tokio::test]
+async fn equally_named_groups_have_distinct_sharing_button_labels() {
+    let mut renderer = <Renderer as iced::advanced::renderer::Headless>::new(
+        iced::Font::default(),
+        16.0.into(),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("existing CPU renderer");
+    let mut state = ready();
+    let account = state.context.as_ref().unwrap().account_id.clone();
+    let snapshot = state.snapshot.as_mut().unwrap();
+    state
+        .expanded_folder_details
+        .insert(snapshot.sets[0].id.clone());
+    let ids = ["12345678-primary-0123", "12345678-other-0123"];
+    snapshot.groups = ids
+        .map(|id| GroupRecord {
+            id: id.into(),
+            name: "Team".into(),
+            created_at: 1,
+            resources: vec![],
+            members: vec![centeral_sdk::protocol::GroupMember {
+                public_key: account.clone(),
+                role: centeral_sdk::protocol::GroupRole::Admin,
+            }],
+        })
+        .to_vec();
+    let owner = Accessibility::new();
+    for width in [520.0, 900.0] {
+        let probe = inspect(&state, &owner, Size::new(width, 800.0), &mut renderer);
+        let choices: Vec<_> = probe
+            .controls
+            .iter()
+            .filter(|(name, role, enabled, _)| {
+                name.starts_with("Share with Team") && *role == ControlRole::Button && *enabled
+            })
+            .map(|(name, ..)| name.as_str())
+            .collect();
+        assert_eq!(choices.len(), ids.len());
+        for id in ids {
+            assert!(choices.contains(&format!("Share with Team\n{id}").as_str()));
+        }
+    }
+}
+
 #[test]
 fn actual_files_widget_exposes_disabled_actions_group_state_and_optional_name() {
     let runtime = tokio::runtime::Builder::new_current_thread()

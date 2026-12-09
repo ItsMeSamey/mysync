@@ -55,8 +55,8 @@ abstract class StageAndroidRuntimeNotices extends DefaultTask {
     void stage() {
         File identities = new File(temporaryDir, "runtime-archives.json")
         identities.setText(runtimeIdentities.get(), "UTF-8")
-        execOperations.exec {
-            commandLine(
+        execOperations.exec { spec ->
+            spec.commandLine(
                 python.get(), "-B", collector.get().asFile, "stage",
                 "--catalog", catalog.file("catalog.json").get().asFile,
                 "--artifacts", identities,

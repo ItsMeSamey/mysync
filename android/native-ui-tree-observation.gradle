@@ -59,16 +59,16 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
                      Files.isDirectory(git, LinkOption.NOFOLLOW_LINKS), git)
         // This only inspects a prestaged checkout; it never performs repository acquisition.
         def output = new ByteArrayOutputStream()
-        execOperations.exec {
-            workingDir(root.toFile())
-            commandLine 'git', '--no-replace-objects', 'rev-parse', '--show-toplevel', 'HEAD^{commit}', 'HEAD^{tree}'
+        execOperations.exec { spec ->
+            spec.workingDir(root.toFile())
+            spec.commandLine 'git', '--no-replace-objects', 'rev-parse', '--show-toplevel', 'HEAD^{commit}', 'HEAD^{tree}'
             def safe = ['PATH','SystemRoot','SYSTEMROOT'].collectEntries { k ->
                 System.getenv(k) == null ? [:] : [(k): System.getenv(k)]
             }
-            setEnvironment(safe + [GIT_CONFIG_GLOBAL: File.separator == '/' ? '/dev/null' : 'NUL',
+            spec.setEnvironment(safe + [GIT_CONFIG_GLOBAL: File.separator == '/' ? '/dev/null' : 'NUL',
                                    GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
                                    GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: ''])
-            standardOutput = output
+            spec.standardOutput = output
         }.assertNormalExitValue()
         def identity = output.toString('UTF-8').readLines()
         requireInput(identity.size() == 3 && Path.of(identity[0]).toRealPath() == root &&
@@ -95,14 +95,16 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
         Path node = base
         for (String part : CLASS.split('/')) {
             requireInput(Files.isDirectory(node, LinkOption.NOFOLLOW_LINKS), node)
-            Files.newDirectoryStream(node).withCloseable { items ->
+            try (def items = Files.newDirectoryStream(node)) {
                 def i = items.iterator()
                 requireInput(i.hasNext() && i.next().fileName.toString() == part && !i.hasNext(), node)
             }
             node = node.resolve(part)
         }
         checkFile(node, '630bd5d249a276adfa69eaaf6e71c6838b2cd54118eb480ca694abf40dbd13a4')
-        GRANTS.each { path, digest -> checkFile(root.resolve(path), digest) }
+        for (def grant : GRANTS.entrySet()) {
+            checkFile(root.resolve(grant.key), grant.value)
+        }
         return COMMIT
     }
 }

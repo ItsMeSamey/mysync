@@ -59,4 +59,28 @@ class LocalPermissionDisplayIdsTest {
         assertEquals("\"$head\\\"left\\u000a$tail\"", captions.getValue(left))
         assertEquals("\"$head\\\\right$tail\"", captions.getValue(right))
     }
+
+    @Test fun supplementaryFormatCharactersAreVisibleInSharingIds() {
+        // Unicode tag letters have no visible letter of their own. A literal backslash
+        // sequence must remain distinguishable from the escaped character, too.
+        val plain = "settings"
+        val tagA = "\uDB40\uDC61"
+        val tagB = "\uDB40\uDC62"
+        val literal = plain + "\\udb40\\udc61"
+        val ids = listOf(plain, plain + tagA, plain + tagB, literal)
+        val captions = sharingShortIds(ids)
+        assertEquals(ids, captions.keys.toList())
+        assertEquals(listOf("\"settings\"", "\"settings\\udb40\\udc61\"", "\"settings\\udb40\\udc62\"",
+            "\"settings\\\\udb40\\\\udc61\""), ids.map(captions::getValue))
+        assertEquals("\"$apple\\udb40\\udc61$linearB\"", localPermissionDisplayId(apple + tagA + linearB))
+    }
+
+    @Test fun longCollidingIdsEscapeTheFullSupplementaryCharacter() {
+        val tag = "\uDB40\uDC61"
+        val first = head + tag + "-one-" + tail
+        val second = head + tag + "-two-" + tail
+        val captions = sharingShortIds(listOf(first, second))
+        assertEquals("\"$head\\udb40\\udc61-one-$tail\"", captions.getValue(first))
+        assertEquals("\"$head\\udb40\\udc61-two-$tail\"", captions.getValue(second))
+    }
 }

@@ -213,7 +213,12 @@ class LocalSharingDialogLayoutTest {
         // In the ambiguous case only the second resource belongs to the group.
         val resources = if (finish == Finish.Save) JSONArray().put(readingList).put(settings) else JSONArray().put(settings).put(readingList)
         // A valid opaque group ID can match a fixed button label on the next screen.
-        val groupId = if (failFirstRead) "Change selection" else "group-1"
+        val groupId = when {
+            failFirstRead -> "Change selection"
+            // This group differs from the other Collaborators row by a Unicode tag letter.
+            renamedGroup -> "group-1\uDB40\uDC61"
+            else -> "group-1"
+        }
         val group = JSONObject().put("id", groupId).put("name", "Collaborators")
             .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
             .put("resources", JSONArray().put(settings.getJSONObject("key")))
@@ -223,7 +228,7 @@ class LocalSharingDialogLayoutTest {
             // A different selectable group already has the name returned by the fresh review.
             snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-2").put("name", "Readers"))
             // These peers look identical at the line edge, before the user has made a choice.
-            snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-3").put("name", "Collaborators "))
+            snapshot.getJSONArray("groups").put(JSONObject(group.toString()).put("id", "group-1").put("name", "Collaborators "))
             resources.put(resource("spare", "Browser settings ", "f".repeat(64)))
             JSONObject(group.toString()).put("name", "Readers")
         } else group
@@ -1369,7 +1374,7 @@ class LocalSharingDialogLayoutTest {
                     assertTrue(resourceButton("Choose: Browser settings", otherId).isEnabled)
                 } else {
                     if (renamedGroup) {
-                        for ((label, id) in listOf("Browser settings " to "spare", "Collaborators " to "group-3")) {
+                        for ((label, id) in listOf("Browser settings " to "spare", "Collaborators " to "group-1")) {
                             assertTrue(actionView("Choose: $label\n${localPermissionDisplayId(id)}").isEnabled)
                         }
                     }
@@ -1730,7 +1735,7 @@ class LocalSharingDialogLayoutTest {
                     val groupLine = decor.nativeLocalParagraphs().single { it.getText() == "Group: $confirmedName" }
                     val rows = groupLine.parent as ViewGroup
                     val index = rows.indexOfChild(groupLine)
-                    val idText = localPermissionDisplayId(groupId)
+                    val idText = if (renamedGroup) "\"group-1\\udb40\\udc61\"" else localPermissionDisplayId(groupId)
                     if (renamedGroup) {
                         assertEquals(settingsId, preparedReview?.approval?.resources?.single()?.resourceId)
                         val bundle = headings("Browser settings").single()

@@ -2,12 +2,19 @@ package com.smallthingz.centeral
 
 internal fun localPermissionDisplayId(value: String): String = buildString {
     append('"')
-    for (character in value) when {
-        character == '"' || character == '\\' -> { append('\\'); append(character) }
-        character.isISOControl() || Character.getType(character) == Character.FORMAT.toInt() -> {
-            append("\\u"); append(character.code.toString(16).padStart(4, '0'))
+    var start = 0
+    while (start < value.length) {
+        val codePoint = value.codePointAt(start)
+        val end = start + Character.charCount(codePoint)
+        when {
+            codePoint == '"'.code || codePoint == '\\'.code -> append('\\').append(value[start])
+            Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT.toInt() -> {
+                // Classify the whole character, but keep the existing four-digit UTF-16 escape syntax.
+                for (i in start until end) append("\\u").append(value[i].code.toString(16).padStart(4, '0'))
+            }
+            else -> append(value, start, end)
         }
-        else -> append(character)
+        start = end
     }
     append('"')
 }

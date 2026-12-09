@@ -410,11 +410,18 @@ internal class NativeLocalSharingDialog(
             val viewport = body.parent as? ScrollView ?: return@doOnPreDraw
             val availableHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
             val paragraph = status.currentParagraph
-            // The pinned footer can leave a positive sliver without one readable line.
-            // Keep the reveal pending until this message's first measured line fits.
-            if (viewport.width <= viewport.paddingLeft + viewport.paddingRight || availableHeight <= 0 ||
-                paragraph == null || paragraph.lineCount == 0 ||
-                availableHeight < status.paddingTop + paragraph.getLineBottom(0)
+            // A provider message may start with blank lines. Use the paragraph being drawn,
+            // without changing its text; keep the ordinary first-line reveal at the row origin.
+            var lineTop = 0
+            var lineBottom = 0
+            if (paragraph != null && paragraph.lineCount > 0) {
+                val offset = paragraph.paragraphIntrinsics.text.indexOfFirst { !it.isWhitespace() }
+                val line = paragraph.getLineForOffset(offset.coerceAtLeast(0))
+                if (line != 0) lineTop = status.paddingTop + paragraph.getLineTop(line).toInt()
+                lineBottom = status.paddingTop + paragraph.getLineBottom(line).toInt()
+            }
+            if (viewport.width <= viewport.paddingLeft + viewport.paddingRight ||
+                lineBottom <= lineTop || availableHeight < lineBottom - lineTop
             ) {
                 revealAfterResize = { revealStatus(status, onReady, stillCurrent) }
                 return@doOnPreDraw
@@ -425,9 +432,10 @@ internal class NativeLocalSharingDialog(
             // read failure's one-shot reveal after its actual view is eligible to be shown.
             onReady()
             val bounds = Rect()
-            if (status.getLocalVisibleRect(bounds) && bounds.contains(0, 0, status.width, height)) return@doOnPreDraw
-            // For a message taller than the viewport, start at its first line rather than its end.
-            bounds.set(status.left, status.top, status.right, status.top + height)
+            // Include the following lines too, shifting back only if the slice would run past the row.
+            val top = minOf(lineTop, status.height - height)
+            if (status.getLocalVisibleRect(bounds) && bounds.contains(0, top, status.width, top + height)) return@doOnPreDraw
+            bounds.set(status.left, status.top + top, status.right, status.top + top + height)
             viewport.requestChildRectangleOnScreen(body, bounds, true)
         }
     }

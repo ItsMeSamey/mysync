@@ -111,6 +111,9 @@ class LocalSharingDialogLayoutTest {
     @Test fun collapsedSharingBodyRevealsTheFailedReadWhenReopened() =
         checkReview(2f, Finish.ReadFailureOnResize)
 
+    @Test fun resizedBodyRevealsFirstNonblankProviderLine() =
+        checkReview(2f, Finish.ReadFailure, providerDetail = "\n \nChanged.\nTry again.\nMore detail.")
+
     @Test fun busyReadFailureIsRevealedWhenTheSharingReviewBecomesIdle() =
         checkReview(2f, Finish.ReadFailureWhileBusy)
 
@@ -138,9 +141,58 @@ class LocalSharingDialogLayoutTest {
     @Test fun tightSharingViewportReclaimsOnlyTheSpaceNeededByItsHeadings() = checkReview(2f, Finish.TightViewport)
 
     private fun assertFailureNode(view: ParagraphView, message: String) {
-        val node = view.createAccessibilityNodeInfo()
+        val node = checkNotNull(view.createAccessibilityNodeInfo()) {
+            "Missing accessibility node for sharing failure: $message"
+        }
         assertEquals(message, node.text?.toString())
         assertEquals(message, View.ACCESSIBILITY_LIVE_REGION_POLITE, node.liveRegion)
+    }
+
+    private fun checkProviderLineOnResize(
+        diagnostic: String, decor: View, viewport: ScrollView, cancel: View, controlsHeight: Int,
+        releaseRead: CompletableDeferred<Unit>, settle: (String, () -> Boolean) -> Unit,
+    ) {
+        val bounded = viewport.parent as NativeBoundedDialogContentLayout
+        val originalParam = bounded.layoutParams.height
+        val originalHeight = bounded.height
+        fun resize(budget: Int) {
+            bounded.layoutParams = bounded.layoutParams.apply { height = budget }
+            settle("Bounded content at $budget px") { bounded.height == budget }
+        }
+        try {
+            // Keep the real footer, but leave the body less than one line before the reply.
+            resize(controlsHeight + 2 * viewport.top)
+            assertTrue(cancel.nativeLocalFullyVisibleIn(decor))
+            assertSame(cancel, decor.findFocus())
+            assertTrue(releaseRead.complete(Unit))
+            settle("Provider message laid out in the constrained chooser") {
+                decor.nativeLocalParagraphs().any { it.getText() == diagnostic && it.currentParagraph != null }
+            }
+            val notice = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+            val p = requireNotNull(notice.currentParagraph)
+            // Find the expected text in the draw layout, independently of the reveal's offset lookup.
+            val line = (0 until p.lineCount).single {
+                diagnostic.substring(p.getLineStart(it), p.getLineEnd(it)).trimEnd() == "Changed."
+            }
+            val top = notice.paddingTop + p.getLineTop(line).toInt()
+            val bottom = notice.paddingTop + p.getLineBottom(line).toInt()
+            val lineHeight = bottom - top
+            assertTrue(viewport.height in 1 until lineHeight)
+            assertTrue(notice.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
+
+            resize(controlsHeight + lineHeight + 2)
+            // Neither the row's first nor its last viewport-sized slice contains the expected line.
+            assertTrue("One line must fit without its blank prefix", viewport.height in lineHeight..top)
+            assertTrue(notice.height - viewport.height >= bottom)
+            val visible = Rect()
+            settle("Resize reveals the status without a fixture scroll") { notice.getLocalVisibleRect(visible) }
+            assertTrue("Expected diagnostic line [$top,$bottom) inside visible $visible",
+                visible.contains(0, top, notice.width, bottom))
+            assertSame(cancel, decor.findFocus())
+        } finally {
+            bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
+        }
+        settle("Restore chooser height") { bounded.height == originalHeight }
     }
 
     private data class HeadingLine(val end: Int, val left: Float, val right: Float, val baseline: Float)
@@ -264,7 +316,8 @@ class LocalSharingDialogLayoutTest {
 
     private enum class Finish { KeyboardCancel, FirstConfirmedTap, CancelDuringRead, InterruptedCancel, ReadAfterReopen, BackBeforeReadReturns, Save, DuplicateSwitch, TightViewport, Wide, MouseCancel, ReadFailure, ReadFailureWhileBusy, ReadFailureOnResize, CanceledRead }
 
-    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false, renamedGroup: Boolean = false) {
+    private fun checkReview(fontScale: Float, finish: Finish = Finish.KeyboardCancel, rtl: Boolean = false,
+        renamedGroup: Boolean = false, providerDetail: String? = null) {
         val failFirstRead = finish in setOf(Finish.ReadFailure, Finish.ReadFailureWhileBusy, Finish.ReadFailureOnResize)
         val backDuringRead = finish == Finish.BackBeforeReadReturns
         val readAfterReopen = finish == Finish.ReadAfterReopen || backDuringRead
@@ -327,7 +380,8 @@ class LocalSharingDialogLayoutTest {
                     releaseRead.await()
                     val result = if (failFirstRead) {
                         val reader = LocalSharingReader({ owner }, { permission.principal }, { snapshot }, { _, _ ->
-                            if (reads == 1) JSONObject().put("result", "error").put("data", JSONObject()) else response
+                            if (reads == 1) JSONObject().put("result", "error")
+                                .put("data", JSONObject().put("message", providerDetail)) else response
                         })
                         reader.readOwned(permission, choice, id, selected)
                     } else localPrepareSharingReview(permission, snapshot, choice, id, response, selected)
@@ -1742,7 +1796,7 @@ class LocalSharingDialogLayoutTest {
                     if (!failFirstRead) assertTrue(releaseRead.complete(Unit))
                 }
                 if (failFirstRead) {
-                    val diagnostic = "The group review failed."
+                    val diagnostic = providerDetail ?: "The group review failed."
                     val lastChoice = actionView("Selected: ${action.title}")
                     val viewport = bodyViewport(lastChoice)
                     fun footerTargets() = listOf("Review sharing", "Cancel").map { touchTarget(footerButton(it)).nativeLocalBounds() }
@@ -1810,13 +1864,18 @@ class LocalSharingDialogLayoutTest {
                             assertTrue("Failure must start outside the current reading position",
                                 loading.nativeLocalBounds().bottom <= viewport.nativeLocalBounds().top)
                             assertSame(cancel, decor.findFocus())
-                            // The failure row is created with dark error ink while the retained
-                            // panel may still be light. Observe it as soon as the reveal lays it out.
-                            fixture.ui.setDark(true)
-                            assertTrue(releaseRead.complete(Unit))
-                            waitForFailureInView()
-                            val failure = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
-                            checkFailurePaintFromDark(failure, sheet.contentView, fixture)
+                            if (providerDetail != null) {
+                                val controlsHeight = pendingFooter.maxOf { it.bottom } - pendingFooter.minOf { it.top }
+                                checkProviderLineOnResize(diagnostic, decor, viewport, cancel, controlsHeight, releaseRead, ::settle)
+                            } else {
+                                // The failure row is created with dark error ink while the retained
+                                // panel may still be light. Observe it as soon as the reveal lays it out.
+                                fixture.ui.setDark(true)
+                                assertTrue(releaseRead.complete(Unit))
+                                waitForFailureInView()
+                                val failure = decor.nativeLocalParagraphs().single { it.getText() == diagnostic }
+                                checkFailurePaintFromDark(failure, sheet.contentView, fixture)
+                            }
                             assertSame(cancel, decor.findFocus())
                         } finally {
                             instrumentation.setInTouchMode(previousMode)
@@ -1846,6 +1905,10 @@ class LocalSharingDialogLayoutTest {
                     assertEquals(readingPosition, viewport.scrollY)
                     assertSame(status, decor.nativeLocalParagraphs().single { it.getText() == diagnostic })
                     assertEquals(pendingFooter, footerTargets())
+                    if (providerDetail != null) {
+                        assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                        return@review
+                    }
                     if (finish == Finish.ReadFailureWhileBusy) {
                         dialog.bind(enabled = true, busy = true, error = null)
                         settle("Busy after the failure was already shown") { !actionView("Cancel").isEnabled }
@@ -1917,7 +1980,10 @@ class LocalSharingDialogLayoutTest {
                         for ((offset, expected) in listOf("Selected as: Collaborators", idText).withIndex()) {
                             val line = rows.getChildAt(index + offset + 1) as ParagraphView
                             assertNativeLocalCompleteText(line, expected)
-                            assertEquals(expected, line.createAccessibilityNodeInfo().text?.toString())
+                            val node = checkNotNull(line.createAccessibilityNodeInfo()) {
+                                "Missing accessibility node for confirmed group detail: $expected"
+                            }
+                            assertEquals(expected, node.text?.toString())
                         }
                     } else {
                         assertFalse(decor.nativeLocalParagraphs().any { it.getText() == idText || it.getText().startsWith("Selected as:") })
@@ -2221,7 +2287,10 @@ class LocalSharingDialogLayoutTest {
                     clickBodyAction("Change selection")
                     assertFalse(message.isAttachedToWindow)
                     val ordinaryWarning = decor.nativeLocalParagraphs().single { it.getText() == refusal }
-                    assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, ordinaryWarning.createAccessibilityNodeInfo().liveRegion)
+                    val warningNode = checkNotNull(ordinaryWarning.createAccessibilityNodeInfo()) {
+                        "Missing accessibility node for the ordinary warning after Change selection"
+                    }
+                    assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, warningNode.liveRegion)
                     assertFalse(guidance.isAttachedToWindow)
                     assertTrue(footerButton("Review sharing").isEnabled)
                     assertEquals(1, reads)

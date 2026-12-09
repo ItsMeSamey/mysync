@@ -1802,29 +1802,41 @@ class LocalSharingDialogLayoutTest {
                     val originalHeight = bounded.height
                     val instrumentation = InstrumentationRegistry.getInstrumentation()
                     val previousMode = ShadowWindowManagerGlobal.getInTouchMode()
+                    fun restoreFooter() {
+                        bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
+                        settle("Restore the confirmed review") {
+                            bounded.height == originalHeight && save.nativeLocalFullyVisibleIn(decor)
+                        }
+                    }
                     try {
                         instrumentation.setInTouchMode(false)
-                        assertTrue(save.requestFocus())
-                        assertSame(save, decor.findFocus())
-                        val down = SystemClock.uptimeMillis()
-                        fun enter(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
-                            .apply { source = InputDevice.SOURCE_KEYBOARD }
-                        assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
-                        bounded.layoutParams = bounded.layoutParams.apply { height = 0 }
-                        val visible = Rect()
-                        settle("Collapse the footer while Enter is held on Save") {
-                            bounded.height == 0 && (!save.getLocalVisibleRect(visible) || visible.isEmpty)
+                        fun checkClippedPress(restoreBeforeRelease: Boolean) {
+                            assertTrue(save.requestFocus())
+                            assertSame(save, decor.findFocus())
+                            val down = SystemClock.uptimeMillis()
+                            fun enter(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_ENTER, 0)
+                                .apply { source = InputDevice.SOURCE_KEYBOARD }
+                            assertTrue(sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_DOWN)))
+                            bounded.layoutParams = bounded.layoutParams.apply { height = 0 }
+                            val visible = Rect()
+                            settle("Collapse the footer while Enter is held on Save") {
+                                bounded.height == 0 && (!save.getLocalVisibleRect(visible) || visible.isEmpty)
+                            }
+                            assertTrue(save.isEnabled && save.isAttachedToWindow)
+                            if (restoreBeforeRelease) restoreFooter()
+                            sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP))
+                            fixture.advanceFrame()
+                            assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                            if (!restoreBeforeRelease) restoreFooter()
+                            stillReviewing()
                         }
-                        assertTrue(save.isEnabled && save.isAttachedToWindow)
-                        sheet.dispatchKeyEvent(enter(KeyEvent.ACTION_UP))
-                        fixture.advanceFrame()
-                        assertEquals(Triple(1, 0, 0), Triple(reads, saves, dismissals))
+                        checkClippedPress(restoreBeforeRelease = false)
+                        if (fontScale == 2f) checkClippedPress(restoreBeforeRelease = true)
                     } finally {
-                        bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
+                        if (bounded.layoutParams.height != originalParam) {
+                            bounded.layoutParams = bounded.layoutParams.apply { height = originalParam }
+                        }
                         instrumentation.setInTouchMode(previousMode)
-                    }
-                    settle("Restore the confirmed review after the clipped key release") {
-                        bounded.height == originalHeight && save.nativeLocalFullyVisibleIn(decor)
                     }
                     stillReviewing()
                     // One DOWN on Cancel, then release over Save. Only a fresh Save tap may submit.

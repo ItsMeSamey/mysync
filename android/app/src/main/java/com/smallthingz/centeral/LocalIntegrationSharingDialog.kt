@@ -460,6 +460,15 @@ internal class NativeLocalSharingDialog(
 // bound to an invisible choice or footer action, or redirect it to another action.
 private fun ScrollView.keepReviewFocusVisible() {
     val bounds = Rect()
+    addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        if (isInTouchMode) return@addOnLayoutChangeListener
+        // A resize can hide and restore an armed action between DOWN and UP, with
+        // neither a scroll nor a focus change. Don't let the old press survive it.
+        val target = findFocus() ?: return@addOnLayoutChangeListener
+        if (target !== this && (!target.getLocalVisibleRect(bounds) || bounds.isEmpty)) {
+            target.cancelPendingInputEvents()
+        }
+    }
     setOnScrollChangeListener { _, _, y, _, oldY ->
         if (y == oldY || isInTouchMode || height <= paddingTop + paddingBottom) return@setOnScrollChangeListener
         val target = findFocus() ?: return@setOnScrollChangeListener

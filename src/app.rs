@@ -19653,6 +19653,106 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn resized_open_files_review_cancels_on_enter_down_only() {
+            use features::files::{self, Message as FMessage};
+
+            let settings = iced::Program::window(&crate::desktop_application::application())
+                .expect("Main has an application window");
+            let minimum = settings.min_size.expect("Main has a minimum size");
+            assert_ne!(minimum.width, settings.size.width);
+            let window = iced::window::Id::unique();
+            let resize = |harness: &mut Harness, state: &mut State, size: Size| {
+                harness.size = size;
+                let message =
+                    device_inspection::window_event((window, iced::window::Event::Resized(size)))
+                        .expect("window resize maps to an app message");
+                assert!(matches!(&message, Message::Resized(width) if *width == size.width));
+                harness.dispatch(state, message);
+                assert_eq!(
+                    state.device_presentation,
+                    device_inspection::Presentation::observed(size.width)
+                );
+            };
+
+            let (_directory, reviewed, completion) =
+                files::sharing_group_render_fixture(false, true, false).await;
+            let mut state = files_render_state(files::RenderFixture::Empty, ThemeMode::Light);
+            state.files = reviewed;
+            let mut harness = Harness::with_bundled_font(minimum);
+            resize(&mut harness, &mut state, minimum);
+            harness.dispatch(&mut state, Message::Files(completion));
+            let (review_id, cancel, _, origin) = files::sharing_render_ids(&state.files);
+            let cancel = Id::from(cancel);
+            assert_eq!(harness.inspect(&state).focused, [cancel.clone()]);
+
+            resize(&mut harness, &mut state, settings.size);
+            let (resized_id, _, _, resized_origin) = files::sharing_render_ids(&state.files);
+            assert_eq!(resized_id, review_id);
+            assert_eq!(resized_origin, origin);
+            assert_eq!(harness.inspect(&state).focused, [cancel.clone()]);
+
+            // Split the key pair across the update: UP belongs to the restored folder view.
+            let enter = keys::Key::Named(key::Named::Enter);
+            let down = iced::Event::Keyboard(keys::Event::KeyPressed {
+                key: enter.clone(),
+                modified_key: enter.clone(),
+                physical_key: key::Physical::Code(key::Code::Enter),
+                location: keys::Location::Standard,
+                modifiers: keys::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let (messages, statuses) = harness.event(&state, std::slice::from_ref(&down));
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert!(
+                key_event(down, statuses[0], window).is_none(),
+                "the subscription must not add an Enter DOWN action"
+            );
+            let [message]: [Message; 1] =
+                messages.try_into().expect("exactly one Enter DOWN message");
+            assert!(
+                matches!(&message, Message::Files(FMessage::CancelSharing(id)) if *id == review_id)
+            );
+            harness.dispatch(&mut state, message);
+
+            let origin = Id::from(origin);
+            let up = iced::Event::Keyboard(keys::Event::KeyReleased {
+                key: enter.clone(),
+                modified_key: enter,
+                physical_key: key::Physical::Code(key::Code::Enter),
+                location: keys::Location::Standard,
+                modifiers: keys::Modifiers::empty(),
+            });
+            // Probe before UP in its own delivery pass, without an extra inspect/draw.
+            let (messages, statuses) = harness.with_ui(&state, |ui, renderer| {
+                let mut restored = Probe::default();
+                ui.operate(renderer, &mut restored);
+                assert!(!restored.controls.contains(&cancel));
+                assert_eq!(restored.focused, [origin.clone()]);
+                let mut messages = Vec::new();
+                let (_, statuses) = ui.update(
+                    std::slice::from_ref(&up),
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut messages,
+                );
+                (messages, statuses)
+            });
+            assert_eq!(statuses.len(), 1);
+            assert!(
+                key_event(up, statuses[0], window).is_none(),
+                "the subscription must not add an Enter UP action"
+            );
+            assert!(
+                messages.is_empty(),
+                "Enter UP must not activate the restored origin"
+            );
+            assert_eq!(harness.inspect(&state).focused, [origin]);
+            assert!(files::is_quiescent(&state.files));
+        }
+
+        #[tokio::test]
         async fn files_sharing_review_stale_context_rejects_confirmation_and_delayed_cancel_focus()
         {
             use features::files::{self, Message as FMessage};

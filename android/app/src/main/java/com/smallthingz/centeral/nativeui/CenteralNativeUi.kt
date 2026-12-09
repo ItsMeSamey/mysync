@@ -36,6 +36,7 @@ import smallthingz.ui.components.NativeButtonPalette
 import smallthingz.ui.components.NativeButtonTouchTarget
 import smallthingz.ui.components.NativeCircularProgress
 import smallthingz.ui.components.NativeColorScheme
+import smallthingz.ui.components.NativeDarkSurfacePreset
 import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativeHorizontalSeparator
 import smallthingz.ui.components.NativeLabeledTextField
@@ -90,6 +91,12 @@ private object SharingReviewSheet {
             attrs.recycle()
         }
     }
+
+    // Use the preset only for surface paint, never its dark color resolver. Both stock
+    // palettes have a flat fill with no exterior stroke; their actual colors are set below.
+    val flatSurface = NativeDarkSurfacePreset.Amoled.copy(
+        backgroundGrain = 0f, foregroundGrain = 0f, borderWidthDp = 0f,
+    )
 
     val appearance = ReverbDesign.appearance.let { base ->
         base.copy(
@@ -295,6 +302,7 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             onSurface = sharingActionPalette.content,
             onSurfaceVariant = sharingActionPalette.muted,
             scrim = Color.BLACK,
+            surfacePreset = SharingReviewSheet.flatSurface,
         )
         val density = environment.textDensity
         val style = SharingReviewSheet.appearance.actionSheetStyle(density, environment.sharedFontResolver, colors)

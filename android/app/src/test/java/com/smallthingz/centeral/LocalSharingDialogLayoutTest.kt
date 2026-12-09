@@ -289,6 +289,13 @@ class LocalSharingDialogLayoutTest {
                                 }
                             }
                         }
+                        // Stock has no painted border. Sample the exposed top edge after the
+                        // title settles, including the first inside pixel to rule out an empty draw.
+                        val panel = sheet.contentView
+                        bitmap.eraseColor(Color.TRANSPARENT)
+                        panel.draw(Canvas(bitmap).apply { translate(-(panel.width / 2).toFloat(), 1f) })
+                        assertEquals("Outside sharing panel", Color.TRANSPARENT, bitmap.getPixel(0, 0))
+                        assertEquals("Inside sharing panel", paper, bitmap.getPixel(0, 1))
                     } finally {
                         bitmap.recycle()
                     }

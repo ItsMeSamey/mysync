@@ -39,6 +39,25 @@ prepared review before footer admission; it does not certify a tap or dismissal.
 The operator requirements above still apply, including explicit authorization
 for the single Cancel touch. Without a compatible controller, do not run.
 
+**Main first Unshare / Cancel (native Views only).** From a disposable Main
+checkout at `26b4de61` or `3392b8c4`, check and apply only
+`main-unshare-first-cancel.patch` from this directory. Both revisions include the
+Gradle fixes used with the original `f4c6e6af` app sources. The report's
+`source_arm` identifies that app baseline, not the checkout or APK hash.
+Use the pinned companions and the arm64-v8a `:app:assembleLayoutFixture`
+variant (`-PcenteralPhysicalLayoutFixture=true`). Select `arm=candidate`,
+`page=unshare-first-cancel`, `theme=light`; use separate cases at `scale=2`
+then `scale=1`, under the same physical operator requirements as stock.
+
+For the reference comparison, match the **app window** at 320 × 640 dp, mdpi,
+API 35, en-US across both arms. Window bounds are an input; measure the
+original dialog, do not resize it to that target. Other physical API 34+
+profiles are supplemental; host layouts are not physical measurements.
+The report separates the prepared frame, input handoffs and observed
+dismissal. Do not infer a click callback count from a hit and dismissal.
+Assembly alone proves none of these outcomes. The arms share a package name;
+source applicability does not authorize an install, replacement or input grant.
+
 ## Current paused-transfer case
 
 The current Kotlin-UI source also includes a standalone paused-transfer case;

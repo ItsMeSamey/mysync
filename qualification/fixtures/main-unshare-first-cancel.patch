@@ -1,0 +1,750 @@
+diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareEvidence.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareEvidence.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..80183ec0a17c1e1745768fd8624265bf9253d7ac
+--- /dev/null
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareEvidence.kt
+@@ -0,0 +1,154 @@
++package com.smallthingz.centeral
++
++import android.annotation.TargetApi
++import android.graphics.Rect
++import android.os.Build
++import android.view.View
++import android.view.ViewGroup
++import android.view.Window
++import android.widget.ScrollView
++import org.json.JSONArray
++import org.json.JSONObject
++import smallthingz.ui.components.NativeActionSheet
++import smallthingz.ui.components.NativeBoundedDialogContentLayout
++import smallthingz.ui.components.NativeButtonTouchTarget
++import smallthingz.ui.components.NativeMaterialButtonView
++import smallthingz.ui.text.view.ParagraphView
++
++// Read-only main-thread observations; never reveal, measure/layout, request focus, advance a clock,
++// style or rebind the title. Evidence failure is evaluated AFTER the independently guarded gesture.
++@TargetApi(34)
++internal fun measureMainUnshare(out: JSONObject, a: PhysicalLayoutActivity, sheet: NativeActionSheet, w: Window,
++    title: String, scale: Int) {
++    val errors = mutableListOf<String>()
++    fun <T> field(name: String, get: () -> T): T? = try { get() } catch (bad: Exception) {
++        errors += "$name: $bad"; null
++    }
++    fun Rect.json() = JSONArray(listOf(left,top,right,bottom))
++    fun View.describe() = JSONObject().put("measuredPx",JSONArray(listOf(measuredWidth,measuredHeight)))
++        .put("screenPx",physicalBounds().json()).put("visibleScreenPx",physicalVisibleBounds().json())
++        .put("scrollPx",JSONArray(listOf(scrollX,scrollY))).put("layoutDirection",layoutDirection)
++        .put("paddingPx",JSONArray(listOf(paddingLeft,paddingTop,paddingRight,paddingBottom)))
++    val decor = w.decorView
++    val cfg = sheet.contentView.resources.configuration
++    val display = checkNotNull(decor.display)
++    val mode = display.mode
++    out.put("stageMeaning","observation of original prepared confirmation before finger; see containerLayoutSettled; not first vsync or atomic with PNG")
++        .put("profile","observed physical configuration only; no assumed API35/mdpi/320x640 parity")
++        .put("package",a.packageName).put("activity",a.componentName.flattenToString()).put("api",Build.VERSION.SDK_INT)
++        .put("theme","light").put("expectedAppFontScale",scale).put("fontScale",cfg.fontScale.toDouble())
++        .put("activityFontScale",a.resources.configuration.fontScale.toDouble())
++        .put("applicationFontScale",a.application.resources.configuration.fontScale.toDouble())
++        .put("locale",cfg.locales.toLanguageTags()).put("orientation",cfg.orientation).put("uiMode",cfg.uiMode)
++        .put("densityDpi",cfg.densityDpi).put("screenDp",JSONArray(listOf(cfg.screenWidthDp,cfg.screenHeightDp)))
++        .put("displayId",display.displayId).put("rotation",display.rotation)
++        .put("physicalDisplayModePx",JSONArray(listOf(mode.physicalWidth,mode.physicalHeight)))
++        .put("activityWmBoundsPx",a.windowManager.currentWindowMetrics.bounds.json()).put("activityDecor",a.window.decorView.describe())
++        .put("activityViewport",a.viewport.describe()).put("dialogDecor",decor.describe()).put("sheetContent",sheet.contentView.describe())
++        .put("title",title)
++    if (cfg.fontScale != scale.toFloat() || a.resources.configuration.fontScale != scale.toFloat()) errors += "font scale"
++    // Observe mounted descendants, including GONE/zero-size/clipped controls, without action selection.
++    fun descend(v: View): Sequence<View> = sequence {
++        yield(v)
++        if (v is ViewGroup) for (i in 0 until v.childCount) yieldAll(descend(v.getChildAt(i)))
++    }
++    val mounted = descend(sheet.contentView).toList()
++    fun controls(label: String, key: String): List<NativeMaterialButtonView> {
++        val matches = mounted.filterIsInstance<NativeMaterialButtonView>().filter { it.label.getText() == label }
++        val candidates = JSONArray()
++        for (v in matches) {
++            val obj = JSONObject().put("enabled",v.isEnabled).put("clickable",v.isClickable).put("shown",v.isShown)
++            fun rect(name: String, get: () -> Rect) {
++                obj.put(name,field("$label $name") { get().json() } ?: JSONObject.NULL)
++            }
++            rect("surfaceScreenPx",v::physicalBounds)
++            rect("visibleSurfaceScreenPx",v::physicalVisibleBounds)
++            val target = v.parent as? NativeButtonTouchTarget
++            if (target != null && target.button === v) {
++                rect("wrapperScreenPx",target::physicalBounds)
++                rect("visibleWrapperScreenPx",target::physicalVisibleBounds)
++                rect("fingerHitScreenPx",target::firstUnshareHitRect)
++                field("$label clipping") {
++                    val paint = v.physicalBounds()
++                    val hit = target.firstUnshareHitRect()
++                    if (paint.isEmpty || hit.isEmpty || paint != v.physicalVisibleBounds() ||
++                        !target.physicalVisibleBounds().contains(hit)) errors += "$label empty/clipped"
++                }
++            } else errors += "$label: no original native touch wrapper"
++            candidates.put(obj)
++        }
++        out.put(key+"Count",matches.size)
++        if (matches.size == 1) out.put(key,candidates.getJSONObject(0))
++        else {
++            out.put(key,JSONObject.NULL).put(key+"Candidates",candidates)
++            errors += "$label: expected one mounted surface, got ${matches.size}"
++        }
++        return matches
++    }
++    val cancel = controls("Cancel","cancel")
++    val save = controls("Save approval","save")
++    val heading = field("mounted action heading") {
++        mounted.filterIsInstance<ParagraphView>().single { it.getText() == title }
++    }
++    fun scrollParent(v: View) = generateSequence(v.parent as? View) { it.parent as? View }.filterIsInstance<ScrollView>().firstOrNull()
++    // The pinned bounded layout adds the body and footer ScrollViews in that order. Neither
++    // requires a working Save button. If the container differs, still report identifiable ancestors.
++    val viewports = field("bounded body/footer") {
++        val box = mounted.filterIsInstance<NativeBoundedDialogContentLayout>().single()
++        val scrolls = (0 until box.childCount).map(box::getChildAt).filterIsInstance<ScrollView>()
++        check(scrolls.size == 2) { "expected two viewport children, got ${scrolls.size}" }
++        scrolls
++    }
++    val body = viewports?.get(0) ?: heading?.let(::scrollParent)
++    val footer = viewports?.get(1) ?: (cancel+save).mapNotNull(::scrollParent).distinct().singleOrNull()
++    if (body == null || footer == null) errors += "unresolved body/footer viewport"
++    out.put("bodyViewport",body?.let { field("body viewport geometry") { it.describe() } } ?: JSONObject.NULL)
++        .put("footerViewport",footer?.let { field("footer viewport geometry") { it.describe() } } ?: JSONObject.NULL)
++    out.put("titleView",heading?.let { field("title geometry") { it.describe() } } ?: JSONObject.NULL)
++    val paragraph = field("drawn title paragraph") { checkNotNull(checkNotNull(heading).currentParagraph) }
++    val rows = JSONArray()
++    out.put("lines",rows)
++    if (paragraph != null) {
++        out.put("titleLineCount",paragraph.lineCount).put("didExceedMaxLines",paragraph.didExceedMaxLines)
++            .put("paragraphWidthPx",paragraph.width.toDouble()).put("paragraphMaxWidthPx",paragraph.constraints.maxWidth)
++            .put("drawnText",paragraph.paragraphIntrinsics.text)
++        repeat(paragraph.lineCount) { i ->
++            val row = JSONObject().put("index",i)
++            fun take(name: String, get: () -> Any) {
++                if (field("line $i $name") { row.put(name,get()) } == null) row.put(name,JSONObject.NULL)
++            }
++            take("start") { paragraph.getLineStart(i) }; take("visibleEnd") { paragraph.getLineEnd(i, visibleEnd = true) }
++            take("end") { paragraph.getLineEnd(i) }; take("ellipsized") { paragraph.isLineEllipsized(i) }
++            take("topPx") { paragraph.getLineTop(i).toDouble() }; take("bottomPx") { paragraph.getLineBottom(i).toDouble() }
++            take("leftPx") { paragraph.getLineLeft(i).toDouble() }; take("rightPx") { paragraph.getLineRight(i).toDouble() }
++            take("baselinePx") { paragraph.getLineBaseline(i).toDouble() }
++            rows.put(row)
++        }
++        val intrinsics = paragraph.paragraphIntrinsics
++        out.put("styleFontSize",intrinsics.style.fontSize.toString()).put("styleLineHeight",intrinsics.style.lineHeight.toString())
++            .put("styleLetterSpacing",intrinsics.style.letterSpacing.toString()).put("styleWeight",intrinsics.style.fontWeight?.weight ?: JSONObject.NULL)
++        if (intrinsics.text != title || paragraph.didExceedMaxLines || rows.length() == 0) errors += "empty/wrong/overflowing title"
++        var covered = 0
++        var previous = Double.NEGATIVE_INFINITY
++        for (i in 0 until rows.length()) {
++            val row = rows.getJSONObject(i)
++            val start = row.optInt("start",-1); val visible = row.optInt("visibleEnd",-1); val end = row.optInt("end",-1)
++            if (start != covered || start < 0 || visible <= start || end < visible || end > title.length ||
++                title.substring(start,visible).none { !it.isWhitespace() } || !title.substring(visible,end).all { it.isWhitespace() } ||
++                row.optBoolean("ellipsized",true)) errors += "bad title offsets or ellipsis at $i"
++            val l = row.optDouble("leftPx"); val r = row.optDouble("rightPx"); val t = row.optDouble("topPx")
++            val b = row.optDouble("bottomPx"); val base = row.optDouble("baselinePx")
++            if (heading == null || !(l >= -.5 && r > l && r <= heading.width-heading.paddingLeft-heading.paddingRight+.5 &&
++                    t >= -.5 && b > t && b <= heading.height-heading.paddingTop-heading.paddingBottom+.5 &&
++                    base.isFinite() && base > previous)) errors += "bad title line geometry at $i"
++            previous = base
++            covered = end
++        }
++        if (covered != title.length) errors += "incomplete title"
++    }
++    if (heading == null || body == null || footer == null || heading.physicalBounds().isEmpty ||
++        generateSequence(heading.parent as? View) { it.parent as? View }.none { it === body } ||
++        heading.physicalVisibleBounds() != heading.physicalBounds() || !body.physicalVisibleBounds().contains(heading.physicalBounds()) ||
++        body.physicalVisibleBounds().bottom > footer.physicalVisibleBounds().top) errors += "clipped title/body/footer geometry"
++    if (errors.isNotEmpty()) out.put("layoutFailure",errors.joinToString("; "))
++}
+diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareFixture.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareFixture.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..94aaefa731314c60a77936ca400acdf1435d16e2
+--- /dev/null
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/MainUnshareFixture.kt
+@@ -0,0 +1,80 @@
++package com.smallthingz.centeral
++
++import android.annotation.TargetApi
++import android.content.Context
++import android.content.ContextWrapper
++import android.view.View
++import android.view.inspector.WindowInspector
++import androidx.lifecycle.findViewTreeLifecycleOwner
++import com.smallthingz.centeral.nativeui.CenteralNativeUi
++import org.json.JSONArray
++import org.json.JSONObject
++import smallthingz.ui.components.NativeActionSheet
++
++internal const val MAIN_UNSHARE_PAGE = "unshare-first-cancel"
++internal const val MAIN_UNSHARE_REV = "f4c6e6afe055bf300d0666096b594522f93f2703"
++
++// Main-thread-only model. Same owner, principal, keys, bundle, group and revision as stock 5c573e8d.
++internal class MainUnshareFixture : AutoCloseable {
++    private val principal = LocalPackagePrincipal("org.example.collaboration.documents.integration", 20001, setOf("a".repeat(64)))
++    private val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
++    private val permission = LocalPermissionReview(owner, principal, 0)
++    private fun key(id: String) = JSONObject().put("app_id", principal.packageName).put("resource_id", id)
++    private fun resource(id: String, name: String, k: Char) = JSONObject().put("key", key(id))
++        .put("display_name", name).put("kind", "key_value").put("public_key", k.toString().repeat(64))
++    private fun group() = JSONObject().put("id", "group-1").put("name", "Collaborators")
++        .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
++        .put("resources", JSONArray().put(key("settings")))
++    private val snapshot = JSONObject().put("local_public_key", owner.accountId).put("groups", JSONArray().put(group()))
++        .put("resources", JSONArray().put(resource("settings", "Browser settings", '7')).put(resource("reading-list", "Reading list", '8')))
++    private var dialog: NativeLocalSharingDialog? = null
++    var sheet: NativeActionSheet? = null
++        private set
++    var reads = 0
++        private set
++    var confirms = 0
++        private set
++    var dismissals = 0
++        private set
++    var prepared: LocalSharingReview? = null
++        private set
++    var closed = false
++        private set
++
++    @TargetApi(34)
++    fun open(ui: CenteralNativeUi) {
++        check(!closed && dialog == null)
++        val before = WindowInspector.getGlobalWindowViews().toSet()
++        dialog = NativeLocalSharingDialog(ui, permission, snapshot, existing = null,
++            loadReview = { choice, id, action ->
++                ++reads
++                check(!closed && reads == 1 && confirms == 0 && dismissals == 0 &&
++                    id == "group-1" && action == LocalSharingAction.Unshare && choice.label == "Browser settings" &&
++                    choice.resources.map { it.resourceId } == listOf("settings"))
++                val response = JSONObject().put("result", "group_access_snapshot").put("provider_generation", owner.providerGeneration)
++                    .put("data", JSONObject().put("revision", "fixture-group-revision").put("group", group()))
++                localPrepareSharingReview(permission, snapshot, choice, id, response, action).also { prepared = it }
++            }, onConfirm = { _, _ -> ++confirms }, onDismiss = { ++dismissals })
++        // show() registers the window synchronously. Pin THIS newly opened sheet in the same main turn;
++        // never substitute the activity window, a later same-title window, or a Robolectric handle.
++        sheet = WindowInspector.getGlobalWindowViews().filterNot(before::contains).mapNotNull { decor ->
++            val native = decor.findViewTreeLifecycleOwner() as? NativeActionSheet
++            native?.takeIf { it.isShowing && it.window?.decorView === decor && it.contentView.rootView === decor &&
++                generateSequence<Context>(it.context) { ctx -> (ctx as? ContextWrapper)?.baseContext?.takeUnless { next -> next === ctx } }
++                    .any { ctx -> ctx === ui.activity } }
++        }.single()
++        checkNotNull(dialog).bind(enabled = true, busy = false, error = null)
++    }
++
++    fun requirePrepared(): LocalSharingReview = checkNotNull(prepared).also { r ->
++        check(reads == 1 && r.permission === permission && r.approval.action == LocalSharingAction.Unshare &&
++            r.group.id == "group-1" && r.approval.groupId == r.group.id && r.approval.expectedGroupRevision == "fixture-group-revision" &&
++            r.bundleLabel == "Browser settings" && r.approval.resources == listOf(LocalSharingResource("settings", "7".repeat(64))) &&
++            PermissionResourceKey(principal.packageName, "settings") in r.group.resources)
++    }
++
++    override fun close() {
++        dialog?.close()
++        closed = true
++    }
++}
+diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
+index 0f3eb5c54fc9549f9da046c5b56103ae6529ab74..38cd852695c877b47d4a2498d3cd3c13b0807d69 100644
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
+@@ -46,6 +46,16 @@
+         private set
+     internal var tunnelWorker: PhysicalFixtureExecutor? = null
+         private set
++    internal var firstUnshare: MainUnshareFixture? = null
++        private set
++
++    // Instrumentation calls only after bindWindow(frame) and the first attached/focused layout.
++    internal fun openFirstUnshare(): MainUnshareFixture {
++        check(intent.getStringExtra("page") == MAIN_UNSHARE_PAGE && firstUnshare == null)
++        check(hasWindowFocus() && frame.isAttachedToWindow && !isDestroyed && !isFinishing)
++        return MainUnshareFixture().also { firstUnshare = it; it.open(ui) }
++    }
++
+     internal val guard = PhysicalFixtureGuard()
+     internal val dns = MutableStateFlow(
+         VpnStatus.MeshConnected("mesh-device", mapOf("mesh-device" to "100.90.0.2"), 1280, deviceNames = false),
+@@ -91,11 +101,12 @@
+         chooserDark = dark
+         val chooserPage = intent.getStringExtra("page") == "chooser"
+         val sharedBrowsePage = intent.getStringExtra("page") == "shared-browse-reorder"
++        val unsharePage = intent.getStringExtra("page") == MAIN_UNSHARE_PAGE
+         if (chooserPage) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+         frame = FrameLayout(this)
+         viewport = FrameLayout(this)
+-        frame.addView(viewport, FrameLayout.LayoutParams(if (sharedBrowsePage) MATCH_PARENT else physicalDp(360),
+-            if (chooserPage || sharedBrowsePage) MATCH_PARENT else physicalDp(640)))
++        frame.addView(viewport, FrameLayout.LayoutParams(if (sharedBrowsePage || unsharePage) MATCH_PARENT else physicalDp(360),
++            if (chooserPage || sharedBrowsePage || unsharePage) MATCH_PARENT else physicalDp(640)))
+         val page = when (intent.getStringExtra("page")) {
+             "chooser" -> WorkspaceChrome(ui, { chooserSelections.add(it) }).also { chrome ->
+                 chooserChrome = chrome
+@@ -106,6 +117,7 @@
+                 chrome.showFeedback(false)
+                 chrome.restoreChooser(savedInstanceState?.getBundle("fixture.chooser"))
+             }
++            MAIN_UNSHARE_PAGE -> FrameLayout(this) // empty host; the real sheet owns its window
+             "devices" -> PhysicalOverviewFixture(this, ui, guard).also { overview = it }.view
+             "internet" -> internetFixture()
+             "send-paused" -> PhysicalPausedTransfersFixture(ui, guard).also { pausedTransfers = it }.view
+@@ -205,6 +217,7 @@
+ 
+     override fun onDestroy() {
+         try {
++            firstUnshare?.close()
+             chooserChrome?.close()
+             chooserClosed = chooserChrome != null
+             sharedBrowse?.close()
+diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
+index c22a5f6dd5b5a8065cd3773b695f4cd60f677734..c1763fe08ea65bab3dd07325937420048b8d113f 100644
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
+@@ -60,7 +60,7 @@
+             check(targetContext.packageName == "com.smallthingz.centeral.layoutfixture")
+             val arm = requireNotNull(options.getString("arm")).also { require(it == "baseline" || it == "candidate") }
+             val page = requireNotNull(options.getString("page")).also {
+-                require(it in setOf("devices", "internet", "files-notice", "send-paused", "chooser", "shared-browse-reorder"))
++                require(it in setOf("devices", "internet", "files-notice", "send-paused", "chooser", "shared-browse-reorder", MAIN_UNSHARE_PAGE))
+             }
+             val scale = requireNotNull(options.getString("scale")).toInt().also { require(it in 1..2) }
+             val theme = requireNotNull(options.getString("theme")).also { require(it in setOf("light", "dark")) }
+@@ -68,6 +68,7 @@
+             require(page != "send-paused" || (arm == "candidate" && scale == 2 && theme == "dark"))
+             require(page != "chooser" || (arm == "candidate" && scale == 2 && Build.VERSION.SDK_INT >= 29))
+             require(page != "shared-browse-reorder" || (arm == "candidate" && scale == 1))
++            if (page == MAIN_UNSHARE_PAGE) require(arm == "candidate" && theme == "light" && Build.VERSION.SDK_INT >= 34)
+             val prefix = "$arm-$page-$scale-$theme"
+             report.putString("case", prefix)
+             report.putString("theme", theme)
+@@ -76,7 +77,9 @@
+                 .putExtra("page", page)
+                 .putExtra("theme", theme)
+                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as PhysicalLayoutActivity
+-            if (page == "chooser") {
++            if (page == MAIN_UNSHARE_PAGE) {
++                checkMainUnshare(owned, options, report, scale) { activities.singleOrNull() === owned }
++            } else if (page == "chooser") {
+                 report.putAll(checkPhysicalChooser())
+             } else {
+                 check(owned.resources.configuration.fontScale == scale.toFloat())
+@@ -158,6 +161,11 @@
+                 report.putBoolean("activity_destroyed", true)
+                 for (owned in physicalMain { activities.toList() }) {
+                     check(owned.guard.prohibitedWork.get() == 0) { "Synthetic fixture attempted backend work" }
++                    owned.firstUnshare?.let { fixture ->
++                        check(physicalMain { fixture.closed && !owned.window.decorView.isAttachedToWindow &&
++                            fixture.sheet?.isShowing != true && fixture.sheet?.window?.decorView?.isAttachedToWindow != true })
++                        report.putBoolean("first_unshare_closed_and_detached", true)
++                    }
+                     if (owned.chooserChrome != null) {
+                         check(physicalMain { owned.chooserClosed && owned.chooserSelections.isEmpty() })
+                     }
+diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c422f9a99ad7630e365d7c26b29418a31420e3a
+--- /dev/null
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalMainUnshare.kt
+@@ -0,0 +1,402 @@
++package com.smallthingz.centeral
++
++import android.annotation.TargetApi
++import android.app.Application
++import android.app.Instrumentation
++import android.app.UiAutomation
++import android.graphics.Bitmap
++import android.graphics.Point
++import android.graphics.Rect
++import android.graphics.Region
++import android.os.Build
++import android.os.Bundle
++import android.os.SystemClock
++import android.view.Display
++import android.view.InputDevice
++import android.view.MotionEvent
++import android.view.View
++import android.view.Window
++import android.view.accessibility.AccessibilityNodeInfo
++import android.view.accessibility.AccessibilityWindowInfo
++import android.widget.ScrollView
++import androidx.lifecycle.findViewTreeLifecycleOwner
++import org.json.JSONArray
++import org.json.JSONObject
++import smallthingz.ui.components.NativeActionSheet
++import smallthingz.ui.components.NativeButtonTouchTarget
++import smallthingz.ui.components.NativeMaterialButtonView
++import java.io.File
++import kotlin.math.roundToInt
++
++private const val PKG = "com.smallthingz.centeral.layoutfixture"
++private const val TAP_CANCEL = 0x554e53 // Same one-finger opcode as stock. Not an AX click.
++private const val CLICK = AccessibilityNodeInfo.ACTION_CLICK
++private fun Rect.array() = JSONArray(listOf(left, top, right, bottom))
++private fun View.scroller() = generateSequence(parent as? View) { it.parent as? View }.filterIsInstance<ScrollView>().first()
++private fun View.stableTo(decor: View): Boolean {
++    for (v in generateSequence(this) { it.parent as? View }) {
++        if (!v.isAttachedToWindow || !v.isShown || v.alpha != 1f || !v.matrix.isIdentity ||
++            !v.isLaidOut || v.isLayoutRequested || v.animation?.hasEnded() == false) return false
++        if (v === decor) return true
++    }
++    return false
++}
++private fun AccessibilityNodeInfo.nodes(): Sequence<AccessibilityNodeInfo> = sequence {
++    yield(this@nodes)
++    for (i in 0 until childCount) getChild(i)?.let { yieldAll(it.nodes()) }
++}
++private fun AccessibilityNodeInfo.bounds() = Rect().also(::getBoundsInScreen)
++private fun AccessibilityNodeInfo.ownsLabel(label: String): Boolean {
++    if (text?.toString() == label || contentDescription?.toString() == label) return true
++    return (0 until childCount).any { i -> getChild(i)?.let { !it.isClickable && it.ownsLabel(label) } == true }
++}
++
++// All bound-window/view methods run on the main thread. The gate calls window() on that thread too.
++private class Bound(val a: PhysicalLayoutActivity, val f: MainUnshareFixture, val sheet: NativeActionSheet,
++    val w: Window, val decor: View, val id: Int, val original: () -> Boolean) {
++    fun current(): Window {
++        check(original() && a.packageName == PKG && a.componentName.className == PhysicalLayoutActivity::class.java.name &&
++            !a.isDestroyed && !a.isFinishing && a.window.decorView.isAttachedToWindow && a.firstUnshare === f && !f.closed)
++        check(f.sheet === sheet && sheet.isShowing && sheet.window === w && w.decorView === decor &&
++            decor !== a.window.decorView && sheet.contentView.rootView === decor && decor.findViewTreeLifecycleOwner() === sheet &&
++            decor.isAttachedToWindow && decor.hasWindowFocus() && decor.isShown && decor.display?.displayId == Display.DEFAULT_DISPLAY &&
++            id >= 0 && decor.createAccessibilityNodeInfo().windowId == id)
++        return w
++    }
++    fun buttons(label: String) = sheet.contentView.physicalViews().filterIsInstance<NativeMaterialButtonView>()
++        .filter { it.label.getText() == label }.toList()
++    fun button(label: String) = buttons(label).single().also {
++        check(it.isEnabled && it.isClickable && it.rootView === decor)
++    }
++    fun choosing() { current(); check(f.reads == 0 && f.confirms == 0 && f.dismissals == 0 && f.prepared == null) }
++}
++
++private data class Command(val wanted: NativeMaterialButtonView, val target: View, val action: Int)
++private fun Bound.command(label: String): Command {
++    choosing()
++    val v = button(label)
++    val scroll = v.scroller()
++    val paint = v.physicalBounds()
++    val visible = v.physicalVisibleBounds()
++    if (!visible.isEmpty && v.stableTo(decor) && (visible == paint || visible.height() >= scroll.physicalVisibleBounds().height()))
++        return Command(v, v, CLICK)
++    val forward = paint.bottom > scroll.physicalVisibleBounds().bottom
++    check(scroll.stableTo(decor) && scroll.canScrollVertically(if (forward) 1 else -1)) { "No safe reveal for $label" }
++    return Command(v, scroll, if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
++}
++
++@TargetApi(34)
++private class Turn(val ins: Instrumentation, val b: Bound, val gate: PhysicalFixtureInputGate, val deadline: Long) {
++    fun active(): AccessibilityNodeInfo {
++        check(SystemClock.elapsedRealtime() < deadline)
++        ins.physicalMain { b.current() }
++        val root = checkNotNull(gate.automation.rootInActiveWindow)
++        val w = checkNotNull(root.window)
++        check(root.packageName?.toString() == PKG && root.windowId == b.id && w.id == b.id &&
++            w.displayId == Display.DEFAULT_DISPLAY && w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive && w.isFocused)
++        return root
++    }
++
++    fun exposed(p: Point, root: AccessibilityNodeInfo) {
++        check(root.bounds().contains(p.x,p.y))
++        val windows = gate.automation.windows // one default-display snapshot, positive AND negative membership
++        fun covers(w: AccessibilityWindowInfo) = Region().also(w::getRegionInScreen).contains(p.x,p.y)
++        val owned = windows.single { it.displayId == Display.DEFAULT_DISPLAY && it.id == b.id }
++        check(owned.type == AccessibilityWindowInfo.TYPE_APPLICATION && owned.isActive && owned.isFocused && covers(owned))
++        check(windows.none { it.displayId == owned.displayId && it.id != owned.id && it.layer >= owned.layer && covers(it) })
++    }
++
++    // Bind refreshed system AX identity to the actual uniquely selected native View, not just matching screen text.
++    fun node(root: AccessibilityNodeInfo, view: View, action: Int): AccessibilityNodeInfo {
++        val source = ins.physicalMain {
++            b.current()
++            check(view.rootView === b.decor && view.isEnabled && view.stableTo(b.decor))
++            view.createAccessibilityNodeInfo()
++        }
++        val n = root.nodes().single { it == source }
++        check(n.refresh() && n == source && n.packageName?.toString() == PKG && n.windowId == b.id &&
++            n.className?.toString() == source.className?.toString() && n.contentDescription?.toString() == source.contentDescription?.toString() &&
++            n.text?.toString() == source.text?.toString() &&
++            !n.bounds().isEmpty && n.bounds() == source.bounds() && n.isVisibleToUser && n.isEnabled && n.actionList.any { it.id == action })
++        if (view is NativeMaterialButtonView)
++            check(n.isClickable && n.ownsLabel(ins.physicalMain { view.label.getText().toString() }))
++        return n
++    }
++
++    fun choose(label: String) {
++        repeat(12) {
++            ins.waitForPhysicalLayout("stable chooser action: $label") {
++                b.choosing()
++                check(SystemClock.elapsedRealtime() < deadline)
++                b.buttons(label).singleOrNull()?.stableTo(b.decor) == true
++            }
++            val cmd = ins.physicalMain { b.command(label) }
++            fun resolve(): AccessibilityNodeInfo {
++                val root = active()
++                val n = node(root, cmd.target, cmd.action)
++                val intersection = ins.physicalMain {
++                    check(b.command(label) == cmd) { "Changed target or reveal for $label" }
++                    cmd.target.physicalVisibleBounds()
++                }
++                check(intersection.intersect(n.bounds()))
++                exposed(Point(intersection.centerX(),intersection.centerY()),root)
++                return n
++            }
++            val original = resolve()
++            val expiry = gate.grant(cmd.action.toString())
++            val refreshed = resolve()
++            check(original == refreshed)
++            gate.checkWindow(b.id)
++            check(SystemClock.elapsedRealtime() < expiry)
++            check(refreshed.performAction(cmd.action))
++            if (cmd.action == CLICK) return
++            SystemClock.sleep(300) // settle only the explicitly authorized chooser/scroll view
++        }
++        error("Did not reveal $label")
++    }
++}
++
++private data class Footer(val button: NativeMaterialButtonView, val owner: NativeButtonTouchTarget,
++    val paint: Rect, val hit: Rect, val envelope: Rect)
++// Geometry only: not a visibility or input admission decision.
++internal fun NativeButtonTouchTarget.firstUnshareHitRect(): Rect {
++    val target = this
++    val v = button
++    val envelope = physicalBounds()
++    val minimum = v.context.physicalDp(v.minimumTouchTargetDp)
++    // NativeButtonTouchTarget.onLayout: center the capped minimum envelope (not necessarily the whole wrapper).
++    val width = minOf(target.width,maxOf(minimum,v.measuredWidth))
++    val height = minOf(target.height,maxOf(minimum,v.measuredHeight))
++    val x = envelope.left + ((target.width-width)*.5f).roundToInt()
++    val y = envelope.top + ((target.height-height)*.5f).roundToInt()
++    return Rect(x,y,x+width,y+height)
++}
++private fun Bound.footer(label: String): Footer {
++    val v = button(label)
++    val target = v.parent as NativeButtonTouchTarget
++    check(target.button === v && v.stableTo(decor))
++    val paint = v.physicalBounds()
++    val envelope = target.physicalBounds()
++    val hit = target.firstUnshareHitRect()
++    check(!paint.isEmpty && !hit.isEmpty && hit.contains(paint) && envelope.contains(hit) &&
++        v.physicalVisibleBounds() == paint && target.physicalVisibleBounds().contains(hit) &&
++        v.scroller().physicalVisibleBounds().contains(hit))
++    return Footer(v,target,paint,hit,envelope)
++}
++private fun Footer.geometry() = JSONObject().put("surfaceScreenPx",paint.array()).put("fingerHitScreenPx",hit.array())
++    .put("wrapperScreenPx",envelope.array())
++private data class PairFrame(val cancel: Footer, val save: Footer)
++private fun Bound.frame(review: LocalSharingReview): PairFrame {
++    current()
++    check(f.requirePrepared() === review && f.confirms == 0 && f.dismissals == 0)
++    val c = footer("Cancel"); val s = footer("Save approval")
++    check(c.button !== s.button && c.owner !== s.owner && c.owner.parent === s.owner.parent &&
++        c.button.scroller() === s.button.scroller() && !Rect.intersects(c.hit,s.hit) && !Rect.intersects(c.envelope,s.envelope))
++    return PairFrame(c,s)
++}
++
++@TargetApi(34)
++internal fun Instrumentation.checkMainUnshare(activity: PhysicalLayoutActivity, options: Bundle, report: Bundle,
++    scale: Int, original: () -> Boolean) {
++    check(Build.VERSION.SDK_INT >= 34 && scale in 1..2 && options.getString("theme") == "light" &&
++        options.getString("arm") == "candidate" && options.getString("page") == MAIN_UNSHARE_PAGE)
++    val caseId = requireNotNull(options.getString("input_case")).also { require(it.matches(Regex("[0-9a-f]{32}"))) }
++    val deadline = requireNotNull(options.getString("input_deadline_elapsed_ms")).toLong()
++    waitForPhysicalLayout("original attached Unshare host") {
++        original() && activity.window.decorView.hasWindowFocus() && activity.frame.isLaidOut && activity.frame.isAttachedToWindow
++    }
++    val service = checkNotNull(getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES))
++    val oldFlags = service.serviceInfo.flags
++    lateinit var bound: Bound
++    try {
++        val gate = PhysicalFixtureInputGate(this, activity, options, ownedWindow = { bound.current() })
++        check(gate.automation === service && caseId == gate.inputCase)
++        val fixture = physicalMain {
++            check(original() && activity.packageName == PKG && activity.application.javaClass == Application::class.java &&
++                activity.resources.configuration.fontScale == scale.toFloat())
++            activity.openFirstUnshare()
++        }
++        val sheet = physicalMain { checkNotNull(fixture.sheet) }
++        waitForPhysicalLayout("new, focused native sharing sheet") {
++            val decor = sheet.window?.decorView
++            original() && decor != null && decor.hasWindowFocus() && decor.isAttachedToWindow && decor.isLaidOut &&
++                decor.createAccessibilityNodeInfo().windowId >= 0 && sheet.contentView.stableTo(decor)
++        }
++        bound = physicalMain {
++            val w = checkNotNull(sheet.window)
++            Bound(activity,fixture,sheet,w,w.decorView,w.decorView.createAccessibilityNodeInfo().windowId,original).also { it.current() }
++        }
++        val turn = Turn(this,bound,gate,deadline)
++        report.putString("input_case",caseId)
++        report.putString("source_arm","main-$MAIN_UNSHARE_REV")
++        for (label in listOf("Browser settings","Collaborators",LocalSharingAction.Unshare.title)) {
++            turn.choose("Choose: $label")
++            waitForPhysicalLayout("selected $label on original sharing sheet") {
++                bound.choosing()
++                bound.buttons("Selected: $label").singleOrNull()?.let { it.isEnabled && !it.physicalVisibleBounds().isEmpty } == true
++            }
++        }
++        turn.choose("Review sharing")
++        // A clipped, missing or disabled footer is a result to diagnose, not a prerequisite for observation.
++        waitForPhysicalLayout("review prepared on the original sharing sheet") {
++            bound.current()
++            check(fixture.confirms == 0 && fixture.dismissals == 0)
++            fixture.prepared != null
++        }
++        val review = physicalMain { fixture.requirePrepared() }
++        tapFirst(turn,review,scale,report,File(activity.filesDir,"input-$caseId"))
++    } finally {
++        try {
++            physicalMain { activity.firstUnshare?.let {
++                report.putInt("reads",it.reads); report.putInt("saves",it.confirms); report.putInt("dismissals",it.dismissals)
++            } }
++        } finally { service.serviceInfo = service.serviceInfo.apply { flags = oldFlags } }
++    }
++}
++
++@TargetApi(34)
++private fun tapFirst(t: Turn, review: LocalSharingReview, scale: Int, report: Bundle, dir: File) {
++    val b = t.b; val ins = t.ins; val automation = t.gate.automation
++    val errors = mutableListOf<String>()
++    // Wait only for the bound container's normal layout, not for any target to become clickable.
++    // Even a perpetually pending layout gets one read-only diagnostic, then NO input.
++    fun currentReview() {
++        b.current()
++        check(b.f.requirePrepared() === review && b.f.confirms == 0 && b.f.dismissals == 0)
++    }
++    fun layoutReady() = b.decor.isLaidOut && !b.decor.isLayoutRequested &&
++        b.sheet.contentView.isLaidOut && !b.sheet.contentView.isLayoutRequested
++    val untilLayout = minOf(t.deadline,SystemClock.elapsedRealtime()+8000)
++    while (!ins.physicalMain { currentReview(); layoutReady() } && SystemClock.elapsedRealtime() < untilLayout)
++        SystemClock.sleep(16)
++
++    fun recordFrame(key: String) { // main thread; never calls frame(), footer(), node() or safe()
++        currentReview()
++        val data = JSONObject().put("arm","main-$MAIN_UNSHARE_REV").put("inputCase",t.gate.inputCase)
++            .put("stage",key).put("windowId",b.id).put("containerLayoutSettled",layoutReady())
++            .put("preparedAction",review.approval.action.wire).put("preparedGroup",review.group.id)
++            .put("preparedPackage",review.permission.principal.packageName).put("bundleLabel",review.bundleLabel)
++            .put("preparedRevision",review.approval.expectedGroupRevision).put("preparedResource",review.approval.resources.single().resourceId)
++            .put("reads",b.f.reads).put("saves",b.f.confirms).put("dismissals",b.f.dismissals)
++        try {
++            measureMainUnshare(data,b.a,b.sheet,b.w,review.approval.action.title,scale)
++        } catch (bad: Exception) { data.put("layoutFailure","incomplete observation: $bad") }
++        report.putString(key,data.toString())
++        if (data.has("layoutFailure")) errors += "$key: " + data.getString("layoutFailure")
++    }
++    val first = ins.physicalMain {
++        recordFrame("first_confirmation") // committed before ANY target/AX/hit requirement, same main turn
++        try {
++            check(layoutReady()) { "confirmation container did not settle" }
++            b.frame(review) // strict original identities and full hit/visibility admission unchanged
++        } catch (bad: Exception) {
++            report.putString("cancel_input_hold","First confirmation retained; no Cancel grant, PNG or finger: $bad")
++            report.putInt("finger_phase_handoffs",0)
++            report.putInt("finger_phase_accepted",0)
++            throw bad
++        }
++    }
++    val root = t.active()
++    val cancelNode = t.node(root,first.cancel.button,CLICK); val saveNode = t.node(root,first.save.button,CLICK)
++    val p = Point(first.cancel.paint.centerX(), first.cancel.paint.centerY())
++    fun safe(): PairFrame {
++        val now = ins.physicalMain { b.frame(review) }
++        val c = now.cancel; val s = now.save
++        check(c.button === first.cancel.button && s.button === first.save.button &&
++            c.owner === first.cancel.owner && s.owner === first.save.owner)
++        val active = t.active()
++        val ca = t.node(active,c.button,CLICK); val sa = t.node(active,s.button,CLICK)
++        check(ca == cancelNode && sa == saveNode && ca != sa && ca.bounds().contains(p.x,p.y) && !sa.bounds().contains(p.x,p.y))
++        check(c.paint.contains(p.x,p.y) && c.hit.contains(p.x,p.y) && !s.paint.contains(p.x,p.y) && !s.hit.contains(p.x,p.y))
++        ins.physicalMain {
++            b.current()
++            check(b.sheet.contentView.physicalViews().filterIsInstance<NativeButtonTouchTarget>()
++                .none { it !== c.owner && it.physicalVisibleBounds().contains(p.x,p.y) })
++        }
++        t.exposed(p,active)
++        return now
++    }
++    safe()
++    val png = File(dir,"first-confirmation.png")
++    fun captureFailure(bad: Exception) {
++        errors += "window capture: $bad"
++        report.putString("capture_failure",bad.toString())
++    }
++    val bitmap = try { checkNotNull(automation.takeScreenshot(b.w)) } // owned dialog only
++        catch (bad: Exception) { captureFailure(bad); null }
++    if (bitmap != null) try {
++        safe() // lease/target failures are terminal, not soft screenshot diagnostics
++        try {
++            check(ins.physicalMain { b.decor.width == bitmap.width && b.decor.height == bitmap.height })
++            check(png.createNewFile())
++            png.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG,100,it)) }
++            report.putString("first_confirmation_png",png.name)
++            report.putString("case_dir",dir.name)
++        } catch (bad: Exception) { captureFailure(bad) }
++    } finally { bitmap.recycle() }
++    ins.physicalMain { recordFrame("after_capture_observation") }
++    safe()
++    val expiry = t.gate.grant(TAP_CANCEL.toString())
++    val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
++    val coords = MotionEvent.PointerCoords().apply { x = p.x.toFloat(); y = p.y.toFloat(); size = 1f }
++    val down = SystemClock.uptimeMillis()
++    fun event(action: Int): MotionEvent {
++        coords.pressure = if (action == MotionEvent.ACTION_DOWN) 1f else 0f
++        return MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,1,arrayOf(pointer),arrayOf(coords),
++            0,0,1f,1f,0,0,InputDevice.SOURCE_TOUCHSCREEN,0)
++    }
++    var mayBeDown = false
++    var handoffs = 0
++    var accepted = 0
++    report.putString("finger_screen_px",JSONArray(listOf(p.x,p.y)).toString())
++    report.putString("evidence_type","one finger hit on retained Cancel and dismissal; not a performClick counter")
++    try {
++        for (action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)) {
++            t.gate.checkWindow(b.id)
++            val now = safe() // recheck the SAME physical finger, live controls, AX nodes and window list
++            report.putString(if (action == MotionEvent.ACTION_DOWN) "down_targets" else "up_targets",
++                JSONArray().put(now.cancel.geometry()).put(now.save.geometry()).toString())
++            val e = event(action)
++            try {
++                check(SystemClock.elapsedRealtime() < expiry)
++                ++handoffs
++                mayBeDown = action == MotionEvent.ACTION_DOWN // terminal handoff BEFORE calling injector, even on throw/false
++                check(automation.injectInputEvent(e,true)) { "Uncertain/rejected finger phase $action" }
++                ++accepted
++            } finally { e.recycle() }
++        }
++    } catch (failure: Throwable) {
++        if (mayBeDown) try {
++            // Never send global cleanup, never replay UP, never cancel after an uncertain terminal.
++            ins.physicalMain {
++                if (b.original() && !b.a.isDestroyed && b.a.firstUnshare === b.f && b.f.sheet === b.sheet &&
++                    b.sheet.window === b.w && b.w.decorView === b.decor && b.decor.isAttachedToWindow &&
++                    b.decor.createAccessibilityNodeInfo().windowId == b.id && first.cancel.button.rootView === b.decor) {
++                    val e = event(MotionEvent.ACTION_CANCEL)
++                    try {
++                        val origin = IntArray(2).also(b.decor::getLocationOnScreen)
++                        e.offsetLocation(-origin[0].toFloat(),-origin[1].toFloat())
++                        b.decor.dispatchTouchEvent(e)
++                    } finally { e.recycle() }
++                } // otherwise retire only through the original Activity's teardown
++            }
++        } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
++        throw failure
++    } finally {
++        report.putInt("finger_phase_handoffs",handoffs)
++        report.putInt("finger_phase_accepted",accepted)
++    }
++    val until = minOf(t.deadline,SystemClock.elapsedRealtime()+5000)
++    while (true) {
++        val gone = ins.physicalMain {
++            check(b.original() && b.a.firstUnshare === b.f && !b.a.isDestroyed && b.f.requirePrepared() === review &&
++                b.f.confirms == 0 && b.f.dismissals in 0..1)
++            b.f.dismissals == 1 && !b.sheet.isShowing && !b.decor.isAttachedToWindow && b.a.window.decorView.hasWindowFocus()
++        }
++        if (gone && automation.windows.none { it.displayId == Display.DEFAULT_DISPLAY && it.id == b.id }) break
++        check(SystemClock.elapsedRealtime() < until) { "Original native Cancel did not dismiss the owned window" }
++        SystemClock.sleep(25)
++    }
++    report.putBoolean("same_cancel_hit_original_sheet_dismissed",true)
++    check(errors.isEmpty()) { errors.joinToString("; ") }
++}

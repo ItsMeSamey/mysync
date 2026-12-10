@@ -29,6 +29,13 @@ private data class PreparedLocalPermissions(
     val gate: LocalPermissionReviewGate = LocalPermissionReviewGate(review),
 )
 
+internal fun localPermissionReviewOpenError(failure: Throwable?): String? = when (failure) {
+    null -> null
+    is PackageManager.NameNotFoundException -> LocalPackageVerificationIssue.AppUnavailable.message
+    is LocalPackageVerificationException -> failure.issue.message
+    else -> failure.message?.takeIf { it.isNotBlank() } ?: "Could not open the permission review."
+}
+
 private const val UNCONFIRMED_PERMISSION_SUBMISSION =
     "Permission submission was not confirmed. Refresh its status before another action."
 
@@ -238,11 +245,7 @@ internal class NativeLocalIntegrationAccessSection(private val ui: CenteralNativ
                     currentCoroutineContext().ensureActive()
                     if (!lifetime.get()) return@launch
                     prepared = result.getOrNull()
-                    error = when (val failure = result.exceptionOrNull()) {
-                        is PackageManager.NameNotFoundException -> LocalPackageVerificationIssue.AppUnavailable.message
-                        is LocalPackageVerificationException -> failure.issue.message
-                        else -> failure?.message
-                    }
+                    error = localPermissionReviewOpenError(result.exceptionOrNull())
                 } finally {
                     if (lifetime.get()) {
                         loading = false

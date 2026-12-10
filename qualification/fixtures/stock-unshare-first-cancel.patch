@@ -272,10 +272,10 @@ index 8c812f2d91f0735b1cd2303c454c96295c7f5c7c..a82c115e828e72a4f2debd0775a15dc6
      val observations = linkedMapOf<Pair<String, String>, String>()
 diff --git a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalFirstUnshare.kt b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalFirstUnshare.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c61b459453
+index 0000000000000000000000000000000000000000..3d7f32b5f4fe2756ddf54dea8e1c2d43242b39c2
 --- /dev/null
 +++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalFirstUnshare.kt
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,431 @@
 +package com.smallthingz.centeral
 +
 +import android.app.Instrumentation
@@ -297,6 +297,8 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +import android.annotation.TargetApi
 +import androidx.compose.ui.geometry.Offset
 +import androidx.compose.ui.geometry.Rect
++import androidx.compose.ui.layout.FirstBaseline
++import androidx.compose.ui.layout.LastBaseline
 +import androidx.compose.ui.platform.ViewRootForTest
 +import androidx.compose.ui.semantics.SemanticsActions
 +import androidx.compose.ui.semantics.SemanticsNode
@@ -304,6 +306,7 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +import androidx.compose.ui.text.TextLayoutResult
 +import androidx.compose.ui.window.DialogWindowProvider
 +import java.io.File
++import kotlin.math.roundToInt
 +import org.json.JSONArray
 +import org.json.JSONObject
 +
@@ -387,6 +390,16 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +private data class Footer(val id: Int, val visible: Rect, val hit: Rect)
 +private data class Observation(val window: Window, val save: Footer, val cancel: Footer, val root: View, val evidence: JSONObject?)
 +
++// Additional diagnostics only. Unavailable or non-finite values stay null; they cannot
++// discard the original geometry, change its verdict or admit an input action.
++private fun JSONObject.sample(name: String, read: () -> Any?) {
++    try {
++        put(name,read() ?: JSONObject.NULL)
++    } catch (_: Exception) {
++        put(name,JSONObject.NULL)
++    }
++}
++
 +// No reference to a replacement Activity, ShadowDialog, Robolectric clock or backend.
 +@TargetApi(34)
 +internal fun Instrumentation.checkFirstPhysicalUnshare(activity: ComponentActivity, fixture: PhysicalSharingChoicesFixture, expectedScale: Int,
@@ -449,7 +462,7 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +        val res = v.resources; val cfg = res.configuration
 +        val physicalMode = checkNotNull(decor.display).mode
 +        val origin = IntArray(2).also(decor::getLocationOnScreen)
-+        val j = JSONObject().put("profile","supplemental physical; not the API35 320x640 mdpi baseline").put("stage",key)
++        val j = JSONObject().put("profile","observed physical configuration only; no assumed API35/mdpi/320x640 parity").put("stage",key)
 +            .put("arm","stock-4c9b6cc2").put("stockSource","4c9b6cc20e551848395fdfe49fceae24c50110ea")
 +            .put("stageMeaning","bound prepared review before finger; not first vsync or atomic with PNG")
 +            .put("reviewBodyMarkerPresent",nodes.any { it.hasText(reviewMarker) })
@@ -493,6 +506,14 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +            nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) &&
 +                it.config.contains(SemanticsActions.ScrollBy) }
 +        }
++        fun axis() = viewport?.config?.get(SemanticsProperties.VerticalScrollAxisRange)
++        j.sample("bodyScrollYPx") { axis()?.value?.invoke() }
++        j.sample("bodyMaxScrollYPx") { axis()?.maxValue?.invoke() }
++        j.sample("bodyReverseScrolling") { axis()?.reverseScrolling }
++        j.sample("rootLayoutDirection") { v.layoutDirection }
++        j.sample("activityDecorScreenOriginPx") {
++            JSONArray(IntArray(2).also(activity.window.decorView::getLocationOnScreen).toList())
++        }
 +        val body = viewport?.let { readField("body bounds") { it.boundsInRoot } }
 +        fun visibleScreen(r: Rect?) = r?.intersect(clip)?.takeIf { rootVisible && !it.isEmpty }?.translate(shift)?.array()
 +        j.put("bodyMeasuredScreenPx",viewport?.let { readField("body measured") { full(it).translate(shift).array() } } ?: JSONObject.NULL)
@@ -515,12 +536,44 @@ index 0000000000000000000000000000000000000000..a4fd949d54d6dc00963178dc326db8c6
 +        val lines = JSONArray()
 +        val ellipses = JSONArray()
 +        j.put("startVisibleEndRawEnd",lines).put("lineEllipsized",ellipses)
++        // Line metrics are physical x/y pixels in TextLayoutResult coordinates, not logical
++        // START/END, visible glyph bounds, PNG coordinates or screen-space measurements.
++        val metrics = JSONObject().put("coordinates","GetTextLayoutResult semantics layout-local physical px from top-left; +x right, +y down")
++            .put("source","plain-string GetTextLayoutResult reconstructs a MultiParagraph from cached layout data; not the drawn Paragraph")
++            .put("constraintsBasis","returned layoutInput constraints with cached max dimensions and cleared minima; not the original parent offer")
++            .put("lines",JSONObject.NULL).put("paintOriginScreenPx",JSONObject.NULL)
++            .put("anchorBasis","pinned plain Text node top-left; size and rounded alignment baselines checked; not a directly measured paint origin")
++        j.put("titleMetrics",metrics)
++        metrics.sample("layoutDirection") { layout?.layoutInput?.layoutDirection?.name }
++        metrics.sample("paragraphDirection") { layout?.getParagraphDirection(0)?.name }
++        metrics.sample("constraintsPx") { layout?.layoutInput?.constraints?.let { c ->
++            JSONObject().put("minWidth",c.minWidth).put("maxWidth",c.maxWidth)
++                .put("minHeight",c.minHeight).put("maxHeight",c.maxHeight)
++        } }
++        metrics.sample("plainTextAnchorScreenPx") {
++            // This exact stock Text has no modifier/padding. Size alone does not prove the
++            // text origin. Keep local metrics even when there is no usable source-based anchor.
++            if (action == null || layout == null || measured == null || !j.optBoolean("layoutActionReturned") ||
++                layout.layoutInput.text.text != caption || action.size != layout.size ||
++                action.getAlignmentLinePosition(FirstBaseline) != layout.firstBaseline.roundToInt() ||
++                action.getAlignmentLinePosition(LastBaseline) != layout.lastBaseline.roundToInt()) null
++            else JSONArray().put((measured.left+shift.x).toDouble()).put((measured.top+shift.y).toDouble())
++        }
 +        if (layout != null) {
 +            val count = readField("line count") { layout.lineCount }
 +            val overflow = readField("overflow") { layout.hasVisualOverflow }
 +            j.put("titleLineCount",count ?: JSONObject.NULL).put("hasVisualOverflow",overflow ?: JSONObject.NULL)
 +            j.put("titleLayoutPx",readField("layout size") { JSONArray(listOf(layout.size.width, layout.size.height)) } ?: JSONObject.NULL)
++            val boxes = JSONArray()
++            if (count != null) metrics.put("lines",boxes)
 +            repeat(count ?: 0) { i ->
++                val box = JSONObject().put("index",i)
++                box.sample("leftPx") { layout.getLineLeft(i).toDouble() }
++                box.sample("rightPx") { layout.getLineRight(i).toDouble() }
++                box.sample("topPx") { layout.getLineTop(i).toDouble() }
++                box.sample("bottomPx") { layout.getLineBottom(i).toDouble() }
++                box.sample("baselinePx") { layout.multiParagraph.getLineBaseline(i).toDouble() }
++                boxes.put(box)
 +                val start = readField("line $i start") { layout.getLineStart(i) }
 +                val visibleEnd = readField("line $i visible end") { layout.getLineEnd(i, visibleEnd = true) }
 +                val end = readField("line $i raw end") { layout.getLineEnd(i) }

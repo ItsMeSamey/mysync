@@ -286,6 +286,7 @@ pub(super) fn is_connection_request(request: &Request) -> bool {
             | Request::OpenSession { .. }
             | Request::OpenSessionIdempotent { .. }
             | Request::AcceptSession { .. }
+            | Request::GetSession { .. }
             | Request::GetSessionWriteContext { .. }
             | Request::SessionWrite { .. }
             | Request::SessionWriteIfCurrent { .. }
@@ -421,7 +422,8 @@ pub(super) async fn prepare(
             }
             permitted
         }
-        Request::GetSessionWriteContext { session_id }
+        Request::GetSession { session_id }
+        | Request::GetSessionWriteContext { session_id }
         | Request::SessionWrite { session_id, .. }
         | Request::SessionSendDatagram { session_id, .. } => {
             session_allowed(&state, policy, session_id)

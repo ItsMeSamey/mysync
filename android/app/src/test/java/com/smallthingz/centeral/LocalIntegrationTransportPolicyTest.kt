@@ -123,6 +123,27 @@ class LocalIntegrationTransportPolicyTest {
         denied(policy, request("session_send_datagram"))
     }
 
+    @Test fun sessionWriteContextNeedsAnActiveTransportGrantAndNeverBootstrapOrCleanup() {
+        val active = grant(setOf(LocalIntegrationScope.UseConnections), listOf(outgoing))
+        val incomingGrant = grant(setOf(LocalIntegrationScope.PublishServices), listOf(incoming))
+        val unrelated = grant(setOf(LocalIntegrationScope.ResourceRegistration))
+        val revoked = grant(emptySet()).copy(revoked = true)
+        for (operation in listOf("get_session", "get_session_write_context", "session_write_if_current")) {
+            val value = request(operation).put("session_id", "synthetic-reviewed-session")
+            // Native owns exact durable session/rule/context admission; Kotlin must
+            // neither grant Bootstrap/Cleanup nor invent broader permissions.
+            assertFalse(LocalIntegrationPolicy.isOwnedCleanup(value))
+            allowed(active, value)
+            allowed(incomingGrant, value)
+            denied(unrelated, value)
+            denied(revoked, value)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, null, false) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, active, true) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, null, value, active, false) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, active.copy(accountId = "e".repeat(64)), false) is LocalRequestAdmission.Denied)
+        }
+    }
+
     @Test fun incomingAndOutgoingDoNotGainEachOthersScopeOrProtocol() {
         val outgoingOnly = grant(setOf(LocalIntegrationScope.UseConnections), listOf(outgoing, incoming))
         denied(outgoingOnly, request("accept_session"))

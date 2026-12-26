@@ -89,7 +89,8 @@ internal object LocalIntegrationPolicy {
     private val sessionOpen = setOf("send_message", "open_session", "open_session_idempotent")
     private val tunnelOpen = setOf("open_tunnel", "open_local_tcp_forward", "open_persistent_tcp_forward", "open_persistent_tcp_forward_operation", "open_persistent_forward_operation", "prepare_controlled_local_forward")
     private val publication = setOf("register_tunnel", "prepare_controlled_tunnel_publication")
-    private val nativeSessionChecks = setOf("accept_session", "session_write", "session_send_datagram", "poll_events", "wait_events")
+    private val nativeSessionChecks = setOf("accept_session", "get_session", "get_session_write_context",
+        "session_write", "session_write_if_current", "session_send_datagram", "poll_events", "wait_events")
     private val filteredDiscovery = setOf("list_people", "list_devices", "list_groups", "list_tunnels", "get_stream_control_version")
     private val scopeOperations = mapOf(
         LocalIntegrationScope.ResourceRegistration to setOf("register_app", "register_resource"),
@@ -111,6 +112,9 @@ internal object LocalIntegrationPolicy {
             "register_app" -> "Register this app"
             "get_group_access_snapshot" -> "View group access"
             "get_resource_access" -> "Check resource access"
+            "get_session" -> "View session"
+            "get_session_write_context" -> "Review session write destination"
+            "session_write_if_current" -> "Send to reviewed session"
             else -> null
         }
         if (action != null) return action

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Central Device Status
+Comment=Check linked devices with the local Central provider
+Exec=/usr/bin/centeral-qt
+Terminal=false
+Categories=Network;Utility;

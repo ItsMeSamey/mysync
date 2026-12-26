@@ -3826,6 +3826,15 @@ fn linked_device_for_account(state: &ServiceState, peer: [u8; 32], account: &str
     state.devices.iter().any(|device| device.id == device_id && !device.revoked)
 }
 
+fn own_device_generation_authorized(
+    state: &ServiceState, target: &PeerReplayRequest, mapped_account: Option<&String>,
+    observed_hello: Option<(u64, bool)>,
+) -> bool {
+    mapped_account == Some(&target.account)
+        && linked_device_for_account(state, target.peer, &target.account)
+        && observed_hello.is_some_and(|(observed, _)| observed == target.generation)
+}
+
 fn trusted_peer_in_state(state: &ServiceState, peer: [u8; 32], account: &str) -> bool {
     linked_device_for_account(state, peer, account) || state
         .people
@@ -9145,13 +9154,9 @@ impl CenteralService {
         if !valid_device_records(&devices) {
             return;
         }
-        let sender = hex::encode(peer);
+        let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
-        if !state
-            .devices
-            .iter()
-            .any(|device| device.id == sender && !device.revoked)
-        {
+        if !linked_device_for_account(&state, peer, &sender) {
             return;
         }
 
@@ -11236,14 +11241,14 @@ impl CenteralService {
         let generation = self.network.as_ref()?.connection_generation(&peer)?;
         let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
         let account = accounts.get(&peer)?;
-        if !linked_device_for_account(state, peer, account)
-            || !self.file_payload_received_hello.observed(&peer)
-                .is_some_and(|(observed, _)| observed == generation)
+        let target = PeerReplayRequest { peer, generation, account: account.clone(), sessions: false };
+        if !own_device_generation_authorized(state, &target, Some(account),
+                self.file_payload_received_hello.observed(&peer))
             || self.outgoing_peer_generation(peer).is_some_and(|expected| expected != generation)
         {
             return None;
         }
-        Some(PeerReplayRequest { peer, generation, account: account.clone(), sessions: false })
+        Some(target)
     }
 
     fn linked_device_peers(&self, state: &ServiceState) -> Vec<PeerReplayRequest> {
@@ -11264,10 +11269,8 @@ impl CenteralService {
         let pending = {
             let state = self.state.lock().await;
             let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
-            if accounts.get(&target.peer) != Some(&target.account)
-                || !linked_device_for_account(&state, target.peer, &target.account)
-                || !self.file_payload_received_hello.observed(&target.peer)
-                    .is_some_and(|(observed, _)| observed == target.generation)
+            if !own_device_generation_authorized(&state, target, accounts.get(&target.peer),
+                    self.file_payload_received_hello.observed(&target.peer))
             {
                 return Err("linked device account or authenticated generation changed".into());
             }
@@ -12302,10 +12305,8 @@ impl CenteralService {
             let pending = {
                 let state = self.state.lock().await;
                 let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
-                let own_device = accounts.get(&peer) == Some(&target.account)
-                    && linked_device_for_account(&state, peer, &target.account)
-                    && self.file_payload_received_hello.observed(&peer)
-                        .is_some_and(|(observed, _)| observed == target.generation);
+                let own_device = own_device_generation_authorized(&state, &target, accounts.get(&peer),
+                    self.file_payload_received_hello.observed(&peer));
                 if !own_device
                     || state.group_tombstones.get(&group_id) != Some(&revision)
                     || state.groups.iter().any(|group| group.id == group_id)
@@ -38752,6 +38753,15 @@ mod tests {
         );
     }
 
+    async fn bind_fixture_own_device(service: &CenteralService, peer: [u8; 32]) {
+        let account = {
+            let state = service.state.lock().await;
+            assert!(linked_device_for_account(&state, peer, &state.local_public_key));
+            state.local_public_key.clone()
+        };
+        service.peer_accounts.write().unwrap().insert(peer, account);
+    }
+
     #[tokio::test]
     async fn connected_foreign_account_cannot_borrow_linked_device_authority() {
         let temp = tempfile::tempdir().unwrap();
@@ -38774,6 +38784,12 @@ mod tests {
             assert!(trusted_peer_in_state(&state, peer, &foreign));
             assert!(!linked_device_for_account(&state, peer, &foreign));
             assert!(linked_device_for_account(&state, peer, &local));
+            let target = PeerReplayRequest { peer, generation: 12, account: local.clone(), sessions: false };
+            assert!(own_device_generation_authorized(&state, &target, Some(&local), Some((12, false))));
+            assert!(!own_device_generation_authorized(&state, &target, Some(&foreign), Some((12, true))));
+            assert!(!own_device_generation_authorized(&state, &target, Some(&local), Some((11, true))));
+            assert!(!own_device_generation_authorized(&state, &target, Some(&local), None));
+            assert!(!own_device_generation_authorized(&state, &target, None, Some((12, true))));
             local
         };
         service.peer_accounts.write().unwrap().insert(peer, foreign.clone());
@@ -38783,6 +38799,20 @@ mod tests {
             group_id: group_id.into(), revision: "1".into(),
         }).await;
         assert!(!service.state.lock().await.group_tombstones.contains_key(group_id));
+        let added_device = DeviceRecord { id: hex::encode([18; 32]), name: "Synthetic added".into(),
+            platform: "test".into(), added_at: 1, last_seen_at: 1, current: false, revoked: false };
+        service.handle_peer_frame(peer, PeerFrame::DeviceSync { devices: vec![added_device.clone()] }).await;
+        assert!(!service.state.lock().await.devices.iter().any(|d| d.id == added_device.id));
+        let resource = ResourceRecord { key: ResourceKey { app_id: "sync.app".into(), resource_id: "private".into() },
+            display_name: "Private".into(), kind: ResourceKind::BlobStore,
+            public_key: hex::encode([19; 32]), metadata: BTreeMap::new() };
+        let mutation_id = "ab".repeat(32);
+        service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
+            ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
+        assert!(service.pending_resource_mutations.lock().await.is_empty());
+        service.apply_resource_mutation(peer, "", resource.clone(), &mutation_id,
+            ResourceMutation::FilePut { path: "private.txt".into(), bytes: b"private".to_vec() }).await;
+        assert!(!service.state.lock().await.resources.iter().any(|r| r.key == resource.key));
 
         // External group admin authority remains usable for its actual group.
         let external_group = GroupRecord {
@@ -38800,6 +38830,11 @@ mod tests {
             group_id: group_id.into(), revision: "1".into(),
         }).await;
         assert!(service.state.lock().await.group_tombstones.contains_key(group_id));
+        service.handle_peer_frame(peer, PeerFrame::DeviceSync { devices: vec![added_device.clone()] }).await;
+        assert!(service.state.lock().await.devices.iter().any(|d| d.id == added_device.id));
+        service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
+            ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
+        assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
     }
 
     #[tokio::test]
@@ -46220,6 +46255,7 @@ mod tests {
             let source_before = drive_image(&source, &resource);
             let (path, revision, bytes) = replay_file(&source, &resource).await;
             assert_eq!(bytes, payload);
+            bind_fixture_own_device(&peer, source_id).await;
             peer.apply_resource_mutation(
                 source_id,
                 "",
@@ -46231,6 +46267,7 @@ mod tests {
             let peer_before = drive_image(&peer, &resource);
             let (path, returned_revision, bytes) = replay_file(&peer, &resource).await;
             assert_eq!(bytes, payload);
+            bind_fixture_own_device(&source, peer_id).await;
             source
                 .apply_resource_mutation(
                     peer_id,
@@ -46717,6 +46754,7 @@ mod tests {
                 Response::Value(Some(b"unrelated work remains available".to_vec()))
             );
             let revision = test_file_mutation_id(&resource, 9);
+            bind_fixture_own_device(&worker, device).await;
             worker
                 .apply_resource_mutation(
                     device,
@@ -46947,6 +46985,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            bind_fixture_own_device(&worker, peer_id).await;
             worker
                 .apply_resource_mutation(
                     peer_id,
@@ -47041,6 +47080,7 @@ mod tests {
             public_key: hex::encode([90u8; 32]),
             metadata: BTreeMap::new(),
         };
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_resource_mutation(
                 peer,
@@ -47606,6 +47646,7 @@ mod tests {
         .encode()
         .unwrap();
 
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_resource_mutation(
                 peer,
@@ -47698,6 +47739,7 @@ mod tests {
             .await
             .unwrap();
 
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_resource_mutation(
                 peer,
@@ -47762,6 +47804,7 @@ mod tests {
         .unwrap();
         assert!(block.len() <= MAX_RESOURCE_MUTATION_BYTES);
 
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_resource_mutation(
                 peer,
@@ -47809,6 +47852,7 @@ mod tests {
             metadata: BTreeMap::new(),
         };
 
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_resource_mutation(
                 peer,
@@ -48745,6 +48789,7 @@ mod tests {
             service.persist(&state).unwrap();
         }
 
+        bind_fixture_own_device(&service, sender).await;
         service
             .apply_device_sync(
                 sender,
@@ -49231,6 +49276,7 @@ mod tests {
             .app_tombstones
             .insert(remove_app.id.clone(), incoming_revision.clone());
 
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,
@@ -49432,6 +49478,7 @@ mod tests {
             let state = service.state.lock().await;
             test_account_revision(state.next_mutation_sequence.saturating_add(1), 42)
         };
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,
@@ -49662,6 +49709,7 @@ mod tests {
             status: ConnectionStatus::Connected,
             connected_at: Some(1),
         };
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,
@@ -49734,6 +49782,7 @@ mod tests {
         entities
             .apps
             .insert(remote.id.clone(), remote_revision.clone());
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,
@@ -50683,6 +50732,7 @@ mod tests {
         entities
             .connection_requests
             .insert(semantic_id, remote_revision.clone());
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,
@@ -50741,6 +50791,7 @@ mod tests {
         let stale_revision = test_account_revision(10, 10);
         let mut entities = AccountEntityRevisions::default();
         entities.apps.insert(app.id.clone(), stale_revision.clone());
+        bind_fixture_own_device(&service, peer).await;
         service
             .apply_account_state_sync(
                 peer,

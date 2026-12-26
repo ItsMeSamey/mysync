@@ -115,6 +115,8 @@ internal object LocalIntegrationPolicy {
             "get_session" -> "View session"
             "get_session_write_context" -> "Review session write destination"
             "session_write_if_current" -> "Send to reviewed session"
+            "enrollment_control_v1" -> "Review linked-device enrollment"
+            "owned_record_v1" -> "Use reviewed linked-device records"
             else -> null
         }
         if (action != null) return action
@@ -150,6 +152,7 @@ internal object LocalIntegrationPolicy {
             return LocalRequestAdmission.Denied("This app needs permission review in Centeral.")
         }
         val permitted = when {
+            isTypedEnrollmentOperation(operation) -> typedEnrollmentRoutes(principal, owner.accountId, request).any { it.allowed(grant) }
             operation == "register_app" || operation == "get_stream_control_version" ->
                 (operation == "register_app" && LocalIntegrationScope.ResourceRegistration in grant.scopes) ||
                     LocalIntegrationScope.UseConnections in grant.scopes || LocalIntegrationScope.PublishServices in grant.scopes

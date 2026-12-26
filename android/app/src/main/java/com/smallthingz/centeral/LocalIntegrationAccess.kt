@@ -32,7 +32,7 @@ internal data class LocalPermissionState(
                 entry.policy.revision > it.revision && it.isSavedTunnelReduction(entry.policy)
         } ?: true })
         require(requests.map { it.accountId to it.principal.packageName }.distinct().size == requests.size)
-        require(requests.all { localPermissionHex(it.accountId, 64) && it.operation.length in 1..96 && it.operation.all { c -> c in 'a'..'z' || c == '_' } })
+        require(requests.all { localPermissionHex(it.accountId, 64) && it.operation.length in 1..96 && (it.operation.all { c -> c in 'a'..'z' || c == '_' } || isTypedEnrollmentOperation(it.operation)) })
         require(requests.all { it.requestedConnections.size <= 1 && it.requestedPublications.size <= 1 })
     }
 }

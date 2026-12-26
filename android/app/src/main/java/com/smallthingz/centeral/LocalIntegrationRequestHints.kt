@@ -9,6 +9,7 @@ internal fun localAccessRequest(principal: LocalPackagePrincipal, accountId: Str
         val protocolOperations = setOf("send_message", "open_session", "open_session_idempotent")
         val tunnelOperations = setOf("open_tunnel", "open_local_tcp_forward", "open_persistent_tcp_forward", "open_persistent_tcp_forward_operation", "open_persistent_forward_operation", "prepare_controlled_local_forward")
         when (operation) {
+            "enrollment_control_v1", "owned_record_v1" -> typedEnrollmentRoutes(principal, accountId, request).singleOrNull()?.hint
             in protocolOperations -> LocalConnectionRule(LocalConnectionTarget.parse(request.getJSONObject("target")),
                 setOf(request.get("protocol") as String), emptySet(), allowIncoming = false, allowOutgoing = true)
             in tunnelOperations -> {

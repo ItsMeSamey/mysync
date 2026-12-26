@@ -3275,7 +3275,7 @@ mod privacy_tests {
     #[test]
     fn unexpected_session_write_context_diagnostic_redacts_context() {
         let marker = "synthetic-private-context-marker";
-        let error = unexpected::<()>(Response::SessionWriteContext(SessionWriteContext {
+        let error = unexpected::<()>(Response::SessionWriteContext(crate::protocol::SessionWriteContext {
             provider_generation: marker.into(), local_policy_revision: Some(7),
             expected_account: "a".repeat(64), expected_local_device: "b".repeat(64),
             session_id: "synthetic-session".into(), session_created_at: 1,

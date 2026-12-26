@@ -11571,6 +11571,14 @@ impl CenteralService {
         self.send_transport_bytes_to(peers, bytes).await
     }
 
+    async fn send_transport_bytes(
+        &self,
+        peers: Vec<[u8; 32]>,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), String> {
+        self.send_transport_bytes_to(&peers, bytes).await
+    }
+
     fn outgoing_peer_generation(&self, peer: [u8; 32]) -> Option<u64> {
         // A replay clone can retain the initiating event context. Its explicit
         // replay target takes precedence, and neither context affects another

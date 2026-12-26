@@ -40,6 +40,16 @@ impl super::CenteralService {
         session: &str,
         payload: &[u8],
     ) -> Result<(), String> {
+        let app = APPS.get(usize::from(tag)).ok_or("invalid file app tag")?;
+        if !network.is_current_generation(&peer, generation) { return Err("file transport generation changed".into()); }
+        let (expected, target) = {
+            let state = self.state.lock().await;
+            let expected = state.sessions.iter().find(|record| record.id == session && record.owner_app == *app && eligible(record))
+                .ok_or("file session changed")?.clone();
+            let target = self.open_session_payload_route(&state, &expected, peer).filter(|target| target.generation == generation)
+                .ok_or("file session route changed")?;
+            (expected, target)
+        };
         // An empty stream write still has one payload frame on the original path.
         let fragments = payload
             .chunks(MAX_TUNNEL_STREAM_CHUNK)
@@ -48,9 +58,7 @@ impl super::CenteralService {
             let size = size(session, chunk).ok_or("invalid file session payload")?;
             let _permit = self.reserve_peer_frame_serialization(size).await?;
             let bytes = encode(tag, session, chunk).ok_or("invalid file session payload")?;
-            network
-                .send_shared_on_generation(peer, generation, bytes.into())
-                .await?;
+            self.send_open_session_bytes(&expected, &target, bytes.into(), super::OpenSessionWire::File).await?;
         }
         Ok(())
     }

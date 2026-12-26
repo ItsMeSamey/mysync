@@ -143,20 +143,14 @@ impl super::CenteralService {
     }
     pub(super) async fn try_send_vpn_packet_binary(
         &self,
-        app: &str,
-        session: &str,
+        expected: &super::SessionRecord,
         payload: &[u8],
-        peers: &[[u8; 32]],
+        bindings: &[super::PeerReplayRequest],
         required: bool,
     ) -> Option<Result<(), String>> {
-        let bindings: Option<Vec<_>> = peers
-            .iter()
-            .map(|peer| {
-                self.vpn_packet_generation(*peer)
-                    .map(|generation| (*peer, generation))
-            })
-            .collect();
-        let Some(bindings) = bindings.filter(|peers| !peers.is_empty()) else {
+        let app = expected.owner_app.as_str();
+        let session = expected.id.as_str();
+        if bindings.is_empty() || !bindings.iter().all(|target| self.vpn_packet_generation(target.peer) == Some(target.generation)) {
             return required.then(|| {
                 Err("VPN binary capability was not negotiated or its transport changed".into())
             });
@@ -184,15 +178,9 @@ impl super::CenteralService {
             Ok(b) => std::sync::Arc::<[u8]>::from(b),
             Err(e) => return Some(Err(e)),
         };
-        let Some(network) = &self.network else {
-            return Some(Err("VPN network stopped".into()));
-        };
-        for (peer, generation) in bindings {
-            // Exact generation admission prevents capability reuse on a replacement stream.
-            if let Err(error) = network
-                .send_shared_on_generation(peer, generation, bytes.clone())
-                .await
-            {
+        for target in bindings {
+            // Commit requires the same open session, account, generation and capability.
+            if let Err(error) = self.send_open_session_bytes(expected, target, bytes.clone(), super::OpenSessionWire::Vpn).await {
                 return Some(Err(error));
             }
         }

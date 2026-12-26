@@ -3665,6 +3665,9 @@ fn retain_legacy_log_candidate(
 type PendingResourceMutationMap = HashMap<([u8; 32], String), PendingResourceMutation>;
 type FileMutationLockMap = HashMap<(String, String), std::sync::Weak<Mutex<()>>>;
 
+#[derive(Clone, Copy)]
+enum OpenSessionWire { Json, File, Vpn }
+
 #[derive(Clone)]
 struct PeerReplayRequest {
     peer: [u8; 32],
@@ -7423,6 +7426,72 @@ impl CenteralService {
         peers.sort_unstable();
         peers.dedup();
         peers
+    }
+
+    fn open_session_payload_allowed(
+        state: &ServiceState, expected: &SessionRecord, route: &PeerReplayRequest,
+        mapped: Option<&String>, observed: Option<(u64, bool)>,
+    ) -> bool {
+        if mapped != Some(&route.account) || !observed.is_some_and(|(seen, _)| seen == route.generation)
+            || !trusted_peer_in_state(state, route.peer, &route.account)
+            || Self::folder_generic_write_forbidden(state, &expected.owner_app, &expected.id)
+            || !state.sessions.iter().any(|current| current.status == SessionStatus::Open
+                && Self::same_session_identity(current, expected)) { return false; }
+        let device_id = hex::encode(route.peer);
+        let account = decode_public_key(&route.account).ok();
+        state.session_routes.get(&expected.id).is_some_and(|routes| routes.iter().any(|stored| {
+            if stored.status != SessionStatus::Open || account.is_none()
+                || decode_public_key(&stored.account_public_key).ok() != account
+                || stored.device_id.as_deref().is_some_and(|device| device != device_id)
+            { return false; }
+            if !stored.initiated_by_local {
+                return Self::incoming_target_allowed(state, &route.account, &expected.target)
+                    && (!matches!(expected.target, Target::Device { .. }) || linked_device_for_account(state, route.peer, &route.account));
+            }
+            match &expected.target {
+                Target::Device { device_id: selected } => selected == &device_id
+                    && stored.device_id.as_deref() == Some(device_id.as_str())
+                    && linked_device_for_account(state, route.peer, &route.account),
+                Target::AccountDevice { public_key, device_id: selected } => selected == &device_id
+                    && stored.device_id.as_deref() == Some(device_id.as_str())
+                    && decode_public_key(public_key).ok() == account
+                    && route.account != state.local_public_key,
+                Target::Account { public_key } => decode_public_key(public_key).ok() == account,
+                Target::Group { group_id } => state.groups.iter().any(|group| group.id == *group_id
+                    && unique_group_member_index(group, &route.account).ok().flatten().is_some()
+                    && unique_group_member_index(group, &state.local_public_key).ok().flatten().is_some()),
+            }
+        }))
+    }
+
+    fn open_session_payload_route(&self, state: &ServiceState, expected: &SessionRecord, peer: [u8; 32]) -> Option<PeerReplayRequest> {
+        let generation = self.network.as_ref()?.connection_generation(&peer)?;
+        let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+        let account = accounts.get(&peer)?.clone();
+        let target = PeerReplayRequest { peer, generation, account, sessions: false };
+        Self::open_session_payload_allowed(state, expected, &target, accounts.get(&peer),
+            self.file_payload_received_hello.observed(&peer)).then_some(target)
+    }
+
+    async fn send_open_session_bytes(&self, expected: &SessionRecord, target: &PeerReplayRequest,
+        bytes: Arc<[u8]>, wire: OpenSessionWire) -> Result<(), String> {
+        let network = self.network.as_ref().ok_or("network unavailable")?;
+        let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
+        let pending = {
+            let state = self.state.lock().await;
+            let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+            let capable = match wire {
+                OpenSessionWire::Json => true,
+                OpenSessionWire::File => self.file_payload_negotiated(&target.peer, target.generation),
+                OpenSessionWire::Vpn => self.vpn_packet_capabilities.supports(&target.peer, target.generation),
+            };
+            if !capable || !Self::open_session_payload_allowed(&state, expected, target, accounts.get(&target.peer),
+                self.file_payload_received_hello.observed(&target.peer)) {
+                return Err("open session route, account, or transport changed".into());
+            }
+            reservation.commit()?
+        };
+        pending.wait().await
     }
 
     fn open_session_transport_generation(&self, state: &ServiceState, session_id: &str, peer: [u8; 32]) -> Option<u64> {
@@ -15952,7 +16021,7 @@ impl CenteralService {
         datagram: bool,
         binary_required: bool,
     ) -> Response {
-        let (local_delivery, is_vpn, file_app_tag) = {
+        let (local_delivery, is_vpn, file_app_tag, expected_session) = {
             let state = self.state.lock().await;
             let Some(session) = state
                 .sessions
@@ -16037,6 +16106,7 @@ impl CenteralService {
                 Self::target_includes_local(&state, &session.target) && !incoming_reply,
                 is_vpn,
                 file_app_tag,
+                session.clone(),
             )
         };
         if binary_required && (!datagram || !is_vpn || !payload.starts_with(b"CVPN\x01\x00")) {
@@ -16055,6 +16125,10 @@ impl CenteralService {
 
         if local_delivery {
             let mut state = self.state.lock().await;
+            if !state.sessions.iter().any(|current| current.status == SessionStatus::Open
+                && Self::same_session_identity(current, &expected_session)) {
+                return rejected("session_state", "local session changed before delivery");
+            }
             for chunk_index in 0..chunk_count {
                 let start = (chunk_index * chunk_size).min(payload.len());
                 let end = (start + chunk_size).min(payload.len());
@@ -16077,7 +16151,11 @@ impl CenteralService {
         }
 
         let peers = self.resolve_open_session_peers(&session_id).await;
-        if peers.is_empty() {
+        let bindings: Vec<_> = {
+            let state = self.state.lock().await;
+            peers.into_iter().filter_map(|peer| self.open_session_payload_route(&state, &expected_session, peer)).collect()
+        };
+        if bindings.is_empty() {
             if local_delivery {
                 return Response::Applied;
             }
@@ -16087,7 +16165,7 @@ impl CenteralService {
             && is_vpn
             && payload.starts_with(b"CVPN\x01\x00")
             && let Some(result) = self
-                .try_send_vpn_packet_binary(app_id, &session_id, &payload, &peers, binary_required)
+                .try_send_vpn_packet_binary(&expected_session, &payload, &bindings, binary_required)
                 .await
         {
             return match result {
@@ -16097,21 +16175,21 @@ impl CenteralService {
         }
         // Only the ordinary, single-peer Send path opts in. Keep fanout and replay
         // on their original implementation. Pin once for every fragment of this write.
-        if let (Some(tag), [peer], Some(network)) = (file_app_tag, peers.as_slice(), &self.network)
+        if let (Some(tag), [target], Some(network)) = (file_app_tag, bindings.as_slice(), &self.network)
             && self.peer_replay_target.is_none()
             && self.peer_event_generation.is_none()
-            && let Some(generation) = network.connection_generation(peer)
-            && self.file_payload_negotiated(peer, generation)
-            && self.file_payload_route_open(&session_id, *peer).await
+            && self.file_payload_negotiated(&target.peer, target.generation)
+            && self.file_payload_route_open(&session_id, target.peer).await
         {
             return match self
-                .send_file_payload_chunks(network, (*peer, generation), tag, &session_id, &payload)
+                .send_file_payload_chunks(network, (target.peer, target.generation), tag, &session_id, &payload)
                 .await
             {
                 Ok(()) => Response::Applied,
                 Err(error) => rejected("network", &error),
             };
         }
+        let expected_session = Arc::new(expected_session);
         for chunk_index in 0..chunk_count {
             let start = (chunk_index * chunk_size).min(payload.len());
             let end = (start + chunk_size).min(payload.len());
@@ -16131,9 +16209,30 @@ impl CenteralService {
                 Ok(encoded) => encoded,
                 Err(error) => return rejected("network", &error),
             };
-            if let Err(error) = self.send_transport_bytes_to(&peers, bytes).await {
-                return rejected("network", &error);
+            // Match prior bounded group fanout and any-success result, without
+            // any generic unbound route. The common single-peer path does not
+            // spawn a task or duplicate the session/packet buffer.
+            let mut sent = false;
+            let mut last_error = None;
+            if let [target] = bindings.as_slice() {
+                if let Err(error) = self.send_open_session_bytes(&expected_session, target, bytes, OpenSessionWire::Json).await {
+                    return rejected("network", &error);
+                }
+                continue;
             }
+            for targets in bindings.chunks(MAX_CONCURRENT_PEER_SENDS) {
+                let mut sends = tokio::task::JoinSet::new();
+                for target in targets {
+                    let service = self.clone(); let target = target.clone();
+                    let expected = expected_session.clone(); let bytes = bytes.clone();
+                    sends.spawn(async move { service.send_open_session_bytes(&expected, &target, bytes, OpenSessionWire::Json).await });
+                }
+                while let Some(result) = sends.join_next().await {
+                    match result { Ok(Ok(())) => sent = true, Ok(Err(error)) => last_error = Some(error),
+                        Err(error) => last_error = Some(error.to_string()) }
+                }
+            }
+            if !sent { return rejected("network", &last_error.unwrap_or_else(|| "no current session route".into())); }
         }
         Response::Applied
     }
@@ -39256,6 +39355,32 @@ mod tests {
         service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
             ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
+    }
+
+    #[tokio::test]
+    async fn session_payload_route_rejects_rebound_foreign_account_and_stale_generation() {
+        let temp = tempfile::tempdir().unwrap(); let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [41; 32]; let foreign = hex::encode([42; 32]);
+        let mut state = service.state.lock().await; let local = state.local_public_key.clone();
+        state.devices.push(DeviceRecord { id: hex::encode(peer), name: "Linked".into(), platform: "test".into(), added_at: 1, last_seen_at: 1, current: false, revoked: false });
+        upsert_person(&mut state.people, &foreign, ConnectionStatus::Connected);
+        let target = PeerReplayRequest { peer, generation: 7, account: local.clone(), sessions: false };
+        let mut session = SessionRecord { id: "bound-payload".into(), owner_app: "app".into(),
+            target: Target::Device { device_id: hex::encode(peer) }, protocol: "app/sync".into(),
+            transport: SessionTransport::ReliableStream, status: SessionStatus::Open, metadata: BTreeMap::new(), created_at: 1 };
+        state.sessions.push(session.clone()); state.session_routes.insert(session.id.clone(), vec![SessionRoute {
+            controlled: None, account_public_key: local.clone(), device_id: Some(hex::encode(peer)), initiated_by_local: true, status: SessionStatus::Open,
+        }]);
+        assert!(CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, false))));
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&foreign), Some((7, true))));
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((8, true))));
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, None, Some((7, true))));
+        session.target = Target::Device { device_id: state.current_device_id.clone() };
+        state.sessions[0] = session.clone(); state.session_routes.get_mut(&session.id).unwrap()[0].initiated_by_local = false;
+        assert!(CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&foreign), Some((8, true))));
+        state.session_routes.get_mut(&session.id).unwrap()[0].status = SessionStatus::Closed;
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
     }
 
     #[test]

@@ -18,6 +18,7 @@ fn incoming_record(fixture: &Fixture) -> Stored {
 fn retained_tasks(service: &CenteralService) -> Arc<ServiceRuntimeTasks> {
     let (stop_producers, stopped) = watch::channel(false);
     let tasks = Arc::new(ServiceRuntimeTasks {
+        endpoint_retention: Mutex::new(None),
         #[cfg(all(windows, feature = "linux-vpn"))]
         windows_adapter_launch: Arc::default(),
         #[cfg(all(windows, feature = "linux-vpn"))]

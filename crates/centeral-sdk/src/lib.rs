@@ -41,7 +41,7 @@ mod server;
 pub use client::Client;
 pub use error::{Error, Result};
 pub use protocol::ValueRange;
-pub use server::{Handler, Server};
+pub use server::{EndpointReservation, EndpointRetention, Handler, Server};
 
 /// Opt-in compact event reply for a platform bridge that already owns the typed response.
 #[doc(hidden)]

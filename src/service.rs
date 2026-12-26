@@ -4148,6 +4148,14 @@ impl CenteralService {
         base_path: PathBuf,
         state_key: Option<[u8; 32]>,
     ) -> Result<Self, String> {
+        Self::open_with_state_key_retained(base_path, state_key, None)
+    }
+
+    fn open_with_state_key_retained(
+        base_path: PathBuf,
+        state_key: Option<[u8; 32]>,
+        endpoint_retention: Option<centeral_sdk::EndpointRetention>,
+    ) -> Result<Self, String> {
         #[cfg(unix)]
         let unregister_store =
             app_unregister_continuity::StartupStoreBinding::capture_before_load(&base_path);
@@ -4349,7 +4357,7 @@ impl CenteralService {
             managed_execution: None,
             native_execution_request: None,
             state: Arc::new(Mutex::new(state)),
-            backends: BackendWorker::start()?,
+            backends: BackendWorker::start_with_endpoint_retention(endpoint_retention)?,
             network: None,
             #[cfg(all(target_os = "linux", feature = "linux-vpn"))]
             underlay: None,
@@ -20284,7 +20292,17 @@ pub fn retry_runtime_retirement(id: u64) -> bool {
     runtime_retirement::retry(id)
 }
 
+/// Wait for this exact retained runtime's actual cleanup. False means no
+/// current registry entry; this does not start, retry, or infer another
+/// owner's cleanup and cannot force termination.
+pub async fn wait_runtime_retirement(id: u64) -> bool {
+    runtime_retirement::wait_for(id).await
+}
+
 struct ServiceRuntimeTasks {
+    // Hold the SAME SDK endpoint lock through every actual runtime cleanup
+    // barrier, even after the Server and IPC supervisor have retired.
+    endpoint_retention: Mutex<Option<centeral_sdk::EndpointRetention>>,
     #[cfg(all(windows, feature = "linux-vpn"))]
     windows_adapter_launch: Arc<windows_adapter_launcher::LaunchRoster>,
     #[cfg(all(windows, feature = "linux-vpn"))]
@@ -20447,6 +20465,9 @@ impl ServiceRuntime {
                 windows_adapter_launcher::after_provider_shutdown(&tasks.windows_adapter_launch)
                     .await?;
                 tasks.shutdown().await?;
+                // All task, IPC, storage and platform retirement succeeded.
+                // A debt path never releases this ownership.
+                drop(tasks.endpoint_retention.lock().await.take());
                 Ok(())
             })
         });
@@ -20504,6 +20525,7 @@ impl ServiceRuntime {
         // listener, or opened storage resource. Cleanup begins only after stop.
         let (stop_producers, stopped) = watch::channel(false);
         let tasks = Arc::new(ServiceRuntimeTasks {
+            endpoint_retention: Mutex::new(None),
             #[cfg(all(windows, feature = "linux-vpn"))]
             windows_adapter_launch: Arc::default(),
             #[cfg(all(windows, feature = "linux-vpn"))]
@@ -20717,6 +20739,35 @@ async fn start_for_account_with_loader_at(
     endpoint_path: PathBuf,
     load: impl FnOnce() -> Result<Option<peeroxide::KeyPair>, String>,
 ) -> Result<ServiceRuntime, String> {
+    let reservation = centeral_sdk::EndpointReservation::reserve(endpoint_path).await
+        .map_err(|error| error.to_string())?;
+    start_for_account_with_loader_reserved(base_path, network, expected_account, reservation, load).await
+}
+
+/// Independent desktop Owner can acquire the exact default endpoint
+/// reservation before identity creation or transport startup, then pass
+/// it here. Never substitute another endpoint or bypass the shared lock.
+#[cfg(feature = "local-account")]
+pub async fn start_for_account_reserved(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    expected_account: String,
+    reservation: centeral_sdk::EndpointReservation,
+) -> Result<ServiceRuntime, String> {
+    if reservation.endpoint_path() != centeral_sdk::default_endpoint_path() {
+        return Err("Provider reservation belongs to a different endpoint".into());
+    }
+    start_for_account_with_loader_reserved(base_path, network, expected_account, reservation, crate::account::load_keypair).await
+}
+
+#[cfg(feature = "local-account")]
+async fn start_for_account_with_loader_reserved(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    expected_account: String,
+    reservation: centeral_sdk::EndpointReservation,
+    load: impl FnOnce() -> Result<Option<peeroxide::KeyPair>, String>,
+) -> Result<ServiceRuntime, String> {
     let keypair = load()?.ok_or_else(|| "account credential is not available".to_string())?;
     let public_key = crate::account::public_key_hex(&keypair);
     if public_key != expected_account {
@@ -20736,13 +20787,13 @@ async fn start_for_account_with_loader_at(
         None
     };
     // The same checked account key supplies account and pairing identities.
-    start_with_pairing_and_device_identity_at(
+    start_with_pairing_and_device_identity_reserved(
         base_path,
         network,
         Some(public_key),
         Some(seed),
         local_device,
-        endpoint_path,
+        reservation,
     )
     .await
 }
@@ -20796,8 +20847,72 @@ async fn start_with_pairing_and_device_identity_at(
     local_device: Option<String>,
     endpoint_path: impl AsRef<Path>,
 ) -> Result<ServiceRuntime, String> {
+    let reservation = centeral_sdk::EndpointReservation::reserve(endpoint_path.as_ref().to_path_buf()).await
+        .map_err(|error| error.to_string())?;
+    start_with_pairing_and_device_identity_reserved(base_path, network, public_key, pairing_seed, local_device, reservation).await
+}
+
+// Pre-runtime storage and task ownership exists before the first fallible
+// state open. The same retained StartupGuard is transferred into underlay
+// initialization and then into the complete runtime, never duplicated.
+struct ProviderStartupResources {
+    service: Option<CenteralService>,
+    endpoint_retention: Option<centeral_sdk::EndpointRetention>,
+}
+
+fn provider_startup_cleanup(
+    slots: Arc<std::sync::Mutex<ProviderStartupResources>>,
+) -> runtime_retirement::Cleanup {
+    Arc::new(move || {
+        let slots = slots.clone();
+        let service = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service.clone();
+        Box::pin(async move {
+            if let Some(service) = service {
+                // No IPC or peer producers have started in this phase. Close
+                // any actually admitted pre-runtime tasks before storage.
+                service.pairing_invite_tasks.shutdown().await;
+                service.relays.shutdown().await;
+                service.controlled.stop();
+                service.controlled.join().await;
+                // As in full runtime cleanup, the actor's error receipt also
+                // follows real backend pool/runtime destruction.
+                if let Err(error) = service.backends.shutdown().await {
+                    tracing::warn!(%error, "retired startup storage actor failed");
+                }
+            }
+            let mut state = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let service = state.service.take();
+            let retention = state.endpoint_retention.take();
+            drop(state);
+            drop(service);
+            drop(retention);
+            Ok(())
+        })
+    })
+}
+
+async fn start_with_pairing_and_device_identity_reserved(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    public_key: Option<String>,
+    pairing_seed: Option<[u8; 32]>,
+    local_device: Option<String>,
+    reservation: centeral_sdk::EndpointReservation,
+) -> Result<ServiceRuntime, String> {
+    // Original lock acquired before state open, recovery, migrations or
+    // storage actor startup. On cancellation/error the actor's own retention
+    // remains until its actual runtime and pool have been destroyed.
+    let slots = Arc::new(std::sync::Mutex::new(ProviderStartupResources {
+        service: None,
+        endpoint_retention: Some(reservation.retain()),
+    }));
+    let pre_cleanup = provider_startup_cleanup(slots.clone());
+    let startup = runtime_retirement::StartupGuard::new(pre_cleanup.clone())?;
     let state_key = pairing_seed.as_ref().map(derive_state_key);
-    let mut service = CenteralService::open_with_state_key(base_path, state_key)?;
+    let mut service = CenteralService::open_with_state_key_retained(base_path, state_key, Some(reservation.retain()))?;
+    // Publish actual actor/task ownership synchronously before the first
+    // cancellable recovery await.
+    slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).service = Some(service.clone());
     service.recover_file_mutation_intents().await?;
     if let Some(network) = network {
         service = service.with_network(network.clone());
@@ -20817,7 +20932,7 @@ async fn start_with_pairing_and_device_identity_at(
     let _ = service.cleanup_device_invites().await;
     service.cleanup_pending_resource_deletions().await;
 
-    bind_service(service, endpoint_path.as_ref().to_path_buf()).await
+    bind_service_reserved(service, reservation, Some(startup), Some(pre_cleanup)).await
 }
 
 async fn wait_runtime_stop(mut stopped: watch::Receiver<bool>) {
@@ -20828,29 +20943,43 @@ async fn wait_runtime_stop(mut stopped: watch::Receiver<bool>) {
     }
 }
 
+#[cfg(test)]
 async fn bind_service(
     service: CenteralService,
     endpoint_path: PathBuf,
 ) -> Result<ServiceRuntime, String> {
+    let reservation = centeral_sdk::EndpointReservation::reserve(endpoint_path).await
+        .map_err(|error| error.to_string())?;
+    bind_service_reserved(service, reservation, None, None).await
+}
+
+async fn bind_service_reserved(
+    service: CenteralService,
+    reservation: centeral_sdk::EndpointReservation,
+    startup: Option<runtime_retirement::StartupGuard>,
+    pre_cleanup: Option<runtime_retirement::Cleanup>,
+) -> Result<ServiceRuntime, String> {
+    #[cfg(not(all(target_os = "linux", feature = "linux-vpn")))]
+    drop(pre_cleanup);
     #[cfg(all(target_os = "linux", feature = "linux-vpn"))]
     {
         let mut service = service;
-        let startup = underlay_owner::initialize(&mut service, &endpoint_path).await?;
+        let startup = underlay_owner::initialize(&mut service, reservation.endpoint_path(), reservation.retain(), startup, pre_cleanup).await?;
         let before_stop = service
             .underlay
             .as_ref()
             .map(|owner| underlay_owner::retirement_barrier(owner.clone()));
-        bind_service_with_startup_retirement(service, endpoint_path, before_stop, startup).await
+        bind_service_with_startup_retirement_reserved(service, reservation, before_stop, startup).await
     }
     #[cfg(all(windows, feature = "linux-vpn"))]
     {
         let mut service = service;
         let barrier = windows_underlay_driver::initialize(&mut service).await?;
-        bind_service_with_retirement_barrier(service, endpoint_path, barrier).await
+        bind_service_with_startup_retirement_reserved(service, reservation, barrier, startup).await
     }
     #[cfg(not(all(any(target_os = "linux", windows), feature = "linux-vpn")))]
     {
-        bind_service_with_retirement_barrier(service, endpoint_path, None).await
+        bind_service_with_startup_retirement_reserved(service, reservation, None, startup).await
     }
 }
 
@@ -20872,18 +21001,23 @@ async fn bind_service_with_startup_retirement(
     before_stop: Option<runtime_retirement::Cleanup>,
     startup: Option<runtime_retirement::StartupGuard>,
 ) -> Result<ServiceRuntime, String> {
+    let reservation = centeral_sdk::EndpointReservation::reserve(endpoint_path).await
+        .map_err(|error| error.to_string())?;
+    bind_service_with_startup_retirement_reserved(service, reservation, before_stop, startup).await
+}
+
+async fn bind_service_with_startup_retirement_reserved(
+    service: CenteralService,
+    reservation: centeral_sdk::EndpointReservation,
+    before_stop: Option<runtime_retirement::Cleanup>,
+    startup: Option<runtime_retirement::StartupGuard>,
+) -> Result<ServiceRuntime, String> {
     // Reserve before restoration or constructing a new fallback Tasks owner.
     // Rejected duplicate binding must not run Drop against prior shared owners.
     // This owned token holds no mutex across restoration's await.
     let folder_binding = service.folder_reads.reserve_runtime_binding()?;
     #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-    let before_stop = {
-        device_mesh::restore_existing(&service).await;
-        Some(device_mesh::retirement_barrier(
-            service.clone(),
-            before_stop,
-        ))
-    };
+    let before_stop = Some(device_mesh::retirement_barrier(service.clone(), before_stop));
     // Do not spawn long-lived peer work until IPC binding is known to have
     // succeeded. Dropping a JoinHandle detaches its task, so spawning before a
     // fallible bind would leak a peer-event loop whenever startup failed.
@@ -20906,6 +21040,9 @@ async fn bind_service_with_startup_retirement(
     let local_forwards = service.local_forwards.clone();
     let (stop_producers, stopped) = watch::channel(false);
     let tasks = Arc::new(ServiceRuntimeTasks {
+        // Keep the exact lock even if the Server bind task fails or IPC
+        // retires before the remaining cleanup barriers.
+        endpoint_retention: Mutex::new(Some(reservation.retain())),
         #[cfg(all(windows, feature = "linux-vpn"))]
         windows_adapter_launch: Arc::default(),
         #[cfg(all(windows, feature = "linux-vpn"))]
@@ -20944,11 +21081,15 @@ async fn bind_service_with_startup_retirement(
         startup,
         Some(folder_binding),
     )?;
-    // Store the actual bind task before any caller-side await. SDK endpoint
+    // Restoration can acquire local owner resources. It now runs only
+    // after the true retained retirement owner (with endpoint lease) exists.
+    #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+    device_mesh::restore_existing(&service).await;
+    // Store the actual bind task before awaiting its result. SDK endpoint
     // publication is then allowed to finish even if this constructor is
     // cancelled; runtime retirement joins it and drops the real Server.
     tasks.binding.start(async move {
-        Server::bind(endpoint_path, service)
+        Server::bind_reserved(reservation, service)
             .await
             .map_err(|error| error.to_string())
     })?;
@@ -44780,6 +44921,47 @@ mod tests {
         tokio::task::yield_now().await;
         drop(service);
         await_service_state_release(state).await;
+    }
+
+    #[tokio::test]
+    async fn preopen_endpoint_reservation_refuses_duplicate_provider_before_state_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let account_path = temp.path().join("untouched-account");
+        let reservation = centeral_sdk::EndpointReservation::reserve(&endpoint).await.unwrap();
+        assert!(!account_path.exists());
+        assert!(start_with_identity_at(account_path.clone(), None, None, &endpoint).await.is_err());
+        assert!(!account_path.exists(), "duplicate startup must not open or migrate state");
+        assert!(!endpoint.exists());
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pre_runtime_startup_joins_storage_before_endpoint_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let reservation = centeral_sdk::EndpointReservation::reserve(&endpoint).await.unwrap();
+        let slots = Arc::new(std::sync::Mutex::new(ProviderStartupResources {
+            service: None, endpoint_retention: Some(reservation.retain()),
+        }));
+        let cleanup = provider_startup_cleanup(slots.clone());
+        let guard = runtime_retirement::StartupGuard::new(cleanup).unwrap();
+        let id = guard.id();
+        let service = CenteralService::open_with_state_key_retained(
+            temp.path().join("fixture"), None, Some(reservation.retain()),
+        ).unwrap();
+        slots.lock().unwrap().service = Some(service.clone());
+        assert!(!endpoint.exists());
+        assert!(matches!(centeral_sdk::EndpointReservation::reserve(&endpoint).await,
+            Err(centeral_sdk::Error::AlreadyRunning)));
+        // Cancel the startup before runtime/Server exists.
+        drop(reservation);
+        drop(guard);
+        let _ = wait_runtime_retirement(id).await;
+        assert!(slots.lock().unwrap().service.is_none());
+        let next = centeral_sdk::EndpointReservation::reserve(&endpoint).await.unwrap();
+        drop(next);
+        drop(service); // stale handle is not the retirement authority
     }
 
     #[tokio::test]

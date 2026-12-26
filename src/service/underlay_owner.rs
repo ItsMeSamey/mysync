@@ -49,6 +49,7 @@ impl ProviderUnderlayOwner {
 struct StartupResources {
     factory: Option<Arc<ConcreteDriverFactory>>,
     owner: Option<Arc<ProviderUnderlayOwner>>,
+    endpoint_retention: Option<centeral_sdk::EndpointRetention>,
 }
 
 /// The guard exists before discovery starts; cancellation never drops the last
@@ -56,9 +57,12 @@ struct StartupResources {
 pub(super) async fn initialize(
     service: &mut CenteralService,
     endpoint: &Path,
+    endpoint_retention: centeral_sdk::EndpointRetention,
+    startup: Option<runtime_retirement::StartupGuard>,
+    pre_cleanup: Option<runtime_retirement::Cleanup>,
 ) -> Result<Option<runtime_retirement::StartupGuard>, String> {
     let Some(swarm) = service.network.clone() else {
-        return Ok(None);
+        return Ok(startup);
     };
     if service.underlay.is_some() {
         return Err("Provider underlay already initialized".into());
@@ -79,7 +83,10 @@ pub(super) async fn initialize(
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|_| "Provider underlay identity generation failed")?;
     let instance = hex::encode(random);
-    let slots = Arc::new(Mutex::new(StartupResources::default()));
+    let slots = Arc::new(Mutex::new(StartupResources {
+        endpoint_retention: Some(endpoint_retention),
+        ..StartupResources::default()
+    }));
     let cleanup_slots = slots.clone();
     let retained_swarm = swarm.clone();
     let cleanup: runtime_retirement::Cleanup = Arc::new(move || {
@@ -90,6 +97,8 @@ pub(super) async fn initialize(
             (slots.owner.clone(), slots.factory.clone())
         };
         let swarm = retained_swarm.clone();
+        let retention_slots = cleanup_slots.clone();
+        let pre_cleanup = pre_cleanup.clone();
         Box::pin(async move {
             let result = if let Some(owner) = owner {
                 owner.shutdown().await
@@ -103,10 +112,25 @@ pub(super) async fn initialize(
                 Ok(())
             };
             drop(swarm);
-            result
+            result?;
+            if let Some(pre_cleanup) = pre_cleanup {
+                pre_cleanup().await?;
+            }
+            // Actor/monitor AND original pre-runtime storage owner retired.
+            // A failed cleanup preserves the same lock in its debt owner.
+            drop(retention_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .endpoint_retention.take());
+            Ok(())
         })
     });
-    let guard = runtime_retirement::StartupGuard::new(cleanup)?;
+    let guard = if let Some(mut guard) = startup {
+        // Compose into the existing one startup owner before acquiring any
+        // underlay resources. Do not create a second retirement authority.
+        guard.replace_cleanup(cleanup)?;
+        guard
+    } else {
+        runtime_retirement::StartupGuard::new(cleanup)?
+    };
     let factory = Arc::new(
         ConcreteDriverFactory::connect(
             swarm.underlay_runtime().handle(),

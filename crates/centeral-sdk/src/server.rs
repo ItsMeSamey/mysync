@@ -158,10 +158,49 @@ impl Drop for RemoveFileOnDrop {
     }
 }
 
+/// Unique, pre-publication ownership of the existing SDK endpoint lock.
+/// Acquire before opening/migrating Provider state. It cannot be cloned into
+/// another Server. A separately retained handle may keep the same lock held
+/// until the containing Provider's real storage/actor retirement.
+pub struct EndpointReservation {
+    endpoint_path: PathBuf,
+    lock: Arc<std::fs::File>,
+}
+
+/// Keeps the original reservation's OS lock held without authority to bind
+/// or publish an endpoint. Dropping the final owner releases the exact lock.
+pub struct EndpointRetention {
+    _lock: Arc<std::fs::File>,
+}
+
+impl EndpointReservation {
+    pub async fn reserve(endpoint_path: impl Into<PathBuf>) -> Result<Self> {
+        let endpoint_path = endpoint_path.into();
+        if let Some(parent) = endpoint_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        // Use the SAME lock as ordinary/older SDK Server::bind. Never create
+        // a parallel lock namespace or treat a failed probe as authority.
+        let lock = acquire_endpoint_lock(&endpoint_path)?;
+        if endpoint_is_live(&endpoint_path).await {
+            return Err(Error::AlreadyRunning);
+        }
+        Ok(Self { endpoint_path, lock: Arc::new(lock) })
+    }
+
+    pub fn endpoint_path(&self) -> &Path {
+        &self.endpoint_path
+    }
+
+    pub fn retain(&self) -> EndpointRetention {
+        EndpointRetention { _lock: self.lock.clone() }
+    }
+}
+
 pub struct Server<H> {
     listener: TcpListener,
     endpoint_path: PathBuf,
-    _endpoint_lock: std::fs::File,
+    _endpoint_lock: Arc<std::fs::File>,
     token: String,
     handler: Arc<H>,
     #[cfg(test)]
@@ -176,17 +215,14 @@ impl<H: Handler> Server<H> {
     }
 
     pub async fn bind(endpoint_path: impl Into<PathBuf>, handler: H) -> Result<Self> {
-        let endpoint_path = endpoint_path.into();
-        if let Some(parent) = endpoint_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let endpoint_lock = acquire_endpoint_lock(&endpoint_path)?;
-        if endpoint_is_live(&endpoint_path).await {
-            return Err(Error::AlreadyRunning);
-        }
+        Self::bind_reserved(EndpointReservation::reserve(endpoint_path).await?, handler).await
+    }
+
+    /// Consume the unique already-acquired endpoint reservation. Its exact
+    /// path and lock cannot be substituted; an optional retention handle
+    /// survives Server teardown until the containing owner truly retires.
+    pub async fn bind_reserved(reservation: EndpointReservation, handler: H) -> Result<Self> {
+        let EndpointReservation { endpoint_path, lock: endpoint_lock } = reservation;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -643,6 +679,51 @@ async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    struct ReservationHandler;
+    impl Handler for ReservationHandler {
+        async fn handle(&self, _app: &str, _request: Request) -> Response {
+            Response::Pong
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_reservation_blocks_legacy_bind_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let reservation = EndpointReservation::reserve(&endpoint).await.unwrap();
+        assert!(!endpoint.exists());
+        assert!(matches!(EndpointReservation::reserve(&endpoint).await, Err(Error::AlreadyRunning)));
+        // Ordinary existing SDK bind shares the exact same lock, so does
+        // not even reach a socket bind when a Provider is still starting.
+        assert!(matches!(Server::bind(&endpoint, ReservationHandler).await, Err(Error::AlreadyRunning)));
+        let retained = reservation.retain();
+        drop(reservation); // cancelled startup, cleanup still owns retention
+        assert!(matches!(EndpointReservation::reserve(&endpoint).await, Err(Error::AlreadyRunning)));
+        assert!(!endpoint.exists());
+        drop(retained);
+        let next = EndpointReservation::reserve(&endpoint).await.unwrap();
+        drop(next);
+        assert!(!endpoint.exists());
+    }
+
+    #[tokio::test]
+    async fn endpoint_retention_outlives_exact_bound_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let reservation = EndpointReservation::reserve(&endpoint).await.unwrap();
+        let retained = reservation.retain();
+        let server = Server::bind_reserved(reservation, ReservationHandler).await.unwrap();
+        assert!(endpoint.is_file());
+        assert!(matches!(EndpointReservation::reserve(&endpoint).await, Err(Error::AlreadyRunning)));
+        drop(server);
+        assert!(!endpoint.exists());
+        // IPC retired, but not the Provider's remaining actor/storage owner.
+        assert!(matches!(EndpointReservation::reserve(&endpoint).await, Err(Error::AlreadyRunning)));
+        drop(retained);
+        let next = EndpointReservation::reserve(&endpoint).await.unwrap();
+        drop(next);
+    }
+
     use super::*;
     use tokio::sync::Notify;
 

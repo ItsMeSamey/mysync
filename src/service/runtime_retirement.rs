@@ -72,6 +72,15 @@ pub(crate) fn records() -> Vec<RetirementRecord> {
         .collect()
 }
 
+/// Wait only an actual retained original owner, never request or force
+/// another retirement. False means the identified entry was absent.
+pub(crate) async fn wait_for(id: u64) -> bool {
+    let owner = { lock(registry()).get(&id).cloned() };
+    let Some(owner) = owner else { return false };
+    owner.wait_closed().await;
+    true
+}
+
 /// Retry the same retained owner. Never creates a replacement runtime.
 pub(crate) fn retry(id: u64) -> bool {
     let owner = lock(registry()).get(&id).cloned();
@@ -292,7 +301,6 @@ pub(crate) struct StartupGuard {
 }
 
 impl StartupGuard {
-    #[cfg(any(test, all(target_os = "linux", feature = "linux-vpn")))]
     pub(crate) fn new(cleanup: Cleanup) -> Result<Self, String> {
         Ok(Self {
             retirement: Some(Retirement::new(cleanup)?),

@@ -41,10 +41,18 @@ pub struct BackendWorker {
 struct BackendCompletion {
     sender: watch::Sender<Option<Result<(), String>>>,
     result: Result<(), String>,
+    // The original Provider endpoint startup lock must outlive the actual
+    // storage actor, including startup failure/cancellation before a runtime
+    // owner exists. No authority to bind a second Server.
+    endpoint_retention: Option<centeral_sdk::EndpointRetention>,
 }
 
 impl Drop for BackendCompletion {
     fn drop(&mut self) {
+        // All actual storage/runtime locals have already been destroyed.
+        // Retire this actor's ownership before publishing completion, not
+        // merely when the last BackendWorker handle happens to be dropped.
+        drop(self.endpoint_retention.take());
         self.sender.send_replace(Some(self.result.clone()));
     }
 }
@@ -307,6 +315,12 @@ pub enum FileResult {
 
 impl BackendWorker {
     pub fn start() -> Result<Self, String> {
+        Self::start_with_endpoint_retention(None)
+    }
+
+    pub(crate) fn start_with_endpoint_retention(
+        endpoint_retention: Option<centeral_sdk::EndpointRetention>,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel(BACKEND_QUEUE_COMMANDS);
         let queue_bytes = Arc::new(Semaphore::new(BACKEND_QUEUE_BYTES));
         let (stop, stop_rx) = watch::channel(false);
@@ -318,6 +332,7 @@ impl BackendWorker {
                 let mut completion_guard = BackendCompletion {
                     sender: completed,
                     result: Err("storage worker panicked before completing its queue".into()),
+                    endpoint_retention,
                 };
                 // Explicit locals retire queued ownership before completion_guard
                 // publishes, including on panic (closure captures would drop later).
@@ -332,7 +347,16 @@ impl BackendWorker {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let _ = ready_tx.send(Err(format!("build storage runtime: {error}")));
+                        let error = format!("build storage runtime: {error}");
+                        // Construction failed before an actor runtime existed.
+                        // Retire the queue and original endpoint retention
+                        // before the synchronous caller sees startup failure.
+                        drop(receiver);
+                        drop(stop_rx);
+                        drop(active_ownership);
+                        completion_guard.result = Err(error.clone());
+                        drop(completion_guard);
+                        let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
@@ -1041,6 +1065,29 @@ async fn list_files(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn startup_endpoint_lock_is_held_by_real_storage_actor_until_retired() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let reservation = centeral_sdk::EndpointReservation::reserve(&endpoint).await.unwrap();
+        let worker = BackendWorker::start_with_endpoint_retention(Some(reservation.retain())).unwrap();
+        // Simulate aborted Provider initialization before IPC publish. Keep
+        // the real original actor, not a fake socket or a held UI reference.
+        drop(reservation);
+        assert!(!endpoint.exists());
+        assert!(matches!(
+            centeral_sdk::EndpointReservation::reserve(&endpoint).await,
+            Err(centeral_sdk::Error::AlreadyRunning)
+        ));
+        let still_live_handle = worker.clone();
+        worker.shutdown().await.unwrap();
+        // The actor completion, rather than arbitrary handle drop order,
+        // releases its independent startup ownership.
+        let replacement = centeral_sdk::EndpointReservation::reserve(&endpoint).await.unwrap();
+        drop(replacement);
+        drop(still_live_handle);
+    }
+
     use super::*;
 
     pub(super) async fn enqueue(worker: &BackendWorker, command: Command) {

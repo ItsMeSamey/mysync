@@ -10729,7 +10729,7 @@ impl CenteralService {
             .map_err(|_| "Folder notification serialization is unavailable")?;
         let (capable, legacy): (Vec<_>, Vec<_>) = {
             let state = self.state.lock().await;
-            self.linked_device_peers(&state).into_iter().partition(|target| self.scope_capable_target(target))
+            self.folder_publication_linked_routes(&state, require_folder_ads)?.into_iter().partition(|target| self.scope_capable_target(target))
         };
         if capable.is_empty() && legacy.is_empty() { return Ok(()); }
         let mut sent = false;
@@ -11728,12 +11728,36 @@ impl CenteralService {
         Some(target)
     }
 
+    // Durable audience identity, not transport authority. Offline linked
+    // devices still count for Stopped folder recovery, but must never be
+    // passed to an unbound own-device send.
+    fn linked_device_ids(state: &ServiceState) -> Vec<[u8; 32]> {
+        state.devices.iter()
+            .filter(|device| !device.current && !device.revoked)
+            .filter_map(|device| decode_public_key(&device.id).ok())
+            .collect()
+    }
+
     fn linked_device_peers(&self, state: &ServiceState) -> Vec<PeerReplayRequest> {
         state.devices.iter()
             .filter(|device| !device.current && !device.revoked)
             .filter_map(|device| decode_public_key(&device.id).ok())
             .filter_map(|peer| self.own_device_route(state, peer))
             .collect()
+    }
+
+    // Strict folder withdrawal must not turn an offline durable recipient
+    // into a successful empty/partial delivery. Capture only authenticated
+    // live routes, but require every durable linked identity at this
+    // actual send snapshot; the send still rechecks the exact generation.
+    fn folder_publication_linked_routes(&self, state: &ServiceState, strict: bool)
+        -> Result<Vec<PeerReplayRequest>, String> {
+        let routes = self.linked_device_peers(state);
+        if strict && Self::linked_device_ids(state).iter()
+            .any(|peer| !routes.iter().any(|route| route.peer == *peer)) {
+            return Err("Folder notification linked-device transport is unavailable".into());
+        }
+        Ok(routes)
     }
 
     // Wait for queue capacity outside durable state. Commit on the pinned socket
@@ -12380,7 +12404,7 @@ impl CenteralService {
                     .filter(|member| member.public_key != state.local_public_key)
                     .filter_map(|member| decode_public_key(&member.public_key).ok()),
             );
-            let own = self.linked_device_peers(&state);
+            let own = self.folder_publication_linked_routes(&state, require_folder_ads)?;
             peers.retain(|peer| !own.iter().any(|target| target.peer == *peer));
             if peers.is_empty() && own.is_empty() {
                 return Ok(());
@@ -21073,7 +21097,7 @@ fn provider_startup_cleanup(
                 // No IPC or peer producers have started in this phase. Close
                 // any actually admitted pre-runtime tasks before storage.
                 service.pairing_invite_tasks.shutdown().await;
-                service.relays.shutdown().await;
+                service.relay_tasks.shutdown().await;
                 service.controlled.stop();
                 service.controlled.join().await;
                 // As in full runtime cleanup, the actor's error receipt also
@@ -39780,6 +39804,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn folder_withdrawal_offline_durable_audience_cannot_claim_live_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [25_u8; 32];
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer), name: "Synthetic offline linked".into(), platform: "test".into(),
+                added_at: 1, last_seen_at: 1, current: false, revoked: false,
+            });
+            state.groups.push(GroupRecord {
+                id: "synthetic-withdrawal-group".into(), name: "Synthetic withdrawal".into(),
+                members: Vec::new(), resources: Vec::new(), created_at: 1,
+            });
+            assert_eq!(CenteralService::linked_device_ids(&state), vec![peer]);
+            assert!(service.folder_withdrawal_has_recipients(&state, &[]));
+            // No network or authenticated generation is installed: durable
+            // identities are not a license to send, and strict publication
+            // cannot silently skip the offline linked recipient.
+            assert!(service.folder_publication_linked_routes(&state, false).unwrap().is_empty());
+            assert!(service.folder_publication_linked_routes(&state, true).is_err());
+        }
+        assert!(service.broadcast_current_account_state_with_folder_status(true).await.is_err());
+        assert!(service.broadcast_group_with_folder_status("synthetic-withdrawal-group", true).await.is_err());
+        // Ordinary best-effort advertisements still skip unavailable routes.
+        assert!(service.broadcast_current_account_state_with_folder_status(false).await.is_ok());
+        assert!(service.broadcast_group_with_folder_status("synthetic-withdrawal-group", false).await.is_ok());
+        service.pairing_invite_tasks.shutdown().await;
+        service.relay_tasks.shutdown().await;
+        service.controlled.stop();
+        service.controlled.join().await;
+        service.backends.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn connected_foreign_account_cannot_borrow_linked_device_authority() {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
@@ -39977,7 +40036,7 @@ mod tests {
         let state = service.state.lock().await;
         assert!(state.sessions.iter().any(|s| s.id == session.id));
         assert!(state.session_routes[&session.id].iter().any(|r| r.account_public_key == local && r.device_id.as_deref() == Some(hex::encode(peer).as_str())));
-        assert!(state.events.get(app).unwrap().iter().any(|e| matches!(&e.event, Event::Message { payload, .. } if payload.as_slice() == b"private-device")));
+        assert!(state.events.get(app).unwrap().iter().any(|e| matches!(e.event.as_ref(), Event::Message { payload, .. } if payload.as_slice() == b"private-device")));
     }
 
     #[tokio::test]

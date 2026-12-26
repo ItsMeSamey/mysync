@@ -179,7 +179,7 @@ impl CenteralService {
         state: &ServiceState,
         groups: &[String],
     ) -> bool {
-        !Self::linked_device_peers(state).is_empty()
+        !Self::linked_device_ids(state).is_empty()
             || groups.iter().any(|id| {
                 state
                     .groups
@@ -274,7 +274,7 @@ impl CenteralService {
                         .filter(|member| member.public_key != state.local_public_key)
                         .filter_map(|member| decode_public_key(&member.public_key).ok()),
                 );
-                peers.extend(Self::linked_device_peers(state));
+                peers.extend(Self::linked_device_ids(state));
                 peers.sort_unstable();
                 peers.dedup();
                 (
@@ -294,10 +294,10 @@ impl CenteralService {
             resource,
             &groups,
             &group_targets,
-            Self::linked_device_peers(state),
+            Self::linked_device_ids(state),
         ))
         .map_err(|_| "Folder notification audience unavailable")?;
-        let has_recipients = !Self::linked_device_peers(state).is_empty()
+        let has_recipients = !Self::linked_device_ids(state).is_empty()
             || group_targets.iter().any(|(_, peers, _)| !peers.is_empty());
         Ok(DeliveryBinding {
             pending: pending.clone(),

@@ -3098,6 +3098,7 @@ fn response_kind(response: &Response) -> &'static str {
         Response::GroupAccessSnapshot(_) => "group_access_snapshot",
         Response::Session(_) => "session",
         Response::SessionPeer(_) => "session_peer",
+        Response::SessionWriteContext(_) => "session_write_context",
         Response::SessionOperation(_) => "session_operation",
         Response::ConnectionMetrics(_) => "connection_metrics",
         Response::VpnHostAvailability(_) => "vpn_host_availability",
@@ -3269,6 +3270,20 @@ mod privacy_tests {
         assert!(std::error::Error::source(&error).is_none());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unexpected_session_write_context_diagnostic_redacts_context() {
+        let marker = "synthetic-private-context-marker";
+        let error = unexpected::<()>(Response::SessionWriteContext(SessionWriteContext {
+            provider_generation: marker.into(), local_policy_revision: Some(7),
+            expected_account: "a".repeat(64), expected_local_device: "b".repeat(64),
+            session_id: "synthetic-session".into(), session_created_at: 1,
+            expected_peer_device: "c".repeat(64), expected_protocol: "synthetic/test".into(),
+            expected_initiated_by_local: true, peer_transport_generation: 9,
+        })).expect_err("mismatched response must fail");
+        assert_eq!(error.to_string(), "IPC protocol error: unexpected response type: session_write_context");
+        assert!(!format!("{error:?}").contains(marker));
     }
 
     #[test]

@@ -3542,6 +3542,18 @@ struct TunnelInput {
     sender: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
+impl TunnelInput {
+    fn admits_transport(&mut self, peer: [u8; 32], event: Option<([u8; 32], u64)>,
+        observed: Option<(u64, bool)>, real_network: bool) -> bool {
+        if let Some(binding) = self.binding { return event == Some(binding) && peer == binding.0; }
+        if !real_network { return true; }
+        let Some((event_peer, generation)) = event else { return false };
+        if event_peer != peer || !observed.is_some_and(|(seen, _)| seen == generation) { return false; }
+        self.binding = Some((peer, generation));
+        true
+    }
+}
+
 struct LocalForwardTask {
     session_id: String,
     app_id: String,
@@ -3568,7 +3580,6 @@ where
     let mut buffer = vec![0; 64 * 1024];
     loop {
         tokio::select! {
-            biased;
             _ = retired.notified() => break,
             input = incoming.recv() => {
                 let Some(payload) = input else { break };
@@ -5286,14 +5297,8 @@ impl CenteralService {
         {
             let mut inputs = self.tunnel_inputs.lock().await;
             if let Some(input) = inputs.get_mut(session_id) {
-                if let Some(binding) = input.binding {
-                    if self.peer_event_generation != Some(binding) { return; }
-                } else if self.network.is_some() {
-                    let Some((event_peer, generation)) = self.peer_event_generation else { return };
-                    if event_peer != peer || !self.file_payload_received_hello.observed(&peer)
-                        .is_some_and(|(observed, _)| observed == generation) { return; }
-                    input.binding = Some((peer, generation));
-                }
+                if !input.admits_transport(peer, self.peer_event_generation,
+                    self.file_payload_received_hello.observed(&peer), self.network.is_some()) { return; }
                 Some(input.clone())
             } else { None }
         } else {
@@ -6410,17 +6415,13 @@ impl CenteralService {
             }
         };
 
-        if self.tunnel_inputs.lock().await.contains_key(&session.id) {
-            let _ = self
-                .send_transport_frame_to(
-                    &[peer],
-                    PeerFrame::SessionState {
-                        app_id: session.owner_app.clone(),
-                        session_id: session.id.clone(),
-                        status: SessionStatus::Open,
-                    },
-                )
-                .await;
+        let existing_binding = self.tunnel_inputs.lock().await.get(&session.id).map(|input| input.binding);
+        if let Some(binding) = existing_binding {
+            let status = if binding == Some((peer, transport_generation)) { SessionStatus::Open }
+                else { SessionStatus::Rejected };
+            let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
+                app_id: session.owner_app.clone(), session_id: session.id.clone(), status,
+            }).await;
             return;
         }
         let relay_permit = match self.active_tunnel_relays.clone().try_acquire_owned() {
@@ -6457,12 +6458,12 @@ impl CenteralService {
 
         match request.transport {
             centeral_core::tunnel::Transport::Tcp => {
-                let socket = match tokio::net::TcpStream::connect((
-                    request.host.as_str(),
-                    request.port,
-                ))
-                .await
-                {
+                let connected = tokio::select! {
+                    biased;
+                    _ = retired.notified() => return,
+                    result = tokio::net::TcpStream::connect((request.host.as_str(), request.port)) => result,
+                };
+                let socket = match connected {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because local TCP service is unavailable");
@@ -6493,7 +6494,6 @@ impl CenteralService {
                     let result = async {
                         loop {
                             tokio::select! {
-                                biased;
                                 _ = retired.notified() => break,
                                 input = incoming.recv() => {
                                     let Some(payload) = input else { break };
@@ -6559,7 +6559,12 @@ impl CenteralService {
                         return;
                     }
                 };
-                if let Err(error) = socket.connect((request.host.as_str(), request.port)).await {
+                let connected = tokio::select! {
+                    biased;
+                    _ = retired.notified() => return,
+                    result = socket.connect((request.host.as_str(), request.port)) => result,
+                };
+                if let Err(error) = connected {
                     tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP destination is unavailable");
                     let _ = self
                         .send_transport_frame_to(
@@ -6586,7 +6591,6 @@ impl CenteralService {
                     let result = async {
                         loop {
                             tokio::select! {
-                                biased;
                                 _ = retired.notified() => break,
                                 input = incoming.recv() => {
                                     let Some(payload) = input else { break };
@@ -39252,6 +39256,21 @@ mod tests {
         service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
             ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
+    }
+
+    #[test]
+    fn raw_tunnel_input_never_inherits_a_replacement_generation() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let mut input = TunnelInput { datagram: false, binding: None, sender };
+        let peer = [39; 32];
+        assert!(!input.admits_transport(peer, Some((peer, 12)), Some((11, true)), true));
+        assert!(input.binding.is_none());
+        assert!(input.admits_transport(peer, Some((peer, 12)), Some((12, false)), true));
+        assert_eq!(input.binding, Some((peer, 12)));
+        assert!(!input.admits_transport(peer, Some((peer, 13)), Some((13, true)), true));
+        assert!(!input.admits_transport([40; 32], Some((peer, 12)), Some((12, true)), true));
+        assert!(!input.admits_transport(peer, None, Some((12, true)), true));
+        assert!(input.admits_transport(peer, Some((peer, 12)), Some((12, true)), true));
     }
 
     #[tokio::test]

@@ -38781,6 +38781,9 @@ mod tests {
                 revoked: false,
             });
             upsert_person(&mut state.people, &foreign, ConnectionStatus::Connected);
+            prepare_account_state_revision_in_place(&mut state).unwrap();
+            assert!(valid_persisted_state_shape(&state));
+            service.persist(&state).unwrap();
             assert!(trusted_peer_in_state(&state, peer, &foreign));
             assert!(!linked_device_for_account(&state, peer, &foreign));
             assert!(linked_device_for_account(&state, peer, &local));

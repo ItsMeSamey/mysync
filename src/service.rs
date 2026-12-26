@@ -832,6 +832,8 @@ enum PeerFrame {
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         file_payload_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        account_only_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         late_lan_prepare_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         late_lan_activate_v1: bool,
@@ -1003,16 +1005,90 @@ enum PeerFrame {
     },
 }
 
+#[derive(Clone, Copy)]
+struct AccountScopeProjection<'a> {
+    state: &'a ServiceState,
+    include_private: bool,
+    // The reserved prefix identifies all new IDs and tombstones without a map.
+    // A legacy malformed marker-only record must also fail closed while retained.
+    has_legacy_private: bool,
+}
+
+impl<'a> AccountScopeProjection<'a> {
+    fn new(state: &'a ServiceState, include_private: bool) -> Self {
+        Self { state, include_private, has_legacy_private: !include_private && state.resources.iter()
+            .any(|resource| account_only_resource(resource) && !account_only_key(&resource.key)) }
+    }
+    fn allows_entity(&self, entity: &str) -> bool {
+        if self.include_private { return true; }
+        let Some((app_id, resource_id)) = resource_entity_parts(entity) else { return false };
+        !resource_id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)
+            && (!self.has_legacy_private || !self.state.resources.iter().any(|resource| {
+                resource.key.app_id == app_id && resource.key.resource_id == resource_id && account_only_resource(resource)
+            }))
+    }
+}
+
+struct AccountResourceRefs<'a>(AccountScopeProjection<'a>);
+impl Serialize for AccountResourceRefs<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.include_private { return self.0.state.resources.serialize(serializer); }
+        let allowed = |resource: &&ResourceRecord| !account_only_resource(resource);
+        let mut seq = serializer.serialize_seq(Some(self.0.state.resources.iter().filter(allowed).count()))?;
+        for resource in self.0.state.resources.iter().filter(allowed) { seq.serialize_element(resource)?; }
+        seq.end()
+    }
+}
+
+struct AccountResourceEntityMap<'a> {
+    projection: AccountScopeProjection<'a>,
+    map: &'a BTreeMap<String, String>,
+}
+impl Serialize for AccountResourceEntityMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.projection.include_private { return self.map.serialize(serializer); }
+        let mut map = serializer.serialize_map(Some(self.map.keys().filter(|key| self.projection.allows_entity(key)).count()))?;
+        for (key, value) in self.map.iter().filter(|(key, _)| self.projection.allows_entity(key)) {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+struct AccountEntityRevisionsRef<'a>(AccountScopeProjection<'a>);
+impl Serialize for AccountEntityRevisionsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entities = &self.0.state.account_entity_revisions;
+        if self.0.include_private { return entities.serialize(serializer); }
+        let mut frame = serializer.serialize_struct("AccountEntityRevisions", 14)?;
+        frame.serialize_field("apps", &entities.apps)?;
+        frame.serialize_field("app_tombstones", &entities.app_tombstones)?;
+        frame.serialize_field("resources", &AccountResourceEntityMap { projection: self.0, map: &entities.resources })?;
+        frame.serialize_field("resource_tombstones", &AccountResourceEntityMap { projection: self.0, map: &entities.resource_tombstones })?;
+        frame.serialize_field("people", &entities.people)?;
+        frame.serialize_field("people_tombstones", &entities.people_tombstones)?;
+        frame.serialize_field("connection_requests", &entities.connection_requests)?;
+        frame.serialize_field("connection_request_tombstones", &entities.connection_request_tombstones)?;
+        frame.serialize_field("pending_connection_decisions", &entities.pending_connection_decisions)?;
+        frame.serialize_field("pending_connection_decision_tombstones", &entities.pending_connection_decision_tombstones)?;
+        frame.serialize_field("pending_disconnects", &entities.pending_disconnects)?;
+        frame.serialize_field("pending_disconnect_tombstones", &entities.pending_disconnect_tombstones)?;
+        frame.serialize_field("tunnels", &entities.tunnels)?;
+        frame.serialize_field("tunnel_tombstones", &entities.tunnel_tombstones)?;
+        frame.end()
+    }
+}
+
 #[derive(Serialize)]
 struct AccountStateFrameRef<'a> {
     frame: &'static str,
     revision: &'a str,
     revisions: &'a AccountStateRevisions,
-    entities: &'a AccountEntityRevisions,
+    entities: AccountEntityRevisionsRef<'a>,
     connection_policy: &'a ConnectionPolicy,
     apps: &'a [AppRecord],
-    resources: &'a [ResourceRecord],
-    resource_owners: &'a BTreeMap<String, String>,
+    resources: AccountResourceRefs<'a>,
+    resource_owners: AccountResourceEntityMap<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folder_advertisements: Option<folder_read_advertisement::AdvertisementsView<'a, 'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1036,21 +1112,27 @@ struct AccountStateFrameRef<'a> {
 
 impl<'a> AccountStateFrameRef<'a> {
     fn from_state(state: &'a ServiceState) -> Self {
+        Self::for_peer(state, true, None)
+    }
+
+    fn for_peer(state: &'a ServiceState, include_private: bool,
+        folder_keys: Option<&'a HashSet<(&'a str, &'a str)>>) -> Self {
+        let projection = AccountScopeProjection::new(state, include_private);
         Self {
             frame: "account_state_sync",
             revision: &state.account_state_revision,
             revisions: &state.account_state_revisions,
-            entities: &state.account_entity_revisions,
+            entities: AccountEntityRevisionsRef(projection),
             connection_policy: &state.connection_policy,
             apps: &state.apps,
-            resources: &state.resources,
-            resource_owners: &state.resource_owners,
+            resources: AccountResourceRefs(projection),
+            resource_owners: AccountResourceEntityMap { projection, map: &state.resource_owners },
             folder_advertisements: (!state.folder_advertisements.is_empty())
-                .then_some(folder_read_advertisement::AdvertisementsView { state, keys: None }),
+                .then_some(folder_read_advertisement::AdvertisementsView { state, keys: folder_keys }),
             folder_upload_offers: (!state.folder_upload_offers.is_empty())
-                .then_some(folder_read_advertisement::UploadOffersView { state, keys: None }),
+                .then_some(folder_read_advertisement::UploadOffersView { state, keys: folder_keys }),
             folder_upload_alternates: (!state.folder_upload_alternates.is_empty())
-                .then_some(folder_read_advertisement::UploadAlternatesView { state, keys: None }),
+                .then_some(folder_read_advertisement::UploadAlternatesView { state, keys: folder_keys }),
             people: &state.people,
             connection_requests: &state.connection_requests,
             connection_request_attempts: &state.connection_request_attempts,
@@ -3981,6 +4063,7 @@ pub struct CenteralService {
     local_package_owner: Option<Arc<local_integration::Owner>>,
     vpn_packet_capabilities: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     late_lan_outbound: Arc<Semaphore>,
     late_lan_inbound: Arc<Semaphore>,
@@ -4269,6 +4352,7 @@ impl CenteralService {
             local_package_owner: None,
             vpn_packet_capabilities: Arc::default(),
             file_payload_received_hello: Arc::default(),
+            account_scope_received_hello: Arc::default(),
             file_payload_sent_hello: Arc::default(),
             late_lan_outbound: Arc::new(Semaphore::new(16)),
             late_lan_inbound: Arc::new(Semaphore::new(16)),
@@ -4503,6 +4587,7 @@ impl CenteralService {
                     self.tcp_v2.disconnect(*peer, previous);
                     self.vpn_packet_capabilities.disconnect(peer, previous);
                     self.file_payload_received_hello.disconnect(peer, previous);
+                    self.account_scope_received_hello.disconnect(peer, previous);
                     self.file_payload_sent_hello.disconnect(peer, previous);
                     self.managed_peer_reports.disconnect(*peer, previous);
                 }
@@ -4518,6 +4603,7 @@ impl CenteralService {
                     self.vpn_packet_capabilities.disconnect(peer, *generation);
                     self.file_payload_received_hello
                         .disconnect(peer, *generation);
+                    self.account_scope_received_hello.disconnect(peer, *generation);
                     self.file_payload_sent_hello.disconnect(peer, *generation);
                     self.managed_peer_reports.disconnect(*peer, *generation);
                     generations.remove(peer);
@@ -4788,6 +4874,7 @@ impl CenteralService {
                 tcp_window_v1,
                 vpn_packet_v1,
                 file_payload_v1,
+                account_only_v1,
                 late_lan_prepare_v1,
                 late_lan_activate_v1,
                 late_lan_refresh_v1,
@@ -4895,6 +4982,7 @@ impl CenteralService {
                             generation,
                             *file_payload_v1,
                         );
+                        self.account_scope_received_hello.record_authenticated(peer, generation, *account_only_v1);
                         if let Some(lane) = self
                             .network
                             .as_ref()
@@ -8035,6 +8123,7 @@ impl CenteralService {
                 tcp_window_v1: true,
                 vpn_packet_v1: true,
                 file_payload_v1: true,
+                account_only_v1: true,
                 late_lan_prepare_v1: legacy_lan,
                 late_lan_activate_v1: legacy_lan,
                 late_lan_refresh_v1: refresh_lan,
@@ -9376,6 +9465,13 @@ impl CenteralService {
             return;
         }
         let local_account = &state.local_public_key;
+        if !self.scope_capable_incoming(peer) && (resources.iter().any(account_only_resource)
+            || entities.resources.keys().chain(entities.resource_tombstones.keys()).any(|entity| {
+                resource_entity_parts(entity).is_some_and(|(_, id)| id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX))
+            }) || resource_owners.keys().any(|entity| resource_entity_parts(entity)
+                .is_some_and(|(_, id)| id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)))) {
+            return;
+        }
         if resources.iter().any(account_only_resource) || state.resources.iter().any(account_only_resource) {
             let scopes: HashMap<&ResourceKey, &BTreeMap<String, String>> = state.resources.iter()
                 .map(|resource| (&resource.key, &resource.metadata)).collect();
@@ -10287,7 +10383,19 @@ impl CenteralService {
     }
 
     fn encode_account_state_frame(state: &ServiceState) -> Result<Vec<u8>, String> {
-        let mut frame = AccountStateFrameRef::from_state(state);
+        Self::encode_account_state_frame_for_peer(state, true)
+    }
+
+    fn account_folder_keys_for_peer(state: &ServiceState, include_private: bool) -> Option<HashSet<(&str, &str)>> {
+        (!include_private && state.resources.iter().any(|resource| account_only_resource(resource)
+            && matches!(resource.kind, ResourceKind::Hyperdrive | ResourceKind::BlobStore)))
+            .then(|| state.resources.iter().filter(|resource| !account_only_resource(resource))
+                .map(|resource| (resource.key.app_id.as_str(), resource.key.resource_id.as_str())).collect())
+    }
+
+    fn encode_account_state_frame_for_peer(state: &ServiceState, include_private: bool) -> Result<Vec<u8>, String> {
+        let folder_keys = Self::account_folder_keys_for_peer(state, include_private);
+        let mut frame = AccountStateFrameRef::for_peer(state, include_private, folder_keys.as_ref());
         serialize_with_limit(&frame, crate::net::MAX_PEER_FRAME_SIZE)
             .or_else(|error| {
                 if frame.folder_upload_alternates.take().is_none() {
@@ -10325,14 +10433,16 @@ impl CenteralService {
         else {
             return Err("peer frame serialization budget is unavailable".into());
         };
-        let (target, bytes) = {
+        let (target, bytes, include_private) = {
             let state = self.state.lock().await;
             let target = self.own_device_route(&state, peer)
                 .ok_or("account replay requires an authenticated current own device")?;
-            (target, Self::encode_account_state_frame(&state).map(Arc::<[u8]>::from))
+            let include_private = self.scope_capable_target(&target);
+            let bytes = Self::encode_account_state_frame_for_peer(&state, include_private).map(Arc::<[u8]>::from);
+            (target, bytes, include_private)
         };
         if let Ok(bytes) = bytes {
-            self.send_own_device_bytes(&target, bytes).await?;
+            self.send_own_device_bytes(&target, bytes, include_private).await?;
         }
         Ok(())
     }
@@ -10353,25 +10463,38 @@ impl CenteralService {
             .reserve_peer_frame_serialization(crate::net::MAX_PEER_FRAME_SIZE)
             .await
             .map_err(|_| "Folder notification serialization is unavailable")?;
-        let encoded = {
+        let (capable, legacy): (Vec<_>, Vec<_>) = {
             let state = self.state.lock().await;
-            let peers = self.linked_device_peers(&state);
-            if peers.is_empty() {
-                return Ok(());
-            }
-            let bytes = if require_folder_ads {
-                serialize_with_limit(
-                    &AccountStateFrameRef::from_state(&state),
-                    crate::net::MAX_PEER_FRAME_SIZE,
-                )
-                .map_err(|_| "Folder notification exceeds snapshot capacity".to_string())
-            } else {
-                Self::encode_account_state_frame(&state)
-            }?;
-            (peers, Arc::<[u8]>::from(bytes))
+            self.linked_device_peers(&state).into_iter().partition(|target| self.scope_capable_target(target))
         };
-        self.send_replication_bytes(&[], &encoded.0, encoded.1, require_folder_ads).await
-            .map_err(|_| "Folder notification transport is unavailable".into())
+        if capable.is_empty() && legacy.is_empty() { return Ok(()); }
+        let mut sent = false;
+        let mut failed = false;
+        for (targets, include_private) in [(capable, true), (legacy, false)] {
+            if targets.is_empty() { continue; }
+            let bytes = {
+                let state = self.state.lock().await;
+                let folder_keys = Self::account_folder_keys_for_peer(&state, include_private);
+                let encoded = if require_folder_ads {
+                    serialize_with_limit(&AccountStateFrameRef::for_peer(&state, include_private, folder_keys.as_ref()),
+                        crate::net::MAX_PEER_FRAME_SIZE)
+                        .map_err(|_| "Folder notification exceeds snapshot capacity".to_string())
+                } else {
+                    Self::encode_account_state_frame_for_peer(&state, include_private)
+                };
+                encoded.map(Arc::<[u8]>::from)
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let ok = self.send_replication_bytes(&[], &targets, bytes, require_folder_ads, include_private).await.is_ok();
+                    sent |= ok; failed |= !ok;
+                }
+                Err(_) => failed = true,
+            }
+        }
+        if (require_folder_ads && failed) || !sent {
+            Err("Folder notification transport is unavailable".into())
+        } else { Ok(()) }
     }
 
     async fn apply_group_delete(&self, peer: [u8; 32], group_id: &str, revision: &str) {
@@ -10596,7 +10719,7 @@ impl CenteralService {
             let state = self.state.lock().await;
             let own_device = linked_device_for_account(&state, peer, &sender);
             if account_only_resource(&resource)
-                && (!own_device || !group_id.is_empty() || !supported_resource_scope(&resource.key.resource_id, &resource.metadata, resource.kind)
+                && (!own_device || !self.scope_capable_incoming(peer) || !group_id.is_empty() || !supported_resource_scope(&resource.key.resource_id, &resource.metadata, resource.kind)
                     || state.resources.iter().find(|known| known.key == resource.key)
                         .is_some_and(|known| !scoped_local_owner(&state, known)))
             {
@@ -10808,7 +10931,7 @@ impl CenteralService {
             let mut state = self.state.lock().await;
             let own_device = linked_device_for_account(&state, peer, &sender);
             if account_only_resource(&resource)
-                && (!own_device || !group_id.is_empty() || !supported_resource_scope(&resource.key.resource_id, &resource.metadata, resource.kind)
+                && (!own_device || !self.scope_capable_incoming(peer) || !group_id.is_empty() || !supported_resource_scope(&resource.key.resource_id, &resource.metadata, resource.kind)
                     || state.resources.iter().find(|known| known.key == resource.key)
                         .is_some_and(|known| !scoped_local_owner(&state, known)))
             {
@@ -11317,6 +11440,16 @@ impl CenteralService {
     // A mapping may outlive native socket retirement until its ordered disconnect
     // event is consumed. The authenticated Hello observation identifies the actual
     // generation, even when that peer did not advertise the optional file feature.
+    fn scope_capable_target(&self, target: &PeerReplayRequest) -> bool {
+        self.account_scope_received_hello.supports(&target.peer, target.generation)
+    }
+
+    fn scope_capable_incoming(&self, peer: [u8; 32]) -> bool {
+        self.peer_event_generation.is_some_and(|(event_peer, generation)| {
+            event_peer == peer && self.account_scope_received_hello.supports(&peer, generation)
+        })
+    }
+
     fn own_device_route(&self, state: &ServiceState, peer: [u8; 32]) -> Option<PeerReplayRequest> {
         let generation = self.network.as_ref()?.connection_generation(&peer)?;
         let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
@@ -11342,7 +11475,7 @@ impl CenteralService {
     // Wait for queue capacity outside durable state. Commit on the pinned socket
     // only after rechecking both the linked-device authorization and its proof.
     async fn send_own_device_bytes(
-        &self, target: &PeerReplayRequest, bytes: Arc<[u8]>,
+        &self, target: &PeerReplayRequest, bytes: Arc<[u8]>, requires_scope: bool,
     ) -> Result<(), String> {
         let network = self.network.as_ref().ok_or("network is unavailable")?;
         let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
@@ -11351,6 +11484,7 @@ impl CenteralService {
             let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
             if !own_device_generation_authorized(&state, target, accounts.get(&target.peer),
                     self.file_payload_received_hello.observed(&target.peer))
+                || (requires_scope && !self.scope_capable_target(target))
             {
                 return Err("linked device account or authenticated generation changed".into());
             }
@@ -11365,8 +11499,11 @@ impl CenteralService {
     // success semantics and bounded parallelism.
     async fn send_replication_bytes(
         &self, external: &[[u8; 32]], own: &[PeerReplayRequest],
-        bytes: Arc<[u8]>, strict: bool,
+        bytes: Arc<[u8]>, strict: bool, requires_scope: bool,
     ) -> Result<(), String> {
+        if requires_scope && !external.is_empty() {
+            return Err("account-only replication cannot use an external route".into());
+        }
         if external.is_empty() && own.is_empty() {
             return Ok(());
         }
@@ -11379,7 +11516,7 @@ impl CenteralService {
                 failed |= !ok;
             }
             for target in own {
-                let ok = self.send_own_device_bytes(target, bytes.clone()).await.is_ok();
+                let ok = self.send_own_device_bytes(target, bytes.clone(), requires_scope).await.is_ok();
                 sent |= ok;
                 failed |= !ok;
             }
@@ -11393,7 +11530,7 @@ impl CenteralService {
                     let target = target.clone();
                     let service = self.clone();
                     let bytes = bytes.clone();
-                    sends.spawn(async move { service.send_own_device_bytes(&target, bytes).await });
+                    sends.spawn(async move { service.send_own_device_bytes(&target, bytes, requires_scope).await });
                 }
                 while let Some(result) = sends.join_next().await {
                     sent |= matches!(result, Ok(Ok(())));
@@ -11692,7 +11829,7 @@ impl CenteralService {
             self.check_peer_replay().await?;
             let same_account = target.account == self.state.lock().await.local_public_key;
             if same_account {
-                return self.send_own_device_bytes(target, bytes).await;
+                return self.send_own_device_bytes(target, bytes, false).await;
             }
             return network
                 .send_shared_on_generation(target.peer, target.generation, bytes)
@@ -11952,7 +12089,7 @@ impl CenteralService {
             }?;
             (peers, own, Arc::<[u8]>::from(bytes))
         };
-        self.send_replication_bytes(&encoded.0, &encoded.1, encoded.2, require_folder_ads).await
+        self.send_replication_bytes(&encoded.0, &encoded.1, encoded.2, require_folder_ads, false).await
             .map_err(|_| "Folder notification transport is unavailable".into())
     }
 
@@ -11989,7 +12126,7 @@ impl CenteralService {
         if let Ok((bytes, _permit)) = self.serialize_peer_value(
             &PeerFrame::DeviceSync { devices }, "peer frame exceeds maximum size",
         ).await {
-            let _ = self.send_replication_bytes(&[], &peers, bytes, false).await;
+            let _ = self.send_replication_bytes(&[], &peers, bytes, false, false).await;
         }
     }
 
@@ -12019,7 +12156,7 @@ impl CenteralService {
             &PeerFrame::GroupDelete { group_id: group.id.clone(), revision },
             "peer frame exceeds maximum size",
         ).await {
-            let _ = self.send_replication_bytes(&peers, &device_peers, bytes, false).await;
+            let _ = self.send_replication_bytes(&peers, &device_peers, bytes, false, false).await;
         }
     }
 
@@ -12033,6 +12170,12 @@ impl CenteralService {
         mutation: ResourceMutationRef<'_>,
     ) -> Result<(), String> {
         self.check_replay_resource(group_id, resource).await?;
+        let requires_scope = account_only_resource(resource);
+        let (peers, own) = if requires_scope && !peers.is_empty() {
+            let target = self.peer_replay_target.as_ref().filter(|target| peers == [target.peer]
+                && self.scope_capable_target(target)).ok_or("account-only replay requires its capable device route")?;
+            (&[][..], std::slice::from_ref(target))
+        } else { (peers, own) };
         let mutation = match mutation {
             ResourceMutationRef::FilePut { path, bytes } => ResourceMutationRef::FilePut {
                 path: wire_file_path(path)?,
@@ -12075,7 +12218,7 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            return self.send_replication_bytes(peers, own, bytes, false).await;
+            return self.send_replication_bytes(peers, own, bytes, false, requires_scope).await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -12101,7 +12244,7 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            self.send_replication_bytes(peers, own, bytes, false).await?;
+            self.send_replication_bytes(peers, own, bytes, false, requires_scope).await?;
         }
         Ok(())
     }
@@ -12143,6 +12286,8 @@ impl CenteralService {
                 .collect::<Vec<_>>();
             (groups, self.linked_device_peers(&state))
         };
+        let device_peers: Vec<_> = device_peers.into_iter().filter(|target| !account_only_resource(resource)
+            || self.scope_capable_target(target)).collect();
         if !device_peers.is_empty() {
             let _ = self.send_resource_mutation_frame(&[], &device_peers, "", resource, mutation_id, mutation).await;
         }
@@ -12221,7 +12366,8 @@ impl CenteralService {
         };
         self.check_peer_replay().await?;
         let state = self.state.lock().await;
-        let own_device = linked_device_for_account(&state, target.peer, &target.account);
+        let own_device = linked_device_for_account(&state, target.peer, &target.account)
+            && (!account_only_resource(resource) || self.scope_capable_target(target));
         let shared = !account_only_resource(resource) && state.groups.iter().any(|group| {
             group.id == group_id
                 && group.resources.contains(&resource.key)
@@ -12521,7 +12667,9 @@ impl CenteralService {
                     .cloned();
                 resource.and_then(|resource| {
                     if own_device_now {
-                        Some((resource, String::new()))
+                        if account_only_resource(&resource) && !self.peer_replay_target.as_ref()
+                            .is_some_and(|target| self.scope_capable_target(target)) { None }
+                        else { Some((resource, String::new())) }
                     } else if account_only_resource(&resource) {
                         None
                     } else {
@@ -30812,6 +30960,7 @@ mod tests {
             tcp_window_v1: false,
             vpn_packet_v1: false,
             file_payload_v1: false,
+            account_only_v1: false,
             late_lan_prepare_v1: false,
             late_lan_activate_v1: false,
             late_lan_refresh_v1: false,
@@ -39044,6 +39193,12 @@ mod tests {
         };
         service.peer_accounts.write().unwrap().insert(foreign, foreign_account.clone());
         bind_fixture_own_device(&service, peer).await;
+        let mut own_event = service.clone();
+        own_event.peer_event_generation = Some((peer, 11));
+        service.account_scope_received_hello.record_authenticated(peer, 10, true);
+        assert!(!own_event.scope_capable_incoming(peer));
+        service.account_scope_received_hello.record_authenticated(peer, 11, true);
+        assert!(own_event.scope_capable_incoming(peer));
         assert_eq!(service.handle(app, Request::KvPut { resource_id: "account-only-v1:protected".into(), key: "k".into(), value: b"owner".to_vec() }).await, Response::Applied);
         let id = "cd".repeat(32);
         let block = centeral_core::kv::KvOp::put("k", b"foreign".to_vec(), centeral_core::kv::Revision { counter: 999, writer: foreign }).unwrap().encode().unwrap();
@@ -39074,8 +39229,24 @@ mod tests {
             let bytes = serde_json::to_vec(&wire).unwrap();
             folder_read_advertisement::decode_peer_frame(&bytes).unwrap().0
         };
-        service.handle_peer_frame(peer, frame).await;
+        own_event.handle_peer_frame(peer, frame).await;
         assert!(service.state.lock().await.resources.iter().any(|r| r == &protected));
+        {
+            let mut state = service.state.lock().await;
+            let tombstone = resource_entity_id(&ResourceKey { app_id: app.into(), resource_id: "account-only-v1:deleted".into() });
+            state.account_entity_revisions.resource_tombstones.insert(tombstone.clone(), test_account_revision(100001, 1));
+            let legacy = serde_json::to_value(AccountStateFrameRef::for_peer(&state, false, None)).unwrap();
+            let full = serde_json::to_value(AccountStateFrameRef::for_peer(&state, true, None)).unwrap();
+            let id = resource_entity_id(&protected.key);
+            assert!(legacy["resources"].as_array().unwrap().iter().all(|r| r["key"]["resource_id"] != "account-only-v1:protected"));
+            assert!(legacy["resources"].as_array().unwrap().iter().any(|r| r["key"]["resource_id"] == "ordinary"));
+            assert!(legacy["resource_owners"].get(&id).is_none());
+            assert!(legacy["entities"]["resources"].get(&id).is_none());
+            assert!(legacy["entities"]["resource_tombstones"].get(&tombstone).is_none());
+            assert!(full["resource_owners"].get(&id).is_some());
+            assert!(full["entities"]["resource_tombstones"].get(&tombstone).is_some());
+            state.account_entity_revisions.resource_tombstones.remove(&tombstone);
+        }
         assert_eq!(service.handle(app, Request::UnshareResource { group_id: group.id.clone(), resource_id: "account-only-v1:protected".into() }).await, Response::Applied);
         assert!(!service.state.lock().await.groups.iter().find(|g| g.id == group.id).unwrap().resources.contains(&protected.key));
     }
@@ -51583,6 +51754,7 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
                 tcp_window_v1: false,
                 vpn_packet_v1: false,
                 file_payload_v1: false,
+            account_only_v1: false,
                 late_lan_prepare_v1: false,
                 late_lan_activate_v1: false,
                 late_lan_refresh_v1: false,

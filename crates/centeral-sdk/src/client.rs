@@ -2274,6 +2274,27 @@ impl Client {
         .await
     }
 
+    /// Review the exact own-account destination on an explicitly pinned local
+    /// provider. A new provider or peer generation requires fresh user/app review.
+    pub async fn session_write_context(&self, session_id: &str) -> Result<crate::protocol::SessionWriteContext> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("session write context requires pin_provider_generation()".into()));
+        }
+        match self.request(Request::GetSessionWriteContext { session_id: session_id.into() }).await? {
+            Response::SessionWriteContext(context) => Ok(context),
+            response => unexpected(response),
+        }
+    }
+
+    /// Send exactly once under the retained purpose-bound context. Never fall
+    /// back to the older unguarded SessionWrite or re-pin a replacement provider.
+    pub async fn session_write_if_current(&self, context: crate::protocol::SessionWriteContext, payload: Vec<u8>) -> Result<()> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("session write context requires pin_provider_generation()".into()));
+        }
+        self.expect_applied(Request::SessionWriteIfCurrent { context, payload }).await
+    }
+
     pub async fn session_write(&self, session_id: &str, payload: Vec<u8>) -> Result<()> {
         self.expect_applied(Request::SessionWrite {
             session_id: session_id.into(),

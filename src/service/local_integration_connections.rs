@@ -286,7 +286,9 @@ pub(super) fn is_connection_request(request: &Request) -> bool {
             | Request::OpenSession { .. }
             | Request::OpenSessionIdempotent { .. }
             | Request::AcceptSession { .. }
+            | Request::GetSessionWriteContext { .. }
             | Request::SessionWrite { .. }
+            | Request::SessionWriteIfCurrent { .. }
             | Request::SessionSendDatagram { .. }
             | Request::OpenTunnel { .. }
             | Request::OpenLocalTcpForward { .. }
@@ -419,10 +421,12 @@ pub(super) async fn prepare(
             }
             permitted
         }
-        Request::SessionWrite { session_id, .. }
+        Request::GetSessionWriteContext { session_id }
+        | Request::SessionWrite { session_id, .. }
         | Request::SessionSendDatagram { session_id, .. } => {
             session_allowed(&state, policy, session_id)
         }
+        Request::SessionWriteIfCurrent { context, .. } => session_allowed(&state, policy, &context.session_id),
         Request::OpenTunnel {
             target, tunnel_id, ..
         }

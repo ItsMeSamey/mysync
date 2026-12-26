@@ -53,12 +53,12 @@ impl super::CenteralService {
                 .ok_or("file session route changed")?;
             (expected, target)
         };
-        self.send_file_payload_chunks_bound(&expected, &target, tag, payload).await
+        self.send_file_payload_chunks_bound(&expected, &target, tag, payload, None).await
     }
 
     pub(super) async fn send_file_payload_chunks_bound(
         &self, expected: &super::SessionRecord, target: &super::PeerReplayRequest,
-        tag: u8, payload: &[u8],
+        tag: u8, payload: &[u8], context: Option<&super::SessionWriteContext>,
     ) -> Result<(), String> {
         if !eligible(expected) || APPS.get(usize::from(tag)).copied() != Some(expected.owner_app.as_str()) {
             return Err("file payload session or application changed".into());
@@ -72,7 +72,7 @@ impl super::CenteralService {
             let size = size(session, chunk).ok_or("invalid file session payload")?;
             let _permit = self.reserve_peer_frame_serialization(size).await?;
             let bytes = encode(tag, session, chunk).ok_or("invalid file session payload")?;
-            self.send_open_session_bytes(expected, target, bytes.into(), super::OpenSessionWire::File).await?;
+            self.send_open_session_bytes(expected, target, bytes.into(), super::OpenSessionWire::File, context).await?;
         }
         Ok(())
     }

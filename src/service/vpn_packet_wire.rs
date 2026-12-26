@@ -180,7 +180,7 @@ impl super::CenteralService {
         };
         for target in bindings {
             // Commit requires the same open session, account, generation and capability.
-            if let Err(error) = self.send_open_session_bytes(expected, target, bytes.clone(), super::OpenSessionWire::Vpn).await {
+            if let Err(error) = self.send_open_session_bytes(expected, target, bytes.clone(), super::OpenSessionWire::Vpn, None).await {
                 return Some(Err(error));
             }
         }

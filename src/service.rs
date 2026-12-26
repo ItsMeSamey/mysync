@@ -459,7 +459,7 @@ use centeral_sdk::protocol::{
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord,
     ExpectedResourceIdentity, GroupAccessSnapshot, GroupMember, GroupRecord, GroupRole,
     LocalForwardRecord, NotificationRequest, Request, ResourceKey, ResourceKind, ResourceRecord,
-    Response, SessionRecord, SessionStatus, SessionTransport, Target, TunnelRecord,
+    Response, SessionRecord, SessionStatus, SessionTransport, SessionWriteContext, Target, TunnelRecord,
     TunnelRegistration, TunnelTransport, validate_app_id, validate_protocol, validate_resource_id,
 };
 use centeral_sdk::{Handler, Server};
@@ -4092,6 +4092,8 @@ pub struct CenteralService {
     file_payload_capture: Arc<std::sync::Mutex<Option<file_payload_wire::Capture>>>,
     managed_peer_reports: Arc<managed_peer_reports::Runtime>,
     persistent_forward_instance: String,
+    // Deliberately volatile; never persist or reuse a provider write generation.
+    provider_write_generation: Arc<str>,
     incoming_tunnel_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     tunnel_inputs: Arc<Mutex<HashMap<String, TunnelInput>>>,
     tunnel_status: Arc<Mutex<HashMap<String, watch::Sender<SessionStatus>>>>,
@@ -4381,6 +4383,7 @@ impl CenteralService {
             file_payload_capture: Arc::default(),
             managed_peer_reports: Arc::default(),
             persistent_forward_instance: new_id(),
+            provider_write_generation: Arc::from(new_id()),
             incoming_tunnel_tasks: Arc::new(Mutex::new(HashMap::new())),
             tunnel_inputs: Arc::new(Mutex::new(HashMap::new())),
             tunnel_status: Arc::new(Mutex::new(HashMap::new())),
@@ -7484,8 +7487,45 @@ impl CenteralService {
             self.file_payload_received_hello.observed(&peer)).then_some(target)
     }
 
+    fn session_write_context_matches(&self, state: &ServiceState, expected: &SessionRecord,
+        target: &PeerReplayRequest, context: &SessionWriteContext) -> bool {
+        let Target::Device { device_id } = &expected.target else { return false };
+        let peer = hex::encode(target.peer);
+        if context.provider_generation.as_str() != self.provider_write_generation.as_ref()
+            || context.expected_account != state.local_public_key
+            || context.expected_local_device != state.current_device_id
+            || context.session_id != expected.id || context.session_created_at != expected.created_at
+            || context.expected_protocol != expected.protocol || expected.transport != SessionTransport::ReliableStream
+            || expected.status != SessionStatus::Open || context.expected_peer_device != peer
+            || context.peer_transport_generation != target.generation || target.account != state.local_public_key
+            || context.expected_peer_device == state.current_device_id
+            || !linked_device_for_account(state, target.peer, &target.account)
+            || !Self::app_accepts_protocol(state, &expected.owner_app, &expected.protocol)
+        { return false; }
+        let Some([stored]) = state.session_routes.get(&expected.id).map(Vec::as_slice) else { return false };
+        stored.status == SessionStatus::Open && stored.account_public_key == state.local_public_key
+            && stored.device_id.as_deref() == Some(peer.as_str())
+            && stored.initiated_by_local == context.expected_initiated_by_local
+            && if stored.initiated_by_local { device_id == &peer } else { device_id == &state.current_device_id }
+    }
+
+    fn current_session_write_context(&self, state: &ServiceState, app_id: &str, session_id: &str) -> Option<SessionWriteContext> {
+        let session = state.sessions.iter().find(|session| session.owner_app == app_id && session.id == session_id && session.status == SessionStatus::Open)?;
+        let [stored] = state.session_routes.get(session_id)?.as_slice() else { return None };
+        let peer = decode_public_key(stored.device_id.as_deref()?).ok()?;
+        let target = self.open_session_payload_route(state, session, peer)?;
+        let context = SessionWriteContext {
+            provider_generation: self.provider_write_generation.to_string(),
+            expected_account: state.local_public_key.clone(), expected_local_device: state.current_device_id.clone(),
+            session_id: session.id.clone(), session_created_at: session.created_at,
+            expected_peer_device: hex::encode(peer), expected_protocol: session.protocol.clone(),
+            expected_initiated_by_local: stored.initiated_by_local, peer_transport_generation: target.generation,
+        };
+        self.session_write_context_matches(state, session, &target, &context).then_some(context)
+    }
+
     async fn send_open_session_bytes(&self, expected: &SessionRecord, target: &PeerReplayRequest,
-        bytes: Arc<[u8]>, wire: OpenSessionWire) -> Result<(), String> {
+        bytes: Arc<[u8]>, wire: OpenSessionWire, context: Option<&SessionWriteContext>) -> Result<(), String> {
         let network = self.network.as_ref().ok_or("network unavailable")?;
         let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
         let pending = {
@@ -7496,7 +7536,8 @@ impl CenteralService {
                 OpenSessionWire::File => self.file_payload_negotiated(&target.peer, target.generation),
                 OpenSessionWire::Vpn => self.vpn_packet_capabilities.supports(&target.peer, target.generation),
             };
-            if !capable || !Self::open_session_payload_allowed(&state, expected, target, accounts.get(&target.peer),
+            if !capable || context.is_some_and(|context| !self.session_write_context_matches(&state, expected, target, context))
+                || !Self::open_session_payload_allowed(&state, expected, target, accounts.get(&target.peer),
                 self.file_payload_received_hello.observed(&target.peer)) {
                 return Err("open session route, account, or transport changed".into());
             }
@@ -16025,6 +16066,13 @@ impl CenteralService {
         datagram: bool,
         binary_required: bool,
     ) -> Response {
+        self.send_session_payload_with_context(app_id, session_id, payload, datagram, binary_required, None).await
+    }
+
+    async fn send_session_payload_with_context(
+        &self, app_id: &str, session_id: String, payload: Vec<u8>, datagram: bool,
+        binary_required: bool, context: Option<SessionWriteContext>,
+    ) -> Response {
         let (local_delivery, is_vpn, file_app_tag, expected_session) = {
             let state = self.state.lock().await;
             let Some(session) = state
@@ -16034,6 +16082,9 @@ impl CenteralService {
             else {
                 return rejected("not_found", "session does not exist");
             };
+            if context.as_ref().is_some_and(|expected| datagram || self.current_session_write_context(&state, app_id, &session_id).as_ref() != Some(expected)) {
+                return rejected("session_write_context_changed", "review the exact current own-account session and provider again");
+            }
             if Self::folder_generic_write_forbidden(&state, app_id, &session_id) {
                 return rejected(
                     "folder_read_output",
@@ -16128,6 +16179,7 @@ impl CenteralService {
         let chunk_count = payload.len().max(1).div_ceil(chunk_size);
 
         if local_delivery {
+            if context.is_some() { return rejected("session_write_context_changed", "context cannot authorize local delivery"); }
             let mut state = self.state.lock().await;
             if !state.sessions.iter().any(|current| current.status == SessionStatus::Open
                 && Self::same_session_identity(current, &expected_session)) {
@@ -16157,8 +16209,13 @@ impl CenteralService {
         let peers = self.resolve_open_session_peers(&session_id).await;
         let bindings: Vec<_> = {
             let state = self.state.lock().await;
-            peers.into_iter().filter_map(|peer| self.open_session_payload_route(&state, &expected_session, peer)).collect()
+            peers.into_iter().filter_map(|peer| self.open_session_payload_route(&state, &expected_session, peer))
+                .filter(|target| context.as_ref().is_none_or(|context| self.session_write_context_matches(&state, &expected_session, target, context)))
+                .collect()
         };
+        if context.is_some() && bindings.len() != 1 {
+            return rejected("session_write_context_changed", "review the exact current own-account session and provider again");
+        }
         if bindings.is_empty() {
             if local_delivery {
                 return Response::Applied;
@@ -16186,7 +16243,7 @@ impl CenteralService {
             && self.file_payload_route_open(&session_id, target.peer).await
         {
             return match self
-                .send_file_payload_chunks_bound(&expected_session, target, tag, &payload)
+                .send_file_payload_chunks_bound(&expected_session, target, tag, &payload, context.as_ref())
                 .await
             {
                 Ok(()) => Response::Applied,
@@ -16219,7 +16276,7 @@ impl CenteralService {
             let mut sent = false;
             let mut last_error = None;
             if let [target] = bindings.as_slice() {
-                if let Err(error) = self.send_open_session_bytes(&expected_session, target, bytes, OpenSessionWire::Json).await {
+                if let Err(error) = self.send_open_session_bytes(&expected_session, target, bytes, OpenSessionWire::Json, context.as_ref()).await {
                     return rejected("network", &error);
                 }
                 continue;
@@ -16229,7 +16286,7 @@ impl CenteralService {
                 for target in targets {
                     let service = self.clone(); let target = target.clone();
                     let expected = expected_session.clone(); let bytes = bytes.clone();
-                    sends.spawn(async move { service.send_open_session_bytes(&expected, &target, bytes, OpenSessionWire::Json).await });
+                    sends.spawn(async move { service.send_open_session_bytes(&expected, &target, bytes, OpenSessionWire::Json, None).await });
                 }
                 while let Some(result) = sends.join_next().await {
                     match result { Ok(Ok(())) => sent = true, Ok(Err(error)) => last_error = Some(error),
@@ -19690,6 +19747,16 @@ impl Handler for CenteralService {
                     request.through_request,
                 )
                 .await
+            }
+            Request::GetSessionWriteContext { session_id } => {
+                let state = self.state.lock().await;
+                match self.current_session_write_context(&state, app_id, &session_id) {
+                    Some(context) => Response::SessionWriteContext(context),
+                    None => rejected("session_write_context_unavailable", "no exact open own-account reliable session route"),
+                }
+            }
+            Request::SessionWriteIfCurrent { context, payload } => {
+                self.send_session_payload_with_context(app_id, context.session_id.clone(), payload, false, false, Some(context)).await
             }
             #[cfg(not(test))]
             Request::SessionWrite {
@@ -39359,6 +39426,43 @@ mod tests {
         service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
             ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
+    }
+
+    #[tokio::test]
+    async fn session_write_context_rejects_provider_account_device_and_generation_changes() {
+        let temp = tempfile::tempdir().unwrap(); let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let app = "context-fixture.test"; let protocol = "bettermail.sync.v1";
+        assert!(matches!(service.handle(app, Request::RegisterApp(AppRegistration { display_name: "Context fixture".into(), protocols: vec![protocol.into()] })).await, Response::App(_)));
+        let peer = [45; 32];
+        let (session, target, context) = {
+            let mut state = service.state.lock().await;
+            let account = state.local_public_key.clone();
+            state.devices.push(DeviceRecord { id: hex::encode(peer), name: "Linked".into(), platform: "test".into(), added_at: 1, last_seen_at: 1, current: false, revoked: false });
+            let session = SessionRecord { id: "context-id".into(), owner_app: app.into(), target: Target::Device { device_id: hex::encode(peer) }, protocol: protocol.into(), transport: SessionTransport::ReliableStream, status: SessionStatus::Open, metadata: BTreeMap::new(), created_at: 5 };
+            state.sessions.push(session.clone()); state.session_routes.insert(session.id.clone(), vec![SessionRoute { controlled: None, account_public_key: account.clone(), device_id: Some(hex::encode(peer)), initiated_by_local: true, status: SessionStatus::Open }]);
+            let target = PeerReplayRequest { peer, generation: 7, account: account.clone(), sessions: false };
+            let context = SessionWriteContext { provider_generation: service.provider_write_generation.to_string(), expected_account: account, expected_local_device: state.current_device_id.clone(), session_id: session.id.clone(), session_created_at: session.created_at, expected_peer_device: hex::encode(peer), expected_protocol: protocol.into(), expected_initiated_by_local: true, peer_transport_generation: 7 };
+            assert!(service.session_write_context_matches(&state, &session, &target, &context));
+            for mutate in [0, 1, 2, 3, 4, 5, 6, 7] {
+                let mut stale = context.clone();
+                match mutate { 0 => stale.provider_generation.push('x'), 1 => stale.expected_account = hex::encode([46; 32]),
+                    2 => stale.expected_local_device = hex::encode([47; 32]), 3 => stale.session_created_at += 1,
+                    4 => stale.expected_peer_device = hex::encode([48; 32]), 5 => stale.expected_protocol.push('x'),
+                    6 => stale.expected_initiated_by_local = false, _ => stale.peer_transport_generation += 1 }
+                assert!(!service.session_write_context_matches(&state, &session, &target, &stale));
+            }
+            (session, target, context)
+        };
+        bind_fixture_own_device(&service, peer).await;
+        let before = serde_json::to_value(&*service.state.lock().await).unwrap();
+        assert!(matches!(service.handle(app, Request::GetSessionWriteContext { session_id: session.id.clone() }).await,
+            Response::Error { code, .. } if code == "session_write_context_unavailable"));
+        assert!(matches!(service.handle(app, Request::SessionWriteIfCurrent { context: context.clone(), payload: b"synthetic".to_vec() }).await,
+            Response::Error { code, .. } if code == "session_write_context_changed"));
+        assert_eq!(serde_json::to_value(&*service.state.lock().await).unwrap(), before);
+        let reopened = CenteralService::open(temp.path().join("replacement")).unwrap();
+        let state = service.state.lock().await;
+        assert!(!reopened.session_write_context_matches(&state, &session, &target, &context));
     }
 
     #[tokio::test]

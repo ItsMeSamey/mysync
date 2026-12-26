@@ -351,6 +351,23 @@ pub struct SessionPeerRecord {
     pub initiated_by_local: bool,
 }
 
+/// Volatile provider-issued admission for an exact open own-account reliable
+/// session. Hold the original context on the pinned provider client; never refresh
+/// or retry a write automatically after uncertain completion or reconnection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionWriteContext {
+    pub provider_generation: String,
+    pub expected_account: String,
+    pub expected_local_device: String,
+    pub session_id: String,
+    pub session_created_at: u64,
+    pub expected_peer_device: String,
+    pub expected_protocol: String,
+    pub expected_initiated_by_local: bool,
+    pub peer_transport_generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionRoute {
@@ -1140,11 +1157,18 @@ pub enum Request {
     GetSessionPeer {
         session_id: String,
     },
+    GetSessionWriteContext {
+        session_id: String,
+    },
     RejectSession {
         session_id: String,
     },
     SessionWrite {
         session_id: String,
+        payload: Vec<u8>,
+    },
+    SessionWriteIfCurrent {
+        context: SessionWriteContext,
         payload: Vec<u8>,
     },
     SessionSendDatagram {
@@ -1333,6 +1357,7 @@ pub enum Response {
     SessionOperation(Option<SessionRecord>),
     IncomingVpnPacketAdmission(Option<crate::vpn_packet_lane::IncomingVpnPacketAdmission>),
     SessionPeer(SessionPeerRecord),
+    SessionWriteContext(SessionWriteContext),
     ConnectionMetrics(Vec<ConnectionMetricRecord>),
     VpnHostAvailability(Option<crate::vpn::HostAvailabilityObservation>),
     Tunnel(TunnelRecord),

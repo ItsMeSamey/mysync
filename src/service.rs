@@ -454,6 +454,7 @@ mod tcp_v2_peer_routing_tests;
 
 use blake2::{Blake2b512, Digest as Blake2Digest};
 use centeral_sdk::protocol::{
+    ACCOUNT_ONLY_RESOURCE_SCOPE_KEY, ACCOUNT_ONLY_RESOURCE_SCOPE_V1,
     AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord,
     ExpectedResourceIdentity, GroupAccessSnapshot, GroupMember, GroupRecord, GroupRole,
@@ -1065,7 +1066,7 @@ impl<'a> AccountStateFrameRef<'a> {
 
 struct GroupSyncFrameRef<'a> {
     frame: &'static str,
-    group: &'a GroupRecord,
+    group: Cow<'a, GroupRecord>,
     revision: &'a str,
     state: &'a ServiceState,
     resource_keys: HashSet<(&'a str, &'a str)>,
@@ -1165,7 +1166,7 @@ impl Serialize for GroupSyncFrameRef<'_> {
                 + usize::from(include_alternates),
         )?;
         frame.serialize_field("frame", self.frame)?;
-        frame.serialize_field("group", self.group)?;
+        frame.serialize_field("group", &self.group)?;
         frame.serialize_field("revision", self.revision)?;
         frame.serialize_field(
             "resources",
@@ -1235,22 +1236,27 @@ struct SessionPayloadFrameRef<'a> {
 
 impl<'a> GroupSyncFrameRef<'a> {
     fn from_state(state: &'a ServiceState, group: &'a GroupRecord) -> Self {
+        let mut resource_keys: HashSet<(&str, &str)> = group.resources.iter()
+            .map(|key| (key.app_id.as_str(), key.resource_id.as_str())).collect();
+        let before = resource_keys.len();
+        for resource in state.resources.iter().filter(|resource| account_only_resource(resource)) {
+            resource_keys.remove(&(resource.key.app_id.as_str(), resource.key.resource_id.as_str()));
+        }
+        let group = if resource_keys.len() == before {
+            Cow::Borrowed(group)
+        } else {
+            let mut filtered = group.clone();
+            filtered.resources.retain(|key| resource_keys.contains(&(key.app_id.as_str(), key.resource_id.as_str())));
+            Cow::Owned(filtered)
+        };
         Self {
             frame: "group_sync",
+            revision: state.group_revisions.get(&group.id).map(String::as_str).unwrap_or_default(),
             group,
-            revision: state
-                .group_revisions
-                .get(&group.id)
-                .map(String::as_str)
-                .unwrap_or_default(),
             state,
             include_folder_ads: true,
             include_upload_alternates: true,
-            resource_keys: group
-                .resources
-                .iter()
-                .map(|key| (key.app_id.as_str(), key.resource_id.as_str()))
-                .collect(),
+            resource_keys,
         }
     }
 }
@@ -3814,6 +3820,28 @@ struct OwnedServiceTasks {
     // Only shutdown callers acquire this lock. A cancelled joiner leaves the
     // JoinSet in shared storage so another caller can finish the same barrier.
     joining: Mutex<()>,
+}
+
+// Unknown reserved values fail closed if encountered in retained state; the
+// registration/wire admission separately rejects unsupported scope versions.
+fn account_only_resource(resource: &ResourceRecord) -> bool {
+    resource.metadata.contains_key(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
+}
+
+fn supported_resource_scope(metadata: &BTreeMap<String, String>, kind: ResourceKind) -> bool {
+    metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).is_none_or(|scope| {
+        scope == ACCOUNT_ONLY_RESOURCE_SCOPE_V1
+            && matches!(kind, ResourceKind::KeyValue | ResourceKind::AppendOnlyLog)
+    })
+}
+
+fn same_resource_scope(left: &BTreeMap<String, String>, right: &BTreeMap<String, String>) -> bool {
+    left.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY) == right.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
+}
+
+fn scoped_local_owner(state: &ServiceState, resource: &ResourceRecord) -> bool {
+    supported_resource_scope(&resource.metadata, resource.kind)
+        && state.resource_owners.get(&resource_entity_id(&resource.key)) == Some(&state.local_public_key)
 }
 
 // A linked transport key alone never grants privileges of the local account.
@@ -8655,6 +8683,12 @@ impl CenteralService {
         // resource's storage identity.  Canonical metadata is advertised by a
         // group admin (or one of our own linked devices) and must remain stable.
         let group_resource_keys = group.resources.iter().collect::<HashSet<_>>();
+        if shared_resources.iter().any(account_only_resource)
+            || state.resources.iter().any(|resource| account_only_resource(resource)
+                && group_resource_keys.contains(&resource.key))
+        {
+            return;
+        }
         let existing_resources = state
             .resources
             .iter()
@@ -9334,6 +9368,22 @@ impl CenteralService {
             return;
         }
         let local_account = &state.local_public_key;
+        if resources.iter().any(account_only_resource) || state.resources.iter().any(account_only_resource) {
+            let scopes: HashMap<&ResourceKey, &BTreeMap<String, String>> = state.resources.iter()
+                .map(|resource| (&resource.key, &resource.metadata)).collect();
+            if resources.iter().any(|resource| {
+                if scopes.get(&resource.key).is_some_and(|existing| !same_resource_scope(existing, &resource.metadata)) {
+                    return true;
+                }
+                if !account_only_resource(resource) { return false; }
+                let owner_id = resource_entity_id(&resource.key);
+                !supported_resource_scope(&resource.metadata, resource.kind)
+                    || state.resource_owners.get(&owner_id).or_else(|| resource_owners.get(&owner_id)) != Some(local_account)
+                    || resource_owners.get(&owner_id).is_some_and(|owner| owner != local_account)
+            }) {
+                return;
+            }
+        }
         if people
             .iter()
             .any(|account| &account.public_key == local_account)
@@ -9611,7 +9661,10 @@ impl CenteralService {
             );
         }
         if change_mask.resources {
-            changed |= merge_account_entities(
+            let scoped_entities: HashSet<String> = state.resources.iter()
+                .filter(|resource| account_only_resource(resource))
+                .map(|resource| resource_entity_id(&resource.key)).collect();
+            changed |= merge_account_entities_with_callback(
                 &mut state.resources,
                 resources,
                 &mut local_entities.resources,
@@ -9621,6 +9674,9 @@ impl CenteralService {
                 &effective.resources,
                 &current_section_revisions.resources,
                 |item| Cow::Owned(resource_entity_id(&item.key)),
+                |_| true,
+                |entity| !scoped_entities.contains(entity) || entities.resource_tombstones.contains_key(entity),
+                |_, _| {},
             );
         }
         if change_mask.resource_owners {
@@ -10529,6 +10585,13 @@ impl CenteralService {
         {
             let state = self.state.lock().await;
             let own_device = linked_device_for_account(&state, peer, &sender);
+            if account_only_resource(&resource)
+                && (!own_device || !group_id.is_empty() || !supported_resource_scope(&resource.metadata, resource.kind)
+                    || state.resources.iter().find(|known| known.key == resource.key)
+                        .is_some_and(|known| !scoped_local_owner(&state, known)))
+            {
+                return;
+            }
             let matching_group = state
                 .groups
                 .iter()
@@ -10734,6 +10797,13 @@ impl CenteralService {
         let (canonical_resource, missing_owner, resource_was_present_initially, bootstrap_guard) = {
             let mut state = self.state.lock().await;
             let own_device = linked_device_for_account(&state, peer, &sender);
+            if account_only_resource(&resource)
+                && (!own_device || !group_id.is_empty() || !supported_resource_scope(&resource.metadata, resource.kind)
+                    || state.resources.iter().find(|known| known.key == resource.key)
+                        .is_some_and(|known| !scoped_local_owner(&state, known)))
+            {
+                return;
+            }
             let matching_group = state
                 .groups
                 .iter()
@@ -12051,11 +12121,14 @@ impl CenteralService {
         // registry itself. Resolve one group's current membership at a time instead.
         let (groups, device_peers) = {
             let state = self.state.lock().await;
+            if !state.resources.iter().any(|current| current == resource) {
+                return;
+            }
             let groups = state
                 .groups
                 .iter()
                 .enumerate()
-                .filter(|(_, group)| group.resources.contains(&resource.key))
+                .filter(|(_, group)| !account_only_resource(resource) && group.resources.contains(&resource.key))
                 .map(|(index, group)| (index, group.id.clone()))
                 .collect::<Vec<_>>();
             (groups, self.linked_device_peers(&state))
@@ -12139,7 +12212,7 @@ impl CenteralService {
         self.check_peer_replay().await?;
         let state = self.state.lock().await;
         let own_device = linked_device_for_account(&state, target.peer, &target.account);
-        let shared = state.groups.iter().any(|group| {
+        let shared = !account_only_resource(resource) && state.groups.iter().any(|group| {
             group.id == group_id
                 && group.resources.contains(&resource.key)
                 && group
@@ -12439,6 +12512,8 @@ impl CenteralService {
                 resource.and_then(|resource| {
                     if own_device_now {
                         Some((resource, String::new()))
+                    } else if account_only_resource(&resource) {
+                        None
                     } else {
                         state
                             .groups
@@ -13262,6 +13337,9 @@ impl CenteralService {
         if !resource_metadata_within_limits(&registration.metadata) {
             return rejected("metadata", "resource metadata exceeds provider limits");
         }
+        if !supported_resource_scope(&registration.metadata, registration.kind) {
+            return rejected("resource_scope", "unsupported account-only resource scope or kind");
+        }
         let key = ResourceKey {
             app_id: app_id.to_string(),
             resource_id: registration.id,
@@ -13272,6 +13350,11 @@ impl CenteralService {
             let state = self.state.lock().await;
             if let Some(existing) = state.resources.iter().find(|item| item.key == key) {
                 if existing.kind == registration.kind {
+                    if !same_resource_scope(&existing.metadata, &registration.metadata)
+                        || (account_only_resource(existing) && !scoped_local_owner(&state, existing))
+                    {
+                        return rejected("resource_scope", "existing resource scope or ownership differs");
+                    }
                     return Response::Resource(existing.clone());
                 }
                 return rejected(
@@ -13311,6 +13394,11 @@ impl CenteralService {
         let mut state = self.state.lock().await;
         if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
             if existing.kind == resource.kind {
+                if !same_resource_scope(&existing.metadata, &resource.metadata)
+                    || (account_only_resource(existing) && !scoped_local_owner(&state, existing))
+                {
+                    return rejected("resource_scope", "existing resource scope or ownership differs");
+                }
                 return Response::Resource(existing.clone());
             }
             let cleanup = !storage_existed;
@@ -14594,6 +14682,11 @@ impl CenteralService {
                 "operation is invalid for this resource kind",
             )));
         }
+        if account_only_resource(&resource) {
+            return if scoped_local_owner(state, &resource) { Ok(resource) } else {
+                Err(Box::new(rejected("permission_denied", "account-only resource is not owned by this account")))
+            };
+        }
         let entity_id = resource_entity_id(&resource.key);
         let owner = state.resource_owners.get(&entity_id);
         let shared_access = state.groups.iter().any(|group| {
@@ -14632,12 +14725,18 @@ impl CenteralService {
         resource: &ResourceRecord,
     ) -> Result<(), Box<Response>> {
         if state.pending_resource_deletions.contains(&resource.key)
-            || !state.resources.iter().any(|item| item.key == resource.key)
+            || !state.resources.iter().any(|item| item.key == resource.key
+                && (!(account_only_resource(item) || account_only_resource(resource)) || item == resource))
         {
             return Err(Box::new(rejected(
                 "not_found",
                 "application resource is no longer registered",
             )));
+        }
+        if account_only_resource(resource) {
+            return if scoped_local_owner(state, resource) { Ok(()) } else {
+                Err(Box::new(rejected("permission_denied", "account-only resource is not owned by this account")))
+            };
         }
         let entity_id = resource_entity_id(&resource.key);
         let owner = state.resource_owners.get(&entity_id);
@@ -15135,6 +15234,9 @@ impl CenteralService {
                     "resource_changed",
                     "resource identity changed; review it again",
                 );
+            }
+            if shared && account_only_resource(current) {
+                return rejected("resource_scope", "account-only resource cannot be shared with a group");
             }
         }
         let previous_resources = state.groups[index].resources.clone();
@@ -17074,7 +17176,8 @@ impl Handler for CenteralService {
                     state
                         .resources
                         .iter()
-                        .filter(|resource| resource.key.app_id == app_id),
+                        .filter(|resource| resource.key.app_id == app_id
+                            && (!account_only_resource(resource) || scoped_local_owner(&state, resource))),
                     "resource list",
                 ) {
                     Ok(resources) => Response::Resources(resources),
@@ -18415,6 +18518,9 @@ impl Handler for CenteralService {
                 let Some(resource) = state.resources.iter().find(|item| item.key == key) else {
                     return rejected("not_found", "application resource does not exist");
                 };
+                if account_only_resource(resource) {
+                    return rejected("resource_scope", "account-only resource cannot be shared with a group");
+                }
                 // Keep identity validation and grant mutation under the same state lock.
                 if expected_resource_public_key
                     .as_ref()
@@ -38846,6 +38952,117 @@ mod tests {
         service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
             ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
+    }
+
+    #[tokio::test]
+    async fn account_only_scope_blocks_legacy_group_grants_and_wire_replication() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let app = "account-only.test";
+        assert!(matches!(service.handle(app, Request::RegisterApp(AppRegistration {
+            display_name: "Scope fixture".into(), protocols: Vec::new(),
+        })).await, Response::App(_)));
+        let mut registration = resource("protected", ResourceKind::KeyValue);
+        registration.metadata.insert(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(), ACCOUNT_ONLY_RESOURCE_SCOPE_V1.into());
+        let Response::Resource(protected) = service.handle(app, Request::RegisterResource(registration.clone())).await else {
+            panic!("account-only registration failed");
+        };
+        let Response::Resource(ordinary) = service.handle(app, Request::RegisterResource(resource("ordinary", ResourceKind::KeyValue))).await else {
+            panic!("ordinary registration failed");
+        };
+        assert_eq!(service.handle(app, Request::RegisterResource(registration.clone())).await, Response::Resource(protected.clone()));
+        assert!(matches!(service.handle(app, Request::RegisterResource(resource("protected", ResourceKind::KeyValue))).await,
+            Response::Error { code, .. } if code == "resource_scope"));
+        let mut upgrade = registration.clone(); upgrade.id = "ordinary".into();
+        assert!(matches!(service.handle(app, Request::RegisterResource(upgrade)).await,
+            Response::Error { code, .. } if code == "resource_scope"));
+        let mut folder = registration.clone(); folder.id = "folder".into(); folder.kind = ResourceKind::Hyperdrive;
+        assert!(matches!(service.handle(app, Request::RegisterResource(folder)).await,
+            Response::Error { code, .. } if code == "resource_scope"));
+        let mut future = registration.clone(); future.id = "future".into();
+        future.metadata.insert(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(), "unknown".into());
+        assert!(matches!(service.handle(app, Request::RegisterResource(future)).await,
+            Response::Error { code, .. } if code == "resource_scope"));
+
+        let Response::Group(group) = service.handle(app, Request::CreateGroup { name: "Legacy group".into() }).await else {
+            panic!("group creation failed");
+        };
+        assert!(matches!(service.handle(app, Request::ShareResource { group_id: group.id.clone(), resource_id: "protected".into() }).await,
+            Response::Error { code, .. } if code == "resource_scope"));
+        let review = {
+            let state = service.state.lock().await;
+            state.group_revisions[&group.id].clone()
+        };
+        let response = service.handle(app, Request::ShareResourcesIfCurrent {
+            group_id: group.id.clone(), expected_group_revision: review,
+            resources: vec![ExpectedResourceIdentity { resource_id: "ordinary".into(), expected_public_key: ordinary.public_key.clone() },
+                ExpectedResourceIdentity { resource_id: "protected".into(), expected_public_key: protected.public_key.clone() }],
+        }).await;
+        assert!(matches!(response, Response::Error { code, .. } if code == "resource_scope"));
+        assert!(service.state.lock().await.groups.iter().find(|g| g.id == group.id).unwrap().resources.is_empty());
+        assert_eq!(service.handle(app, Request::ShareResource { group_id: group.id.clone(), resource_id: "ordinary".into() }).await, Response::Applied);
+
+        // Model a retained legacy provider grant. It must not remove local owner
+        // access nor appear in serialized group records, owner rows, or resource ads.
+        let foreign = [33; 32];
+        let foreign_account = hex::encode(foreign);
+        let (local, peer) = {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            let legacy = state.groups.iter_mut().find(|g| g.id == group.id).unwrap();
+            legacy.resources.push(protected.key.clone());
+            legacy.members.push(GroupMember { public_key: foreign_account.clone(), role: GroupRole::Admin });
+            let access = resource_access::current_access(&state, &protected);
+            assert!(access.can_read && access.can_write);
+            assert_eq!(access.grants.len(), 1);
+            let wire = serde_json::to_value(GroupSyncFrameRef::from_state(&state, state.groups.iter().find(|g| g.id == group.id).unwrap())).unwrap();
+            assert_eq!(wire["group"]["resources"], serde_json::json!([ordinary.key]));
+            assert_eq!(wire["resources"], serde_json::json!([ordinary]));
+            assert!(wire["resource_owners"].get(resource_entity_id(&protected.key)).is_none());
+            let peer = [34; 32];
+            state.devices.push(DeviceRecord { id: hex::encode(peer), name: "Synthetic linked".into(), platform: "test".into(),
+                added_at: 1, last_seen_at: 1, current: false, revoked: false });
+            upsert_person(&mut state.people, &foreign_account, ConnectionStatus::Connected);
+            prepare_account_state_revision_in_place(&mut state).unwrap();
+            service.persist(&state).unwrap();
+            (local, peer)
+        };
+        service.peer_accounts.write().unwrap().insert(foreign, foreign_account.clone());
+        bind_fixture_own_device(&service, peer).await;
+        assert_eq!(service.handle(app, Request::KvPut { resource_id: "protected".into(), key: "k".into(), value: b"owner".to_vec() }).await, Response::Applied);
+        let id = "cd".repeat(32);
+        let block = centeral_core::kv::KvOp::put("k", b"foreign".to_vec(), centeral_core::kv::Revision { counter: 999, writer: foreign }).unwrap().encode().unwrap();
+        service.handle_resource_mutation_chunk(foreign, group.id.clone(), protected.clone(), id.clone(),
+                ResourceMutationChunkKind::CoreBlock, 0, 2, b"chunk".to_vec()).await;
+        assert!(service.pending_resource_mutations.lock().await.is_empty());
+        service.apply_resource_mutation(foreign, &group.id, protected.clone(), &id, ResourceMutation::CoreBlock { block }).await;
+        assert_eq!(service.handle(app, Request::KvGet { resource_id: "protected".into(), key: "k".into() }).await, Response::Value(Some(b"owner".to_vec())));
+        let forbidden_group = GroupRecord { id: "foreign-private-reference".into(), name: "Forbidden".into(),
+            members: vec![GroupMember { public_key: foreign_account, role: GroupRole::Admin }, GroupMember { public_key: local, role: GroupRole::Member }],
+            resources: vec![protected.key.clone()], created_at: 1 };
+        service.apply_group_sync(foreign, forbidden_group.clone(), "1", Vec::new(), BTreeMap::new()).await;
+        assert!(!service.state.lock().await.groups.iter().any(|g| g.id == forbidden_group.id));
+
+        // Downgrade of a known scope via newer own-device account state is refused
+        // even if the sender is a trusted linked device. Ordinary cleanup still works.
+        let frame = {
+            let state = service.state.lock().await;
+            let mut wire = serde_json::to_value(AccountStateFrameRef::from_state(&state)).unwrap();
+            for resource in wire["resources"].as_array_mut().unwrap() {
+                if resource["key"]["resource_id"] == "protected" { resource["metadata"] = serde_json::json!({}); }
+            }
+            let revision = serde_json::json!(test_account_revision(100000, 1));
+            wire["revision"] = revision.clone();
+            wire["revisions"]["resources"] = revision.clone();
+            wire["entities"]["resources"].as_object_mut().unwrap()
+                .insert(resource_entity_id(&protected.key), revision);
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            folder_read_advertisement::decode_peer_frame(&bytes).unwrap().0
+        };
+        service.handle_peer_frame(peer, frame).await;
+        assert!(service.state.lock().await.resources.iter().any(|r| r == &protected));
+        assert_eq!(service.handle(app, Request::UnshareResource { group_id: group.id.clone(), resource_id: "protected".into() }).await, Response::Applied);
+        assert!(!service.state.lock().await.groups.iter().find(|g| g.id == group.id).unwrap().resources.contains(&protected.key));
     }
 
     #[tokio::test]

@@ -43,6 +43,14 @@ pub(super) fn current_access(
     state: &ServiceState,
     resource: &ResourceRecord,
 ) -> ResourceAccessRecord {
+    if account_only_resource(resource) {
+        let local = scoped_local_owner(state, resource);
+        return ResourceAccessRecord {
+            key: resource.key.clone(), public_key: resource.public_key.clone(),
+            can_read: local, can_write: local,
+            grants: if local { vec![ResourceAccessGrant::LocalOwner { can_write: true }] } else { Vec::new() },
+        };
+    }
     let owner = state
         .resource_owners
         .get(&resource_entity_id(&resource.key));

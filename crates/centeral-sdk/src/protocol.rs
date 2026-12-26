@@ -43,6 +43,11 @@ pub struct AppRecord {
     pub protocols: Vec<String>,
 }
 
+/// Reserved resource metadata for same-account-only KV/log replication.
+/// Providers which do not negotiate account-only capability must not receive it.
+pub const ACCOUNT_ONLY_RESOURCE_SCOPE_KEY: &str = "centeral.access_scope";
+pub const ACCOUNT_ONLY_RESOURCE_SCOPE_V1: &str = "account_only_v1";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRegistration {
     pub id: ResourceId,

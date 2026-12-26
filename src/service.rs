@@ -3819,10 +3819,11 @@ struct OwnedServiceTasks {
 // A linked transport key alone never grants privileges of the local account.
 // In particular a formerly linked key can prove a connected *different* account.
 fn linked_device_for_account(state: &ServiceState, peer: [u8; 32], account: &str) -> bool {
-    account == state.local_public_key
-        && state.devices.iter().any(|device| {
-            device.id == hex::encode(peer) && !device.revoked
-        })
+    if account != state.local_public_key {
+        return false;
+    }
+    let device_id = hex::encode(peer);
+    state.devices.iter().any(|device| device.id == device_id && !device.revoked)
 }
 
 fn trusted_peer_in_state(state: &ServiceState, peer: [u8; 32], account: &str) -> bool {
@@ -10253,21 +10254,14 @@ impl CenteralService {
         else {
             return Err("peer frame serialization budget is unavailable".into());
         };
-        let bytes = {
+        let (target, bytes) = {
             let state = self.state.lock().await;
-            if let Some(target) = &self.peer_replay_target
-                && (target.account != state.local_public_key
-                    || !state
-                        .devices
-                        .iter()
-                        .any(|device| device.id == hex::encode(target.peer) && !device.revoked))
-            {
-                return Err("account replay requires a current own device".into());
-            }
-            Self::encode_account_state_frame(&state).map(Arc::<[u8]>::from)
+            let target = self.own_device_route(&state, peer)
+                .ok_or("account replay requires an authenticated current own device")?;
+            (target, Self::encode_account_state_frame(&state).map(Arc::<[u8]>::from))
         };
         if let Ok(bytes) = bytes {
-            self.send_transport_bytes_to(&[peer], bytes).await?;
+            self.send_own_device_bytes(&target, bytes).await?;
         }
         Ok(())
     }
@@ -10290,7 +10284,7 @@ impl CenteralService {
             .map_err(|_| "Folder notification serialization is unavailable")?;
         let encoded = {
             let state = self.state.lock().await;
-            let peers = Self::linked_device_peers(&state);
+            let peers = self.linked_device_peers(&state);
             if peers.is_empty() {
                 return Ok(());
             }
@@ -10305,35 +10299,8 @@ impl CenteralService {
             }?;
             (peers, Arc::<[u8]>::from(bytes))
         };
-        if require_folder_ads {
-            self.send_folder_notification_bytes(encoded.0, encoded.1)
-                .await
-        } else {
-            self.send_transport_bytes(encoded.0, encoded.1)
-                .await
-                .map_err(|_| "Folder notification transport is unavailable".into())
-        }
-    }
-
-    /// Preserve the captured recipient set and original targeted-send checks.
-    /// Each send is attempted once; one success cannot hide another failure.
-    async fn send_folder_notification_bytes(
-        &self,
-        peers: Vec<[u8; 32]>,
-        bytes: Arc<[u8]>,
-    ) -> Result<(), String> {
-        let mut failed = false;
-        for peer in peers {
-            failed |= self
-                .send_transport_bytes_to(&[peer], bytes.clone())
-                .await
-                .is_err();
-        }
-        if failed {
-            Err("Folder notification transport is unavailable".into())
-        } else {
-            Ok(())
-        }
+        self.send_replication_bytes(&[], &encoded.0, encoded.1, require_folder_ads).await
+            .map_err(|_| "Folder notification transport is unavailable".into())
     }
 
     async fn apply_group_delete(&self, peer: [u8; 32], group_id: &str, revision: &str) {
@@ -11262,13 +11229,99 @@ impl CenteralService {
         }
     }
 
-    fn linked_device_peers(state: &ServiceState) -> Vec<[u8; 32]> {
-        state
-            .devices
-            .iter()
+    // A mapping may outlive native socket retirement until its ordered disconnect
+    // event is consumed. The authenticated Hello observation identifies the actual
+    // generation, even when that peer did not advertise the optional file feature.
+    fn own_device_route(&self, state: &ServiceState, peer: [u8; 32]) -> Option<PeerReplayRequest> {
+        let generation = self.network.as_ref()?.connection_generation(&peer)?;
+        let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+        let account = accounts.get(&peer)?;
+        if !linked_device_for_account(state, peer, account)
+            || !self.file_payload_received_hello.observed(&peer)
+                .is_some_and(|(observed, _)| observed == generation)
+            || self.outgoing_peer_generation(peer).is_some_and(|expected| expected != generation)
+        {
+            return None;
+        }
+        Some(PeerReplayRequest { peer, generation, account: account.clone(), sessions: false })
+    }
+
+    fn linked_device_peers(&self, state: &ServiceState) -> Vec<PeerReplayRequest> {
+        state.devices.iter()
             .filter(|device| !device.current && !device.revoked)
             .filter_map(|device| decode_public_key(&device.id).ok())
+            .filter_map(|peer| self.own_device_route(state, peer))
             .collect()
+    }
+
+    // Wait for queue capacity outside durable state. Commit on the pinned socket
+    // only after rechecking both the linked-device authorization and its proof.
+    async fn send_own_device_bytes(
+        &self, target: &PeerReplayRequest, bytes: Arc<[u8]>,
+    ) -> Result<(), String> {
+        let network = self.network.as_ref().ok_or("network is unavailable")?;
+        let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
+        let pending = {
+            let state = self.state.lock().await;
+            let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+            if accounts.get(&target.peer) != Some(&target.account)
+                || !linked_device_for_account(&state, target.peer, &target.account)
+                || !self.file_payload_received_hello.observed(&target.peer)
+                    .is_some_and(|(observed, _)| observed == target.generation)
+            {
+                return Err("linked device account or authenticated generation changed".into());
+            }
+            reservation.commit()?
+        };
+        pending.wait().await
+    }
+
+    // Group recipients retain their existing ACL route; local-only recipients
+    // never enter the unbound generic transport list. Strict folder publication
+    // requires each captured route to succeed, ordinary broadcasts retain any
+    // success semantics and bounded parallelism.
+    async fn send_replication_bytes(
+        &self, external: &[[u8; 32]], own: &[PeerReplayRequest],
+        bytes: Arc<[u8]>, strict: bool,
+    ) -> Result<(), String> {
+        if external.is_empty() && own.is_empty() {
+            return Ok(());
+        }
+        let mut sent = false;
+        let mut failed = false;
+        if strict {
+            for peer in external {
+                let ok = self.send_transport_bytes_to(&[*peer], bytes.clone()).await.is_ok();
+                sent |= ok;
+                failed |= !ok;
+            }
+            for target in own {
+                let ok = self.send_own_device_bytes(target, bytes.clone()).await.is_ok();
+                sent |= ok;
+                failed |= !ok;
+            }
+        } else {
+            if !external.is_empty() {
+                sent = self.send_transport_bytes_to(external, bytes.clone()).await.is_ok();
+            }
+            for targets in own.chunks(MAX_CONCURRENT_PEER_SENDS) {
+                let mut sends = tokio::task::JoinSet::new();
+                for target in targets {
+                    let target = target.clone();
+                    let service = self.clone();
+                    let bytes = bytes.clone();
+                    sends.spawn(async move { service.send_own_device_bytes(&target, bytes).await });
+                }
+                while let Some(result) = sends.join_next().await {
+                    sent |= matches!(result, Ok(Ok(())));
+                }
+            }
+        }
+        if (strict && failed) || !sent {
+            Err("replication transport is unavailable".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn resolve_account_transports_matching<I>(
@@ -11515,14 +11568,6 @@ impl CenteralService {
         self.send_transport_bytes_to(peers, bytes).await
     }
 
-    async fn send_transport_bytes(
-        &self,
-        peers: Vec<[u8; 32]>,
-        bytes: Arc<[u8]>,
-    ) -> Result<(), String> {
-        self.send_transport_bytes_to(&peers, bytes).await
-    }
-
     fn outgoing_peer_generation(&self, peer: [u8; 32]) -> Option<u64> {
         // A replay clone can retain the initiating event context. Its explicit
         // replay target takes precedence, and neither context affects another
@@ -11554,6 +11599,10 @@ impl CenteralService {
                 return Err("peer replay cannot change its transport target".into());
             }
             self.check_peer_replay().await?;
+            let same_account = target.account == self.state.lock().await.local_public_key;
+            if same_account {
+                return self.send_own_device_bytes(target, bytes).await;
+            }
             return network
                 .send_shared_on_generation(target.peer, target.generation, bytes)
                 .await;
@@ -11796,10 +11845,9 @@ impl CenteralService {
                     .filter(|member| member.public_key != state.local_public_key)
                     .filter_map(|member| decode_public_key(&member.public_key).ok()),
             );
-            peers.extend(Self::linked_device_peers(&state));
-            peers.sort_unstable();
-            peers.dedup();
-            if peers.is_empty() {
+            let own = self.linked_device_peers(&state);
+            peers.retain(|peer| !own.iter().any(|target| target.peer == *peer));
+            if peers.is_empty() && own.is_empty() {
                 return Ok(());
             }
             let bytes = if require_folder_ads {
@@ -11811,16 +11859,10 @@ impl CenteralService {
             } else {
                 Self::encode_group_sync_frame(&state, group)
             }?;
-            (peers, Arc::<[u8]>::from(bytes))
+            (peers, own, Arc::<[u8]>::from(bytes))
         };
-        if require_folder_ads {
-            self.send_folder_notification_bytes(encoded.0, encoded.1)
-                .await
-        } else {
-            self.send_transport_bytes(encoded.0, encoded.1)
-                .await
-                .map_err(|_| "Folder notification transport is unavailable".into())
-        }
+        self.send_replication_bytes(&encoded.0, &encoded.1, encoded.2, require_folder_ads).await
+            .map_err(|_| "Folder notification transport is unavailable".into())
     }
 
     async fn schedule_group_history_replay(&self, group_id: &str, recipient: Option<&str>) {
@@ -11850,11 +11892,14 @@ impl CenteralService {
     async fn broadcast_devices(&self) {
         let (devices, peers) = {
             let state = self.state.lock().await;
-            (state.devices.clone(), Self::linked_device_peers(&state))
+            (state.devices.clone(), self.linked_device_peers(&state))
         };
-        let _ = self
-            .send_transport_frame(peers, PeerFrame::DeviceSync { devices })
-            .await;
+        if peers.is_empty() { return; }
+        if let Ok((bytes, _permit)) = self.serialize_peer_value(
+            &PeerFrame::DeviceSync { devices }, "peer frame exceeds maximum size",
+        ).await {
+            let _ = self.send_replication_bytes(&[], &peers, bytes, false).await;
+        }
     }
 
     async fn broadcast_group_delete(&self, group: &GroupRecord) {
@@ -11862,7 +11907,7 @@ impl CenteralService {
             let state = self.state.lock().await;
             (
                 state.local_public_key.clone(),
-                Self::linked_device_peers(&state),
+                self.linked_device_peers(&state),
                 state
                     .group_tombstones
                     .get(&group.id)
@@ -11877,23 +11922,20 @@ impl CenteralService {
                 .filter(|member| member.public_key != local)
                 .filter_map(|member| decode_public_key(&member.public_key).ok()),
         );
-        peers.extend(device_peers);
-        peers.sort_unstable();
-        peers.dedup();
-        let _ = self
-            .send_transport_frame(
-                peers,
-                PeerFrame::GroupDelete {
-                    group_id: group.id.clone(),
-                    revision,
-                },
-            )
-            .await;
+        peers.retain(|peer| !device_peers.iter().any(|target| target.peer == *peer));
+        if peers.is_empty() && device_peers.is_empty() { return; }
+        if let Ok((bytes, _permit)) = self.serialize_peer_value(
+            &PeerFrame::GroupDelete { group_id: group.id.clone(), revision },
+            "peer frame exceeds maximum size",
+        ).await {
+            let _ = self.send_replication_bytes(&peers, &device_peers, bytes, false).await;
+        }
     }
 
     async fn send_resource_mutation_frame(
         &self,
         peers: &[[u8; 32]],
+        own: &[PeerReplayRequest],
         group_id: &str,
         resource: &ResourceRecord,
         mutation_id: &str,
@@ -11942,7 +11984,7 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            return self.send_transport_bytes_to(peers, bytes).await;
+            return self.send_replication_bytes(peers, own, bytes, false).await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -11968,7 +12010,7 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            self.send_transport_bytes_to(peers, bytes).await?;
+            self.send_replication_bytes(peers, own, bytes, false).await?;
         }
         Ok(())
     }
@@ -11996,7 +12038,7 @@ impl CenteralService {
         // Snapshot only matching group identities. Materializing every group's full
         // decoded member list at once scales as groups × members and can rival the
         // registry itself. Resolve one group's current membership at a time instead.
-        let (groups, mut device_peers) = {
+        let (groups, device_peers) = {
             let state = self.state.lock().await;
             let groups = state
                 .groups
@@ -12005,13 +12047,11 @@ impl CenteralService {
                 .filter(|(_, group)| group.resources.contains(&resource.key))
                 .map(|(index, group)| (index, group.id.clone()))
                 .collect::<Vec<_>>();
-            (groups, Self::linked_device_peers(&state))
+            (groups, self.linked_device_peers(&state))
         };
-        device_peers.sort_unstable();
-        device_peers.dedup();
-        let _ = self
-            .send_resource_mutation_frame(&device_peers, "", resource, mutation_id, mutation)
-            .await;
+        if !device_peers.is_empty() {
+            let _ = self.send_resource_mutation_frame(&[], &device_peers, "", resource, mutation_id, mutation).await;
+        }
         for (index, group_id) in groups {
             let accounts = {
                 let state = self.state.lock().await;
@@ -12035,7 +12075,7 @@ impl CenteralService {
             peers.sort_unstable();
             peers.dedup();
             let _ = self
-                .send_resource_mutation_frame(&peers, &group_id, resource, mutation_id, mutation)
+                .send_resource_mutation_frame(&peers, &[], &group_id, resource, mutation_id, mutation)
                 .await;
         }
     }
@@ -12116,6 +12156,7 @@ impl CenteralService {
         let result = self
             .send_resource_mutation_frame(
                 std::slice::from_ref(&peer),
+                &[],
                 group_id,
                 resource,
                 mutation_id,
@@ -12224,7 +12265,6 @@ impl CenteralService {
 
     async fn replay_own_device_group_tombstones(&self, peer: [u8; 32]) -> Result<(), String> {
         self.check_peer_replay().await?;
-        let peer_device = hex::encode(peer);
         let group_ids = {
             let state = self.state.lock().await;
             state.group_tombstones.keys().cloned().collect::<Vec<_>>()
@@ -12253,17 +12293,19 @@ impl CenteralService {
             let Some(network) = self.network.as_ref() else {
                 return Err("network is unavailable".into());
             };
-            let reservation = network
-                .reserve_shared(peer, self.outgoing_peer_generation(peer), bytes)
-                .await?;
+            let target = {
+                let state = self.state.lock().await;
+                self.own_device_route(&state, peer).ok_or("linked device no longer authenticated")?
+            };
+            let reservation = network.reserve_shared(peer, Some(target.generation), bytes).await?;
             self.check_peer_replay().await?;
             let pending = {
                 let state = self.state.lock().await;
-                let own_device = self.peer_account_id(peer) == state.local_public_key
-                    && state
-                        .devices
-                        .iter()
-                        .any(|device| device.id == peer_device && !device.revoked);
+                let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+                let own_device = accounts.get(&peer) == Some(&target.account)
+                    && linked_device_for_account(&state, peer, &target.account)
+                    && self.file_payload_received_hello.observed(&peer)
+                        .is_some_and(|(observed, _)| observed == target.generation);
                 if !own_device
                     || state.group_tombstones.get(&group_id) != Some(&revision)
                     || state.groups.iter().any(|group| group.id == group_id)

@@ -1,0 +1,14 @@
+[Unit]
+Description=Centeral device Provider
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/centeral-provider
+Restart=no
+KillMode=mixed
+TimeoutStopSec=infinity
+SendSIGKILL=no
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

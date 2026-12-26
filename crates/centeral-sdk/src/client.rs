@@ -1159,7 +1159,8 @@ impl Client {
             self.ensure_pinned_underlay_endpoint()?;
         }
         let request_timeout = match &request {
-            Request::WaitEvents { timeout_ms, .. } => {
+            Request::WaitEvents { timeout_ms, .. }
+            | Request::WaitDesktopStatusRevision { timeout_ms, .. } => {
                 std::time::Duration::from_millis((*timeout_ms).min(30_000))
                     .saturating_add(WAIT_EVENTS_TIMEOUT_SLACK)
             }
@@ -2995,6 +2996,21 @@ impl Client {
         }
     }
 
+    /// Query or await volatile desktop device status invalidation. The caller
+    /// must retain the same authenticated Provider generation across query,
+    /// coherent snapshot reads, and subsequent wait. There is no app registration.
+    pub async fn desktop_status_revision(&self, after: Option<u64>, timeout: std::time::Duration) -> Result<(u64,u64)> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("desktop status revision requires pin_provider_generation()".into()));
+        }
+        match self.request(Request::WaitDesktopStatusRevision {
+            after, timeout_ms: timeout.as_millis().min(30_000) as u64,
+        }).await? {
+            Response::DesktopStatusRevision { revision, owner_revision } => Ok((revision,owner_revision)),
+            response => unexpected(response),
+        }
+    }
+
     /// Waits until an event is available or the timeout expires.
     pub async fn wait_events(
         &self,
@@ -3113,6 +3129,7 @@ fn response_kind(response: &Response) -> &'static str {
         Response::PreparedTunnelPublication(_) => "prepared_tunnel_publication",
         Response::Tunnels(_) => "tunnels",
         Response::Events(_) => "events",
+        Response::DesktopStatusRevision { .. } => "desktop_status_revision",
         Response::Value(_) => "value",
         Response::ValueRange(_) => "value_range",
         Response::KvMutation(_) => "kv_mutation",

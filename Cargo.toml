@@ -20,8 +20,20 @@ qa-app-id = ["centeralsync-core?/qa-app-id", "centeralssh-core?/qa-app-id", "cen
 native-provider-retry-fixture = []
 # Shared same-account mesh admission/session/storage; no native backend or automatic activation.
 mesh-core = ["dep:rustix"]
+desktop-stdio-host = ["dep:rustix"]
+desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.
 linux-vpn = ["mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
+
+[[bin]]
+name = "centeral-ui-host"
+path = "src/bin/centeral-ui-host.rs"
+required-features = ["desktop-stdio-host"]
+
+[[bin]]
+name = "centeral-provider"
+path = "src/bin/centeral-provider.rs"
+required-features = ["desktop-provider-owner"]
 
 [[bin]]
 name = "centeral"

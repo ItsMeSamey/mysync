@@ -4071,8 +4071,16 @@ impl OwnedServiceTasks {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+mod desktop_status_revision;
+
+#[cfg(all(test,target_os="linux",feature="desktop-provider-owner"))]
+mod desktop_status_host_fixture;
+
 #[derive(Clone)]
 pub struct CenteralService {
+    #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+    desktop_status: Arc<desktop_status_revision::DesktopStatus>,
     #[cfg(test)]
     upload_handler_observation: Arc<upload_handler_observation::Recorder>,
     vpn_host_availability: Arc<vpn_host_availability::Runtime>,
@@ -4391,6 +4399,8 @@ impl CenteralService {
             managed_runtime: Arc::new(managed_sync_runtime::ManagedRuntime::default()),
             managed_execution: None,
             native_execution_request: None,
+            #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+            desktop_status: Arc::new(desktop_status_revision::DesktopStatus::new(&state)),
             state: Arc::new(Mutex::new(state)),
             backends: BackendWorker::start_with_endpoint_retention(endpoint_retention)?,
             network: None,
@@ -8897,6 +8907,8 @@ impl CenteralService {
                 .cloned()
             {
                 broadcast_event(&mut state, Event::DeviceChanged(device));
+                #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+                self.desktop_status.route_changed();
             }
             return;
         }
@@ -13654,6 +13666,8 @@ impl CenteralService {
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
             self.mesh.state_changed(state);
             self.revalidate_persistent_forward_operations(state);
+            #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+            self.desktop_status.committed(state);
             self.event_notify.notify_waiters();
         }
         result
@@ -17323,6 +17337,29 @@ impl Handler for CenteralService {
             Request::GetStreamControlVersion => Response::StreamControlVersion {
                 version: centeral_sdk::host_control::CONTROL_VERSION,
             },
+            Request::WaitDesktopStatusRevision { after, timeout_ms } => {
+                #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+                {
+                    // APP_ID is only a route selector, not an authentication
+                    // credential. The SDK server authenticates the endpoint
+                    // token before this handler. Android/package and native
+                    // delegated requests do not acquire this observer privilege.
+                    if app_id != "com.centeral.desktop.qt" || self.local_package_principal.is_some()
+                        || self.local_package_owner.is_some() || self.native_execution_request.is_some() {
+                        rejected("scope", "desktop status observation is not admitted")
+                    } else {
+                        match self.desktop_status.wait(after, timeout_ms).await {
+                            Some((revision,owner_revision)) => Response::DesktopStatusRevision { revision,owner_revision },
+                            None => rejected("capacity", "desktop status observer unavailable"),
+                        }
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", feature = "desktop-provider-owner")))]
+                {
+                    let _ = (after, timeout_ms);
+                    rejected("scope", "desktop status observation is not admitted")
+                }
+            }
             Request::GetIdentity => {
                 let state = self.state.lock().await;
                 Response::Identity {
@@ -27977,6 +28014,7 @@ fn fallback_name(value: &str, fallback: &str) -> String {
 mod tests {
     include!("service/vpn_packet_dispatch_tests.rs");
     include!("service/managed_peer_reports_integration_tests.rs");
+    include!("service/bettermail_framed_context_tests.rs");
 
     const SHARING_HISTORY_APP: &str = "test.sharing-history";
     const SHARING_HISTORY_PROTOCOL: &str = "test.sharing-history.barrier";

@@ -474,6 +474,15 @@ async fn serve_connection<H: Handler>(
         } else if matches!(request, Request::Ping) {
             drop(request);
             Response::Pong
+        } else if matches!(&request, Request::WaitDesktopStatusRevision { .. }) {
+            // The dedicated observation is a single request/response exchange.
+            // EOF, an error or premature pipelining cancels it without waiting
+            // for the deadline, and releases the service's ephemeral wait slot.
+            let mut next = [0u8; 1];
+            tokio::select! {
+                response = handler.handle(&app_id, request) => response,
+                _ = stream.peek(&mut next) => return Ok(()),
+            }
         } else {
             handler.handle(&app_id, request).await
         };
@@ -923,6 +932,37 @@ mod tests {
         })
         .await
         .expect("accepted IPC handlers outlived their server");
+        assert!(!endpoint_path.exists());
+    }
+
+    #[tokio::test]
+    async fn desktop_status_wait_disconnect_cancels_exact_authenticated_handler(){
+        struct CancelHandler{entered:Arc<Notify>,retired:Arc<Notify>}
+        struct Pending(Arc<Notify>);
+        impl Drop for Pending{fn drop(&mut self){self.0.notify_one();}}
+        impl Handler for CancelHandler{
+            async fn handle(&self,_:&str,request:Request)->Response{
+                assert!(matches!(request,Request::WaitDesktopStatusRevision{after:Some(1),timeout_ms:30_000}));
+                let _pending=Pending(self.retired.clone());
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+        let root=tempfile::tempdir().unwrap();
+        let endpoint_path=root.path().join("endpoint.json");
+        let entered=Arc::new(Notify::new());
+        let retired=Arc::new(Notify::new());
+        let server=Server::bind(&endpoint_path,CancelHandler{entered:entered.clone(),retired:retired.clone()}).await.unwrap();
+        let endpoint:Endpoint=serde_json::from_slice(&std::fs::read(&endpoint_path).unwrap()).unwrap();
+        let task=tokio::spawn(server.run());
+        let mut waiting=TcpStream::connect(("127.0.0.1",endpoint.port)).await.unwrap();
+        write_json(&mut waiting,&Envelope{token:endpoint.token,app_id:"com.centeral.desktop.qt".into(),
+            request:Request::WaitDesktopStatusRevision{after:Some(1),timeout_ms:30_000}}).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2),entered.notified()).await.unwrap();
+        drop(waiting);
+        tokio::time::timeout(std::time::Duration::from_secs(2),retired.notified()).await.expect("status waiter survived disconnect");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
         assert!(!endpoint_path.exists());
     }
 

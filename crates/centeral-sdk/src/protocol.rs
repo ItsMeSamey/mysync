@@ -955,6 +955,13 @@ pub enum Request {
     },
     Ping,
     GetIdentity,
+    /// Volatile own-device presentation invalidation. This operation is only
+    /// available to the authenticated local desktop Provider channel; it
+    /// never consumes registered application event queues.
+    WaitDesktopStatusRevision {
+        after: Option<u64>,
+        timeout_ms: u64,
+    },
     GetConnectionMetrics,
     GetStreamControlVersion,
     RegisterApp(AppRegistration),
@@ -1407,6 +1414,7 @@ pub enum Response {
     PreparedTunnelPublication(PreparedTunnelPublication),
     Tunnels(Vec<TunnelRecord>),
     Events(Vec<EventRecord>),
+    DesktopStatusRevision { revision: u64, owner_revision: u64 },
     Value(Option<Vec<u8>>),
     ValueRange(ValueRange),
     Files(Vec<FileEntry>),

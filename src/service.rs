@@ -787,6 +787,15 @@ struct StoredDeviceInvite {
     expires_at: u64,
     #[serde(default)]
     code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_owner: Option<PairingAdmissionOwner>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PairingAdmissionOwner {
+    account: String,
+    device: String,
+    generation: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,9 +806,23 @@ struct StoredDevicePairingRequest {
     requested_at: u64,
     expires_at: u64,
     code_hash: String,
+    // Random per-admission identity, not derived from the invite code.
+    // Old on-disk records stay readable without a migration write.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    review_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_owner: Option<PairingAdmissionOwner>,
 }
 
 impl StoredDevicePairingRequest {
+    fn review(&self, owner: &PairingAdmissionOwner) -> Option<centeral_sdk::protocol::DevicePairingReview> {
+        (self.admission_owner.as_ref() == Some(owner) && valid_pairing_generation(&self.review_revision))
+            .then(|| centeral_sdk::protocol::DevicePairingReview {
+                account_public_key: owner.account.clone(), current_device_id: owner.device.clone(),
+                revision: self.review_revision.clone(), request: self.public(),
+            })
+    }
+
     fn public(&self) -> DevicePairingRequestRecord {
         DevicePairingRequestRecord {
             id: self.id.clone(),
@@ -3280,6 +3303,10 @@ struct ServiceState {
     devices: Vec<DeviceRecord>,
     #[serde(default)]
     current_device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pairing_owner_generation: String,
+    #[serde(default)]
+    pairing_legacy_retired: bool,
     #[serde(default)]
     device_invites: Vec<StoredDeviceInvite>,
     #[serde(default)]
@@ -4070,6 +4097,7 @@ pub struct CenteralService {
     windows_underlay: Option<Arc<windows_underlay_ledger::WindowsUnderlay>>,
     pairing_seed: Option<[u8; 32]>,
     pairing_invite_tasks: Arc<OwnedServiceTasks>,
+    pairing_response_gate: Arc<Mutex<()>>,
     relay_tasks: Arc<OwnedServiceTasks>,
     controlled: Arc<controlled::Runtime>,
     tcp_v2: Arc<tcp_v2_bridge::Bridge>,
@@ -4235,6 +4263,13 @@ impl CenteralService {
             }
             push_event(&mut state, &app_id, Event::SessionChanged(session));
         }
+        if (state.local_public_key.is_empty() || state.current_device_id.is_empty())
+            && (!state.pairing_owner_generation.is_empty() || !state.device_invites.is_empty()
+                || !state.device_pairing_requests.is_empty() || !state.pending_pairing_commits.is_empty())
+        {
+            let _ = retire_pairing_owner(&mut state);
+            dirty = true;
+        }
         if state.local_public_key.is_empty() {
             state.local_public_key = hex::encode(rand::random::<[u8; 32]>());
             dirty = true;
@@ -4369,6 +4404,7 @@ impl CenteralService {
             windows_underlay: None,
             pairing_seed: None,
             pairing_invite_tasks: Arc::new(OwnedServiceTasks::default()),
+            pairing_response_gate: Arc::new(Mutex::new(())),
             relay_tasks: Arc::new(OwnedServiceTasks::default()),
             controlled: Arc::new(controlled::Runtime::default()),
             tcp_v2,
@@ -4464,6 +4500,7 @@ impl CenteralService {
         }
         let previous_devices = state.devices.clone();
         let previous_current_device_id = state.current_device_id.clone();
+        let pairing_rollback = retire_pairing_owner(&mut state);
         let old_id = state.current_device_id.clone();
         if state.devices.iter().any(|device| device.id == device_id) {
             state.devices.retain(|device| device.id != old_id);
@@ -4479,6 +4516,7 @@ impl CenteralService {
             Err(error) => {
                 state.devices = previous_devices;
                 state.current_device_id = previous_current_device_id;
+                pairing_rollback.restore(&mut state);
                 Err(error)
             }
         }
@@ -5838,6 +5876,10 @@ impl CenteralService {
         }
         let expires_at = invite.expires_at;
         let code_hash = invite.code_hash.clone();
+        let admission_owner = invite.admission_owner.clone();
+        if !pairing_admission_current(&state, admission_owner.as_ref()) {
+            return;
+        }
         if pairing_code_reserved_for_other(&state.pending_pairing_commits, &id, &code_hash) {
             return;
         }
@@ -5873,6 +5915,10 @@ impl CenteralService {
                 requested_at: now,
                 expires_at,
                 code_hash,
+                // Also distinguish re-admitted legacy rows for final queue
+                // dispatch; absence of bound owner still forbids exact review.
+                review_revision: new_pairing_generation(),
+                admission_owner,
             });
         if let Err(error) = self.persist(&state) {
             state.device_pairing_requests = previous_requests;
@@ -13137,6 +13183,7 @@ impl CenteralService {
             return Ok(());
         }
         let previous_public_key = std::mem::replace(&mut state.local_public_key, public_key);
+        let pairing_rollback = retire_pairing_owner(&mut state);
         match self.persist(&state) {
             Ok(()) => {
                 // Identity can change within one Provider lifetime. Invalidate
@@ -13149,6 +13196,7 @@ impl CenteralService {
             }
             Err(error) => {
                 state.local_public_key = previous_public_key;
+                pairing_rollback.restore(&mut state);
                 Err(error)
             }
         }
@@ -18243,7 +18291,34 @@ impl Handler for CenteralService {
                     Err(response) => response,
                 }
             }
-            Request::CreateDeviceInvite { expires_in_ms } => {
+            Request::ListDevicePairingReviews { expected_account, expected_device } => {
+                let state = self.state.lock().await;
+                if !exact_pairing_owner(&state, &expected_account, &expected_device) {
+                    return rejected("owner_changed", "device pairing owner changed");
+                }
+                let now = unix_millis();
+                let owner = current_pairing_owner(&state);
+                let requests: Vec<_> = state.device_pairing_requests.iter()
+                    .filter(|r| r.expires_at > now && state.device_invites.iter().any(|invite|
+                        invite.code_hash == r.code_hash && invite.expires_at > now &&
+                        invite.admission_owner == r.admission_owner)
+                        && !state.devices.iter().any(|d| d.id == r.id && d.revoked))
+                    .filter_map(|r| owner.as_ref().and_then(|owner| r.review(owner))).collect();
+                match bounded_list_response(requests.iter(), "device pairing reviews") {
+                    Ok(requests) => Response::DevicePairingReviews(centeral_sdk::protocol::DevicePairingReviews {
+                        account_public_key: expected_account, current_device_id: expected_device,
+                        network_available: pairing_seed_authority(self, &state), requests,
+                    }),
+                    Err(response) => response,
+                }
+            }
+            request @ (Request::CreateDeviceInvite { .. } | Request::CreateDeviceInviteExact { .. }) => {
+                let (expires_in_ms, owner) = match request {
+                    Request::CreateDeviceInvite { expires_in_ms } => (expires_in_ms, None),
+                    Request::CreateDeviceInviteExact { expected_account, expected_device, expires_in_ms } =>
+                        (expires_in_ms, Some((expected_account, expected_device))),
+                    _ => unreachable!(),
+                };
                 if expires_in_ms == 0 {
                     return rejected("invite_expiry", "invite lifetime must be greater than zero");
                 }
@@ -18254,10 +18329,17 @@ impl Handler for CenteralService {
                     return rejected("invite_expiry", "invite expiry overflowed the clock range");
                 };
                 let mut state = self.state.lock().await;
+                if owner.as_ref().is_some_and(|(account, device)| !exact_pairing_owner(&state, account, device)) {
+                    return rejected("owner_changed", "device pairing owner changed");
+                }
+                if owner.is_some() && !pairing_seed_authority(self, &state) {
+                    return rejected("owner_changed", "device pairing authority unavailable");
+                }
                 if state
                     .device_invites
                     .iter()
-                    .filter(|invite| invite.expires_at > now)
+                    .filter(|invite| invite.expires_at > now
+                        && pairing_admission_current(&state, invite.admission_owner.as_ref()))
                     .count()
                     >= MAX_ACTIVE_DEVICE_INVITES
                 {
@@ -18265,6 +18347,16 @@ impl Handler for CenteralService {
                 }
                 let Some(network) = self.network.clone() else {
                     return rejected("network", "peer network is unavailable");
+                };
+                // Establish a generation on the first new invite, not a
+                // migration or implicit retirement of still-current legacy
+                // capabilities. True owner changes retire those separately.
+                let previous_generation = if state.pairing_owner_generation.is_empty() {
+                    Some(std::mem::replace(&mut state.pairing_owner_generation, new_pairing_generation()))
+                } else { None };
+                let Some(admission_owner) = current_pairing_owner(&state) else {
+                    if let Some(previous) = previous_generation { state.pairing_owner_generation = previous; }
+                    return rejected("owner_changed", "device pairing owner changed");
                 };
                 let previous_invites = state.device_invites.clone();
                 state
@@ -18282,36 +18374,56 @@ impl Handler for CenteralService {
                     code_hash: code_hash.clone(),
                     expires_at: invite.expires_at,
                     code: invite.code.clone(),
+                    admission_owner: Some(admission_owner.clone()),
                 });
                 if let Err(error) = self.persist(&state) {
                     state.device_invites = previous_invites;
+                    if let Some(previous) = previous_generation { state.pairing_owner_generation = previous; }
                     return rejected("storage", &error);
                 }
                 drop(state);
                 if let Err(error) = network.announce_pairing_code(&invite.code).await {
                     let mut state = self.state.lock().await;
-                    let rollback_invites = state.device_invites.clone();
-                    state
-                        .device_invites
-                        .retain(|stored| stored.code_hash != code_hash);
-                    if let Err(storage_error) = self.persist(&state) {
-                        state.device_invites = rollback_invites;
-                        return rejected(
-                            "storage",
-                            &format!(
-                                "pairing announcement failed ({error}) and invite rollback failed: {storage_error}"
-                            ),
-                        );
+                    if state.device_invites.iter().any(|stored| stored.code_hash == code_hash &&
+                        stored.admission_owner.as_ref() == Some(&admission_owner)) {
+                        let rollback_invites = state.device_invites.clone();
+                        state.device_invites.retain(|stored| !(stored.code_hash == code_hash &&
+                            stored.admission_owner.as_ref() == Some(&admission_owner)));
+                        if let Err(storage_error) = self.persist(&state) {
+                            state.device_invites = rollback_invites;
+                            return rejected("storage", &format!("pairing announcement failed ({error}) and invite rollback failed: {storage_error}"));
+                        }
                     }
                     return rejected("network", &error);
                 }
-                self.schedule_pairing_invite_expiry(code_hash, invite.expires_at);
                 invite.endpoints = network.local_endpoints().await;
+                let state = self.state.lock().await;
+                if !pairing_admission_current(&state, Some(&admission_owner))
+                    || !state.device_invites.iter().any(|stored| stored.code_hash == code_hash
+                        && stored.admission_owner.as_ref() == Some(&admission_owner)
+                        && stored.expires_at > unix_millis())
+                {
+                    drop(state);
+                    let _ = network.unannounce_pairing_code(&invite.code).await;
+                    return rejected("owner_changed", "device pairing owner changed");
+                }
+                drop(state);
+                self.schedule_pairing_invite_expiry(code_hash, invite.expires_at);
                 Response::DeviceInvite(invite)
             }
-            Request::RespondToDevicePairing { request_id, accept } => {
+            request @ (Request::RespondToDevicePairing { .. } | Request::RespondToDevicePairingExact { .. }) => {
+                let (request_id, accept, expected) = match request {
+                    Request::RespondToDevicePairing { request_id, accept } => (request_id, accept, None),
+                    Request::RespondToDevicePairingExact { review, accept } => (review.request.id.clone(), accept, Some(review)),
+                    _ => unreachable!(),
+                };
+                // Single flight includes legacy responses. Never send contradictory
+                // decisions concurrently while the state lock is released.
+                let Ok(_decision) = self.pairing_response_gate.try_lock() else {
+                    return rejected("pairing_busy", "another pairing decision is in flight");
+                };
                 let now = unix_millis();
-                let (request, peer, frame, expired_peers) = {
+                let (request, peer, frame, expired_peers, dispatch_owner, connection_generation) = {
                     let mut state = self.state.lock().await;
                     let Some(index) = state
                         .device_pairing_requests
@@ -18324,14 +18436,39 @@ impl Handler for CenteralService {
                         );
                     };
                     let request = state.device_pairing_requests[index].clone();
+                    if let Some(review) = &expected {
+                        if !exact_pairing_owner(&state, &review.account_public_key, &review.current_device_id) {
+                            return rejected("owner_changed", "device pairing owner changed");
+                        }
+                        if current_pairing_owner(&state).as_ref().and_then(|owner| request.review(owner)).as_ref() != Some(review) {
+                            return rejected("stale_pairing_review", "device pairing request changed; refresh review");
+                        }
+                        // Exact admission must not enroll when delivery is
+                        // impossible. Legacy semantics/tests remain unchanged.
+                        if self.network.is_none() {
+                            return rejected("network", "peer network is not running");
+                        }
+                    }
                     let peer = match decode_public_key(&request.id) {
                         Ok(peer) => peer,
                         Err(error) => return rejected("device", &error),
                     };
+                    if !pairing_admission_current(&state, request.admission_owner.as_ref()) {
+                        return rejected("stale_pairing_review", "device pairing admission retired");
+                    }
+                    let dispatch_owner = pairing_owner_snapshot(&state);
+                    let connection_generation = self.network.as_ref().and_then(|network| network.connection_generation(&peer));
+                    if self.network.is_some() && connection_generation.is_none() {
+                        return rejected("network", "pairing peer connection unavailable");
+                    }
+                    if accept && self.network.is_some() && !pairing_seed_authority(self, &state) {
+                        return rejected("owner_changed", "device pairing authority unavailable");
+                    }
                     let mut expired_peers = Vec::new();
                     let frame = if accept {
                         if !state.device_invites.iter().any(|invite| {
                             invite.expires_at > now && invite.code_hash == request.code_hash
+                                && invite.admission_owner == request.admission_owner
                         }) {
                             return rejected(
                                 "device_invite",
@@ -18418,7 +18555,7 @@ impl Handler for CenteralService {
                             reason: "An account device declined the request".into(),
                         }
                     };
-                    (request, peer, frame, expired_peers)
+                    (request, peer, frame, expired_peers, dispatch_owner, connection_generation)
                 };
                 schedule_pairing_expiry_denials(
                     &self.pairing_invite_tasks,
@@ -18433,23 +18570,46 @@ impl Handler for CenteralService {
                     Ok(bytes) => bytes,
                     Err(error) => return rejected("protocol", &error),
                 };
-                if let Err(error) = network.send(peer, bytes).await {
+                let Some(generation) = connection_generation else {
+                    return rejected("network", "pairing peer connection unavailable");
+                };
+                let reservation = match network.reserve_shared(peer, Some(generation), Arc::from(bytes)).await {
+                    Ok(reservation) => reservation,
+                    Err(error) => return rejected("network", &error),
+                };
+                let pending = {
+                    let state = self.state.lock().await;
+                    if !pairing_dispatch_current(&state, &dispatch_owner, &request, accept, unix_millis())
+                        || (accept && !pairing_seed_authority(self, &state))
+                    {
+                        return rejected("stale_pairing_review", "device pairing admission retired before delivery");
+                    }
+                    // Commit the exact reserved connection queue under the same
+                    // state lock as account/device changes and revocation.
+                    // No network wait while holding that lock.
+                    match reservation.commit() {
+                        Ok(pending) => pending,
+                        Err(error) => return rejected("network", &error),
+                    }
+                };
+                if let Err(error) = pending.wait().await {
                     return rejected("network", &error);
                 }
 
                 let mut state = self.state.lock().await;
-                let previous_requests = state.device_pairing_requests.clone();
-                state
-                    .device_pairing_requests
-                    .retain(|pending| pending.id != request.id);
-                if let Err(error) = self.persist(&state) {
-                    state.device_pairing_requests = previous_requests;
-                    return rejected(
-                        "storage",
-                        &format!(
-                            "pairing response was delivered but response state could not be persisted: {error}"
-                        ),
-                    );
+                // Network delivery happened outside the state lock. A
+                // retired peer may already have a new request at this ID.
+                // Remove only the exact original immutable request.
+                if state.device_pairing_requests.iter().any(|pending| pending == &request) {
+                    let previous_requests = state.device_pairing_requests.clone();
+                    state.device_pairing_requests.retain(|pending| pending != &request);
+                    if let Err(error) = self.persist(&state) {
+                        state.device_pairing_requests = previous_requests;
+                        return rejected(
+                            "storage",
+                            &format!("pairing response was delivered but response state could not be persisted: {error}"),
+                        );
+                    }
                 }
                 drop(state);
                 if accept {
@@ -21620,6 +21780,9 @@ pub(crate) fn import_paired_devices_with_directory_sync(
         // succeeded. Enrollment may retire its intent only after this retry.
         return sync_directory(base_path);
     }
+    if state.current_device_id != current_device_id {
+        let _ = retire_pairing_owner(&mut state);
+    }
     state.current_device_id = current_device_id;
     state.devices = merged;
     persist_state(base_path, &state, Some(&key))?;
@@ -22521,6 +22684,76 @@ fn events_after(
         }
     }
     events
+}
+
+fn valid_pairing_generation(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn new_pairing_generation() -> String { hex::encode(rand::random::<[u8; 16]>()) }
+fn pairing_owner_snapshot(state: &ServiceState) -> PairingAdmissionOwner {
+    PairingAdmissionOwner { account: state.local_public_key.clone(),
+        device: state.current_device_id.clone(), generation: state.pairing_owner_generation.clone() }
+}
+fn current_pairing_owner(state: &ServiceState) -> Option<PairingAdmissionOwner> {
+    (valid_pairing_generation(&state.pairing_owner_generation)
+        && exact_pairing_owner(state, &state.local_public_key, &state.current_device_id))
+        .then(|| pairing_owner_snapshot(state))
+}
+fn pairing_admission_current(state: &ServiceState, owner: Option<&PairingAdmissionOwner>) -> bool {
+    match owner {
+        Some(owner) => current_pairing_owner(state).as_ref() == Some(owner),
+        // A historical capability may retain its original legacy path
+        // before any actual owner transition, but can never be given an
+        // exact review identity. New invitations do not evict it.
+        None => !state.pairing_legacy_retired,
+    }
+}
+fn pairing_seed_authority(service: &CenteralService, state: &ServiceState) -> bool {
+    service.pairing_seed.is_some_and(|seed| hex::encode(peeroxide::KeyPair::from_seed(seed).public_key) == state.local_public_key)
+        && service.network.as_ref().is_some_and(|network| hex::encode(network.local_public_key()) == state.current_device_id)
+        && exact_pairing_owner(state, &state.local_public_key, &state.current_device_id)
+}
+struct PairingOwnerRollback {
+    generation: String,
+    legacy_retired: bool,
+    invites: Vec<StoredDeviceInvite>,
+    requests: Vec<StoredDevicePairingRequest>,
+    commits: BTreeMap<String, String>,
+}
+fn retire_pairing_owner(state: &mut ServiceState) -> PairingOwnerRollback {
+    PairingOwnerRollback {
+        generation: std::mem::replace(&mut state.pairing_owner_generation, new_pairing_generation()),
+        legacy_retired: std::mem::replace(&mut state.pairing_legacy_retired, true),
+        invites: std::mem::take(&mut state.device_invites),
+        requests: std::mem::take(&mut state.device_pairing_requests),
+        commits: std::mem::take(&mut state.pending_pairing_commits),
+    }
+}
+impl PairingOwnerRollback {
+    fn restore(self, state: &mut ServiceState) {
+        state.pairing_owner_generation = self.generation;
+        state.pairing_legacy_retired = self.legacy_retired;
+        state.device_invites = self.invites;
+        state.device_pairing_requests = self.requests;
+        state.pending_pairing_commits = self.commits;
+    }
+}
+fn pairing_dispatch_current(state: &ServiceState, owner: &PairingAdmissionOwner,
+    request: &StoredDevicePairingRequest, accept: bool, now: u64) -> bool {
+    pairing_owner_snapshot(state) == *owner
+        && exact_pairing_owner(state, &owner.account, &owner.device)
+        && pairing_admission_current(state, request.admission_owner.as_ref())
+        && request.expires_at > now
+        && state.device_pairing_requests.iter().any(|pending| pending == request)
+        && !state.devices.iter().any(|device| device.id == request.id && device.revoked)
+        && (!accept || (state.device_invites.iter().any(|invite| invite.code_hash == request.code_hash
+            && invite.expires_at > now && invite.admission_owner == request.admission_owner)
+            && state.pending_pairing_commits.get(&request.id) == Some(&request.code_hash)))
+}
+fn exact_pairing_owner(state: &ServiceState, account: &str, device: &str) -> bool {
+    !account.is_empty() && !device.is_empty() && state.local_public_key == account
+        && state.current_device_id == device
+        && state.devices.iter().any(|d| d.id == device && !d.revoked)
 }
 
 #[expect(
@@ -25636,8 +25869,15 @@ fn valid_device_records(devices: &[DeviceRecord]) -> bool {
     devices.iter().all(|device| ids.insert(device.id.as_str()))
 }
 
+fn valid_pairing_admission_owner(owner: &PairingAdmissionOwner) -> bool {
+    validate_public_key(&owner.account).is_ok() && validate_public_key(&owner.device).is_ok()
+        && valid_pairing_generation(&owner.generation)
+}
 fn valid_device_pairing_request(request: &StoredDevicePairingRequest) -> bool {
-    validate_public_key(&request.id).is_ok()
+    request.admission_owner.as_ref().is_none_or(|owner| valid_pairing_admission_owner(owner)
+        && valid_pairing_generation(&request.review_revision))
+        && (request.review_revision.is_empty() || valid_pairing_generation(&request.review_revision))
+        && validate_public_key(&request.id).is_ok()
         && !request.device_name.trim().is_empty()
         && request.device_name.len() <= MAX_DEVICE_NAME_BYTES
         && !request.platform.trim().is_empty()
@@ -26321,10 +26561,9 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     }
     drop(deletion_keys);
 
-    if !state
-        .device_pairing_requests
-        .iter()
-        .all(valid_device_pairing_request)
+    if (!state.pairing_owner_generation.is_empty() && !valid_pairing_generation(&state.pairing_owner_generation))
+        || state.device_invites.iter().any(|invite| invite.admission_owner.as_ref().is_some_and(|owner| !valid_pairing_admission_owner(owner)))
+        || !state.device_pairing_requests.iter().all(valid_device_pairing_request)
         || !state
             .pending_pairing_commits
             .iter()
@@ -44475,6 +44714,7 @@ mod tests {
                     code_hash: hash_device_invite(&code),
                     expires_at: now + 60_000,
                     code,
+                    admission_owner: None,
                 });
             }
         }
@@ -44530,6 +44770,8 @@ mod tests {
                 requested_at: expires_at.saturating_sub(1),
                 expires_at,
                 code_hash: code_hash.into(),
+                review_revision: String::new(),
+                admission_owner: None,
             });
     }
 
@@ -44546,6 +44788,7 @@ mod tests {
             code_hash: hash.clone(),
             expires_at: now,
             code: code.into(),
+            admission_owner: None,
         });
         add_expiry_fixture_request(&mut state, peer, &hash, now);
         service.persist(&state).unwrap();
@@ -44578,6 +44821,7 @@ mod tests {
             code_hash: hash.clone(),
             expires_at: now,
             code: code.into(),
+            admission_owner: None,
         });
         let unapproved = [51; 32];
         let pending = [52; 32];
@@ -44624,6 +44868,7 @@ mod tests {
             code_hash: hash.clone(),
             expires_at: now,
             code: code.into(),
+            admission_owner: None,
         });
         add_expiry_fixture_request(&mut state, peer, &hash, now);
         state
@@ -44684,6 +44929,7 @@ mod tests {
                         code_hash: hash_device_invite(code),
                         expires_at,
                         code: code.into(),
+                        admission_owner: None,
                     });
                 }
                 for peer in [expired_peer, recorded_peer, pending_peer] {
@@ -44808,6 +45054,7 @@ mod tests {
                         code_hash: hash_device_invite(code),
                         expires_at,
                         code: code.into(),
+                        admission_owner: None,
                     });
                 }
                 add_expiry_fixture_request(
@@ -44879,6 +45126,7 @@ mod tests {
                 code_hash: code_hash.clone(),
                 expires_at: unix_millis(),
                 code,
+                admission_owner: None,
             });
         }
 
@@ -46172,6 +46420,7 @@ mod tests {
                     code_hash: hash_device_invite(&code),
                     expires_at: now + 60_000 + index as u64,
                     code,
+                    admission_owner: None,
                 });
             }
             reserved_hash = state.device_invites.last().unwrap().code_hash.clone();
@@ -46179,6 +46428,7 @@ mod tests {
                 code_hash: "00".repeat(32),
                 expires_at: now + 60_000,
                 code: "not-a-code".into(),
+                admission_owner: None,
             });
             state
                 .pending_pairing_commits
@@ -46196,6 +46446,8 @@ mod tests {
                         requested_at: now,
                         expires_at: now + 60_000,
                         code_hash: reserved_hash.clone(),
+                        review_revision: String::new(),
+                        admission_owner: None,
                     });
             }
         }
@@ -46221,6 +46473,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_pairing_rejects_readded_peer_and_changed_owner_without_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let account = "11".repeat(32);
+        let device = "22".repeat(32);
+        let peer = "33".repeat(32);
+        let now = unix_millis();
+        let owner = PairingAdmissionOwner { account: account.clone(), device: device.clone(), generation: "77".repeat(16) };
+        let original = StoredDevicePairingRequest {
+            id: peer, device_name: "Fixture".into(), platform: "linux".into(),
+            requested_at: now, expires_at: now + 60_000,
+            code_hash: "88".repeat(32), review_revision: "44".repeat(16),
+            admission_owner: Some(owner.clone()),
+        };
+        let review = original.review(&owner).unwrap();
+        let mut replacement = original.clone();
+        // Even a re-add in the same clock tick with the same public data
+        // receives a fresh randomly generated opaque review identity.
+        replacement.review_revision = "55".repeat(16);
+        {
+            let mut state = service.state.lock().await;
+            state.local_public_key = account.clone();
+            state.current_device_id = device.clone();
+            state.pairing_owner_generation = owner.generation.clone();
+            state.device_invites.push(StoredDeviceInvite { code_hash: replacement.code_hash.clone(),
+                expires_at: replacement.expires_at, code: String::new(), admission_owner: Some(owner.clone()) });
+            state.devices.push(DeviceRecord { id: device.clone(), name: "Local".into(),
+                platform: "linux".into(), added_at: now, last_seen_at: now, current: true, revoked: false });
+            state.device_pairing_requests.push(replacement.clone());
+        }
+        let before = service.state.lock().await.clone();
+        let response = service.handle("mgmt", Request::RespondToDevicePairingExact {
+            review: review.clone(), accept: true,
+        }).await;
+        assert!(matches!(response, Response::Error { ref code, .. } if code == "stale_pairing_review"));
+        let mut wrong = replacement.review(&owner).unwrap();
+        wrong.current_device_id = "66".repeat(32);
+        let response = service.handle("mgmt", Request::RespondToDevicePairingExact {
+            review: wrong, accept: false,
+        }).await;
+        assert!(matches!(response, Response::Error { ref code, .. } if code == "owner_changed"));
+        let response = service.handle("mgmt", Request::ListDevicePairingReviews {
+            expected_account: account.clone(), expected_device: device.clone(),
+        }).await;
+        let Response::DevicePairingReviews(visible) = response else { panic!("exact review unavailable"); };
+        assert!(!visible.network_available);
+        assert_eq!(visible.requests, vec![replacement.review(&owner).unwrap()]);
+        let guard = service.pairing_response_gate.lock().await;
+        let response = service.handle("mgmt", Request::RespondToDevicePairing {
+            request_id: replacement.id.clone(), accept: false,
+        }).await;
+        assert!(matches!(response, Response::Error { ref code, .. } if code == "pairing_busy"));
+        drop(guard);
+        let response = service.handle("mgmt", Request::RespondToDevicePairingExact {
+            review: replacement.review(&owner).unwrap(), accept: true,
+        }).await;
+        assert!(matches!(response, Response::Error { ref code, .. } if code == "network"));
+        let after = service.state.lock().await.clone();
+        assert!(after.device_pairing_requests == before.device_pairing_requests);
+        assert!(after.device_invites == before.device_invites);
+        assert_eq!(after.pending_pairing_commits, before.pending_pairing_commits);
+        assert_eq!(after.devices, before.devices);
+        // Exact retirement cannot remove a successor at the same peer ID.
+        let mut pending = vec![original.clone(), replacement.clone()];
+        pending.retain(|r| r != &original);
+        assert!(pending == vec![replacement]);
+    }
+
+    #[test]
+    fn first_bound_pairing_generation_preserves_legacy_without_grafting_review() {
+        let mut state = ServiceState::default();
+        state.pairing_owner_generation = new_pairing_generation();
+        assert!(pairing_admission_current(&state, None));
+        // Actual transition retires legacy; failed durable mutation restores
+        // the exact prior admission state, not a new generation.
+        let original = state.pairing_owner_generation.clone();
+        let rollback = retire_pairing_owner(&mut state);
+        assert!(!pairing_admission_current(&state, None));
+        rollback.restore(&mut state);
+        assert!(pairing_admission_current(&state, None));
+        assert_eq!(state.pairing_owner_generation, original);
+    }
+
+    #[tokio::test]
+    async fn exact_pairing_owner_aba_and_final_queue_guard_refuse_retired_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let now = unix_millis();
+        let (owner, request) = {
+            let mut state = service.state.lock().await;
+            state.pairing_owner_generation = new_pairing_generation();
+            let owner = current_pairing_owner(&state).unwrap();
+            let request = StoredDevicePairingRequest { id: "99".repeat(32), device_name: "Fixture".into(),
+                platform: "Linux".into(), requested_at: now, expires_at: now + 60_000,
+                code_hash: "aa".repeat(32), review_revision: new_pairing_generation(), admission_owner: Some(owner.clone()) };
+            state.device_invites.push(StoredDeviceInvite { code_hash: request.code_hash.clone(),
+                expires_at: request.expires_at, code: String::new(), admission_owner: Some(owner.clone()) });
+            state.device_pairing_requests.push(request.clone());
+            state.pending_pairing_commits.insert(request.id.clone(), request.code_hash.clone());
+            assert!(pairing_dispatch_current(&state, &owner, &request, true, now));
+            let mut replaced = state.clone();
+            replaced.device_pairing_requests[0].review_revision = new_pairing_generation();
+            assert!(!pairing_dispatch_current(&replaced, &owner, &request, true, now));
+            replaced = state.clone(); replaced.pending_pairing_commits.clear();
+            assert!(!pairing_dispatch_current(&replaced, &owner, &request, true, now));
+            replaced = state.clone(); replaced.devices.push(DeviceRecord { id: request.id.clone(),
+                name: "Revoked".into(), platform: "Linux".into(), added_at: now, last_seen_at: now, current: false, revoked: true });
+            assert!(!pairing_dispatch_current(&replaced, &owner, &request, true, now));
+            (owner, request)
+        };
+        service.set_local_public_key("bb".repeat(32)).await.unwrap();
+        service.set_local_public_key(owner.account.clone()).await.unwrap();
+        let review = request.review(&owner).unwrap();
+        {
+            let mut state = service.state.lock().await;
+            assert!(state.device_pairing_requests.is_empty() && state.device_invites.is_empty());
+            assert!(state.pending_pairing_commits.is_empty());
+            assert_ne!(state.pairing_owner_generation, owner.generation);
+            assert!(state.pairing_legacy_retired);
+            assert!(!pairing_admission_current(&state, None));
+            // Even if a retired row were reintroduced, it cannot be grafted
+            // onto the same account/device after an ABA transition.
+            state.device_pairing_requests.push(request.clone());
+            assert!(!pairing_dispatch_current(&state, &owner, &request, true, now));
+            assert!(request.review(&current_pairing_owner(&state).unwrap()).is_none());
+        }
+        assert!(matches!(service.handle("mgmt", Request::RespondToDevicePairingExact{review,accept:true}).await,
+            Response::Error{ref code,..} if code=="stale_pairing_review"));
+        service.set_current_device_identity("cc".repeat(32)).await.unwrap();
+        service.set_current_device_identity(owner.device.clone()).await.unwrap();
+        let state = service.state.lock().await;
+        assert_ne!(state.pairing_owner_generation, owner.generation);
+        assert!(state.device_pairing_requests.is_empty());
+        assert!(!pairing_dispatch_current(&state, &owner, &request, true, now));
+    }
+
+    #[tokio::test]
     async fn pairing_accept_rejects_a_capability_reserved_by_another_device() {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf())
@@ -46237,6 +46626,7 @@ mod tests {
                 code_hash: code_hash.clone(),
                 expires_at: now + 60_000,
                 code,
+                admission_owner: None,
             });
             state
                 .pending_pairing_commits
@@ -46250,6 +46640,8 @@ mod tests {
                     requested_at: now,
                     expires_at: now + 60_000,
                     code_hash,
+                    review_revision: String::new(),
+                    admission_owner: None,
                 });
         }
 
@@ -46403,6 +46795,7 @@ mod tests {
                 code_hash: code_hash.clone(),
                 expires_at: now + 60_000,
                 code,
+                admission_owner: None,
             });
             state
                 .pending_pairing_commits
@@ -46421,6 +46814,8 @@ mod tests {
                         requested_at: now,
                         expires_at: now + 60_000,
                         code_hash: code_hash.clone(),
+                        review_revision: String::new(),
+                        admission_owner: None,
                     });
             }
             service.persist(&state).unwrap();

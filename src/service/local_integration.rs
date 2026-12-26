@@ -850,6 +850,9 @@ fn classify(
         ListDevices
         | CreateDeviceInvite { .. }
         | RespondToDevicePairing { .. }
+        | ListDevicePairingReviews { .. }
+        | CreateDeviceInviteExact { .. }
+        | RespondToDevicePairingExact { .. }
         | RenameDevice { .. }
         | RevokeDevice { .. } => {
             require_scope(policy, S::DeviceAdmin)?;

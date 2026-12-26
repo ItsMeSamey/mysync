@@ -203,6 +203,26 @@ pub struct DevicePairingRequestRecord {
     pub expires_at: u64,
 }
 
+/// Exact local review identity. Legacy pending requests without a unique
+/// persisted revision cannot be approved through the exact-response API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePairingReview {
+    pub account_public_key: String,
+    pub current_device_id: String,
+    pub revision: String,
+    pub request: DevicePairingRequestRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePairingReviews {
+    pub account_public_key: String,
+    pub current_device_id: String,
+    pub network_available: bool,
+    pub requests: Vec<DevicePairingReview>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionRequestRecord {
     pub id: String,
@@ -972,6 +992,19 @@ pub enum Request {
         request_id: String,
         accept: bool,
     },
+    ListDevicePairingReviews {
+        expected_account: String,
+        expected_device: String,
+    },
+    CreateDeviceInviteExact {
+        expected_account: String,
+        expected_device: String,
+        expires_in_ms: u64,
+    },
+    RespondToDevicePairingExact {
+        review: DevicePairingReview,
+        accept: bool,
+    },
     RenameDevice {
         device_id: String,
         name: String,
@@ -1352,6 +1385,7 @@ pub enum Response {
     Device(DeviceRecord),
     Devices(Vec<DeviceRecord>),
     DeviceInvite(DeviceInvite),
+    DevicePairingReviews(DevicePairingReviews),
     Group(GroupRecord),
     Groups(Vec<GroupRecord>),
     GroupAccessSnapshot(GroupAccessSnapshot),

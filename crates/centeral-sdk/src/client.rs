@@ -1690,6 +1690,41 @@ impl Client {
         }
     }
 
+    /// Read exact immutable pairing review receipts on this pinned Provider.
+    pub async fn device_pairing_reviews(&self, expected_account: &str, expected_device: &str) -> Result<crate::protocol::DevicePairingReviews> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("device pairing review requires a pinned Provider".into()));
+        }
+        match self.request(Request::ListDevicePairingReviews {
+            expected_account: expected_account.into(), expected_device: expected_device.into(),
+        }).await? {
+            Response::DevicePairingReviews(review) => Ok(review),
+            response => unexpected(response),
+        }
+    }
+
+    /// Create an invite only if the same owner remains current at admission.
+    pub async fn create_device_invite_exact(&self, expected_account: &str, expected_device: &str, expires_in: std::time::Duration) -> Result<DeviceInvite> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("device invite requires a pinned Provider".into()));
+        }
+        match self.request(Request::CreateDeviceInviteExact {
+            expected_account: expected_account.into(), expected_device: expected_device.into(),
+            expires_in_ms: expires_in.as_millis().try_into().unwrap_or(u64::MAX),
+        }).await? {
+            Response::DeviceInvite(invite) => Ok(invite),
+            response => unexpected(response),
+        }
+    }
+
+    /// Apply the exact opaque review, never retarget another pending request.
+    pub async fn respond_to_device_pairing_exact(&self, review: crate::protocol::DevicePairingReview, accept: bool) -> Result<()> {
+        if self.pinned_endpoint.is_none() {
+            return Err(Error::Protocol("device pairing response requires a pinned Provider".into()));
+        }
+        self.expect_applied(Request::RespondToDevicePairingExact { review, accept }).await
+    }
+
     /// Accepts or rejects a device that redeemed a pairing invite.
     pub async fn respond_to_device_pairing(&self, request_id: &str, accept: bool) -> Result<()> {
         self.expect_applied(Request::RespondToDevicePairing {
@@ -3057,6 +3092,7 @@ fn response_kind(response: &Response) -> &'static str {
         Response::Device(_) => "device",
         Response::Devices(_) => "devices",
         Response::DeviceInvite(_) => "device_invite",
+        Response::DevicePairingReviews(_) => "device_pairing_reviews",
         Response::Group(_) => "group",
         Response::Groups(_) => "groups",
         Response::GroupAccessSnapshot(_) => "group_access_snapshot",

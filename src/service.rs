@@ -7301,7 +7301,10 @@ impl CenteralService {
         let accounts = self.peer_accounts.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         match accounts.get(&peer) {
             Some(account) => decode_public_key(account).is_ok_and(|actual| actual == expected_account),
-            None => expected_account == peer && route.device_id.is_none(),
+            // A direct legacy account key can still be its transport. Explicit
+            // device routes on a real provider require authenticated mapping.
+            None => expected_account == peer && (route.device_id.is_none()
+                || (self.network.is_none() && self.pairing_seed.is_none())),
         }
     }
 
@@ -11709,6 +11712,7 @@ impl CenteralService {
                     .filter_map(|member| decode_public_key(&member.public_key).ok()),
             ),
             Target::Device { device_id } => decode_public_key(device_id).ok()
+                .filter(|_| *device_id != state.current_device_id)
                 .and_then(|device| self.own_device_route(state, device).map(|target| target.peer))
                 .into_iter().collect()
         }
@@ -39223,7 +39227,7 @@ mod tests {
         let state = service.state.lock().await;
         assert!(state.sessions.iter().any(|s| s.id == session.id));
         assert!(state.session_routes[&session.id].iter().any(|r| r.account_public_key == local && r.device_id.as_deref() == Some(hex::encode(peer).as_str())));
-        assert!(state.events.get(app).unwrap().iter().any(|e| matches!(&e.event, Event::Message { payload, .. } if payload == b"private-device")));
+        assert!(state.events.get(app).unwrap().iter().any(|e| matches!(&e.event, Event::Message { payload, .. } if payload.as_slice() == b"private-device")));
     }
 
     #[tokio::test]

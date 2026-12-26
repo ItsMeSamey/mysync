@@ -507,7 +507,7 @@ impl CenteralService {
         }
     }
 
-    fn operation_request_peer_is_current(
+    pub(super) fn operation_request_peer_is_current(
         &self,
         state: &ServiceState,
         expected: &SessionRecord,
@@ -602,7 +602,12 @@ impl CenteralService {
             }
             // The single-peer branch does not spawn a task. Cancellation either
             // drops an uncommitted reservation or leaves an already ordered frame.
-            match self.send_transport_bytes_to(&[peer], bytes.clone()).await {
+            let result = match &frame {
+                PeerFrame::SessionRequest { session, .. } if matches!(session.target, Target::Device { .. }) =>
+                    self.send_own_session_request(peer, session, bytes.clone(), true).await,
+                _ => self.send_transport_bytes_to(&[peer], bytes.clone()).await,
+            };
+            match result {
                 Ok(()) => sent = true,
                 Err(error) => last_error = Some(error),
             }

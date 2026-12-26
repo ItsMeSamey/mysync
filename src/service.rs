@@ -5376,6 +5376,7 @@ impl CenteralService {
         let mut new_session_rollback = None;
         let mut existing_session_rollback = None;
         let mut event_rollback = None;
+        let admitted_account = self.peer_account_id(peer);
         match frame {
             PeerFrame::Message {
                 app_id,
@@ -5385,13 +5386,13 @@ impl CenteralService {
             } if payload.len() <= MAX_MESSAGE_PAYLOAD_BYTES
                 && validate_protocol(&protocol)
                 && Self::app_accepts_protocol(&state, &app_id, &protocol)
-                && Self::incoming_target_allowed(&state, &self.peer_account_id(peer), &target) =>
+                && self.incoming_target_is_current(&state, peer, &admitted_account, &target) =>
             {
                 event_rollback = Some(push_event_with_rollback(
                     &mut state,
                     &app_id,
                     Event::Message {
-                        from: self.peer_account_id(peer),
+                        from: admitted_account.clone(),
                         target,
                         protocol,
                         payload,
@@ -5414,11 +5415,7 @@ impl CenteralService {
                 }
                 if session.owner_app == app_id
                     && Self::app_accepts_protocol(&state, &app_id, &session.protocol)
-                    && Self::incoming_target_allowed(
-                        &state,
-                        &self.peer_account_id(peer),
-                        &session.target,
-                    )
+                    && self.incoming_target_is_current(&state, peer, &admitted_account, &session.target)
                 {
                     let existing_session = state
                         .sessions
@@ -5431,7 +5428,7 @@ impl CenteralService {
                     }
                     let route = SessionRoute {
                         controlled: None,
-                        account_public_key: self.peer_account_id(peer),
+                        account_public_key: admitted_account.clone(),
                         device_id: Some(hex::encode(peer)),
                         initiated_by_local: false,
                         status: SessionStatus::Requested,
@@ -6283,7 +6280,7 @@ impl CenteralService {
         let peer_device = hex::encode(peer);
         let tunnel = {
             let state = self.state.lock().await;
-            if !Self::incoming_target_allowed(&state, &peer_account, &session.target) {
+            if !self.incoming_target_is_current(&state, peer, &peer_account, &session.target) {
                 return;
             }
             let (expected, expected_protocol) = if session.transport == SessionTransport::Datagram {
@@ -6309,7 +6306,8 @@ impl CenteralService {
                             public_key,
                             device_id,
                         } => public_key == &peer_account && device_id == &peer_device,
-                        Target::Device { device_id } => device_id == &peer_device,
+                        Target::Device { device_id } => device_id == &peer_device
+                            && linked_device_for_account(&state, peer, &peer_account),
                         Target::Group { group_id } => state.groups.iter().any(|group| {
                             group.id == *group_id
                                 && unique_group_member_index(group, &peer_account)
@@ -6615,7 +6613,13 @@ impl CenteralService {
         session: &SessionRecord,
         route: SessionRoute,
     ) -> Result<(), String> {
-        if !Self::controlled_incoming_still_allowed(state, session, &route) {
+        let peer = route.device_id.as_deref().and_then(|id| decode_public_key(id).ok())
+            .ok_or("incoming tunnel has no exact peer transport")?;
+        if self.peer_account_id(peer) != route.account_public_key
+            || !self.incoming_target_is_current(state, peer, &route.account_public_key, &session.target)
+            || (self.network.is_some() && self.tcp_v2_current_event_generation(peer).is_none())
+            || !Self::controlled_incoming_still_allowed(state, session, &route)
+        {
             return Err("terminal permission changed before admission".into());
         }
         let existing_session = state
@@ -7088,7 +7092,7 @@ impl CenteralService {
                 public_key,
                 device_id,
             } => public_key == &state.local_public_key && device_id == &state.current_device_id,
-            Target::Device { device_id } => device_id == &state.current_device_id,
+            Target::Device { device_id } => peer_account == state.local_public_key && device_id == &state.current_device_id,
             Target::Group { group_id } => state.groups.iter().any(|group| {
                 group.id == *group_id
                     && unique_group_member_index(group, &state.local_public_key)
@@ -7100,6 +7104,25 @@ impl CenteralService {
                         .flatten()
                         .is_some()
             }),
+        }
+    }
+
+    fn incoming_target_is_current(&self, state: &ServiceState, peer: [u8; 32], account: &str, target: &Target) -> bool {
+        if !trusted_peer_in_state(state, peer, account) || !Self::incoming_target_allowed(state, account, target) {
+            return false;
+        }
+        if !matches!(target, Target::Device { .. }) { return true; }
+        if !linked_device_for_account(state, peer, account) { return false; }
+        // A real network event must carry the authenticated consumed generation.
+        // In-process synthetic service tests have no transport and still require
+        // the exact explicit account mapping plus current linked-device record.
+        if self.network.is_some() || self.pairing_seed.is_some() {
+            self.peer_event_generation.is_some_and(|(event_peer, generation)| {
+                event_peer == peer && self.file_payload_received_hello.observed(&peer)
+                    .is_some_and(|(observed, _)| observed == generation)
+            })
+        } else {
+            self.peer_has_account_proof(peer)
         }
     }
 
@@ -7271,23 +7294,15 @@ impl CenteralService {
     }
 
     fn route_matches_peer(&self, route: &SessionRoute, peer: [u8; 32]) -> bool {
-        let device_id = hex::encode(peer);
-        if let Some(expected_device) = route.device_id.as_deref() {
-            return expected_device == device_id;
+        if route.device_id.as_deref().is_some_and(|expected| expected != hex::encode(peer)) {
+            return false;
         }
-        if decode_public_key(&route.account_public_key).is_ok_and(|account| account == peer) {
-            return true;
+        let Ok(expected_account) = decode_public_key(&route.account_public_key) else { return false };
+        let accounts = self.peer_accounts.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match accounts.get(&peer) {
+            Some(account) => decode_public_key(account).is_ok_and(|actual| actual == expected_account),
+            None => expected_account == peer && route.device_id.is_none(),
         }
-        self.peer_accounts
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&peer)
-            .is_some_and(|account| {
-                decode_public_key(account).is_ok_and(|account_key| {
-                    decode_public_key(&route.account_public_key)
-                        .is_ok_and(|route_key| route_key == account_key)
-                })
-            })
     }
 
     async fn resolve_session_peers_matching(
@@ -7324,7 +7339,10 @@ impl CenteralService {
                     continue;
                 }
                 if let Some(device_id) = route.device_id.as_deref() {
-                    if let Ok(device) = decode_public_key(device_id) {
+                    if let Ok(device) = decode_public_key(device_id)
+                        && self.session_route_matches_peer(route, &session.target, device)
+                        && trusted_peer_in_state(&state, device, &self.peer_account_id(device))
+                    {
                         direct_devices.push(device);
                     }
                 } else if let Ok(account) = decode_public_key(&route.account_public_key) {
@@ -7383,7 +7401,9 @@ impl CenteralService {
                 public_key == &route.account_public_key
                     && route.device_id.as_deref() == Some(device_id.as_str())
             }
-            Target::Device { device_id } => route.device_id.as_deref() == Some(device_id.as_str()),
+            Target::Device { device_id } => route.device_id.as_deref() == Some(device_id.as_str())
+                && route.account_public_key == state.local_public_key
+                && state.devices.iter().any(|device| device.id == *device_id && !device.revoked),
             Target::Group { group_id } => state.groups.iter().any(|group| {
                 group.id == *group_id
                     && unique_group_member_index(group, &route.account_public_key)
@@ -11494,6 +11514,49 @@ impl CenteralService {
         pending.wait().await
     }
 
+    async fn send_own_session_request(
+        &self, peer: [u8; 32], session: &SessionRecord, bytes: Arc<[u8]>, scoped_operation: bool,
+    ) -> Result<(), String> {
+        let Target::Device { device_id } = &session.target else {
+            return Err("not an own-device session request".into());
+        };
+        if decode_public_key(device_id).ok() != Some(peer) { return Err("session target changed".into()); }
+        let target = {
+            let state = self.state.lock().await;
+            self.own_device_route(&state, peer).ok_or("no authenticated own-device session transport")?
+        };
+        let network = self.network.as_ref().ok_or("network unavailable")?;
+        let reservation = network.reserve_shared(peer, Some(target.generation), bytes).await?;
+        let pending = {
+            let state = self.state.lock().await;
+            {
+                let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+                if !own_device_generation_authorized(&state, &target, accounts.get(&peer),
+                    self.file_payload_received_hello.observed(&peer)) { return Err("own-device session authorization changed".into()); }
+            }
+            let valid = if scoped_operation {
+                self.operation_request_peer_is_current(&state, session, peer)
+            } else {
+                state.sessions.iter().any(|current| Self::same_session_identity(current, session)
+                    && matches!(current.status, SessionStatus::Requested | SessionStatus::Open))
+                    && state.session_routes.get(&session.id).is_some_and(|routes| routes.iter().any(|route| {
+                        route.initiated_by_local && route.account_public_key == target.account
+                            && route.device_id.as_deref() == Some(device_id.as_str())
+                            && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+                    }))
+            };
+            if !valid { return Err("own-device session request is no longer current".into()); }
+            // Recheck account mapping at commit after the route predicate. The
+            // latter may itself look up peer_accounts, so do not hold a write-prone
+            // RwLock read guard recursively across it.
+            let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
+            if !own_device_generation_authorized(&state, &target, accounts.get(&peer),
+                self.file_payload_received_hello.observed(&peer)) { return Err("own-device session authorization changed".into()); }
+            reservation.commit()?
+        };
+        pending.wait().await
+    }
+
     // Group recipients retain their existing ACL route; local-only recipients
     // never enter the unbound generic transport list. Strict folder publication
     // requires each captured route to succeed, ordinary broadcasts retain any
@@ -11645,16 +11708,9 @@ impl CenteralService {
                     })
                     .filter_map(|member| decode_public_key(&member.public_key).ok()),
             ),
-            Target::Device { device_id } => {
-                let Some(network) = self.network.as_ref() else {
-                    return Vec::new();
-                };
-                decode_public_key(device_id)
-                    .ok()
-                    .filter(|device| network.is_connected(device))
-                    .into_iter()
-                    .collect()
-            }
+            Target::Device { device_id } => decode_public_key(device_id).ok()
+                .and_then(|device| self.own_device_route(state, device).map(|target| target.peer))
+                .into_iter().collect()
         }
     }
 
@@ -11785,6 +11841,12 @@ impl CenteralService {
                 // A newer route supersedes only this frame, not the rest of replay.
                 return Ok(());
             }
+        }
+        if let PeerFrame::SessionRequest { session, .. } = &frame
+            && matches!(session.target, Target::Device { .. })
+        {
+            let [peer] = peers else { return Err("own-device session requires its exact transport".into()) };
+            return self.send_own_session_request(*peer, session, bytes, false).await;
         }
         self.send_transport_bytes_to(peers, bytes).await
     }
@@ -19065,6 +19127,11 @@ impl Handler for CenteralService {
                     return *response;
                 }
                 let peers = self.resolve_target_transports(&state, &target);
+                let own_target = match &target {
+                    Target::Device { device_id } => decode_public_key(device_id).ok()
+                        .and_then(|peer| self.own_device_route(&state, peer)),
+                    _ => None,
+                };
                 let local_delivery = Self::target_includes_local(&state, &target);
                 if local_delivery {
                     // Encode the remote copy before moving the only payload buffer into the
@@ -19130,7 +19197,13 @@ impl Handler for CenteralService {
                     Ok(encoded) => encoded,
                     Err(error) => return rejected("network", &error),
                 };
-                match self.send_transport_bytes(peers, bytes).await {
+                let sent = if matches!(target, Target::Device { .. }) {
+                    match own_target {
+                        Some(target) => self.send_own_device_bytes(&target, bytes, false).await,
+                        None => Err("no authenticated own device transport".into()),
+                    }
+                } else { self.send_transport_bytes(peers, bytes).await };
+                match sent {
                     Ok(()) => Response::Applied,
                     Err(error) => rejected("network", &error),
                 }
@@ -39112,6 +39185,45 @@ mod tests {
         service.handle_resource_mutation_chunk(peer, "".into(), resource.clone(), mutation_id.clone(),
             ResourceMutationChunkKind::FilePut { path: "private.txt".into() }, 0, 2, b"first".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.contains_key(&(peer, mutation_id)));
+    }
+
+    #[tokio::test]
+    async fn targeted_device_requires_same_account_at_message_and_session_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let app = "targeted-device.test";
+        let protocol = "targeted-device/v1";
+        assert!(matches!(service.handle(app, Request::RegisterApp(AppRegistration { display_name: "Device fixture".into(), protocols: vec![protocol.into()] })).await, Response::App(_)));
+        let peer = [37; 32]; let foreign = hex::encode([38; 32]);
+        let (local, device) = {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord { id: hex::encode(peer), name: "Previously linked".into(), platform: "test".into(), added_at: 1, last_seen_at: 1, current: false, revoked: false });
+            upsert_person(&mut state.people, &foreign, ConnectionStatus::Connected);
+            prepare_account_state_revision_in_place(&mut state).unwrap();
+            service.persist(&state).unwrap();
+            (state.local_public_key.clone(), state.current_device_id.clone())
+        };
+        service.peer_accounts.write().unwrap().insert(peer, foreign.clone());
+        let target = Target::Device { device_id: device };
+        let route = SessionRoute { account_public_key: local.clone(), device_id: Some(hex::encode(peer)), initiated_by_local: true, status: SessionStatus::Open, controlled: None };
+        assert!(!service.route_matches_peer(&route, peer));
+        let message = || PeerFrame::Message { app_id: app.into(), target: target.clone(), protocol: protocol.into(), payload: b"private-device".to_vec() };
+        let session = SessionRecord { id: "exact-device-session".into(), owner_app: app.into(), target: target.clone(), protocol: protocol.into(), transport: SessionTransport::ReliableStream, status: SessionStatus::Requested, metadata: BTreeMap::new(), created_at: 1 };
+        let before = serde_json::to_value(&*service.state.lock().await).unwrap();
+        assert!(service.peer_is_trusted(peer).await);
+        service.handle_peer_frame(peer, message()).await;
+        service.handle_peer_frame(peer, PeerFrame::SessionRequest { app_id: app.into(), session: session.clone() }).await;
+        assert_eq!(serde_json::to_value(&*service.state.lock().await).unwrap(), before);
+        service.handle_peer_frame(peer, PeerFrame::Message { app_id: app.into(), target: Target::Account { public_key: local.clone() }, protocol: protocol.into(), payload: b"ordinary-account".to_vec() }).await;
+        assert_ne!(serde_json::to_value(&*service.state.lock().await).unwrap(), before);
+        bind_fixture_own_device(&service, peer).await;
+        assert!(service.route_matches_peer(&route, peer));
+        service.handle_peer_frame(peer, message()).await;
+        service.handle_peer_frame(peer, PeerFrame::SessionRequest { app_id: app.into(), session: session.clone() }).await;
+        let state = service.state.lock().await;
+        assert!(state.sessions.iter().any(|s| s.id == session.id));
+        assert!(state.session_routes[&session.id].iter().any(|r| r.account_public_key == local && r.device_id.as_deref() == Some(hex::encode(peer).as_str())));
+        assert!(state.events.get(app).unwrap().iter().any(|e| matches!(&e.event, Event::Message { payload, .. } if payload == b"private-device")));
     }
 
     #[tokio::test]

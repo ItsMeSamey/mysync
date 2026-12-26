@@ -7492,6 +7492,7 @@ impl CenteralService {
         let Target::Device { device_id } = &expected.target else { return false };
         let peer = hex::encode(target.peer);
         if context.provider_generation.as_str() != self.provider_write_generation.as_ref()
+            || local_integration::with_session_write_grant(self, state, &expected.id, Ok).ok() != Some(context.local_policy_revision)
             || context.expected_account != state.local_public_key
             || context.expected_local_device != state.current_device_id
             || context.session_id != expected.id || context.session_created_at != expected.created_at
@@ -7516,6 +7517,7 @@ impl CenteralService {
         let target = self.open_session_payload_route(state, session, peer)?;
         let context = SessionWriteContext {
             provider_generation: self.provider_write_generation.to_string(),
+            local_policy_revision: local_integration::with_session_write_grant(self, state, &session.id, Ok).ok()?,
             expected_account: state.local_public_key.clone(), expected_local_device: state.current_device_id.clone(),
             session_id: session.id.clone(), session_created_at: session.created_at,
             expected_peer_device: hex::encode(peer), expected_protocol: session.protocol.clone(),
@@ -7541,7 +7543,12 @@ impl CenteralService {
                 self.file_payload_received_hello.observed(&target.peer)) {
                 return Err("open session route, account, or transport changed".into());
             }
-            reservation.commit()?
+            if let Some(context) = context {
+                local_integration::with_session_write_grant(self, &state, &expected.id, |revision| {
+                    if revision != context.local_policy_revision { return Err("package session write grant changed".into()); }
+                    reservation.commit()
+                })?
+            } else { reservation.commit()? }
         };
         pending.wait().await
     }
@@ -39441,14 +39448,15 @@ mod tests {
             let session = SessionRecord { id: "context-id".into(), owner_app: app.into(), target: Target::Device { device_id: hex::encode(peer) }, protocol: protocol.into(), transport: SessionTransport::ReliableStream, status: SessionStatus::Open, metadata: BTreeMap::new(), created_at: 5 };
             state.sessions.push(session.clone()); state.session_routes.insert(session.id.clone(), vec![SessionRoute { controlled: None, account_public_key: account.clone(), device_id: Some(hex::encode(peer)), initiated_by_local: true, status: SessionStatus::Open }]);
             let target = PeerReplayRequest { peer, generation: 7, account: account.clone(), sessions: false };
-            let context = SessionWriteContext { provider_generation: service.provider_write_generation.to_string(), expected_account: account, expected_local_device: state.current_device_id.clone(), session_id: session.id.clone(), session_created_at: session.created_at, expected_peer_device: hex::encode(peer), expected_protocol: protocol.into(), expected_initiated_by_local: true, peer_transport_generation: 7 };
+            let context = SessionWriteContext { provider_generation: service.provider_write_generation.to_string(), local_policy_revision: None, expected_account: account, expected_local_device: state.current_device_id.clone(), session_id: session.id.clone(), session_created_at: session.created_at, expected_peer_device: hex::encode(peer), expected_protocol: protocol.into(), expected_initiated_by_local: true, peer_transport_generation: 7 };
             assert!(service.session_write_context_matches(&state, &session, &target, &context));
-            for mutate in [0, 1, 2, 3, 4, 5, 6, 7] {
+            for mutate in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
                 let mut stale = context.clone();
                 match mutate { 0 => stale.provider_generation.push('x'), 1 => stale.expected_account = hex::encode([46; 32]),
                     2 => stale.expected_local_device = hex::encode([47; 32]), 3 => stale.session_created_at += 1,
                     4 => stale.expected_peer_device = hex::encode([48; 32]), 5 => stale.expected_protocol.push('x'),
-                    6 => stale.expected_initiated_by_local = false, _ => stale.peer_transport_generation += 1 }
+                    6 => stale.expected_initiated_by_local = false, 7 => stale.peer_transport_generation += 1,
+                    _ => stale.local_policy_revision = Some(1) }
                 assert!(!service.session_write_context_matches(&state, &session, &target, &stale));
             }
             (session, target, context)

@@ -358,6 +358,8 @@ pub struct SessionPeerRecord {
 #[serde(deny_unknown_fields)]
 pub struct SessionWriteContext {
     pub provider_generation: String,
+    /// Android local package grant revision; absent for direct desktop SDK clients.
+    pub local_policy_revision: Option<u64>,
     pub expected_account: String,
     pub expected_local_device: String,
     pub session_id: String,

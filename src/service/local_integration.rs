@@ -1071,6 +1071,27 @@ pub(super) fn owned_udp_operation_namespace(
         == Some(principal)
 }
 
+// A typed session write is a local package mutation, not cleanup/observation.
+// Keep the package slot lock through the nonawaiting writer commit so regrant or
+// revoke cannot replace the original principal/grant after admission. State is
+// already locked by the caller; other observation paths use try_lock for reverse
+// ordering and the package-control path releases slots before awaiting state.
+pub(super) fn with_session_write_grant<T>(service: &CenteralService, state: &ServiceState,
+    session_id: &str, action: impl FnOnce(Option<u64>) -> Result<T, String>) -> Result<T, String> {
+    if service.local_package_cleanup { return Err("cleanup cannot authorize a session write".into()); }
+    let Some(principal) = service.local_package_principal.as_ref() else { return action(None) };
+    let owner = service.local_package_owner.as_ref().ok_or("original package grant unavailable")?;
+    let policy = &owner.policy;
+    let slots = service.local_integrations.packages.lock().map_err(|_| "package grant unavailable")?;
+    let slot = slots.get(&(policy.account_id.clone(), policy.package_name.clone())).ok_or("package grant retired")?;
+    if service.local_integrations.closed.load(Ordering::Acquire) || slot.pending.is_some()
+        || !Arc::ptr_eq(&slot.applied, owner) || !owner.open.load(Ordering::Acquire)
+        || policy.status != LocalPolicyStatus::Active || policy.principal() != *principal
+        || policy.account_id != state.local_public_key || !connections::session_allowed(state, policy, session_id)
+    { return Err("package session write grant changed".into()); }
+    action(Some(policy.revision))
+}
+
 pub(super) fn owned_udp_admission_open(service: &CenteralService) -> bool {
     if service.local_package_cleanup {
         return false;

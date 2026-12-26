@@ -16175,14 +16175,14 @@ impl CenteralService {
         }
         // Only the ordinary, single-peer Send path opts in. Keep fanout and replay
         // on their original implementation. Pin once for every fragment of this write.
-        if let (Some(tag), [target], Some(network)) = (file_app_tag, bindings.as_slice(), &self.network)
+        if let (Some(tag), [target]) = (file_app_tag, bindings.as_slice())
             && self.peer_replay_target.is_none()
             && self.peer_event_generation.is_none()
             && self.file_payload_negotiated(&target.peer, target.generation)
             && self.file_payload_route_open(&session_id, target.peer).await
         {
             return match self
-                .send_file_payload_chunks(network, (target.peer, target.generation), tag, &session_id, &payload)
+                .send_file_payload_chunks_bound(&expected_session, target, tag, &payload)
                 .await
             {
                 Ok(()) => Response::Applied,

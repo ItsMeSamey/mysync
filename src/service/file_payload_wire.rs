@@ -32,6 +32,9 @@ impl super::CenteralService {
                 == Some(&route.account_public_key)
     }
 
+    // Test entry for the existing obsolete-writer regression. Production sends
+    // keep the original session identity and route from the request admission.
+    #[cfg(test)]
     pub(super) async fn send_file_payload_chunks(
         &self,
         network: &crate::net::Swarm,
@@ -50,6 +53,17 @@ impl super::CenteralService {
                 .ok_or("file session route changed")?;
             (expected, target)
         };
+        self.send_file_payload_chunks_bound(&expected, &target, tag, payload).await
+    }
+
+    pub(super) async fn send_file_payload_chunks_bound(
+        &self, expected: &super::SessionRecord, target: &super::PeerReplayRequest,
+        tag: u8, payload: &[u8],
+    ) -> Result<(), String> {
+        if !eligible(expected) || APPS.get(usize::from(tag)).copied() != Some(expected.owner_app.as_str()) {
+            return Err("file payload session or application changed".into());
+        }
+        let session = expected.id.as_str();
         // An empty stream write still has one payload frame on the original path.
         let fragments = payload
             .chunks(MAX_TUNNEL_STREAM_CHUNK)
@@ -58,7 +72,7 @@ impl super::CenteralService {
             let size = size(session, chunk).ok_or("invalid file session payload")?;
             let _permit = self.reserve_peer_frame_serialization(size).await?;
             let bytes = encode(tag, session, chunk).ok_or("invalid file session payload")?;
-            self.send_open_session_bytes(&expected, &target, bytes.into(), super::OpenSessionWire::File).await?;
+            self.send_open_session_bytes(expected, target, bytes.into(), super::OpenSessionWire::File).await?;
         }
         Ok(())
     }

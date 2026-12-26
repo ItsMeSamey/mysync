@@ -47,6 +47,8 @@ pub struct AppRecord {
 /// Providers which do not negotiate account-only capability must not receive it.
 pub const ACCOUNT_ONLY_RESOURCE_SCOPE_KEY: &str = "centeral.access_scope";
 pub const ACCOUNT_ONLY_RESOURCE_SCOPE_V1: &str = "account_only_v1";
+/// Reserved resource ID namespace. Keeps tombstone identity private without an extra index.
+pub const ACCOUNT_ONLY_RESOURCE_ID_PREFIX: &str = "account-only-v1:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRegistration {

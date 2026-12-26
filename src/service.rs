@@ -1328,7 +1328,7 @@ impl<'a> GroupSyncFrameRef<'a> {
         let group = if resource_keys.len() == before {
             Cow::Borrowed(group)
         } else {
-            let mut filtered = group.clone();
+            let mut filtered = (*group).clone();
             filtered.resources.retain(|key| resource_keys.contains(&(key.app_id.as_str(), key.resource_id.as_str())));
             Cow::Owned(filtered)
         };
@@ -10387,8 +10387,9 @@ impl CenteralService {
     }
 
     fn account_folder_keys_for_peer(state: &ServiceState, include_private: bool) -> Option<HashSet<(&str, &str)>> {
-        (!include_private && state.resources.iter().any(|resource| account_only_resource(resource)
-            && matches!(resource.kind, ResourceKind::Hyperdrive | ResourceKind::BlobStore)))
+        (!include_private && (!state.folder_advertisements.is_empty() || !state.folder_upload_offers.is_empty()
+            || !state.folder_upload_alternates.is_empty())
+            && state.resources.iter().any(account_only_resource))
             .then(|| state.resources.iter().filter(|resource| !account_only_resource(resource))
                 .map(|resource| (resource.key.app_id.as_str(), resource.key.resource_id.as_str())).collect())
     }
@@ -39197,8 +39198,15 @@ mod tests {
         own_event.peer_event_generation = Some((peer, 11));
         service.account_scope_received_hello.record_authenticated(peer, 10, true);
         assert!(!own_event.scope_capable_incoming(peer));
+        let private_chunk = "ef".repeat(32);
+        own_event.handle_resource_mutation_chunk(peer, "".into(), protected.clone(), private_chunk.clone(),
+            ResourceMutationChunkKind::CoreBlock, 0, 2, b"chunk".to_vec()).await;
+        assert!(service.pending_resource_mutations.lock().await.is_empty());
         service.account_scope_received_hello.record_authenticated(peer, 11, true);
         assert!(own_event.scope_capable_incoming(peer));
+        own_event.handle_resource_mutation_chunk(peer, "".into(), protected.clone(), private_chunk.clone(),
+            ResourceMutationChunkKind::CoreBlock, 0, 2, b"chunk".to_vec()).await;
+        assert!(service.pending_resource_mutations.lock().await.remove(&(peer, private_chunk)).is_some());
         assert_eq!(service.handle(app, Request::KvPut { resource_id: "account-only-v1:protected".into(), key: "k".into(), value: b"owner".to_vec() }).await, Response::Applied);
         let id = "cd".repeat(32);
         let block = centeral_core::kv::KvOp::put("k", b"foreign".to_vec(), centeral_core::kv::Revision { counter: 999, writer: foreign }).unwrap().encode().unwrap();
@@ -51754,7 +51762,7 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
                 tcp_window_v1: false,
                 vpn_packet_v1: false,
                 file_payload_v1: false,
-            account_only_v1: false,
+                account_only_v1: false,
                 late_lan_prepare_v1: false,
                 late_lan_activate_v1: false,
                 late_lan_refresh_v1: false,

@@ -7336,6 +7336,9 @@ impl CenteralService {
         target: &Target,
         peer: [u8; 32],
     ) -> bool {
+        if matches!(target, Target::Device { .. } | Target::AccountDevice { .. }) && route.device_id.is_none() {
+            return false;
+        }
         if route.initiated_by_local
             && let Target::AccountDevice {
                 public_key,
@@ -7385,6 +7388,9 @@ impl CenteralService {
             let mut direct_devices = Vec::new();
             for route in routes {
                 if open_only && route.status != SessionStatus::Open {
+                    continue;
+                }
+                if matches!(session.target, Target::Device { .. } | Target::AccountDevice { .. }) && route.device_id.is_none() {
                     continue;
                 }
                 if route.initiated_by_local
@@ -7445,7 +7451,12 @@ impl CenteralService {
                 || stored.device_id.as_deref().is_some_and(|device| device != device_id)
             { return false; }
             if !stored.initiated_by_local {
+                // The target of an incoming directed session identifies us, not
+                // its initiating peer. Retain the exact device origin; a legacy
+                // missing device must never broadcast a reply to all account peers.
                 return Self::incoming_target_allowed(state, &route.account, &expected.target)
+                    && (!matches!(expected.target, Target::Device { .. } | Target::AccountDevice { .. })
+                        || stored.device_id.as_deref() == Some(device_id.as_str()))
                     && (!matches!(expected.target, Target::Device { .. }) || linked_device_for_account(state, route.peer, &route.account));
             }
             match &expected.target {
@@ -7495,15 +7506,8 @@ impl CenteralService {
     }
 
     fn open_session_transport_generation(&self, state: &ServiceState, session_id: &str, peer: [u8; 32]) -> Option<u64> {
-        let generation = self.network.as_ref()?.connection_generation(&peer)?;
-        let account = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner()).get(&peer)?.clone();
-        if !trusted_peer_in_state(state, peer, &account)
-            || !self.file_payload_received_hello.observed(&peer).is_some_and(|(observed, _)| observed == generation) {
-            return None;
-        }
         let session = state.sessions.iter().find(|session| session.id == session_id && session.status == SessionStatus::Open)?;
-        state.session_routes.get(session_id)?.iter().any(|route| route.status == SessionStatus::Open
-            && self.session_route_matches_peer(route, &session.target, peer)).then_some(generation)
+        self.open_session_payload_route(state, session, peer).map(|route| route.generation)
     }
 
     async fn resolve_session_peers(&self, session_id: &str) -> Vec<[u8; 32]> {
@@ -39379,6 +39383,11 @@ mod tests {
         state.sessions[0] = session.clone(); state.session_routes.get_mut(&session.id).unwrap()[0].initiated_by_local = false;
         assert!(CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
         assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&foreign), Some((8, true))));
+        state.session_routes.get_mut(&session.id).unwrap()[0].device_id = None;
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
+        state.session_routes.get_mut(&session.id).unwrap()[0].device_id = Some(hex::encode([43; 32]));
+        assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
+        state.session_routes.get_mut(&session.id).unwrap()[0].device_id = Some(hex::encode(peer));
         state.session_routes.get_mut(&session.id).unwrap()[0].status = SessionStatus::Closed;
         assert!(!CenteralService::open_session_payload_allowed(&state, &session, &target, Some(&local), Some((7, true))));
     }

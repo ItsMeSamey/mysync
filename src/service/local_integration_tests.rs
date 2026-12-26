@@ -257,6 +257,107 @@ async fn generic_udp_admission_claims_exact_package_namespace_and_rule() {
 }
 
 #[tokio::test]
+async fn pairing_device_admin_rechecks_original_package_at_each_durable_or_queue_admission() {
+    use centeral_sdk::protocol::{DevicePairingReview, DevicePairingRequestRecord, DeviceRecord};
+    let (_tmp, mut service) = fixture().await;
+    {
+        let mut state = service.state.lock().await;
+        state.current_device_id = DEVICE.into();
+        state.devices = vec![DeviceRecord {
+            id: DEVICE.into(), name: "Synthetic current".into(), platform: "test".into(),
+            added_at: 1, last_seen_at: 1, current: true, revoked: false,
+        }];
+        service.persist(&state).unwrap();
+    }
+    let mut p = policy(1);
+    p.scopes = BTreeSet::from([LocalIntegrationScope::DeviceAdmin]);
+    p.connection_rules.clear();
+    let owner = Arc::new(Owner::new(p.clone()));
+    let key = (ACCOUNT.to_owned(), p.package_name.clone());
+    service.local_package_principal = Some(principal());
+    service.local_package_owner = Some(owner.clone());
+    service.local_integrations.packages.lock().unwrap().insert(key.clone(), Slot {
+        applied: owner.clone(), pending: None,
+    });
+
+    let admitted = std::cell::Cell::new(0);
+    let attempt = |service: &CenteralService, account: &str| {
+        let _grant = device_admin_grant(service, account)?;
+        // Actual queue commit owns this same slot guard, so concurrent
+        // replacement/revoke cannot pass before its linearization.
+        assert!(service.local_integrations.packages.try_lock().is_err());
+        admitted.set(admitted.get() + 1);
+        Ok::<(), String>(())
+    };
+    assert!(attempt(&service, ACCOUNT).is_ok());
+    assert_eq!(admitted.get(), 1);
+    let list = || Request::ListDevicePairingReviews {
+        expected_account: ACCOUNT.into(), expected_device: DEVICE.into(),
+    };
+    assert!(matches!(service.handle(&p.package_name, list()).await,
+        Response::DevicePairingReviews(_)));
+
+    // Original owner still reports open while a pending control revision
+    // is enough to block an asynchronously reserved subsequent queue action.
+    service.local_integrations.packages.lock().unwrap().get_mut(&key).unwrap().pending = Some(p.clone());
+    assert!(owner.open.load(Ordering::Acquire));
+    assert!(attempt(&service, ACCOUNT).is_err());
+    assert_eq!(admitted.get(), 1);
+    let before = {
+        let state = service.state.lock().await;
+        (state.device_invites.len(), state.device_pairing_requests.len(), state.devices.len())
+    };
+    for request in [
+        list(),
+        Request::CreateDeviceInviteExact {
+            expected_account: ACCOUNT.into(), expected_device: DEVICE.into(), expires_in_ms: 5000,
+        },
+        Request::RespondToDevicePairingExact { accept: true, review: DevicePairingReview {
+            account_public_key: ACCOUNT.into(), current_device_id: DEVICE.into(),
+            revision: "synthetic-retired-review".into(), request: DevicePairingRequestRecord {
+                id: PEER.into(), device_name: "Synthetic peer".into(), platform: "test".into(),
+                requested_at: 1, expires_at: u64::MAX,
+            },
+        }},
+        Request::RespondToDevicePairing { request_id: PEER.into(), accept: true },
+    ] {
+        // Action preflight must fail on the actual Handler before lookup,
+        // enrollment or network use; no peer network exists in this fixture.
+        assert!(matches!(service.handle(&p.package_name, request).await,
+            Response::Error { code, .. } if code == "permission"));
+    }
+    let after = {
+        let state = service.state.lock().await;
+        (state.device_invites.len(), state.device_pairing_requests.len(), state.devices.len())
+    };
+    assert_eq!(before, after);
+    let replacement = Arc::new(Owner::new(p.clone()));
+    {
+        let mut slots = service.local_integrations.packages.lock().unwrap();
+        let slot = slots.get_mut(&key).unwrap(); slot.pending = None; slot.applied = replacement;
+    }
+    // Even same policy/revision is not the original owner Arc.
+    assert!(attempt(&service, ACCOUNT).is_err());
+    service.local_integrations.packages.lock().unwrap().get_mut(&key).unwrap().applied = owner.clone();
+    owner.open.store(false, Ordering::Release);
+    assert!(attempt(&service, ACCOUNT).is_err());
+    owner.open.store(true, Ordering::Release);
+    assert!(attempt(&service, PEER).is_err());
+    service.local_package_cleanup = true;
+    assert!(attempt(&service, ACCOUNT).is_err());
+    service.local_package_cleanup = false;
+    service.local_package_principal.as_mut().unwrap().uid += 1;
+    assert!(attempt(&service, ACCOUNT).is_err());
+    service.local_package_principal = Some(principal());
+    let unrelated = Arc::new(Owner::new(policy(2)));
+    service.local_package_owner = Some(unrelated.clone());
+    service.local_integrations.packages.lock().unwrap().get_mut(&key).unwrap().applied = unrelated;
+    assert!(attempt(&service, ACCOUNT).is_err());
+    assert_eq!(admitted.get(), 1);
+    close(service).await;
+}
+
+#[tokio::test]
 async fn retained_udp_child_admission_rechecks_live_package_owner() {
     let (_tmp, mut service) = fixture().await;
     let mut p = policy(1);

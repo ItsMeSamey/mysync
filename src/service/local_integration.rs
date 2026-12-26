@@ -1074,15 +1074,24 @@ pub(super) fn owned_udp_operation_namespace(
         == Some(principal)
 }
 
-// A typed session write is a local package mutation, not cleanup/observation.
-// Keep the package slot lock through the nonawaiting writer commit so regrant or
-// revoke cannot replace the original principal/grant after admission. State is
-// already locked by the caller; other observation paths use try_lock for reverse
-// ordering and the package-control path releases slots before awaiting state.
-pub(super) fn with_session_write_grant<T>(service: &CenteralService, state: &ServiceState,
-    session_id: &str, action: impl FnOnce(Option<u64>) -> Result<T, String>) -> Result<T, String> {
-    if service.local_package_cleanup { return Err("cleanup cannot authorize a session write".into()); }
-    let Some(principal) = service.local_package_principal.as_ref() else { return action(None) };
+// An original package mutation must not survive regrant, revoke, or cleanup.
+// The caller already holds ServiceState; reverse observation uses try_lock and
+// package control releases slots before awaiting state. Durable callers hand
+// the grant to persist_with_commit_guard, which drops it immediately after
+// the write, before owner revalidation/notification.
+pub(super) struct ActivePackageGrant<'a> {
+    _slot: Option<std::sync::MutexGuard<'a, BTreeMap<(String, String), Slot>>>,
+    revision: Option<u64>,
+}
+
+fn active_package_grant<'a>(
+    service: &'a CenteralService, account: &str, cleanup_error: &str, changed_error: &str,
+    authorized: impl FnOnce(&LocalIntegrationPolicy) -> bool,
+) -> Result<ActivePackageGrant<'a>, String> {
+    if service.local_package_cleanup { return Err(cleanup_error.into()); }
+    let Some(principal) = service.local_package_principal.as_ref() else {
+        return Ok(ActivePackageGrant { _slot: None, revision: None });
+    };
     let owner = service.local_package_owner.as_ref().ok_or("original package grant unavailable")?;
     let policy = &owner.policy;
     let slots = service.local_integrations.packages.lock().map_err(|_| "package grant unavailable")?;
@@ -1090,9 +1099,29 @@ pub(super) fn with_session_write_grant<T>(service: &CenteralService, state: &Ser
     if service.local_integrations.closed.load(Ordering::Acquire) || slot.pending.is_some()
         || !Arc::ptr_eq(&slot.applied, owner) || !owner.open.load(Ordering::Acquire)
         || policy.status != LocalPolicyStatus::Active || policy.principal() != *principal
-        || policy.account_id != state.local_public_key || !connections::session_allowed(state, policy, session_id)
-    { return Err("package session write grant changed".into()); }
-    action(Some(policy.revision))
+        || policy.account_id != account || !authorized(policy)
+    { return Err(changed_error.into()); }
+    Ok(ActivePackageGrant { _slot: Some(slots), revision: Some(policy.revision) })
+}
+
+pub(super) fn with_session_write_grant<T>(service: &CenteralService, state: &ServiceState,
+    session_id: &str, action: impl FnOnce(Option<u64>) -> Result<T, String>) -> Result<T, String> {
+    let grant = active_package_grant(service, &state.local_public_key,
+        "cleanup cannot authorize a session write", "package session write grant changed",
+        |policy| connections::session_allowed(state, policy, session_id))?;
+    let result = action(grant.revision);
+    drop(grant);
+    result
+}
+
+/// Desktop/built-in OS-user authority is unchanged. An Android package
+/// needs its original active DeviceAdmin slot at each durable or queue
+/// admission, not merely at asynchronous dispatch entry.
+pub(super) fn device_admin_grant<'a>(service: &'a CenteralService, account: &str)
+    -> Result<ActivePackageGrant<'a>, String> {
+    active_package_grant(service, account,
+        "cleanup cannot authorize device pairing", "package device admin grant changed",
+        |policy| policy.scopes.contains(&LocalIntegrationScope::DeviceAdmin))
 }
 
 pub(super) fn owned_udp_admission_open(service: &CenteralService) -> bool {

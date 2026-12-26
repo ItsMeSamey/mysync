@@ -18293,6 +18293,10 @@ impl Handler for CenteralService {
             }
             Request::ListDevicePairingReviews { expected_account, expected_device } => {
                 let state = self.state.lock().await;
+                let _grant = match local_integration::device_admin_grant(self, &state.local_public_key) {
+                    Ok(grant) => grant,
+                    Err(error) => return rejected("permission", &error),
+                };
                 if !exact_pairing_owner(&state, &expected_account, &expected_device) {
                     return rejected("owner_changed", "device pairing owner changed");
                 }
@@ -18329,6 +18333,10 @@ impl Handler for CenteralService {
                     return rejected("invite_expiry", "invite expiry overflowed the clock range");
                 };
                 let mut state = self.state.lock().await;
+                let grant = match local_integration::device_admin_grant(self, &state.local_public_key) {
+                    Ok(grant) => grant,
+                    Err(error) => return rejected("permission", &error),
+                };
                 if owner.as_ref().is_some_and(|(account, device)| !exact_pairing_owner(&state, account, device)) {
                     return rejected("owner_changed", "device pairing owner changed");
                 }
@@ -18376,7 +18384,7 @@ impl Handler for CenteralService {
                     code: invite.code.clone(),
                     admission_owner: Some(admission_owner.clone()),
                 });
-                if let Err(error) = self.persist(&state) {
+                if let Err(error) = self.persist_with_commit_guard(&state, grant) {
                     state.device_invites = previous_invites;
                     if let Some(previous) = previous_generation { state.pairing_owner_generation = previous; }
                     return rejected("storage", &error);
@@ -18397,15 +18405,37 @@ impl Handler for CenteralService {
                     return rejected("network", &error);
                 }
                 invite.endpoints = network.local_endpoints().await;
-                let state = self.state.lock().await;
-                if !pairing_admission_current(&state, Some(&admission_owner))
-                    || !state.device_invites.iter().any(|stored| stored.code_hash == code_hash
-                        && stored.admission_owner.as_ref() == Some(&admission_owner)
-                        && stored.expires_at > unix_millis())
-                {
+                let mut state = self.state.lock().await;
+                let final_admission = local_integration::device_admin_grant(self, &state.local_public_key)
+                    .map(|_grant| pairing_admission_current(&state, Some(&admission_owner))
+                        && state.device_invites.iter().any(|stored| stored.code_hash == code_hash
+                            && stored.admission_owner.as_ref() == Some(&admission_owner)
+                            && stored.expires_at > unix_millis()));
+                if !matches!(&final_admission, Ok(true)) {
+                    // This code has never been returned. Retire only this exact
+                    // just-created capability, even if its original package
+                    // grant closed after the durable admission.
+                    let mut rollback_error = None;
+                    if state.device_invites.iter().any(|stored| stored.code_hash == code_hash
+                        && stored.admission_owner.as_ref() == Some(&admission_owner)) {
+                        let previous = state.device_invites.clone();
+                        state.device_invites.retain(|stored| !(stored.code_hash == code_hash
+                            && stored.admission_owner.as_ref() == Some(&admission_owner)));
+                        if let Err(error) = self.persist(&state) {
+                            state.device_invites = previous;
+                            rollback_error = Some(error);
+                        }
+                    }
                     drop(state);
                     let _ = network.unannounce_pairing_code(&invite.code).await;
-                    return rejected("owner_changed", "device pairing owner changed");
+                    if let Some(error) = rollback_error {
+                        self.schedule_pairing_invite_expiry(code_hash, invite.expires_at);
+                        return rejected("storage", &format!("pairing admission retired and invite rollback failed: {error}"));
+                    }
+                    return match final_admission {
+                        Err(error) => rejected("permission", &error),
+                        _ => rejected("owner_changed", "device pairing owner changed"),
+                    };
                 }
                 drop(state);
                 self.schedule_pairing_invite_expiry(code_hash, invite.expires_at);
@@ -18425,6 +18455,10 @@ impl Handler for CenteralService {
                 let now = unix_millis();
                 let (request, peer, frame, expired_peers, dispatch_owner, connection_generation) = {
                     let mut state = self.state.lock().await;
+                    let grant = match local_integration::device_admin_grant(self, &state.local_public_key) {
+                        Ok(grant) => grant,
+                        Err(error) => return rejected("permission", &error),
+                    };
                     let Some(index) = state
                         .device_pairing_requests
                         .iter()
@@ -18535,7 +18569,7 @@ impl Handler for CenteralService {
                         // possession of the account key with AccountHello. Keeping the invite and
                         // request pending until delivery succeeds makes a transient send failure
                         // safely retryable.
-                        if let Err(error) = self.persist(&state) {
+                        if let Err(error) = self.persist_with_commit_guard(&state, grant) {
                             state.device_pairing_requests = previous_requests;
                             if let Some(previous_devices) = previous_devices {
                                 state.devices = previous_devices;
@@ -18587,6 +18621,10 @@ impl Handler for CenteralService {
                     // Commit the exact reserved connection queue under the same
                     // state lock as account/device changes and revocation.
                     // No network wait while holding that lock.
+                    let _grant = match local_integration::device_admin_grant(self, &state.local_public_key) {
+                        Ok(grant) => grant,
+                        Err(error) => return rejected("permission", &error),
+                    };
                     match reservation.commit() {
                         Ok(pending) => pending,
                         Err(error) => return rejected("network", &error),
@@ -18619,7 +18657,11 @@ impl Handler for CenteralService {
                     // accepted as an implicit acknowledgement if this frame is lost.
                     self.broadcast_devices().await;
                 }
-                Response::Applied
+                let state = self.state.lock().await;
+                match local_integration::device_admin_grant(self, &state.local_public_key) {
+                    Ok(_grant) => Response::Applied,
+                    Err(_) => rejected("permission", "pairing response was delivered, but the original package grant retired; do not retry automatically"),
+                }
             }
             Request::RenameDevice { device_id, name } => {
                 if name.trim().is_empty() {

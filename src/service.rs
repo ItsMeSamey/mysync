@@ -3816,11 +3816,17 @@ struct OwnedServiceTasks {
     joining: Mutex<()>,
 }
 
+// A linked transport key alone never grants privileges of the local account.
+// In particular a formerly linked key can prove a connected *different* account.
+fn linked_device_for_account(state: &ServiceState, peer: [u8; 32], account: &str) -> bool {
+    account == state.local_public_key
+        && state.devices.iter().any(|device| {
+            device.id == hex::encode(peer) && !device.revoked
+        })
+}
+
 fn trusted_peer_in_state(state: &ServiceState, peer: [u8; 32], account: &str) -> bool {
-    let device_id = hex::encode(peer);
-    state.devices.iter().any(|device| {
-        device.id == device_id && !device.revoked && account == state.local_public_key
-    }) || state
+    linked_device_for_account(state, peer, account) || state
         .people
         .iter()
         .any(|person| person.public_key == account && person.status == ConnectionStatus::Connected)
@@ -6177,10 +6183,7 @@ impl CenteralService {
                                     .flatten()
                                     .is_some()
                         }),
-                    }) || state
-                        .devices
-                        .iter()
-                        .any(|device| device.id == peer_device && !device.revoked)
+                    }) || linked_device_for_account(&state, peer, &peer_account)
                 })
                 .cloned()
         };
@@ -8617,13 +8620,9 @@ impl CenteralService {
             }
             member.public_key = key;
         }
-        let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
-        let own_device = state
-            .devices
-            .iter()
-            .any(|device| device.id == sender_device && !device.revoked);
+        let own_device = linked_device_for_account(&state, peer, &sender);
         let existing_index = state.groups.iter().position(|item| item.id == group.id);
         let group_id = group.id.clone();
         if existing_index.is_none() && state.groups.len() >= MAX_ACCOUNT_GROUPS {
@@ -9323,13 +9322,9 @@ impl CenteralService {
             tracing::warn!(peer = %hex::encode(peer), "ignored malformed or oversized account-state sync");
             return;
         }
-        let sender_device = hex::encode(peer);
+        let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
-        if !state
-            .devices
-            .iter()
-            .any(|device| device.id == sender_device && !device.revoked)
-        {
+        if !linked_device_for_account(&state, peer, &sender) {
             return;
         }
         let local_account = &state.local_public_key;
@@ -10345,13 +10340,9 @@ impl CenteralService {
         if group_id.is_empty() || group_id.len() > 1024 || revision.len() > 256 {
             return;
         }
-        let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
-        let own_device = state
-            .devices
-            .iter()
-            .any(|device| device.id == sender_device && !device.revoked);
+        let own_device = linked_device_for_account(&state, peer, &sender);
         let Some(group_index) = state.groups.iter().position(|group| group.id == group_id) else {
             if !own_device
                 || revision.is_empty()
@@ -10562,14 +10553,10 @@ impl CenteralService {
         // assembly buffer. The completed mutation is checked again by
         // `apply_resource_mutation` so authorization changes while chunks are in
         // flight cannot widen access.
-        let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         {
             let state = self.state.lock().await;
-            let own_device = state
-                .devices
-                .iter()
-                .any(|device| device.id == sender_device && !device.revoked);
+            let own_device = linked_device_for_account(&state, peer, &sender);
             let matching_group = state
                 .groups
                 .iter()
@@ -10758,7 +10745,6 @@ impl CenteralService {
             }
             _ => None,
         };
-        let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let resource_storage_id = storage_id(&resource.key);
         let _lifecycle_guard = self
@@ -10775,10 +10761,7 @@ impl CenteralService {
         };
         let (canonical_resource, missing_owner, resource_was_present_initially, bootstrap_guard) = {
             let mut state = self.state.lock().await;
-            let own_device = state
-                .devices
-                .iter()
-                .any(|device| device.id == sender_device && !device.revoked);
+            let own_device = linked_device_for_account(&state, peer, &sender);
             let matching_group = state
                 .groups
                 .iter()
@@ -12104,12 +12087,7 @@ impl CenteralService {
         };
         self.check_peer_replay().await?;
         let state = self.state.lock().await;
-        let device = hex::encode(target.peer);
-        let own_device = target.account == state.local_public_key
-            && state
-                .devices
-                .iter()
-                .any(|item| item.id == device && !item.revoked);
+        let own_device = linked_device_for_account(&state, target.peer, &target.account);
         let shared = state.groups.iter().any(|group| {
             group.id == group_id
                 && group.resources.contains(&resource.key)
@@ -12303,14 +12281,10 @@ impl CenteralService {
 
     async fn sync_peer_now(&self, peer: [u8; 32]) -> Result<(), String> {
         self.check_peer_replay().await?;
-        let peer_device = hex::encode(peer);
         let public_key = self.peer_account_id(peer);
         let (own_device, same_account, group_ids, resource_keys, devices) = {
             let state = self.state.lock().await;
-            let own_device = state
-                .devices
-                .iter()
-                .any(|device| device.id == peer_device && !device.revoked);
+            let own_device = linked_device_for_account(&state, peer, &public_key);
             let mut group_ids = Vec::new();
             // Deduplicate borrowed group resource keys while the state lock is held.
             // A resource shared through many groups should be cloned once for reconnect
@@ -12376,10 +12350,7 @@ impl CenteralService {
             };
             let bytes = {
                 let state = self.state.lock().await;
-                let own_device_now = state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == peer_device && !device.revoked);
+                let own_device_now = linked_device_for_account(&state, peer, &public_key);
                 if same_account && !own_device_now {
                     return Ok(());
                 }
@@ -12405,10 +12376,7 @@ impl CenteralService {
             self.check_peer_replay().await?;
             let Some((resource, group_id)) = ({
                 let state = self.state.lock().await;
-                let own_device_now = state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == peer_device && !device.revoked);
+                let own_device_now = linked_device_for_account(&state, peer, &public_key);
                 if same_account && !own_device_now {
                     return Ok(());
                 }
@@ -38740,6 +38708,56 @@ mod tests {
                 .status,
             SessionStatus::Closed
         );
+    }
+
+    #[tokio::test]
+    async fn connected_foreign_account_cannot_borrow_linked_device_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [17_u8; 32];
+        let foreign = "22".repeat(32);
+        let local = {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Synthetic old linked key".into(),
+                platform: "test".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            upsert_person(&mut state.people, &foreign, ConnectionStatus::Connected);
+            assert!(trusted_peer_in_state(&state, peer, &foreign));
+            assert!(!linked_device_for_account(&state, peer, &foreign));
+            assert!(linked_device_for_account(&state, peer, &local));
+            local
+        };
+        service.peer_accounts.write().unwrap().insert(peer, foreign.clone());
+        assert!(service.peer_is_trusted(peer).await);
+        let group_id = "foreign-unknown-tombstone";
+        service.handle_peer_frame(peer, PeerFrame::GroupDelete {
+            group_id: group_id.into(), revision: "1".into(),
+        }).await;
+        assert!(!service.state.lock().await.group_tombstones.contains_key(group_id));
+
+        // External group admin authority remains usable for its actual group.
+        let external_group = GroupRecord {
+            id: "external-shared-group".into(), name: "Shared".into(),
+            members: vec![GroupMember { public_key: foreign, role: GroupRole::Admin },
+                GroupMember { public_key: local.clone(), role: GroupRole::Member }],
+            resources: Vec::new(), created_at: 1,
+        };
+        service.apply_group_sync(peer, external_group.clone(), "1", Vec::new(), BTreeMap::new()).await;
+        assert!(service.state.lock().await.groups.iter().any(|g| g.id == external_group.id));
+
+        // Model the next authenticated generation with the correct account.
+        service.peer_accounts.write().unwrap().insert(peer, local);
+        service.handle_peer_frame(peer, PeerFrame::GroupDelete {
+            group_id: group_id.into(), revision: "1".into(),
+        }).await;
+        assert!(service.state.lock().await.group_tombstones.contains_key(group_id));
     }
 
     #[tokio::test]

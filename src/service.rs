@@ -486,6 +486,8 @@ use crate::backend::{BackendWorker, FileOperation, FileResult};
 
 mod retained_bind;
 mod runtime_retirement;
+mod reserved_registry_guard;
+mod reserved_admission;
 #[cfg(test)]
 mod runtime_retirement_integration_tests;
 pub use runtime_retirement::{RetirementRecord, RetirementStatus};
@@ -857,6 +859,10 @@ enum PeerFrame {
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         account_only_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        enrollment_control_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        owned_record_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         late_lan_prepare_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         late_lan_activate_v1: bool,
@@ -999,6 +1005,10 @@ enum PeerFrame {
         protocol: String,
         payload: Vec<u8>,
     },
+    EnrollmentControlV1{
+        control:reserved_admission::control_v1::Wire,
+    },
+    OwnedRecordV1{record:Box<reserved_admission::control_v1::records::Wire>},
     SessionRequest {
         app_id: String,
         session: SessionRecord,
@@ -3046,7 +3056,7 @@ impl GroupRevisionMetadata {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 struct SessionRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     controlled: Option<controlled::Stored>,
@@ -3055,6 +3065,26 @@ struct SessionRoute {
     initiated_by_local: bool,
     #[serde(default = "requested_session_status")]
     status: SessionStatus,
+}
+
+// Legacy wire/storage fields are unchanged. This internal reader rejects all
+// reserved families until a complete owner-bound admission/codec is enabled.
+#[derive(Deserialize)]
+struct LegacySessionRoute {
+    #[serde(default)]
+    controlled: Option<controlled::Stored>,
+    account_public_key: String,
+    device_id: Option<String>,
+    initiated_by_local: bool,
+    #[serde(default = "requested_session_status")]
+    status: SessionStatus,
+}
+impl<'de> Deserialize<'de> for SessionRoute {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row: LegacySessionRoute = reserved_registry_guard::deserialize(deserializer)?;
+        Ok(Self { controlled: row.controlled, account_public_key: row.account_public_key,
+            device_id: row.device_id, initiated_by_local: row.initiated_by_local, status: row.status })
+    }
 }
 
 fn requested_session_status() -> SessionStatus {
@@ -3247,8 +3277,39 @@ impl<'de> Deserialize<'de> for StoredEventRecord {
     }
 }
 
+// Context generations are volatile comparison identities; never persist them.
+// Keep the original Provider instance independently bound, and advance without
+// wrap only after an actual committed account/current-device transition.
+#[derive(Clone)]
+struct SessionWriteGeneration {
+    provider: Arc<str>,
+    current: Option<Arc<str>>,
+}
+
+impl SessionWriteGeneration {
+    fn new(provider: Arc<str>) -> Self {
+        Self { current: Some(provider.clone()), provider }
+    }
+
+    fn current_for(&self, provider: &Arc<str>) -> Option<&str> {
+        if !Arc::ptr_eq(&self.provider, provider) {
+            return None;
+        }
+        self.current.as_deref()
+    }
+
+    fn advance(&mut self) {
+        self.current = self.current.as_deref()
+            .and_then(|value| u128::from_str_radix(value, 16).ok())
+            .and_then(|value| value.checked_add(1))
+            .map(|next| Arc::from(format!("{next:032x}")));
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ServiceState {
+    #[serde(skip)]
+    session_write_generation: Option<SessionWriteGeneration>,
     #[serde(default)]
     local_package_bindings: local_integration::Bindings,
     #[serde(default)]
@@ -3334,7 +3395,7 @@ struct ServiceState {
     #[serde(default)]
     sessions: Vec<SessionRecord>,
     #[serde(default)]
-    session_routes: BTreeMap<String, Vec<SessionRoute>>,
+    session_routes: reserved_admission::SessionRouteStorage,
     #[serde(default)]
     tcp_v2_sessions: BTreeMap<String, tcp_v2_bridge::Stored>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4121,6 +4182,7 @@ pub struct CenteralService {
     vpn_packet_capabilities: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    enrollment_control:Arc<reserved_admission::control_v1::Runtime>,
     file_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     late_lan_outbound: Arc<Semaphore>,
     late_lan_inbound: Arc<Semaphore>,
@@ -4389,6 +4451,8 @@ impl CenteralService {
         // Preserve prior-generation uncertainty without recreating listeners
         // or sockets. Only new, explicitly admitted work can open an endpoint.
         let tcp_v2 = Arc::new(tcp_v2_bridge::Bridge::new(&state.tcp_v2_sessions));
+        let provider_write_generation: Arc<str> = Arc::from(new_id());
+        state.session_write_generation = Some(SessionWriteGeneration::new(provider_write_generation.clone()));
         Ok(Self {
             #[cfg(unix)]
             unregister_store,
@@ -4430,6 +4494,7 @@ impl CenteralService {
             vpn_packet_capabilities: Arc::default(),
             file_payload_received_hello: Arc::default(),
             account_scope_received_hello: Arc::default(),
+            enrollment_control:Arc::default(),
             file_payload_sent_hello: Arc::default(),
             late_lan_outbound: Arc::new(Semaphore::new(16)),
             late_lan_inbound: Arc::new(Semaphore::new(16)),
@@ -4437,7 +4502,7 @@ impl CenteralService {
             file_payload_capture: Arc::default(),
             managed_peer_reports: Arc::default(),
             persistent_forward_instance: new_id(),
-            provider_write_generation: Arc::from(new_id()),
+            provider_write_generation,
             incoming_tunnel_tasks: Arc::new(Mutex::new(HashMap::new())),
             tunnel_inputs: Arc::new(Mutex::new(HashMap::new())),
             tunnel_status: Arc::new(Mutex::new(HashMap::new())),
@@ -4522,7 +4587,12 @@ impl CenteralService {
             device.current = device.id == device_id;
         }
         match self.persist(&state) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(generation) = &mut state.session_write_generation {
+                    generation.advance();
+                }
+                Ok(())
+            }
             Err(error) => {
                 state.devices = previous_devices;
                 state.current_device_id = previous_current_device_id;
@@ -4668,6 +4738,7 @@ impl CenteralService {
                     self.vpn_packet_capabilities.disconnect(peer, previous);
                     self.file_payload_received_hello.disconnect(peer, previous);
                     self.account_scope_received_hello.disconnect(peer, previous);
+                    self.enrollment_control.disconnect(peer,previous);
                     self.file_payload_sent_hello.disconnect(peer, previous);
                     self.managed_peer_reports.disconnect(*peer, previous);
                 }
@@ -4684,6 +4755,7 @@ impl CenteralService {
                     self.file_payload_received_hello
                         .disconnect(peer, *generation);
                     self.account_scope_received_hello.disconnect(peer, *generation);
+                    self.enrollment_control.disconnect(peer,*generation);
                     self.file_payload_sent_hello.disconnect(peer, *generation);
                     self.managed_peer_reports.disconnect(*peer, *generation);
                     generations.remove(peer);
@@ -4801,6 +4873,14 @@ impl CenteralService {
         raw_file_payload: bool,
     ) {
         let frame = match frame {
+            PeerFrame::EnrollmentControlV1{control}=>{
+                reserved_admission::control_v1::receive(self,peer,control).await;
+                return;
+            }
+            PeerFrame::OwnedRecordV1{record}=>{
+                Box::pin(reserved_admission::control_v1::records::receive(self,peer,*record)).await;
+                return;
+            }
             PeerFrame::ResourceMutation {
                 group_id,
                 resource,
@@ -4955,6 +5035,8 @@ impl CenteralService {
                 vpn_packet_v1,
                 file_payload_v1,
                 account_only_v1,
+                enrollment_control_v1,
+                owned_record_v1,
                 late_lan_prepare_v1,
                 late_lan_activate_v1,
                 late_lan_refresh_v1,
@@ -5082,6 +5164,8 @@ impl CenteralService {
                     // Capability belongs to this verified transport generation,
                     // never a stored Hello or an earlier queued connection.
                     if let Some(generation) = self.tcp_v2_current_event_generation(peer) {
+                        self.enrollment_control.hello(peer,generation,*enrollment_control_v1&&trusted&&same_account);
+                        self.enrollment_control.record_hello(peer,generation,*owned_record_v1&&*enrollment_control_v1&&trusted&&same_account);
                         self.tcp_v2.hello_payload(
                             peer,
                             generation,
@@ -5767,6 +5851,8 @@ impl CenteralService {
             | PeerFrame::TcpSocketV2 { .. }
             | PeerFrame::ControlledStream { .. }
             | PeerFrame::AccountHello { .. }
+            | PeerFrame::EnrollmentControlV1 { .. }
+            | PeerFrame::OwnedRecordV1 { .. }
             | PeerFrame::ConnectionRequest { .. }
             | PeerFrame::ConnectionDecision { .. }
             | PeerFrame::ConnectionDecisionAck { .. }
@@ -6836,6 +6922,9 @@ impl CenteralService {
         peer: [u8; 32],
         frame: &PeerFrame,
     ) -> Result<(), String> {
+        if matches!(frame,PeerFrame::EnrollmentControlV1{..}|PeerFrame::OwnedRecordV1{..}){
+            return Err("enrollment frame requires its exact reserved admission".into());
+        }
         if self.network.is_none() {
             return Err("network is unavailable".into());
         }
@@ -7555,7 +7644,9 @@ impl CenteralService {
         target: &PeerReplayRequest, context: &SessionWriteContext) -> bool {
         let Target::Device { device_id } = &expected.target else { return false };
         let peer = hex::encode(target.peer);
-        if context.provider_generation.as_str() != self.provider_write_generation.as_ref()
+        if state.session_write_generation.as_ref()
+            .and_then(|generation| generation.current_for(&self.provider_write_generation))
+            != Some(context.provider_generation.as_str())
             || local_integration::with_session_write_grant(self, state, &expected.id, Ok).ok() != Some(context.local_policy_revision)
             || context.expected_account != state.local_public_key
             || context.expected_local_device != state.current_device_id
@@ -7580,7 +7671,8 @@ impl CenteralService {
         let peer = decode_public_key(stored.device_id.as_deref()?).ok()?;
         let target = self.open_session_payload_route(state, session, peer)?;
         let context = SessionWriteContext {
-            provider_generation: self.provider_write_generation.to_string(),
+            provider_generation: state.session_write_generation.as_ref()?
+                .current_for(&self.provider_write_generation)?.to_string(),
             local_policy_revision: local_integration::with_session_write_grant(self, state, &session.id, Ok).ok()?,
             expected_account: state.local_public_key.clone(), expected_local_device: state.current_device_id.clone(),
             session_id: session.id.clone(), session_created_at: session.created_at,
@@ -8397,6 +8489,8 @@ impl CenteralService {
                 vpn_packet_v1: true,
                 file_payload_v1: true,
                 account_only_v1: true,
+                enrollment_control_v1:self.enrollment_control.enabled(),
+                owned_record_v1:self.enrollment_control.records_enabled(),
                 late_lan_prepare_v1: legacy_lan,
                 late_lan_activate_v1: legacy_lan,
                 late_lan_refresh_v1: refresh_lan,
@@ -12058,6 +12152,9 @@ impl CenteralService {
         peers: &[[u8; 32]],
         frame: PeerFrame,
     ) -> Result<(), String> {
+        if matches!(&frame,PeerFrame::EnrollmentControlV1{..}|PeerFrame::OwnedRecordV1{..}){
+            return Err("enrollment frame requires its exact reserved admission".into());
+        }
         let (bytes, _serialization_permit) = self
             .serialize_peer_value(&frame, "peer frame exceeds maximum size")
             .await?;
@@ -13222,6 +13319,9 @@ impl CenteralService {
         let pairing_rollback = retire_pairing_owner(&mut state);
         match self.persist(&state) {
             Ok(()) => {
+                if let Some(generation) = &mut state.session_write_generation {
+                    generation.advance();
+                }
                 // Identity can change within one Provider lifetime. Invalidate
                 // old report handles even for A -> B -> A; do not rely on equality.
                 if let Ok(mut reports) = self.managed_runtime.reports.lock() {
@@ -17095,6 +17195,8 @@ impl Handler for CenteralService {
             _ => None,
         };
         match request {
+            Request::EnrollmentControlV1{control}=>reserved_admission::control_v1::handle(self,app_id,control).await,
+            Request::OwnedRecordV1{receipt,action}=>Box::pin(reserved_admission::control_v1::records::handle(self,app_id,receipt,action)).await,
             Request::SetVpnHostAvailability {
                 expected_account,
                 expected_device,
@@ -18417,14 +18519,7 @@ impl Handler for CenteralService {
                 let Some(network) = self.network.clone() else {
                     return rejected("network", "peer network is unavailable");
                 };
-                // Establish a generation on the first new invite, not a
-                // migration or implicit retirement of still-current legacy
-                // capabilities. True owner changes retire those separately.
-                let previous_generation = if state.pairing_owner_generation.is_empty() {
-                    Some(std::mem::replace(&mut state.pairing_owner_generation, new_pairing_generation()))
-                } else { None };
-                let Some(admission_owner) = current_pairing_owner(&state) else {
-                    if let Some(previous) = previous_generation { state.pairing_owner_generation = previous; }
+                let Some((admission_owner, previous_generation)) = prepare_exact_owner_epoch(&mut state) else {
                     return rejected("owner_changed", "device pairing owner changed");
                 };
                 let previous_invites = state.device_invites.clone();
@@ -18447,7 +18542,7 @@ impl Handler for CenteralService {
                 });
                 if let Err(error) = self.persist_with_commit_guard(&state, grant) {
                     state.device_invites = previous_invites;
-                    if let Some(previous) = previous_generation { state.pairing_owner_generation = previous; }
+                    rollback_prepared_owner_epoch(&mut state, previous_generation);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -22802,6 +22897,29 @@ fn current_pairing_owner(state: &ServiceState) -> Option<PairingAdmissionOwner> 
         && exact_pairing_owner(state, &state.local_public_key, &state.current_device_id))
         .then(|| pairing_owner_snapshot(state))
 }
+/// Prepare the original persisted owner epoch inside the caller's existing
+/// ServiceState transaction. Only the caller commits it with its other exact
+/// admission changes; no independent write, invite, legacy retirement, or
+/// grant. A first initialization is rolled back if no valid owner exists.
+/// On failed persistence, the caller restores the returned prior value
+/// while still holding the same state lock.
+fn prepare_exact_owner_epoch(state: &mut ServiceState) -> Option<(PairingAdmissionOwner, Option<String>)> {
+    let previous = if state.pairing_owner_generation.is_empty() {
+        Some(std::mem::replace(&mut state.pairing_owner_generation, new_pairing_generation()))
+    } else { None };
+    match current_pairing_owner(state) {
+        Some(owner) => Some((owner, previous)),
+        None => {
+            rollback_prepared_owner_epoch(state, previous);
+            None
+        }
+    }
+}
+
+fn rollback_prepared_owner_epoch(state: &mut ServiceState, previous: Option<String>) {
+    if let Some(previous) = previous { state.pairing_owner_generation = previous; }
+}
+
 fn pairing_admission_current(state: &ServiceState, owner: Option<&PairingAdmissionOwner>) -> bool {
     match owner {
         Some(owner) => current_pairing_owner(state).as_ref() == Some(owner),
@@ -26613,6 +26731,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         || state.groups.len() > MAX_ACCOUNT_GROUPS
         || state.sessions.len() > MAX_DURABLE_SESSIONS
         || state.session_routes.len() > MAX_DURABLE_SESSIONS
+        || !state.session_routes.reserved_shape_valid()
         || !tcp_v2_bridge::valid_stored_records(&state.tcp_v2_sessions)
         || !session_operation::valid_operation_state(state)
         || !persistent_operations::valid_operation_state(state)
@@ -27476,6 +27595,15 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     Ok(state)
 }
 
+// Only actual persistent registry reads use this top-level guard. Ordinary
+// service serialization and other existing serde representations are unchanged.
+struct GuardedServiceState(ServiceState);
+impl<'de> Deserialize<'de> for GuardedServiceState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        reserved_registry_guard::deserialize(deserializer).map(Self)
+    }
+}
+
 fn decode_registry_file(
     mut file: std::fs::File,
     key: Option<&[u8; 32]>,
@@ -27513,7 +27641,8 @@ fn decode_registry_file(
             }
         })?;
         let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix);
-        return serde_json::from_reader(reader)
+        return serde_json::from_reader::<_, GuardedServiceState>(reader)
+            .map(|decoded| decoded.0)
             .map_err(|error| format!("decode service registry: {error}"));
     }
     if prefix_len == prefix.len() && &prefix == b"CTRAL1" {
@@ -27548,7 +27677,8 @@ fn decode_registry_file(
             &tag,
         )
         .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
-        return serde_json::from_slice(&bytes[HEADER_BYTES..plaintext_end])
+        return serde_json::from_slice::<GuardedServiceState>(&bytes[HEADER_BYTES..plaintext_end])
+            .map(|decoded| decoded.0)
             .map_err(|error| format!("decode service registry: {error}"));
     }
     if key.is_some() {
@@ -27560,7 +27690,8 @@ fn decode_registry_file(
     // registry that may approach the 512 MiB persisted-state ceiling.
     let prefix_reader = std::io::Cursor::new(&prefix[..prefix_len]);
     let remaining_limit = (MAX_SERVICE_REGISTRY_BYTES + 1).saturating_sub(prefix_len) as u64;
-    serde_json::from_reader(prefix_reader.chain(file.take(remaining_limit)))
+    serde_json::from_reader::<_, GuardedServiceState>(prefix_reader.chain(file.take(remaining_limit)))
+        .map(|decoded| decoded.0)
         .map_err(|error| format!("decode service registry: {error}"))
 }
 
@@ -27773,6 +27904,9 @@ async fn send_network_frame(
     generation: u64,
     frame: &PeerFrame,
 ) -> Result<(), String> {
+    if matches!(frame,PeerFrame::EnrollmentControlV1{..}|PeerFrame::OwnedRecordV1{..}){
+        return Err("enrollment frame requires its exact reserved admission".into());
+    }
     send_network_value(network, peer, generation, frame).await
 }
 
@@ -28015,6 +28149,7 @@ mod tests {
     include!("service/vpn_packet_dispatch_tests.rs");
     include!("service/managed_peer_reports_integration_tests.rs");
     include!("service/bettermail_framed_context_tests.rs");
+    include!("service/enrollment_control_v1_tests.rs");
 
     const SHARING_HISTORY_APP: &str = "test.sharing-history";
     const SHARING_HISTORY_PROTOCOL: &str = "test.sharing-history.barrier";
@@ -31767,6 +31902,8 @@ mod tests {
             vpn_packet_v1: false,
             file_payload_v1: false,
             account_only_v1: false,
+            enrollment_control_v1: false,
+            owned_record_v1: false,
             late_lan_prepare_v1: false,
             late_lan_activate_v1: false,
             late_lan_refresh_v1: false,
@@ -39967,7 +40104,7 @@ mod tests {
             let session = SessionRecord { id: "context-id".into(), owner_app: app.into(), target: Target::Device { device_id: hex::encode(peer) }, protocol: protocol.into(), transport: SessionTransport::ReliableStream, status: SessionStatus::Open, metadata: BTreeMap::new(), created_at: 5 };
             state.sessions.push(session.clone()); state.session_routes.insert(session.id.clone(), vec![SessionRoute { controlled: None, account_public_key: account.clone(), device_id: Some(hex::encode(peer)), initiated_by_local: true, status: SessionStatus::Open }]);
             let target = PeerReplayRequest { peer, generation: 7, account: account.clone(), sessions: false };
-            let context = SessionWriteContext { provider_generation: service.provider_write_generation.to_string(), local_policy_revision: None, expected_account: account, expected_local_device: state.current_device_id.clone(), session_id: session.id.clone(), session_created_at: session.created_at, expected_peer_device: hex::encode(peer), expected_protocol: protocol.into(), expected_initiated_by_local: true, peer_transport_generation: 7 };
+            let context = SessionWriteContext { provider_generation: state.session_write_generation.as_ref().unwrap().current_for(&service.provider_write_generation).unwrap().to_string(), local_policy_revision: None, expected_account: account, expected_local_device: state.current_device_id.clone(), session_id: session.id.clone(), session_created_at: session.created_at, expected_peer_device: hex::encode(peer), expected_protocol: protocol.into(), expected_initiated_by_local: true, peer_transport_generation: 7 };
             assert!(service.session_write_context_matches(&state, &session, &target, &context));
             for mutate in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
                 let mut stale = context.clone();
@@ -39990,6 +40127,74 @@ mod tests {
         let reopened = CenteralService::open(temp.path().join("replacement")).unwrap();
         let state = service.state.lock().await;
         assert!(!reopened.session_write_context_matches(&state, &session, &target, &context));
+    }
+
+    #[tokio::test]
+    async fn session_write_generation_changes_only_after_committed_owner_transitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let (account, device, initial) = {
+            let state = service.state.lock().await;
+            let generation = state.session_write_generation.as_ref().unwrap()
+                .current_for(&service.provider_write_generation).unwrap().to_string();
+            assert!(!serde_json::to_value(&*state).unwrap().as_object().unwrap()
+                .contains_key("session_write_generation"));
+            (state.local_public_key.clone(), state.current_device_id.clone(), generation)
+        };
+        async fn current(service: &CenteralService) -> Option<String> {
+            let state = service.state.lock().await;
+            state.session_write_generation.as_ref().unwrap()
+                .current_for(&service.provider_write_generation).map(str::to_owned)
+        }
+        service.set_local_public_key(account.clone()).await.unwrap();
+        service.set_current_device_identity(device.clone()).await.unwrap();
+        assert_eq!(current(&service).await.as_deref(), Some(initial.as_str()));
+
+        let registry = state_path(temp.path());
+        let saved = std::fs::read(&registry).unwrap();
+        std::fs::remove_file(&registry).unwrap();
+        std::fs::create_dir(&registry).unwrap();
+        let other_account = if account == "ab".repeat(32) { "ac".repeat(32) } else { "ab".repeat(32) };
+        let other_device = if device == "cd".repeat(32) { "ce".repeat(32) } else { "cd".repeat(32) };
+        assert!(service.set_local_public_key(other_account.clone()).await.is_err());
+        assert!(service.set_current_device_identity(other_device.clone()).await.is_err());
+        assert_eq!(current(&service).await.as_deref(), Some(initial.as_str()));
+        {
+            let state = service.state.lock().await;
+            assert_eq!(state.local_public_key, account);
+            assert_eq!(state.current_device_id, device);
+        }
+        std::fs::remove_dir(&registry).unwrap();
+        std::fs::write(&registry, saved).unwrap();
+
+        service.set_local_public_key(other_account).await.unwrap();
+        let changed = current(&service).await.unwrap();
+        assert_ne!(changed, initial);
+        service.set_local_public_key(account.clone()).await.unwrap();
+        let account_aba = current(&service).await.unwrap();
+        assert_ne!(account_aba, changed);
+        assert_ne!(account_aba, initial);
+        service.set_current_device_identity(other_device).await.unwrap();
+        let changed_device = current(&service).await.unwrap();
+        assert_ne!(changed_device, account_aba);
+        service.set_current_device_identity(device).await.unwrap();
+        let device_aba = current(&service).await.unwrap();
+        assert_ne!(device_aba, changed_device);
+        assert_ne!(device_aba, initial);
+
+        // Independently opened Providers and exhausted generation lanes cannot
+        // borrow or resurrect a context from this owner. No wrap on exhaustion.
+        let reopened = CenteralService::open(temp.path().join("replacement")).unwrap();
+        {
+            let mut state = service.state.lock().await;
+            let generation = state.session_write_generation.as_mut().unwrap();
+            assert!(generation.current_for(&reopened.provider_write_generation).is_none());
+            generation.current = Some(Arc::from("f".repeat(32)));
+            generation.advance();
+            assert!(generation.current_for(&service.provider_write_generation).is_none());
+            generation.advance();
+            assert!(generation.current_for(&service.provider_write_generation).is_none());
+        }
     }
 
     #[tokio::test]
@@ -46696,6 +46901,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_owner_epoch_and_app_binding_transaction_are_exact() {
+        // The real Provider's local synthetic registry; no peer network,
+        // enrollment, account setup, credential, or invitation.
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let app = "test.owner-epoch";
+        assert!(matches!(bm_frame_handle(&service, app, Request::RegisterApp(AppRegistration {
+            display_name: "Synthetic owner epoch".into(), protocols: vec!["test.owner-epoch".into()],
+        })).await, Response::App(_)));
+        let mut invalid = ServiceState::default();
+        let invalid_before = serde_json::to_value(&invalid).unwrap();
+        assert!(prepare_exact_owner_epoch(&mut invalid).is_none());
+        assert_eq!(serde_json::to_value(&invalid).unwrap(), invalid_before);
+        let registry = state_path(temp.path());
+        let saved = std::fs::read(&registry).unwrap();
+        let (original_account, original_device, committed_owner, original_binding) = {
+            let mut state = service.state.lock().await;
+            assert!(state.pairing_owner_generation.is_empty());
+            assert!(pairing_admission_current(&state, None));
+            assert!(state.device_invites.is_empty() && state.device_pairing_requests.is_empty());
+            let before = serde_json::to_value(&*state).unwrap();
+            let binding = service.app_registration_binding(&state, app).unwrap().unwrap();
+            binding.validate_for(app).unwrap();
+            assert_eq!(serde_json::to_value(&*state).unwrap(), before);
+            // A malformed preexisting epoch cannot be silently replaced.
+            let mut malformed = state.clone();
+            malformed.pairing_owner_generation = "invalid".into();
+            assert!(prepare_exact_owner_epoch(&mut malformed).is_none());
+            assert_eq!(malformed.pairing_owner_generation, "invalid");
+
+            // Force the existing real registry writer to fail on publication.
+            std::fs::remove_file(&registry).unwrap();
+            std::fs::create_dir(&registry).unwrap();
+            let (failed, previous) = prepare_exact_owner_epoch(&mut state).unwrap();
+            assert_eq!(previous.as_deref(), Some(""));
+            assert!(valid_pairing_generation(&failed.generation));
+            assert!(service.app_registration_binding(&state, app).unwrap().as_ref() == Some(&binding));
+            assert!(service.persist(&state).is_err());
+            rollback_prepared_owner_epoch(&mut state, previous);
+            assert_eq!(serde_json::to_value(&*state).unwrap(), before);
+            std::fs::remove_dir(&registry).unwrap();
+            std::fs::write(&registry, saved).unwrap();
+
+            let (owner, previous) = prepare_exact_owner_epoch(&mut state).unwrap();
+            assert_eq!(previous.as_deref(), Some(""));
+            // This test explicitly commits the preparation in its synthetic
+            // transaction; production still commits only the existing invite.
+            service.persist(&state).unwrap();
+            let persisted = load_state(temp.path(), None).unwrap();
+            assert!(current_pairing_owner(&persisted).as_ref() == Some(&owner));
+            assert!(persisted.device_invites.is_empty() && persisted.device_pairing_requests.is_empty());
+            assert!(pairing_admission_current(&persisted, None));
+            let saved_committed = std::fs::read(&registry).unwrap();
+            let committed_snapshot = serde_json::to_value(&*state).unwrap();
+            let (same, previous) = prepare_exact_owner_epoch(&mut state).unwrap();
+            assert!(same == owner && previous.is_none());
+            rollback_prepared_owner_epoch(&mut state, previous);
+            assert!(service.app_registration_binding(&state, app).unwrap().as_ref() == Some(&binding));
+            assert_eq!(serde_json::to_value(&*state).unwrap(), committed_snapshot);
+            assert_eq!(std::fs::read(&registry).unwrap(), saved_committed);
+            (state.local_public_key.clone(), state.current_device_id.clone(), owner, binding)
+        };
+
+        // Actual committed owner ABA must invalidate the prior epoch even when
+        // local registration persists and the original account/device returns.
+        let alternate = if original_account == "ab".repeat(32) { "ac".repeat(32) } else { "ab".repeat(32) };
+        service.set_local_public_key(alternate).await.unwrap();
+        service.set_local_public_key(original_account.clone()).await.unwrap();
+        let state = service.state.lock().await;
+        let before = serde_json::to_value(&*state).unwrap();
+        let live_owner = current_pairing_owner(&state).unwrap();
+        let live_binding = service.app_registration_binding(&state, app).unwrap().unwrap();
+        assert_eq!(live_owner.account, original_account);
+        assert_eq!(live_owner.device, original_device);
+        assert_ne!(live_owner.generation, committed_owner.generation);
+        assert_eq!(live_binding, original_binding);
+        assert_eq!(serde_json::to_value(&*state).unwrap(), before);
+        assert!(!pairing_admission_current(&state, None));
+        assert!(state.device_invites.is_empty() && state.device_pairing_requests.is_empty());
+    }
+
+    #[tokio::test]
     async fn exact_pairing_owner_aba_and_final_queue_guard_refuse_retired_admission() {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
@@ -49730,6 +50017,116 @@ mod tests {
 
         let loaded = load_state(temp.path(), Some(&state_key)).unwrap();
         assert_eq!(loaded.local_public_key, state.local_public_key);
+    }
+
+    #[test]
+    fn reserved_registry_guard_preserves_legacy_roundtrip_and_refuses_all_actual_decode_paths() {
+        // Purely synthetic local registry with one ordinary row. No Provider
+        // starts, no account/key material is real, and no live replay is attempted.
+        let account = "11".repeat(32);
+        let peer = "22".repeat(32);
+        let mut state = ServiceState::default();
+        state.local_public_key = account.clone();
+        let session = SessionRecord { id: "guard-fixture".into(), owner_app: "guard.fixture".into(),
+            target: Target::Device { device_id: peer.clone() }, protocol: "guard/ordinary".into(),
+            transport: SessionTransport::ReliableStream, status: SessionStatus::Requested,
+            metadata: BTreeMap::new(), created_at: 1 };
+        state.sessions.push(session.clone());
+        let route = SessionRoute { controlled: None, account_public_key: account.clone(),
+            device_id: Some(peer.clone()), initiated_by_local: true, status: SessionStatus::Requested };
+        state.session_routes.insert(session.id.clone(), vec![route.clone()]);
+        let ordinary = serde_json::to_vec(&state).unwrap();
+        let route_bytes = serde_json::to_vec(&route).unwrap();
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy["ordinary_unknown"] = serde_json::json!({"reserved_enrollment_v1": "ignored ordinary payload"});
+        let row = legacy["session_routes"][session.id.as_str()][0].as_object_mut().unwrap();
+        row.remove("status");
+        row.insert("unrelated_unknown".into(), serde_json::json!(true));
+        let legacy = serde_json::to_vec(&legacy).unwrap();
+
+        // All three existing registry read formats must share the gate. These
+        // are synthetic fixture bytes and a fixed test-only key, never secrets.
+        fn fixture_bytes(raw: &[u8], format: u8, key: &[u8; 32]) -> Vec<u8> {
+            match format {
+                0 => raw.to_vec(),
+                1 => {
+                    const HEADER: usize = 6 + 24;
+                    let nonce = [7u8; 24];
+                    let mut bytes = b"CTRAL1".to_vec();
+                    bytes.extend_from_slice(&nonce);
+                    bytes.extend_from_slice(raw);
+                    let cipher = XChaCha20Poly1305::new(key.into());
+                    let tag = xchacha_encrypt_detached(&cipher, &nonce, b"", &mut bytes[HEADER..]).unwrap();
+                    bytes.extend_from_slice(tag.as_slice());
+                    bytes
+                }
+                2 => {
+                    let mut writer = EncryptedRegistryV2Writer::new(Vec::new(), key, MAX_SERVICE_REGISTRY_BYTES).unwrap();
+                    writer.write_all(raw).unwrap();
+                    writer.finish().unwrap()
+                }
+                _ => unreachable!(),
+            }
+        }
+        let key = [91u8; 32];
+        for format in 0..=2 {
+            let temp = tempfile::tempdir().unwrap();
+            let path = state_path(temp.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let key_arg = (format != 0).then_some(&key);
+            let bytes = fixture_bytes(&legacy, format, &key);
+            std::fs::write(&path, &bytes).unwrap();
+            let decoded = load_state(temp.path(), key_arg).unwrap();
+            assert_eq!(serde_json::to_vec(&decoded).unwrap(), ordinary);
+            assert_eq!(serde_json::to_vec(&decoded.session_routes[&session.id][0]).unwrap(), route_bytes);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let backup = path.with_extension("json.bak");
+            std::fs::write(&backup, &bytes).unwrap();
+            let backup_bytes = bytes;
+            for marker in ["reserved_enrollment_v1", "reserved_enrollment_v2",
+                           "reserved_admission_v1", "reserved_admissions_v1"] {
+                for in_route in [false, true] {
+                    let mut bad = serde_json::to_value(&state).unwrap();
+                    if in_route { bad["session_routes"][session.id.as_str()][0][marker] = serde_json::Value::Null; }
+                    else { bad[marker] = serde_json::Value::Null; }
+                    let bytes = fixture_bytes(&serde_json::to_vec(&bad).unwrap(), format, &key);
+                    std::fs::write(&path, &bytes).unwrap();
+                    assert!(load_state(temp.path(), key_arg).err().unwrap().contains("unsupported reserved enrollment registry marker"));
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                    assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+                }
+            }
+            // Exact proposed one-key envelope is not enabled, even with a
+            // valid legacy route nested inside. Never an ordinary fallback.
+            let mut envelope = serde_json::to_value(&state).unwrap();
+            envelope["session_routes"][session.id.as_str()][0] =
+                serde_json::json!({"reserved_enrollment_v1":{"route":route.clone()}});
+            let bytes = fixture_bytes(&serde_json::to_vec(&envelope).unwrap(), format, &key);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(load_state(temp.path(), key_arg).err().unwrap().contains("unsupported reserved enrollment registry marker"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(CenteralService::open_with_state_key(temp.path().to_path_buf(), key_arg.copied())
+                .err().unwrap().contains("unsupported reserved enrollment registry marker"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            // Guard sees a reserved key before evaluating its value.
+            let raw = br#"{"reserved_enrollment_v1":"#;
+            std::fs::write(&path, fixture_bytes(raw, format, &key)).unwrap();
+            assert!(load_state(temp.path(), key_arg).err().unwrap().contains("unsupported reserved enrollment registry marker"));
+            // Field names are already decoded by serde; escapes cannot hide
+            // a reserved family from the key visitor.
+            let escaped = br#"{"reserved_\u0065nrollment_v1":null}"#;
+            std::fs::write(&path, fixture_bytes(escaped, format, &key)).unwrap();
+            assert!(load_state(temp.path(), key_arg).err().unwrap().contains("unsupported reserved enrollment registry marker"));
+            // Existing duplicate known fields still go to derived serde's
+            // exact duplicate checker (not newly accepted by the guard).
+            let duplicate = br#"{"local_public_key":"one","local_public_key":"two"}"#;
+            std::fs::write(&path, fixture_bytes(duplicate, format, &key)).unwrap();
+            assert!(load_state(temp.path(), key_arg).err().unwrap().contains("duplicate field"));
+        }
+
+        let route_json = String::from_utf8(route_bytes).unwrap();
+        let duplicate_route = route_json.replace(r#""status":"requested""#,r#""status":"requested","status":"requested""#);
+        assert!(serde_json::from_str::<SessionRoute>(&duplicate_route).err().unwrap().to_string().contains("duplicate field"));
     }
 
     #[test]
@@ -52926,6 +53323,8 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
                 vpn_packet_v1: false,
                 file_payload_v1: false,
                 account_only_v1: false,
+            enrollment_control_v1: false,
+            owned_record_v1: false,
                 late_lan_prepare_v1: false,
                 late_lan_activate_v1: false,
                 late_lan_refresh_v1: false,

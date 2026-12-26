@@ -16,7 +16,7 @@ policy revisions before committing. The provider must independently validate
 the owned device, epoch, registration, package policy and transport at the
 actual operation. A confirmed local review alone cannot authorize data.
 
-Use classify only inside an authenticated BetterMail receive transaction
+Use receive only inside an authenticated BetterMail receive transaction
 after the existing record checks. Scope the cursor to the full current grant
 and mailbox incarnation. Store the exact immutable record and sequence with
 the cache mutation in one durable transaction. ACK only after commit.
@@ -49,3 +49,31 @@ private bootstrap worker. It runs as com.centeral.qa on a dedicated test
 protocol. This does not exercise BetterMail's own enrollment, encryption,
 OAuth flow or production account storage. No live enrollment capability
 is enabled. A provider control receipt cannot substitute for a data grant.
+
+## Native integration under qualification
+
+The native Bridge uses a pinned SDK client. A displayed enrollment decision
+must be reserved by the local Journal before submitting it. Resolve a lost
+reply by querying the original decision. Dormant recovery only permits
+inspection and retirement. It cannot grant a new live session.
+
+Register both centeral.enrollment-control.v1 and centeral.owned-record.v1
+for the exact owned device and role. Review the separate record operation
+on each device. Bind both review revisions, the independent operation and
+the current mailbox authority in MailActor. Use establish on explicit
+approval, committed to inspect progress, send to queue a sealed cache
+record, and receive_next to authenticate, transact and acknowledge it.
+Initialize a durable Confirmed(0) sender cursor only on the first channel
+claim. Key it by the full local grant, generation and exact channel. A send
+must durably advance to Claimed(sequence) before IPC. After every enqueue
+or lost reply, call reconcile_send for that exact sequence. Only a matching
+ACK advances the cursor. Pending, missing or ambiguous receipts never
+authorize another send. Retire unresolved authority and review a fresh
+operation if the provider cannot reconcile it. On a disconnect retire stale
+authority and require a new review. No lane is restored from disk.
+
+The provider advertises these capabilities only in the explicit private
+test fixture. The platform must still supply the real serialized account
+actor, provider consent checks, record codec and durable journal. The
+bridge does not perform OAuth or distribute credentials. Do not enable it
+on user accounts before linked transport and platform qualification.

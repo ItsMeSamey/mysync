@@ -858,6 +858,9 @@ fn classify(
             require_scope(policy, S::DeviceAdmin)?;
             vec![]
         }
+        // Dedicated enrollment Handler checks original active grant, exact
+        // role and peer. Never use legacy prepare/namespace preclaim.
+        EnrollmentControlV1 { .. } | OwnedRecordV1 { .. } => vec![],
         GetSessionOperation { .. }
         | GetPersistentTcpForwardOperation { .. }
         | GetPersistentForwardOperation { .. }
@@ -1082,6 +1085,41 @@ pub(super) fn owned_udp_operation_namespace(
 pub(super) struct ActivePackageGrant<'a> {
     _slot: Option<std::sync::MutexGuard<'a, BTreeMap<(String, String), Slot>>>,
     revision: Option<u64>,
+}
+
+impl ActivePackageGrant<'_>{
+    pub(super) fn revision(&self)->Option<u64>{self.revision}
+}
+
+/// Original active package owner only. A remote app label is not
+/// admission; incoming follows the existing PublishServices rule, outgoing
+/// follows UseConnections, each requiring the exact linked device and purpose.
+pub(super) fn enrollment_control_grant<'a>(service:&'a CenteralService,state:&ServiceState,app:&str,peer:&str,
+    role:centeral_sdk::protocol::EnrollmentLocalRoleV1)->Result<ActivePackageGrant<'a>,String>{
+    enrollment_grant(service,state,app,peer,role,false)
+}
+pub(super) fn owned_record_grant<'a>(service:&'a CenteralService,state:&ServiceState,app:&str,peer:&str,
+    role:centeral_sdk::protocol::EnrollmentLocalRoleV1)->Result<ActivePackageGrant<'a>,String>{
+    enrollment_grant(service,state,app,peer,role,true)
+}
+fn enrollment_grant<'a>(service:&'a CenteralService,state:&ServiceState,app:&str,peer:&str,
+    role:centeral_sdk::protocol::EnrollmentLocalRoleV1, records:bool)->Result<ActivePackageGrant<'a>,String>{
+    use centeral_sdk::protocol::EnrollmentLocalRoleV1 as Role;
+    if service.local_package_principal.is_some()!=service.local_package_owner.is_some(){
+        return Err("enrollment original package owner unavailable".into());
+    }
+    let target=Target::Device{device_id:peer.into()};
+    active_package_grant(service,&state.local_public_key,
+        "cleanup cannot authorize enrollment", "enrollment package grant changed",|policy|{
+            if policy.package_name!=app{return false;}
+            let scope=match role{Role::Initiator=>LocalIntegrationScope::UseConnections,Role::Responder=>LocalIntegrationScope::PublishServices};
+            policy.scopes.contains(&scope)&&policy.connection_rules.iter().any(|rule|{
+                rule.target==target
+                    &&rule.protocols.iter().any(|p|p==super::reserved_admission::control_v1::POLICY_PROTOCOL)
+                    &&(!records||rule.protocols.iter().any(|p|p==super::reserved_admission::control_v1::records::PROTOCOL))
+                    &&match role{Role::Initiator=>rule.allow_outgoing,Role::Responder=>rule.allow_incoming}
+            })
+        })
 }
 
 fn active_package_grant<'a>(

@@ -1058,6 +1058,9 @@ impl Client {
     }
 
     async fn request_wire(&self, request: Request, compact_wait: bool) -> Result<Response> {
+        if matches!(&request,Request::EnrollmentControlV1{..}|Request::OwnedRecordV1{..})&&self.pinned_endpoint.is_none(){
+            return Err(Error::Protocol("enrollment control requires a pinned Provider client".into()));
+        }
         if let Request::KvGetSnapshotRangeIfCurrent { expected, .. } = &request {
             self.ensure_pinned_conditional_kv_endpoint()?;
             expected.validate_for(&self.app_id)?;
@@ -2386,6 +2389,27 @@ impl Client {
         }
     }
 
+    /// Only for an independently approved application channel. Never refresh
+    /// the endpoint or fall back to general session writes after uncertainty.
+    pub async fn owned_record_v1(&self,receipt:crate::protocol::EnrollmentReceiptV1,
+        action:crate::protocol::OwnedRecordActionV1)->Result<crate::protocol::OwnedRecordStatusV1>{
+        match self.request(Request::OwnedRecordV1{receipt:Box::new(receipt),action:Box::new(action)}).await?{
+            Response::OwnedRecordV1(status)=>Ok(*status),
+            response=>unexpected(response),
+        }
+    }
+
+    /// Dedicated metadata-only enrollment control; unavailable on providers
+    /// without the qualified capability. No fall back to generic session
+    /// operations and no automatic retry or refresh after uncertainty.
+    pub async fn enrollment_control_v1(&self,control:crate::protocol::EnrollmentControlRequestV1)
+        ->Result<crate::protocol::EnrollmentControlResponseV1>{
+        match self.request(Request::EnrollmentControlV1{control}).await?{
+            Response::EnrollmentControlV1(reply)=>Ok(reply),
+            response=>unexpected(response),
+        }
+    }
+
     /// Pins all future requests to the current Provider endpoint generation.
     /// Retain this client through resource cleanup; it never follows file replacement.
     pub async fn pin_provider_generation(&self) -> Result<Self> {
@@ -3070,6 +3094,8 @@ impl Client {
 
 fn response_kind(response: &Response) -> &'static str {
     match response {
+        Response::EnrollmentControlV1(_) => "enrollment_control_v1",
+        Response::OwnedRecordV1(_) => "owned_record_v1",
         Response::NativeFolderTargets(_) => "native_folder_targets",
         Response::NativeFolderActionCheck(_) => "native_folder_action_check",
         Response::NativeFolderActionKey(_) => "native_folder_action_key",

@@ -93,6 +93,9 @@ impl<C: Eq> Displayed<C> {
     pub fn review(&self) -> &Review<C> {
         &self.expected
     }
+    pub fn deadline(&self) -> Instant {
+        self.until
+    }
     /// Consume on explicit confirmation. Pass the exact control to the typed
     /// provider transaction. Never follow this with a generic session open.
     pub fn confirm(self, policy: &impl LocalPolicy<C>) -> Result<Review<C>, Denied> {
@@ -103,36 +106,106 @@ impl<C: Eq> Displayed<C> {
         Ok(self.expected)
     }
 }
+/// Local, non-reused references to the two reviews and a *separate*
+/// authenticated data operation. Session replacement advances generation.
+/// The actor resolves these references from its authenticated context.
 #[derive(Clone, Eq, PartialEq)]
-pub struct Position<T> {
+pub struct DataScope {
+    pub grant_revision: Revision,
+    pub local_review: Revision,
+    pub peer_review: Revision,
+    pub session: Revision,
+    pub generation: Revision,
+}
+#[derive(Clone, Eq, PartialEq)]
+pub struct ReceiveScope<C> {
+    pub review: Review<C>,
+    pub data: DataScope,
+}
+/// A stored cursor includes its complete authority and the exact immutable
+/// record. Never infer the scope of an existing cursor from an incoming frame.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Position<C, T> {
+    pub scope: ReceiveScope<C>,
     pub sequence: Revision,
     pub record: T,
+}
+/// Obtained afresh from the trusted account actor for this record. The
+/// monotonic session deadline is process-local and must not be persisted.
+pub struct AuthenticatedGrant<C> {
+    pub scope: ReceiveScope<C>,
+    pub deadline: Instant,
 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Apply {
     Commit,
     AlreadyCommitted,
 }
-/// Called only inside BetterMail's authenticated receive transaction. Load
-/// the cursor scoped to this exact review, commit it with the cache mutation,
-/// then acknowledge. Conflicting duplicates and sequence wrap fail closed.
-pub fn classify<C: Eq, T: Eq>(
-    review: &Review<C>,
-    policy: &impl LocalPolicy<C>,
-    stored: Option<&Position<T>>,
-    incoming: &Position<T>,
-) -> Result<Apply, Denied> {
-    validate(review, policy)?;
-    if review.scope.direction != Direction::Receive {
-        return Err(Denied::Changed);
-    }
-    match stored {
-        None if incoming.sequence.get() == 1 => Ok(Apply::Commit),
-        Some(prev) if prev == incoming => Ok(Apply::AlreadyCommitted),
-        Some(prev) if incoming.sequence <= prev.sequence => Err(Denied::Conflict),
-        Some(prev) if prev.sequence.get().checked_add(1) == Some(incoming.sequence.get()) => {
-            Ok(Apply::Commit)
+
+/// Implement only on the locked BetterMail receive transaction. Authenticate
+/// the complete record and sequence under a current, independently admitted
+/// data channel and bilateral grant. Never derive that grant from the frame,
+/// a pending proposal, a recovery receipt or an OAuth revision alone.
+///
+/// compare_and_commit must atomically verify the live grant, policy, deadline
+/// and exact stored cursor against expected, even for duplicate ACKs. Publish
+/// cache and cursor together only for Commit. Failure or ambiguous durability
+/// returns Err and suppresses ACK. No external effects before the CAS.
+pub trait ReceiveTransaction<C, T>: LocalPolicy<C> {
+    fn authenticate(&self, incoming: &Position<C, T>) -> Result<AuthenticatedGrant<C>, Denied>;
+    fn cursor(&self, scope: &ReceiveScope<C>) -> Result<Option<Position<C, T>>, Denied>;
+    fn compare_and_commit(
+        &mut self,
+        grant: &AuthenticatedGrant<C>,
+        expected: Option<&Position<C, T>>,
+        incoming: &Position<C, T>,
+        action: Apply,
+    ) -> Result<(), Denied>;
+}
+
+impl<C: Eq> AuthenticatedGrant<C> {
+    pub fn check(
+        &self,
+        scope: &ReceiveScope<C>,
+        policy: &impl LocalPolicy<C>,
+    ) -> Result<(), Denied> {
+        if self.scope != *scope || scope.review.scope.direction != Direction::Receive {
+            return Err(Denied::Changed);
         }
-        _ => Err(Denied::Gap),
+        validate(&scope.review, policy)?;
+        if Instant::now() >= self.deadline {
+            return Err(Denied::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// Only Ok from this transaction allows acknowledgement.
+pub fn receive<C: Eq, T: Eq>(
+    tx: &mut impl ReceiveTransaction<C, T>,
+    incoming: &Position<C, T>,
+) -> Result<Apply, Denied> {
+    let grant = tx.authenticate(incoming)?;
+    grant.check(&incoming.scope, tx)?;
+    let stored = tx.cursor(&grant.scope)?;
+    let action = match stored.as_ref() {
+        Some(prev) if prev.scope != grant.scope => return Err(Denied::Changed),
+        None if incoming.sequence.get() == 1 => Apply::Commit,
+        Some(prev) if prev == incoming => Apply::AlreadyCommitted,
+        Some(prev) if incoming.sequence <= prev.sequence => return Err(Denied::Conflict),
+        Some(prev) if prev.sequence.get().checked_add(1) == Some(incoming.sequence.get()) => {
+            Apply::Commit
+        }
+        _ => return Err(Denied::Gap),
+    };
+    grant.check(&incoming.scope, tx)?;
+    tx.compare_and_commit(&grant, stored.as_ref(), incoming, action)?;
+    Ok(action)
+}
+
+impl<C: Eq> Review<C> {
+    /// Local check only. Does not establish a channel or authorize a write.
+    pub fn revalidate(&self, p: &impl LocalPolicy<C>) -> Result<(), Denied> {
+        validate(self, p)
     }
 }

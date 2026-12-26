@@ -195,6 +195,43 @@ async fn bm_frame_negative(pair:&mut SharingHistoryPair,id:&str,cursor:&mut [u64
     Ok(())
 }
 
+async fn bm_frame_owner_aba(pair:&mut SharingHistoryPair,id:&str,account:&str,
+    generations:[u64;2],cursor:&mut [u64;2],contexts:&mut [SessionWriteContext;2])->Result<(),String>{
+    // No real owner, device or external network: the original fixture's two synthetic
+    // linked Providers retain the same exact route while owner A -> B -> A.
+    for device_change in [false,true] {
+        let old=contexts[0].clone();
+        {
+            let service=&pair.nodes[0].service;
+            if device_change {
+                let other=["d1","d2","d3"].into_iter().map(|value|value.repeat(32))
+                    .find(|value|value!=&old.expected_local_device && value!=&old.expected_peer_device)
+                    .ok_or("fixture alternate device unavailable")?;
+                service.set_current_device_identity(other).await?;
+                service.set_current_device_identity(old.expected_local_device.clone()).await?;
+            } else {
+                let other=if account=="a1".repeat(32) {"a2".repeat(32)} else {"a1".repeat(32)};
+                service.set_local_public_key(other).await?;
+                service.set_local_public_key(account.into()).await?;
+            }
+            if !matches!(bm_frame_handle(service,BM_FRAME_APP,Request::SessionWriteIfCurrent{
+                context:old.clone(),payload:vec![0xEE]}).await,
+                Response::Error{code,..} if code=="session_write_context_changed"){
+                return Err("retired owner context unexpectedly admitted".into());
+            }
+        }
+        let fresh=bm_frame_context(pair,0,id,account,generations).await?;
+        if fresh.provider_generation==old.provider_generation {
+            return Err("explicit fresh context reused retired owner generation".into());
+        }
+        contexts[0]=fresh;
+        let marker=[0,0,0,1,0xA7];
+        bm_frame_write(pair,0,&contexts[0],&marker).await?;
+        bm_frame_drain(pair,1,&mut cursor[1],id,&marker).await?;
+    }
+    Ok(())
+}
+
 async fn bm_frame_close(pair:&mut SharingHistoryPair,id:&str,contexts:&[SessionWriteContext;2])->Result<(),String>{
     if bm_frame_handle(&pair.nodes[0].service,BM_FRAME_APP,Request::CloseSession{session_id:id.into()}).await!=Response::Applied{return Err("fixture close failed".into());}
     loop {
@@ -218,10 +255,11 @@ async fn bm_frame_exercise(pair:&mut SharingHistoryPair)->Result<(),String>{
     let generations=bm_frame_ready(pair,&account).await?;
     let (mut cursor,mut observer_cursor)=bm_frame_register(pair).await?;
     let id=bm_frame_open(pair,&mut cursor).await?;
-    let contexts=[bm_frame_context(pair,0,&id,&account,generations).await?,
+    let mut contexts=[bm_frame_context(pair,0,&id,&account,generations).await?,
         bm_frame_context(pair,1,&id,&account,generations).await?];
     bm_frame_exchange(pair,&id,&mut cursor,&contexts).await?;
     bm_frame_negative(pair,&id,&mut cursor,&mut observer_cursor,&contexts).await?;
+    bm_frame_owner_aba(pair,&id,&account,generations,&mut cursor,&mut contexts).await?;
     bm_frame_close(pair,&id,&contexts).await?;
     Ok(())
 }
@@ -239,5 +277,5 @@ async fn linked_owned_framed_session_context_delivers_only_current(){
     assert!(matches!(cleanup,Ok(Ok(()))),"owned fixture cleanup failed");
     assert!(matches!(result,Ok(Ok(()))),"owned framed fixture failed: {result:?}");
     // Fixed public fixture counts only, after successful owned shutdown.
-    println!("BETTERMAIL_FRAMED_PROVIDER_SESSION_PASS forward=16 reverse=6 denial_markers=10 mismatched_contexts=20 wrong_apps=2 closed=2");
+    println!("BETTERMAIL_FRAMED_PROVIDER_SESSION_PASS forward=16 reverse=6 denial_markers=10 mismatched_contexts=20 wrong_apps=2 closed=2 owner_aba_denied=2 fresh_markers=2");
 }

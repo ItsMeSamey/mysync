@@ -1,0 +1,12 @@
+[package]
+name="centeral-bettermail-enrollment"
+edition="2024"
+version="0.1.0"
+license="GPL-3.0-only"
+publish=false
+
+[workspace]
+
+[dependencies]
+centeral-sdk={path="../../crates/centeral-sdk"}
+centeral-owned-mail={path=".."}

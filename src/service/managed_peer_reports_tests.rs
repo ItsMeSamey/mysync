@@ -93,6 +93,8 @@ fn hello(supported: bool) -> PeerFrame {
         vpn_packet_v1: false,
         file_payload_v1: false,
         account_only_v1: false,
+        enrollment_control_v1:false,
+        owned_record_v1:false,
         late_lan_prepare_v1: false,
         late_lan_activate_v1: false,
         late_lan_refresh_v1: false,
@@ -111,6 +113,8 @@ fn hello(supported: bool) -> PeerFrame {
 fn optional_hello_flag_omits_false_and_defaults_legacy_frames_to_unsupported() {
     let encoded = serde_json::to_value(hello(false)).unwrap();
     assert!(encoded.get("managed_folder_run_v1").is_none());
+    assert!(encoded.get("enrollment_control_v1").is_none());
+    assert!(encoded.get("owned_record_v1").is_none());
     assert!(encoded.get("completed_folder_view_v1").is_none());
     assert!(encoded.get("folder_action_report_v1").is_none());
     let decoded: PeerFrame = serde_json::from_value(encoded.clone()).unwrap();

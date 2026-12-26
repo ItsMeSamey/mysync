@@ -1871,3 +1871,58 @@ async fn native_session_uses_actual_package_grants_and_retirement_scope() {
     drop(session);
     close(service).await;
 }
+
+#[tokio::test]
+async fn enrollment_control_grant_uses_original_package_role_and_exact_device(){
+    use centeral_sdk::protocol::EnrollmentLocalRoleV1 as Role;
+    let (_tmp,mut service)=fixture().await;
+    let mut p=policy(1);
+    p.scopes=BTreeSet::from([LocalIntegrationScope::UseConnections,LocalIntegrationScope::PublishServices]);
+    p.connection_rules=vec![LocalConnectionRule{target:Target::Device{device_id:PEER.into()},
+        protocols:vec![super::super::reserved_admission::control_v1::POLICY_PROTOCOL.into()],tunnel_ids:vec![],
+        allow_incoming:true,allow_outgoing:true}];
+    p.validate().unwrap();
+    let owner=Arc::new(Owner::new(p.clone()));
+    let key=(ACCOUNT.to_owned(),p.package_name.clone());
+    service.local_package_principal=Some(principal());
+    service.local_package_owner=Some(owner.clone());
+    service.local_integrations.packages.lock().unwrap().insert(key.clone(),Slot{applied:owner.clone(),pending:None});
+    let state=service.state.lock().await;
+    for role in [Role::Initiator,Role::Responder]{
+        let grant=enrollment_control_grant(&service,&state,&p.package_name,PEER,role).unwrap();
+        assert_eq!(grant.revision(),Some(1));
+        assert!(service.local_integrations.packages.try_lock().is_err());
+        drop(grant);
+        assert!(enrollment_control_grant(&service,&state,&p.package_name,DEVICE,role).is_err());
+        assert!(enrollment_control_grant(&service,&state,"wrong.app",PEER,role).is_err());
+        assert!(owned_record_grant(&service,&state,&p.package_name,PEER,role).is_err());
+    }
+    service.local_integrations.packages.lock().unwrap().get_mut(&key).unwrap().pending=Some(p.clone());
+    assert!(enrollment_control_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_err());
+    let replacement=Arc::new(Owner::new(p.clone()));
+    {
+        let mut slots=service.local_integrations.packages.lock().unwrap();
+        let slot=slots.get_mut(&key).unwrap();slot.pending=None;slot.applied=replacement;
+    }
+    assert!(enrollment_control_grant(&service,&state,&p.package_name,PEER,Role::Responder).is_err());
+    let mut only_outgoing=p.clone();only_outgoing.scopes.remove(&LocalIntegrationScope::PublishServices);
+    only_outgoing.connection_rules[0].protocols.push(super::super::reserved_admission::control_v1::records::PROTOCOL.into());
+    only_outgoing.validate().unwrap();
+    let outgoing=Arc::new(Owner::new(only_outgoing));
+    service.local_integrations.packages.lock().unwrap().get_mut(&key).unwrap().applied=outgoing.clone();
+    drop(state);
+    service.local_package_owner=Some(outgoing);
+    let state=service.state.lock().await;
+    assert!(enrollment_control_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_ok());
+    assert!(enrollment_control_grant(&service,&state,&p.package_name,PEER,Role::Responder).is_err());
+    assert!(owned_record_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_ok());
+    assert!(owned_record_grant(&service,&state,&p.package_name,PEER,Role::Responder).is_err());
+    assert!(owned_record_grant(&service,&state,&p.package_name,DEVICE,Role::Initiator).is_err());
+    drop(state);
+    service.local_package_cleanup=true;
+    let state=service.state.lock().await;
+    assert!(enrollment_control_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_err());
+    assert!(owned_record_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_err());
+    drop(state);
+    close(service).await;
+}

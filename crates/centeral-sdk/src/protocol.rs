@@ -837,9 +837,170 @@ pub struct EventRecord {
     pub event: Event,
 }
 
+fn enrollment_required_option<'de,D:serde::Deserializer<'de>,T:Deserialize<'de>>(d:D)->Result<Option<T>,D::Error>{
+    Option::<T>::deserialize(d)
+}
+
+/// Metadata-only explicit local enrollment review. Provider/transport
+/// contexts are opaque and local to one exact current provider; neither
+/// this receipt nor peer approval establishes app keys or a data grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EnrollmentLocalRoleV1 { Initiator, Responder }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EnrollmentDirectionV1 { InitiatorSends, InitiatorReceives }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentAdmissionV1 {
+    pub account:String,
+    pub local_device:String,
+    pub owner_epoch:String,
+    pub provider_instance:String,
+    pub app_id:String,
+    pub registration_revision:String,
+    pub peer_device:String,
+    pub peer_transport_generation:u64,
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub local_policy_revision:Option<u64>,
+    pub role:EnrollmentLocalRoleV1,
+}
+
+/// Provider metadata only: random proposal correlation and direction.
+/// No mailbox name/digest, credentials, key, grant, or readable app data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentProposalV1 {
+    pub id:String,
+    pub app_id:String,
+    pub initiator_device:String,
+    pub responder_device:String,
+    pub operation:SessionOperationId,
+    pub direction:EnrollmentDirectionV1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EnrollmentReviewPhaseV1 { Offered, LocalAccepted, PeerAccepted, Retired }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentReceiptV1 {
+    pub admission:EnrollmentAdmissionV1,
+    pub proposal:EnrollmentProposalV1,
+    pub local_review_revision:String,
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub peer_review_revision:Option<String>,
+    pub phase:EnrollmentReviewPhaseV1,
+}
+
+/// Retirement-only metadata for a dormant original operation. No live
+/// provider/transport context is returned. A recovered phase describes the
+/// durable original record, not remotely accepted data or fresh permission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentDormantRetirementV1 {
+    pub account:String,
+    pub owner_epoch:String,
+    pub original_provider_instance:String,
+    pub registration_revision:String,
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub original_local_policy_revision:Option<u64>,
+    pub proposal:EnrollmentProposalV1,
+    pub local_review_revision:String,
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub peer_review_revision:Option<String>,
+    pub observed_phase:EnrollmentReviewPhaseV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag="command",rename_all="snake_case",deny_unknown_fields)]
+pub enum EnrollmentControlRequestV1 {
+    Capture{peer_device:String,role:EnrollmentLocalRoleV1},
+    /// Explicit local initialization for a captured legacy owner with no
+    /// epoch; never triggered by a peer offer and does not grant enrollment.
+    PrepareOwner{expected:EnrollmentAdmissionV1},
+    Pending{expected:EnrollmentAdmissionV1},
+    Offer{expected:EnrollmentAdmissionV1,operation:SessionOperationId,direction:EnrollmentDirectionV1},
+    Accept{expected:EnrollmentAdmissionV1,proposal:EnrollmentProposalV1},
+    Status{expected:EnrollmentAdmissionV1,id:String},
+    Retire{receipt:EnrollmentReceiptV1},
+    /// Reconcile a retained original initiator operation after lost receipt,
+    /// transport loss or Provider restart. Never resends or refreshes it.
+    RecoverOperation{original:EnrollmentAdmissionV1,operation:SessionOperationId},
+    /// Resolve a lost offer reply on the original live admission without sending.
+    LookupOperation{original:EnrollmentAdmissionV1,operation:SessionOperationId,direction:EnrollmentDirectionV1},
+    /// Resolve an accepted review on the original live admission without sending.
+    LookupReview{original:EnrollmentAdmissionV1,proposal:EnrollmentProposalV1},
+    /// Inspect an uncertain responder decision without restoring a transport.
+    RecoverReview{original:EnrollmentAdmissionV1,proposal:EnrollmentProposalV1},
+    RetireRecovered{receipt:EnrollmentDormantRetirementV1},
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag="kind",content="value",rename_all="snake_case",deny_unknown_fields)]
+pub enum EnrollmentControlResponseV1 {
+    Admission(EnrollmentAdmissionV1),
+    Pending(Vec<EnrollmentProposalV1>),
+    Receipt(EnrollmentReceiptV1),
+    DormantRetirement(EnrollmentDormantRetirementV1),
+}
+
+/// One fresh operation distinct from the reviewed control operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedRecordChannelV1 {
+    pub proposal: EnrollmentProposalV1,
+    pub initiator_review: String,
+    pub responder_review: String,
+    pub operation: SessionOperationId,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+pub enum OwnedRecordActionV1 {
+    Open { operation: SessionOperationId },
+    Inspect,
+    Accept { channel: OwnedRecordChannelV1 },
+    Write { channel: OwnedRecordChannelV1, sequence:u64, sealed:Vec<u8> },
+    Acknowledge { channel: OwnedRecordChannelV1, sequence:u64 },
+}
+impl std::fmt::Debug for OwnedRecordActionV1 {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("OwnedRecordActionV1(<redacted>)")
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum OwnedRecordPhaseV1 { Opening, Pending, Ready }
+
+/// Local, ephemeral status. A successful write is not a remote cache commit.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedRecordStatusV1 {
+    pub channel:OwnedRecordChannelV1,
+    pub phase:OwnedRecordPhaseV1,
+    pub committed:u64,
+    /// Sender-only pending sequence on this exact channel. Missing fields
+    /// must fail decoding instead of silently permitting a new admission.
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub outstanding:Option<u64>,
+    #[serde(deserialize_with="enrollment_required_option")]
+    pub pending:Option<Vec<u8>>,
+}
+impl std::fmt::Debug for OwnedRecordStatusV1 {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("OwnedRecordStatusV1(<redacted>)")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    EnrollmentControlV1{control:EnrollmentControlRequestV1},
+    OwnedRecordV1{receipt:Box<EnrollmentReceiptV1>,action:Box<OwnedRecordActionV1>},
     GetNativeFolderProviderIdentity,
     /// Opens an authenticated native execution controller on this connection.
     OpenNativeFolderSession {
@@ -1349,6 +1510,8 @@ pub struct ValueRange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub enum Response {
+    EnrollmentControlV1(EnrollmentControlResponseV1),
+    OwnedRecordV1(Box<OwnedRecordStatusV1>),
     NativeFolderTargets(Vec<crate::native_folder_session::NativeFolderPeerTarget>),
     NativeFolderCheck(crate::native_folder_session::NativeCompletedCheck),
     NativeFolderActionCheck(crate::native_folder_session::NativeFolderActionCheck),
@@ -2024,5 +2187,64 @@ mod tests {
             assert_eq!(target, Target::device("owned-device"));
             assert_eq!(tunnel_id, "owned-shell");
         }
+    }
+}
+
+#[cfg(test)]
+mod enrollment_control_v1_codec_tests {
+    use super::*;
+    #[test]
+    fn enrollment_control_v1_distinct_typed_shape_and_explicit_optional_context(){
+        let admission=EnrollmentAdmissionV1{account:"a".repeat(64),local_device:"b".repeat(64),
+            owner_epoch:"c".repeat(32),provider_instance:"d".repeat(32),app_id:"synthetic.control".into(),
+            registration_revision:"review".into(),peer_device:"e".repeat(64),peer_transport_generation:7,
+            local_policy_revision:None,role:EnrollmentLocalRoleV1::Initiator};
+        let request=Request::EnrollmentControlV1{control:EnrollmentControlRequestV1::PrepareOwner{expected:admission}};
+        let mut encoded=serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["operation"],"enrollment_control_v1");
+        assert_eq!(encoded["control"]["command"],"prepare_owner");
+        assert_eq!(serde_json::from_value::<Request>(encoded.clone()).unwrap(),request);
+        encoded["control"]["expected"].as_object_mut().unwrap().remove("local_policy_revision");
+        assert!(serde_json::from_value::<Request>(encoded).is_err());
+    }
+    #[test]
+    fn enrollment_lookup_requires_exact_typed_decision(){
+        let mut original=EnrollmentAdmissionV1{account:"a".repeat(64),local_device:"b".repeat(64),
+            owner_epoch:"c".repeat(32),provider_instance:"d".repeat(32),app_id:"synthetic.control".into(),
+            registration_revision:"review".into(),peer_device:"e".repeat(64),peer_transport_generation:7,
+            local_policy_revision:None,role:EnrollmentLocalRoleV1::Initiator};
+        let operation=SessionOperationId{namespace:"01".repeat(16),sequence:1};
+        let direction=EnrollmentDirectionV1::InitiatorSends;
+        let offer=EnrollmentControlRequestV1::LookupOperation{original:original.clone(),operation:operation.clone(),direction};
+        original.role=EnrollmentLocalRoleV1::Responder;
+        let proposal=EnrollmentProposalV1{id:"f".repeat(32),app_id:original.app_id.clone(),
+            initiator_device:original.peer_device.clone(),responder_device:original.local_device.clone(),operation,direction};
+        let review=EnrollmentControlRequestV1::LookupReview{original,proposal};
+        for (control,tag,field) in [(offer,"lookup_operation","direction"),(review,"lookup_review","proposal")]{
+            let request=Request::EnrollmentControlV1{control};
+            let mut encoded=serde_json::to_value(&request).unwrap();
+            assert_eq!(encoded["control"]["command"],tag);
+            assert_eq!(serde_json::from_value::<Request>(encoded.clone()).unwrap(),request);
+            encoded["control"].as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Request>(encoded).is_err());
+        }
+    }
+    #[test]
+    fn enrollment_dormant_retirement_receipt_has_no_live_transport_context(){
+        let receipt=EnrollmentDormantRetirementV1{
+            account:"a".repeat(64),owner_epoch:"b".repeat(32),original_provider_instance:"c".repeat(32),
+            registration_revision:"review".into(),original_local_policy_revision:None,
+            proposal:EnrollmentProposalV1{id:"d".repeat(32),app_id:"synthetic.control".into(),
+                initiator_device:"e".repeat(64),responder_device:"f".repeat(64),
+                operation:SessionOperationId{namespace:"01".repeat(16),sequence:1},
+                direction:EnrollmentDirectionV1::InitiatorSends},
+            local_review_revision:"02".repeat(16),peer_review_revision:None,observed_phase:EnrollmentReviewPhaseV1::Offered};
+        let mut encoded=serde_json::to_value(&receipt).unwrap();
+        assert!(encoded.get("peer_transport_generation").is_none());
+        assert!(encoded.get("admission").is_none());
+        assert!(serde_json::from_value::<EnrollmentReceiptV1>(encoded.clone()).is_err());
+        assert_eq!(serde_json::from_value::<EnrollmentDormantRetirementV1>(encoded.clone()).unwrap(),receipt);
+        encoded.as_object_mut().unwrap().remove("original_local_policy_revision");
+        assert!(serde_json::from_value::<EnrollmentDormantRetirementV1>(encoded).is_err());
     }
 }

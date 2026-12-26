@@ -28,6 +28,8 @@ fn tcp_v2_hello_is_additive_and_legacy_defaults_to_unsupported() {
         tcp_window_v1,
         file_payload_v1,
         account_only_v1,
+        enrollment_control_v1,
+        owned_record_v1,
         late_lan_prepare_v1,
         late_lan_refresh_v1,
         ..
@@ -40,6 +42,8 @@ fn tcp_v2_hello_is_additive_and_legacy_defaults_to_unsupported() {
     assert!(!tcp_window_v1);
     assert!(!file_payload_v1);
     assert!(!account_only_v1);
+    assert!(!enrollment_control_v1);
+    assert!(!owned_record_v1);
     assert!(!late_lan_prepare_v1);
     assert!(!late_lan_refresh_v1);
     let mut new = old;
@@ -48,6 +52,8 @@ fn tcp_v2_hello_is_additive_and_legacy_defaults_to_unsupported() {
     new["tcp_window_v1"] = serde_json::Value::Bool(true);
     new["file_payload_v1"] = serde_json::Value::Bool(true);
     new["account_only_v1"] = serde_json::Value::Bool(true);
+    new["enrollment_control_v1"] = serde_json::Value::Bool(true);
+    new["owned_record_v1"] = serde_json::Value::Bool(true);
     new["late_lan_prepare_v1"] = true.into();
     let PeerFrame::AccountHello {
         late_lan_prepare_v1: true,
@@ -70,6 +76,8 @@ fn tcp_v2_hello_is_additive_and_legacy_defaults_to_unsupported() {
         tcp_window_v1,
         file_payload_v1,
         account_only_v1,
+        enrollment_control_v1,
+        owned_record_v1,
         late_lan_prepare_v1,
         late_lan_activate_v1,
         late_lan_refresh_v1,
@@ -83,6 +91,8 @@ fn tcp_v2_hello_is_additive_and_legacy_defaults_to_unsupported() {
     assert!(tcp_window_v1);
     assert!(file_payload_v1);
     assert!(account_only_v1);
+    assert!(enrollment_control_v1);
+    assert!(owned_record_v1);
     assert!(late_lan_prepare_v1);
     assert!(late_lan_activate_v1);
     assert!(late_lan_refresh_v1);
@@ -140,6 +150,8 @@ fn account_signature_covers_identity_not_optional_capability() {
             vpn_packet_v1: false,
             file_payload_v1: false,
             account_only_v1: false,
+            enrollment_control_v1:false,
+            owned_record_v1:false,
             late_lan_prepare_v1: false,
             late_lan_activate_v1: false,
             late_lan_refresh_v1: false,

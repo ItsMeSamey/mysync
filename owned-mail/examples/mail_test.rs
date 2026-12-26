@@ -82,6 +82,180 @@ fn fixture() -> (Fixture, Review<Control>) {
 }
 const RECORD: &[u8] =
     br#"{"qa":1,"sequence":1,"uidValidity":82,"uid":45,"read":true,"flagged":false}"#;
+use std::time::{Duration, Instant};
+type Record = Position<Control, Vec<u8>>;
+
+struct Receiver<'a> {
+    policy: Fixture,
+    active: Option<ReceiveScope<Control>>,
+    deadline: Instant,
+    committed: Option<Record>,
+    directory: Option<&'a Path>,
+    #[cfg(test)]
+    race: Option<Denied>,
+}
+
+fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
+    let (policy, review) = fixture();
+    let scope = ReceiveScope {
+        review,
+        data: DataScope {
+            grant_revision: rev(7),
+            local_review: rev(11),
+            peer_review: rev(12),
+            session: rev(80),
+            generation: rev(81),
+        },
+    };
+    let record = Position {
+        scope: scope.clone(),
+        sequence: rev(1),
+        record: RECORD.to_vec(),
+    };
+    (
+        Receiver {
+            policy,
+            active: Some(scope),
+            deadline: Instant::now() + Duration::from_secs(60),
+            committed: None,
+            directory,
+            #[cfg(test)]
+            race: None,
+        },
+        record,
+    )
+}
+
+// Single-record QA format. Bind the fixed record and every scope field in
+// the same durable object. No application wire codec or secret material.
+fn encoded(row: &Record) -> Vec<u8> {
+    let m = &row.scope.review.scope;
+    let c = &row.scope.review.control;
+    let d = &row.scope.data;
+    let mut out = b"QA_RECEIVE_1".to_vec();
+    for n in [
+        m.provider as u64,
+        m.account.get(),
+        m.mailbox.get(),
+        m.uid_validity.get(),
+        m.oauth_revision.get(),
+        m.approval_revision.get(),
+        m.direction as u64,
+        c.epoch,
+        c.registration,
+        c.device,
+        c.transport,
+        c.proposal,
+        c.direction as u64,
+        d.grant_revision.get(),
+        d.local_review.get(),
+        d.peer_review.get(),
+        d.session.get(),
+        d.generation.get(),
+        row.sequence.get(),
+    ] {
+        out.extend(n.to_be_bytes());
+    }
+    out.extend(&row.record);
+    out
+}
+impl LocalPolicy<Control> for Receiver<'_> {
+    fn current_control(&self) -> Option<&Control> {
+        self.policy.current_control()
+    }
+    fn google_consent(&self, a: Revision) -> Option<Revision> {
+        self.policy.google_consent(a)
+    }
+    fn microsoft_consent(&self, a: Revision) -> Option<Revision> {
+        self.policy.microsoft_consent(a)
+    }
+    fn mailbox(&self, a: Revision, m: Revision) -> Option<Scope> {
+        self.policy.mailbox(a, m)
+    }
+    fn direction(&self, c: &Control) -> Direction {
+        self.policy.direction(c)
+    }
+}
+impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
+    fn authenticate(&self, incoming: &Record) -> Result<AuthenticatedGrant<Control>, Denied> {
+        // Synthetic authority only. The private fixture accepts one exact
+        // record. In-memory unit tests also exercise other sequences.
+        if self.directory.is_some() && (incoming.record != RECORD || incoming.sequence != rev(1)) {
+            return Err(Denied::Changed);
+        }
+        Ok(AuthenticatedGrant {
+            scope: self.active.clone().ok_or(Denied::Retired)?,
+            deadline: self.deadline,
+        })
+    }
+    fn cursor(&self, _: &ReceiveScope<Control>) -> Result<Option<Record>, Denied> {
+        let Some(dir) = self.directory else {
+            return Ok(self.committed.clone());
+        };
+        let (_, fixed) = receiver(None);
+        match std::fs::read(dir.join("committed")) {
+            Ok(bytes) if bytes == encoded(&fixed) => Ok(Some(fixed)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(Denied::Conflict),
+        }
+    }
+    fn compare_and_commit(
+        &mut self,
+        grant: &AuthenticatedGrant<Control>,
+        expected: Option<&Record>,
+        row: &Record,
+        action: Apply,
+    ) -> Result<(), Denied> {
+        #[cfg(test)]
+        match self.race.take() {
+            Some(Denied::Retired) => self.active = None,
+            Some(Denied::Expired) => self.deadline = Instant::now(),
+            Some(Denied::Conflict) => {
+                let mut concurrent = row.clone();
+                concurrent.record.push(0);
+                self.committed = Some(concurrent);
+            }
+            Some(Denied::LocalApproval) => self.policy.google = None,
+            _ => (),
+        }
+        if self.cursor(&grant.scope)?.as_ref() != expected {
+            return Err(Denied::Conflict);
+        }
+        let current = self.authenticate(row)?;
+        current.check(&grant.scope, self)?;
+        grant.check(&row.scope, self)?;
+        if action == Apply::AlreadyCommitted {
+            if let Some(dir) = self.directory {
+                File::open(dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| Denied::Conflict)?;
+            }
+            return Ok(());
+        }
+        if let Some(dir) = self.directory {
+            if expected.is_some() {
+                return Err(Denied::Conflict);
+            }
+            let tmp = dir.join("pending");
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|_| Denied::Conflict)?;
+            f.write_all(&encoded(row)).map_err(|_| Denied::Conflict)?;
+            f.sync_all().map_err(|_| Denied::Conflict)?;
+            grant.check(&row.scope, self)?;
+            std::fs::hard_link(tmp, dir.join("committed")).map_err(|_| Denied::Conflict)?;
+            File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| Denied::Conflict)?;
+        } else {
+            self.committed = Some(row.clone())
+        }
+        Ok(())
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "emit" {
@@ -90,42 +264,24 @@ fn main() {
     }
     let dir = Path::new(&args[2]);
     assert_eq!(dir, Path::new("/tmp/receiver"));
-    let path = dir.join("committed");
+
     let mut bytes = vec![];
     std::io::stdin().take(769).read_to_end(&mut bytes).unwrap();
     assert!(bytes == RECORD);
-    let (policy, review) = fixture();
-    let incoming = Position {
-        sequence: rev(1),
-        record: bytes,
-    };
-    if args[1] == "crash" {
-        assert_eq!(
-            classify(&review, &policy, None, &incoming),
-            Ok(Apply::Commit)
-        );
-        let tmp = dir.join("pending");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .unwrap();
-        f.write_all(&incoming.record).unwrap();
-        f.sync_all().unwrap();
-        std::fs::hard_link(tmp, &path).unwrap();
-        File::open(dir).unwrap().sync_all().unwrap();
-        std::process::exit(73);
+    let (mut tx, mut incoming) = receiver(Some(dir));
+    incoming.record = bytes;
+    match args[1].as_str() {
+        "crash" => {
+            assert_eq!(receive(&mut tx, &incoming), Ok(Apply::Commit));
+            std::process::exit(73);
+        }
+        "replay" => {
+            assert!(tx.cursor(&incoming.scope).unwrap().is_some());
+            assert_eq!(receive(&mut tx, &incoming), Ok(Apply::AlreadyCommitted));
+            println!("REPLAY_OK");
+        }
+        _ => panic!("unknown fixture mode"),
     }
-    assert_eq!(args[1], "replay");
-    let previous = Position {
-        sequence: rev(1),
-        record: std::fs::read(&path).unwrap(),
-    };
-    assert_eq!(
-        classify(&review, &policy, Some(&previous), &incoming),
-        Ok(Apply::AlreadyCommitted)
-    );
-    println!("REPLAY_OK");
 }
 #[cfg(test)]
 mod tests {
@@ -168,30 +324,91 @@ mod tests {
     }
     #[test]
     fn replay() {
-        let (mut policy, r) = fixture();
-        let pos = |n, record| Position {
-            sequence: rev(n),
-            record,
-        };
-        let p = pos(1, 45);
-        assert_eq!(classify(&r, &policy, None, &p), Ok(Apply::Commit));
+        let (mut tx, mut p) = receiver(None);
+        assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit));
+        assert_eq!(receive(&mut tx, &p), Ok(Apply::AlreadyCommitted));
+        p.record.push(1);
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Conflict));
+        p.sequence = rev(3);
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Gap));
+        p.sequence = rev(2);
+        assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit));
+        tx.committed.as_mut().unwrap().sequence = rev(u64::MAX);
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Conflict));
+    }
+    #[test]
+    fn grant_scope_and_cursor_isolation() {
+        for i in 0..7 {
+            let (mut tx, mut p) = receiver(None);
+            let original = p.clone();
+            match i {
+                0 => p.scope.review.scope.mailbox = rev(55),
+                1 => p.scope.review.control.device = 17,
+                2 => p.scope.data.grant_revision = rev(55),
+                3 => p.scope.data.local_review = rev(55),
+                4 => p.scope.data.peer_review = rev(55),
+                5 => p.scope.data.session = rev(55),
+                _ => p.scope.data.generation = rev(55),
+            }
+            assert_ne!(encoded(&p), encoded(&original));
+            assert_eq!(receive(&mut tx, &p), Err(Denied::Changed));
+            assert!(tx.committed.is_none());
+            tx.committed = Some(p);
+            assert_eq!(receive(&mut tx, &original), Err(Denied::Changed));
+        }
+    }
+    #[test]
+    fn stale_authority_cannot_commit_or_ack() {
+        for failure in [
+            Denied::Retired,
+            Denied::Expired,
+            Denied::LocalApproval,
+            Denied::Conflict,
+        ] {
+            for duplicate in [true, false] {
+                let (mut tx, p) = receiver(None);
+                if duplicate {
+                    assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit))
+                }
+                tx.race = Some(failure);
+                assert_eq!(receive(&mut tx, &p), Err(failure));
+                if failure != Denied::Conflict {
+                    assert_eq!(tx.committed.is_some(), duplicate)
+                }
+            }
+        }
+    }
+    #[test]
+    fn review_does_not_grant_data() {
+        let (mut tx, p) = receiver(None);
+        let displayed = Displayed::present(p.scope.review.clone(), &tx).unwrap();
+        assert!(displayed.deadline() > Instant::now());
+        assert!(displayed.confirm(&tx).is_ok());
+        tx.active = None;
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Retired));
+        tx.active = Some(p.scope.clone());
+        tx.deadline = Instant::now();
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Expired));
+    }
+
+    #[test]
+    fn restart_checks_durable_scope_before_ack() {
+        let path = std::env::temp_dir().join(format!("owned-mail-qa-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let (mut writer, original) = receiver(Some(&path));
+        assert_eq!(receive(&mut writer, &original), Ok(Apply::Commit));
+        let (mut reader, mut frame) = receiver(Some(&path));
+        assert_eq!(receive(&mut reader, &frame), Ok(Apply::AlreadyCommitted));
+        frame.scope.data.generation = rev(82);
+        reader.active = Some(frame.scope.clone());
+        assert_eq!(receive(&mut reader, &frame), Err(Denied::Changed));
         assert_eq!(
-            classify(&r, &policy, Some(&p), &p),
-            Ok(Apply::AlreadyCommitted)
+            std::fs::read(path.join("committed")).unwrap(),
+            encoded(&original)
         );
-        assert_eq!(
-            classify(&r, &policy, Some(&p), &pos(1, 46)),
-            Err(Denied::Conflict)
-        );
-        assert_eq!(
-            classify(&r, &policy, Some(&p), &pos(3, 45)),
-            Err(Denied::Gap)
-        );
-        assert_eq!(
-            classify(&r, &policy, Some(&pos(u64::MAX, 45)), &p),
-            Err(Denied::Conflict)
-        );
-        policy.current = None;
-        assert_eq!(classify(&r, &policy, Some(&p), &p), Err(Denied::Retired));
+        for name in ["pending", "committed"] {
+            std::fs::remove_file(path.join(name)).unwrap();
+        }
+        std::fs::remove_dir(path).unwrap();
     }
 }

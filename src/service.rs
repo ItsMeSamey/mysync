@@ -3536,6 +3536,9 @@ fn verify_account_hello(
 #[derive(Clone)]
 struct TunnelInput {
     datagram: bool,
+    // Exact socket generation for a raw tunnel. A local forward can receive
+    // initial bytes before listener.accept; first admitted data binds it.
+    binding: Option<([u8; 32], u64)>,
     sender: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
@@ -3554,6 +3557,8 @@ async fn relay_local_tcp_stream<S>(
     mut incoming: tokio::sync::mpsc::Receiver<Vec<u8>>,
     network: &Option<Arc<crate::net::Swarm>>,
     peer: [u8; 32],
+    generation: u64,
+    retired: &Notify,
     app_id: &str,
     session_id: &str,
 ) -> Result<(), String>
@@ -3563,6 +3568,8 @@ where
     let mut buffer = vec![0; 64 * 1024];
     loop {
         tokio::select! {
+            biased;
+            _ = retired.notified() => break,
             input = incoming.recv() => {
                 let Some(payload) = input else { break };
                 use tokio::io::AsyncWriteExt;
@@ -3573,7 +3580,7 @@ where
                 if length == 0 {
                     break;
                 }
-                send_network_value(network, peer, &SessionPayloadFrameRef {
+                send_network_value(network, peer, generation, &SessionPayloadFrameRef {
                     frame: "session_payload",
                     app_id,
                     session_id,
@@ -5277,7 +5284,18 @@ impl CenteralService {
                 .open_session_accepts_peer_for_app(session_id, peer, app_id)
                 .await
         {
-            self.tunnel_inputs.lock().await.get(session_id).cloned()
+            let mut inputs = self.tunnel_inputs.lock().await;
+            if let Some(input) = inputs.get_mut(session_id) {
+                if let Some(binding) = input.binding {
+                    if self.peer_event_generation != Some(binding) { return; }
+                } else if self.network.is_some() {
+                    let Some((event_peer, generation)) = self.peer_event_generation else { return };
+                    if event_peer != peer || !self.file_payload_received_hello.observed(&peer)
+                        .is_some_and(|(observed, _)| observed == generation) { return; }
+                    input.binding = Some((peer, generation));
+                }
+                Some(input.clone())
+            } else { None }
         } else {
             None
         };
@@ -5941,6 +5959,7 @@ impl CenteralService {
             session.id.clone(),
             TunnelInput {
                 datagram: false,
+                binding: None,
                 sender: input,
             },
         );
@@ -5978,6 +5997,7 @@ impl CenteralService {
             if start_rx.await.is_err() {
                 return;
             }
+            let mut bound = None;
             let relay = async {
                 tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     loop {
@@ -6002,16 +6022,36 @@ impl CenteralService {
                     .into_iter()
                     .next()
                     .ok_or_else(|| "opened tunnel has no connected transport".to_string())?;
-                let (socket, _) =
-                    tokio::time::timeout(std::time::Duration::from_secs(120), listener.accept())
-                        .await
-                        .map_err(|_| "local client did not connect".to_string())?
-                        .map_err(|error| error.to_string())?;
+                let generation = {
+                    let state = service.state.lock().await;
+                    let generation = service.open_session_transport_generation(&state, &task_session_id, peer)
+                        .ok_or("opened tunnel transport or account changed")?;
+                    let mut inputs = inputs.lock().await;
+                    let input = inputs.get_mut(&task_session_id).ok_or("local tunnel input retired")?;
+                    if input.binding.is_some_and(|binding| binding != (peer, generation)) {
+                        return Err("local tunnel input belongs to a retired transport".into());
+                    }
+                    input.binding = Some((peer, generation));
+                    generation
+                };
+                let retired = Arc::new(Notify::new());
+                let wake = retired.clone();
+                let _generation_guard = network.as_ref().ok_or("network is unavailable")?
+                    .watch_connection_generation(peer, generation, move || wake.notify_one())?;
+                bound = Some((peer, generation));
+                let (socket, _) = tokio::select! {
+                    biased;
+                    _ = retired.notified() => return Err("local tunnel transport retired".into()),
+                    result = tokio::time::timeout(std::time::Duration::from_secs(120), listener.accept()) =>
+                        result.map_err(|_| "local client did not connect".to_string())?.map_err(|error| error.to_string())?,
+                };
                 relay_local_tcp_stream(
                     socket,
                     incoming,
                     &network,
                     peer,
+                    generation,
+                    &retired,
                     &task_app_id,
                     &task_session_id,
                 )
@@ -6030,15 +6070,11 @@ impl CenteralService {
                 .await
             {
                 Ok(()) => {
-                    if let Some(peer) = service
-                        .resolve_session_peers(&task_session_id)
-                        .await
-                        .into_iter()
-                        .next()
-                    {
+                    if let Some((peer, generation)) = bound {
                         let _ = send_network_frame(
                             &network,
                             peer,
+                            generation,
                             &PeerFrame::SessionState {
                                 app_id: task_app_id,
                                 session_id: task_session_id.clone(),
@@ -6343,6 +6379,11 @@ impl CenteralService {
         if self.relay_tasks.is_closed() {
             return;
         }
+        let Some(transport_generation) = self.tcp_v2_current_event_generation(peer) else { return };
+        let Some(network) = self.network.as_ref() else { return };
+        let retired = Arc::new(Notify::new());
+        let wake = retired.clone();
+        let Ok(generation_guard) = network.watch_connection_generation(peer, transport_generation, move || wake.notify_one()) else { return };
         let transport = match tunnel.transport {
             TunnelTransport::Tcp => centeral_core::tunnel::Transport::Tcp,
             TunnelTransport::Udp => centeral_core::tunnel::Transport::Udp,
@@ -6444,13 +6485,16 @@ impl CenteralService {
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 let admitted = self.spawn_incoming_tunnel_relay(
-                    &session, route, TunnelInput { datagram, sender: input }, move |task_id| async move {
+                    &session, route, TunnelInput { datagram, binding: Some((peer, transport_generation)), sender: input }, move |task_id| async move {
                     let _relay_permit = relay_permit;
+                    let _generation_guard = generation_guard;
                     let mut socket = socket;
                     let mut buffer = vec![0; 64 * 1024];
                     let result = async {
                         loop {
                             tokio::select! {
+                                biased;
+                                _ = retired.notified() => break,
                                 input = incoming.recv() => {
                                     let Some(payload) = input else { break };
                                     use tokio::io::AsyncWriteExt;
@@ -6461,7 +6505,7 @@ impl CenteralService {
                                     if length == 0 {
                                         break;
                                     }
-                                    send_network_value(&network, peer, &SessionPayloadFrameRef {
+                                    send_network_value(&network, peer, transport_generation, &SessionPayloadFrameRef {
                                         frame: "session_payload",
                                         app_id: &app_id,
                                         session_id: &session_id,
@@ -6483,6 +6527,7 @@ impl CenteralService {
                     let _ = send_network_frame(
                         &network,
                         peer,
+                        transport_generation,
                         &PeerFrame::SessionState {
                             app_id,
                             session_id,
@@ -6534,12 +6579,15 @@ impl CenteralService {
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 let admitted = self.spawn_incoming_tunnel_relay(
-                    &session, route, TunnelInput { datagram, sender: input }, move |task_id| async move {
+                    &session, route, TunnelInput { datagram, binding: Some((peer, transport_generation)), sender: input }, move |task_id| async move {
                     let _relay_permit = relay_permit;
+                    let _generation_guard = generation_guard;
                     let mut buffer = vec![0; MAX_DATAGRAM];
                     let result = async {
                         loop {
                             tokio::select! {
+                                biased;
+                                _ = retired.notified() => break,
                                 input = incoming.recv() => {
                                     let Some(payload) = input else { break };
                                     let sent = socket.send(&payload).await.map_err(|error| error.to_string())?;
@@ -6549,7 +6597,7 @@ impl CenteralService {
                                 }
                                 read = socket.recv(&mut buffer) => {
                                     let length = read.map_err(|error| error.to_string())?;
-                                    send_network_value(&network, peer, &SessionPayloadFrameRef {
+                                    send_network_value(&network, peer, transport_generation, &SessionPayloadFrameRef {
                                         frame: "session_payload",
                                         app_id: &app_id,
                                         session_id: &session_id,
@@ -6571,6 +6619,7 @@ impl CenteralService {
                     let _ = send_network_frame(
                         &network,
                         peer,
+                        transport_generation,
                         &PeerFrame::SessionState {
                             app_id,
                             session_id,
@@ -7370,6 +7419,18 @@ impl CenteralService {
         peers.sort_unstable();
         peers.dedup();
         peers
+    }
+
+    fn open_session_transport_generation(&self, state: &ServiceState, session_id: &str, peer: [u8; 32]) -> Option<u64> {
+        let generation = self.network.as_ref()?.connection_generation(&peer)?;
+        let account = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner()).get(&peer)?.clone();
+        if !trusted_peer_in_state(state, peer, &account)
+            || !self.file_payload_received_hello.observed(&peer).is_some_and(|(observed, _)| observed == generation) {
+            return None;
+        }
+        let session = state.sessions.iter().find(|session| session.id == session_id && session.status == SessionStatus::Open)?;
+        state.session_routes.get(session_id)?.iter().any(|route| route.status == SessionStatus::Open
+            && self.session_route_matches_peer(route, &session.target, peer)).then_some(generation)
     }
 
     async fn resolve_session_peers(&self, session_id: &str) -> Vec<[u8; 32]> {
@@ -27031,6 +27092,7 @@ fn encode_peer_frame(frame: &PeerFrame) -> Result<Vec<u8>, String> {
 async fn send_network_value(
     network: &Option<Arc<crate::net::Swarm>>,
     peer: [u8; 32],
+    generation: u64,
     frame: &impl Serialize,
 ) -> Result<(), String> {
     let network = network
@@ -27038,15 +27100,16 @@ async fn send_network_value(
         .ok_or_else(|| "network is not running".to_string())?;
     let bytes = serialize_with_limit(frame, crate::net::MAX_PEER_FRAME_SIZE)
         .map_err(|_| "peer frame exceeds maximum size".to_string())?;
-    network.send(peer, bytes).await
+    network.send_shared_on_generation(peer, generation, Arc::<[u8]>::from(bytes)).await
 }
 
 async fn send_network_frame(
     network: &Option<Arc<crate::net::Swarm>>,
     peer: [u8; 32],
+    generation: u64,
     frame: &PeerFrame,
 ) -> Result<(), String> {
-    send_network_value(network, peer, frame).await
+    send_network_value(network, peer, generation, frame).await
 }
 
 #[cfg(not(target_os = "android"))]
@@ -39625,6 +39688,7 @@ mod tests {
             "open-tunnel".into(),
             TunnelInput {
                 datagram: false,
+                binding: None,
                 sender: input_tx,
             },
         );
@@ -40329,6 +40393,7 @@ mod tests {
             "closed-tunnel".into(),
             TunnelInput {
                 datagram: false,
+                binding: None,
                 sender: input_tx,
             },
         );
@@ -42862,6 +42927,7 @@ mod tests {
             SESSION.into(),
             TunnelInput {
                 datagram: false,
+                binding: None,
                 sender,
             },
         );
@@ -42906,7 +42972,7 @@ mod tests {
         assert!(!service.tunnel_inputs.lock().await.contains_key(SESSION));
         let (mut client, socket) = tokio::io::duplex(17);
         let relay = tokio::spawn(async move {
-            relay_local_tcp_stream(socket, incoming, &None, peer, APP, SESSION).await
+            relay_local_tcp_stream(socket, incoming, &None, peer, 1, &Notify::new(), APP, SESSION).await
         });
         let mut actual = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut actual))
@@ -42930,7 +42996,7 @@ mod tests {
         sender.send(vec![7; MAX_TUNNEL_STREAM_CHUNK]).await.unwrap();
         let (mut client, socket) = tokio::io::duplex(1);
         let relay = tokio::spawn(async move {
-            relay_local_tcp_stream(socket, incoming, &None, [8; 32], "ssh.app", "abort-tail").await
+            relay_local_tcp_stream(socket, incoming, &None, [8; 32], 1, &Notify::new(), "ssh.app", "abort-tail").await
         });
         let mut first = [0];
         tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut first))

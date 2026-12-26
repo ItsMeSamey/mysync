@@ -98,7 +98,7 @@ internal object LocalIntegrationPolicy {
         LocalIntegrationScope.ManagedSyncRequests to setOf("request_managed_folder_sync", "list_managed_folder_sync"),
         LocalIntegrationScope.AccountAdmin to setOf("get_connection_policy", "set_connection_policy", "list_people", "list_connection_requests", "connect", "respond_to_connection", "disconnect"),
         LocalIntegrationScope.GroupAdmin to setOf("list_groups", "get_group_access_snapshot", "create_group", "delete_group", "add_group_member", "remove_group_member", "set_group_role"),
-        LocalIntegrationScope.DeviceAdmin to setOf("list_devices", "create_device_invite", "respond_to_device_pairing", "rename_device", "revoke_device"),
+        LocalIntegrationScope.DeviceAdmin to setOf("list_devices", "create_device_invite", "respond_to_device_pairing", "list_device_pairing_reviews", "create_device_invite_exact", "respond_to_device_pairing_exact", "rename_device", "revoke_device"),
     )
 
     /** Presentation only: titles do not establish or broaden permission admission. */

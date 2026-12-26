@@ -144,6 +144,24 @@ class LocalIntegrationTransportPolicyTest {
         }
     }
 
+    @Test fun exactPairingOperationsRequireAnActiveDeviceAdminGrant() {
+        val active = grant(setOf(LocalIntegrationScope.DeviceAdmin))
+        val unrelated = grant(setOf(LocalIntegrationScope.AccountAdmin, LocalIntegrationScope.UseConnections), listOf(outgoing))
+        val revoked = active.copy(revoked = true, scopes = emptySet())
+        for (operation in listOf("list_device_pairing_reviews", "create_device_invite_exact", "respond_to_device_pairing_exact")) {
+            val value = request(operation)
+            // Native owns the exact account/device/review-generation and queue proof.
+            assertFalse(LocalIntegrationPolicy.isOwnedCleanup(value))
+            allowed(active, value)
+            denied(unrelated, value)
+            denied(revoked, value)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, null, false) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, active, true) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, null, value, active, false) is LocalRequestAdmission.Denied)
+            assertTrue(LocalIntegrationPolicy.decide(principal, owner, value, active.copy(accountId = "e".repeat(64)), false) is LocalRequestAdmission.Denied)
+        }
+    }
+
     @Test fun incomingAndOutgoingDoNotGainEachOthersScopeOrProtocol() {
         val outgoingOnly = grant(setOf(LocalIntegrationScope.UseConnections), listOf(outgoing, incoming))
         denied(outgoingOnly, request("accept_session"))

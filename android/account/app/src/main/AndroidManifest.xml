@@ -3,11 +3,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <permission android:name="${applicationId}.permission.SYNC" android:protectionLevel="signature"/>
     <uses-permission android:name="${applicationId}.permission.SYNC"/>
     <permission android:name="${applicationId}.permission.FOLDERS" android:protectionLevel="signature"/>
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
     <queries>
+        <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
         <package android:name="${mySyncClient}"/>
     </queries>
@@ -22,7 +24,7 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="dataSync"/>
+        <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
         <activity android:name=".ChooseFolder" android:exported="true"
             android:permission="${applicationId}.permission.FOLDERS"/>
         <provider android:name=".Folders" android:authorities="${applicationId}.folders"

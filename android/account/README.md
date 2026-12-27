@@ -17,7 +17,11 @@ Each pair needs matching signatures. The provider uses the Centeral application 
 
 The helper directory contains `centeral-provider`, `centeral-account`, `centeral-passwords` and `centeral-folders`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
-Create or join an account to start sync. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Android limits foreground data sync time.
+Create or join an account to start sync. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Centeral runs a connected-device foreground service while linked.
+
+## App subscriptions
+
+Register an exported broadcast receiver for `com.smallthingz.centeral.SYNC_REQUESTED` and require `com.smallthingz.centeral.permission.SYNC` on both the receiver and the app. Use the same signing certificate. Check the shared sender UID and package before processing. The generic notification has no payload. Password changes go only to MyPass.
 
 ## Linked device notifications
 

@@ -68,11 +68,18 @@ def main():
     client = "dev.mypass" + suffix
     permission = account + ".permission.SYNC"
     server = manifest(args.centeral, account, ["centeral-account", "centeral-passwords",
-                      "centeral-provider"], args.debug)
+                      "centeral-provider", "centeral-folders"], args.debug)
     vault = manifest(args.mypass, client, ["mypass"], args.debug)
     require(any(t == "permission" and a.get("name") == permission and
                 int(a["protectionLevel"], 0) == 2 for t, a in server), "Signature permission required")
-    provider, = [a for t, a in server if t == "provider" and a.get("exported") == "true"]
+    providers = [a for t, a in server if t == "provider" and a.get("exported") == "true"]
+    require(len(providers) == 2, "Unexpected exported providers")
+    folder_permission = account + ".permission.FOLDERS"
+    require(any(t == "permission" and a.get("name") == folder_permission and
+                int(a["protectionLevel"], 0) == 2 for t, a in server), "Missing folder signature permission")
+    require(any(a.get("authorities") == account + ".folders" and
+                a.get("permission") == folder_permission for a in providers), "Incorrect folder provider")
+    provider, = [a for a in providers if a.get("authorities") == account + ".passwords"]
     require(provider.get("permission") == permission and provider.get("authorities") ==
             account + ".passwords", "Incorrect password provider")
     for nodes, peer in [(server, client), (vault, account)]:

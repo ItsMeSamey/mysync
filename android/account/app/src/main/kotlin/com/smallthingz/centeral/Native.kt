@@ -86,6 +86,22 @@ class PeerService : Service() {
                 sendBroadcast(event, "$packageName.permission.SYNC", options.toBundle())
             }
             "sync" -> {
+                // Only local, signed subscriptions. Peer messages carry no intents or paths.
+                val action = Intent("$packageName.SYNC_REQUESTED")
+                val permission = "$packageName.permission.SYNC"
+                val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+                val pm = packageManager
+                val flags = android.content.pm.PackageManager.ResolveInfoFlags.of(0)
+                for (receiver in pm.queryBroadcastReceivers(action, flags)) {
+                    val info = receiver.activityInfo ?: continue
+                    if (!info.exported || info.permission != permission ||
+                        pm.checkSignatures(packageName, info.packageName) !=
+                        android.content.pm.PackageManager.SIGNATURE_MATCH) continue
+                    runCatching {
+                        sendBroadcast(Intent(action).setClassName(info.packageName, info.name),
+                            permission, options.toBundle())
+                    }
+                }
                 if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
                     android.content.pm.PackageManager.PERMISSION_GRANTED) return
                 val manager = getSystemService(NotificationManager::class.java)
@@ -100,7 +116,7 @@ class PeerService : Service() {
     }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (child?.isAlive == true) return START_NOT_STICKY
+        if (child?.isAlive == true) return START_STICKY
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("peer", "Device sync", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent().setClassName(this, "$packageName.MainActivity"), PendingIntent.FLAG_IMMUTABLE)
@@ -115,7 +131,7 @@ class PeerService : Service() {
             Thread { receive(service, open) }.start()
             Thread { service.waitFor(); stopSelf(startId) }.start()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
     override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
     override fun onDestroy() {

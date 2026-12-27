@@ -23,13 +23,14 @@ PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "desktop-stdio-host", "local-account", "mesh-core"}
 BINARIES = ("centeral-provider", "centeral-qt", "centeral-ui-host")
-LIBRARY_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1"]
+LIBRARY_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1"]
 # Exact selected public CentralPanel Apache and derived MIT grants.
 # If the selected source closure later changes, review additional notices rather
 # than silently substituting unrelated grants from the public UI checkout.
 UI_GRANTS = {
     "LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
     "qt/include/smallthingz/LICENSE-myted": "8374cc34466259a127b88bc1dc568718967744a4f060caaec6e3bb9ce6368862",
+    "qt/licenses/MyVid-MIT.txt": "8374cc34466259a127b88bc1dc568718967744a4f060caaec6e3bb9ce6368862",
 }
 FORBIDDEN_PREFIXES = ("iced", "wgpu", "winit", "cryoglyph", "ratatui", "crossterm",
                       "centeral-vpn", "centeralssh", "centeralsync", "smallthingz-centeral-stop-review",
@@ -93,9 +94,16 @@ UI_SELECTED_PATHS = {
     "qt/include/smallthingz/scroll_style.hpp",
     "qt/include/smallthingz/surface_color.hpp",
     "qt/include/smallthingz/widgets.hpp",
+    "qt/surfaces.cpp",
+    "qt/controls.cpp",
+    "qt/include/smallthingz/desktop_ui.hpp",
+    "qt/include/smallthingz/desktop_theme.hpp",
+    "qt/include/smallthingz/system_palette.hpp",
+    "qt/include/smallthingz/icon_theme.hpp",
+    "qt/licenses/MyVid-MIT.txt",
     "qt/include/smallthingz/LICENSE-myted",
 }
-UI_PIN_FIELDS = {"commit", "tree", "archive_sha256", "component", "license_root", "license_derived"}
+UI_PIN_FIELDS = {"commit", "tree", "archive_sha256", "component", "license_root", "license_derived", "license_theme"}
 
 
 def verify_ui_selection(pin_file: Path, ui_root: Path, ui: dict) -> None:
@@ -113,7 +121,8 @@ def verify_ui_selection(pin_file: Path, ui_root: Path, ui: dict) -> None:
             and HEX.fullmatch(pin["archive_sha256"]) is not None
             and pin["component"] == "qt/applications/central"
             and pin["license_root"] == "LICENSE.txt"
-            and pin["license_derived"] == "qt/include/smallthingz/LICENSE-myted",
+            and pin["license_derived"] == "qt/include/smallthingz/LICENSE-myted"
+            and pin["license_theme"] == "qt/licenses/MyVid-MIT.txt",
             "Invalid shared UI source pin")
     require((ui["commit"], ui["tree"]) == (pin["commit"], pin["tree"]),
             "Qualified receipt differs from pinned shared UI commit/tree")
@@ -269,6 +278,7 @@ def assemble(args) -> None:
     safe_copy(collector, ROOT / "packaging/centeral-provider.service",
               payload / "usr/lib/systemd/user/centeral-provider.service", receipt["unit_sha256"])
     collector.copy(SOURCE / "native-desktop.desktop", payload / "usr/share/applications/centeral.desktop")
+    collector.copy(ROOT / "desktop-native/centeral.svg", payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
     notices = args.output / "notices"
     collector.package_project_notices(notices)
     collector.package_selected_dependency_notices(selected, notices)
@@ -276,7 +286,7 @@ def assemble(args) -> None:
     # reviewed source relative paths and digest, never a guessed license.
     for n, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):
         grant = relative_pin(ui_root, relative)
-        require(grant.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")),
+        require(relative == "qt/licenses/MyVid-MIT.txt" or grant.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")),
                 "Non-license/notice input to shared UI grants")
         safe_copy(collector, grant, notices / "share/ui" / f"{n:02d}-{grant.name}", digest)
     licenses = payload / "usr/share/licenses" / PACKAGE

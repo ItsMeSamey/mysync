@@ -86,7 +86,8 @@ class NativePackageTests(unittest.TestCase):
             commit, tree = "1" * 40, "2" * 40
             rows = ["commit=" + commit, "tree=" + tree, "archive_sha256=" + "3" * 64,
                     "component=qt/applications/central", "license_root=LICENSE.txt",
-                    "license_derived=qt/include/smallthingz/LICENSE-myted"]
+                    "license_derived=qt/include/smallthingz/LICENSE-myted",
+                    "license_theme=qt/licenses/MyVid-MIT.txt"]
             for relative in sorted(native.UI_SELECTED_PATHS):
                 f = ui / relative
                 f.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Central
+Name=Centeral
+Icon=centeral
 GenericName=Linked device status
 Comment=View the independent Centeral provider and linked devices
 Exec=/usr/bin/centeral-qt

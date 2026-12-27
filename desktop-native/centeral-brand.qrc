@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/centeral">
+    <file alias="centeral.svg">centeral.svg</file>
+  </qresource>
+</RCC>

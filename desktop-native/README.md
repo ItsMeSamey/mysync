@@ -1,8 +1,11 @@
-# Native Central desktop
+# Native Centeral desktop
 
 This directory is only the private, read-only stdio adapter and build recipe.
-All visible device/status/review widgets come from the shared UI CentralPanel
-component, not the historical desktop-status preview. The independently built
+The desktop chrome, connection summary, and refresh action use the shared
+Qt DesktopUi system palette, semantic surfaces and controls, with the exact
+Centeral launcher artwork.
+Device/status/review widgets come from the shared UI CentralPanel component,
+not the historical desktop-status preview. The independently built
 Rust provider and UI host remain separate executables. The desktop starts only
 its own `/usr/bin/centeral-ui-host --desktop-stdio-v1` child. It never opens the
 provider endpoint, starts a provider, creates an account, or sends pairing,

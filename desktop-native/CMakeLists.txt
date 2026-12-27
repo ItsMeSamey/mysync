@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.24)
-project(CentralNativeDesktop LANGUAGES CXX)
+project(CenteralNativeDesktop LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -11,8 +11,15 @@ endif()
 # Only the shared Central component; no duplicate visual source or demo build.
 set(BUILD_TESTING OFF)
 add_subdirectory("${CENTRAL_SHARED_UI}/qt/applications/central" central-panel)
-add_executable(centeral-qt main.cpp)
-target_link_libraries(centeral-qt PRIVATE SmallThingz::CentralPanel)
+# Link only the two shared semantic-surface and control implementations
+# used by this desktop window, not unrelated application/UI components.
+add_library(centeral-desktop-ui OBJECT "${CENTRAL_SHARED_UI}/qt/surfaces.cpp"
+    "${CENTRAL_SHARED_UI}/qt/controls.cpp")
+target_include_directories(centeral-desktop-ui PRIVATE "${CENTRAL_SHARED_UI}/qt/include")
+target_link_libraries(centeral-desktop-ui PRIVATE Qt6::Widgets)
+set(CMAKE_AUTORCC ON)
+add_executable(centeral-qt main.cpp centeral-brand.qrc)
+target_link_libraries(centeral-qt PRIVATE SmallThingz::CentralPanel centeral-desktop-ui)
 # Optional one narrow synthetic parser test; never part of installed payload.
 option(CENTRAL_NATIVE_FRAME_TEST "Compile exact read-only frame test" OFF)
 if(CENTRAL_NATIVE_FRAME_TEST)
@@ -20,4 +27,10 @@ if(CENTRAL_NATIVE_FRAME_TEST)
     add_executable(central-native-frame-test status_frame_test.cpp)
     target_link_libraries(central-native-frame-test PRIVATE SmallThingz::CentralPanel)
     add_test(NAME central-native-frame-test COMMAND central-native-frame-test)
+    add_executable(centeral-native-surface-test desktop_surface_test.cpp centeral-brand.qrc)
+    target_link_libraries(centeral-native-surface-test PRIVATE SmallThingz::CentralPanel centeral-desktop-ui)
+    add_test(NAME centeral-native-surface-test COMMAND centeral-native-surface-test)
+    add_test(NAME centeral-native-surface-hidpi-test COMMAND centeral-native-surface-test)
+    set_tests_properties(centeral-native-surface-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_tests_properties(centeral-native-surface-hidpi-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=2")
 endif()

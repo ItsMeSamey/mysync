@@ -141,7 +141,7 @@ def pair(pc, mobile, account):
     log("PASS exact pairing approval")
 
 
-def test(pc, mobile=None, fixture=None):
+def test(pc, mobile=None, fixture=None, check=None):
     pc.account("create")
     pc.vault("create")
     pc.vault("add")
@@ -171,6 +171,8 @@ def test(pc, mobile=None, fixture=None):
             log("PASS distinct devices on one account")
             mobile.receive(account,"first")
             log("PASS Linux insert reached Android")
+            if check:
+                check(pc, mobile, account)
             mobile.vault("edit")
             mobile.sync(account)
             pc.receive(account,"second")

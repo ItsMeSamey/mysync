@@ -40,3 +40,7 @@ python3 -u phone_ui.py --serial "$ANDROID_SERIAL"
 ```
 
 This drives the QA screens, enters a disposable full invite, and checks the exact account before confirming sync. It uses the Linux vault driver for the other peer. It leaves the QA apps with synthetic data. Clear only the two QA profiles after testing.
+
+## Notifications and a live mount
+
+Build the optional `centeral-folders` helper for both targets and run the kit builder with `CHECK_DRIVE=1`. Install MySync on Linux, put `device_check.py` beside `pair.py` and run `python3 -u device_check.py --serial "$ANDROID_SERIAL"` from the extracted kit. The test also sends device notifications and reads a synthetic file through the installed Linux FUSE adapter. Android serves fixture bytes through its native Centeral session. This does not exercise an Android folder picker.

@@ -1,0 +1,197 @@
+package com.smallthingz.centeral
+
+import android.app.Activity
+import android.content.*
+import android.net.Uri
+import android.os.*
+import android.provider.DocumentsContract
+import org.json.JSONObject
+import java.io.*
+import android.view.View
+import smallthingz.ui.components.*
+import smallthingz.ui.icons.MaterialRoundedIcon
+import smallthingz.ui.icons.MaterialRoundedIconDrawable
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit.SECONDS
+
+internal fun Context.folderAccount(): String =
+    launch("passwords", "--identity").reply(byteArrayOf(), 6, 65)
+        .also { require(it.matches(Regex("[a-f0-9]{64}"))) }
+
+class Folders : ContentProvider() {
+    private val requests = Semaphore(4)
+    override fun onCreate() = true
+
+    private fun authorized(): Context {
+        val app = requireNotNull(context)
+        app.enforceCallingPermission(app.packageName + ".permission.FOLDERS", "MySync only")
+        if (callingPackage != BuildConfig.MYSYNC_CLIENT) throw SecurityException("MySync only")
+        return app
+    }
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val app = authorized()
+        require(method == "local" || method == "remove")
+        val caller = Binder.clearCallingIdentity()
+        try {
+            val account = app.folderAccount()
+            val shares = Shares(app, account)
+            if (method == "remove") {
+                require(extras?.getString("account") == account)
+                shares.remove(requireNotNull(arg))
+            }
+            return Bundle().apply {
+                putString("account", account)
+                putString("items", shares.local().toString())
+            }
+        } finally {
+            Binder.restoreCallingIdentity(caller)
+        }
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val app = authorized()
+        if (mode != "rw" || uri.toString() != "content://" + app.packageName + ".folders/request")
+            throw FileNotFoundException()
+        if (!requests.tryAcquire()) throw FileNotFoundException("Busy")
+        val pair = try { ParcelFileDescriptor.createSocketPair() }
+            catch (e: Exception) { requests.release(); throw e }
+        Thread {
+            try {
+                pair[1].use { socket ->
+                    val fd = socket.fileDescriptor
+                    val timeout = deadlines.schedule({
+                        runCatching { android.system.Os.shutdown(fd, android.system.OsConstants.SHUT_RDWR) }
+                    }, 30, SECONDS)
+                    try {
+                        val input = DataInputStream(FileInputStream(fd))
+                        val size = input.readInt()
+                        require(size in 1 until 600000)
+                        val bytes = ByteArray(size).also { input.readFully(it) }
+                        val request = JSONObject(bytes.decodeToString())
+                        val op = request.getString("op")
+                        require(op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate"))
+                        val child = app.launch("folders")
+                        val kill = deadlines.schedule({ child.destroyForcibly() }, 25, SECONDS)
+                        try {
+                            child.outputStream.bufferedWriter().use { it.appendLine(request.toString()) }
+                            val limit = if (op == "read") request.getInt("length").also { require(it in 1..262144) } else 800000
+                            val result = child.inputStream.use { it.readNBytes(limit + 1) }
+                            check(result.size <= limit && child.waitFor(2, SECONDS) && child.exitValue() == 0)
+                            val out = DataOutputStream(FileOutputStream(fd))
+                            out.writeInt(result.size)
+                            out.write(result)
+                        } finally {
+                            kill.cancel(false)
+                            if (child.isAlive) child.destroyForcibly()
+                        }
+                    } finally { timeout.cancel(false) }
+                }
+            } catch (_: Exception) {
+                // A short frame reports a rejected or interrupted request.
+            } finally { requests.release() }
+        }.start()
+        return pair[0]
+    }
+
+    override fun getType(uri: Uri) = null
+    override fun query(uri: Uri, p: Array<out String>?, where: String?, a: Array<out String>?, order: String?) = null
+    override fun insert(uri: Uri, values: ContentValues?) = null
+    override fun update(uri: Uri, values: ContentValues?, where: String?, args: Array<out String>?) = 0
+    override fun delete(uri: Uri, where: String?, args: Array<out String>?) = 0
+}
+
+class ChooseFolder : Activity() {
+    private val approval = Approval(this)
+    private val appearance = NativeUiAppearance.Default
+    private val colors by lazy { appearance.resolveColorScheme(this, NativeThemeMode.SYSTEM.isDark(resources.configuration)) }
+    private var picking = false
+    private val writable get() = intent.getBooleanExtra("writable", false)
+    private val title get() = if (writable) "Share with edit and delete access" else "Share read-only"
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        if (callingPackage != BuildConfig.MYSYNC_CLIENT) { finish(); return }
+        setNativeContentView(View(this), colors, appearance)
+        picking = state?.getBoolean("picking") == true
+        if (!picking) choose()
+    }
+
+    override fun onDestroy() {
+        approval.close()
+        super.onDestroy()
+    }
+
+    private fun choose() {
+        val volumes = shareableVolumes(writable)
+        val group = appearance.groupSurfaces.settingsGroup
+        val choices = group.create(this)
+        group.bindImmediately(choices, colors)
+        volumes.forEachIndexed { index, volume ->
+            val name = volume.getDescription(this)
+            val folder = MaterialRoundedIconDrawable(MaterialRoundedIcon.Folder, resources.displayMetrics.density, colors.onSurface)
+            val row = NativeSettingsRow(this, colors.pageControls).apply {
+                filterTouchesWhenObscured = true
+                bind(name, "Public folders", icon = folder) { confirm(requireNotNull(volume.sharedKey()), name) }
+            }
+            choices.addRow(row, NativeGroupLayout.LayoutParams(-1,-2).apply { dividerTop = index > 0 })
+        }
+        approval.show("Centeral", title, "Choose folder", choices.takeIf { volumes.isNotEmpty() }, ::finish) {
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            picker.flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                (if (writable) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+            launchPicker(picker, 1)
+        }
+    }
+
+    private fun confirm(key: String, name: String) {
+        val enabled = publicStorageEnabled()
+        val access = if (writable) "read, change and delete" else "read"
+        val note = if (enabled) "" else "\n\nEnable All files access for Centeral, then select the volume again."
+        approval.show("Share public folders on $name?",
+            "Linked devices can $access files in Documents, Download, DCIM and public media folders.$note",
+            if (enabled) "Share" else "Open settings", cancel = ::finish) {
+            if (enabled) save { it.addVolume(key, name, writable) }
+            else launchPicker(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")), 2)
+        }
+    }
+
+    private fun launchPicker(picker: Intent, code: Int) {
+        picking = true
+        runCatching { startActivityForResult(picker, code) }.onFailure { setResult(RESULT_FIRST_USER); finish() }
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        state.putBoolean("picking", picking)
+    }
+
+    override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+        super.onActivityResult(code, result, data)
+        picking = false
+        if (code == 2) { if (publicStorageEnabled()) choose() else finish(); return }
+        val tree = data?.data
+        if (result != RESULT_OK || code != 1 || tree == null) { finish(); return }
+        save {
+            require(DocumentsContract.isTreeUri(tree) && tree.scheme == "content" &&
+                tree.authority != BuildConfig.MYSYNC_CLIENT + ".documents")
+            require(!writable || data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+            it.add(tree, writable)
+        }
+    }
+
+    private fun save(add: (Shares) -> Unit) {
+        Thread {
+            val saved = runCatching {
+                val account = folderAccount()
+                require(intent.getStringExtra("account") == account)
+                add(Shares(applicationContext, account))
+            }.isSuccess
+            runOnUiThread {
+                setResult(if (saved) RESULT_OK else RESULT_FIRST_USER)
+                finish()
+            }
+        }.start()
+    }
+}

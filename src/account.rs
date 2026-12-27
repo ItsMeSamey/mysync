@@ -721,6 +721,12 @@ fn sync_enrollment_parent_with_directory_sync(
 }
 
 fn sync_enrollment_parent(path: &Path, anchor: Option<&Path>) -> Result<(), String> {
+    // Standalone Android helpers keep the normal per-account device path.
+    // Their launcher provisions HOME, but Android owns the ancestors above it.
+    #[cfg(all(target_os = "android", feature = "desktop-provider-owner"))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(all(target_os = "android", feature = "desktop-provider-owner"))]
+    let anchor = anchor.or_else(|| home.as_deref().filter(|dir| dir.is_absolute()));
     sync_enrollment_parent_with_directory_sync(path, anchor, |directory| {
         #[cfg(not(unix))]
         let _ = directory;

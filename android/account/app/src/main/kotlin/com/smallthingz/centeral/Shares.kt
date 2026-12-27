@@ -1,0 +1,382 @@
+package com.smallthingz.centeral
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+import android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+import android.net.Uri
+import android.system.Os
+import java.io.FileOutputStream
+import android.provider.DocumentsContract as Docs
+import android.provider.DocumentsContract.Document as Doc
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.FileInputStream
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.TimeUnit.SECONDS
+
+private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS)
+
+// Android document grants may outlive the provider process. Keep the mapping
+// private, scoped to the random share ID and erase it when the grant is removed.
+private class Documents(app: Context) : SQLiteOpenHelper(app, "folder-ids.db", null, 2) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE ids (root TEXT, handle TEXT PRIMARY KEY, doc TEXT NOT NULL, parent TEXT)")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        if (old < 2) db.execSQL("ALTER TABLE ids ADD COLUMN parent TEXT")
+    }
+}
+
+internal class Shares(app: Context, account: String) {
+    private val context = app.applicationContext
+    private val resolver = app.contentResolver
+    private val prefix = account + ":"
+    private val prefs = app.getSharedPreferences("shared-trees", Context.MODE_PRIVATE)
+    private companion object {
+        val lock = Any()
+        var database: Documents? = null
+    }
+    private val documents = synchronized(lock) {
+        database ?: Documents(app.applicationContext).also { database = it }
+    }
+
+    private fun saved() = prefs.all.filterKeys { it.startsWith(prefix) }
+        .mapKeys { it.key.removePrefix(prefix) }.mapValues { JSONObject(it.value as String) }
+
+    fun local() = JSONArray(saved().map { (id, record) ->
+        JSONObject().put("id", id).put("name", record.getString("name"))
+            .put("writable", record.optBoolean("writable"))
+    })
+
+    fun add(tree: Uri, writable: Boolean = false) {
+        val root = Docs.getTreeDocumentId(tree)
+        val name = resolver.query(Docs.buildDocumentUriUsingTree(tree, root), columns, null, null, null)!!.use {
+            require(it.moveToFirst() && it.getString(0) == root && it.getString(2) == Doc.MIME_TYPE_DIR)
+            it.getString(1).take(255)
+        }
+        synchronized(lock) {
+            val current = saved()
+            val previous = current.entries.find { it.value.getString("tree") == tree.toString() }
+            if (previous == null) require(current.size < 64)
+            val flags = FLAG_GRANT_READ_URI_PERMISSION or (if (writable) FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+            resolver.takePersistableUriPermission(tree, flags)
+            val changed = previous != null && previous.value.optBoolean("writable") != writable
+            val id = if (previous == null || changed) UUID.randomUUID().toString() else previous.key
+            val record = JSONObject().put("tree", tree.toString()).put("name", name).put("writable", writable)
+            val editor = prefs.edit().putString(prefix + id, record.toString())
+            if (changed) editor.remove(prefix + previous.key)
+            check(editor.commit())
+            if (changed) {
+                documents.writableDatabase.delete("ids", "root=?", arrayOf(previous.key))
+                releaseUnused(tree)
+            }
+        }
+    }
+
+    private fun releaseUnused(tree: Uri) {
+        val remaining = prefs.all.values.map { JSONObject(it as String) }.filter { it.getString("tree") == tree.toString() }
+        if (remaining.none { it.optBoolean("writable") })
+            runCatching { resolver.releasePersistableUriPermission(tree, FLAG_GRANT_WRITE_URI_PERMISSION) }
+        if (remaining.isEmpty())
+            runCatching { resolver.releasePersistableUriPermission(tree, FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    fun remove(id: String) = synchronized(lock) {
+        val record = requireNotNull(saved()[id])
+        val uri = record.getString("tree")
+        documents.writableDatabase.delete("ids", "root=?", arrayOf(id))
+        check(prefs.edit().remove(prefix + id).commit())
+        if (!record.has("binding")) releaseUnused(Uri.parse(uri))
+        Unit
+    }
+
+    // Only IDs returned by the selected tree's provider enter the lookup table.
+    private fun handle(root: String, doc: String): String {
+        val hash = MessageDigest.getInstance("SHA-256").digest(doc.toByteArray())
+        return root + "_" + Base64.encodeToString(hash, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+    }
+
+    private fun query(tree: Uri, root: String, doc: String, list: Boolean): JSONArray {
+        val uri = if (list) Docs.buildChildDocumentsUriUsingTree(tree, doc)
+            else Docs.buildDocumentUriUsingTree(tree, doc)
+        val grant = requireNotNull(prefs.getString(prefix + root, null))
+        val editable = JSONObject(grant).optBoolean("writable")
+        val result = JSONArray()
+        val discovered = mutableMapOf<String, String>()
+        resolver.query(uri, columns, null, null, null)!!.use { rows ->
+            check(!rows.extras.getBoolean(Docs.EXTRA_LOADING))
+            while (rows.moveToNext()) {
+                check(result.length() < 1024)
+                val child = rows.getString(0)
+                require(list || child == doc)
+                val id = if (child == Docs.getTreeDocumentId(tree)) root else handle(root, child)
+                if (list && id != root) discovered[id] = child
+                val item = JSONObject().put("id", id).put("name", rows.getString(1))
+                    .put("mime", rows.getString(2) ?: "application/octet-stream")
+                val flags = rows.getInt(4)
+                val directory = item.getString("mime") == Doc.MIME_TYPE_DIR
+                val writeFlag = if (directory) Doc.FLAG_DIR_SUPPORTS_CREATE else Doc.FLAG_SUPPORTS_WRITE
+                val childEditable = editable && id != root
+                item.put("writable", editable && flags and writeFlag != 0)
+                    .put("rename", childEditable && flags and Doc.FLAG_SUPPORTS_RENAME != 0)
+                    .put("delete", childEditable && flags and Doc.FLAG_SUPPORTS_DELETE != 0)
+                    .put("move", childEditable && flags and Doc.FLAG_SUPPORTS_MOVE != 0)
+                if (!rows.isNull(3) && rows.getLong(3) >= 0) item.put("size", rows.getLong(3))
+                result.put(item)
+            }
+        }
+        if (discovered.isNotEmpty()) synchronized(lock) {
+            require(prefs.contains(prefix + root))
+            val db = documents.writableDatabase
+            db.beginTransaction()
+            try {
+                discovered.forEach { (id, child) ->
+                    db.execSQL("INSERT OR REPLACE INTO ids VALUES(?,?,?,?)", arrayOf(root, id, child, doc))
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+        }
+        return result
+    }
+
+    private fun read(uri: Uri, request: JSONObject): JSONObject {
+        val offset = request.getLong("offset")
+        val length = request.getInt("length")
+        require(offset >= 0 && length in 1..262144)
+        val bytes = resolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+            FileInputStream(pfd.fileDescriptor).use { stream ->
+                if (offset != 0L) stream.channel.position(offset)
+                stream.readNBytes(length)
+            }
+        }
+        val hex = "0123456789abcdef"
+        return JSONObject().put("hex", buildString(bytes.size * 2) {
+            for (b in bytes) {
+                append(hex[(b.toInt() and 255) shr 4])
+                append(hex[b.toInt() and 15])
+            }
+        })
+    }
+
+    private fun resolve(root: String, id: String, tree: Uri): Pair<String, String?> {
+        if (id == root) return Docs.getTreeDocumentId(tree) to null
+        return documents.readableDatabase.rawQuery("SELECT doc,parent FROM ids WHERE root=? AND handle=?", arrayOf(root, id))
+            .use { require(it.moveToFirst()); it.getString(0) to it.getString(1) }
+    }
+
+    private fun name(request: JSONObject) = request.getString("name").also {
+        require(it.isNotBlank() && it.toByteArray().size <= 255 && it != "." && it != ".." &&
+            it.none { c -> c == '/' || c == '\\' || c.isISOControl() })
+    }
+
+    private fun change(tree: Uri, root: String, id: String, request: JSONObject): JSONObject {
+        val (doc, sourceParent) = resolve(root, id, tree)
+        val op = request.getString("op")
+        require(id != root || op == "create")
+        val uri = Docs.buildDocumentUriUsingTree(tree, doc)
+        val item = query(tree, root, doc, false).getJSONObject(0)
+        val dir = item.getString("mime") == Doc.MIME_TYPE_DIR
+        val db = documents.writableDatabase
+        var parent = sourceParent
+        val updated = when (op) {
+            "create" -> {
+                require(dir && item.getBoolean("writable"))
+                parent = doc
+                val mime = request.getString("mime")
+                require(mime.length in 1..255 && mime.contains('/') && mime.none { it.isISOControl() })
+                Docs.createDocument(resolver, uri, mime, name(request))
+            }
+            "rename" -> {
+                val next = name(request)
+                if (request.has("parent")) {
+                    require(item.getBoolean("move") && next == item.getString("name"))
+                    val target = request.getString("parent")
+                    parent = resolve(root, target, tree).first
+                    val destination = query(tree, root, parent, false).getJSONObject(0)
+                    require(destination.getString("mime") == Doc.MIME_TYPE_DIR && destination.getBoolean("writable"))
+                    Docs.moveDocument(resolver, uri, Docs.buildDocumentUriUsingTree(tree, requireNotNull(sourceParent)),
+                        Docs.buildDocumentUriUsingTree(tree, parent))
+                } else {
+                    require(item.getBoolean("rename"))
+                    Docs.renameDocument(resolver, uri, next)
+                }
+            }
+            "delete" -> {
+                require(item.getBoolean("delete"))
+                check(Docs.deleteDocument(resolver, uri))
+                db.delete("ids", "handle=?", arrayOf(id))
+                return JSONObject().put("ok", true)
+            }
+            "truncate", "write" -> {
+                require(!dir && item.getBoolean("writable"))
+                resolver.openFileDescriptor(uri, "rw")!!.use { pfd ->
+                    if (op == "truncate") {
+                        val size = request.getLong("size")
+                        require(size >= 0)
+                        Os.ftruncate(pfd.fileDescriptor, size)
+                        return JSONObject().put("ok", true)
+                    }
+                    val offset = request.getLong("offset")
+                    val hex = request.getString("hex")
+                    require(hex.length in 2..524288 && hex.length % 2 == 0)
+                    val bytes = hex.hexToByteArray()
+                    require(offset >= 0 && offset <= Long.MAX_VALUE - bytes.size)
+                    FileOutputStream(pfd.fileDescriptor).use { out ->
+                        out.channel.position(offset)
+                        out.write(bytes)
+                        out.flush()
+                    }
+                    return JSONObject().put("written", bytes.size)
+                }
+            }
+            else -> error("Unsupported change")
+        }
+        require(updated != null && updated.authority == tree.authority)
+        val next = Docs.getDocumentId(updated)
+        require(next != Docs.getTreeDocumentId(tree))
+        val handle = handle(root, next)
+        if (op != "create" && handle != id) db.delete("ids", "handle=?", arrayOf(id))
+        db.execSQL("INSERT OR REPLACE INTO ids VALUES(?,?,?,?)", arrayOf(root, handle, next, parent))
+        return query(tree, root, next, false).getJSONObject(0)
+    }
+
+    fun addVolume(key: String, name: String, edit: Boolean) = synchronized(lock) {
+        val binding = JSONObject(context.publicVolume(key, edit, JSONObject().put("approve", true))).getString("binding")
+        val current = saved()
+        val old = current.entries.find { it.value.getString("tree") == key }
+        require(old != null || current.size < 64)
+        val record = JSONObject().put("tree", key).put("name", name).put("binding", binding).put("writable", edit)
+        val editor = prefs.edit().putString(prefix + UUID.randomUUID(), record.toString())
+        if (old != null) editor.remove(prefix + old.key)
+        check(editor.commit())
+        if (old != null) documents.writableDatabase.delete("ids", "root=?", arrayOf(old.key))
+        Unit
+    }
+
+    private fun volume(root: String, grant: JSONObject, request: JSONObject): Any = synchronized(lock) {
+        require(prefs.getString(prefix + root, null) == grant.toString())
+        val binding = grant.getString("binding")
+        val db = documents.writableDatabase
+        fun node(id: String): String {
+            if (id == root) return "$binding/"
+            return db.rawQuery("SELECT doc FROM ids WHERE root=? AND handle=?", arrayOf(root, id))
+                .use { require(it.moveToFirst()); it.getString(0) }
+        }
+        val id = request.getString("id")
+        val command = JSONObject().put("binding", binding).put("node", node(id)).put("request", request)
+        if (request.has("parent")) command.put("destination", node(request.getString("parent")))
+        val wire = context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command)
+        fun export(item: JSONObject): JSONObject {
+            val path = item.remove("node") as String
+            if (path == "$binding/") return item.put("id", root).put("name", grant.getString("name"))
+            val child = handle(root, path)
+            db.execSQL("INSERT OR REPLACE INTO ids(root,handle,doc) VALUES(?,?,?)", arrayOf(root, child, path))
+            if (item.getString("mime") != Doc.MIME_TYPE_DIR) {
+                val ext = item.getString("name").substringAfterLast('.', "").lowercase()
+                android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { item.put("mime", it) }
+            }
+            return item.put("id", child)
+        }
+        val op = request.getString("op")
+        if (op == "list") {
+            val entries = JSONArray(wire)
+            db.beginTransaction()
+            try {
+                for (i in 0 until entries.length()) export(entries.getJSONObject(i))
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            entries
+        } else {
+            val item = JSONObject(wire)
+            if (op == "delete" || op == "rename") db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
+            if (item.has("node")) export(item) else item
+        }
+    }
+
+    fun answer(request: JSONObject): Any {
+        val op = request.getString("op")
+        if (op == "roots") return JSONArray(saved().mapNotNull { (root, entry) ->
+            if (entry.has("binding")) return@mapNotNull runCatching {
+                volume(root, entry, JSONObject().put("op", "stat").put("id", root)) as JSONObject
+            }.getOrNull()
+            val tree = Uri.parse(entry.getString("tree"))
+            runCatching { query(tree, root, Docs.getTreeDocumentId(tree), false).getJSONObject(0) }
+                .getOrNull()?.takeIf { prefs.contains(prefix + root) }
+        })
+        val id = request.getString("id")
+        val root = id.substringBefore('_')
+        val entry = requireNotNull(prefs.getString(prefix + root, null))
+        val grant = JSONObject(entry)
+        if (grant.has("binding")) return volume(root, grant, request)
+        val tree = Uri.parse(grant.getString("tree"))
+        if (op !in setOf("list", "stat", "read")) return synchronized(lock) {
+            require(prefs.getString(prefix + root, null) == entry && JSONObject(entry).optBoolean("writable"))
+            change(tree, root, id, request)
+        }
+        val doc = resolve(root, id, tree).first
+        val result = when (op) {
+            "list" -> query(tree, root, doc, true)
+            "stat" -> query(tree, root, doc, false).getJSONObject(0)
+            "read" -> read(Docs.buildDocumentUriUsingTree(tree, doc), request)
+            else -> error("Unknown operation")
+        }
+        check(prefs.getString(prefix + root, null) == entry)
+        return result
+    }
+}
+
+internal class FolderServer {
+    @Volatile private var active: Process? = null
+    private var server: Process? = null
+
+    @Synchronized fun stop() {
+        active = null
+        server?.destroyForcibly()
+    }
+
+    @Synchronized fun start(app: Context, provider: Process) {
+        stop()
+        active = provider
+        Thread {
+            var delay = 1L
+            while (active === provider && provider.isAlive) {
+                runCatching {
+                    val account = app.folderAccount()
+                    val shares = Shares(app, account)
+                    val child = app.launch("folders", "--serve", account)
+                    try {
+                        synchronized(this) {
+                            if (active !== provider || !provider.isAlive) return@Thread
+                            server = child
+                        }
+                        val input = child.inputStream.bufferedReader()
+                        val output = child.outputStream.bufferedWriter()
+                        while (active === provider && provider.isAlive) {
+                            val request = input.readLine() ?: break
+                            if (active !== provider || !provider.isAlive) break
+                            delay = 1L
+                            val response = runCatching {
+                                shares.answer(JSONObject(request)).toString().also {
+                                    require(it.toByteArray().size < 600000)
+                                }
+                            }.getOrDefault("null")
+                            if (active !== provider || !provider.isAlive) break
+                            output.appendLine(response)
+                            output.flush()
+                        }
+                    } finally {
+                        if (child.isAlive) child.destroyForcibly()
+                        synchronized(this) { if (server === child) server = null }
+                    }
+                }
+                if (active !== provider || !provider.isAlive) break
+                SECONDS.sleep(delay)
+                delay = minOf(15L, delay * 2)
+            }
+        }.start()
+    }
+}

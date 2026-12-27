@@ -1,0 +1,8 @@
+buildscript {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.4.0'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0'
+    }
+}
+project(':native-ui').layout.buildDirectory = layout.buildDirectory.dir('native-ui')

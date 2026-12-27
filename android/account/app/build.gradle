@@ -1,0 +1,64 @@
+apply plugin: 'com.android.application'
+repositories { google(); mavenCentral() }
+
+def nativeDir = providers.gradleProperty('helpers').getOrElse('../../../../scratch/mypass-kit/android')
+def stage = tasks.register('stageHelpers', Sync) {
+    from(nativeDir) { include 'centeral-provider', 'centeral-account', 'centeral-passwords', 'centeral-folders' }
+    into layout.buildDirectory.dir('helpers/arm64-v8a')
+    rename { name -> "lib${name}.so" }
+    doLast { if (destinationDir.list().length != 4) throw new GradleException('Missing ARM64 helpers') }
+}
+android {
+    namespace = 'com.smallthingz.centeral'
+    compileSdk = 37
+    testOptions { unitTests.includeAndroidResources = true }
+    defaultConfig {
+        applicationId = 'com.smallthingz.centeral'
+        minSdk = 34
+        targetSdk = 37
+        versionCode = 2
+        versionName = '0.1.0'
+    }
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        debug {
+            applicationIdSuffix = '.syncqa'
+            if (project.hasProperty('unsignedDebug')) signingConfig = null
+        }
+        release { signingConfig = null }
+        configureEach {
+            def client = 'dev.mypass' + (applicationIdSuffix ?: '')
+            def sync = 'dev.itsmesamey.mysync' + (applicationIdSuffix ?: '')
+            manifestPlaceholders['mySyncClient'] = sync
+            buildConfigField 'String', 'MYSYNC_CLIENT', '"' + sync + '"'
+            manifestPlaceholders['myPassClient'] = client
+            buildConfigField 'String', 'MYPASS_CLIENT', '"' + client + '"'
+        }
+    }
+    packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ['**/libcenteral-*.so'] } }
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('helpers').get().asFile
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+tasks.named('preBuild').configure { dependsOn stage }
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
+    if (project.hasProperty('sharedUiAar')) {
+        implementation files(project.property('sharedUiAar'))
+        implementation 'androidx.appcompat:appcompat:1.7.1'
+        implementation 'androidx.core:core:1.18.0'
+        implementation 'androidx.activity:activity-ktx:1.13.0'
+        implementation 'androidx.recyclerview:recyclerview:1.4.0'
+        implementation 'androidx.emoji2:emoji2:1.4.0'
+        implementation "androidx.drawerlayout:drawerlayout:1.1.1"
+        implementation "androidx.lifecycle:lifecycle-runtime:2.10.0"
+        implementation "androidx.lifecycle:lifecycle-viewmodel:2.10.0"
+        implementation "androidx.savedstate:savedstate:1.4.0"
+        implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+    } else implementation project(':native-ui')
+}
+
+apply from: project(':native-ui').file('gradle/native-screen.gradle')

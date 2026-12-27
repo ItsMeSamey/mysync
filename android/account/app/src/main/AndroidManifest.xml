@@ -1,0 +1,43 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <permission android:name="${applicationId}.permission.SYNC" android:protectionLevel="signature"/>
+    <uses-permission android:name="${applicationId}.permission.SYNC"/>
+    <permission android:name="${applicationId}.permission.FOLDERS" android:protectionLevel="signature"/>
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+    <queries>
+        <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
+        <package android:name="${myPassClient}"/>
+        <package android:name="${mySyncClient}"/>
+    </queries>
+    <application android:icon="@mipmap/ic_launcher" android:label="Centeral"
+        android:allowBackup="false" android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/no_transfer"
+        android:theme="@style/ReverbHostTheme" android:usesCleartextTraffic="false">
+        <activity android:name="${applicationId}.MainActivity" android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <receiver android:name=".SyncStartup" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+        <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+        <activity android:name=".ChooseFolder" android:exported="true"
+            android:permission="${applicationId}.permission.FOLDERS"/>
+        <provider android:name=".Folders" android:authorities="${applicationId}.folders"
+            android:exported="true" android:permission="${applicationId}.permission.FOLDERS"/>
+        <provider android:name=".Passwords" android:authorities="${applicationId}.passwords"
+            android:exported="true" android:permission="${applicationId}.permission.SYNC"/>
+    </application>
+</manifest>

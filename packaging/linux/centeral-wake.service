@@ -1,0 +1,15 @@
+[Unit]
+Description=Centeral wake
+Requires=centeral-provider.service
+After=centeral-provider.service
+PartOf=centeral-provider.service
+
+[Service]
+ExecStart=/usr/lib/centeral/wake
+Restart=always
+RestartSec=4
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=centeral-provider.service

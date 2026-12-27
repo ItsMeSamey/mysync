@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "centeral.native-desktop-prebuilt.v1"
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
-FEATURES = {"desktop-provider-owner", "desktop-stdio-host", "local-account", "mesh-core"}
-BINARIES = ("centeral-provider", "centeral-qt", "centeral-ui-host")
+FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
+BINARIES = ("centeral-provider", "centeral-qt", "centeral-account", "centeral-passwords")
 LIBRARY_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1"]
 # Exact selected public CentralPanel Apache and derived MIT grants.
 # If the selected source closure later changes, review additional notices rather

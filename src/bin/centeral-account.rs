@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![forbid(unsafe_code)]
+use centeral::{account, service};
+use centeral_sdk::{
+    Client, EndpointReservation, default_endpoint_path,
+    protocol::{DevicePairingReview, DeviceRecord},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Read},
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const CHANGED: &str = "Account or devices changed. Refresh and try again.";
+const OFFLINE: &str = "Start the Centeral provider first.";
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Op {
+    Status,
+    Create,
+    Join,
+    Invite,
+    Accept,
+    Deny,
+    Rename,
+    Revoke,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    op: Op,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    id: String,
+}
+
+fn name(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err("Enter a device name of up to 256 bytes.");
+    }
+    Ok(value)
+}
+
+fn public_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+async fn roster(client: &Client) -> Result<(String, Vec<DeviceRecord>)> {
+    let (account, _) = client.identity().await.map_err(|_| OFFLINE)?;
+    let mut devices = client.devices().await.map_err(|_| CHANGED)?;
+    devices.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if !public_id(&account)
+        || devices
+            .iter()
+            .any(|d| !public_id(&d.id) || d.current && d.revoked)
+        || devices.windows(2).any(|pair| pair[0].id == pair[1].id)
+        || devices.iter().filter(|d| d.current).count() != 1
+    {
+        return Err(CHANGED);
+    }
+    devices.retain(|d| !d.revoked);
+    // Heartbeats are unrelated to the names and device memberships under review.
+    for d in &mut devices {
+        d.last_seen_at = 0;
+    }
+    Ok((account, devices))
+}
+
+async fn revision(client: &Client) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    return client
+        .desktop_status_revision(None, Duration::ZERO)
+        .await
+        .map(|(_, owner)| owner)
+        .map_err(|_| CHANGED);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = client;
+        Ok(0)
+    }
+}
+
+async fn run(cmd: Command) -> Result<Value> {
+    let dirs = directories::BaseDirs::new().ok_or("Home directory unavailable.")?;
+    let file = dirs.config_dir().join("centeral/account.json");
+    let exists =
+        |path: &std::path::Path| path.try_exists().map_err(|_| "Cannot check local account.");
+    let configured = || -> Result<bool> {
+        Ok(exists(&file)? || exists(&file.with_extension("pairing-pending.json"))?)
+    };
+    if matches!(cmd.op, Op::Create | Op::Join) {
+        let _reservation = EndpointReservation::reserve(default_endpoint_path())
+            .await
+            .map_err(|_| "Provider busy or unavailable. Refresh before setup.")?;
+        if configured()? {
+            return Err("An account already exists. Start the provider.");
+        }
+        if cmd.op == Op::Create {
+            account::create_account()
+                .map_err(|_| "Could not create account. Refresh before retrying.")?;
+        } else {
+            let invite = cmd.code.trim();
+            service::validate_pairing_invite(invite).map_err(|_| "Invalid or expired invite.")?;
+            service::join_device_over_network(
+                invite,
+                name(&cmd.name)?,
+                std::env::consts::OS,
+                &dirs.data_dir().join("centeral"),
+            )
+            .await
+            .map_err(|_| "Could not confirm pairing. Refresh and check the inviting device.")?;
+        }
+        return Ok(json!({}));
+    }
+
+    let source = match Client::connect("com.centeral.desktop.qt").await {
+        Ok(source) => source,
+        Err(_) if cmd.op == Op::Status => {
+            let offline = configured()?;
+            return Ok(
+                json!({"account":"","offline":offline,"pairing":false,"owner":"","devices":[],"requests":[]}),
+            );
+        }
+        Err(_) => return Err(OFFLINE),
+    };
+    let client = source
+        .pin_provider_generation()
+        .await
+        .map_err(|_| OFFLINE)?;
+    let before = revision(&client).await?;
+    let (account, devices) = roster(&client).await?;
+    let local = &devices.iter().find(|d| d.current).ok_or(CHANGED)?.id;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    let current = async || -> Result<()> {
+        let (now, active) = roster(&client).await?;
+        if account != now
+            || devices != active
+            || before != revision(&client).await?
+            || !client.shares_pinned_provider_generation(
+                &source
+                    .pin_provider_generation()
+                    .await
+                    .map_err(|_| CHANGED)?,
+            )
+        {
+            return Err(CHANGED);
+        }
+        Ok(())
+    };
+    if cmd.op == Op::Status {
+        let reviews = client
+            .device_pairing_reviews(&account, local)
+            .await
+            .map_err(|_| CHANGED)?;
+        if reviews.account_public_key != account || &reviews.current_device_id != local {
+            return Err(CHANGED);
+        }
+        current().await?;
+        let requests: Vec<_> = reviews.requests.iter().map(|r| json!({
+            "id":json!(r).to_string(), "short":r.request.id.chars().take(12).collect::<String>(), "name":r.request.device_name, "platform":r.request.platform
+        })).collect();
+        let devices: Vec<_> = devices
+            .iter()
+            .map(|d| {
+                json!({
+                    "id":d.id, "name":d.name, "platform":d.platform, "local":d.current
+                })
+            })
+            .collect();
+        return Ok(json!({"account":account,"owner":owner,"offline":false,
+            "devices":devices,"requests":requests,"pairing":reviews.network_available}));
+    }
+    if cmd.owner != owner {
+        return Err(CHANGED);
+    }
+    current().await?;
+    match cmd.op {
+        Op::Invite => {
+            let invite = client
+                .create_device_invite_exact(&account, local, Duration::from_secs(300))
+                .await
+                .map_err(|_| "Could not create invite. Check the provider connection.")?;
+            current().await?;
+            return Ok(
+                json!({"code":invite.code,"expires_ms":invite.expires_at,"payload":invite.pairing_payload().map_err(|_| CHANGED)?}),
+            );
+        }
+        Op::Accept | Op::Deny => {
+            let review: DevicePairingReview = serde_json::from_str(&cmd.id).map_err(|_| CHANGED)?;
+            if review.account_public_key != account || &review.current_device_id != local {
+                return Err(CHANGED);
+            }
+            client
+                .respond_to_device_pairing_exact(review, cmd.op == Op::Accept)
+                .await
+                .map_err(|_| "Could not confirm the decision. Refresh the requests.")?;
+        }
+        Op::Rename | Op::Revoke => {
+            let device = devices.iter().find(|d| d.id == cmd.id).ok_or(CHANGED)?;
+            if cmd.op == Op::Rename {
+                client
+                    .rename_device(&device.id, name(&cmd.name)?)
+                    .await
+                    .map_err(|_| "Could not rename device.")?;
+            } else {
+                if device.current {
+                    return Err("Cannot revoke this device.");
+                }
+                client
+                    .revoke_device(&device.id)
+                    .await
+                    .map_err(|_| "Could not revoke device.")?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(json!({}))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    const LIMIT: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    let cmd = io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()
+        .filter(|len| *len <= LIMIT as usize)
+        .and_then(|_| serde_json::from_slice::<Command>(&bytes).ok());
+    let result = match cmd {
+        Some(cmd) if matches!(cmd.op, Op::Create | Op::Join) => run(cmd).await,
+        Some(cmd) => tokio::time::timeout(Duration::from_secs(30), run(cmd))
+            .await
+            .unwrap_or(Err("Provider timed out. Refresh before retrying.")),
+        None => Err("Invalid account command."),
+    };
+    println!("{}", result.unwrap_or_else(|error| json!({"error":error})));
+}

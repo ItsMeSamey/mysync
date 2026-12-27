@@ -1,23 +1,19 @@
-# Native Centeral desktop
+# Centeral for Linux
 
-This directory is only the private, read-only stdio adapter and build recipe.
-The desktop chrome, connection summary, and refresh action use the shared
-Qt DesktopUi system palette, semantic surfaces and controls, with the exact
-Centeral launcher artwork.
-Device/status/review widgets come from the shared UI CentralPanel component,
-not the historical desktop-status preview. The independently built
-Rust provider and UI host remain separate executables. The desktop starts only
-its own `/usr/bin/centeral-ui-host --desktop-stdio-v1` child. It never opens the
-provider endpoint, starts a provider, creates an account, or sends pairing,
-unlink, mail-sync, credential, or app-key operations. An explicit Refresh sends
-only the bounded read-only snapshot command. Provider state changes are
-event-driven; no recurring GUI polling is added. Missing, stale, malformed or
-capability-bearing frames retire the UI view. Production enrollment and record
-gates remain disabled.
+The Qt account manager uses SmallThingz/ui at the revision in shared-ui.pin.
+Build with the pinned workspace dependencies and the shared UI checkout in ../ui.
 
-For a reviewed private build, supply the exact verified public root from
-shared-ui.pin as CENTRAL_SHARED_UI. Build only centeral-qt and, if qualification
-is requested, central-native-frame-test. The source pin is checked by the
-separate guarded build admission, not a download script or credential access.
-Do not package old preview binaries. Use the prebuilt native package recipe
-only after real current Rust and Qt artifact, lifecycle, ABI and notice proofs.
+```sh
+cargo build --locked --release --no-default-features --features desktop-provider-owner --bin centeral-provider --bin centeral-account --bin centeral-passwords --bin centeral-folders
+make -C desktop-native -f account.mk
+```
+
+Keep centeral-account next to centeral-qt. After setup, Centeral starts the provider and notification services automatically. Use Settings to change the appearance, view your account ID or pause sync. A pause survives app restarts and sign-in until you select Resume sync. Create an account or join with a five-minute invite. The inviting device must approve the request. Refresh to see new requests. Rename or revoke linked devices from the account window.
+
+MyPass calls centeral-passwords next to its own executable. It checks the account and publishes only encrypted login history in an account-only key-value resource. Each linked device owns one key. The provider replicates data in the background. Opted-in vaults sync on unlock, edits and Centeral changes. A successful local write does not confirm remote receipt.
+
+The dashboard has no social, connected apps, mail or file sections. The earlier status view is retained only for regression tests. Gallery and notes sync are out of scope.
+
+## Wake handlers
+
+Install `packaging/linux/centeral-wake` as `/usr/lib/centeral/wake` and install the provider and wake user units. Enable `centeral-wake.service` before starting the provider. **Notify** addresses one device and **Notify all** contacts every other linked device. For on-demand app handlers register a user systemd path unit with `PathChanged=%t/centeral/sync` and a matching oneshot service. MyPass watches `%t/centeral/passwords-changed` only while open. Locked vaults wait for unlock.

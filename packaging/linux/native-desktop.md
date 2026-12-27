@@ -1,21 +1,20 @@
 # Native unprivileged Centeral desktop package
 
 Separate from the legacy Iced/TUI and privileged VPN release. The native package
-includes the independent Provider executable, the read-only SDK stdio adapter,
-the private read-only Qt adapter using the pinned shared CentralPanel, their actual source/license notices and one inert user unit.
+includes the independent Provider executable, the account and password helpers,
+the Qt account manager using the pinned shared UI, their actual source/license notices and one inert user unit.
 It does not auto-create an account, pair devices, turn on synchronization, or
 start/enable/reload a service. A desktop click launches only the Qt application.
-The adapter may attach to an explicitly running Provider but cannot start one.
+Users can start the provider from the account window.
 Neither the package nor its recipe contains a privileged helper, polkit policy,
 installer hook, VPN, Iced frontend or Android artifact.
 
 The root-authorized isolated actual build owns the source/projection/lock,
 public vendor, shared-UI source and target toolchain proofs. It builds the
-three named executables exactly once as needed using the approved
-`desktop-provider-owner,desktop-stdio-host` root features with defaults off.
+four named executables exactly once as needed using the approved
+`desktop-provider-owner` root features with defaults off.
 No package source should infer product qualification from the earlier libtest
-harness. Setup/pairing feature remains off; app-specific synthetic typed framing
-is separate from live app integration.
+harness. Verify pairing and login sync with synthetic data before release.
 
 Run the assembler only after independent review of the actual product
 artifacts and the shared UI license selection. It consumes the real target-
@@ -35,7 +34,7 @@ contains:
   reviewed exact native graph (canonical sorted selected package identity,
   name, version, source and sorted features; hash the compact JSON plus LF,
   see selected_graph());
-* `binaries` mapping exactly centeral-provider, centeral-ui-host and
+* `binaries` mapping exactly centeral-provider, centeral-account, centeral-passwords and
   centeral-qt to `{"sha256": "...", "bytes": ...}`;
 * exact `unit_sha256` for the reviewed `packaging/centeral-provider.service`;
 * `ui` with the exact public shared source commit/tree and `notice_files`
@@ -57,6 +56,6 @@ installed only as a regular file at /usr/lib/systemd/user; there are no
 unit-enabling symlinks, hooks, privileged paths or account/configuration files.
 Confirm source/output identities and reciprocal package member/MTREE hashes,
 exact linked binaries, native ABI, synthetic explicit owner/adapter lifecycle
-and Qt read-only status behavior before any user install. A failed stage keeps
+and Qt account and device management before any user install. A failed stage keeps
 INCOMPLETE, never success. An installed package by itself does not claim
 paired devices or real BetterMail sync.

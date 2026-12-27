@@ -9,7 +9,7 @@ use std::{
 };
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 const APP: &str = "dev.itsmesamey.mysync";
-const PROTO: &str = "mysync.read.v1";
+const PROTO: &str = "mysync.files.v1";
 const MAX: usize = 600_000;
 const DIR: &str = "vnd.android.document/directory";
 fn line() -> R<V> {
@@ -23,25 +23,99 @@ fn line() -> R<V> {
     }
     Ok(serde_json::from_slice(&data)?)
 }
+const BLOCK: u64 = 262144;
+fn name(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && s.len() <= 255
+        && !s.contains(['/', '\\'])
+        && !s.chars().any(char::is_control)
+}
+fn mime(s: &str) -> bool {
+    s.len() <= 255
+        && s.split_once('/')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+        && s.bytes().all(|b| b.is_ascii_graphic())
+}
+fn handle(v: &V) -> bool {
+    v.as_str().is_some_and(centeral_sdk::live_folder::valid_id)
+}
 fn valid(q: &V) -> bool {
-    let id = q["id"].as_str().unwrap_or("");
+    let Some(fields) = q.as_object() else {
+        return false;
+    };
+    let n = fields.len();
+    if q["op"] == "roots" {
+        return n == 1;
+    }
+    if !handle(&q["id"]) {
+        return false;
+    }
+    let range = |len: u64| {
+        (1..=BLOCK).contains(&len)
+            && q["offset"]
+                .as_u64()
+                .is_some_and(|o| o <= i64::MAX as u64 - len)
+    };
     match q["op"].as_str() {
-        Some("roots") => q.as_object().is_some_and(|o| o.len() == 1),
-        Some(op @ ("list" | "stat" | "read")) => {
-            centeral_sdk::live_folder::valid_id(id)
-                && (op != "read"
-                    || (q["offset"].as_u64().is_some_and(|n| n <= i64::MAX as u64)
-                        && q["length"]
-                            .as_u64()
-                            .is_some_and(|n| (1..=262144).contains(&n))))
+        Some("list" | "stat" | "delete") => n == 2,
+        Some("read") => n == 4 && q["length"].as_u64().is_some_and(range),
+        Some("create") => {
+            n == 4 && q["name"].as_str().is_some_and(name) && q["mime"].as_str().is_some_and(mime)
+        }
+        Some("rename") => {
+            q["name"].as_str().is_some_and(name) && (n == 3 || (n == 4 && handle(&q["parent"])))
+        }
+        Some("truncate") => n == 3 && q["size"].as_u64().is_some_and(|s| s <= i64::MAX as u64),
+        Some("write") => {
+            n == 4
+                && q["hex"].as_str().is_some_and(|h| {
+                    h.len() % 2 == 0
+                        && range((h.len() / 2) as u64)
+                        && h.bytes().all(|b| b.is_ascii_hexdigit())
+                })
         }
         _ => false,
     }
 }
-async fn check(c: &Client, id: &str, account: &str, out: bool) -> R<SessionPeerRecord> {
+// One bounded frame in each direction. The provider can split a write into
+// several events. Never apply a prefix, a partial write, or a second request.
+#[derive(Default)]
+struct Frame(Vec<u8>);
+impl Frame {
+    fn push(&mut self, data: &[u8]) -> R<Option<V>> {
+        if data.is_empty() || data.len() > MAX + 4 - self.0.len() {
+            return Err("size".into());
+        }
+        self.0.extend_from_slice(data);
+        let Some(header) = self.0.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*header) as usize;
+        if !(1..=MAX).contains(&len) || self.0.len() > len + 4 {
+            return Err("frame".into());
+        }
+        if self.0.len() < len + 4 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&self.0[4..])?))
+    }
+}
+async fn send(c: &Client, ctx: &SessionWriteContext, value: &V) -> R<()> {
+    let mut data = vec![0; 4];
+    serde_json::to_writer(&mut data, value)?;
+    let len = data.len() - 4;
+    if len > MAX {
+        return Err("size".into());
+    }
+    data[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    c.session_write_if_current(ctx.clone(), data).await?;
+    Ok(())
+}
+async fn check(c: &Client, id: &str, account: &str) -> R<String> {
     let peer = c.session_peer(id).await?;
-    if peer.account_public_key != account
-        || peer.initiated_by_local != out
+    if peer.session_id != id
+        || peer.account_public_key != account
+        || peer.initiated_by_local
         || !c
             .devices()
             .await?
@@ -50,78 +124,112 @@ async fn check(c: &Client, id: &str, account: &str, out: bool) -> R<SessionPeerR
     {
         return Err("peer".into());
     }
-    Ok(peer)
+    Ok(peer.device_id)
 }
-async fn send(c: &Client, id: &str, v: &V, account: &str, out: bool) -> R<()> {
-    let mut bytes = serde_json::to_vec(v)?;
-    if bytes.len() > MAX {
-        return Err("too big".into());
-    }
-    bytes.push(b'\n');
+async fn route(
+    c: &Client,
+    id: &str,
+    account: &str,
+    device: &str,
+    out: bool,
+) -> R<SessionWriteContext> {
+    // The pinned provider checks the original linked-device route,
+    // transport generation and open reliable stream for this application.
     let ctx = c.session_write_context(id).await?;
-    if ctx.expected_account != account
-        || ctx.expected_protocol != PROTO
+    if ctx.session_id != id
+        || ctx.expected_account != account
+        || ctx.expected_peer_device != device
         || ctx.expected_initiated_by_local != out
+        || ctx.expected_protocol != PROTO
     {
         return Err("route".into());
     }
-    for chunk in bytes.chunks(16384) {
-        c.session_write_if_current(ctx.clone(), chunk.to_vec())
-            .await?;
-    }
-    Ok(())
+    Ok(ctx)
 }
 async fn serve(c: &Client, account: &str) -> R<()> {
+    use std::time::Instant;
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(centeral_sdk::default_endpoint_path().with_file_name("mysync-folders.lock"))?;
+    lock.try_lock()?;
     let mut cursor = 0;
-    let mut pending = HashMap::new();
+    let mut pending: HashMap<String, (Instant, SessionWriteContext, Frame)> = HashMap::new();
     loop {
-        for e in c.wait_events_compact(cursor, 64, D::from_secs(8)).await? {
+        let batch = c.wait_events_compact(cursor, 64, D::from_secs(4)).await?;
+        let expired: Vec<_> = pending
+            .iter()
+            .filter(|(_, v)| v.0.elapsed() > D::from_secs(15))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            pending.remove(&id);
+            let _ = c.close_session(&id).await;
+        }
+        for e in batch {
             cursor = e.sequence;
-            pending.retain(|_, (time, _): &mut (std::time::Instant, Vec<u8>)| {
-                time.elapsed() < D::from_secs(15)
-            });
             match e.event {
                 Event::SessionRequested(s)
                     if s.protocol == PROTO
                         && s.owner_app == APP
-                        && s.transport == SessionTransport::ReliableStream =>
+                        && s.transport == SessionTransport::ReliableStream
+                        && !pending.contains_key(&s.id) =>
                 {
-                    if pending.len() < 16
-                        && check(c, &s.id, account, false).await.is_ok()
-                        && c.accept_session(&s.id).await.is_ok()
+                    if !c
+                        .current_session(&s.id)
+                        .await?
+                        .is_some_and(|now| now == s && now.status == SessionStatus::Requested)
                     {
-                        pending.insert(s.id, (std::time::Instant::now(), vec![]));
-                    } else {
-                        let _ = c.reject_session(&s.id).await;
+                        continue;
                     }
+                    let Ok(device) = check(c, &s.id, account).await else {
+                        let _ = c.reject_session(&s.id).await;
+                        continue;
+                    };
+                    if pending.len() >= 16 || c.accept_session(&s.id).await.is_err() {
+                        let _ = c.reject_session(&s.id).await;
+                        continue;
+                    }
+                    if let Ok(ctx) = route(c, &s.id, account, &device, false).await {
+                        pending.insert(s.id, (Instant::now(), ctx, Frame::default()));
+                    } else {
+                        let _ = c.close_session(&s.id).await;
+                    }
+                }
+                Event::SessionChanged(s)
+                    if s.status != SessionStatus::Open && s.status != SessionStatus::Requested =>
+                {
+                    pending.remove(&s.id);
                 }
                 Event::SessionData {
                     session_id: id,
                     payload,
-                } if pending.contains_key(&id) => {
-                    let buf = &mut pending.get_mut(&id).unwrap().1;
-                    buf.extend(payload);
-                    if buf.len() > 2048 {
-                        pending.remove(&id);
-                        let _ = c.close_session(&id).await;
-                        continue;
-                    }
-                    if !buf.ends_with(b"\n") {
-                        continue;
-                    }
-                    let (_, bytes) = pending.remove(&id).unwrap();
-                    let Ok(q) = serde_json::from_slice::<V>(&bytes) else {
+                } => {
+                    let Some((started, _, frame)) = pending.get_mut(&id) else {
                         continue;
                     };
-                    if !valid(&q) || check(c, &id, account, false).await.is_err() {
+                    let read = if started.elapsed() > D::from_secs(15) {
+                        Err("timeout".into())
+                    } else {
+                        frame.push(&payload)
+                    };
+                    if matches!(read, Ok(None)) {
                         continue;
                     }
-                    println!("{}", q);
-                    io::stdout().flush()?;
-                    let result = line()?;
-                    if check(c, &id, account, false).await.is_ok() {
-                        let _ = send(c, &id, &result, account, false).await;
+                    let (_, ctx, _) = pending.remove(&id).unwrap();
+                    if let Ok(Some(q)) = read
+                        && valid(&q)
+                        && c.session_write_context(&id).await.as_ref().ok() == Some(&ctx)
+                    {
+                        // The host resolves opaque handles and checks write grants.
+                        println!("{}", q);
+                        io::stdout().flush()?;
+                        let result = line()?;
+                        if send(c, &ctx, &result).await.is_ok() {
+                            continue;
+                        }
                     }
+                    let _ = c.close_session(&id).await;
                 }
                 _ => {}
             }
@@ -139,9 +247,7 @@ async fn request(c: &Client, account: &str, device: &str, q: &V) -> R<V> {
             Default::default(),
         )
         .await?;
-    let r = tokio::time::timeout(D::from_secs(12), async {
-        let mut buf = vec![];
-        let mut cursor = 0;
+    let result = tokio::time::timeout(D::from_secs(15), async {
         loop {
             let state = c.current_session(&s.id).await?.ok_or("gone")?;
             match state.status {
@@ -150,110 +256,206 @@ async fn request(c: &Client, account: &str, device: &str, q: &V) -> R<V> {
                 _ => return Err("closed".into()),
             }
         }
-        if check(c, &s.id, account, true).await?.device_id != device {
-            return Err("wrong peer".into());
-        }
-        send(c, &s.id, q, account, true).await?;
+        let ctx = route(c, &s.id, account, device, true).await?;
+        send(c, &ctx, q).await?;
+        let mut frame = Frame::default();
+        let mut cursor = 0;
         loop {
             for e in c.wait_events_compact(cursor, 64, D::from_secs(3)).await? {
                 cursor = e.sequence;
-                if let Event::SessionData {
-                    session_id,
-                    payload,
-                } = e.event
-                {
-                    if session_id != s.id {
-                        continue;
+                match e.event {
+                    Event::SessionData {
+                        session_id,
+                        payload,
+                    } if session_id == s.id => {
+                        if let Some(value) = frame.push(&payload)? {
+                            if c.session_write_context(&s.id).await? != ctx {
+                                return Err("changed".into());
+                            }
+                            return Ok(value);
+                        }
                     }
-                    buf.extend(payload);
-                    if buf.len() > MAX + 1 {
-                        return Err("limit".into());
+                    Event::SessionChanged(state)
+                        if state.id == s.id
+                            && state.status != SessionStatus::Open
+                            && state.status != SessionStatus::Requested =>
+                    {
+                        return Err("closed".into());
                     }
-                    if buf.ends_with(b"\n") {
-                        check(c, &s.id, account, true).await?;
-                        return Ok(serde_json::from_slice(&buf)?);
-                    }
+                    _ => {}
                 }
             }
         }
     })
     .await;
     let _ = c.close_session(&s.id).await;
-    r?
+    result?
 }
+
+fn item(v: &V, prefix: &str) -> R<V> {
+    if !handle(&v["id"])
+        || !v["name"].as_str().is_some_and(name)
+        || !v["mime"].as_str().is_some_and(mime)
+    {
+        return Err("entry".into());
+    }
+    let mut out = json!({"id":format!("{prefix}.{}",v["id"].as_str().unwrap()),"name":v["name"],"mime":v["mime"],"writable":v["writable"].as_bool().unwrap_or(false)});
+    for flag in ["rename", "delete", "move"] {
+        if let Some(enabled) = v[flag].as_bool() {
+            out[flag] = json!(enabled && out["writable"] == true);
+        }
+    }
+    if let Some(size) = v["size"].as_u64().filter(|n| *n <= i64::MAX as u64) {
+        out["size"] = json!(size)
+    }
+    Ok(out)
+}
+fn localize(q: &mut V, prefix: &str) -> R<()> {
+    for key in ["id", "parent"] {
+        if let Some(v) = q.get_mut(key) {
+            let (peer, id) = v.as_str().and_then(|s| s.split_once('.')).ok_or("handle")?;
+            if peer != prefix {
+                return Err("device".into());
+            }
+            *v = json!(id);
+        }
+    }
+    if !valid(q) {
+        return Err("request".into());
+    }
+    Ok(())
+}
+#[cfg(all(feature = "mesh-core", any(target_os = "android", test)))]
+#[path = "folders/volume.rs"]
+mod volume;
+
 async fn run() -> R<()> {
+    #[cfg(all(feature = "mesh-core", target_os = "android"))]
+    if std::env::args().skip(1).eq(["--volume"]) {
+        println!("{}", volume::dispatch(&line()?)?);
+        return Ok(());
+    }
     let c = Client::connect(APP)
         .await?
         .pin_provider_generation()
         .await?;
     let (account, _) = c.identity().await?;
-    if c.app_registration_binding().await?.is_none() {
-        c.register_app("MySync", vec![PROTO.into()]).await?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() && args != ["--serve", &account] {
+        return Err("account".into());
     }
-    if std::env::args().nth(1).as_deref() == Some("--serve") {
-        if std::env::args().nth(2).as_ref() != Some(&account) {
-            return Err("account".into());
+    if let Some(binding) = c.app_registration_binding().await? {
+        binding.validate_for(APP)?;
+        if binding.account_public_key != account {
+            return Err("registration".into());
         }
+    }
+    // Idempotent registration also publishes the current protocol after an app update.
+    c.register_app("MySync", vec![PROTO.into()]).await?;
+    if !args.is_empty() {
         return serve(&c, &account).await;
     }
     let mut q = line()?;
-    let devices = c
-        .devices()
-        .await?
-        .into_iter()
-        .filter(|d| !d.current && !d.revoked)
-        .map(|d| json!({"name":d.name,"id":format!("{}_{}",account,d.id),"mime":DIR,"size":0}))
-        .collect::<Vec<_>>();
-    if q["op"] == "roots" {
+    let devices=c.devices().await?.into_iter().filter(|d|!d.current && !d.revoked)
+        .map(|d|json!({"name":d.name,"id":format!("{}_{}",account,d.id),"mime":DIR,"size":0,"writable":false})).collect::<Vec<_>>();
+    if q["op"] == "roots" && valid(&q) {
         println!("{}", json!(devices));
         return Ok(());
     }
     let id = q["id"].as_str().ok_or("id")?.to_owned();
-    let (prefix, handle) = id.split_once('.').unwrap_or((&id, ""));
+    let prefix = id.split_once('.').map_or(id.as_str(), |p| p.0);
     let device = devices.iter().find(|d| d["id"] == prefix).ok_or("peer")?;
     let op = q["op"].as_str().ok_or("op")?.to_owned();
-    if handle.is_empty() && op == "stat" {
-        println!("{}", device);
-        return Ok(());
-    }
-    if handle.is_empty() && op == "list" {
-        q = json!({"op":"roots"})
-    } else {
-        q["id"] = json!(handle);
-    }
-    if !valid(&q) {
-        return Err("request".into());
-    }
-    let mut result = request(&c, &account, prefix.split_once('_').ok_or("prefix")?.1, &q).await?;
-    if op == "read" {
-        let bytes = hex::decode(result["hex"].as_str().ok_or("data")?)?;
-        if bytes.len() as u64 > q["length"].as_u64().unwrap() {
-            return Err("length".into());
-        }
-        io::stdout().write_all(&bytes)?;
-    } else {
-        let fix = |v: &mut V| -> R<()> {
-            let item = v["id"].as_str().ok_or("handle")?;
-            if !centeral_sdk::live_folder::valid_id(item) {
-                return Err("bad handle".into());
+    if prefix == id && q.as_object().unwrap().len() == 2 {
+        match op.as_str() {
+            "stat" => {
+                println!("{}", device);
+                return Ok(());
             }
-            v["id"] = json!(format!("{prefix}.{item}"));
-            Ok(())
-        };
-        if op == "list" {
-            for item in result.as_array_mut().ok_or("list")? {
-                fix(item)?
-            }
-        } else {
-            fix(&mut result)?
+            "list" => q = json!({"op":"roots"}),
+            _ => return Err("virtual root".into()),
         }
-        println!("{}", result);
+    } else {
+        localize(&mut q, prefix)?;
     }
+    let result = request(&c, &account, prefix.split_once('_').ok_or("prefix")?.1, &q).await?;
+    let reply = match op.as_str() {
+        "read" => {
+            let bytes = hex::decode(result["hex"].as_str().ok_or("data")?)?;
+            if bytes.len() as u64 > q["length"].as_u64().unwrap() {
+                return Err("length".into());
+            }
+            io::stdout().write_all(&bytes)?;
+            return Ok(());
+        }
+        "list" => {
+            let list = result.as_array().ok_or("list")?;
+            if list.len() > 1024 {
+                return Err("entries".into());
+            }
+            V::Array(
+                list.iter()
+                    .map(|entry| item(entry, prefix))
+                    .collect::<R<_>>()?,
+            )
+        }
+        "write"
+            if result["written"].as_u64()
+                == Some((q["hex"].as_str().unwrap().len() / 2) as u64) =>
+        {
+            json!({"written":result["written"]})
+        }
+        "delete" | "truncate" if result["ok"] == true => json!({"ok":true}),
+        "create" | "rename" => item(&result, prefix)?,
+        "stat" if result["id"] == q["id"] => item(&result, prefix)?,
+        _ => return Err("operation failed".into()),
+    };
+    println!("{}", reply);
     Ok(())
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if run().await.is_err() {
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn write_bounds() {
+        let mut q = json!({"op":"write","id":"f","offset":0,"hex":"ab".repeat(BLOCK as usize)});
+        assert!(valid(&q));
+        for h in ["", "a", "zz", &"ab".repeat(BLOCK as usize + 1)] {
+            q["hex"] = json!(h);
+            assert!(!valid(&q));
+        }
+        q["hex"] = json!("00");
+        q["offset"] = json!(i64::MAX);
+        assert!(!valid(&q));
+        assert!(!valid(&json!({"op":"truncate","id":"f","size":-1})));
+    }
+
+    #[test]
+    fn handles_and_names() {
+        for bad in ["", "..", "a/b", "a\\b", "a\n"] {
+            assert!(!name(bad))
+        }
+        let mut q = json!({"op":"rename","id":"one.f","parent":"two.p","name":"ok"});
+        assert!(localize(&mut q, "one").is_err());
+        assert!(!valid(&json!({"op":"delete","id":"f","path":"other"})));
+        assert!(!valid(
+            &json!({"op":"create","id":"f","name":"a","mime":"bad"})
+        ));
+    }
+
+    #[test]
+    fn incomplete_frames_never_dispatch() {
+        let mut f = Frame::default();
+        assert!(f.push(&[0, 0, 0, 2, b'{']).unwrap().is_none());
+        assert_eq!(f.push(b"}").unwrap(), Some(json!({})));
+        assert!(Frame::default().push(&[0xff; 4]).is_err());
+        assert!(Frame::default().push(&[0, 0, 0, 2, b'{', b'}', 0]).is_err());
     }
 }

@@ -44,6 +44,10 @@ internal fun Context.account(request: JSONObject): JSONObject {
 }
 
 class PeerService : Service() {
+    companion object {
+        @Volatile private var session: UnlockedSession? = null
+        internal fun unlockedNonce() = session?.copyNonce()
+    }
     @Volatile private var child: Process? = null
     private val folders = FolderServer()
     @Volatile private var watcher: Process? = null
@@ -116,6 +120,12 @@ class PeerService : Service() {
     }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!syncAllowed()) {
+            session?.close()
+            session = null
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (child?.isAlive == true) return START_STICKY
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("peer", "Device sync", NotificationManager.IMPORTANCE_LOW))
@@ -126,15 +136,24 @@ class PeerService : Service() {
         val service = runCatching { launch("provider") }.getOrNull()
         if (service == null) stopSelf(startId) else {
             child = service
+            session?.close()
+            val current = UnlockedSession(this) { child === service && service.isAlive }
+            session = current
             service.outputStream.close()
             folders.start(applicationContext, service)
             Thread { receive(service, open) }.start()
-            Thread { service.waitFor(); stopSelf(startId) }.start()
+            Thread {
+                service.waitFor()
+                current.invalidate()
+                mainExecutor.execute { if (child === service) stopSelf() }
+            }.start()
         }
         return START_STICKY
     }
     override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
     override fun onDestroy() {
+        session?.close()
+        session = null
         val provider = child
         child = null
         folders.stop()

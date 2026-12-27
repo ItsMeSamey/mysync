@@ -14867,12 +14867,69 @@ impl CenteralService {
         })
     }
 
+    // An account-only KV exposes a last-writer-wins map. Replaying superseded
+    // snapshots queues their decrypt, dedup and registry fsync ahead of live
+    // sessions on the same ordered peer stream. Keep the original winning
+    // mutation for each key, including tombstones. Bound scratch memory and
+    // fall back to full replay for larger maps and unrecognized rows.
+    async fn replay_account_map(
+        &self,
+        peer: [u8; 32],
+        resource: &ResourceRecord,
+    ) -> Result<bool, String> {
+        let mut latest = BTreeMap::<String, (centeral_core::kv::Revision, String, Vec<u8>)>::new();
+        let mut retained = 0;
+        let mut start = 0u64;
+        loop {
+            self.check_peer_replay().await?;
+            if self.check_replay_resource("", resource).await.is_err() {
+                return Ok(true);
+            }
+            let blocks = self.backends.blocks(self.resource_path(&resource.key), start, 10_000).await?;
+            if blocks.is_empty() {
+                break;
+            }
+            for block in blocks {
+                let (id, payload) = decode_core_entry_owned(&resource.key, start, block);
+                start = start.checked_add(1).ok_or("core history index overflow")?;
+                let Ok(op) = kv_read_metadata::decode(&payload) else { return Ok(false) };
+                if let Some((revision, _, prior)) = latest.get(op.key.as_ref()) {
+                    if *revision >= op.revision {
+                        continue;
+                    }
+                    retained -= prior.len();
+                } else if latest.len() == 256 {
+                    return Ok(false);
+                }
+                retained += payload.len();
+                if retained > 8 * 1024 * 1024 {
+                    return Ok(false);
+                }
+                latest.insert(op.key.into_owned(), (op.revision, id, payload));
+            }
+        }
+        for (_, id, block) in latest.into_values() {
+            let mutation = ResourceMutation::CoreBlock { block };
+            if !self.send_replay_resource_mutation(peer, "", resource, &id,
+                ResourceMutationRef::from(&mutation)).await? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     async fn sync_core_resource_to_peer(
         &self,
         peer: [u8; 32],
         group_id: &str,
         resource: &ResourceRecord,
     ) -> Result<(), String> {
+        if group_id.is_empty() && account_only_resource(resource)
+            && resource.kind == ResourceKind::KeyValue
+            && self.replay_account_map(peer, resource).await?
+        {
+            return Ok(());
+        }
         let mut start = 0_u64;
         loop {
             self.check_peer_replay().await?;

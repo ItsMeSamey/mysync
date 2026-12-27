@@ -11,6 +11,7 @@ def stage = tasks.register('stageHelpers', Sync) {
 android {
     namespace = 'com.smallthingz.centeral'
     compileSdk = 37
+    testOptions { unitTests.includeAndroidResources = true }
     defaultConfig {
         applicationId = 'com.smallthingz.centeral'
         minSdk = 34
@@ -59,3 +60,5 @@ dependencies {
         implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
     } else implementation project(':native-ui')
 }
+
+apply from: project(':native-ui').file('gradle/native-screen.gradle')

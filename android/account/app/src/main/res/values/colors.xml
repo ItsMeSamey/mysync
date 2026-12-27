@@ -1,1 +1,1 @@
-<resources><color name="icon_background">#181818</color></resources>
+<resources><color name="icon_background">@color/reverb_brand_surface</color></resources>

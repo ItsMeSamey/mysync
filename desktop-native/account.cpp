@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <smallthingz/desktop_ui.hpp>
 #include <smallthingz/widgets.hpp>
+#include <smallthingz/properties.hpp>
 
 using namespace smallthingz;
 
@@ -23,25 +24,62 @@ template<class Action>
 static void button(QBoxLayout *row, QString text, Action action)
 {
     auto b = new QPushButton(text);
+    b->setProperty("smallthingzPrimary", text=="Invite device" || text=="Approve");
     QObject::connect(b, &QPushButton::clicked, b, action);
     row->addWidget(b);
 }
 
 class Account : public QWidget {
-    QScrollArea content;
+    DesktopUi &desktop;
+    QSettings prefs{QSettings::IniFormat, QSettings::UserScope, "centeral", "desktop"};
+    IconButton preferences{"Settings", "preferences-system", QStyle::SP_FileDialogDetailedView};
+    QScrollArea content, options;
+    IconButton back{"Back","go-previous",QStyle::SP_ArrowBack};
     IconButton refresh{"Refresh", "view-refresh", QStyle::SP_BrowserReload};
-    QLabel notice;
+    Panel progress{Surface::Content};
+    QLabel prompt;
     Panel *header = nullptr;
     QString owner, currentAccount;
-    void notifyDevice(const QString &target) {
+
+    void busy(QString instruction = {})
+    {
+        header->setEnabled(false);
+        content.hide();
+        prompt.setText(instruction);
+        prompt.setVisible(!instruction.isEmpty());
+        progress.show();
+    }
+
+    void ready()
+    {
+        progress.hide();
+        content.show();
+        header->setEnabled(true);
+    }
+
+    void notifyDevice(const QString &target)
+    {
+        busy();
         auto process = new QProcess(this);
-        notice.setText("Sending…");
-        notice.show();
-        connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus status) {
-            notice.setText(code == 0 && status == QProcess::NormalExit ? "Sent." : "Some devices are offline.");
+        auto timeout = new QTimer(process);
+        timeout->setSingleShot(true);
+        connect(timeout, &QTimer::timeout, process, &QProcess::kill);
+        connect(process, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error){
+            if (error != QProcess::FailedToStart) return;
             process->deleteLater();
+            ready();
+            QMessageBox::warning(this, "Notify devices", "Could not start notifications.");
         });
-        process->start("/usr/bin/centeral-passwords", {"--notify", currentAccount, target});
+        connect(process, &QProcess::finished, this, [=](int code, QProcess::ExitStatus status) {
+            timeout->stop();
+            process->deleteLater();
+            ready();
+            if (code || status != QProcess::NormalExit)
+                QMessageBox::warning(this, "Notify devices", "Could not reach every device.");
+        });
+        timeout->start(30000);
+        process->start(QCoreApplication::applicationDirPath() + "/centeral-passwords",
+                       {"--notify", currentAccount, target});
     }
 
     int startupChecks = 0;
@@ -51,9 +89,10 @@ class Account : public QWidget {
         QDialog dialog(this);
         dialog.setWindowTitle("Invite device");
         QVBoxLayout layout(&dialog);
-        layout.setContentsMargins(10, 8, 10, 8);
-        layout.setSpacing(6);
-        layout.addWidget(label("Enter this code in Join account on the other device."));
+        const int gap = spacing(dialog);
+        layout.setContentsMargins(gap*4, gap*4, gap*4, gap*4);
+        layout.setSpacing(gap*2);
+        layout.addWidget(label("Enter this code on the other device."), 0, Qt::AlignHCenter);
         auto secret = label(std::move(code));
         auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         fixed.setBold(true);
@@ -65,23 +104,22 @@ class Account : public QWidget {
         box->box()->addWidget(secret);
         layout.addWidget(box);
         auto remaining = label("");
-        layout.addWidget(remaining);
-        layout.addWidget(label("Approve only your own device."));
+        layout.addWidget(remaining, 0, Qt::AlignHCenter);
         auto actions = new QHBoxLayout;
         actions->addStretch();
         button(actions, "Check requests", [&]{ dialog.accept(); });
         layout.addLayout(actions);
         QTimer clock;
-        QDeadlineTimer limit(std::clamp<qint64>(0, expires - QDateTime::currentMSecsSinceEpoch(), 300000));
+        QDeadlineTimer limit(std::clamp<qint64>(expires - QDateTime::currentMSecsSinceEpoch(), 0, 300000));
         auto tick = [&]{
             auto ms = qMin(limit.remainingTime(), expires - QDateTime::currentMSecsSinceEpoch());
             if (ms <= 0) {
                 clock.stop();
                 secret->setText("Code expired");
-                remaining->setText("Create a new invite to try again.");
+                remaining->hide();
             } else {
                 auto seconds = (ms + 999) / 1000;
-                remaining->setText(QString("Code expires in %1:%2").arg(seconds / 60)
+                remaining->setText(QString("Expires in %1:%2").arg(seconds / 60)
                                    .arg(seconds % 60, 2, 10, QChar('0')));
             }
         };
@@ -95,27 +133,42 @@ class Account : public QWidget {
     {
         QDialog dialog(this);
         dialog.setWindowTitle("Join account");
-        QFormLayout form(&dialog);
-        form.setContentsMargins(10, 8, 10, 8);
-        form.setSpacing(6);
-        form.addRow(label("Choose Invite device on a linked device."));
-        QLineEdit name(QSysInfo::machineHostName()), code;
-        code.setEchoMode(QLineEdit::Password);
-        form.addRow("Device name", &name);
-        form.addRow("Invite code", &code);
-        code.setFocus();
+        QVBoxLayout layout(&dialog);
+        const int gap = spacing(dialog);
+        layout.setContentsMargins(gap*4, gap*4, gap*4, gap*4);
+        layout.setSpacing(gap*2);
+        auto form = new PropertiesForm;
+        auto name = new QLineEdit(QSysInfo::machineHostName());
+        auto code = new QLineEdit;
+        code->setMinimumWidth(fontMetrics().averageCharWidth()*30);
+        code->setEchoMode(QLineEdit::Password);
+        code->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
+        form->addField("&Device name", name)->setWordWrap(false);
+        form->addField("&Invite code", code)->setWordWrap(false);
+        auto reveal = new QCheckBox("&Show code");
+        form->addField({}, reveal);
+        layout.addWidget(form);
+        connect(reveal, &QCheckBox::toggled, &dialog, [code](bool visible){
+            code->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
+        });
+        connect(qApp, &QGuiApplication::applicationStateChanged, &dialog, [reveal](Qt::ApplicationState state) {
+            if (state != Qt::ApplicationActive) reveal->setChecked(false);
+        });
         auto actions = new QDialogButtonBox(QDialogButtonBox::Cancel);
         auto submit = actions->addButton("Join", QDialogButtonBox::AcceptRole);
-        form.addRow(actions);
-        auto validate = [&]{ submit->setEnabled(!name.text().trimmed().isEmpty()
-                                               && !code.text().trimmed().isEmpty()); };
-        for (auto input : {&name, &code})
+        submit->setDefault(true);
+        layout.addWidget(actions);
+        auto validate = [=]{ submit->setEnabled(!name->text().trimmed().isEmpty()
+                                               && !code->text().trimmed().isEmpty()); };
+        for (auto input : {name, code})
             connect(input, &QLineEdit::textChanged, &dialog, validate);
         validate();
         connect(actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        code->setFocus();
         if (dialog.exec())
-            send({{"op","join"}, {"name",name.text().trimmed()}, {"code",code.text().trimmed()}});
+            send({{"op","join"}, {"name",name->text().trimmed()}, {"code",code->text().trimmed()}});
+        code->clear();
     }
 
     bool confirm(QString title, QString text)
@@ -127,12 +180,12 @@ class Account : public QWidget {
         return box.exec() == QMessageBox::Yes;
     }
 
-    void list(QBoxLayout *body, QJsonArray entries, bool pending)
+    void list(QBoxLayout *body, QJsonArray entries, bool pending, bool showTitle=true)
     {
         if (entries.isEmpty()) return;
         body->addSpacing(spacing(*this));
         auto heading = pending ? QString("Approval requests") : QString("Linked devices");
-        body->addWidget(label(heading + " (" + QString::number(entries.size()) + ")", true, 112));
+        if (showTitle) body->addWidget(label(heading, true, 112));
         auto group = new QVBoxLayout;
         group->setSpacing(2);
         body->addLayout(group);
@@ -143,8 +196,24 @@ class Account : public QWidget {
             auto panel = new Panel(Surface::Side, nullptr, QBoxLayout::LeftToRight);
             auto row = panel->box();
             auto detail = item["platform"].toString().simplified();
-            if (local) detail += "  /  This device";
-            if (pending) detail += "  /  " + item["short"].toString();
+            const bool mobile = detail.contains("android",Qt::CaseInsensitive);
+            struct DeviceIcon final : QWidget {
+                QIcon glyph;
+                void paintEvent(QPaintEvent*) override {
+                    QPainter painter(this);
+                    glyph.paint(&painter,rect());
+                }
+            };
+            auto icon = new DeviceIcon;
+            icon->glyph = systemIcon(*this,mobile?"phone":"computer",QStyle::SP_ComputerIcon);
+            int side = fontMetrics().height()*3/2;
+            icon->setFixedSize(side,side);
+            row->addSpacing(spacing(*this));
+            row->addWidget(icon);
+            row->addSpacing(spacing(*this));
+            row->setContentsMargins(8,10,8,10);
+            if (local) detail = detail.isEmpty() ? "This device" : detail + " · This device";
+            if (pending) detail += " · " + item["short"].toString();
             auto lines = new QVBoxLayout;
             lines->setContentsMargins(4, 0, 4, 0);
             lines->setSpacing(2);
@@ -156,18 +225,26 @@ class Account : public QWidget {
             if (pending) {
                 button(row, "Deny", [=]{ send({{"op","deny"}, {"id",id}}); });
                 button(row, "Approve", [=]{
-                    if (confirm("Approve device", "Allow " + name + " to join your account and sync passwords?\n\n" + detail))
+                    if (confirm("Approve device", "Allow " + name + " to join your account and access shared data?\n\n" + detail))
                         send({{"op","accept"}, {"id",id}});
                 });
             } else {
-                button(row, "Rename", [=]{
+                auto menuButton = new IconButton("Device actions", "view-more", QStyle::SP_TitleBarMenuButton);
+                menuButton->setAccessibleName("Actions for " + name);
+                auto menu = new QMenu(menuButton);
+                compact(*menu);
+                menuButton->setMenu(menu);
+                menuButton->setPopupMode(QToolButton::InstantPopup);
+                row->addWidget(menuButton);
+                auto add = actionsFor(*menu);
+                add(menu, "Rename", {}, [=]{
                     auto next = QInputDialog::getText(this, "Rename device", "Device name",
                                                       QLineEdit::Normal, name).trimmed();
                     if (!next.isEmpty() && next != name)
                         send({{"op","rename"}, {"id",id}, {"name",next}});
                 });
-                if (!local) button(row, "Notify", [this,id]{ notifyDevice(id); });
-                if (!local) button(row, "Revoke", [=]{
+                if (!local) add(menu, "Notify", {}, [this,id]{ notifyDevice(id); });
+                if (!local) add(menu, "Revoke access", {}, [=]{
                     if (confirm("Revoke device", "Stop syncing with " + name + "? Existing copies may remain."))
                         send({{"op","revoke"}, {"id",id}});
                 });
@@ -182,67 +259,75 @@ class Account : public QWidget {
         owner = state["owner"].toString();
         const auto account = state["account"].toString();
         currentAccount = account;
-        header->setVisible(!account.isEmpty());
+        header->setVisible(!account.isEmpty() || state["offline"].toBool());
         auto page = new Panel(Surface::Content);
-        auto body = new QVBoxLayout;
-        page->box()->addLayout(body);
-        int pad = spacing(*this);
-        body->setContentsMargins(pad, pad, pad, pad);
-        body->setSpacing(pad);
+        const int pad = spacing(*this);
+        auto center = new QWidget;
+        center->setMaximumWidth(fontMetrics().averageCharWidth()*85);
+        auto body = new QVBoxLayout(center);
+        body->setContentsMargins(pad*3, pad*3, pad*3, pad*3);
+        body->setSpacing(pad*2);
+        body->addStretch();
+        auto columns = new QHBoxLayout;
+        columns->addStretch();
+        columns->addWidget(center, 100);
+        columns->addStretch();
+        page->box()->addLayout(columns);
         if (!account.isEmpty()) {
             auto row = new QHBoxLayout;
-            row->addWidget(label("Account ID", true, 112), 1);
+            row->addWidget(label("Devices",true,150));
+            row->addStretch();
             if (state["devices"].toArray().size()>1) button(row, "Notify all", [this]{ notifyDevice("all"); });
             if (state["pairing"].toBool(true))
                 button(row, "Invite device", [this]{ send({{"op","invite"}}); });
             else
                 row->addWidget(label("Pairing unavailable"));
             body->addLayout(row);
-            auto id = new QLineEdit(account);
-            id->setAccessibleName("Account ID");
-            id->setReadOnly(true);
-            id->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-            id->setCursorPosition(0);
-            body->addWidget(id);
             list(body, state["requests"].toArray(), true);
-            list(body, state["devices"].toArray(), false);
+            list(body, state["devices"].toArray(), false, !state["requests"].toArray().isEmpty());
         } else {
-            body->addStretch();
             auto setup = new QWidget;
-            setup->setFixedWidth(std::clamp(fontMetrics().averageCharWidth()*40, 260, 360));
+            setup->setMinimumWidth(fontMetrics().averageCharWidth()*45);
             auto actions = new QVBoxLayout(setup);
-            actions->setSpacing(8);
+            actions->setSpacing(pad*2);
             auto logo = new QLabel;
-            logo->setPixmap(windowIcon().pixmap(48));
+            logo->setPixmap(windowIcon().pixmap(fontMetrics().height()*4));
             actions->addWidget(logo, 0, Qt::AlignHCenter);
             const bool offline = state["offline"].toBool();
-            auto heading = label(offline ? "Account offline" : "Centeral", true, 165);
+            auto heading = label("Centeral", true, 165);
             heading->setAlignment(Qt::AlignCenter);
             actions->addWidget(heading);
-            auto hint = label(!error.isEmpty() ? error : offline ? "Reconnect to sync passwords." : "Sync MyPass across your devices.");
-            hint->setWordWrap(true);
-            hint->setAlignment(Qt::AlignCenter);
-            actions->addWidget(hint);
-            actions->addSpacing(6);
+            if (!error.isEmpty()) {
+                auto hint = label(error);
+                hint->setWordWrap(true);
+                hint->setAlignment(Qt::AlignCenter);
+                actions->addWidget(hint);
+            }
+            actions->addSpacing(pad*3);
             auto primary = new QPushButton;
             primary->setDefault(true);
-            primary->setMinimumHeight(fontMetrics().height()+18);
-            primary->setStyleSheet("QPushButton:enabled { background: palette(highlight); color: palette(highlighted-text); border: 0; font-weight: bold; } QPushButton:pressed { border: 2px solid palette(text); }");
-            actions->addWidget(primary);
+            auto emphasis = primary->font();
+            emphasis.setBold(true);
+            primary->setFont(emphasis);
+            primary->setMinimumHeight(fontMetrics().height()+pad*4);
+            auto choices = new QHBoxLayout;
+            actions->addLayout(choices);
+            primary->setProperty("smallthingzPrimary",true);
+            choices->addWidget(primary);
             if (!error.isEmpty()) {
-                primary->setText("Refresh account");
+                primary->setText("Try again");
                 connect(primary, &QPushButton::clicked, this, &Account::status);
             } else if (offline) {
-                primary->setText("Start provider");
-                connect(primary, &QPushButton::clicked, this, &Account::startProvider);
+                primary->setText("Resume sync");
+                connect(primary, &QPushButton::clicked, this, [this]{ setSync(true); });
             } else {
                 primary->setText("Create account");
                 connect(primary, &QPushButton::clicked, this, [this]{ send({{"op","create"}}); });
                 auto joinButton = new QPushButton("Join account");
-                joinButton->setFlat(true);
-                joinButton->setMinimumHeight(fontMetrics().height()+12);
+
+                joinButton->setMinimumHeight(fontMetrics().height()+pad*4);
                 connect(joinButton, &QPushButton::clicked, this, &Account::join);
-                actions->addWidget(joinButton);
+                choices->addWidget(joinButton);
             }
             body->addWidget(setup, 0, Qt::AlignHCenter);
         }
@@ -251,29 +336,113 @@ class Account : public QWidget {
         int position = !owner.isEmpty() && previous == owner ? scroll->value() : 0;
         scrollContent(content, page);
         scroll->setValue(position);
-        content.setEnabled(true);
-        refresh.setEnabled(true);
-        notice.hide();
+        ready();
     }
 
-    void busy(QString message)
+    void setSync(bool on)
     {
-        content.setEnabled(false);
-        refresh.setEnabled(false);
-        notice.setText(message);
-        notice.show();
+        busy();
+        auto process = new QProcess(this);
+        auto timer = new QTimer(process);
+        timer->setSingleShot(true);
+        connect(timer, &QTimer::timeout, process, &QProcess::kill);
+        connect(process, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error){
+            if (error != QProcess::FailedToStart) return;
+            process->deleteLater();
+            failed("Cannot reach the user service manager.");
+        });
+        connect(process, &QProcess::finished, this, [=](int code, QProcess::ExitStatus result){
+            timer->stop();
+            process->deleteLater();
+            if (code || result != QProcess::NormalExit) {
+                failed(on ? "Could not start sync." : "Could not pause sync.");
+                return;
+            }
+            prefs.setValue("paused", !on);
+            prefs.sync();
+            if (prefs.status() != QSettings::NoError) {
+                failed("Could not save the sync setting.");
+                return;
+            }
+            startupChecks = on ? 40 : 0;
+            status();
+        });
+        timer->start(60000);
+        QStringList args{"--user", on ? "enable" : "disable", "--now", "centeral-provider.service"};
+        if (on) args << "centeral-wake.service";
+        process->start("/usr/bin/systemctl", args);
     }
 
-    void startProvider()
+    void settings()
     {
-        if (!QProcess::startDetached("/usr/bin/systemctl", {"--user", "enable", "--now", "centeral-provider.service"})) {
-            notice.setText("Could not start the provider. Check the installation.");
-            notice.show();
-            return;
+        auto page = new Panel(Surface::Content);
+        auto box = new QWidget;
+        box->setMaximumWidth(fontMetrics().averageCharWidth()*78);
+        auto body = new QVBoxLayout(box);
+        const int gap = spacing(*this);
+        body->setSpacing(3*gap);
+        body->addWidget(label("Settings",true,150));
+        auto field = [&](QString text){
+            auto panel = new Panel(Surface::Side,nullptr,QBoxLayout::LeftToRight);
+            auto row = panel->box();
+            row->setContentsMargins(3*gap,2*gap,2*gap,2*gap);
+            row->addWidget(label(text,true),1);
+            body->addWidget(panel);
+            return row;
+        };
+        auto modes = new QButtonGroup(page);
+        auto row = field("Appearance");
+        for (auto name : {"System","Light","Dark"}) {
+            auto option = new QPushButton(name);
+            option->setCheckable(true);
+            int index = modes->buttons().size();
+            modes->addButton(option,index);
+            option->setChecked(index==static_cast<int>(desktop.themeMode()));
+            row->addWidget(option);
         }
-        busy("Starting provider...");
-        startupChecks = 5;
-        QTimer::singleShot(350, this, &Account::status);
+        connect(modes,&QButtonGroup::idClicked,page,[this](int index){
+            prefs.setValue("appearance", index);
+            desktop.setThemeMode(static_cast<ThemeMode>(index));
+        });
+        auto sync = field("Sync");
+        button(sync,currentAccount.isEmpty()?"Resume sync":"Pause sync",[this]{
+            closeSettings();
+            setSync(currentAccount.isEmpty());
+        });
+        if (!currentAccount.isEmpty()) {
+            auto account = field("Account ID");
+            auto id = label(currentAccount.left(8)+"…"+currentAccount.right(8));
+            id->setToolTip(currentAccount);
+            id->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            account->addWidget(id);
+            auto copy = new IconButton("Copy account ID","edit-copy",QStyle::SP_FileIcon);
+            connect(copy,&QToolButton::clicked,page,[this]{ QApplication::clipboard()->setText(currentAccount); });
+            account->addWidget(copy);
+        }
+        page->box()->addStretch();
+        auto columns = new QHBoxLayout;
+        columns->addStretch();
+        columns->addWidget(box,1);
+        columns->addStretch();
+        page->box()->addLayout(columns);
+        page->box()->addStretch();
+        scrollContent(options,page);
+        preferences.hide();
+        refresh.hide();
+        content.hide();
+        back.show();
+        options.show();
+        back.setFocus();
+    }
+
+    void closeSettings()
+    {
+        options.hide();
+        back.hide();
+        preferences.show();
+        refresh.show();
+        content.show();
+        preferences.setFocus();
     }
 
     void failed(QString message)
@@ -288,9 +457,7 @@ class Account : public QWidget {
     {
         const auto op = request["op"].toString();
         if (!owner.isEmpty() && op != "status") request.insert("owner", owner);
-        if (!startupChecks)
-            busy(op == "join" ? "Approve on the inviting device." :
-                 op == "status" ? "Checking account..." : "Updating account...");
+        busy(op == "join" ? "Approve this device on the other device." : QString());
         auto helper = new QProcess(this);
         auto timeout = new QTimer(helper);
         timeout->setSingleShot(true);
@@ -318,30 +485,40 @@ class Account : public QWidget {
                 return;
             }
             if (op == "status") {
-                if (startupChecks && reply["offline"].toBool()) {
-                    if (--startupChecks) QTimer::singleShot(1200, this, &Account::status);
-                    else failed("Provider not ready. Refresh to check again.");
-                    return;
+                if (reply["offline"].toBool()) {
+                    prefs.sync();
+                    if (prefs.status() != QSettings::NoError) {
+                        failed("Could not read the sync setting.");
+                        return;
+                    }
+                    if (!prefs.value("paused", false).toBool()) {
+                        if (!startupChecks) setSync(true);
+                        else if (--startupChecks) QTimer::singleShot(1200, this, &Account::status);
+                        else failed("Could not start sync.");
+                        return;
+                    }
                 }
                 startupChecks = 0;
                 display(reply);
                 return;
             }
             if (op == "invite") {
-                notice.hide();
+                ready();
                 invite(reply["code"].toString(), reply["expires_ms"].toInteger(expiry));
             }
             status();
         });
-        timeout->start(op == "join" ? 330000 : op == "status" ? 10000 : 30000);
+        timeout->start(op == "join" ? 640000 : op == "status" ? 10000 : 30000);
         helper->start(QCoreApplication::applicationDirPath() + "/centeral-account");
         helper->write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
         helper->closeWriteChannel();
     }
 
 public:
-    Account()
+    explicit Account(DesktopUi &ui) : desktop(ui)
     {
+        const int mode = prefs.value("appearance", 0).toInt();
+        if (mode >= 0 && mode <= 2) desktop.setThemeMode(static_cast<ThemeMode>(mode));
         setWindowTitle("Centeral");
         setWindowIcon(QIcon(":/centeral/centeral.svg"));
         setMinimumSize(520, 480);
@@ -349,9 +526,10 @@ public:
         auto layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
-        header = new Panel(Surface::Chrome, nullptr, QBoxLayout::LeftToRight);
+        header = new Panel(Surface::Side, nullptr, QBoxLayout::LeftToRight);
         auto bar = header->box();
-        bar->setContentsMargins(8, 5, 8, 5);
+        bar->setContentsMargins(14, 8, 14, 8);
+        bar->setSpacing(8);
         auto logo = windowIcon().pixmap(24);
         if (!logo.isNull()) {
             auto icon = new QLabel;
@@ -359,19 +537,37 @@ public:
             bar->addWidget(icon);
         }
         bar->addWidget(label("Centeral", true, 125), 1);
-        refresh.setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        header->hide();
         refresh.setToolTip("Refresh account (F5)");
         bar->addWidget(&refresh);
+        back.hide();
+        back.setShortcut(QKeySequence(Qt::Key_Escape));
+        connect(&back,&QToolButton::clicked,this,&Account::closeSettings);
+        bar->insertWidget(0,&back);
+        preferences.setShortcut(QKeySequence::Preferences);
+        connect(&preferences, &QToolButton::clicked, this, &Account::settings);
+        bar->addWidget(&preferences);
         refresh.setShortcut(QKeySequence::Refresh);
         connect(&refresh, &QToolButton::clicked, this, &Account::status);
         layout->addWidget(header);
         content.setFrameShape(QFrame::NoFrame);
         useSlimBars(content, "accountScroll");
         layout->addWidget(&content, 1);
-        notice.setTextFormat(Qt::PlainText);
-        notice.setWordWrap(true);
-        notice.setContentsMargins(8, 5, 8, 0);
-        layout->addWidget(&notice);
+        useSlimBars(options,"settingsScroll");
+        options.hide();
+        layout->addWidget(&options,1);
+        auto progressBar = new QProgressBar;
+        progressBar->setRange(0, 0);
+        progressBar->setTextVisible(false);
+        progressBar->setAccessibleName("Account operation in progress");
+        progressBar->setFixedWidth(fontMetrics().averageCharWidth()*26);
+        prompt.setTextFormat(Qt::PlainText);
+        prompt.setAlignment(Qt::AlignCenter);
+        progress.box()->addStretch();
+        progress.box()->addWidget(progressBar, 0, Qt::AlignHCenter);
+        progress.box()->addWidget(&prompt);
+        progress.box()->addStretch();
+        layout->addWidget(&progress, 1);
         status();
     }
 };
@@ -379,8 +575,10 @@ public:
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    app.setDesktopFileName("centeral");
+    app.setApplicationName("Centeral");
     DesktopUi ui(app);
-    Account window;
+    Account window(ui);
     window.show();
     return app.exec();
 }

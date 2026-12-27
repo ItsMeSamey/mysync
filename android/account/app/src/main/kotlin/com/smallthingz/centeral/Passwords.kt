@@ -3,6 +3,8 @@ package com.smallthingz.centeral
 import android.content.*
 import android.net.Uri
 import android.os.Bundle
+import android.os.Binder
+import android.content.pm.PackageManager
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants.SHUT_RDWR
@@ -13,6 +15,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val LIMIT = 3 * 1024 * 1024
 private val hexId = Regex("[0-9a-f]{64}")
 
+internal fun Context.verifiedMyPass(caller: String?, uid: Int): Boolean {
+    if (caller != BuildConfig.MYPASS_CLIENT) return false
+    val pm = packageManager
+    return pm.getPackagesForUid(uid)?.singleOrNull() == caller &&
+        pm.getPackageUid(caller, PackageManager.PackageInfoFlags.of(0)) == uid &&
+        pm.checkSignatures(packageName, caller) == PackageManager.SIGNATURE_MATCH
+}
+
 class Passwords : ContentProvider() {
     private val busy = AtomicBoolean()
     override fun onCreate() = true
@@ -20,14 +30,19 @@ class Passwords : ContentProvider() {
     private fun authorized(): Context {
         val app = requireNotNull(context)
         app.enforceCallingPermission("${app.packageName}.permission.SYNC", "MyPass only")
-        // ContentProvider verifies the attribution package against the Binder UID.
-        if (callingPackage != BuildConfig.MYPASS_CLIENT) throw SecurityException("MyPass only")
+        if (!app.verifiedMyPass(callingPackage, Binder.getCallingUid())) throw SecurityException("MyPass only")
         return app
     }
 
-    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val app = authorized()
-        require(method == "identity" && arg == null && extras == null)
+        require(arg == null && extras == null)
+        if (method == "unlockedSession") {
+            val token = Binder.clearCallingIdentity()
+            val bytes = try { PeerService.unlockedNonce() } finally { Binder.restoreCallingIdentity(token) }
+            return bytes?.let { Bundle().apply { putByteArray("nonce", it) } }
+        }
+        require(method == "identity")
         val account = runCatching { app.launch("passwords", "--identity").reply(byteArrayOf(), 6, 65) }
             .getOrDefault("")
         return Bundle().apply { if (hexId.matches(account)) putString("account", account) }

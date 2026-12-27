@@ -8,7 +8,7 @@ cargo build --locked --release --no-default-features --features desktop-provider
 make -C desktop-native -f account.mk
 ```
 
-Keep centeral-account next to centeral-qt. The Start provider button starts the centeral-provider user service. Create an account or join with a five-minute invite. The inviting device must approve the request. Refresh to see new requests. Rename or revoke linked devices from the account window.
+Keep centeral-account next to centeral-qt. After setup, Centeral starts the provider and notification services automatically. Use Settings to change the appearance, view your account ID or pause sync. A pause survives app restarts and sign-in until you select Resume sync. Create an account or join with a five-minute invite. The inviting device must approve the request. Refresh to see new requests. Rename or revoke linked devices from the account window.
 
 MyPass calls centeral-passwords next to its own executable. It checks the account and publishes only encrypted login history in an account-only key-value resource. Each linked device owns one key. The provider replicates data in the background. Opted-in vaults sync on unlock, edits and Centeral changes. A successful local write does not confirm remote receipt.
 

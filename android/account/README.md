@@ -17,7 +17,11 @@ Each pair needs matching signatures. The provider uses the Centeral application 
 
 The helper directory contains `centeral-provider`, `centeral-account`, `centeral-passwords` and `centeral-folders`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
-Create or join an account to start sync. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Centeral runs a connected-device foreground service while linked.
+Sync starts automatically after setup, when opening a configured account, after updates and after reboot. An explicit pause survives all four. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Use the Settings gear to change **Automatic sync**, rename this device and manage permissions. Centeral runs a connected-device foreground service while linked.
+
+## MyPass unlock session
+
+The password provider accepts `call("unlockedSession", null, null)` from the signed MyPass app with its own verified UID. A running provider returns a copy of a 32-byte random nonce in the `nonce` byte array only on a secure, unlocked and interactive device. No available session returns null. The nonce stays in memory and changes across screen-off and service restarts. Discard the returned bytes after use.
 
 ## App subscriptions
 
@@ -25,7 +29,7 @@ Register an exported broadcast receiver for `com.smallthingz.centeral.SYNC_REQUE
 
 ## Linked device notifications
 
-With sync running, tap a linked device and **Notify device**, or **Account details** then **Notify all devices**. To show these alerts on Android, choose **Allow notifications** on the receiving device. Delivery needs a live connection. Send success means the local provider accepted the send, with no receipt from the remote UI.
+With sync running, tap a linked device and **Notify device**, or **Settings** then **Notify all devices**. To show these alerts on Android, open **Settings** and tap **Notifications** on the receiving device. Delivery needs a live connection. Send success means the local provider accepted the send, with no receipt from the remote UI.
 
 The foreground service owns one watcher. It dispatches only fixed topics. MyPass gets a signature-protected explicit broadcast when the encrypted snapshot on another active device changes. It carries no extras. The receiver checks the package, signing identity and shared sender UID. A locked vault can mark a pending change without unlocking.
 

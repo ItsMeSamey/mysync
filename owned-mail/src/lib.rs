@@ -2,6 +2,8 @@
 //! Local mailbox review and replay policy. Never use the result as a channel
 //! capability. The provider remains responsible for atomic IPC admission.
 #![forbid(unsafe_code)]
+
+pub mod app_key_proof;
 use std::{
     num::NonZeroU64 as Revision,
     time::{Duration, Instant},

@@ -6,3 +6,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace]
+
+[dependencies]
+ed25519-dalek = "=3.0.0"
+sha2 = "=0.11.0"

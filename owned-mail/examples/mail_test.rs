@@ -88,6 +88,7 @@ type Record = Position<Control, Vec<u8>>;
 struct Receiver<'a> {
     policy: Fixture,
     active: Option<ReceiveScope<Control>>,
+    key_registry: Option<AppKeyBinding>,
     deadline: Instant,
     committed: Option<Record>,
     directory: Option<&'a Path>,
@@ -95,6 +96,11 @@ struct Receiver<'a> {
     race: Option<Denied>,
 }
 
+// Fixed metadata-only fingerprints. These are synthetic fixture values,
+// not a real key, key agreement, or authenticated app proof.
+fn fixture_key(revision: u64, transcript: u8) -> AppKeyBinding {
+    AppKeyBinding::from_metadata(rev(revision), [1; 32], [2; 32], [transcript; 32]).unwrap()
+}
 fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
     let (policy, review) = fixture();
     let scope = ReceiveScope {
@@ -105,6 +111,7 @@ fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
             peer_review: rev(12),
             session: rev(80),
             generation: rev(81),
+            app_key: fixture_key(91, 3),
         },
     };
     let record = Position {
@@ -115,6 +122,7 @@ fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
     (
         Receiver {
             policy,
+            key_registry: Some(scope.data.app_key.clone()),
             active: Some(scope),
             deadline: Instant::now() + Duration::from_secs(60),
             committed: None,
@@ -132,7 +140,7 @@ fn encoded(row: &Record) -> Vec<u8> {
     let m = &row.scope.review.scope;
     let c = &row.scope.review.control;
     let d = &row.scope.data;
-    let mut out = b"QA_RECEIVE_1".to_vec();
+    let mut out = b"QA_RECEIVE_2".to_vec();
     for n in [
         m.provider as u64,
         m.account.get(),
@@ -156,6 +164,12 @@ fn encoded(row: &Record) -> Vec<u8> {
     ] {
         out.extend(n.to_be_bytes());
     }
+    let key = &d.app_key;
+    out.extend(APP_KEY_BINDING_VERSION.to_be_bytes());
+    out.extend(key.registry_revision().get().to_be_bytes());
+    out.extend(key.local_fingerprint());
+    out.extend(key.peer_fingerprint());
+    out.extend(key.transcript_digest());
     out.extend(&row.record);
     out
 }
@@ -174,6 +188,14 @@ impl LocalPolicy<Control> for Receiver<'_> {
     }
     fn direction(&self, c: &Control) -> Direction {
         self.policy.direction(c)
+    }
+}
+impl DataKeyPolicy<Control> for Receiver<'_> {
+    fn current_app_key(&self, scope: &ReceiveScope<Control>) -> Option<AppKeyBinding> {
+        // Independent synthetic registry row. Never derive it from the
+        // presented record/scope. Actual app proof verification is absent.
+        if self.active.as_ref() != Some(scope) { return None; }
+        self.key_registry.clone()
     }
 }
 impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
@@ -209,6 +231,7 @@ impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
         #[cfg(test)]
         match self.race.take() {
             Some(Denied::Retired) => self.active = None,
+            Some(Denied::Changed) => self.key_registry = Some(fixture_key(92, 4)),
             Some(Denied::Expired) => self.deadline = Instant::now(),
             Some(Denied::Conflict) => {
                 let mut concurrent = row.clone();
@@ -338,7 +361,7 @@ mod tests {
     }
     #[test]
     fn grant_scope_and_cursor_isolation() {
-        for i in 0..7 {
+        for i in 0..8 {
             let (mut tx, mut p) = receiver(None);
             let original = p.clone();
             match i {
@@ -348,7 +371,8 @@ mod tests {
                 3 => p.scope.data.local_review = rev(55),
                 4 => p.scope.data.peer_review = rev(55),
                 5 => p.scope.data.session = rev(55),
-                _ => p.scope.data.generation = rev(55),
+                6 => p.scope.data.generation = rev(55),
+                _ => p.scope.data.app_key = fixture_key(92, 4),
             }
             assert_ne!(encoded(&p), encoded(&original));
             assert_eq!(receive(&mut tx, &p), Err(Denied::Changed));
@@ -364,6 +388,7 @@ mod tests {
             Denied::Expired,
             Denied::LocalApproval,
             Denied::Conflict,
+            Denied::Changed,
         ] {
             for duplicate in [true, false] {
                 let (mut tx, p) = receiver(None);
@@ -387,6 +412,11 @@ mod tests {
         tx.active = None;
         assert_eq!(receive(&mut tx, &p), Err(Denied::Retired));
         tx.active = Some(p.scope.clone());
+        tx.key_registry = None;
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Retired));
+        tx.key_registry = Some(fixture_key(92, 4));
+        assert_eq!(receive(&mut tx, &p), Err(Denied::Changed));
+        tx.key_registry = Some(p.scope.data.app_key.clone());
         tx.deadline = Instant::now();
         assert_eq!(receive(&mut tx, &p), Err(Denied::Expired));
     }
@@ -396,11 +426,22 @@ mod tests {
         let path = std::env::temp_dir().join(format!("owned-mail-qa-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let (mut writer, original) = receiver(Some(&path));
+        // Exact old synthetic QA_RECEIVE_1 bytes (no binding metadata).
+        let mut legacy = encoded(&original);
+        let end = legacy.len() - original.record.len();
+        legacy.drain(end - (8 + 8 + 32 * 3)..end);
+        legacy[b"QA_RECEIVE_2".len() - 1] = b'1';
+        std::fs::write(path.join("committed"), &legacy).unwrap();
+        assert_eq!(receive(&mut writer, &original), Err(Denied::Conflict));
+        assert_eq!(std::fs::read(path.join("committed")).unwrap(), legacy);
+        // Retire only this fixture-owned legacy copy before fresh QA case.
+        std::fs::remove_file(path.join("committed")).unwrap();
         assert_eq!(receive(&mut writer, &original), Ok(Apply::Commit));
         let (mut reader, mut frame) = receiver(Some(&path));
         assert_eq!(receive(&mut reader, &frame), Ok(Apply::AlreadyCommitted));
-        frame.scope.data.generation = rev(82);
+        frame.scope.data.app_key = fixture_key(92, 4);
         reader.active = Some(frame.scope.clone());
+        reader.key_registry = Some(frame.scope.data.app_key.clone());
         assert_eq!(receive(&mut reader, &frame), Err(Denied::Changed));
         assert_eq!(
             std::fs::read(path.join("committed")).unwrap(),

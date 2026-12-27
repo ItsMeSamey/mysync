@@ -34,8 +34,11 @@ fn outcome(
     }
 }
 
-/// The app owns the mailbox revision, AEAD and durable cursor. Return only
-/// an exact live binding to the separate channel and both approvals. Never
+/// The app owns the mailbox revision, independently authenticated app-key
+/// registry, AEAD and durable cursor. DataScope includes its exact current
+/// proof binding; bind does not create or verify key material. DataKeyPolicy
+/// must resolve that live registry independently of the supplied scope.
+/// Return only an exact live binding to the separate channel and both approvals. Never
 /// return an approval for a pending review or a recovered control receipt.
 /// Each operation must run on the serialized mailbox actor with revocation
 /// fencing at the point of admission. Uncertain outcomes require inspection.
@@ -43,8 +46,9 @@ pub trait MailActor: Journal + ReceiveTransaction<Decision, Vec<u8>> {
     fn bind(&self, receipt: &Receipt, channel: &Channel) -> Result<ReceiveScope<Decision>, Error>;
     /// Durable, one-shot claim. No automatic acceptance from a peer event.
     fn claim(&mut self, scope: &ReceiveScope<Decision>, channel: &Channel) -> Result<(), Error>;
-    /// Atomically revalidate the live binding, compare the complete current
-    /// cursor and durably replace it in the same transaction. A missing or
+    /// Atomically revalidate the live binding including the independent app
+    /// key registry, compare the complete current cursor and durably replace
+    /// it in the same transaction. A missing or
     /// mismatched row must fail. Uncertain persistence must never return Ok.
     /// A Claimed cursor survives cancellation, restart and lost IPC replies.
     fn compare_send(
@@ -104,11 +108,19 @@ fn check_scope(
     {
         return Err(Error::Changed);
     }
-    scope
-        .review
-        .revalidate(actor)
-        .map_err(|_| Error::LocalDenied)?;
+    scope.revalidate_data_key(actor).map_err(|_| Error::LocalDenied)?;
     Ok(scope)
+}
+
+// After a one-shot local claim/remote action or durable cache receive,
+// neither lost authority nor a changed key can prove failure to commit.
+// Preserve the original claim/receipt; report uncertainty, never a retryable
+// pre-admission denial. The caller's actor reconciles the exact old state.
+fn post_admission_scope<T: Eq>(observed: Result<T, Error>, expected: &T) -> Result<(), Error> {
+    if observed.as_ref() != Ok(expected) {
+        return Err(Error::Uncertain);
+    }
+    Ok(())
 }
 
 impl Bridge {
@@ -162,10 +174,10 @@ impl Bridge {
             || s.committed != 0
             || s.outstanding.is_some()
             || s.pending.is_some()
-            || check_scope(actor, r, c)? != scope
         {
             return Err(Error::Uncertain);
         }
+        post_admission_scope(check_scope(actor, r, c), &scope)?;
         Ok(s.phase)
     }
     async fn live(
@@ -260,7 +272,10 @@ impl Bridge {
             || result.committed != s.committed
             || result.outstanding != Some(seq.get())
             || result.pending.is_some()
+            || check_scope(actor, r, c).as_ref() != Ok(&scope)
         {
+            // The admitted write may already have happened. A rotated key
+            // cannot turn this into current success or permit resubmission.
             return Err(Error::Uncertain);
         }
         Ok(())
@@ -292,9 +307,7 @@ impl Bridge {
             record,
         };
         let applied = receive(actor, &incoming).map_err(|_| Error::LocalDenied)?;
-        if check_scope(actor, r, c)? != incoming.scope {
-            return Err(Error::Uncertain);
-        }
+        post_admission_scope(check_scope(actor, r, c), &incoming.scope)?;
         let reply = self
             .record(
                 r,
@@ -304,7 +317,10 @@ impl Bridge {
                 },
             )
             .await?;
-        if reply.channel != *c || reply.committed != sequence.get() || reply.phase != State::Ready {
+        if reply.channel != *c || reply.committed != sequence.get() || reply.phase != State::Ready
+            || check_scope(actor, r, c).as_ref() != Ok(&incoming.scope) {
+            // An ACK already admitted is not retractable. Preserve the
+            // app's durable receipt; stale key state is never a live success.
             return Err(Error::Uncertain);
         }
         Ok(Some(applied))
@@ -314,6 +330,20 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_key_loss_or_rotation_is_uncertain() {
+        use centeral_owned_mail::AppKeyBinding;
+        // Synthetic public fingerprint/digest metadata only, not real keys
+        // or a proof. Exercise the exact mapper used after Open/Accept and
+        // durable receive, independently of the transport implementation.
+        let original = AppKeyBinding::from_metadata(NonZeroU64::new(1).unwrap(), [1; 32], [2; 32], [3; 32]).unwrap();
+        let rotated = AppKeyBinding::from_metadata(NonZeroU64::new(2).unwrap(), [1; 32], [2; 32], [4; 32]).unwrap();
+        assert_eq!(post_admission_scope(Ok(original.clone()), &original), Ok(()));
+        assert_eq!(post_admission_scope(Err(Error::LocalDenied), &original), Err(Error::Uncertain));
+        assert_eq!(post_admission_scope(Err(Error::Changed), &original), Err(Error::Uncertain));
+        assert_eq!(post_admission_scope(Ok(rotated), &original), Err(Error::Uncertain));
+    }
 
     #[test]
     fn only_the_exact_sender_receipt_resolves_a_claim() {

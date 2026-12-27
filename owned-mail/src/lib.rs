@@ -106,9 +106,50 @@ impl<C: Eq> Displayed<C> {
         Ok(self.expected)
     }
 }
+/// Versioned local *metadata* identity for an independently verified app-key
+/// admission. These are fingerprints, not key material, and constructing this
+/// value does NOT verify a proof or authorize a record. Never derive a live
+/// admission from a wire proposal, remote device trust, or a stored digest.
+/// The app's trusted key registry must resolve its independently authenticated
+/// transcript and current local incarnation under the serialized actor lock.
+pub const APP_KEY_BINDING_VERSION: u64 = 1;
+pub const APP_KEY_BINDING_DOMAIN: &str = "centeral.owned-app-key-binding.v1";
+#[derive(Clone, Eq, PartialEq)]
+pub struct AppKeyBinding {
+    // Non-reused local registry revision; rotate/revoke before new admission.
+    registry_revision: Revision,
+    local_fingerprint: [u8; 32],
+    peer_fingerprint: [u8; 32],
+    transcript_digest: [u8; 32],
+}
+impl AppKeyBinding {
+    /// Shape checking only. An actual proof verifier/consent transaction must
+    /// supply and retain the authenticated fingerprint/transcript identities.
+    pub fn from_metadata(
+        registry_revision: Revision,
+        local_fingerprint: [u8; 32],
+        peer_fingerprint: [u8; 32],
+        transcript_digest: [u8; 32],
+    ) -> Result<Self, Denied> {
+        if local_fingerprint == [0; 32]
+            || peer_fingerprint == [0; 32]
+            || transcript_digest == [0; 32]
+            || local_fingerprint == peer_fingerprint
+        {
+            return Err(Denied::Changed);
+        }
+        Ok(Self { registry_revision, local_fingerprint, peer_fingerprint, transcript_digest })
+    }
+    pub fn registry_revision(&self) -> Revision { self.registry_revision }
+    pub fn local_fingerprint(&self) -> &[u8; 32] { &self.local_fingerprint }
+    pub fn peer_fingerprint(&self) -> &[u8; 32] { &self.peer_fingerprint }
+    pub fn transcript_digest(&self) -> &[u8; 32] { &self.transcript_digest }
+}
+
 /// Local, non-reused references to the two reviews and a *separate*
 /// authenticated data operation. Session replacement advances generation.
-/// The actor resolves these references from its authenticated context.
+/// The actor resolves these references from its authenticated context. The
+/// independently verified app-key binding is part of every durable cursor.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DataScope {
     pub grant_revision: Revision,
@@ -116,14 +157,38 @@ pub struct DataScope {
     pub peer_review: Revision,
     pub session: Revision,
     pub generation: Revision,
+    pub app_key: AppKeyBinding,
 }
 #[derive(Clone, Eq, PartialEq)]
 pub struct ReceiveScope<C> {
     pub review: Review<C>,
     pub data: DataScope,
 }
+/// A current proof-bearing app-key registry view, separate from LocalPolicy's
+/// account/consent view and from the opaque proposed metadata. Resolve only
+/// the actual current local row for this exact review, data operation and
+/// mailbox; never return `scope.data.app_key` merely because it was supplied.
+/// Missing/legacy, uncertain, expired, retired or replaced binding => None.
+/// Proof must independently authenticate both app keys and the domain-separated
+/// app/device/role/purpose/control+data-operation/review transcript. Neither
+/// Provider enrollment nor OAuth consent alone is that proof. No default.
+pub trait DataKeyPolicy<C>: LocalPolicy<C> {
+    fn current_app_key(&self, scope: &ReceiveScope<C>) -> Option<AppKeyBinding>;
+}
+impl<C: Eq> ReceiveScope<C> {
+    pub fn revalidate_data_key(&self, policy: &impl DataKeyPolicy<C>) -> Result<(), Denied> {
+        validate(&self.review, policy)?;
+        if policy.current_app_key(self).ok_or(Denied::Retired)? != self.data.app_key {
+            return Err(Denied::Changed);
+        }
+        Ok(())
+    }
+}
+
 /// A stored cursor includes its complete authority and the exact immutable
 /// record. Never infer the scope of an existing cursor from an incoming frame.
+/// Binding-less old state is not compatible; keep it inert and do not delete
+/// or adopt it by supplying a newly generated binding.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Position<C, T> {
     pub scope: ReceiveScope<C>,
@@ -147,11 +212,12 @@ pub enum Apply {
 /// data channel and bilateral grant. Never derive that grant from the frame,
 /// a pending proposal, a recovery receipt or an OAuth revision alone.
 ///
-/// compare_and_commit must atomically verify the live grant, policy, deadline
-/// and exact stored cursor against expected, even for duplicate ACKs. Publish
+/// compare_and_commit must atomically verify the live grant, policy, current
+/// independent app-key registry binding, deadline and exact stored cursor
+/// against expected, even for duplicate ACKs. Publish
 /// cache and cursor together only for Commit. Failure or ambiguous durability
 /// returns Err and suppresses ACK. No external effects before the CAS.
-pub trait ReceiveTransaction<C, T>: LocalPolicy<C> {
+pub trait ReceiveTransaction<C, T>: DataKeyPolicy<C> {
     fn authenticate(&self, incoming: &Position<C, T>) -> Result<AuthenticatedGrant<C>, Denied>;
     fn cursor(&self, scope: &ReceiveScope<C>) -> Result<Option<Position<C, T>>, Denied>;
     fn compare_and_commit(
@@ -167,12 +233,12 @@ impl<C: Eq> AuthenticatedGrant<C> {
     pub fn check(
         &self,
         scope: &ReceiveScope<C>,
-        policy: &impl LocalPolicy<C>,
+        policy: &impl DataKeyPolicy<C>,
     ) -> Result<(), Denied> {
         if self.scope != *scope || scope.review.scope.direction != Direction::Receive {
             return Err(Denied::Changed);
         }
-        validate(&scope.review, policy)?;
+        scope.revalidate_data_key(policy)?;
         if Instant::now() >= self.deadline {
             return Err(Denied::Expired);
         }

@@ -17,8 +17,27 @@ the owned device, epoch, registration, package policy and transport at the
 actual operation. A confirmed local review alone cannot authorize data.
 
 Use receive only inside an authenticated BetterMail receive transaction
-after the existing record checks. Scope the cursor to the full current grant
-and mailbox incarnation. Store the exact immutable record and sequence with
+after the existing record checks. Scope the cursor to the full current grant,
+mailbox incarnation and separately verified current app-key binding.
+
+The actor must implement `DataKeyPolicy` as an independent current registry
+lookup, not by returning the supplied `ReceiveScope`. `AppKeyBinding` is
+metadata only: the non-reused local registry revision, fingerprints of both
+independently verified app public keys, and a digest of the authenticated
+proof transcript. The transcript must be domain-separated by
+`centeral.owned-app-key-binding.v1` and bind exact app purpose, linked owner
+and device/role identities, control proposal and both reviews, separate data
+operation, protocol/key proof identifiers and both authenticated key
+fingerprints. No remote app proof, protocol, key exchange or keys are
+implemented here. Provider same-owner pairing and verified local OAuth
+consent do not alone establish app-key authority. Do not derive proof from
+persisted digest, caller fields or remote metadata. Invalidate current lookup
+atomically on proof expiry, key rotation/revocation, scope/owner/consent change
+or uncertain durability. Keep key material in the app's reviewed secure
+storage; this contract carries no keys and is not a wire format. Binding-less
+old cursor/registry rows must remain inert (no deletion, guessed migration,
+new key substitution or replay). Version the actor's durable binding/cursor
+identity; an independently established fresh operation is required. Store the exact immutable record and sequence with
 the cache mutation in one durable transaction. ACK only after commit.
 Unknown historical sequences, gaps and changed retries are rejected.
 Never use this crate to open an unguarded session or mint an app key.
@@ -31,7 +50,9 @@ From this directory, with Cargo and Rust 1.85 or later, run
     cargo build --offline --locked --release --example mail_test
 
 The example is a synthetic fixture for a private Linux namespace. Its fixed
-JSON and single-record file are test inputs only. Neither is the BetterMail
+JSON, artificial key-binding metadata and single-record file are test inputs
+only. The QA_RECEIVE_2 cursor includes the exact binding and rejects legacy
+QA_RECEIVE_1 bytes without rewriting them. Neither is the BetterMail
 wire format or cache. It exits after a durable record commit, before ACK.
 A separate receiver process checks the exact duplicate.
 
@@ -59,8 +80,11 @@ inspection and retirement. It cannot grant a new live session.
 
 Register both centeral.enrollment-control.v1 and centeral.owned-record.v1
 for the exact owned device and role. Review the separate record operation
-on each device. Bind both review revisions, the independent operation and
-the current mailbox authority in MailActor. Use establish on explicit
+on each device. Bind both review revisions, the independent operation, independently verified
+current app-key registry entry and the current mailbox authority in MailActor.
+Revalidate the current key binding before every data operation and after an
+uncertain asynchronous receipt. Revocation does not retract an already
+admitted write or ACK; the exact durable claim/receipt stays fenced. Use establish on explicit
 approval, committed to inspect progress, send to queue a sealed cache
 record, and receive_next to authenticate, transact and acknowledge it.
 Initialize a durable Confirmed(0) sender cursor only on the first channel

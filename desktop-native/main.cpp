@@ -25,11 +25,16 @@ static void configureApplication(QApplication &app) {
 // command or pairing authority exists here.
 class DesktopSurface final : public QWidget {
     smallthingz::central::Panel panel_{
-        [](smallthingz::central::Action){ /* read-only host: no mutation dispatch */ }};
+        [](smallthingz::central::Action){ /* read-only host: no mutation dispatch */ },
+        nullptr,smallthingz::central::Presentation::ReadOnlyDesktop};
     smallthingz::IconButton refresh_{QStringLiteral("Refresh"),QStringLiteral("view-refresh"),
                                      QStyle::SP_BrowserReload};
     smallthingz::Panel *side_ = nullptr;
     QBoxLayout *body_ = nullptr;
+    QHBoxLayout *chromeInner_ = nullptr;
+    QVBoxLayout *summaryInner_ = nullptr;
+    QLabel *brand_ = nullptr;
+    QLabel *title_ = nullptr;
     QLabel *connection_ = nullptr;
     QLabel *summary_ = nullptr;
     QLabel *guidance_ = nullptr;
@@ -40,6 +45,22 @@ class DesktopSurface final : public QWidget {
         label->setTextFormat(Qt::PlainText);label->setWordWrap(true);
         if(heading){auto font=label->font();font.setBold(true);label->setFont(font);}
         return label;
+    }
+    void updateDensity() {
+        if(!chromeInner_||!summaryInner_||!brand_||!title_)return;
+        const int gap=qMax(4,smallthingz::spacing(*this));
+        // Inner layouts intentionally remain independent of shared Panel's
+        // own live FontChange/StyleChange margin adjustment.
+        chromeInner_->setContentsMargins(2*gap,gap,2*gap,gap);
+        chromeInner_->setSpacing(2*gap);
+        summaryInner_->setContentsMargins(2*gap,2*gap,2*gap,2*gap);
+        summaryInner_->setSpacing(gap);
+        auto titleFont=font();titleFont.setBold(true);
+        if(titleFont.pointSizeF()>0)titleFont.setPointSizeF(titleFont.pointSizeF()+4);
+        else titleFont.setPixelSize(qMax(16,titleFont.pixelSize()+5));
+        if(title_->font()!=titleFont)title_->setFont(titleFont);
+        const int side=qMax(32,2*fontMetrics().height());
+        brand_->setPixmap(brandIcon().pixmap(QSize(side,side)));
     }
     void arrange() {
         const bool wide=width()>=700;
@@ -54,50 +75,60 @@ protected:
     void resizeEvent(QResizeEvent *event) override {
         QWidget::resizeEvent(event);arrange();
     }
+    void changeEvent(QEvent *event) override {
+        QWidget::changeEvent(event);
+        if(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)updateDensity();
+    }
 public:
     explicit DesktopSurface(QWidget *parent=nullptr):QWidget(parent) {
         auto *root=new QVBoxLayout(this);root->setContentsMargins(0,0,0,0);
         root->setSpacing(1);
         auto *chrome=new smallthingz::Panel(smallthingz::Surface::Chrome,this,QBoxLayout::LeftToRight);
         chrome->setObjectName(QStringLiteral("centeral-header"));
-        auto *brand=new QLabel(chrome);brand->setObjectName(QStringLiteral("centeral-brand"));
-        brand->setPixmap(brandIcon().pixmap(QSize(36,36)));
-        brand->setAccessibleName(QStringLiteral("Centeral"));
-        chrome->box()->addWidget(brand);
-        auto *titles=new QWidget(chrome);auto *titleLayout=new QVBoxLayout(titles);
+        auto *inner=new QWidget(chrome);inner->setObjectName(QStringLiteral("centeral-header-inner"));
+        chromeInner_=new QHBoxLayout(inner);
+        brand_=new QLabel(inner);brand_->setObjectName(QStringLiteral("centeral-brand"));
+        brand_->setAccessibleName(QStringLiteral("Centeral"));
+        chromeInner_->addWidget(brand_);
+        auto *titles=new QWidget(inner);auto *titleLayout=new QVBoxLayout(titles);
         titleLayout->setContentsMargins(0,0,0,0);titleLayout->setSpacing(1);
-        auto *title=text(QStringLiteral("Centeral"),titles,true);
-        auto font=title->font();
-        if(font.pointSizeF()>0)font.setPointSizeF(font.pointSizeF()+4);
-        else font.setPixelSize(qMax(16,font.pixelSize()+5));
-        title->setFont(font);title->setObjectName(QStringLiteral("centeral-title"));
-        titleLayout->addWidget(title);
+        title_=text(QStringLiteral("Centeral"),titles,true);
+        title_->setObjectName(QStringLiteral("centeral-title"));
+        titleLayout->addWidget(title_);
         titleLayout->addWidget(text(QStringLiteral("Devices and app synchronization"),titles));
-        chrome->box()->addWidget(titles,1);
+        chromeInner_->addWidget(titles,1);
         refresh_.setObjectName(QStringLiteral("centeral-refresh"));
         refresh_.setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         refresh_.setAccessibleName(QStringLiteral("Refresh linked devices"));
         refresh_.setToolTip(QStringLiteral("Refresh linked device status"));
         refresh_.setShortcut(QKeySequence::Refresh);
-        chrome->box()->addWidget(&refresh_,0,Qt::AlignVCenter);
+        chromeInner_->addWidget(&refresh_,0,Qt::AlignVCenter);
+        chrome->box()->addWidget(inner);
         root->addWidget(chrome);
         auto *shell=new QWidget(this);body_=new QBoxLayout(QBoxLayout::TopToBottom,shell);
         body_->setContentsMargins(0,0,0,0);body_->setSpacing(1);
         side_=new smallthingz::Panel(smallthingz::Surface::Side,shell);
         side_->setObjectName(QStringLiteral("centeral-connection"));
         side_->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Minimum);
-        side_->box()->addWidget(text(QStringLiteral("Connection"),side_,true));
-        connection_=text({},side_,true);connection_->setObjectName(QStringLiteral("centeral-connection-state"));
-        summary_=text({},side_);summary_->setObjectName(QStringLiteral("centeral-connection-summary"));
-        guidance_=text({},side_);guidance_->setObjectName(QStringLiteral("centeral-next-step"));
-        side_->box()->addWidget(connection_);side_->box()->addWidget(summary_);
-        side_->box()->addWidget(guidance_);
+        // Keep the summary grouped at the top in a desktop-height rail;
+        // do not distribute four short labels across the unused height.
+        auto *group=new QWidget(side_);group->setObjectName(QStringLiteral("centeral-connection-inner"));
+        summaryInner_=new QVBoxLayout(group);
+        summaryInner_->addWidget(text(QStringLiteral("Connection"),group,true));
+        connection_=text({},group,true);connection_->setObjectName(QStringLiteral("centeral-connection-state"));
+        summary_=text({},group);summary_->setObjectName(QStringLiteral("centeral-connection-summary"));
+        guidance_=text({},group);guidance_->setObjectName(QStringLiteral("centeral-next-step"));
+        for(auto *label:{connection_,summary_,guidance_}) {
+            label->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Maximum);
+            summaryInner_->addWidget(label);
+        }
+        side_->box()->addWidget(group);side_->box()->addStretch(1);
         auto *content=new smallthingz::Panel(smallthingz::Surface::Content,shell);
         content->setObjectName(QStringLiteral("centeral-content"));
         content->box()->addWidget(&panel_,1);
         body_->addWidget(side_);body_->addWidget(content,1);
         root->addWidget(shell,1);
-        offline();arrange();
+        updateDensity();offline();arrange();
     }
     QToolButton &refreshButton(){return refresh_;}
     void refreshState(bool enabled,bool pending) {
@@ -107,20 +138,20 @@ public:
     }
     void connecting() {
         connection_->setText(QStringLiteral("Connecting to local provider…"));
-        summary_->setText(QStringLiteral("Waiting for a current device snapshot."));
-        guidance_->setText(QStringLiteral("Pairing and BetterMail sync are not enabled in this desktop release."));
+        summary_->setText(QStringLiteral("Waiting for device status."));
+        guidance_->setText(QStringLiteral("Read-only until enrollment is available."));
     }
     void offline() {
         connection_->setText(QStringLiteral("Local provider unavailable"));
-        summary_->setText(QStringLiteral("No current device snapshot."));
-        guidance_->setText(QStringLiteral("Use Refresh after the local provider is available. Account setup, pairing and BetterMail sync are not enabled here."));
+        summary_->setText(QStringLiteral("No current device status."));
+        guidance_->setText(QStringLiteral("Use Refresh once the local provider is available. Setup and pairing are not available here."));
     }
     bool bind(const Snapshot &snapshot) {
         if(!panel_.bind(snapshot))return false;
         if(!snapshot.available){offline();return true;}
         connection_->setText(QStringLiteral("Local provider connected"));
         summary_->setText(QStringLiteral("%1 device entries in the current snapshot.").arg(snapshot.devices.size()));
-        guidance_->setText(QStringLiteral("Linked devices can be viewed. Pairing and BetterMail synchronization remain unavailable until enrollment is enabled."));
+        guidance_->setText(QStringLiteral("Read-only until enrollment is available."));
         return true;
     }
     void dispose(){panel_.dispose();}

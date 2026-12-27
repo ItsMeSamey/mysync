@@ -6,6 +6,7 @@
 #include <QImage>
 #include <QBuffer>
 #include <QFileInfo>
+#include <QFontInfo>
 #include <QElapsedTimer>
 #include <QFile>
 #include <memory>
@@ -42,6 +43,12 @@ static bool layoutOk(DesktopSurface &view, bool wide) {
         ||h.intersects(s)||h.intersects(c)||s.intersects(c)||s.width()<100||c.width()<200||c.height()<150)return false;
     if(wide){if(s.right()>=c.left()||qAbs(s.top()-c.top())>2)return false;}
     else if(s.bottom()>=c.top()||qAbs(s.left()-c.left())>2)return false;
+    auto *state=view.findChild<QLabel*>("centeral-connection-state");
+    auto *summary=view.findChild<QLabel*>("centeral-connection-summary");
+    auto *guidance=view.findChild<QLabel*>("centeral-next-step");
+    if(!state||!summary||!guidance)return false;
+    const auto sr=bounds(view,*state),mr=bounds(view,*summary),gr=bounds(view,*guidance);
+    if(sr.top()-s.top()>60||mr.top()-sr.bottom()>16||gr.top()-mr.bottom()>16)return false;
     const auto capture=view.grab();
     if(capture.isNull()||capture.width()<view.width()||capture.height()<view.height())return false;
     const auto image=capture.toImage();
@@ -67,7 +74,9 @@ static bool saveCapture(DesktopSurface &view,const QString &name) {
     if((scale!=1&&scale!=2)||image.isNull()||image.width()>1800||image.height()>1400)return false;
     QByteArray encoded;QBuffer buffer(&encoded);
     if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"PNG")||encoded.isEmpty()||encoded.size()>4*1024*1024)return false;
-    QFile file(QStringLiteral("%1/centeral-%2-%3x.png").arg(dir,name).arg(scale));
+    const auto theme=qEnvironmentVariable("CENTERAL_NATIVE_TEST_THEME");
+    if(theme!="light"&&theme!="dark")return false;
+    QFile file(QStringLiteral("%1/centeral-%2-%3-%4x.png").arg(dir,theme,name).arg(scale));
     if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly))return false;
     return file.write(encoded)==encoded.size()&&file.flush();
 }
@@ -157,6 +166,15 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     configureApplication(app);
     smallthingz::DesktopUi desktopUi(app);
+    const auto theme=qEnvironmentVariable("CENTERAL_NATIVE_TEST_THEME");
+    if(!theme.isEmpty()) {
+        if(qEnvironmentVariable("CENTERAL_NATIVE_TEST_PRIVATE_HOST")!="synthetic-v1"
+            ||qEnvironmentVariable("QT_QPA_PLATFORM")!="offscreen"
+            ||qEnvironmentVariable("HOME")!="/work/fixture-home")return 20;
+        if(theme=="light")desktopUi.setThemeMode(smallthingz::ThemeMode::Light);
+        else if(theme=="dark")desktopUi.setThemeMode(smallthingz::ThemeMode::Dark);
+        else return 20;
+    }
     // Test-only explicit mode for the exact isolated, reviewed host lane.
     // Ordinary CTest never invokes it against an installed user's service.
     if(argc==2&&QByteArray(argv[1])=="--host-lifecycle") {
@@ -169,6 +187,9 @@ int main(int argc,char **argv) {
         return hostLifecycle(app);
     }
     if(argc!=1)return 20;
+    // No hard-coded font in product; verify the stock system font path is
+    // actually proportional in this private normal-font visual fixture.
+    if(!theme.isEmpty()&&QFontInfo(app.font()).fixedPitch())return 21;
     if(app.applicationName()!="Centeral"||app.applicationDisplayName()!="Centeral"
         ||app.desktopFileName()!="centeral"||app.windowIcon().isNull()||!brandOk())return 2;
     DesktopSurface view;view.resize(900,620);view.show();app.processEvents();
@@ -192,12 +213,33 @@ int main(int argc,char **argv) {
     if(frames.apply(snapshot(true,2),s)!=Frames::Outcome::Accepted||!view.bind(s)
         ||connection->text()!="Local provider connected"||!summary->text().contains("2 device entries")
         ||roster->count()!=2||!mail->text().contains("unavailable"))return 8;
-    for(auto name:{"central-pair","central-unlink","central-confirm","central-mail"}) {
-        auto *button=view.findChild<QAbstractButton*>(name);
-        if(button&&button->isVisible()&&button->isEnabled())return 9;
-    }
+    if(!view.findChildren<QPushButton*>().isEmpty()||roster->frameShape()!=QFrame::NoFrame)return 9;
+    auto *mailCard=view.findChild<QWidget*>("central-mail-card");
     app.processEvents();
+    if(!mailCard||!mailCard->isVisible()||roster->height()>2*roster->sizeHintForRow(0)+4
+        ||bounds(view,*mailCard).top()<=bounds(view,*roster).bottom())return 9;
+    if(roster->item(0)->data(smallthingz::central::DeviceRowDelegate::NameRole).toString()!="Fixture desktop"
+        ||roster->item(1)->data(smallthingz::central::DeviceRowDelegate::StatusRole).toString()!="Relay")return 9;
     if(view.size()!=QSize(900,620)||!layoutOk(view,true)||!saveCapture(view,QStringLiteral("wide-ready")))return 10;
+    // The outer shared semantic surfaces update their own spacing on live
+    // font/style changes; our nested groups must retain proportional density.
+    auto *headerInner=view.findChild<QWidget*>("centeral-header-inner");
+    auto *summaryInner=view.findChild<QWidget*>("centeral-connection-inner");
+    if(!headerInner||!summaryInner)return 22;
+    const auto originalFont=view.font();auto larger=originalFont;
+    if(larger.pointSizeF()>0)larger.setPointSizeF(larger.pointSizeF()+4);
+    else larger.setPixelSize(qMax(16,larger.pixelSize()+4));
+    view.setFont(larger);QEvent styleChanged(QEvent::StyleChange);QApplication::sendEvent(&view,&styleChanged);
+    app.processEvents();
+    const int largerGap=qMax(4,smallthingz::spacing(view));
+    if(headerInner->layout()->contentsMargins()!=QMargins(2*largerGap,largerGap,2*largerGap,largerGap)
+        ||headerInner->layout()->spacing()!=2*largerGap
+        ||summaryInner->layout()->contentsMargins()!=QMargins(2*largerGap,2*largerGap,2*largerGap,2*largerGap)
+        ||summaryInner->layout()->spacing()!=largerGap||!layoutOk(view,true))return 22;
+    view.setFont(originalFont);QApplication::sendEvent(&view,&styleChanged);app.processEvents();
+    const int gap=qMax(4,smallthingz::spacing(view));
+    if(headerInner->layout()->contentsMargins()!=QMargins(2*gap,gap,2*gap,gap)
+        ||summaryInner->layout()->spacing()!=gap)return 22;
     view.resize(440,520);app.processEvents();
     if(view.size()!=QSize(440,520)||!layoutOk(view,false)||roster->count()!=2
         ||!saveCapture(view,QStringLiteral("minimum-ready")))return 11;
@@ -205,6 +247,7 @@ int main(int argc,char **argv) {
         ||roster->count()!=0||!connection->text().contains("unavailable"))return 12;
     app.processEvents();
     if(!layoutOk(view,false)||!saveCapture(view,QStringLiteral("minimum-offline")))return 13;
-    std::printf("CENTERAL_DESKTOP_BRAND_LAYOUT_OFFLINE_READY_PASS dpr=%.1f wide=900x620 minimum=440x520\n",view.devicePixelRatioF());
+    std::printf("CENTERAL_DESKTOP_BRAND_LAYOUT_OFFLINE_READY_PASS dpr=%.1f wide=900x620 minimum=440x520 theme=%s fixedPitch=%d\n",
+        view.devicePixelRatioF(),theme.isEmpty()?"system":theme.toLocal8Bit().constData(),int(QFontInfo(app.font()).fixedPitch()));
     return 0;
 }

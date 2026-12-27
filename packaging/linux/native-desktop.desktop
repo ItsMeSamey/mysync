@@ -2,8 +2,8 @@
 Type=Application
 Name=Centeral
 Icon=centeral
-GenericName=Linked device status
-Comment=View the independent Centeral provider and linked devices
+GenericName=Account manager
+Comment=Link devices and manage your Centeral account
 Exec=/usr/bin/centeral-qt
 Terminal=false
-Categories=Network;Utility;
+Categories=Network;

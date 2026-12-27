@@ -18,7 +18,7 @@ add_library(centeral-desktop-ui OBJECT "${CENTRAL_SHARED_UI}/qt/surfaces.cpp"
 target_include_directories(centeral-desktop-ui PRIVATE "${CENTRAL_SHARED_UI}/qt/include")
 target_link_libraries(centeral-desktop-ui PRIVATE Qt6::Widgets)
 set(CMAKE_AUTORCC ON)
-add_executable(centeral-qt main.cpp centeral-brand.qrc)
+add_executable(centeral-qt account.cpp centeral-brand.qrc)
 target_link_libraries(centeral-qt PRIVATE SmallThingz::CentralPanel centeral-desktop-ui)
 # Optional one narrow synthetic parser test; never part of installed payload.
 option(CENTRAL_NATIVE_FRAME_TEST "Compile exact read-only frame test" OFF)

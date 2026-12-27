@@ -1,23 +1,15 @@
-# Native Centeral desktop
+# Centeral for Linux
 
-This directory is only the private, read-only stdio adapter and build recipe.
-The desktop chrome, connection summary, and refresh action use the shared
-Qt DesktopUi system palette, semantic surfaces and controls, with the exact
-Centeral launcher artwork.
-Device/status/review widgets come from the shared UI CentralPanel component,
-not the historical desktop-status preview. The independently built
-Rust provider and UI host remain separate executables. The desktop starts only
-its own `/usr/bin/centeral-ui-host --desktop-stdio-v1` child. It never opens the
-provider endpoint, starts a provider, creates an account, or sends pairing,
-unlink, mail-sync, credential, or app-key operations. An explicit Refresh sends
-only the bounded read-only snapshot command. Provider state changes are
-event-driven; no recurring GUI polling is added. Missing, stale, malformed or
-capability-bearing frames retire the UI view. Production enrollment and record
-gates remain disabled.
+The Qt account manager uses SmallThingz/ui at the revision in shared-ui.pin.
+Build with the pinned workspace dependencies and the shared UI checkout in ../ui.
 
-For a reviewed private build, supply the exact verified public root from
-shared-ui.pin as CENTRAL_SHARED_UI. Build only centeral-qt and, if qualification
-is requested, central-native-frame-test. The source pin is checked by the
-separate guarded build admission, not a download script or credential access.
-Do not package old preview binaries. Use the prebuilt native package recipe
-only after real current Rust and Qt artifact, lifecycle, ABI and notice proofs.
+```sh
+cargo build --locked --release --no-default-features --features desktop-provider-owner --bin centeral-provider --bin centeral-account --bin centeral-passwords
+make -C desktop-native -f account.mk
+```
+
+Keep centeral-account next to centeral-qt. The Start provider button launches /usr/bin/centeral-provider. Create an account or join with a five-minute invite. The inviting device must approve the request. Refresh to see new requests. Rename or revoke linked devices from the account window.
+
+MyPass calls centeral-passwords next to its own executable. It checks the account and publishes only encrypted login history in an account-only key-value resource. Each linked device owns one key. The provider replicates data in the background. Sync again in MyPass after the other device publishes. A successful local write does not confirm remote receipt.
+
+The dashboard has no social, connected apps, mail or file sections. The earlier status view is retained only for regression tests. Gallery and notes sync are out of scope.

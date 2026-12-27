@@ -5,7 +5,9 @@ listed repositories in sibling directories and select their exact commit/tree
 pairs before building. Dependency caches and compiled applications are not
 part of this repository.
 
-Start with [Using Centeral](docs/using-centeral.md) for device connections,
+For Linux, use the [Qt account manager](desktop-native/README.md) to pair devices and sync MyPass login history.
+
+For the older clients, see [Using Centeral](docs/using-centeral.md) for device connections,
 resource access, file sending, folder sync and application tunnels. The main
 pages are Devices, Files, Network, People and Apps; SSH and remote-desktop
 clients remain separate. The guide distinguishes native folders, application

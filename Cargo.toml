@@ -26,6 +26,16 @@ desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
 linux-vpn = ["mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
 
 [[bin]]
+name = "centeral-account"
+path = "src/bin/centeral-account.rs"
+required-features = ["desktop-provider-owner"]
+
+[[bin]]
+name = "centeral-passwords"
+path = "src/bin/centeral-passwords.rs"
+required-features = ["desktop-provider-owner"]
+
+[[bin]]
 name = "centeral-ui-host"
 path = "src/bin/centeral-ui-host.rs"
 required-features = ["desktop-stdio-host"]

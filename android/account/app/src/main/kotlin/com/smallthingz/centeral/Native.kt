@@ -1,4 +1,4 @@
-package com.smallthingz.centeral.syncqa
+package com.smallthingz.centeral
 
 import android.app.*
 import android.content.*
@@ -50,7 +50,7 @@ class PeerService : Service() {
         if (child?.isAlive == true) return START_NOT_STICKY
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("peer", "Device sync", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, Intent().setClassName(this, "$packageName.MainActivity"), PendingIntent.FLAG_IMMUTABLE)
         startForeground(1, Notification.Builder(this, "peer")
             .setContentTitle("Centeral").setContentText("Device sync is running")
             .setSmallIcon(R.drawable.centeral_mark).setContentIntent(open).setOngoing(true).build())

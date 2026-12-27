@@ -1,4 +1,4 @@
-package com.smallthingz.centeral.syncqa
+package com.smallthingz.centeral
 
 import android.app.Activity
 import android.content.Intent
@@ -14,7 +14,7 @@ import org.json.JSONObject
 import smallthingz.ui.components.NativeUiAppearance
 import smallthingz.ui.dsl.child
 
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
     private val colors by lazy { NativeUiAppearance.Default.resolveColorScheme(this, true) }
     private lateinit var page: LinearLayout
     private var generation = 0

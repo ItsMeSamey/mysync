@@ -472,7 +472,7 @@ mod tests {
         let app="test.reserved.namespace";
         // Real ordinary registration through the actual Handler. No reserved
         // protocol is registered; its ID/operation domain is internal only.
-        assert!(matches!(fixture_handle(&svc,app,Request::RegisterApp(AppRegistration{
+        assert!(matches!(fixture_handle(&svc,app,Request::RegisterApp(centeral_sdk::protocol::AppRegistration{
             display_name:"Synthetic namespace".into(),protocols:vec!["test.ordinary".into()]
         })).await,Response::App(_)));
         let mut s=svc.state.lock().await;
@@ -629,7 +629,7 @@ mod tests {
         let temp=tempfile::tempdir().unwrap();
         let svc=CenteralService::open(temp.path().to_path_buf()).unwrap();
         let app="test.reserved.inbound";
-        assert!(matches!(fixture_handle(&svc,app,Request::RegisterApp(AppRegistration{
+        assert!(matches!(fixture_handle(&svc,app,Request::RegisterApp(centeral_sdk::protocol::AppRegistration{
             display_name:"Synthetic inbound".into(),protocols:vec!["test.ordinary".into()]
         })).await,Response::App(_)));
         let mut s=svc.state.lock().await;

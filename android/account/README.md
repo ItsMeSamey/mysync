@@ -1,13 +1,20 @@
-# Centeral account QA
+# Centeral account
 
-Build with Android SDK 37, JDK 21 and Gradle 9.7.1. Use the same debug signing key for MyPass and Centeral. The shared UI project is at `../../../ui`. Supply the ARM64 Android executables from the same provider build.
+Build with Android SDK 37, JDK 21, Gradle 9.7.1 and the sibling UI project at `../../../ui`. Supply the ARM64 Android executables from one provider build.
 
 ```sh
-gradle :app:assembleDebug -Phelpers=/absolute/path/to/android
+gradle --offline :app:assembleRelease :app:assembleDebug -PunsignedDebug -Phelpers=/absolute/path/to/android
 ```
+
+Release is unsigned. The validation command also leaves debug unsigned. Omit `-PunsignedDebug` for the usual debug key.
+
+| Build | Centeral | Authorized MyPass client |
+|---|---|---|
+| Release | `com.smallthingz.centeral` | `dev.mypass` |
+| Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` |
+
+Each pair needs matching signatures. The provider uses the Centeral application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
 
 The helper directory contains `centeral-provider`, `centeral-account` and `centeral-passwords`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
-Open Centeral, create or join an account, and allow sync to start. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Android limits foreground data sync time.
-
-Only the signed `dev.mypass.syncqa` client may use the password provider. Its identity call is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
+Create or join an account to start sync. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Android limits foreground data sync time.

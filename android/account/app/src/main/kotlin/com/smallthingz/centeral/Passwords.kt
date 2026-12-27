@@ -1,4 +1,4 @@
-package com.smallthingz.centeral.syncqa
+package com.smallthingz.centeral
 
 import android.content.*
 import android.net.Uri
@@ -19,9 +19,9 @@ class Passwords : ContentProvider() {
 
     private fun authorized(): Context {
         val app = requireNotNull(context)
-        app.enforceCallingPermission("com.smallthingz.centeral.syncqa.permission.SYNC", "MyPass only")
+        app.enforceCallingPermission("${app.packageName}.permission.SYNC", "MyPass only")
         // ContentProvider verifies the attribution package against the Binder UID.
-        if (callingPackage != "dev.mypass.syncqa") throw SecurityException("MyPass only")
+        if (callingPackage != BuildConfig.MYPASS_CLIENT) throw SecurityException("MyPass only")
         return app
     }
 
@@ -37,7 +37,7 @@ class Passwords : ContentProvider() {
         val app = authorized()
         val account = uri.lastPathSegment ?: throw FileNotFoundException()
         if (mode != "rw" || !hexId.matches(account) ||
-            uri.toString() != "content://com.smallthingz.centeral.syncqa.passwords/sync/$account")
+            uri.toString() != "content://${app.packageName}.passwords/sync/$account")
             throw FileNotFoundException()
         if (!busy.compareAndSet(false, true)) throw FileNotFoundException("Sync busy")
         val pair = try { ParcelFileDescriptor.createSocketPair() }

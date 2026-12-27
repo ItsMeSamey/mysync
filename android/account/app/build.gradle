@@ -9,14 +9,27 @@ def stage = tasks.register('stageHelpers', Sync) {
     doLast { if (destinationDir.list().length != 3) throw new GradleException('Missing ARM64 helpers') }
 }
 android {
-    namespace = 'com.smallthingz.centeral.syncqa'
+    namespace = 'com.smallthingz.centeral'
     compileSdk = 37
     defaultConfig {
-        applicationId = 'com.smallthingz.centeral.syncqa'
+        applicationId = 'com.smallthingz.centeral'
         minSdk = 34
         targetSdk = 37
         versionCode = 1
         versionName = '0.1'
+    }
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        debug {
+            applicationIdSuffix = '.syncqa'
+            if (project.hasProperty('unsignedDebug')) signingConfig = null
+        }
+        release { signingConfig = null }
+        configureEach {
+            def client = 'dev.mypass' + (applicationIdSuffix ?: '')
+            manifestPlaceholders['myPassClient'] = client
+            buildConfigField 'String', 'MYPASS_CLIENT', '"' + client + '"'
+        }
     }
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ['**/libcenteral-*.so'] } }
     sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('helpers').get().asFile

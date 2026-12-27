@@ -20,3 +20,23 @@ python3 -u pair.py --serial "$ANDROID_SERIAL"
 ```
 
 The test creates fresh temporary state on each host. It approves the matching device, verifies a Linux login on Android, edits it on Android, checks the edit on Linux, then deletes it while Android is offline. Both sides must show the deletion after the Android provider restarts. A harness failure exits nonzero. A disconnected ADB cable may leave the printed temporary phone directory behind.
+
+## APK checks
+
+Add Android SDK Build Tools 37 and GNU readelf to PATH. Run from this directory with both final APKs.
+
+```sh
+python3 packages.py Centeral.apk MyPass.apk
+```
+
+Use `--debug` for the signed QA pair. Use `--unsigned-candidate` for packaging checks before signing. Only the signed checks verify that both apps have the same signer. Run them again after signing.
+
+## Android UI round trip
+
+Install the signed debug pair on a dedicated, unlocked Android 14+ ARM64 test phone. Start with empty QA apps. Grant local network access to Centeral QA on Android 17. Use the English UI with the default device name. Copy `phone_ui.py` alongside `pair.py` and the Linux kit.
+
+```sh
+python3 -u phone_ui.py --serial "$ANDROID_SERIAL"
+```
+
+This drives the QA screens, enters a disposable full invite, and checks the exact account before confirming sync. It uses the Linux vault driver for the other peer. It leaves the QA apps with synthetic data. Clear only the two QA profiles after testing.

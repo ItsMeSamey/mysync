@@ -8,12 +8,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <permission android:name="${applicationId}.permission.SYNC" android:protectionLevel="signature"/>
     <uses-permission android:name="${applicationId}.permission.SYNC"/>
-    <permission android:name="${applicationId}.permission.FOLDERS" android:protectionLevel="signature"/>
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
     <queries>
         <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
-        <package android:name="${mySyncClient}"/>
     </queries>
     <application android:icon="@mipmap/ic_launcher" android:label="Centeral"
         android:allowBackup="false" android:fullBackupContent="false"
@@ -33,10 +31,10 @@
             </intent-filter>
         </receiver>
         <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
-        <activity android:name=".ChooseFolder" android:exported="true"
-            android:permission="${applicationId}.permission.FOLDERS"/>
+        <activity android:name=".FolderAccess" android:exported="true" android:excludeFromRecents="true"/>
+        <activity android:name=".ChooseFolder" android:exported="true" android:excludeFromRecents="true"/>
         <provider android:name=".Folders" android:authorities="${applicationId}.folders"
-            android:exported="true" android:permission="${applicationId}.permission.FOLDERS"/>
+            android:exported="true" android:grantUriPermissions="false"/>
         <provider android:name=".Passwords" android:authorities="${applicationId}.passwords"
             android:exported="true" android:permission="${applicationId}.permission.SYNC"/>
     </application>

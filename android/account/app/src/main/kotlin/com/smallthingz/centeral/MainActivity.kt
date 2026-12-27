@@ -467,6 +467,21 @@ open class MainActivity : Activity() {
                 openSettings(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, warning)
             }
         }
+        val grants = FolderGrants(this)
+        val clients = grants.all()
+        if (clients.isNotEmpty()) label("Folder access", TITLE_LARGE)
+        for (grant in clients) panel {
+            label(grant.name, TITLE_MEDIUM)
+            val scope = if (grant.manage) "Linked devices and local shares" else "Linked devices"
+            label("$scope · ${grant.account.take(12)}")
+            action("Revoke access") {
+                approval.show("Revoke folder access?",
+                    "${grant.name} will lose access. Existing shares and saved copies remain.", "Revoke") {
+                    grants.revoke(grant)
+                    settings(state)
+                }
+            }
+        }
         val account = state?.optString("account").orEmpty()
         if (account.isNotBlank()) panel {
             label("Account ID", TITLE_MEDIUM)

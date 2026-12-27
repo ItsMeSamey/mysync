@@ -8,16 +8,32 @@ gradle --offline :app:assembleRelease :app:assembleDebug -PunsignedDebug -Phelpe
 
 Release is unsigned. The validation command also leaves debug unsigned. Omit `-PunsignedDebug` for the usual debug key.
 
-| Build | Centeral | MyPass | MySync |
-|---|---|---|---|
-| Release | `com.smallthingz.centeral` | `dev.mypass` | `dev.itsmesamey.mysync` |
-| Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` | `dev.itsmesamey.mysync.syncqa` |
+| Build | Centeral | MyPass |
+|---|---|---|
+| Release | `com.smallthingz.centeral` | `dev.mypass` |
+| Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` |
 
-Each pair needs matching signatures. The provider uses the Centeral application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
+MyPass and Centeral need matching signatures. The provider uses the Centeral application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
 
 The helper directory contains `centeral-provider`, `centeral-account`, `centeral-passwords` and `centeral-folders`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
 Sync starts automatically after setup, when opening a configured account, after updates and after reboot. An explicit pause survives all four. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Use the Settings gear to change **Automatic sync**, rename this device and manage permissions. Centeral runs a connected-device foreground service while linked.
+
+## Android folder clients
+
+Any app with its own UID can request access. Launch `com.smallthingz.centeral.FolderAccess` for a result in the Centeral package. Set the boolean extra `manage` only when local share management is needed. Centeral shows the calling package, account prefix and scope. The result is `RESULT_OK` after approval, `RESULT_CANCELED` on dismissal or `RESULT_FIRST_USER` when the account or approval is unavailable.
+
+Use `content://com.smallthingz.centeral.folders` for release and append `.folders` to the debug package for debug. An unapproved client gets a `SecurityException`. Approval is tied to the account, package, UID, install time and current signing certificates. Revoke it under **Settings → Folder access**. Revoking app access leaves existing shares and saved copies intact.
+
+| Operation | Access |
+|---|---|
+| Call `identity` for the current `account` string | Linked devices |
+| Open `/request` in `rw` mode for one request | Linked devices, subject to each share’s access level |
+| Call `local` for the account and `items` JSON array | Management |
+| Call `remove` with the share ID and `account` extra | Management |
+| Start `com.smallthingz.centeral.ChooseFolder` for a result with `account` and `writable` extras | Management and explicit user selection |
+
+Each socket carries one UTF-8 JSON request and one response, each prefixed with a four-byte big-endian byte count. Send `{"op":"roots"}` to discover linked devices. Use returned opaque IDs with `list`, `stat`, `read`, `create`, `rename`, `delete`, `write` or `truncate`. Reads return raw bytes. Other responses are JSON. An incomplete frame means the operation failed.
 
 ## MyPass unlock session
 

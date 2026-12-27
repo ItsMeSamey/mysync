@@ -30,35 +30,35 @@ class Folders : ContentProvider() {
         out.println(Shares(app, app.folderAccount()).diagnostic(cmd.removePrefix("check-")))
     }
 
-    private fun authorized(): Context {
+    private inline fun <T> authorized(manage: Boolean, block: (Context, FolderClient, String) -> T): T {
         val app = requireNotNull(context)
-        app.enforceCallingPermission(app.packageName + ".permission.FOLDERS", "MySync only")
-        if (callingPackage != BuildConfig.MYSYNC_CLIENT) throw SecurityException("MySync only")
-        return app
+        val name = callingPackage
+        val uid = Binder.getCallingUid()
+        val caller = Binder.clearCallingIdentity()
+        try {
+            val client = app.folderClient(name, uid)
+            val account = FolderGrants(app).authorizedAccount(client, manage)
+            return block(app, client, account)
+        } finally { Binder.restoreCallingIdentity(caller) }
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-        val app = authorized()
-        require(method == "local" || method == "remove")
-        val caller = Binder.clearCallingIdentity()
-        try {
-            val account = app.folderAccount()
-            val shares = Shares(app, account)
-            if (method == "remove") {
-                require(extras?.getString("account") == account)
-                shares.remove(requireNotNull(arg))
+        require(method in setOf("identity", "local", "remove"))
+        return authorized(method != "identity") { app, _, account ->
+            val reply = Bundle().apply { putString("account", account) }
+            if (method != "identity") {
+                val shares = Shares(app, account)
+                if (method == "remove") {
+                    require(extras?.getString("account") == account)
+                    shares.remove(requireNotNull(arg))
+                }
+                reply.putString("items", shares.local().toString())
             }
-            return Bundle().apply {
-                putString("account", account)
-                putString("items", shares.local().toString())
-            }
-        } finally {
-            Binder.restoreCallingIdentity(caller)
+            reply
         }
     }
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        val app = authorized()
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor = authorized(false) { app, client, account ->
         if (mode != "rw" || uri.toString() != "content://" + app.packageName + ".folders/request")
             throw FileNotFoundException()
         if (!requests.tryAcquire()) throw FileNotFoundException("Busy")
@@ -79,6 +79,11 @@ class Folders : ContentProvider() {
                         val request = JSONObject(bytes.decodeToString())
                         val op = request.getString("op")
                         require(op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate"))
+                        // A socket can outlive a revocation or account change. The native helper
+                        // validates each device ID against the active account and linked peers.
+                        require(op == "roots" || request.getString("id").startsWith(account + "_"))
+                        val grants = FolderGrants(app)
+                        grants.checkAccess(client, account)
                         val child = app.launch("folders")
                         val kill = deadlines.schedule({ child.destroyForcibly() }, 25, SECONDS)
                         try {
@@ -86,6 +91,12 @@ class Folders : ContentProvider() {
                             val limit = if (op == "read") request.getInt("length").also { require(it in 1..262144) } else 800000
                             val result = child.inputStream.use { it.readNBytes(limit + 1) }
                             check(result.size <= limit && child.waitFor(2, SECONDS) && child.exitValue() == 0)
+                            if (op == "roots") {
+                                val roots = org.json.JSONArray(result.decodeToString())
+                                for (i in 0 until roots.length())
+                                    require(roots.getJSONObject(i).getString("id").startsWith(account + "_"))
+                            }
+                            grants.checkAccess(client, account)
                             val out = DataOutputStream(FileOutputStream(fd))
                             out.writeInt(result.size)
                             out.write(result)
@@ -99,7 +110,7 @@ class Folders : ContentProvider() {
                 // A short frame reports a rejected or interrupted request.
             } finally { requests.release() }
         }.start()
-        return pair[0]
+        pair[0]
     }
 
     override fun getType(uri: Uri) = null
@@ -114,12 +125,17 @@ class ChooseFolder : Activity() {
     private val appearance = NativeUiAppearance.Default.sharpControls()
     private val colors by lazy { appearance.resolveColorScheme(this, NativeThemeMode.SYSTEM.isDark(resources.configuration)) }
     private var picking = false
+    private lateinit var client: FolderClient
     private val writable get() = intent.getBooleanExtra("writable", false)
     private val title get() = if (writable) "Share with edit and delete access" else "Share read-only"
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        if (callingPackage != BuildConfig.MYSYNC_CLIENT) { finish(); return }
+        client = runCatching {
+            folderClient(callingPackage).also {
+                FolderGrants(this).checkAccess(it, intent.getStringExtra("account"), true)
+            }
+        }.getOrElse { finish(); return }
         setNativeContentView(View(this), colors, appearance)
         picking = state?.getBoolean("picking") == true
         if (!picking) choose()
@@ -183,7 +199,8 @@ class ChooseFolder : Activity() {
         if (result != RESULT_OK || code != 1 || tree == null) { finish(); return }
         save {
             require(DocumentsContract.isTreeUri(tree) && tree.scheme == "content" &&
-                tree.authority != BuildConfig.MYSYNC_CLIENT + ".documents")
+                tree.authority != "$packageName.folders" &&
+                packageManager.resolveContentProvider(requireNotNull(tree.authority), 0)?.packageName != client.name)
             require(!writable || data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
             it.add(tree, writable)
         }
@@ -194,6 +211,7 @@ class ChooseFolder : Activity() {
             val saved = runCatching {
                 val account = folderAccount()
                 require(intent.getStringExtra("account") == account)
+                FolderGrants(applicationContext).checkAccess(client, account, true)
                 add(Shares(applicationContext, account))
             }.isSuccess
             runOnUiThread {

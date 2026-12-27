@@ -16,7 +16,7 @@ android {
         applicationId = 'com.smallthingz.centeral'
         minSdk = 34
         targetSdk = 37
-        versionCode = 2
+        versionCode = 3
         versionName = '0.1.0'
     }
     buildFeatures { buildConfig = true }
@@ -28,9 +28,6 @@ android {
         release { signingConfig = null }
         configureEach {
             def client = 'dev.mypass' + (applicationIdSuffix ?: '')
-            def sync = 'dev.itsmesamey.mysync' + (applicationIdSuffix ?: '')
-            manifestPlaceholders['mySyncClient'] = sync
-            buildConfigField 'String', 'MYSYNC_CLIENT', '"' + sync + '"'
             manifestPlaceholders['myPassClient'] = client
             buildConfigField 'String', 'MYPASS_CLIENT', '"' + client + '"'
         }

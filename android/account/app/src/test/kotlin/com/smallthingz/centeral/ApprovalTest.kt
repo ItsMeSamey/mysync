@@ -36,9 +36,10 @@ class ApprovalTest {
 
     @Test fun chooserUsesSharedActionsAndRequestsOnlySelectedMode() {
         for (edit in listOf(false, true)) {
-            val screen = Robolectric.buildActivity(ChooseFolder::class.java, Intent().putExtra("writable", edit))
+            val screen = Robolectric.buildActivity(ChooseFolder::class.java, Intent().putExtra("account", ACCOUNT).putExtra("writable", edit))
             val host = shadowOf(screen.get())
-            host.setCallingPackage(BuildConfig.MYSYNC_CLIENT)
+            host.setCallingPackage(APP)
+            FolderGrants(screen.get()).allow(installFolderClient(), ACCOUNT, true)
             screen.setup()
             try {
                 val dialog = focusedDialog()
@@ -53,9 +54,10 @@ class ApprovalTest {
     }
 
     @Test fun cancelDoesNotGrantOrLaunch() {
-        val screen = Robolectric.buildActivity(ChooseFolder::class.java)
+        val screen = Robolectric.buildActivity(ChooseFolder::class.java, Intent().putExtra("account", ACCOUNT))
         val host = shadowOf(screen.get())
-        host.setCallingPackage(BuildConfig.MYSYNC_CLIENT)
+        host.setCallingPackage(APP)
+        FolderGrants(screen.get()).allow(installFolderClient(), ACCOUNT, true)
         screen.setup()
         try {
             val dialog = focusedDialog()

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+cmake_minimum_required(VERSION 3.24)
+project(CentralNativeDesktop LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+find_package(Qt6 6.12.1 REQUIRED COMPONENTS Widgets)
+if(NOT DEFINED CENTRAL_SHARED_UI OR NOT IS_ABSOLUTE "${CENTRAL_SHARED_UI}")
+    message(FATAL_ERROR "Supply the independently verified exact shared UI source root")
+endif()
+# Only the shared Central component; no duplicate visual source or demo build.
+set(BUILD_TESTING OFF)
+add_subdirectory("${CENTRAL_SHARED_UI}/qt/applications/central" central-panel)
+add_executable(centeral-qt main.cpp)
+target_link_libraries(centeral-qt PRIVATE SmallThingz::CentralPanel)
+# Optional one narrow synthetic parser test; never part of installed payload.
+option(CENTRAL_NATIVE_FRAME_TEST "Compile exact read-only frame test" OFF)
+if(CENTRAL_NATIVE_FRAME_TEST)
+    enable_testing()
+    add_executable(central-native-frame-test status_frame_test.cpp)
+    target_link_libraries(central-native-frame-test PRIVATE SmallThingz::CentralPanel)
+    add_test(NAME central-native-frame-test COMMAND central-native-frame-test)
+endif()

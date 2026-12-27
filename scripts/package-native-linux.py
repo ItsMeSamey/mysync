@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Assemble an explicitly qualified *prebuilt* native desktop for Pacman.
+
+No Cargo, compiler, network, service command, application execution or install.
+Run with the same private RO source/vendor mounts used for the actual Cargo
+metadata receipt so license attribution is to the actual resolved package.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import json
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FORMAT = "centeral.native-desktop-prebuilt.v1"
+PACKAGE = "smallthingz.centeral"
+TARGET = "x86_64-unknown-linux-gnu"
+FEATURES = {"desktop-provider-owner", "desktop-stdio-host", "local-account", "mesh-core"}
+BINARIES = ("centeral-provider", "centeral-qt", "centeral-ui-host")
+LIBRARY_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1"]
+# Exact selected public CentralPanel Apache and derived MIT grants.
+# If the selected source closure later changes, review additional notices rather
+# than silently substituting unrelated grants from the public UI checkout.
+UI_GRANTS = {
+    "LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "qt/include/smallthingz/LICENSE-myted": "8374cc34466259a127b88bc1dc568718967744a4f060caaec6e3bb9ce6368862",
+}
+FORBIDDEN_PREFIXES = ("iced", "wgpu", "winit", "cryoglyph", "ratatui", "crossterm",
+                      "centeral-vpn", "centeralssh", "centeralsync", "smallthingz-centeral-stop-review",
+                      "native-ui-iced", "native-ui-panel-layout")
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+GIT_ID = re.compile(r"[0-9a-f]{40}\Z")
+SOURCE = ROOT / "packaging/linux"
+
+
+def require(ok: bool, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def exact_keys(value: dict, keys: set[str], label: str) -> None:
+    require(isinstance(value, dict) and set(value) == keys, f"Unexpected {label} fields")
+
+
+def physical(path: Path) -> Path:
+    require(path.is_absolute() and path == path.resolve(strict=True), "Non-physical input path")
+    require(stat.S_ISREG(path.lstat().st_mode), "Expected regular input")
+    return path
+
+
+def directory(path: Path) -> Path:
+    require(path.is_absolute() and path == path.resolve(strict=True), "Non-physical directory")
+    require(stat.S_ISDIR(path.lstat().st_mode), "Expected directory")
+    return path
+
+
+def sha(path: Path) -> str:
+    with physical(path).open("rb") as stream:
+        value = hashlib.file_digest(stream, "sha256")
+    return value.hexdigest()
+
+
+def check(path: Path, expected: str) -> Path:
+    require(isinstance(expected, str) and HEX.fullmatch(expected) is not None, "Invalid SHA-256 pin")
+    require(sha(path) == expected, "Input digest changed")
+    return path
+
+
+def relative_pin(root: Path, relative: str) -> Path:
+    p = PurePosixPath(relative)
+    require(not p.is_absolute() and p.parts and all(x not in (".", "..") for x in p.parts)
+            and str(p) == relative and "\\" not in relative, "Unsafe relative input name")
+    result = physical(root / relative)
+    require(result.is_relative_to(root), "Input escapes authorized root")
+    return result
+
+
+UI_SELECTED_PATHS = {
+    "LICENSE.txt",
+    "qt/applications/central/CMakeLists.txt",
+    "qt/applications/central/README.md",
+    "qt/applications/central/include/smallthingz/central/panel.hpp",
+    "qt/applications/central/panel_tests.cpp",
+    "qt/include/smallthingz/sharp_style.hpp",
+    "qt/include/smallthingz/surface_palette.hpp",
+    "qt/include/smallthingz/tooltip.hpp",
+    "qt/include/smallthingz/scroll_style.hpp",
+    "qt/include/smallthingz/surface_color.hpp",
+    "qt/include/smallthingz/widgets.hpp",
+    "qt/include/smallthingz/LICENSE-myted",
+}
+UI_PIN_FIELDS = {"commit", "tree", "archive_sha256", "component", "license_root", "license_derived"}
+
+
+def verify_ui_selection(pin_file: Path, ui_root: Path, ui: dict) -> None:
+    # The upstream archive digest is checked before extraction by the reviewed
+    # build admission. Here independently recheck the exact pinned source
+    # identity and every compiler/notice input, not just a regex-valid receipt.
+    pin = {}
+    for row in physical(pin_file).read_text().splitlines():
+        k, sep, value = row.partition("=")
+        require(sep == "=" and bool(k) and k not in pin and bool(value), "Invalid shared UI pin row")
+        pin[k] = value
+    require(set(pin) == UI_PIN_FIELDS | {"file." + p for p in UI_SELECTED_PATHS},
+            "Unexpected shared UI pin fields")
+    require(GIT_ID.fullmatch(pin["commit"]) is not None and GIT_ID.fullmatch(pin["tree"]) is not None
+            and HEX.fullmatch(pin["archive_sha256"]) is not None
+            and pin["component"] == "qt/applications/central"
+            and pin["license_root"] == "LICENSE.txt"
+            and pin["license_derived"] == "qt/include/smallthingz/LICENSE-myted",
+            "Invalid shared UI source pin")
+    require((ui["commit"], ui["tree"]) == (pin["commit"], pin["tree"]),
+            "Qualified receipt differs from pinned shared UI commit/tree")
+    for relative in sorted(UI_SELECTED_PATHS):
+        check(relative_pin(ui_root, relative), pin["file." + relative])
+
+
+def load_collector():
+    spec = importlib.util.spec_from_file_location("centeral_linux_notices", ROOT / "scripts/package-linux.py")
+    require(spec is not None and spec.loader is not None, "Missing canonical notice collector")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def selected_graph(metadata: dict, vendor: Path, collector) -> tuple[list[dict], str]:
+    require(Path(metadata["workspace_root"]) == ROOT, "Metadata must name this private source root")
+    packages = {p["id"]: p for p in metadata["packages"]}
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    require(len(packages) == len(metadata["packages"]) and len(nodes) == len(metadata["resolve"]["nodes"]),
+            "Duplicate graph identity")
+    root = metadata["resolve"]["root"]
+    require(packages[root]["name"] == "centeral" and Path(packages[root]["manifest_path"]) == ROOT / "Cargo.toml"
+            and packages[root]["source"] is None and set(nodes[root]["features"]) == FEATURES,
+            "Wrong native desktop Provider feature graph")
+    selected = set()
+    todo = [root]
+    while todo:
+        key = todo.pop()
+        if key in selected:
+            continue
+        package, node = packages[key], nodes[key]
+        selected.add(key)
+        name = package["name"]
+        require(not name.startswith(FORBIDDEN_PREFIXES), "Legacy frontend, VPN or other app dependency selected")
+        require("owned-relay-fixture" not in node["features"],
+                "Dev-only owned relay fixture must not enter the production metadata graph")
+        manifest = physical(Path(package["manifest_path"]))
+        source = package["source"]
+        if source is None:
+            require(manifest.is_relative_to(ROOT), "Unexpected local source outside projection")
+        else:
+            require(source == "registry+https://github.com/rust-lang/crates.io-index"
+                    and manifest.is_relative_to(vendor), "Unexpected dependency source outside public vendor")
+        for dep in node["deps"]:
+            target = packages[dep["pkg"]]
+            if collector.dependency_enabled(package, node, dep, target):
+                todo.append(dep["pkg"])
+    rows = sorted(({"id": k, "name": packages[k]["name"], "version": packages[k]["version"],
+                    "source": packages[k]["source"], "features": sorted(nodes[k]["features"])}
+                   for k in selected), key=lambda row: row["id"])
+    fingerprint = hashlib.sha256((json.dumps(rows, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    return [packages[k] for k in sorted(selected)], fingerprint
+
+
+def safe_copy(collector, source: Path, destination: Path, expected: str,
+              mode: int = 0o644, elf: bool = False) -> None:
+    check(source, expected)
+    collector.copy(source, destination, mode, elf_target=TARGET if elf else None)
+    check(destination, expected)
+
+
+def relocate_notices(notices: Path, licenses: Path) -> None:
+    # Preserve the collector's documented relative path prefix verbatim. The
+    # existing JSON records share/dependency-notices/... relative to its output
+    # root, not relative to share itself.
+    root = directory(notices)
+    index = json.loads(physical(root / "share/dependency-notices.json").read_text())
+    require(isinstance(index, list) and index, "Missing dependency notice index")
+    indexed = {}
+    for record in index:
+        require(isinstance(record.get("files"), list) and record["files"], "Missing package notice files")
+        for row in record["files"]:
+            rel = row["path"]
+            require(rel.startswith("share/dependency-notices/") and rel not in indexed,
+                    "Duplicate or out-of-root dependency notice")
+            check(relative_pin(root, rel), row["sha256"])
+            indexed[rel] = row["sha256"]
+    actual = {p.relative_to(root).as_posix() for p in (root / "share/dependency-notices").rglob("*")
+              if not stat.S_ISDIR(p.lstat().st_mode)}
+    require(actual == set(indexed), "Unindexed dependency notice member")
+    licenses.parent.mkdir(parents=True)
+    require(not licenses.exists() and not licenses.is_symlink(), "Notice destination already exists")
+    root.rename(licenses)
+    for rel, digest in indexed.items():
+        check(relative_pin(licenses, rel), digest)
+
+
+def make_payload_archive(payload: Path, archive: Path) -> None:
+    # Exact regular files/directories only; canonical owner/mode/mtime, no path
+    # disclosure, hardlinks, absolute entries or execution of input programs.
+    with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped:
+        with tarfile.open(mode="w|", fileobj=zipped, format=tarfile.USTAR_FORMAT) as packed:
+            for path in [payload, *sorted(payload.rglob("*"))]:
+                mode = path.lstat().st_mode
+                require(stat.S_ISDIR(mode) or stat.S_ISREG(mode), "Non-file payload member")
+                name = "payload" if path == payload else "payload/" + path.relative_to(payload).as_posix()
+                item = tarfile.TarInfo(name)
+                item.mode = stat.S_IMODE(mode)
+                item.uid = item.gid = item.mtime = 0
+                if stat.S_ISDIR(mode):
+                    item.type = tarfile.DIRTYPE
+                    packed.addfile(item)
+                else:
+                    item.size = path.stat().st_size
+                    with path.open("rb") as stream:
+                        packed.addfile(item, stream)
+
+
+def assemble(args) -> None:
+    # The external reviewed build receipt fixes every input manifest digest.
+    # This packager never claims a checksum is evidence of runtime acceptance.
+    receipt = json.loads(check(args.input, args.input_sha256).read_text())
+    exact_keys(receipt, {"format", "source_commit", "source_tree", "target", "pkgrel",
+                         "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256", "binaries",
+                         "unit_sha256", "ui"}, "qualified input")
+    require(receipt["format"] == FORMAT and receipt["target"] == TARGET, "Unexpected input format/target")
+    for name in ("source_commit", "source_tree"):
+        require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
+                "Invalid source identity")
+    require(type(receipt["pkgrel"]) is int and 1 <= receipt["pkgrel"] <= 999999, "Invalid package release")
+    check(ROOT / "Cargo.lock", receipt["cargo_lock_sha256"])
+    metadata = json.loads(check(args.metadata, receipt["metadata_sha256"]).read_text())
+    collector = load_collector()
+    selected, graph = selected_graph(metadata, directory(args.vendor), collector)
+    require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
+    exact_keys(receipt["binaries"], set(BINARIES), "binary set")
+    ui = receipt["ui"]
+    exact_keys(ui, {"commit", "tree", "notice_files"}, "shared UI identity")
+    for key in ("commit", "tree"):
+        require(isinstance(ui[key], str) and GIT_ID.fullmatch(ui[key]) is not None, "Invalid shared UI identity")
+    require(ui["notice_files"] == UI_GRANTS, "Exact selected shared UI root/module license grants required")
+    artifacts = directory(args.artifacts)
+    ui_root = directory(args.ui_root)
+    verify_ui_selection(ROOT / "desktop-native/shared-ui.pin", ui_root, ui)
+    parent = directory(args.output.parent)
+    require(args.output == parent / args.output.name and not args.output.exists() and not args.output.is_symlink(),
+            "Choose a new output directory")
+    args.output.mkdir(mode=0o700)
+    marker = args.output / "INCOMPLETE"
+    marker.write_text("Native desktop packaging not completed; do not install.\n")
+    payload = args.output / "payload"
+    payload.mkdir(mode=0o755)
+    for name in BINARIES:
+        row = receipt["binaries"][name]
+        exact_keys(row, {"sha256", "bytes"}, "binary identity")
+        path = physical(artifacts / name)
+        require(type(row["bytes"]) is int and row["bytes"] > 64 and path.stat().st_size == row["bytes"],
+                "Invalid binary size")
+        safe_copy(collector, path, payload / "usr/bin" / name, row["sha256"], 0o755, elf=True)
+    # User unit is merely a file; no daemon-reload, enable, preset, dependency
+    # link, account material, or invocation. Desktop launcher only starts Qt.
+    safe_copy(collector, ROOT / "packaging/centeral-provider.service",
+              payload / "usr/lib/systemd/user/centeral-provider.service", receipt["unit_sha256"])
+    collector.copy(SOURCE / "native-desktop.desktop", payload / "usr/share/applications/centeral.desktop")
+    notices = args.output / "notices"
+    collector.package_project_notices(notices)
+    collector.package_selected_dependency_notices(selected, notices)
+    # Retain verbatim actual public UI grants/attribution, by explicitly
+    # reviewed source relative paths and digest, never a guessed license.
+    for n, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):
+        grant = relative_pin(ui_root, relative)
+        require(grant.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")),
+                "Non-license/notice input to shared UI grants")
+        safe_copy(collector, grant, notices / "share/ui" / f"{n:02d}-{grant.name}", digest)
+    licenses = payload / "usr/share/licenses" / PACKAGE
+    relocate_notices(notices, licenses)
+    # The build lane intentionally uses umask 077. Installed package parent
+    # directories must nevertheless be traversable by the unprivileged user.
+    for path in [payload, *sorted(payload.rglob("*"))]:
+        if stat.S_ISDIR(path.lstat().st_mode):
+            path.chmod(0o755)
+    # Public receipt ships only source IDs, hashes, dependency names/licenses
+    # and installed payload identities, never host paths or local account state.
+    files = {}
+    for path in sorted(payload.rglob("*")):
+        if path.is_dir():
+            continue
+        files[path.relative_to(payload).as_posix()] = {"sha256": sha(path), "bytes": path.stat().st_size,
+                                                      "mode": stat.S_IMODE(path.stat().st_mode)}
+    manifest = {**receipt, "format": "centeral.native-desktop-payload.v1",
+                "package": PACKAGE, "runtime_dependencies": LIBRARY_DEPS, "files": files}
+    manifest_path = licenses / "payload-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    manifest_path.chmod(0o644)
+    # makepkg sees a single immutable prebuilt source archive. Standard
+    # packaging only (not compilation); no subsequent install is performed.
+    archive = args.output / "centeral-native-prebuilt.tar.gz"
+    make_payload_archive(payload, archive)
+    template = physical(SOURCE / "native-desktop.PKGBUILD.in").read_text()
+    require(template.count("@PAYLOAD_SHA256@") == template.count("@PKGREL@") == 1, "Invalid PKGBUILD template")
+    recipe = template.replace("@PAYLOAD_SHA256@", sha(archive)).replace("@PKGREL@", str(receipt["pkgrel"]))
+    (args.output / "PKGBUILD").write_text(recipe)
+    (args.output / "qualification-input.sha256").write_text(args.input_sha256 + "\n")
+    marker.unlink()
+    print("NATIVE_PREBUILT_PACKAGING_READY (no build, install, startup or account mutation)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("input", "metadata", "vendor", "artifacts", "ui-root", "output"):
+        parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--input-sha256", required=True)
+    args = parser.parse_args()
+    assemble(args)
+
+
+if __name__ == "__main__":
+    main()

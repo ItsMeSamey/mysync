@@ -14,5 +14,6 @@ sha256sums=('@PAYLOAD_SHA256@')
 # No build(), prepare(), account initialization, package hooks or .install.
 # The packaged user unit is installed inert; no enable/start/reload.
 package() {
-    cp -a "$srcdir/payload/usr" "$pkgdir/"
+    # Package ownership is assigned by fakeroot, not imported from extraction.
+    cp -a --no-preserve=ownership "$srcdir/payload/usr" "$pkgdir/"
 }

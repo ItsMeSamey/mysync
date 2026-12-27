@@ -104,6 +104,20 @@ class NativePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest changed"):
                 native.verify_ui_selection(pin, ui, receipt)
 
+    def test_generated_recipe_leaves_ownership_to_fakeroot(self):
+        import shlex
+        template = (native.SOURCE / "native-desktop.PKGBUILD.in").read_text()
+        self.assertEqual(template.count("@PAYLOAD_SHA256@"), 1)
+        self.assertEqual(template.count("@PKGREL@"), 1)
+        recipe = template.replace("@PAYLOAD_SHA256@", "a" * 64).replace("@PKGREL@", "1")
+        body = recipe.split("package() {\n", 1)[1].split("\n}", 1)[0]
+        commands = [shlex.split(line) for line in body.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands, [["cp", "-a", "--no-preserve=ownership",
+                                     "$srcdir/payload/usr", "$pkgdir/"]])
+        self.assertIn("sha256sums=('" + "a" * 64 + "')", recipe)
+        self.assertIn("pkgrel=1", recipe)
+
     def test_selected_graph_exact_features_and_ignores_inactive_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "src"

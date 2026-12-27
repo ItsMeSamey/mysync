@@ -37,3 +37,9 @@ The foreground service owns one watcher. It dispatches only fixed topics. MyPass
 |---|---|
 | `centeral-passwords --notify ACCOUNT DEVICE` | Send one empty event to a linked device. Use `all` instead of DEVICE to contact all other active devices. Prints sent and eligible counts. Exit 0 means at least one eligible device and all sends accepted. |
 | `centeral-passwords --watch` | Print `sync` for a linked-device hint or `passwords` for a changed remote snapshot. The provider must already be running. |
+
+## Check a linked drive
+
+On the phone, run `dumpsys activity provider com.smallthingz.centeral/.Folders check-start` from an authorized Android shell. The provider must be running. For three minutes, paired devices can access a single 4 KiB test file in Centeral's cache. The check grants no access to personal folders.
+
+On the mounted peer, read `Transfer check/roundtrip.txt` and expect `CM-read-check`. Replace the contents with `DC-write-test` without a newline. Run `dumpsys activity provider com.smallthingz.centeral/.Folders check-finish` on the phone. It checks the file locally, reports `verified` on success and removes the share.

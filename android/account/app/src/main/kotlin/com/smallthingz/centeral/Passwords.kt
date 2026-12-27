@@ -42,33 +42,43 @@ class Passwords : ContentProvider() {
             val bytes = try { PeerService.unlockedNonce() } finally { Binder.restoreCallingIdentity(token) }
             return bytes?.let { Bundle().apply { putByteArray("nonce", it) } }
         }
-        require(method == "identity")
+        require(method == "identity" || method == "probeArm" || method == "probeClear")
         val account = runCatching { app.launch("passwords", "--identity").reply(byteArrayOf(), 6, 65) }
             .getOrDefault("")
+        if (method != "identity") {
+            require(hexId.matches(account))
+            val mode = if (method == "probeArm") "--probe-arm" else "--probe-clear"
+            app.launch("passwords", mode, account).reply(byteArrayOf(), 18, 0)
+            return Bundle().apply { putBoolean("ok", true) }
+        }
         return Bundle().apply { if (hexId.matches(account)) putString("account", account) }
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val app = authorized()
         val account = uri.lastPathSegment ?: throw FileNotFoundException()
+        val probe = uri.toString() == "content://${app.packageName}.passwords/probe/$account"
         if (mode != "rw" || !hexId.matches(account) ||
-            uri.toString() != "content://${app.packageName}.passwords/sync/$account")
+            !probe && uri.toString() != "content://${app.packageName}.passwords/sync/$account")
             throw FileNotFoundException()
         if (!busy.compareAndSet(false, true)) throw FileNotFoundException("Sync busy")
         val pair = try { ParcelFileDescriptor.createSocketPair() }
             catch (e: IOException) { busy.set(false); throw FileNotFoundException() }
         Thread {
-            try { pair[1].use { serve(app, account, it) } }
+            try { pair[1].use { serve(app, account, it, probe) } }
             catch (_: IOException) { /* Remote side disconnected. */ }
             finally { busy.set(false) }
         }.start()
         return pair[0]
     }
 
-    private fun serve(app: Context, account: String, socket: ParcelFileDescriptor) {
+    private fun serve(app: Context, account: String, socket: ParcelFileDescriptor, probe: Boolean) {
         val fd = socket.fileDescriptor
         val out = DataOutputStream(FileOutputStream(fd))
-        val child = runCatching { app.launch("passwords", account) }.getOrNull()
+        val child = runCatching {
+            if (probe) app.launch("passwords", "--probe-reply", account)
+            else app.launch("passwords", account)
+        }.getOrNull()
         if (child == null) { out.write(0); return }
         val timer = deadlines.schedule({
             child.destroyForcibly()

@@ -80,11 +80,12 @@ class PeerService : Service() {
 
     private fun dispatch(topic: String, open: PendingIntent) {
         when (topic) {
-            "passwords" -> {
+            "passwords", "password-probe" -> {
                 val client = BuildConfig.MYPASS_CLIENT
                 if (packageManager.checkSignatures(packageName, client) !=
                     android.content.pm.PackageManager.SIGNATURE_MATCH) return
-                val event = Intent("$packageName.PASSWORDS_CHANGED")
+                val action = if (topic == "password-probe") "PASSWORDS_PROBE" else "PASSWORDS_CHANGED"
+                val event = Intent("$packageName.$action")
                     .setClassName(client, "dev.mypass.PasswordsChanged")
                 val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
                 sendBroadcast(event, "$packageName.permission.SYNC", options.toBundle())

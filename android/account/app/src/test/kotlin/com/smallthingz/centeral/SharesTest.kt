@@ -42,6 +42,20 @@ class SharesTest {
         }
     }
 
+    @Test fun privateRoundTrip() {
+        val shares = Shares(app, account)
+        fun roots() = shares.answer(JSONObject().put("op","roots")) as JSONArray
+        shares.diagnostic("start")
+        val id = roots().getJSONObject(0).getString("id") + "_file"
+        val write = JSONObject().put("op","write").put("id",id).put("offset",0)
+            .put("hex","DC-write-test".toByteArray().toHexString())
+        assertThrows(IllegalArgumentException::class.java) { Shares(app,"b".repeat(64)).answer(write) }
+        assertThrows(IllegalArgumentException::class.java) { shares.answer(write.put("offset",4096)) }
+        shares.answer(write.put("offset",0))
+        assertEquals("verified", shares.diagnostic("finish"))
+        assertEquals(0, roots().length())
+    }
+
     @Test fun localScope() {
         provider.attachInfo(app,ProviderInfo().apply { authority="local.fixture" })
         ShadowContentResolver.registerProviderInternal("local.fixture",provider)

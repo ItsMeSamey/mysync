@@ -19,6 +19,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const APP: &str = "org.smallthingz.mypass";
 const RESOURCE: &str = "account-only-v1:mypass.logins.v1";
 
+const PROBE_APP: &str = "org.smallthingz.mypass.probe";
+const PROBE_RESOURCE: &str = "account-only-v1:mypass.probe.v1";
+const PROBE_TTL: u64 = 300;
+
 fn valid(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -59,26 +63,37 @@ async fn roster(client: &Client) -> Result<Roster> {
     })
 }
 
-async fn target(client: &Client, account: &str) -> Result<KvMutationTarget> {
+async fn target(
+    client: &Client,
+    account: &str,
+    app: &str,
+    resource_id: &str,
+) -> Result<KvMutationTarget> {
     // Existing registrations can carry other protocols. Never overwrite them.
     let registration = match client.app_registration_binding().await? {
         Some(binding) => binding,
         None => {
-            client.register_app("MyPass", vec![]).await?;
+            client
+                .register_app(if app == APP { "MyPass" } else { "MyPass probe" }, vec![])
+                .await?;
             client
                 .app_registration_binding()
                 .await?
                 .ok_or("missing app")?
         }
     };
-    registration.validate_for(APP)?;
+    registration.validate_for(app)?;
     if registration.account_public_key != account {
         return Err("account changed".into());
     }
     let resource = client
         .register_resource(
-            RESOURCE,
-            "MyPass passwords",
+            resource_id,
+            if app == APP {
+                "MyPass passwords"
+            } else {
+                "Synthetic round trip"
+            },
             ResourceKind::KeyValue,
             [(
                 ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(),
@@ -87,7 +102,7 @@ async fn target(client: &Client, account: &str) -> Result<KvMutationTarget> {
             .into(),
         )
         .await?;
-    if resource.key.resource_id != RESOURCE
+    if resource.key.resource_id != resource_id
         || resource
             .metadata
             .get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
@@ -100,7 +115,7 @@ async fn target(client: &Client, account: &str) -> Result<KvMutationTarget> {
         registration,
         resource,
     };
-    target.validate_for(APP)?;
+    target.validate_for(app)?;
     Ok(target)
 }
 
@@ -164,7 +179,12 @@ fn sync_event(event: &Event, peers: &Roster) -> bool {
 
 // Only read the existing own-account resource. Never register MyPass on its
 // behalf, and never copy ciphertext or local writer changes into a notification.
-async fn remote_digest(client: &Client, peers: &Roster) -> Result<String> {
+async fn remote_digest(
+    client: &Client,
+    peers: &Roster,
+    app: &str,
+    resource_id: &str,
+) -> Result<String> {
     let Some(registration) = client.app_registration_binding().await? else {
         return Ok(String::new());
     };
@@ -172,7 +192,7 @@ async fn remote_digest(client: &Client, peers: &Roster) -> Result<String> {
         .list_resources()
         .await?
         .into_iter()
-        .find(|r| r.key.resource_id == RESOURCE)
+        .find(|r| r.key.resource_id == resource_id)
     else {
         return Ok(String::new());
     };
@@ -189,7 +209,7 @@ async fn remote_digest(client: &Client, peers: &Roster) -> Result<String> {
         registration,
         resource,
     };
-    target.validate_for(APP)?;
+    target.validate_for(app)?;
     let mut digest = Sha256::new();
     let mut present = false;
     for id in peers.active.iter().filter(|id| **id != peers.local) {
@@ -210,6 +230,49 @@ async fn remote_digest(client: &Client, peers: &Roster) -> Result<String> {
     } else {
         String::new()
     })
+}
+
+fn probe_path(account: &str) -> Result<std::path::PathBuf> {
+    if !valid(account) {
+        return Err("account".into());
+    }
+    Ok(directories::BaseDirs::new()
+        .ok_or("no home")?
+        .data_dir()
+        .join("centeral")
+        .join(format!("mypass-probe-{account}")))
+}
+fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+// Only the installed watcher records a delivery. Status never performs a sync.
+async fn probe_wake(events: &Client, peers: &Roster) -> Result<()> {
+    let path = probe_path(&peers.account)?;
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let (start, local, baseline): (u64, String, String) = serde_json::from_slice(&bytes)?;
+    if local != peers.local || !matches!(now()?.checked_sub(start), Some(0..=PROBE_TTL)) {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let probe = Client::connect(PROBE_APP)
+        .await?
+        .pin_provider_generation()
+        .await?;
+    if !probe.shares_pinned_provider_generation(events) || roster(&probe).await? != *peers {
+        return Err("provider changed".into());
+    }
+    let digest = remote_digest(&probe, peers, PROBE_APP, PROBE_RESOURCE).await?;
+    if !digest.is_empty() && digest != baseline && std::fs::read(&path)? == bytes {
+        std::fs::rename(&path, path.with_extension("fired"))?;
+        println!("password-probe");
+        io::stdout().flush()?;
+    }
+    Ok(())
 }
 
 async fn watch() -> Result<()> {
@@ -268,6 +331,11 @@ async fn watch() -> Result<()> {
                 Event::DeviceChanged(_) => true,
                 _ => false,
             });
+        if first || batch.iter().any(|r| matches!(&r.event,
+            Event::ResourceChanged(res) if res.key.app_id == PROBE_APP && res.key.resource_id == PROBE_RESOURCE)) {
+            // Probe failure must not interrupt the production notification loop.
+            let _ = probe_wake(&events, &initial).await;
+        }
         first = false;
         let next = batch.last().map_or(cursor, |r| r.sequence);
         if !check && !sync {
@@ -279,7 +347,7 @@ async fn watch() -> Result<()> {
             return Err("identity changed".into());
         }
         let updated = if check {
-            remote_digest(&passwords, &current).await?
+            remote_digest(&passwords, &current, APP, RESOURCE).await?
         } else {
             digest.clone()
         };
@@ -306,9 +374,14 @@ async fn watch() -> Result<()> {
     }
 }
 
-async fn run() -> Result<()> {
-    let arg = std::env::args().nth(1).ok_or("missing account")?;
-    let source = Client::connect(APP).await?;
+async fn run(mode: &str, arg: &str) -> Result<()> {
+    let probe = mode != "live";
+    let (app, resource) = if probe {
+        (PROBE_APP, PROBE_RESOURCE)
+    } else {
+        (APP, RESOURCE)
+    };
+    let source = Client::connect(app).await?;
     let client = source.pin_provider_generation().await?;
     let original = roster(&client).await?;
     let current = async || -> Result<()> {
@@ -330,24 +403,71 @@ async fn run() -> Result<()> {
 
     // Conditional KV guards resource identity, not the previous value. Serialize
     // local read/merge/write sessions, including the first empty writer slot.
-    let lock = File::options()
-        .create(true)
-        .append(true)
-        .open(default_endpoint_path().with_file_name("mypass-sync.lock"))?;
+    let lock =
+        File::options()
+            .create(true)
+            .append(true)
+            .open(default_endpoint_path().with_file_name(if probe {
+                "mypass-probe.lock"
+            } else {
+                "mypass-sync.lock"
+            }))?;
     lock.try_lock()?;
     current().await?;
-    let target = target(&client, &arg).await?;
+    let target = target(&client, arg, app, resource).await?;
+    if probe {
+        let path = probe_path(arg)?;
+        let fired = path.with_extension("fired");
+        if mode == "--probe-clear" {
+            for marker in [&path, &fired] {
+                let _ = std::fs::remove_file(marker);
+            }
+            if client.kv_get(resource, &original.local).await?.is_some() {
+                let mutation = KvMutation::Delete {
+                    key: original.local.clone(),
+                };
+                if !matches!(
+                    client.kv_mutate_if_current(&target, mutation).await?,
+                    KvMutationOutcome::Applied { .. }
+                ) {
+                    return Err("probe cleanup".into());
+                }
+                verify(&client, &target, &original.local, None).await?;
+            }
+            return current().await;
+        }
+        if mode == "--probe-arm" {
+            let baseline = remote_digest(&client, &original, app, resource).await?;
+            current().await?;
+            let _ = std::fs::remove_file(&fired);
+            let temp = path.with_extension("new");
+            std::fs::write(
+                &temp,
+                serde_json::to_vec(&(now()?, &original.local, baseline))?,
+            )?;
+            std::fs::rename(temp, path)?;
+            return Ok(());
+        }
+        let marker = if mode == "--probe-send" { path } else { fired };
+        let (start, local, _): (u64, String, String) =
+            serde_json::from_slice(&std::fs::read(marker)?)?;
+        if local != original.local || !matches!(now()?.checked_sub(start), Some(0..=PROBE_TTL)) {
+            return Err("probe expired".into());
+        }
+    }
     let mut out = io::stdout().lock();
     out.write_all(original.local.as_bytes())?;
     let mut total = 0;
     let mut local = None;
     for id in &original.active {
-        let value = client.kv_get(RESOURCE, id).await?;
+        let value = client.kv_get(resource, id).await?;
         let hash = value
             .as_ref()
             .map(|bytes| hex::encode(Sha256::digest(bytes)));
         verify(&client, &target, id, hash.as_deref()).await?;
-        if let Some(bytes) = value {
+        if let Some(bytes) =
+            value.filter(|_| !probe || (id != &original.local && mode != "--probe-send"))
+        {
             total += bytes.len();
             if bytes.is_empty() || bytes.len() > MAX || total > 32 * 1024 * 1024 {
                 return Err("size".into());
@@ -365,6 +485,9 @@ async fn run() -> Result<()> {
     out.write_all(&0u32.to_be_bytes())?;
     out.flush()?;
     drop(out);
+    if mode == "--probe-read" {
+        return Ok(());
+    }
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
@@ -413,7 +536,26 @@ async fn main() {
     });
     let result = match args.as_slice() {
         [cmd, account, to] if cmd == "--notify" => notify(account, to).await,
-        [_] => run().await,
+        [account] => run("live", account).await,
+        [cmd, account]
+            if matches!(
+                cmd.as_str(),
+                "--probe-arm" | "--probe-send" | "--probe-reply" | "--probe-read" | "--probe-clear"
+            ) && valid(account) =>
+        {
+            run(cmd, account).await
+        }
+        [cmd, account] if cmd == "--probe-fired" && valid(account) => {
+            probe_path(account).and_then(|p| {
+                let (start, _, _): (u64, String, String) =
+                    serde_json::from_slice(&std::fs::read(p.with_extension("fired"))?)?;
+                if matches!(now()?.checked_sub(start), Some(0..=PROBE_TTL)) {
+                    Ok(())
+                } else {
+                    Err("expired".into())
+                }
+            })
+        }
         _ => Err("arguments".into()),
     };
     if result.is_err() {

@@ -22,6 +22,13 @@ class Folders : ContentProvider() {
     private val requests = Semaphore(4)
     override fun onCreate() = true
 
+    override fun dump(fd: FileDescriptor, out: PrintWriter, args: Array<out String>) {
+        val cmd = args.singleOrNull() ?: return
+        if (cmd != "check-start" && cmd != "check-finish") return
+        val app = requireNotNull(context)
+        out.println(Shares(app, app.folderAccount()).diagnostic(cmd.removePrefix("check-")))
+    }
+
     private fun authorized(): Context {
         val app = requireNotNull(context)
         app.enforceCallingPermission(app.packageName + ".permission.FOLDERS", "MySync only")

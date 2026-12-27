@@ -6,6 +6,8 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
 import android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import java.io.File
 import android.system.Os
 import java.io.FileOutputStream
 import android.provider.DocumentsContract as Docs
@@ -39,6 +41,7 @@ internal class Shares(app: Context, account: String) {
     private companion object {
         val lock = Any()
         var database: Documents? = null
+        var checkFile: TransferCheck? = null
     }
     private val documents = synchronized(lock) {
         database ?: Documents(app.applicationContext).also { database = it }
@@ -143,11 +146,33 @@ internal class Shares(app: Context, account: String) {
         return result
     }
 
-    private fun read(uri: Uri, request: JSONObject): JSONObject {
-        val offset = request.getLong("offset")
-        val length = request.getInt("length")
-        require(offset >= 0 && length in 1..262144)
-        val bytes = resolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+    private fun write(descriptor: ParcelFileDescriptor, request: JSONObject): JSONObject {
+        descriptor.use { pfd ->
+            if (request.getString("op") == "truncate") {
+                val size = request.getLong("size")
+                require(size >= 0)
+                Os.ftruncate(pfd.fileDescriptor, size)
+                return JSONObject().put("ok", true)
+            }
+            val offset = request.getLong("offset")
+            val hex = request.getString("hex")
+            require(hex.length in 2..524288 && hex.length % 2 == 0)
+            val bytes = hex.hexToByteArray()
+            require(offset >= 0 && offset <= Long.MAX_VALUE - bytes.size)
+            FileOutputStream(pfd.fileDescriptor).use { out ->
+                out.channel.position(offset)
+                out.write(bytes)
+                out.flush()
+            }
+            return JSONObject().put("written", bytes.size)
+        }
+    }
+
+    private fun read(descriptor: ParcelFileDescriptor, request: JSONObject): JSONObject {
+        val bytes = descriptor.use { pfd ->
+            val offset = request.getLong("offset")
+            val length = request.getInt("length")
+            require(offset >= 0 && length in 1..262144)
             FileInputStream(pfd.fileDescriptor).use { stream ->
                 if (offset != 0L) stream.channel.position(offset)
                 stream.readNBytes(length)
@@ -213,25 +238,7 @@ internal class Shares(app: Context, account: String) {
             }
             "truncate", "write" -> {
                 require(!dir && item.getBoolean("writable"))
-                resolver.openFileDescriptor(uri, "rw")!!.use { pfd ->
-                    if (op == "truncate") {
-                        val size = request.getLong("size")
-                        require(size >= 0)
-                        Os.ftruncate(pfd.fileDescriptor, size)
-                        return JSONObject().put("ok", true)
-                    }
-                    val offset = request.getLong("offset")
-                    val hex = request.getString("hex")
-                    require(hex.length in 2..524288 && hex.length % 2 == 0)
-                    val bytes = hex.hexToByteArray()
-                    require(offset >= 0 && offset <= Long.MAX_VALUE - bytes.size)
-                    FileOutputStream(pfd.fileDescriptor).use { out ->
-                        out.channel.position(offset)
-                        out.write(bytes)
-                        out.flush()
-                    }
-                    return JSONObject().put("written", bytes.size)
-                }
+                return write(resolver.openFileDescriptor(uri, "rw")!!, request)
             }
             else -> error("Unsupported change")
         }
@@ -297,8 +304,65 @@ internal class Shares(app: Context, account: String) {
         }
     }
 
+    // One private, bounded file for a system dumpsys round trip. No user grants.
+    private class TransferCheck(val owner: String, val file: File) {
+        val root = UUID.randomUUID().toString()
+        val child = root + "_file"
+        val expires = android.os.SystemClock.elapsedRealtime() + 180_000
+        fun entry(id: String) = JSONObject().put("id", id).put("writable", id == child)
+            .put("name", if (id == root) "Transfer check" else "roundtrip.txt")
+            .put("mime", if (id == root) Doc.MIME_TYPE_DIR else "text/plain")
+            .put("size", file.length()).put("delete", false).put("rename", false)
+    }
+
+    fun diagnostic(command: String) = synchronized(lock) {
+        when (command) {
+            "start" -> {
+                val file = File(context.cacheDir, "mysync-roundtrip.tmp")
+                file.writeText("CM-read-check")
+                val test = TransferCheck(prefix, file)
+                checkFile = test
+                android.os.Handler(context.mainLooper).postDelayed({
+                    synchronized(lock) {
+                        if (checkFile === test) { checkFile = null; file.delete() }
+                    }
+                }, 180_000)
+                "ready"
+            }
+            "finish" -> {
+                val test = requireNotNull(checkFile)
+                require(prefix == test.owner)
+                checkFile = null
+                val ok = test.file.readText() == "DC-write-test"
+                test.file.delete()
+                if (ok) "verified" else "incomplete"
+            }
+            else -> error("unsupported")
+        }
+    }
+
+    private fun transfer(test: TransferCheck, request: JSONObject): Any {
+        val id = request.getString("id")
+        require(id == test.root || id == test.child)
+        val op = request.getString("op")
+        if (op == "stat") return test.entry(id)
+        if (id == test.root && op == "list") return JSONArray().put(test.entry(test.child))
+        require(id == test.child)
+        if (op == "read") return read(ParcelFileDescriptor.open(test.file, ParcelFileDescriptor.MODE_READ_ONLY), request)
+        if (op == "truncate") require(request.getLong("size") in 0L..4096L)
+        else require(op == "write" && request.getLong("offset") in 0L..4096L &&
+            request.getLong("offset") + request.getString("hex").length / 2 <= 4096)
+        return write(ParcelFileDescriptor.open(test.file, ParcelFileDescriptor.MODE_READ_WRITE), request)
+    }
+
     fun answer(request: JSONObject): Any {
         val op = request.getString("op")
+        val probe = synchronized(lock) {
+            checkFile?.takeIf { it.owner == prefix && android.os.SystemClock.elapsedRealtime() < it.expires }?.let {
+                if (request.optString("id").substringBefore('_') == it.root) return transfer(it, request)
+                it.entry(it.root)
+            }
+        }
         if (op == "roots") return JSONArray(saved().mapNotNull { (root, entry) ->
             if (entry.has("binding")) return@mapNotNull runCatching {
                 volume(root, entry, JSONObject().put("op", "stat").put("id", root)) as JSONObject
@@ -306,7 +370,7 @@ internal class Shares(app: Context, account: String) {
             val tree = Uri.parse(entry.getString("tree"))
             runCatching { query(tree, root, Docs.getTreeDocumentId(tree), false).getJSONObject(0) }
                 .getOrNull()?.takeIf { prefs.contains(prefix + root) }
-        })
+        }).apply { if (probe != null) put(probe) }
         val id = request.getString("id")
         val root = id.substringBefore('_')
         val entry = requireNotNull(prefs.getString(prefix + root, null))
@@ -321,7 +385,7 @@ internal class Shares(app: Context, account: String) {
         val result = when (op) {
             "list" -> query(tree, root, doc, true)
             "stat" -> query(tree, root, doc, false).getJSONObject(0)
-            "read" -> read(Docs.buildDocumentUriUsingTree(tree, doc), request)
+            "read" -> read(resolver.openFileDescriptor(Docs.buildDocumentUriUsingTree(tree, doc), "r")!!, request)
             else -> error("Unknown operation")
         }
         check(prefs.getString(prefix + root, null) == entry)

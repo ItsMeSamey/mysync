@@ -880,6 +880,7 @@ enum PeerFrame {
         platform: String,
         signature: String,
     },
+    ReplayWindowV1 { token: u64, reply: bool },
     LateLanPrepareV1 {
         control: late_lan::Control,
     },
@@ -4201,6 +4202,7 @@ pub struct CenteralService {
     active_tunnel_relays: Arc<Semaphore>,
     peer_frame_serialization_bytes: Arc<Semaphore>,
     peer_accounts: Arc<std::sync::RwLock<HashMap<[u8; 32], String>>>,
+    replay_progress: tokio::sync::broadcast::Sender<([u8;32],u64,u64)>,
     peer_replays: Arc<PeerReplayRequests>,
     peer_event_generation: Option<([u8; 32], u64)>,
     peer_replay_target: Option<PeerReplayRequest>,
@@ -4208,6 +4210,7 @@ pub struct CenteralService {
     folder_withdrawal_barrier_failure: Arc<std::sync::atomic::AtomicBool>,
     pending_resource_mutations: Arc<Mutex<PendingResourceMutationMap>>,
     resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    replay_hints: Arc<std::sync::Mutex<HashMap<String,u64>>>,
     core_mutation_indexes: Arc<Mutex<HashMap<String, CoreMutationIndex>>>,
     kv_read_indexes: Arc<Mutex<HashMap<String, KvReadIndex>>>,
     core_mutation_index_locks: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
@@ -4514,6 +4517,7 @@ impl CenteralService {
                 MAX_PEER_FRAME_SERIALIZATION_BYTES,
             )),
             peer_accounts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            replay_progress: tokio::sync::broadcast::channel(64).0,
             peer_replays: Arc::new(PeerReplayRequests::default()),
             peer_event_generation: None,
             peer_replay_target: None,
@@ -4523,6 +4527,7 @@ impl CenteralService {
             upload_handler_observation: Arc::new(upload_handler_observation::Recorder::default()),
             pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
             resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            replay_hints: Arc::default(),
             core_mutation_indexes: Arc::new(Mutex::new(HashMap::new())),
             kv_read_indexes: Arc::new(Mutex::new(HashMap::new())),
             core_mutation_index_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4873,6 +4878,22 @@ impl CenteralService {
         raw_file_payload: bool,
     ) {
         let frame = match frame {
+            PeerFrame::ReplayWindowV1 { token, reply } => {
+                let target = {
+                    let state = self.state.lock().await;
+                    self.own_device_route(&state, peer)
+                };
+                if let Some(target) = target
+                    && self.peer_event_generation == Some((peer, target.generation))
+                {
+                    if reply {
+                        let _ = self.replay_progress.send((peer, target.generation, token));
+                    } else if let Ok(bytes) = serde_json::to_vec(&PeerFrame::ReplayWindowV1 {token, reply:true}) {
+                        let _ = self.send_own_device_bytes(&target, bytes.into(), false).await;
+                    }
+                }
+                return;
+            }
             PeerFrame::EnrollmentControlV1{control}=>{
                 reserved_admission::control_v1::receive(self,peer,control).await;
                 return;
@@ -5842,6 +5863,7 @@ impl CenteralService {
             | PeerFrame::DevicePairCommitted => return,
             PeerFrame::FolderActionReportQueryV1 { .. }
             | PeerFrame::FolderActionReportReplyV1 { .. }
+            | PeerFrame::ReplayWindowV1 { .. }
             | PeerFrame::LateLanPrepareV1 { .. }
             | PeerFrame::LateLanRefreshV1 { .. }
             | PeerFrame::CompletedFolderViewQueryV1 { .. }
@@ -11297,7 +11319,7 @@ impl CenteralService {
             ),
             ResourceMutation::CoreBlock { .. } => None,
         };
-        let (canonical_resource, missing_owner, resource_was_present_initially, bootstrap_guard) = {
+        let (canonical_resource, missing_owner, resource_was_present_initially, bootstrap_guard, clocks_current) = {
             let mut state = self.state.lock().await;
             let own_device = linked_device_for_account(&state, peer, &sender);
             if account_only_resource(&resource)
@@ -11428,6 +11450,10 @@ impl CenteralService {
                 missing_owner,
                 resource_present,
                 bootstrap_guard,
+                mutation_sequence(mutation_id).is_none_or(|seq| state.resource_mutation_sequences
+                    .get(&resource_storage_id).is_some_and(|clock| *clock >= seq))
+                    && incoming_kv_revision.is_none_or(|seq| state.kv_revision_sequences
+                        .get(&resource_storage_id).is_some_and(|clock| *clock >= seq)),
             )
         };
 
@@ -11467,6 +11493,12 @@ impl CenteralService {
         } else {
             false
         };
+
+        // Replayed blocks do not invalidate applications or rewrite the whole
+        // encrypted registry when durable metadata is already up to date.
+        if core_already_applied && clocks_current && resource_was_present_initially && missing_owner.is_none() {
+            return;
+        }
 
         let path = self.resource_path(&canonical_resource.key);
         let mut file_intent_handle = None;
@@ -13092,6 +13124,7 @@ impl CenteralService {
             }
         }
 
+        let mut replay_budget = 0;
         'resources: for resource_key in resource_keys {
             self.check_peer_replay().await?;
             let Some((resource, group_id)) = ({
@@ -13132,7 +13165,7 @@ impl CenteralService {
 
             match resource.kind {
                 ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => {
-                    self.sync_core_resource_to_peer(peer, &group_id, &resource)
+                    self.sync_core_resource_to_peer(peer, &group_id, &resource, &mut replay_budget)
                         .await?;
                 }
                 ResourceKind::Hyperdrive | ResourceKind::BlobStore => {
@@ -13372,6 +13405,14 @@ impl CenteralService {
         lock
     }
 
+    // Hints never prove presence or absence. An incarnation change, old
+    // position or eviction falls back to the complete indexed-prefix lookup.
+    fn index_replay_hint(&self, id: &str, position: u64) {
+        let mut hints = self.replay_hints.lock().unwrap_or_else(|e| e.into_inner());
+        if hints.len() >= 32768 { hints.clear(); }
+        hints.insert(id.to_owned(), position);
+    }
+
     async fn ensure_core_mutation_index(
         &self,
         resource: &ResourceRecord,
@@ -13422,6 +13463,7 @@ impl CenteralService {
             let count = blocks.len() as u64;
             for (offset, block) in blocks.into_iter().enumerate() {
                 let id = decode_core_entry_id_ref(&resource.key, start + offset as u64, &block);
+                self.index_replay_hint(id.as_ref(), start + offset as u64);
                 if let Some(sequence) = mutation_sequence(id.as_ref()) {
                     max_sequence =
                         Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
@@ -13513,6 +13555,16 @@ impl CenteralService {
             let Some((physical_length, physical_ids_sorted, after_last)) = snapshot else {
                 continue;
             };
+            let position = self.replay_hints.lock().unwrap_or_else(|e| e.into_inner())
+                .get(mutation_id).copied();
+            if let Some(i) = position.filter(|i| *i < physical_length) {
+                let mut blocks = self.backends.blocks(path.clone(), i, 1).await?;
+                if let Some(block) = blocks.pop()
+                    && decode_core_entry_id_ref(&resource.key, i, &block).as_ref() == mutation_id
+                {
+                    return Ok(true);
+                }
+            }
             if physical_ids_sorted {
                 // Keep normal hit reads (and their errors). A query beyond the last ID
                 // cannot be in this prefix, but still needs the actor EOF observation.
@@ -13612,6 +13664,7 @@ impl CenteralService {
         {
             index.physical_ids_sorted = false;
         }
+        self.index_replay_hint(mutation_id, new_physical_length - 1);
         index.physical_length = new_physical_length;
         index.last_physical_id = Some(mutation_id.to_string());
     }
@@ -14867,7 +14920,40 @@ impl CenteralService {
         })
     }
 
-    // An account-only KV exposes a last-writer-wins map. Replaying superseded
+    // Pace history in small batches on a linked peer's ordered
+    // event driver. Progress means the driver reached this position, never
+    // durable delivery. No service or backend lock is held while awaiting it.
+    async fn pace_replay(&self, peer: [u8; 32], budget: &mut u8) -> Result<(), String> {
+        const WINDOW: u8 = 4;
+        let Some(target) = self.peer_replay_target.as_ref() else { return Ok(()) };
+        if *budget < WINDOW {
+            *budget += 1;
+            return Ok(());
+        }
+        *budget = 1;
+        if target.peer != peer || target.account != self.state.lock().await.local_public_key {
+            return Ok(());
+        }
+        let token = rand::random::<u64>();
+        let frame = PeerFrame::ReplayWindowV1 {token, reply:false};
+        let bytes = serde_json::to_vec(&frame).map_err(|error| error.to_string())?;
+        let mut signals = self.replay_progress.subscribe();
+        self.send_own_device_bytes(target, bytes.into(), false).await?;
+        // Missing progress permits just the next batch. A slow disk must
+        // never disable pacing for the remaining connection.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            loop {
+                match signals.recv().await {
+                    Ok(key) if key == (peer, target.generation, token) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }).await;
+        self.check_peer_replay().await
+    }
+
+    // A linked device KV exposes a last-writer-wins map. Replaying superseded
     // snapshots queues their decrypt, dedup and registry fsync ahead of live
     // sessions on the same ordered peer stream. Keep the original winning
     // mutation for each key, including tombstones. Bound scratch memory and
@@ -14876,6 +14962,7 @@ impl CenteralService {
         &self,
         peer: [u8; 32],
         resource: &ResourceRecord,
+        budget: &mut u8,
     ) -> Result<bool, String> {
         let mut latest = BTreeMap::<String, (centeral_core::kv::Revision, String, Vec<u8>)>::new();
         let mut retained = 0;
@@ -14908,7 +14995,10 @@ impl CenteralService {
                 latest.insert(op.key.into_owned(), (op.revision, id, payload));
             }
         }
-        for (_, id, block) in latest.into_values() {
+        let mut winners: Vec<_> = latest.into_values().collect();
+        winners.sort_unstable_by(|left, right| left.1.cmp(&right.1));
+        for (_, id, block) in winners {
+            self.pace_replay(peer, budget).await?;
             let mutation = ResourceMutation::CoreBlock { block };
             if !self.send_replay_resource_mutation(peer, "", resource, &id,
                 ResourceMutationRef::from(&mutation)).await? {
@@ -14923,10 +15013,10 @@ impl CenteralService {
         peer: [u8; 32],
         group_id: &str,
         resource: &ResourceRecord,
+        budget: &mut u8,
     ) -> Result<(), String> {
-        if group_id.is_empty() && account_only_resource(resource)
-            && resource.kind == ResourceKind::KeyValue
-            && self.replay_account_map(peer, resource).await?
+        if group_id.is_empty() && resource.kind == ResourceKind::KeyValue
+            && self.replay_account_map(peer, resource, budget).await?
         {
             return Ok(());
         }
@@ -14949,8 +15039,11 @@ impl CenteralService {
             }
             let count = blocks.len() as u64;
             for (offset, block) in blocks.into_iter().enumerate() {
-                let (mutation_id, payload) =
-                    decode_core_entry_owned(&resource.key, start + offset as u64, block);
+                let index = start + offset as u64;
+                if group_id.is_empty() {
+                    self.pace_replay(peer, budget).await?;
+                }
+                let (mutation_id, payload) = decode_core_entry_owned(&resource.key, index, block);
                 let mutation = ResourceMutation::CoreBlock { block: payload };
                 if !self
                     .send_replay_resource_mutation(

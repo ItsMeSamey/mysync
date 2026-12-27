@@ -24,7 +24,7 @@ template<class Action>
 static void button(QBoxLayout *row, QString text, Action action)
 {
     auto b = new QPushButton(text);
-    b->setProperty("smallthingzPrimary", text=="Invite device" || text=="Approve");
+    b->setProperty("smallthingzPrimary", text=="Invite device" || text=="Approve" || text=="Check requests");
     QObject::connect(b, &QPushButton::clicked, b, action);
     row->addWidget(b);
 }
@@ -84,37 +84,59 @@ class Account : public QWidget {
 
     int startupChecks = 0;
 
+    QBoxLayout *detailPage(int width)
+    {
+        auto page = new Panel(Surface::Content);
+        auto box = new QWidget;
+        box->setMaximumWidth(fontMetrics().averageCharWidth()*width);
+        auto body = new QVBoxLayout(box);
+        const int gap = spacing(*this);
+        body->setContentsMargins(4*gap,4*gap,4*gap,4*gap);
+        body->setSpacing(3*gap);
+        auto columns = new QHBoxLayout;
+        columns->addStretch();
+        columns->addWidget(box,100);
+        columns->addStretch();
+        page->box()->addStretch();
+        page->box()->addLayout(columns);
+        page->box()->addStretch();
+        scrollContent(options,page);
+        preferences.hide();
+        refresh.hide();
+        content.hide();
+        back.show();
+        header->show();
+        options.show();
+        back.setFocus();
+        return body;
+    }
+
     void invite(QString code, qint64 expires)
     {
-        QDialog dialog(this);
-        dialog.setWindowTitle("Invite device");
-        QVBoxLayout layout(&dialog);
-        const int gap = spacing(dialog);
-        layout.setContentsMargins(gap*4, gap*4, gap*4, gap*4);
-        layout.setSpacing(gap*2);
-        layout.addWidget(label("Enter this code on the other device."), 0, Qt::AlignHCenter);
+        auto body = detailPage(64);
+        body->addWidget(label("Invite device",true,165),0,Qt::AlignHCenter);
+        body->addWidget(label("Choose Join account on the other device."),0,Qt::AlignHCenter);
+        auto box = new Panel(Surface::Side);
         auto secret = label(std::move(code));
         auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         fixed.setBold(true);
-        fixed.setPixelSize(fontMetrics().height() + 2);
+        fixed.setPixelSize(fontMetrics().height());
         secret->setFont(fixed);
         secret->setAlignment(Qt::AlignCenter);
-        secret->setMargin(8);
-        auto box = new Panel(Surface::Side);
+        secret->setMargin(spacing(*this)*4);
         box->box()->addWidget(secret);
-        layout.addWidget(box);
+        body->addWidget(box);
+        auto row = new QHBoxLayout;
         auto remaining = label("");
-        layout.addWidget(remaining, 0, Qt::AlignHCenter);
-        auto actions = new QHBoxLayout;
-        actions->addStretch();
-        button(actions, "Check requests", [&]{ dialog.accept(); });
-        layout.addLayout(actions);
-        QTimer clock;
+        row->addWidget(remaining,1);
+        button(row,"Check requests",[this]{ closeSettings(); status(); });
+        body->addLayout(row);
+        auto clock = new QTimer(box);
         QDeadlineTimer limit(std::clamp<qint64>(expires - QDateTime::currentMSecsSinceEpoch(), 0, 300000));
-        auto tick = [&]{
+        auto tick = [=]{
             auto ms = qMin(limit.remainingTime(), expires - QDateTime::currentMSecsSinceEpoch());
             if (ms <= 0) {
-                clock.stop();
+                clock->stop();
                 secret->setText("Code expired");
                 remaining->hide();
             } else {
@@ -123,52 +145,70 @@ class Account : public QWidget {
                                    .arg(seconds % 60, 2, 10, QChar('0')));
             }
         };
-        connect(&clock, &QTimer::timeout, &dialog, tick);
-        clock.start(1000);
+        connect(clock, &QTimer::timeout, box, tick);
+        clock->start(1000);
         tick();
-        dialog.exec();
     }
 
     void join()
     {
-        QDialog dialog(this);
-        dialog.setWindowTitle("Join account");
-        QVBoxLayout layout(&dialog);
-        const int gap = spacing(dialog);
-        layout.setContentsMargins(gap*4, gap*4, gap*4, gap*4);
-        layout.setSpacing(gap*2);
-        auto form = new PropertiesForm;
-        auto name = new QLineEdit(QSysInfo::machineHostName());
-        auto code = new QLineEdit;
-        code->setMinimumWidth(fontMetrics().averageCharWidth()*30);
+        auto body = detailPage(58);
+        body->addWidget(label("Join account",true,165));
+        auto field = [&](QString title, QString value){
+            auto panel = new Panel(Surface::Side, nullptr, QBoxLayout::LeftToRight);
+            auto edit = new QLineEdit(value);
+            edit->setAccessibleName(title);
+            edit->setFrame(false);
+            edit->setMinimumHeight(fontMetrics().height()*2);
+            edit->setTextMargins(6,0,6,0);
+            auto caption = label(title,true);
+            caption->setBuddy(edit);
+            auto group = new QVBoxLayout;
+            group->setSpacing(spacing(*this));
+            group->addWidget(caption);
+            panel->box()->addWidget(edit);
+            group->addWidget(panel);
+            body->addLayout(group);
+            return edit;
+        };
+        auto name = field("Device name", QSysInfo::machineHostName());
+        auto code = field("Invite code", {});
         code->setEchoMode(QLineEdit::Password);
         code->setInputMethodHints(Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
-        form->addField("&Device name", name)->setWordWrap(false);
-        form->addField("&Invite code", code)->setWordWrap(false);
-        auto reveal = new QCheckBox("&Show code");
-        form->addField({}, reveal);
-        layout.addWidget(form);
-        connect(reveal, &QCheckBox::toggled, &dialog, [code](bool visible){
+        auto reveal = new IconButton("Show code","view-reveal",QStyle::SP_DialogOpenButton);
+        reveal->setCheckable(true);
+        code->parentWidget()->layout()->addWidget(reveal);
+        auto mask = new QTimer(code);
+        mask->setSingleShot(true);
+        connect(mask,&QTimer::timeout,reveal,[=]{ reveal->setChecked(false); });
+        connect(reveal,&QToolButton::toggled,code,[=](bool visible){
+            if (visible) mask->start(10000); else mask->stop();
             code->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
+            reveal->setToolTip(visible ? "Hide code" : "Show code");
+            reveal->setAccessibleName(reveal->toolTip());
+            reveal->setIcon(systemIcon(*reveal,visible?"view-conceal":"view-reveal",QStyle::SP_DialogOpenButton));
         });
-        connect(qApp, &QGuiApplication::applicationStateChanged, &dialog, [reveal](Qt::ApplicationState state) {
+        connect(qApp,&QGuiApplication::applicationStateChanged,code,[reveal](Qt::ApplicationState state){
             if (state != Qt::ApplicationActive) reveal->setChecked(false);
         });
-        auto actions = new QDialogButtonBox(QDialogButtonBox::Cancel);
-        auto submit = actions->addButton("Join", QDialogButtonBox::AcceptRole);
+        auto submit = new QPushButton("Join account");
+        submit->setProperty("smallthingzPrimary",true);
         submit->setDefault(true);
-        layout.addWidget(actions);
+        body->addWidget(submit);
         auto validate = [=]{ submit->setEnabled(!name->text().trimmed().isEmpty()
                                                && !code->text().trimmed().isEmpty()); };
-        for (auto input : {name, code})
-            connect(input, &QLineEdit::textChanged, &dialog, validate);
+        for (auto input : {name,code}) {
+            connect(input,&QLineEdit::textChanged,submit,validate);
+            connect(input,&QLineEdit::returnPressed,submit,&QPushButton::click);
+        }
+        connect(submit,&QPushButton::clicked,code,[=]{
+            QJsonObject request{{"op","join"},{"name",name->text().trimmed()},{"code",code->text().trimmed()}};
+            code->clear();
+            closeSettings();
+            send(request);
+        });
         validate();
-        connect(actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-        connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         code->setFocus();
-        if (dialog.exec())
-            send({{"op","join"}, {"name",name->text().trimmed()}, {"code",code->text().trimmed()}});
-        code->clear();
     }
 
     bool confirm(QString title, QString text)
@@ -180,12 +220,10 @@ class Account : public QWidget {
         return box.exec() == QMessageBox::Yes;
     }
 
-    void list(QBoxLayout *body, QJsonArray entries, bool pending, bool showTitle=true)
+    void list(QBoxLayout *body, QJsonArray entries, bool pending)
     {
         if (entries.isEmpty()) return;
         body->addSpacing(spacing(*this));
-        auto heading = pending ? QString("Approval requests") : QString("Linked devices");
-        if (showTitle) body->addWidget(label(heading, true, 112));
         auto group = new QVBoxLayout;
         group->setSpacing(2);
         body->addLayout(group);
@@ -211,13 +249,14 @@ class Account : public QWidget {
             row->addSpacing(spacing(*this));
             row->addWidget(icon);
             row->addSpacing(spacing(*this));
-            row->setContentsMargins(8,10,8,10);
-            if (local) detail = detail.isEmpty() ? "This device" : detail + " · This device";
+            row->setContentsMargins(10,12,10,12);
+            if (local) detail = detail.isEmpty() ? "This device" : "This device · " + detail;
             if (pending) detail += " · " + item["short"].toString();
             auto lines = new QVBoxLayout;
             lines->setContentsMargins(4, 0, 4, 0);
             lines->setSpacing(2);
-            for (auto line : {label(name, true), label(detail)}) {
+            for (auto line : {label(name, true, 115), label(detail)}) {
+                line->setToolTip(line->text());
                 line->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
                 lines->addWidget(line);
             }
@@ -274,27 +313,36 @@ class Account : public QWidget {
         columns->addStretch();
         page->box()->addLayout(columns);
         if (!account.isEmpty()) {
+            auto requests = state["requests"].toArray();
+            if (!requests.isEmpty()) {
+                body->addWidget(label("Link requests",true,135));
+                list(body, requests, true);
+                body->addSpacing(pad*4);
+            }
             auto row = new QHBoxLayout;
             row->addWidget(label("Devices",true,150));
             row->addStretch();
-            if (state["devices"].toArray().size()>1) button(row, "Notify all", [this]{ notifyDevice("all"); });
+            if (state["devices"].toArray().size()>1) {
+                auto notify = new IconButton("Notify all devices","notifications",QStyle::SP_MessageBoxInformation);
+                connect(notify,&QToolButton::clicked,this,[this]{ notifyDevice("all"); });
+                row->addWidget(notify);
+            }
             if (state["pairing"].toBool(true))
                 button(row, "Invite device", [this]{ send({{"op","invite"}}); });
             else
                 row->addWidget(label("Pairing unavailable"));
             body->addLayout(row);
-            list(body, state["requests"].toArray(), true);
-            list(body, state["devices"].toArray(), false, !state["requests"].toArray().isEmpty());
+            list(body, state["devices"].toArray(), false);
         } else {
             auto setup = new QWidget;
-            setup->setMinimumWidth(fontMetrics().averageCharWidth()*45);
+            setup->setMinimumWidth(fontMetrics().averageCharWidth()*50);
             auto actions = new QVBoxLayout(setup);
             actions->setSpacing(pad*2);
             auto logo = new QLabel;
-            logo->setPixmap(windowIcon().pixmap(fontMetrics().height()*4));
+            logo->setPixmap(windowIcon().pixmap(fontMetrics().height()*5));
             actions->addWidget(logo, 0, Qt::AlignHCenter);
             const bool offline = state["offline"].toBool();
-            auto heading = label("Centeral", true, 165);
+            auto heading = label("Centeral", true, 185);
             heading->setAlignment(Qt::AlignCenter);
             actions->addWidget(heading);
             if (!error.isEmpty()) {
@@ -303,13 +351,13 @@ class Account : public QWidget {
                 hint->setAlignment(Qt::AlignCenter);
                 actions->addWidget(hint);
             }
-            actions->addSpacing(pad*3);
+            actions->addSpacing(pad*4);
             auto primary = new QPushButton;
             primary->setDefault(true);
             auto emphasis = primary->font();
             emphasis.setBold(true);
             primary->setFont(emphasis);
-            primary->setMinimumHeight(fontMetrics().height()+pad*4);
+            primary->setMinimumHeight(fontMetrics().height()+pad*5);
             auto choices = new QHBoxLayout;
             actions->addLayout(choices);
             primary->setProperty("smallthingzPrimary",true);
@@ -325,7 +373,7 @@ class Account : public QWidget {
                 connect(primary, &QPushButton::clicked, this, [this]{ send({{"op","create"}}); });
                 auto joinButton = new QPushButton("Join account");
 
-                joinButton->setMinimumHeight(fontMetrics().height()+pad*4);
+                joinButton->setMinimumHeight(fontMetrics().height()+pad*5);
                 connect(joinButton, &QPushButton::clicked, this, &Account::join);
                 choices->addWidget(joinButton);
             }
@@ -375,12 +423,9 @@ class Account : public QWidget {
 
     void settings()
     {
-        auto page = new Panel(Surface::Content);
-        auto box = new QWidget;
-        box->setMaximumWidth(fontMetrics().averageCharWidth()*78);
-        auto body = new QVBoxLayout(box);
+        auto body = detailPage(80);
+        auto page = options.widget();
         const int gap = spacing(*this);
-        body->setSpacing(3*gap);
         body->addWidget(label("Settings",true,150));
         auto field = [&](QString text){
             auto panel = new Panel(Surface::Side,nullptr,QBoxLayout::LeftToRight);
@@ -419,26 +464,14 @@ class Account : public QWidget {
             connect(copy,&QToolButton::clicked,page,[this]{ QApplication::clipboard()->setText(currentAccount); });
             account->addWidget(copy);
         }
-        page->box()->addStretch();
-        auto columns = new QHBoxLayout;
-        columns->addStretch();
-        columns->addWidget(box,1);
-        columns->addStretch();
-        page->box()->addLayout(columns);
-        page->box()->addStretch();
-        scrollContent(options,page);
-        preferences.hide();
-        refresh.hide();
-        content.hide();
-        back.show();
-        options.show();
-        back.setFocus();
     }
 
     void closeSettings()
     {
         options.hide();
+        if (auto page = options.takeWidget()) page->deleteLater();
         back.hide();
+        header->setVisible(!currentAccount.isEmpty() || prefs.value("paused",false).toBool());
         preferences.show();
         refresh.show();
         content.show();
@@ -505,6 +538,7 @@ class Account : public QWidget {
             if (op == "invite") {
                 ready();
                 invite(reply["code"].toString(), reply["expires_ms"].toInteger(expiry));
+                return;
             }
             status();
         });
@@ -560,7 +594,14 @@ public:
         progressBar->setRange(0, 0);
         progressBar->setTextVisible(false);
         progressBar->setAccessibleName("Account operation in progress");
-        progressBar->setFixedWidth(fontMetrics().averageCharWidth()*26);
+        progressBar->setFixedSize(fontMetrics().averageCharWidth()*20,spacing(*this));
+        auto tint = [progressBar]{
+            auto palette = qApp->palette();
+            palette.setColor(QPalette::Highlight,palette.color(QPalette::Text));
+            progressBar->setPalette(palette);
+        };
+        connect(qApp,&QGuiApplication::paletteChanged,progressBar,tint);
+        tint();
         prompt.setTextFormat(Qt::PlainText);
         prompt.setAlignment(Qt::AlignCenter);
         progress.box()->addStretch();

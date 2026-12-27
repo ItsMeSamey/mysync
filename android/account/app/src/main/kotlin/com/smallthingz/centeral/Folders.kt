@@ -1,4 +1,5 @@
 package com.smallthingz.centeral
+import smallthingz.ui.components.sharpControls
 
 import android.app.Activity
 import android.content.*
@@ -110,7 +111,7 @@ class Folders : ContentProvider() {
 
 class ChooseFolder : Activity() {
     private val approval = Approval(this)
-    private val appearance = NativeUiAppearance.Default
+    private val appearance = NativeUiAppearance.Default.sharpControls()
     private val colors by lazy { appearance.resolveColorScheme(this, NativeThemeMode.SYSTEM.isDark(resources.configuration)) }
     private var picking = false
     private val writable get() = intent.getBooleanExtra("writable", false)

@@ -1,4 +1,5 @@
 package com.smallthingz.centeral
+import smallthingz.ui.components.sharpControls
 
 import android.app.Activity
 import android.content.Intent
@@ -27,7 +28,7 @@ import smallthingz.ui.unit.Density
 import smallthingz.ui.dsl.child
 
 open class MainActivity : Activity() {
-    private val appearance = NativeUiAppearance.Default
+    private val appearance = NativeUiAppearance.Default.sharpControls()
     private val dark by lazy { NativeThemeMode.SYSTEM.isDark(resources.configuration) }
     private val colors by lazy { appearance.resolveColorScheme(this, dark) }
     private val fonts by lazy { createFontFamilyResolver(this) }
@@ -36,10 +37,11 @@ open class MainActivity : Activity() {
     private val controls = mutableListOf<AutoCloseable>()
     private lateinit var content: LinearLayout
     private var waitingUntil = 0L
-    private var inSettings = false
+    private var nested = false
+    private lateinit var bar: LinearLayout
     private var returningFromSettings = false
     private val back = OnBackInvokedCallback {
-        if (syncEnabled()) send() else finish()
+        if (!hasAccount() || syncEnabled()) send() else finish()
     }
     private lateinit var page: LinearLayout
     private var generation = 0
@@ -64,9 +66,15 @@ open class MainActivity : Activity() {
             }
         }
         content = page
-        setNativeContentView(ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
+        bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            NativeToolbarBackground(this, appearance.toolbars, colors)
+            val edge = dp(appearance.toolbars.compactEdgeInsetDp.toInt())
+            setPadding(edge,0,edge,0)
+        }
+        setNativeContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             setOnApplyWindowInsetsListener { v, insets ->
@@ -75,7 +83,12 @@ open class MainActivity : Activity() {
                 v.setPadding(p.left,p.top,p.right,p.bottom)
                 insets
             }
-            addView(page, -1, -2)
+            addView(bar,-1,-2)
+            addView(ScrollView(context).apply {
+                isFillViewport = true
+                isVerticalScrollBarEnabled = false
+                addView(page, -1, -2)
+            }, LinearLayout.LayoutParams(-1,0,1f))
         }, colors, appearance)
         val bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
@@ -108,8 +121,10 @@ open class MainActivity : Activity() {
     private fun clear(privateScreen: Boolean = false) {
         generation++
         approval.close()
-        if (inSettings) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
-        inSettings = false
+        if (nested) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
+        nested = false
+        bar.removeAllViews()
+        bar.visibility = View.GONE
         content = page
         page.gravity = Gravity.CENTER
         controls.forEach { it.close() }
@@ -121,7 +136,26 @@ open class MainActivity : Activity() {
         (page.parent as ScrollView).scrollTo(0,0)
     }
 
-    private fun label(value: String, role: NativeTypographyRole = BODY_MEDIUM, mono: Boolean = false) {
+    private fun toolbar(title: String, parent: Boolean = true) {
+        bar.visibility = View.VISIBLE
+        if (parent) {
+            nested = true
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+            icon(bar, MaterialRoundedIcon.ArrowBack, "Back") { back.onBackInvoked() }
+        } else {
+            val mark = NativeDecorativeIconView(this, requireNotNull(getDrawable(R.drawable.centeral_mark)), colors.onSurface)
+            bar.addView(mark, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginStart = dp(10)
+                marginEnd = dp(10)
+            })
+        }
+        val heading = ParagraphView(this, appearance.typography[TITLE_LARGE], density, fonts, colors.onSurface)
+        heading.setText(title)
+        heading.isAccessibilityHeading = true
+        bar.addView(heading, LinearLayout.LayoutParams(0,-2,1f))
+    }
+
+    private fun label(value: String, role: NativeTypographyRole = BODY_MEDIUM, mono: Boolean = false): ParagraphView {
         val style = appearance.typography[role]
         val ink = if (role == BODY_MEDIUM) colors.onSurfaceVariant else colors.onSurface
         val text = ParagraphView(this, if (mono) style.copy(fontFamily = FontFamily.Monospace) else style,
@@ -133,6 +167,7 @@ open class MainActivity : Activity() {
             topMargin = dp(if (role == TITLE_LARGE) NativeScreenSpacing.SECTION_VERTICAL_DP else 4)
             bottomMargin = dp(4)
         })
+        return text
     }
 
     private fun icon(row: LinearLayout, symbol: MaterialRoundedIcon, label: String, click: () -> Unit): NativeGlyphView<MaterialRoundedIcon> {
@@ -146,14 +181,14 @@ open class MainActivity : Activity() {
         return glyph
     }
 
-    private fun action(value: String, primary: Boolean = false, click: () -> Unit) {
+    private fun action(value: String, primary: Boolean = false, host: LinearLayout = content, click: () -> Unit) {
         val recipe = if (primary) appearance.buttons.filled else appearance.buttons.neutralText
         val button = NativeMaterialButtonView(this, recipe, density, fonts, onClick = click).apply {
             filterTouchesWhenObscured = true
-            bind(value, true, colors.buttonPalette)
+            bind(value, true, colors.buttonPalette.copy(accent = colors.onSurface, onAccent = colors.surface))
         }
         controls.add(button)
-        content.addView(NativeButtonTouchTarget(button), -1, -2)
+        host.addView(NativeButtonTouchTarget(button), -2, -2)
     }
 
     private fun field(prompt: String, initial: String = "", secret: Boolean = false): NativeTextField {
@@ -238,12 +273,23 @@ open class MainActivity : Activity() {
     private fun invite(reply: JSONObject) {
         clear(true)
         val ticket = generation
-        label("Link a device", HEADLINE_MEDIUM)
-        label("Use this code within 5 minutes.")
-        label(reply.getString("code"), TITLE_LARGE, true)
+        toolbar("Centeral")
+        label("Invite device", HEADLINE_MEDIUM)
+        label("Choose Join account on the other device.")
+        panel { label(reply.getString("code"), TITLE_MEDIUM, true) }
+        val remaining = label("")
         action("Check requests",true) { send() }
-        page.postDelayed({ if (ticket == generation) send() },
-            (reply.getLong("expires_ms")-System.currentTimeMillis()).coerceIn(0L,300000L))
+        val expires = reply.getLong("expires_ms")
+        val deadline = SystemClock.elapsedRealtime() + (expires - System.currentTimeMillis()).coerceIn(0L,300000L)
+        fun tick() {
+            if (ticket != generation) return
+            val ms = minOf(deadline-SystemClock.elapsedRealtime(), expires-System.currentTimeMillis())
+            if (ms <= 0) { send(); return }
+            val seconds = (ms+999)/1000
+            remaining.setText("Expires in ${seconds/60}:${(seconds%60).toString().padStart(2,'0')}")
+            page.postDelayed({ tick() }, minOf(ms,1000L))
+        }
+        tick()
     }
 
     private fun notice() = content.child(ParagraphView(this, appearance.typography[BODY_MEDIUM],
@@ -260,18 +306,21 @@ open class MainActivity : Activity() {
 
     private fun join() {
         clear(true)
+        toolbar("Centeral")
         label("Join account", HEADLINE_MEDIUM)
+        label("Device name", TITLE_MEDIUM)
         val device = field("Device name", Build.MODEL)
+        label("Invite code", TITLE_MEDIUM)
         val secret = field("Invite code",secret=true)
         val warning = notice()
-        action("Join",true) {
+        action("Join account",true) {
             val name = device.text.toString().trim()
             val code = secret.text.toString().trim()
             if (name.isEmpty()) warning.report("Enter a name", device)
             else if (code.isEmpty()) warning.report("Enter the code", secret)
             else { secret.text.clear(); send("join",name=name,code=code) }
         }
-        action("Cancel") { secret.text.clear(); send() }
+        secret.requestFocus()
     }
 
     private fun notifyPeers(account: String, target: String) {
@@ -294,7 +343,7 @@ open class MainActivity : Activity() {
         label("Device name", TITLE_MEDIUM)
         val edit = field("Name", item.getString("name"))
         val warning = notice()
-        action("Save name") {
+        action("Save name",true) {
             val name = edit.text.toString().trim()
             if (name.isBlank()) warning.report("Enter a name", edit)
             else send("rename", item.getString("id"), name)
@@ -308,16 +357,21 @@ open class MainActivity : Activity() {
         val row = NativeSettingsRow(this, colors.pageControls)
         row.filterTouchesWhenObscured = true
         val icon = MaterialRoundedIconDrawable(MaterialRoundedIcon.Devices, density.density, colors.onSurface)
-        row.bind(name, if (local) "This device" else item.optString("platform"), icon) {
+        val platform = item.optString("platform")
+        row.bind(name, if (local) "This device · $platform" else platform, icon) {
             clear()
+            toolbar("Device")
             panel { deviceName(item) }
-            if (!local) action("Notify device") { notifyPeers(account, id) }
-            if (!local) action("Revoke access") {
-                approval.show("Revoke access?", "$name keeps existing copies of your data.", "Revoke") {
-                    send("revoke",id)
+            if (!local) panel {
+                val actions = LinearLayout(this)
+                content.addView(actions,-2,-2)
+                action("Notify device",host=actions) { notifyPeers(account, id) }
+                action("Revoke access",host=actions) {
+                    approval.show("Revoke access?", "$name keeps existing copies of your data.", "Revoke") {
+                        send("revoke",id)
+                    }
                 }
             }
-            action("Cancel") { send() }
         }
         content.addView(row, -1, -2)
     }
@@ -355,6 +409,7 @@ open class MainActivity : Activity() {
         val shape = appearance.groupSurfaces.settingsGroup
         val surface = shape.create(this)
         shape.bindImmediately(surface, colors)
+        surface.setCornerRadiusDp(0f)
         surface.addRow(group)
         page.addView(surface, LinearLayout.LayoutParams(-1,-2).apply {
             topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
@@ -369,18 +424,8 @@ open class MainActivity : Activity() {
         clear()
         waitingUntil = 0L
         lastState = state
-        inSettings = true
-        onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        toolbar("Settings")
         page.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        val header = page.child(LinearLayout(this), LinearLayout.LayoutParams(-1,-2)) {
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        icon(header, MaterialRoundedIcon.ArrowBack, "Back") { back.onBackInvoked() }
-        val title = ParagraphView(this, appearance.typography[HEADLINE_SMALL], density, fonts, colors.onSurface)
-        title.isAccessibilityHeading = true
-        title.setText("Settings")
-        header.addView(title, -2, -2)
-
         panel {
             val label = ParagraphView(this, appearance.typography[BODY_LARGE], density, fonts, colors.onSurface)
             label.setText("Automatic sync")
@@ -461,38 +506,57 @@ open class MainActivity : Activity() {
         waitingUntil = 0L
         lastState = state
         owner = state.optString("owner")
-        page.addView(NativeDecorativeIconView(this, requireNotNull(getDrawable(R.drawable.centeral_mark)),
-            colors.onSurface), dp(76), dp(76))
-        label("Centeral", HEADLINE_MEDIUM)
-        if (state.optString("account").isEmpty()) {
-            action("Create account",true) { send("create") }
-            action("Join account") { network { join() } }
+        val account = state.optString("account")
+        if (account.isEmpty()) {
+            page.addView(NativeDecorativeIconView(this, requireNotNull(getDrawable(R.drawable.centeral_mark)),
+                colors.onSurface), dp(76), dp(76))
+            label("Centeral", HEADLINE_MEDIUM)
+            val choices = LinearLayout(this).apply {
+                gravity = Gravity.CENTER
+                if (resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale > 1.1f)
+                    orientation = LinearLayout.VERTICAL
+            }
+            page.addView(choices, LinearLayout.LayoutParams(-2,-2).apply {
+                topMargin = dp(NativeScreenSpacing.SECTION_VERTICAL_DP)
+            })
+            action("Create account",true,choices) { send("create") }
+            action("Join account",host=choices) { network { join() } }
             return
         }
+        toolbar("Centeral", parent=false)
+        icon(bar, MaterialRoundedIcon.Loop, "Refresh") { send() }
+        icon(bar, MaterialRoundedIcon.Settings, "Settings") { settings(state) }
         val requests = state.getJSONArray("requests")
+        if (requests.length() > 0) label("Link requests", TITLE_LARGE)
         for (i in 0 until requests.length()) {
             val r = requests.getJSONObject(i)
             val id = r.getString("id")
             val name = r.getString("name")
-            label("Link $name?", TITLE_LARGE)
-            label(r.getString("platform")+" / "+r.getString("short"))
-            action("Approve") {
-                approval.show("Link device?", "Allow $name to access passwords and shared folders?", "Approve") {
-                    send("accept",id)
+            val detail = r.getString("platform")+" · "+r.getString("short")
+            panel {
+                val row = NativeSettingsRow(this, colors.pageControls)
+                row.bind(name, detail, MaterialRoundedIconDrawable(MaterialRoundedIcon.Devices, density.density, colors.onSurface))
+                content.addView(row,-1,-2)
+                val actions = LinearLayout(this)
+                content.addView(actions,-2,-2)
+                action("Deny",host=actions) { send("deny",id) }
+                action("Approve",true,actions) {
+                    approval.show("Link device?", "Allow $name ($detail) to access passwords and shared folders?", "Approve") {
+                        send("accept",id)
+                    }
                 }
             }
-            action("Deny") { send("deny",id) }
         }
-        if (state.optBoolean("pairing")) action("Invite device",true) { send("invite") }
-        val actions = LinearLayout(this)
-        page.addView(actions, -2, -2)
-        icon(actions, MaterialRoundedIcon.Loop, "Refresh") { send() }
-        label("Linked devices", TITLE_LARGE)
+        val title = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        page.addView(title, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(NativeScreenSpacing.SECTION_VERTICAL_DP) })
+        val caption = ParagraphView(this, appearance.typography[HEADLINE_SMALL], density, fonts, colors.onSurface)
+        caption.isAccessibilityHeading = true
+        caption.setText("Devices")
+        title.addView(caption,LinearLayout.LayoutParams(0,-2,1f))
+        if (state.optBoolean("pairing")) action("Invite device",true,title) { send("invite") }
         val devices = state.getJSONArray("devices")
-        val account = state.getString("account")
         panel {
             for (i in 0 until devices.length()) device(devices.getJSONObject(i), account)
         }
-        icon(actions, MaterialRoundedIcon.Settings, "Settings") { settings(state) }
     }
 }

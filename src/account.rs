@@ -5,6 +5,43 @@ use peeroxide::KeyPair;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+// The original Android bridge used filesDir directly. Keep both identities
+// and the existing registry in place. Never choose between two profiles.
+#[cfg(any(test, all(target_os = "android", feature = "desktop-provider-owner")))]
+fn android_bridge_profile(home: &Path, current: &Path) -> Result<bool, &'static str> {
+    fn present(path: &Path) -> Result<bool, &'static str> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err("Cannot verify existing Android profile."),
+        }
+    }
+    let old = home.join("account.json");
+    if present(&old.with_extension("pairing-pending.json"))? {
+        return Err("Finish pairing in the original Centeral app before upgrading.");
+    }
+    let account = present(&old)?;
+    let device = present(&home.join("device-seed"))?;
+    if !account && !device {
+        return Ok(false);
+    }
+    if !account || !device {
+        return Err("Existing Android profile is incomplete. Restore it before continuing.");
+    }
+    if present(current)? || present(&current.with_extension("pairing-pending.json"))? {
+        return Err("Two Android profiles found. Neither was changed.");
+    }
+    Ok(true)
+}
+
+#[cfg(all(target_os = "android", feature = "desktop-provider-owner"))]
+pub fn android_bridge_home() -> Result<Option<PathBuf>, &'static str> {
+    let dirs = directories::BaseDirs::new().ok_or("Private storage unavailable.")?;
+    let home = dirs.home_dir();
+    let current = dirs.config_dir().join("centeral/account.json");
+    Ok(android_bridge_profile(home, &current)?.then(|| home.to_owned()))
+}
+
 #[cfg(feature = "local-account")]
 fn account_path() -> PathBuf {
     directories::BaseDirs::new()
@@ -30,6 +67,12 @@ pub fn create_account() -> Result<KeyPair, String> {
 
 #[cfg(feature = "local-account")]
 pub fn load_keypair() -> Result<Option<KeyPair>, String> {
+    #[cfg(all(target_os = "android", feature = "desktop-provider-owner"))]
+    if let Some(home) = android_bridge_home()? {
+        let store = AccountStore::new(home.join("account.json"));
+        let _guard = lock_enrollment(&store)?;
+        return store.load().map(|identity| Some(identity.keypair())).map_err(|e| e.to_string());
+    }
     let store = store();
     if !store.exists() {
         return Ok(None);
@@ -1666,5 +1709,35 @@ mod enrollment_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod android_profile_tests {
+    use super::*;
+
+    #[test]
+    fn android_profile_selection_never_writes_or_combines_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let current = home.join("new/account.json");
+        let old = home.join("account.json");
+        let device = home.join("device-seed");
+        let pending = old.with_extension("pairing-pending.json");
+        let check = || android_bridge_profile(home, &current);
+        assert_eq!(check(), Ok(false));
+        std::fs::write(&old, b"synthetic").unwrap();
+        assert!(check().is_err());
+        std::fs::write(&device, b"synthetic").unwrap();
+        assert_eq!(check(), Ok(true));
+        std::fs::write(&pending, b"pending").unwrap();
+        assert!(check().is_err());
+        std::fs::remove_file(pending).unwrap();
+        std::fs::create_dir(home.join("new")).unwrap();
+        std::fs::write(&current, b"other").unwrap();
+        assert!(check().is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), b"synthetic");
+        assert_eq!(std::fs::read(&device).unwrap(), b"synthetic");
+        assert_eq!(std::fs::read(&current).unwrap(), b"other");
     }
 }

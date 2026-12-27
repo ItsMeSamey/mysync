@@ -141,7 +141,22 @@ def pair(pc, mobile, account):
     log("PASS exact pairing approval")
 
 
-def test(pc, mobile=None, fixture=None):
+def stage_original_android_layout(mobile, account):
+    # Only a fresh ADB fixture, after its provider has stopped.
+    if not mobile.adb or not re.fullmatch(r"/data/local/tmp/mypass\.[a-zA-Z0-9]{8}", mobile.root):
+        raise RuntimeError("temporary Android root required")
+    if not re.fullmatch("[0-9a-f]{64}", account):
+        raise RuntimeError("unexpected test account")
+    mobile.run("mv", "data/centeral/accounts", "data/accounts")
+    mobile.run("mv", "data/accounts/" + account + "/device-seed", "device-seed")
+    mobile.run("mv", "config/centeral/account.json", "account.json")
+    if not mobile.account().get("offline"):
+        raise RuntimeError("original account was not detected")
+    for entry in ("config/centeral/account.json", "data/accounts/" + account + "/device-seed"):
+        mobile.run("test", "!", "-e", entry)
+
+
+def test(pc, mobile=None, fixture=None, bridge_upgrade=False):
     pc.account("create")
     pc.vault("create")
     pc.vault("add")
@@ -168,6 +183,7 @@ def test(pc, mobile=None, fixture=None):
                     {d["id"] for d in left["devices"] if d["local"]} !=
                     {d["id"] for d in right["devices"] if d["local"]})
             wait_for("matching linked rosters",linked_roster)
+            original_ids = {d["id"] for d in mobile.account()["devices"] if d["local"]}
             log("PASS distinct devices on one account")
             mobile.receive(account,"first")
             log("PASS Linux insert reached Android")
@@ -179,8 +195,13 @@ def test(pc, mobile=None, fixture=None):
         pc.sync(account)
         assert pc.vault()=="deleted" and mobile.vault()=="second"
         log("PASS deletion while Android disconnected")
+        if bridge_upgrade:
+            stage_original_android_layout(mobile, account)
         with mobile.provider() as linked:
             assert linked["account"]==account
+            if bridge_upgrade:
+                assert {d["id"] for d in linked["devices"] if d["local"]} == original_ids
+                log("PASS original Android layout kept the account and device identity")
             mobile.receive(account,"deleted")
             pc.sync(account)
             assert pc.vault()=="deleted"
@@ -193,7 +214,10 @@ if __name__=="__main__":
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--serial")
     mode.add_argument("--local",type=Path,help="Cloud only: network-disabled provider fixture")
+    parser.add_argument("--bridge-upgrade", action="store_true", help="reopen a synthetic original Android profile")
     args=parser.parse_args()
+    if args.bridge_upgrade and not args.serial:
+        parser.error("--bridge-upgrade requires --serial")
     if not __debug__:
         raise RuntimeError("run with assertions enabled")
     kit=args.kit.resolve()
@@ -203,4 +227,4 @@ if __name__=="__main__":
         if args.local:
             test(pc,fixture=str(args.local.resolve()))
         else:
-            test(pc,stack.enter_context(phone(kit/"android",args.serial)))
+            test(pc,stack.enter_context(phone(kit/"android",args.serial)),bridge_upgrade=args.bridge_upgrade)

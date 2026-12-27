@@ -100,6 +100,10 @@ async fn run(cmd: Command) -> Result<Value> {
     let exists =
         |path: &std::path::Path| path.try_exists().map_err(|_| "Cannot check local account.");
     let configured = || -> Result<bool> {
+        #[cfg(target_os = "android")]
+        if account::android_bridge_home()?.is_some() {
+            return Ok(true);
+        }
         Ok(exists(&file)? || exists(&file.with_extension("pairing-pending.json"))?)
     };
     if matches!(cmd.op, Op::Create | Op::Join) {

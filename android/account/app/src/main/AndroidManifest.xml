@@ -1,10 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <permission android:name="${applicationId}.permission.SYNC" android:protectionLevel="signature"/>
-    <queries><package android:name="${myPassClient}"/></queries>
+    <uses-permission android:name="${applicationId}.permission.SYNC"/>
+    <permission android:name="${applicationId}.permission.FOLDERS" android:protectionLevel="signature"/>
+    <queries>
+        <package android:name="${myPassClient}"/>
+        <package android:name="${mySyncClient}"/>
+    </queries>
     <application android:icon="@mipmap/ic_launcher" android:label="Centeral"
         android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/no_transfer"
@@ -17,6 +23,10 @@
             </intent-filter>
         </activity>
         <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="dataSync"/>
+        <activity android:name=".ChooseFolder" android:exported="true"
+            android:permission="${applicationId}.permission.FOLDERS"/>
+        <provider android:name=".Folders" android:authorities="${applicationId}.folders"
+            android:exported="true" android:permission="${applicationId}.permission.FOLDERS"/>
         <provider android:name=".Passwords" android:authorities="${applicationId}.passwords"
             android:exported="true" android:permission="${applicationId}.permission.SYNC"/>
     </application>

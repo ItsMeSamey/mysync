@@ -121,6 +121,7 @@ open class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 2) return
         val start = afterPermission
         afterPermission = null
         if (code == 1 && results.firstOrNull() == PERMISSION_GRANTED) start?.invoke()
@@ -190,7 +191,25 @@ open class MainActivity : Activity() {
         action("Cancel") { send() }
     }
 
-    private fun device(item: JSONObject) {
+    private fun notifyPeers(account: String, target: String) {
+        clear()
+        page.child(ProgressBar(this))
+        val ticket = generation
+        val app = applicationContext
+        Thread {
+            val result = runCatching {
+                app.launch("passwords", "--notify", account, target).reply(byteArrayOf(), 25, 32)
+            }.getOrNull()
+            runOnUiThread {
+                if (ticket != generation || isFinishing) return@runOnUiThread
+                clear()
+                label(if (result == null) "Could not reach every device." else "Notification sent.")
+                action("Back", true) { send() }
+            }
+        }.start()
+    }
+
+    private fun device(item: JSONObject, account: String) {
         val id = item.getString("id")
         val name = item.getString("name")
         val local = item.getBoolean("local")
@@ -199,6 +218,7 @@ open class MainActivity : Activity() {
             label("Device name",24)
             val next = field("Name",name)
             action("Save",true) { send("rename",id,next.text.toString()) }
+            if (!local) action("Notify device") { notifyPeers(account, id) }
             if (!local) action("Revoke access") {
                 confirm("Revoke access?", "$name keeps existing copies of your data.", "Revoke") {
                     send("revoke",id)
@@ -263,11 +283,17 @@ open class MainActivity : Activity() {
         action("Refresh") { send() }
         label("Linked devices",22)
         val devices = state.getJSONArray("devices")
-        for (i in 0 until devices.length()) device(devices.getJSONObject(i))
+        val account = state.getString("account")
+        for (i in 0 until devices.length()) device(devices.getJSONObject(i), account)
         action("Account details") {
             clear()
             label("Account ID",24)
             label(state.getString("account")).typeface = Typeface.MONOSPACE
+            if (devices.length() > 1) action("Notify all devices") { notifyPeers(account, "all") }
+            val alerts = android.Manifest.permission.POST_NOTIFICATIONS
+            if (checkSelfPermission(alerts) != PERMISSION_GRANTED) action("Allow notifications") {
+                requestPermissions(arrayOf(alerts), 2)
+            }
             action("Stop sync") {
                 stopService(Intent(this, PeerService::class.java))
                 clear()

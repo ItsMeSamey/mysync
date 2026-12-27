@@ -11,12 +11,7 @@ use std::{path::PathBuf,time::Duration};
 async fn start_owned(reservation:centeral_sdk::EndpointReservation,key:peeroxide::KeyPair,root:PathBuf) -> Result<service::ServiceRuntime, &'static str> {
     let expected=account::public_key_hex(&key);
     let base=root.join("accounts").join(&expected);
-    let device = &base;
-    #[cfg(target_os = "android")]
-    let bridge_home = account::android_bridge_home()?;
-    #[cfg(target_os = "android")]
-    let device = bridge_home.as_ref().unwrap_or(device);
-    let transport=account::load_device_identity(device).map_err(|_|"Device identity unavailable")?;
+    let transport=account::load_device_identity(&base).map_err(|_|"Device identity unavailable")?;
     let account_key=key.public_key;
     // Existing authenticated P2P path, not a fabricated local-only ready
     // fallback. Cancellation is confined to pre-state network startup.
@@ -80,20 +75,9 @@ async fn run(retention:&mut Option<centeral_sdk::EndpointRetention>)->std::proce
     *retention=Some(reservation.retain());
     let Some(dirs)=directories::BaseDirs::new()else{return std::process::ExitCode::from(1)};
     let root=dirs.data_dir().join("centeral");
-    #[cfg(target_os = "android")]
-    let bridge = match account::android_bridge_home() {
-        Ok(home) => home,
-        Err(_) => return std::process::ExitCode::from(1),
-    };
-    #[cfg(target_os = "android")]
-    let root = bridge.as_ref().map(|home| home.join("data")).unwrap_or(root);
-    #[cfg(target_os = "android")]
-    let loaded = if bridge.is_some() { account::load_keypair() } else { account::load_keypair_at(&root) };
-    #[cfg(not(target_os = "android"))]
-    let loaded = account::load_keypair_at(&root);
     // Existing account entry point recovers only a previously approved
     // enrollment and ensures the current device under the enrollment lock.
-    let (reservation,key)=match loaded {
+    let (reservation,key)=match account::load_keypair_at(&root) {
         Ok(Some(key))=>(reservation,key),
         Err(_)=>{eprintln!("Local account unavailable.");return std::process::ExitCode::from(1)},
         Ok(None)=>{

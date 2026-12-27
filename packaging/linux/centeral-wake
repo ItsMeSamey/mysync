@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+folder=${XDG_RUNTIME_DIR:?}/centeral
+mkdir -p "$folder"
+/usr/bin/centeral-passwords --watch | while read -r topic;do
+ case "$topic" in
+ passwords) touch "$folder/passwords-changed" ;;
+ sync) touch "$folder/sync"; busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Notify susssasa{sv}i Centeral 0 centeral Centeral 'A linked device requested a sync.' 0 0 5000 >/dev/null || : ;;
+ esac
+done

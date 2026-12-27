@@ -121,6 +121,191 @@ async fn verify(
     Ok(())
 }
 
+// Keep the wire protocol separate from the MyPass registration. Target::Device
+// checks own-account membership and the authenticated live generation on both ends.
+const CHANNEL: &str = "org.smallthingz.centeral.notifications";
+const SYNC: &str = "centeral.sync.v1";
+
+async fn notify(account: &str, to: &str) -> Result<()> {
+    let client = Client::connect(CHANNEL)
+        .await?
+        .pin_provider_generation()
+        .await?;
+    let peers = roster(&client).await?;
+    if account != peers.account || (to != "all" && !valid(to)) {
+        return Err("invalid destination".into());
+    }
+    let mut sent = 0;
+    let mut eligible = 0;
+    for id in &peers.active {
+        if id == &peers.local || (to != "all" && id != to) {
+            continue;
+        }
+        eligible += 1;
+        let destination = Target::Device {
+            device_id: id.clone(),
+        };
+        if client.send_message(destination, SYNC, vec![]).await.is_ok() {
+            sent += 1;
+        }
+    }
+    println!("{sent} {eligible}");
+    if sent == 0 || sent != eligible {
+        return Err("peer unavailable".into());
+    }
+    Ok(())
+}
+
+fn sync_event(event: &Event, peers: &Roster) -> bool {
+    matches!(event, Event::Message {
+        from, target: Target::Device {device_id}, protocol, payload
+    } if from == &peers.account && device_id == &peers.local && protocol == SYNC && payload.is_empty())
+}
+
+// Only read the existing own-account resource. Never register MyPass on its
+// behalf, and never copy ciphertext or local writer changes into a notification.
+async fn remote_digest(client: &Client, peers: &Roster) -> Result<String> {
+    let Some(registration) = client.app_registration_binding().await? else {
+        return Ok(String::new());
+    };
+    let Some(resource) = client
+        .list_resources()
+        .await?
+        .into_iter()
+        .find(|r| r.key.resource_id == RESOURCE)
+    else {
+        return Ok(String::new());
+    };
+    if registration.account_public_key != peers.account
+        || resource
+            .metadata
+            .get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
+            .map(String::as_str)
+            != Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
+    {
+        return Err("scope".into());
+    }
+    let target = KvMutationTarget {
+        registration,
+        resource,
+    };
+    target.validate_for(APP)?;
+    let mut digest = Sha256::new();
+    let mut present = false;
+    for id in peers.active.iter().filter(|id| **id != peers.local) {
+        let snapshot = client
+            .kv_get_snapshot_range_if_current(&target, id, 0, 0, None)
+            .await?;
+        if let Some(hash) = snapshot.content_hash {
+            if !valid(&hash) || !(1..=MAX as u64).contains(&snapshot.total_size) {
+                return Err("snapshot".into());
+            }
+            digest.update(id.as_bytes());
+            digest.update(hash.as_bytes());
+            present = true;
+        }
+    }
+    Ok(if present {
+        hex::encode(digest.finalize())
+    } else {
+        String::new()
+    })
+}
+
+async fn watch() -> Result<()> {
+    let source = Client::connect(CHANNEL).await?;
+    let events = source.pin_provider_generation().await?;
+    let passwords = Client::connect(APP)
+        .await?
+        .pin_provider_generation()
+        .await?;
+    if !events.shares_pinned_provider_generation(&passwords) {
+        return Err("provider changed".into());
+    }
+    let initial = roster(&events).await?;
+    match events.app_registration_binding().await? {
+        None => {
+            events
+                .register_app("Centeral notifications", vec![SYNC.into()])
+                .await?;
+        }
+        Some(binding)
+            if binding.app.protocols == [SYNC] && binding.account_public_key == initial.account => {
+        }
+        _ => return Err("channel changed".into()),
+    }
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .open(default_endpoint_path().with_file_name("centeral-watch.lock"))?;
+    lock.try_lock()?;
+    let dir = directories::BaseDirs::new()
+        .ok_or("no home")?
+        .data_dir()
+        .join("centeral");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("wake-{}-{}", initial.account, initial.local));
+    let (mut cursor, mut digest): (u64, String) = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut first = true;
+    loop {
+        let batch = if first {
+            events.poll_events(cursor, 64).await?
+        } else {
+            events
+                .wait_events(cursor, 64, Duration::from_secs(25))
+                .await?
+        };
+        let sync = batch.iter().any(|r| sync_event(&r.event, &initial));
+        let check = first
+            || batch.iter().any(|r| match &r.event {
+                Event::ResourceChanged(res) => {
+                    res.key.app_id == APP && res.key.resource_id == RESOURCE
+                }
+                Event::DeviceChanged(_) => true,
+                _ => false,
+            });
+        first = false;
+        let next = batch.last().map_or(cursor, |r| r.sequence);
+        if !check && !sync {
+            cursor = next;
+            continue;
+        }
+        let current = roster(&events).await?;
+        if current.account != initial.account || current.local != initial.local {
+            return Err("identity changed".into());
+        }
+        let updated = if check {
+            remote_digest(&passwords, &current).await?
+        } else {
+            digest.clone()
+        };
+        if !events.shares_pinned_provider_generation(&source.pin_provider_generation().await?)
+            || roster(&events).await? != current
+        {
+            return Err("provider changed".into());
+        }
+        if sync {
+            println!("sync");
+        }
+        if !updated.is_empty() && updated != digest {
+            println!("passwords");
+        }
+        io::stdout().flush()?;
+        if sync || digest != updated {
+            let temp = path.with_extension("tmp");
+            std::fs::write(&temp, serde_json::to_vec(&(next, &updated))?)?;
+            std::fs::rename(temp, &path)?;
+        }
+        cursor = next;
+        digest = updated;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn run() -> Result<()> {
     let arg = std::env::args().nth(1).ok_or("missing account")?;
     let source = Client::connect(APP).await?;
@@ -214,12 +399,83 @@ async fn run() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--watch"] {
+        if watch().await.is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     // A Tokio timer alone cannot interrupt a blocked stdin or stdout pipe.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(1)
     });
-    if run().await.is_err() {
+    let result = match args.as_slice() {
+        [cmd, account, to] if cmd == "--notify" => notify(account, to).await,
+        [_] => run().await,
+        _ => Err("arguments".into()),
+    };
+    if result.is_err() {
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_payload_free_own_device_hints_are_accepted() {
+        let peers = Roster {
+            account: "01".repeat(32),
+            local: "02".repeat(32),
+            active: BTreeSet::new(),
+        };
+        let device = Target::Device {
+            device_id: peers.local.clone(),
+        };
+        let event = |from: &str, target: Target, protocol: &str, payload: Vec<u8>| Event::Message {
+            from: from.to_owned(),
+            target,
+            protocol: protocol.to_owned(),
+            payload,
+        };
+        let accepted = |e| sync_event(&e, &peers);
+        assert!(accepted(event(
+            &peers.account,
+            device.clone(),
+            SYNC,
+            vec![]
+        )));
+        assert!(!accepted(event(
+            &"03".repeat(32),
+            device.clone(),
+            SYNC,
+            vec![]
+        )));
+        assert!(!accepted(event(
+            &peers.account,
+            device.clone(),
+            "other",
+            vec![]
+        )));
+        assert!(!accepted(event(&peers.account, device, SYNC, vec![1])));
+        assert!(!accepted(event(
+            &peers.account,
+            Target::Device {
+                device_id: "04".repeat(32)
+            },
+            SYNC,
+            vec![]
+        )));
+        assert!(!accepted(event(
+            &peers.account,
+            Target::Account {
+                public_key: peers.account.clone()
+            },
+            SYNC,
+            vec![]
+        )));
     }
 }

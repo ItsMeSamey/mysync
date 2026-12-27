@@ -8,17 +8,24 @@ gradle --offline :app:assembleRelease :app:assembleDebug -PunsignedDebug -Phelpe
 
 Release is unsigned. The validation command also leaves debug unsigned. Omit `-PunsignedDebug` for the usual debug key.
 
-| Build | Centeral | Authorized MyPass client |
-|---|---|---|
-| Release | `com.smallthingz.centeral` | `dev.mypass` |
-| Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` |
+| Build | Centeral | MyPass | MySync |
+|---|---|---|---|
+| Release | `com.smallthingz.centeral` | `dev.mypass` | `dev.itsmesamey.mysync` |
+| Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` | `dev.itsmesamey.mysync.syncqa` |
 
 Each pair needs matching signatures. The provider uses the Centeral application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
 
-The helper directory contains `centeral-provider`, `centeral-account` and `centeral-passwords`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
+The helper directory contains `centeral-provider`, `centeral-account`, `centeral-passwords` and `centeral-folders`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
 Create or join an account to start sync. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Tap **Account details** to stop sync. Android limits foreground data sync time.
 
-## Existing Android profiles
+## Linked device notifications
 
-The account helper opens the original Android account, device identity and registry in place. It refuses setup when identities are incomplete, pairing is unfinished or both old and new accounts exist. An upgrade still requires the original signing identity and a test on an expendable installation.
+With sync running, tap a linked device and **Notify device**, or **Account details** then **Notify all devices**. To show these alerts on Android, choose **Allow notifications** on the receiving device. Delivery needs a live connection. Send success means the local provider accepted the send, with no receipt from the remote UI.
+
+The foreground service owns one watcher. It dispatches only fixed topics. MyPass gets a signature-protected explicit broadcast when the encrypted snapshot on another active device changes. It carries no extras. The receiver checks the package, signing identity and shared sender UID. A locked vault can mark a pending change without unlocking.
+
+| Helper | Effect |
+|---|---|
+| `centeral-passwords --notify ACCOUNT DEVICE` | Send one empty event to a linked device. Use `all` instead of DEVICE to contact all other active devices. Prints sent and eligible counts. Exit 0 means at least one eligible device and all sends accepted. |
+| `centeral-passwords --watch` | Print `sync` for a linked-device hint or `passwords` for a changed remote snapshot. The provider must already be running. |

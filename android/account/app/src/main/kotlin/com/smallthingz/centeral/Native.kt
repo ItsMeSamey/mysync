@@ -44,7 +44,60 @@ internal fun Context.account(request: JSONObject): JSONObject {
 }
 
 class PeerService : Service() {
-    private var child: Process? = null
+    @Volatile private var child: Process? = null
+    private val folders = FolderServer()
+    @Volatile private var watcher: Process? = null
+
+    private fun receive(service: Process, open: PendingIntent) {
+        var backoff = 1L
+        while (service.isAlive && child === service) {
+            val stream = runCatching { launch("passwords", "--watch") }.getOrNull()
+            watcher = stream
+            if (stream != null) try {
+                if (service !== child || !service.isAlive) break
+                stream.outputStream.close()
+                stream.inputStream.bufferedReader().useLines { lines ->
+                    for (topic in lines) {
+                        if (service !== child || !service.isAlive) break
+                        backoff = 1
+                        runCatching { dispatch(topic, open) }
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                // Provider startup or shutdown. Never restart the provider.
+            } finally {
+                if (stream.isAlive) stream.destroyForcibly()
+            }
+            if (child !== service || !service.isAlive) break
+            SECONDS.sleep(backoff)
+            backoff = minOf(backoff * 2, 15)
+        }
+    }
+
+    private fun dispatch(topic: String, open: PendingIntent) {
+        when (topic) {
+            "passwords" -> {
+                val client = BuildConfig.MYPASS_CLIENT
+                if (packageManager.checkSignatures(packageName, client) !=
+                    android.content.pm.PackageManager.SIGNATURE_MATCH) return
+                val event = Intent("$packageName.PASSWORDS_CHANGED")
+                    .setClassName(client, "dev.mypass.PasswordsChanged")
+                val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+                sendBroadcast(event, "$packageName.permission.SYNC", options.toBundle())
+            }
+            "sync" -> {
+                if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) return
+                val manager = getSystemService(NotificationManager::class.java)
+                manager.createNotificationChannel(NotificationChannel("updates", "Linked devices",
+                    NotificationManager.IMPORTANCE_DEFAULT))
+                manager.notify(2, Notification.Builder(this, "updates")
+                    .setContentTitle("Centeral").setContentText("A linked device sent a notification.")
+                    .setSmallIcon(R.drawable.centeral_mark).setContentIntent(open)
+                    .setOnlyAlertOnce(true).setAutoCancel(true).build())
+            }
+        }
+    }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (child?.isAlive == true) return START_NOT_STICKY
@@ -58,13 +111,19 @@ class PeerService : Service() {
         if (service == null) stopSelf(startId) else {
             child = service
             service.outputStream.close()
+            folders.start(applicationContext, service)
+            Thread { receive(service, open) }.start()
             Thread { service.waitFor(); stopSelf(startId) }.start()
         }
         return START_NOT_STICKY
     }
     override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
     override fun onDestroy() {
-        child?.destroy()
+        val provider = child
+        child = null
+        folders.stop()
+        watcher?.destroyForcibly()
+        provider?.destroy()
         super.onDestroy()
     }
 }

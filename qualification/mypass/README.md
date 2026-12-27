@@ -40,7 +40,3 @@ python3 -u phone_ui.py --serial "$ANDROID_SERIAL"
 ```
 
 This drives the QA screens, enters a disposable full invite, and checks the exact account before confirming sync. It uses the Linux vault driver for the other peer. It leaves the QA apps with synthetic data. Clear only the two QA profiles after testing.
-
-## Original Android profile
-
-Pass `--bridge-upgrade` to `pair.py` with `--serial`. While offline, the fixture rearranges only its own temporary account into the original Android directory layout. After restart it verifies the same account, device ID and replicated deletion. It never reads an installed app profile.

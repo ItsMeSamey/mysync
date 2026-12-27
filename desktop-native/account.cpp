@@ -32,7 +32,17 @@ class Account : public QWidget {
     IconButton refresh{"Refresh", "view-refresh", QStyle::SP_BrowserReload};
     QLabel notice;
     Panel *header = nullptr;
-    QString owner;
+    QString owner, currentAccount;
+    void notifyDevice(const QString &target) {
+        auto process = new QProcess(this);
+        notice.setText("Sending…");
+        notice.show();
+        connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus status) {
+            notice.setText(code == 0 && status == QProcess::NormalExit ? "Sent." : "Some devices are offline.");
+            process->deleteLater();
+        });
+        process->start("/usr/bin/centeral-passwords", {"--notify", currentAccount, target});
+    }
 
     int startupChecks = 0;
 
@@ -156,6 +166,7 @@ class Account : public QWidget {
                     if (!next.isEmpty() && next != name)
                         send({{"op","rename"}, {"id",id}, {"name",next}});
                 });
+                if (!local) button(row, "Notify", [this,id]{ notifyDevice(id); });
                 if (!local) button(row, "Revoke", [=]{
                     if (confirm("Revoke device", "Stop syncing with " + name + "? Existing copies may remain."))
                         send({{"op","revoke"}, {"id",id}});
@@ -170,6 +181,7 @@ class Account : public QWidget {
         const auto previous = owner;
         owner = state["owner"].toString();
         const auto account = state["account"].toString();
+        currentAccount = account;
         header->setVisible(!account.isEmpty());
         auto page = new Panel(Surface::Content);
         auto body = new QVBoxLayout;
@@ -180,6 +192,7 @@ class Account : public QWidget {
         if (!account.isEmpty()) {
             auto row = new QHBoxLayout;
             row->addWidget(label("Account ID", true, 112), 1);
+            if (state["devices"].toArray().size()>1) button(row, "Notify all", [this]{ notifyDevice("all"); });
             if (state["pairing"].toBool(true))
                 button(row, "Invite device", [this]{ send({{"op","invite"}}); });
             else
@@ -253,7 +266,7 @@ class Account : public QWidget {
 
     void startProvider()
     {
-        if (!QProcess::startDetached("/usr/bin/centeral-provider", {})) {
+        if (!QProcess::startDetached("/usr/bin/systemctl", {"--user", "enable", "--now", "centeral-provider.service"})) {
             notice.setText("Could not start the provider. Check the installation.");
             notice.show();
             return;

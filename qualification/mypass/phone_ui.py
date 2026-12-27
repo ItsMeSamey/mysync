@@ -77,6 +77,20 @@ class Phone:
         self.click("Confirm sync")
         self.find("Sync finished on this device.")
 
+    def receive(self, account, deleted=False):
+        # The local commit can precede replication. Reopen between rounds.
+        for attempt in range(4):
+            self.sync(account)
+            self.unlock()
+            self.find("Trash")
+            rows = self.nodes()
+            if any(n.get("text") == ITEM for n in rows) != deleted:
+                return
+            self.click("Lock")
+            log("Waiting for peer replication")
+            time.sleep(8)
+        raise TimeoutError("replication")
+
     def unlock(self):
         self.tap(self.secret())
         self.enter(PASSWORD)
@@ -123,8 +137,7 @@ def test(phone, pc):
         wait_for("roster", lambda: len(pc.account()["devices"]) == 2)
         log("PASS paired")
         phone.start(VAULT)
-        phone.sync(account)
-        phone.unlock()
+        phone.receive(account)
         phone.click(ITEM)
         log("PASS login received")
         phone.click("Edit login")
@@ -145,8 +158,7 @@ def test(phone, pc):
         phone.find("Linked devices")
         time.sleep(10)
         phone.start(VAULT)
-        phone.sync(account)
-        phone.unlock()
+        phone.receive(account, deleted=True)
         phone.find("No logins yet")
         phone.click("Trash")
         phone.find(ITEM)

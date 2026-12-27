@@ -84,16 +84,37 @@ const RECORD: &[u8] =
     br#"{"qa":1,"sequence":1,"uidValidity":82,"uid":45,"read":true,"flagged":false}"#;
 use std::time::{Duration, Instant};
 type Record = Position<Control, Vec<u8>>;
+type Cursor = Position<Control, WireIdentity>;
+
+// Only three exact generated fixture inputs are admitted. These are known
+// SHA-256 test vectors, not a fake hash or a production record verifier.
+fn fixture_wire(bytes: &[u8]) -> Result<WireIdentity, Denied> {
+    let digest = if bytes == RECORD {
+        [117,221,60,10,21,45,206,125,110,221,70,75,211,122,174,78,145,230,175,163,198,69,144,106,175,133,118,195,219,49,219,60]
+    } else if bytes.strip_suffix(&[0]) == Some(RECORD) {
+        [142,26,175,70,58,5,169,249,117,10,199,112,213,157,34,76,213,29,143,36,88,240,203,26,114,212,59,7,188,200,208,69]
+    } else if bytes.strip_suffix(&[1]) == Some(RECORD) {
+        [216,253,138,135,73,64,100,209,7,167,1,91,129,32,147,43,242,67,253,253,193,237,67,131,196,157,230,144,236,199,65,207]
+    } else {
+        return Err(Denied::Changed);
+    };
+    WireIdentity::from_verified_digest(digest, bytes.len())
+}
+fn fixture_cursor(row: &Record) -> Cursor {
+    Position { scope: row.scope.clone(), sequence: row.sequence, record: fixture_wire(&row.record).unwrap() }
+}
 
 struct Receiver<'a> {
     policy: Fixture,
     active: Option<ReceiveScope<Control>>,
     key_registry: Option<AppKeyBinding>,
     deadline: Instant,
-    committed: Option<Record>,
+    committed: Option<Cursor>,
     directory: Option<&'a Path>,
     #[cfg(test)]
     race: Option<Denied>,
+    #[cfg(test)]
+    fail_after_publish: bool,
 }
 
 // Fixed metadata-only fingerprints. These are synthetic fixture values,
@@ -129,6 +150,8 @@ fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
             directory,
             #[cfg(test)]
             race: None,
+            #[cfg(test)]
+            fail_after_publish: false,
         },
         record,
     )
@@ -136,11 +159,11 @@ fn receiver<'a>(directory: Option<&'a Path>) -> (Receiver<'a>, Record) {
 
 // Single-record QA format. Bind the fixed record and every scope field in
 // the same durable object. No application wire codec or secret material.
-fn encoded(row: &Record) -> Vec<u8> {
+fn encoded(row: &Cursor) -> Vec<u8> {
     let m = &row.scope.review.scope;
     let c = &row.scope.review.control;
     let d = &row.scope.data;
-    let mut out = b"QA_RECEIVE_2".to_vec();
+    let mut out = b"QA_RECEIVE_3".to_vec();
     for n in [
         m.provider as u64,
         m.account.get(),
@@ -170,7 +193,8 @@ fn encoded(row: &Record) -> Vec<u8> {
     out.extend(key.local_fingerprint());
     out.extend(key.peer_fingerprint());
     out.extend(key.transcript_digest());
-    out.extend(&row.record);
+    out.extend((row.record.length() as u32).to_be_bytes());
+    out.extend(row.record.sha256());
     out
 }
 impl LocalPolicy<Control> for Receiver<'_> {
@@ -198,7 +222,7 @@ impl DataKeyPolicy<Control> for Receiver<'_> {
         self.key_registry.clone()
     }
 }
-impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
+impl ReceiveTransaction<Control> for Receiver<'_> {
     fn authenticate(&self, incoming: &Record) -> Result<AuthenticatedGrant<Control>, Denied> {
         // Synthetic authority only. The private fixture accepts one exact
         // record. In-memory unit tests also exercise other sequences.
@@ -207,14 +231,17 @@ impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
         }
         Ok(AuthenticatedGrant {
             scope: self.active.clone().ok_or(Denied::Retired)?,
+            sequence: incoming.sequence,
+            wire: fixture_wire(&incoming.record)?,
             deadline: self.deadline,
         })
     }
-    fn cursor(&self, _: &ReceiveScope<Control>) -> Result<Option<Record>, Denied> {
+    fn cursor(&self, _: &ReceiveScope<Control>) -> Result<Option<Cursor>, Denied> {
         let Some(dir) = self.directory else {
             return Ok(self.committed.clone());
         };
         let (_, fixed) = receiver(None);
+        let fixed = fixture_cursor(&fixed);
         match std::fs::read(dir.join("committed")) {
             Ok(bytes) if bytes == encoded(&fixed) => Ok(Some(fixed)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -224,10 +251,10 @@ impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
     fn compare_and_commit(
         &mut self,
         grant: &AuthenticatedGrant<Control>,
-        expected: Option<&Record>,
+        expected: Option<&Cursor>,
         row: &Record,
         action: Apply,
-    ) -> Result<(), Denied> {
+    ) -> Result<(), ReceiveFailure> {
         #[cfg(test)]
         match self.race.take() {
             Some(Denied::Retired) => self.active = None,
@@ -236,28 +263,32 @@ impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
             Some(Denied::Conflict) => {
                 let mut concurrent = row.clone();
                 concurrent.record.push(0);
-                self.committed = Some(concurrent);
+                self.committed = Some(fixture_cursor(&concurrent));
             }
             Some(Denied::LocalApproval) => self.policy.google = None,
             _ => (),
         }
         if self.cursor(&grant.scope)?.as_ref() != expected {
-            return Err(Denied::Conflict);
+            return Err(Denied::Conflict.into());
         }
         let current = self.authenticate(row)?;
-        current.check(&grant.scope, self)?;
-        grant.check(&row.scope, self)?;
+        current.check(row, self)?;
+        grant.check(row, self)?;
+        if current.wire != grant.wire || current.sequence != grant.sequence {
+            return Err(Denied::Changed.into());
+        }
+        let cursor = Position { scope: grant.scope.clone(), sequence: grant.sequence, record: grant.wire };
         if action == Apply::AlreadyCommitted {
             if let Some(dir) = self.directory {
                 File::open(dir)
                     .and_then(|f| f.sync_all())
-                    .map_err(|_| Denied::Conflict)?;
+                    .map_err(|_| ReceiveFailure::Uncertain)?;
             }
             return Ok(());
         }
         if let Some(dir) = self.directory {
             if expected.is_some() {
-                return Err(Denied::Conflict);
+                return Err(Denied::Conflict.into());
             }
             let tmp = dir.join("pending");
             let mut f = OpenOptions::new()
@@ -265,15 +296,22 @@ impl ReceiveTransaction<Control, Vec<u8>> for Receiver<'_> {
                 .create_new(true)
                 .open(&tmp)
                 .map_err(|_| Denied::Conflict)?;
-            f.write_all(&encoded(row)).map_err(|_| Denied::Conflict)?;
+            f.write_all(&encoded(&cursor)).map_err(|_| Denied::Conflict)?;
             f.sync_all().map_err(|_| Denied::Conflict)?;
-            grant.check(&row.scope, self)?;
-            std::fs::hard_link(tmp, dir.join("committed")).map_err(|_| Denied::Conflict)?;
+            grant.check(row, self)?;
+            // After the publication attempt, the only safe failure is
+            // uncertainty. Simulate a lost directory barrier after a real
+            // successful link, not an actual OS fsync malfunction.
+            std::fs::hard_link(tmp, dir.join("committed")).map_err(|_| ReceiveFailure::Uncertain)?;
+            #[cfg(test)]
+            if self.fail_after_publish {
+                return Err(ReceiveFailure::Uncertain);
+            }
             File::open(dir)
                 .and_then(|f| f.sync_all())
-                .map_err(|_| Denied::Conflict)?;
+                .map_err(|_| ReceiveFailure::Uncertain)?;
         } else {
-            self.committed = Some(row.clone())
+            self.committed = Some(cursor)
         }
         Ok(())
     }
@@ -351,13 +389,17 @@ mod tests {
         assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit));
         assert_eq!(receive(&mut tx, &p), Ok(Apply::AlreadyCommitted));
         p.record.push(1);
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Conflict));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Conflict)));
         p.sequence = rev(3);
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Gap));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Gap)));
         p.sequence = rev(2);
         assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit));
+        assert_eq!(receive(&mut tx, &p), Ok(Apply::AlreadyCommitted));
+        // Equal length, different authenticated wire digest is a conflict.
+        *p.record.last_mut().unwrap() = 0;
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Conflict)));
         tx.committed.as_mut().unwrap().sequence = rev(u64::MAX);
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Conflict));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Conflict)));
     }
     #[test]
     fn grant_scope_and_cursor_isolation() {
@@ -374,11 +416,11 @@ mod tests {
                 6 => p.scope.data.generation = rev(55),
                 _ => p.scope.data.app_key = fixture_key(92, 4),
             }
-            assert_ne!(encoded(&p), encoded(&original));
-            assert_eq!(receive(&mut tx, &p), Err(Denied::Changed));
+            assert_ne!(encoded(&fixture_cursor(&p)), encoded(&fixture_cursor(&original)));
+            assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Changed)));
             assert!(tx.committed.is_none());
-            tx.committed = Some(p);
-            assert_eq!(receive(&mut tx, &original), Err(Denied::Changed));
+            tx.committed = Some(fixture_cursor(&p));
+            assert_eq!(receive(&mut tx, &original), Err(ReceiveFailure::Rejected(Denied::Changed)));
         }
     }
     #[test]
@@ -396,7 +438,7 @@ mod tests {
                     assert_eq!(receive(&mut tx, &p), Ok(Apply::Commit))
                 }
                 tx.race = Some(failure);
-                assert_eq!(receive(&mut tx, &p), Err(failure));
+                assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(failure)));
                 if failure != Denied::Conflict {
                     assert_eq!(tx.committed.is_some(), duplicate)
                 }
@@ -410,15 +452,15 @@ mod tests {
         assert!(displayed.deadline() > Instant::now());
         assert!(displayed.confirm(&tx).is_ok());
         tx.active = None;
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Retired));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Retired)));
         tx.active = Some(p.scope.clone());
         tx.key_registry = None;
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Retired));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Retired)));
         tx.key_registry = Some(fixture_key(92, 4));
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Changed));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Changed)));
         tx.key_registry = Some(p.scope.data.app_key.clone());
         tx.deadline = Instant::now();
-        assert_eq!(receive(&mut tx, &p), Err(Denied::Expired));
+        assert_eq!(receive(&mut tx, &p), Err(ReceiveFailure::Rejected(Denied::Expired)));
     }
 
     #[test]
@@ -427,12 +469,20 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let (mut writer, original) = receiver(Some(&path));
         // Exact old synthetic QA_RECEIVE_1 bytes (no binding metadata).
-        let mut legacy = encoded(&original);
+        let mut legacy = encoded(&fixture_cursor(&original));
+        // Version 2 stored full ciphertext rather than its authenticated
+        // wire identity. Keep it inert rather than supplying a new hash.
+        legacy.truncate(legacy.len() - (4 + 32));
+        legacy[b"QA_RECEIVE_3".len() - 1] = b'2';
+        legacy.extend(&original.record);
+        std::fs::write(path.join("committed"), &legacy).unwrap();
+        assert_eq!(receive(&mut writer, &original), Err(ReceiveFailure::Rejected(Denied::Conflict)));
+        assert_eq!(std::fs::read(path.join("committed")).unwrap(), legacy);
         let end = legacy.len() - original.record.len();
         legacy.drain(end - (8 + 8 + 32 * 3)..end);
         legacy[b"QA_RECEIVE_2".len() - 1] = b'1';
         std::fs::write(path.join("committed"), &legacy).unwrap();
-        assert_eq!(receive(&mut writer, &original), Err(Denied::Conflict));
+        assert_eq!(receive(&mut writer, &original), Err(ReceiveFailure::Rejected(Denied::Conflict)));
         assert_eq!(std::fs::read(path.join("committed")).unwrap(), legacy);
         // Retire only this fixture-owned legacy copy before fresh QA case.
         std::fs::remove_file(path.join("committed")).unwrap();
@@ -442,14 +492,48 @@ mod tests {
         frame.scope.data.app_key = fixture_key(92, 4);
         reader.active = Some(frame.scope.clone());
         reader.key_registry = Some(frame.scope.data.app_key.clone());
-        assert_eq!(receive(&mut reader, &frame), Err(Denied::Changed));
+        assert_eq!(receive(&mut reader, &frame), Err(ReceiveFailure::Rejected(Denied::Changed)));
         assert_eq!(
             std::fs::read(path.join("committed")).unwrap(),
-            encoded(&original)
+            encoded(&fixture_cursor(&original))
         );
         for name in ["pending", "committed"] {
             std::fs::remove_file(path.join(name)).unwrap();
         }
         std::fs::remove_dir(path).unwrap();
     }
+    #[test]
+    fn published_but_unqualified_directory_barrier_is_uncertain() {
+        let path = std::env::temp_dir().join(format!("owned-mail-qa-uncertain-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let (mut writer, original) = receiver(Some(&path));
+        writer.fail_after_publish = true;
+        assert_eq!(receive(&mut writer, &original), Err(ReceiveFailure::Uncertain));
+        let committed = std::fs::read(path.join("committed")).unwrap();
+        assert_eq!(committed, encoded(&fixture_cursor(&original)));
+        // A separately restored actor inspects the exact durable cursor;
+        // the exact authenticated bytes requalify a duplicate, not a write.
+        let (mut reader, incoming) = receiver(Some(&path));
+        assert_eq!(receive(&mut reader, &incoming), Ok(Apply::AlreadyCommitted));
+        assert_eq!(std::fs::read(path.join("committed")).unwrap(), committed);
+        for name in ["pending", "committed"] {
+            std::fs::remove_file(path.join(name)).unwrap();
+        }
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn exact_wire_sequence_and_length_required() {
+        let (tx, p) = receiver(None);
+        let mut grant = tx.authenticate(&p).unwrap();
+        grant.sequence = rev(2);
+        assert_eq!(grant.check(&p, &tx), Err(Denied::Changed));
+        grant.sequence = p.sequence;
+        grant.wire = WireIdentity::from_verified_digest(*grant.wire.sha256(), p.record.len() + 1).unwrap();
+        assert_eq!(grant.check(&p, &tx), Err(Denied::Changed));
+        assert!(WireIdentity::from_verified_digest([1; 32], 0).is_err());
+        assert!(WireIdentity::from_verified_digest([1; 32], 65537).is_err());
+        assert!(WireIdentity::from_verified_digest([0; 32], 1).is_err());
+    }
+
 }

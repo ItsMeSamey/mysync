@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! BetterMail local actor boundary. Enrollment is not a record grant.
 use super::*;
-use centeral_owned_mail::{Apply, Position, ReceiveScope, ReceiveTransaction, receive};
+use centeral_owned_mail::{Apply, Position, ReceiveScope, ReceiveFailure, ReceiveTransaction, receive};
 use centeral_sdk::protocol::{
     OwnedRecordActionV1 as Action, OwnedRecordChannelV1 as Channel, OwnedRecordPhaseV1 as State,
     OwnedRecordStatusV1 as Status,
@@ -42,7 +42,7 @@ fn outcome(
 /// return an approval for a pending review or a recovered control receipt.
 /// Each operation must run on the serialized mailbox actor with revocation
 /// fencing at the point of admission. Uncertain outcomes require inspection.
-pub trait MailActor: Journal + ReceiveTransaction<Decision, Vec<u8>> {
+pub trait MailActor: Journal + ReceiveTransaction<Decision> {
     fn bind(&self, receipt: &Receipt, channel: &Channel) -> Result<ReceiveScope<Decision>, Error>;
     /// Durable, one-shot claim. No automatic acceptance from a peer event.
     fn claim(&mut self, scope: &ReceiveScope<Decision>, channel: &Channel) -> Result<(), Error>;
@@ -306,7 +306,10 @@ impl Bridge {
             sequence,
             record,
         };
-        let applied = receive(actor, &incoming).map_err(|_| Error::LocalDenied)?;
+        let applied = receive(actor, &incoming).map_err(|failure| match failure {
+            ReceiveFailure::Rejected(_) => Error::LocalDenied,
+            ReceiveFailure::Uncertain => Error::Uncertain,
+        })?;
         post_admission_scope(check_scope(actor, r, c), &incoming.scope)?;
         let reply = self
             .record(

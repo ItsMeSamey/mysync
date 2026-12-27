@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 use centeral::{account, service};
 use centeral_sdk::{
-    Client, EndpointReservation, default_endpoint_path, protocol::DevicePairingReview,
+    Client, EndpointReservation, default_endpoint_path,
+    protocol::{DevicePairingReview, DeviceRecord},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
     time::Duration,
@@ -50,19 +52,63 @@ fn name(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+fn public_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+async fn roster(client: &Client) -> Result<(String, Vec<DeviceRecord>)> {
+    let (account, _) = client.identity().await.map_err(|_| OFFLINE)?;
+    let mut devices = client.devices().await.map_err(|_| CHANGED)?;
+    devices.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if !public_id(&account)
+        || devices
+            .iter()
+            .any(|d| !public_id(&d.id) || d.current && d.revoked)
+        || devices.windows(2).any(|pair| pair[0].id == pair[1].id)
+        || devices.iter().filter(|d| d.current).count() != 1
+    {
+        return Err(CHANGED);
+    }
+    devices.retain(|d| !d.revoked);
+    // Heartbeats are unrelated to the names and device memberships under review.
+    for d in &mut devices {
+        d.last_seen_at = 0;
+    }
+    Ok((account, devices))
+}
+
+async fn revision(client: &Client) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    return client
+        .desktop_status_revision(None, Duration::ZERO)
+        .await
+        .map(|(_, owner)| owner)
+        .map_err(|_| CHANGED);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = client;
+        Ok(0)
+    }
+}
+
 async fn run(cmd: Command) -> Result<Value> {
     let dirs = directories::BaseDirs::new().ok_or("Home directory unavailable.")?;
     let file = dirs.config_dir().join("centeral/account.json");
     let exists =
         |path: &std::path::Path| path.try_exists().map_err(|_| "Cannot check local account.");
-    let configured = exists(&file)? || exists(&file.with_extension("pairing-pending.json"))?;
+    let configured = || -> Result<bool> {
+        Ok(exists(&file)? || exists(&file.with_extension("pairing-pending.json"))?)
+    };
     if matches!(cmd.op, Op::Create | Op::Join) {
-        if configured {
-            return Err("An account already exists. Start the provider.");
-        }
         let _reservation = EndpointReservation::reserve(default_endpoint_path())
             .await
             .map_err(|_| "Provider busy or unavailable. Refresh before setup.")?;
+        if configured()? {
+            return Err("An account already exists. Start the provider.");
+        }
         if cmd.op == Op::Create {
             account::create_account()
                 .map_err(|_| "Could not create account. Refresh before retrying.")?;
@@ -81,37 +127,51 @@ async fn run(cmd: Command) -> Result<Value> {
         return Ok(json!({}));
     }
 
-    let client = match Client::connect("com.centeral.desktop.qt").await {
-        Ok(client) => client
-            .pin_provider_generation()
-            .await
-            .map_err(|_| OFFLINE)?,
+    let source = match Client::connect("com.centeral.desktop.qt").await {
+        Ok(source) => source,
         Err(_) if cmd.op == Op::Status => {
-            return Ok(json!({
-                "account":"","offline":configured,"owner":"","devices":[],"requests":[]
-            }));
+            let offline = configured()?;
+            return Ok(
+                json!({"account":"","offline":offline,"pairing":false,"owner":"","devices":[],"requests":[]}),
+            );
         }
         Err(_) => return Err(OFFLINE),
     };
-    let revision = || client.desktop_status_revision(None, Duration::ZERO);
-    let before = revision().await.map_err(|_| CHANGED)?;
-    let (account, _) = client.identity().await.map_err(|_| OFFLINE)?;
-    let mut devices = client.devices().await.map_err(|_| CHANGED)?;
-    devices.retain(|d| !d.revoked);
-    let mut current = devices.iter().filter(|d| d.current);
-    let local = &current.next().ok_or(CHANGED)?.id;
-    if current.next().is_some() {
-        return Err(CHANGED);
-    }
-    let owner = json!([account, local, before.1]).to_string();
+    let client = source
+        .pin_provider_generation()
+        .await
+        .map_err(|_| OFFLINE)?;
+    let before = revision(&client).await?;
+    let (account, devices) = roster(&client).await?;
+    let local = &devices.iter().find(|d| d.current).ok_or(CHANGED)?.id;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    let current = async || -> Result<()> {
+        let (now, active) = roster(&client).await?;
+        if account != now
+            || devices != active
+            || before != revision(&client).await?
+            || !client.shares_pinned_provider_generation(
+                &source
+                    .pin_provider_generation()
+                    .await
+                    .map_err(|_| CHANGED)?,
+            )
+        {
+            return Err(CHANGED);
+        }
+        Ok(())
+    };
     if cmd.op == Op::Status {
         let reviews = client
             .device_pairing_reviews(&account, local)
             .await
             .map_err(|_| CHANGED)?;
-        if before != revision().await.map_err(|_| CHANGED)? {
+        if reviews.account_public_key != account || &reviews.current_device_id != local {
             return Err(CHANGED);
         }
+        current().await?;
         let requests: Vec<_> = reviews.requests.iter().map(|r| json!({
             "id":json!(r).to_string(), "short":r.request.id.chars().take(12).collect::<String>(), "name":r.request.device_name, "platform":r.request.platform
         })).collect();
@@ -124,19 +184,21 @@ async fn run(cmd: Command) -> Result<Value> {
             })
             .collect();
         return Ok(json!({"account":account,"owner":owner,"offline":false,
-            "devices":devices,"requests":requests}));
+            "devices":devices,"requests":requests,"pairing":reviews.network_available}));
     }
-    if cmd.owner != owner || before != revision().await.map_err(|_| CHANGED)? {
+    if cmd.owner != owner {
         return Err(CHANGED);
     }
+    current().await?;
     match cmd.op {
         Op::Invite => {
             let invite = client
                 .create_device_invite_exact(&account, local, Duration::from_secs(300))
                 .await
                 .map_err(|_| "Could not create invite. Check the provider connection.")?;
+            current().await?;
             return Ok(
-                json!({"code":invite.code,"payload":invite.pairing_payload().map_err(|_| CHANGED)?}),
+                json!({"code":invite.code,"expires_ms":invite.expires_at,"payload":invite.pairing_payload().map_err(|_| CHANGED)?}),
             );
         }
         Op::Accept | Op::Deny => {
@@ -173,9 +235,21 @@ async fn run(cmd: Command) -> Result<Value> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let result = match serde_json::from_reader(io::stdin().lock().take(128 * 1024)) {
-        Ok(cmd) => run(cmd).await,
-        Err(_) => Err("Invalid account command."),
+    const LIMIT: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    let cmd = io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()
+        .filter(|len| *len <= LIMIT as usize)
+        .and_then(|_| serde_json::from_slice::<Command>(&bytes).ok());
+    let result = match cmd {
+        Some(cmd) if matches!(cmd.op, Op::Create | Op::Join) => run(cmd).await,
+        Some(cmd) => tokio::time::timeout(Duration::from_secs(30), run(cmd))
+            .await
+            .unwrap_or(Err("Provider timed out. Refresh before retrying.")),
+        None => Err("Invalid account command."),
     };
     println!("{}", result.unwrap_or_else(|error| json!({"error":error})));
 }

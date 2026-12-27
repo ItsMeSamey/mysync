@@ -1,0 +1,43 @@
+apply plugin: 'com.android.application'
+repositories { google(); mavenCentral() }
+
+def nativeDir = providers.gradleProperty('helpers').getOrElse('../../../../scratch/mypass-kit/android')
+def stage = tasks.register('stageHelpers', Sync) {
+    from(nativeDir) { include 'centeral-provider', 'centeral-account', 'centeral-passwords' }
+    into layout.buildDirectory.dir('helpers/arm64-v8a')
+    rename { name -> "lib${name}.so" }
+    doLast { if (destinationDir.list().length != 3) throw new GradleException('Missing ARM64 helpers') }
+}
+android {
+    namespace = 'com.smallthingz.centeral.syncqa'
+    compileSdk = 37
+    defaultConfig {
+        applicationId = 'com.smallthingz.centeral.syncqa'
+        minSdk = 34
+        targetSdk = 37
+        versionCode = 1
+        versionName = '0.1'
+    }
+    packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ['**/libcenteral-*.so'] } }
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('helpers').get().asFile
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+tasks.named('preBuild').configure { dependsOn stage }
+dependencies {
+    if (project.hasProperty('sharedUiAar')) {
+        implementation files(project.property('sharedUiAar'))
+        implementation 'androidx.appcompat:appcompat:1.7.1'
+        implementation 'androidx.core:core:1.18.0'
+        implementation 'androidx.activity:activity-ktx:1.13.0'
+        implementation 'androidx.recyclerview:recyclerview:1.4.0'
+        implementation 'androidx.emoji2:emoji2:1.4.0'
+        implementation "androidx.drawerlayout:drawerlayout:1.1.1"
+        implementation "androidx.lifecycle:lifecycle-runtime:2.10.0"
+        implementation "androidx.lifecycle:lifecycle-viewmodel:2.10.0"
+        implementation "androidx.savedstate:savedstate:1.4.0"
+        implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+    } else implementation project(':native-ui')
+}

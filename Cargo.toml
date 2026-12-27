@@ -157,7 +157,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 [target.'cfg(target_os = "android")'.dependencies]
 centeral-vpn = { path = "crates/centeral-vpn", default-features = false, optional = true }
 getrandom = { version = "0.4", optional = true }
-rustix = { version = "1.1.4", features = ["fs", "process"], optional = true }
+rustix = { version = "1.1.4", features = ["fs", "net", "process", "event"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "=0.30.13", default-features = false, optional = true }

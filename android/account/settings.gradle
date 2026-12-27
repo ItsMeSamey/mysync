@@ -1,0 +1,4 @@
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+rootProject.name = 'CenteralAccount'
+include ':app', ':native-ui'
+project(':native-ui').projectDir = file('../../../ui')

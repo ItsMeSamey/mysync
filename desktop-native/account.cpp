@@ -39,6 +39,7 @@ class Account : public QWidget {
     Panel progress{Surface::Content};
     QLabel prompt;
     Panel *header = nullptr;
+    int columnWidth() const { return qMax(520, fontMetrics().averageCharWidth()*85); }
     QString owner, currentAccount;
 
     void busy(QString instruction = {})
@@ -302,7 +303,7 @@ class Account : public QWidget {
         auto page = new Panel(Surface::Content);
         const int pad = spacing(*this);
         auto center = new QWidget;
-        center->setMaximumWidth(fontMetrics().averageCharWidth()*85);
+        center->setMaximumWidth(columnWidth());
         auto body = new QVBoxLayout(center);
         body->setContentsMargins(pad*3, pad*3, pad*3, pad*3);
         body->setSpacing(pad*2);
@@ -561,7 +562,15 @@ public:
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
         header = new Panel(Surface::Side, nullptr, QBoxLayout::LeftToRight);
-        auto bar = header->box();
+        auto strip = header->box();
+        strip->setContentsMargins(0,0,0,0);
+        strip->setSpacing(0);
+        auto toolbar = new QWidget;
+        toolbar->setMaximumWidth(columnWidth());
+        strip->addStretch();
+        strip->addWidget(toolbar,1);
+        strip->addStretch();
+        auto bar = new QHBoxLayout(toolbar);
         bar->setContentsMargins(14, 8, 14, 8);
         bar->setSpacing(8);
         auto logo = windowIcon().pixmap(24);

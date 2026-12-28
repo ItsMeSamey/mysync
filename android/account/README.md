@@ -81,3 +81,9 @@ The foreground service owns one watcher. It dispatches only fixed topics. MyPass
 On the phone, run `dumpsys activity provider com.smallthingz.centeral/.Folders check-start` from an authorized Android shell. The provider must be running. For three minutes, paired devices can access a single 4 KiB test file in Centeral's cache. The check grants no access to personal folders.
 
 On the mounted peer, read `Transfer check/roundtrip.txt` and expect `CM-read-check`. Replace the contents with `DC-write-test` without a newline. Run `dumpsys activity provider com.smallthingz.centeral/.Folders check-finish` on the phone. It checks the file locally, reports `verified` on success and removes the share.
+
+## Keyboard events
+
+Build 7 adds a wake channel for the selected dev.mykb keyboard. Set the keyboardSigner Gradle property to the lowercase SHA-256 digest of the intended keyboard signing certificate when the apps use separate certificates. Android enforces the KEYBOARD_EVENTS permission. The provider also checks the UID, package and selected input method.
+
+The existing Central peer service waits for mykb.sync events. It broadcasts an explicit payload-free wake to the keyboard. Only linked, active devices on the same account can provide an offer. The keyboard can request a DC wake or open a single-use loopback forward for a fresh offer. It cannot specify a provider request, peer, port, tunnel or notification payload. A stopped or paused Central service cannot receive events.

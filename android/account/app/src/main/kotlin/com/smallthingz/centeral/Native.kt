@@ -143,6 +143,7 @@ class PeerService : Service() {
             service.outputStream.close()
             folders.start(applicationContext, service)
             Thread { receive(service, open) }.start()
+            Thread { KeyboardEvents.listen(applicationContext, service) }.start()
             Thread {
                 service.waitFor()
                 current.invalidate()

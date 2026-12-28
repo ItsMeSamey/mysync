@@ -9,7 +9,10 @@
     <permission android:name="${applicationId}.permission.SYNC" android:protectionLevel="signature"/>
     <uses-permission android:name="${applicationId}.permission.SYNC"/>
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+    <permission android:name="${applicationId}.permission.KEYBOARD_EVENTS"
+        android:protectionLevel="signature|knownSigner" android:knownCerts="${keyboardSigner}"/>
     <queries>
+        <package android:name="dev.mykb"/>
         <package android:name="dev.myfm"/>
         <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
@@ -35,6 +38,8 @@
         <service android:name="app.smallthingz.trash.TrashExpiry" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE"/>
         <activity android:name=".FolderAccess" android:exported="true" android:excludeFromRecents="true"/>
         <activity android:name=".ChooseFolder" android:exported="true" android:excludeFromRecents="true"/>
+        <provider android:name=".KeyboardEvents" android:authorities="${applicationId}.keyboard"
+            android:permission="${applicationId}.permission.KEYBOARD_EVENTS" android:exported="true"/>
         <provider android:name=".Folders" android:authorities="${applicationId}.folders"
             android:exported="true" android:grantUriPermissions="false"/>
         <provider android:name=".Passwords" android:authorities="${applicationId}.passwords"

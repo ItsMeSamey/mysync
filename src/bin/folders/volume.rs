@@ -213,7 +213,27 @@ fn join(path: &str, leaf: &str) -> String {
         format!("{path}/{leaf}")
     }
 }
-fn serve(root: &File, input: &V) -> R<V> {
+fn hash_pinned(file: &File, size: u64, start: std::time::Instant, deadline: std::time::Duration) -> R<String> {
+    use sha2::{Digest, Sha256};
+    require(size <= super::DIGEST_MAX && start.elapsed() < deadline)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; (128 * 1024).min(size as usize)];
+    let mut pos = 0;
+    while pos < size {
+        require(start.elapsed() < deadline)?;
+        let len = (size - pos).min(buffer.len() as u64) as usize;
+        let got = file.read_at(&mut buffer[..len], pos)?;
+        require(got > 0)?;
+        hash.update(&buffer[..got]);
+        pos += got as u64;
+    }
+    // A bounded EOF sentinel catches concurrent growth, including empty files.
+    let mut sentinel = [0u8; 1];
+    require(start.elapsed() < deadline && file.read_at(&mut sentinel, size)? == 0)?;
+    require(start.elapsed() < deadline)?;
+    Ok(hex::encode(hash.finalize()))
+}
+fn serve(root: &File, input: &V, allow_digest: bool) -> R<V> {
     let base = fs::fstat(root)?;
     if input["approve"] == true {
         return Ok(json!({"binding":token(&base)}));
@@ -238,10 +258,11 @@ fn serve(root: &File, input: &V) -> R<V> {
     let q = &input["request"];
     require(valid(q))?;
     let op = q["op"].as_str().ok_or("op")?;
+    require(op != "digest" || allow_digest)?;
     // Only the local host chooses the scope, never the peer request.
     let whole = input["whole"] == true;
     let edit = input["edit"] == true;
-    require(edit || matches!(op, "read" | "stat" | "list"))?;
+    require(edit || matches!(op, "read" | "stat" | "list" | "digest"))?;
     let (f, st, path) = resolve(
         root,
         &base,
@@ -250,7 +271,14 @@ fn serve(root: &File, input: &V) -> R<V> {
         whole,
     )?;
     match op {
-        "stat" => Ok(item(&path, &st, edit, whole)),
+        "stat" => {
+            let mut out = item(&path, &st, edit, whole);
+            if allow_digest && !directory(&st) && st.st_size >= 0 && st.st_size as u64 <= super::DIGEST_MAX {
+                out["digestVersion"] = json!(thumb_version(&st));
+            }
+            Ok(out)
+        },
+
         "list" if directory(&st) => {
             let mut result = vec![];
             for entry in Dir::read_from(&f)? {
@@ -271,6 +299,17 @@ fn serve(root: &File, input: &V) -> R<V> {
                 result.push(item(&join(&path, s), &stat, edit, whole));
             }
             Ok(V::Array(result))
+        }
+        "digest" if !directory(&st) => {
+            let size = q["size"].as_u64().ok_or("size")?;
+            require(st.st_size >= 0 && st.st_size as u64 == size && q["version"] == thumb_version(&st))?;
+            let start = std::time::Instant::now();
+            let deadline = std::time::Duration::from_secs(8);
+            let hash = hash_pinned(&f, size, start, deadline)?;
+            require(q["version"] == thumb_version(&fs::fstat(&f)?))?;
+            let (_, now, _) = resolve(root, &base, input["node"].as_str().ok_or("node")?, false, whole)?;
+            require(start.elapsed() < deadline && q["version"] == thumb_version(&now))?;
+            Ok(json!({"id":q["id"],"size":size,"version":q["version"],"sha256":hash}))
         }
         "read" if !directory(&st) => {
             let mut bytes = vec![0; q["length"].as_u64().ok_or("size")? as usize];
@@ -368,7 +407,7 @@ pub(super) fn android_files(user: u32, mut input: V) -> R<V> {
     )?);
     input["whole"] = json!(true);
     input["edit"] = json!(true);
-    serve(&root, &input)
+    serve(&root, &input, false)
 }
 
 fn volume_root(input: &V) -> R<File> {
@@ -387,8 +426,23 @@ fn volume_root(input: &V) -> R<File> {
         Mode::empty(),
     )?))
 }
+fn verify_digest_binding(root: &File, input: &V, start: std::time::Instant) -> R<()> {
+    let base = fs::fstat(root)?;
+    require(input["binding"] == token(&base))?;
+    let (_, now, _) = resolve(root, &base, input["node"].as_str().ok_or("node")?, false,
+        input["whole"] == true)?;
+    require(start.elapsed() < std::time::Duration::from_secs(8) &&
+        input["request"]["version"] == thumb_version(&now))
+}
 pub(super) fn dispatch(input: &V) -> R<V> {
-    serve(&volume_root(input)?, input)
+    let start = std::time::Instant::now();
+    let result = serve(&volume_root(input)?, input, true)?;
+    if input["request"]["op"] == "digest" {
+        // Reopen the live mount path, not just the held root FD. The local
+        // grant binding and final object version must still match.
+        verify_digest_binding(&volume_root(input)?, input, start)?;
+    }
+    Ok(result)
 }
 
 // Local-only capability handoff. The peer protocol never carries socket
@@ -601,7 +655,7 @@ mod tests {
         io::write(docs.join("a"), b"private")?;
         io::hard_link(docs.join("a"), docs.join("b"))?;
         let root = File::open(&temp)?;
-        let binding = serve(&root, &json!({"approve":true}))?["binding"]
+        let binding = serve(&root, &json!({"approve":true}), true)?["binding"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -610,6 +664,7 @@ mod tests {
             serve(
                 &root,
                 &json!({"binding":binding,"node":node,"edit":edit,"request":request}),
+                true,
             )
         };
         let base = format!("{binding}/");
@@ -623,7 +678,13 @@ mod tests {
         assert!(query(&base, true, create.clone()).is_err());
         assert!(query(folder, true, json!({"op":"delete"})).is_err());
         let item = query(folder, true, create.clone())?;
+        assert!(item.get("digestVersion").is_none());
         let file = item["node"].as_str().unwrap();
+        use sha2::Digest;
+        let empty=query(file,false,json!({"op":"stat"}))?;
+        let empty_version=empty["digestVersion"].as_str().unwrap();
+        assert_eq!(query(file,false,json!({"op":"digest","size":0,"version":empty_version}))?["sha256"],hex::encode(sha2::Sha256::digest(b"")));
+        assert!(query(folder,false,list.clone())?[0].get("digestVersion").is_none());
         assert!(query(folder, true, create).is_err());
         let write = json!({"op":"write","offset":0,"hex":"616263"});
         assert!(query(file, false, write.clone()).is_err());
@@ -633,6 +694,53 @@ mod tests {
             query(file, false, json!({"op":"read","offset":0,"length":4}))?["hex"],
             "6162"
         );
+        let current = query(file, false, json!({"op":"stat"}))?;
+        let version = current["digestVersion"].as_str().unwrap();
+        let req = json!({"op":"digest","size":2,"version":version});
+        let pin=File::open(docs.join("note.txt"))?;
+        let now=std::time::Instant::now();
+        let limit=std::time::Duration::from_secs(8);
+        assert_eq!(hash_pinned(&pin,2,now,limit)?,hex::encode(sha2::Sha256::digest(b"ab")));
+        assert!(hash_pinned(&pin,1,now,limit).is_err()); // bounded extra byte
+        assert!(hash_pinned(&pin,3,now,limit).is_err()); // premature EOF
+        assert!(hash_pinned(&pin,2,now,std::time::Duration::ZERO).is_err());
+        let binding_check=json!({"binding":binding,"node":file,"request":{"op":"digest","id":"handle","size":2,"version":version}});
+        verify_digest_binding(&root,&binding_check,std::time::Instant::now())?;
+        // Different synthetic root represents changed mount binding without
+        // actual platform mount access.
+        assert!(verify_digest_binding(&File::open(&docs)?,&binding_check,std::time::Instant::now()).is_err());
+
+        let elevated=json!({"binding":binding,"node":file,"edit":true,"whole":true,"request":{"op":"stat","id":"handle"}});
+        assert!(serve(&root,&elevated,false)?.get("digestVersion").is_none());
+        let mut denied=elevated.clone();denied["request"]=json!({"op":"digest","id":"handle","size":2,"version":version});
+        assert!(serve(&root,&denied,false).is_err());
+        use sha2::Sha256;
+        assert_eq!(query(file,false,req.clone())?,
+            json!({"id":"handle","size":2,"version":version,"sha256":hex::encode(Sha256::digest(b"ab"))}));
+        assert!(query(folder,false,req.clone()).is_err());
+        let mut wrong=req.clone();wrong["size"]=json!(3);
+        assert!(query(file,false,wrong).is_err());
+        query(file,true,json!({"op":"write","offset":0,"hex":"6364"}))?;
+        assert!(query(file,false,req.clone()).is_err());
+        assert!(verify_digest_binding(&root,&binding_check,std::time::Instant::now()).is_err());
+        let current=query(file,false,json!({"op":"stat"}))?;
+        let cap=super::super::DIGEST_MAX;
+        assert!(query(file,false,json!({"op":"digest","size":cap+1,"version":current["digestVersion"]})).is_err());
+        // A sparse oversized file exercises the admission limit without
+        // allocating data; no reading/hashing of the oversized object.
+        let oversized=query(folder,true,json!({"op":"create","name":"large","mime":"application/octet-stream"}))?;
+        let large=oversized["node"].as_str().unwrap();
+        std::fs::OpenOptions::new().write(true).open(docs.join("large"))?.set_len(cap+1)?;
+        assert!(query(large,false,json!({"op":"stat"}))?.get("digestVersion").is_none());
+        query(large,true,json!({"op":"delete"}))?;
+        let replaced=query(folder,true,json!({"op":"create","name":"replace","mime":"application/octet-stream"}))?;
+        let old=replaced["node"].as_str().unwrap();
+        let old_version=query(old,false,json!({"op":"stat"}))?["digestVersion"].clone();
+        // Retain the original inode under another name so the replacement
+        // cannot reuse its inode number.
+        std::fs::rename(docs.join("replace"),docs.join("original"))?;
+        io::write(docs.join("replace"),b"")?;
+        assert!(query(old,false,json!({"op":"digest","size":0,"version":old_version})).is_err());
         io::write(docs.join("taken"), b"existing")?;
         for name in ["taken", "../escape", "secrets", ".hidden"] {
             assert!(query(file, true, json!({"op":"rename","name":name})).is_err());
@@ -649,18 +757,19 @@ mod tests {
         assert!(
             serve(
                 &root,
-                &json!({"binding":"stale","node":base,"request":list})
+                &json!({"binding":"stale","node":base,"request":list}), true
             )
             .is_err()
         );
         let check = json!({"binding":binding,"whole":true,"edit":true,
             "trashPaths":["Documents/notes.txt","../secret",".ssh/id_rsa",".MyFM-Trash/foo"]});
-        assert_eq!(serve(&root, &check)?, json!([true, false, false, false]));
+        assert_eq!(serve(&root, &check, false)?, json!([true, false, false, false]));
         let account = |node: &str, mut request: V| {
             request["id"] = json!("handle");
             serve(
                 &root,
                 &json!({"binding":binding,"node":node,"edit":true,"whole":true,"request":request}),
+                false,
             )
         };
         let file = account(

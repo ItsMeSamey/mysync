@@ -24,6 +24,7 @@ fn line() -> R<V> {
     Ok(serde_json::from_slice(&data)?)
 }
 const BLOCK: u64 = 262144;
+const DIGEST_MAX: u64 = 256 * 1024 * 1024;
 const THUMBNAIL_EDGE: u64 = 128;
 const THUMBNAIL_MAX: usize = 96 * 1024;
 fn thumbnail_version(v: &V) -> bool {
@@ -32,6 +33,17 @@ fn thumbnail_version(v: &V) -> bool {
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+fn digest_reply(result: &V, q: &V, remote_id: &str) -> R<V> {
+    if result.as_object().is_some_and(|o| o.len() == 4)
+        && result["id"] == q["id"] && result["size"] == q["size"]
+        && result["version"] == q["version"] && thumbnail_version(&result["sha256"])
+    {
+        Ok(json!({"id":remote_id,"size":result["size"],"version":result["version"],
+            "sha256":result["sha256"]}))
+    } else {
+        Err("invalid digest receipt".into())
+    }
 }
 fn thumbnail_reply(result: &V, q: &V) -> Result<Vec<u8>, &'static str> {
     if let Some(code) = result["error"].as_str() {
@@ -137,6 +149,11 @@ fn valid(q: &V) -> bool {
     match q["op"].as_str() {
         Some("list" | "stat" | "delete" | "mount" | "unmount" | "trash" | "restore") => n == 2,
         Some("read") => n == 4 && q["length"].as_u64().is_some_and(range),
+        Some("digest") => {
+            n == 4
+                && thumbnail_version(&q["version"])
+                && q["size"].as_u64().is_some_and(|s| s <= DIGEST_MAX)
+        }
         Some("thumbnail") => {
             n == 4 && q["edge"].as_u64() == Some(THUMBNAIL_EDGE) && thumbnail_version(&q["version"])
         }
@@ -445,6 +462,20 @@ fn item(v: &V, prefix: &str, root: bool) -> R<V> {
     }
     Ok(out)
 }
+// This helper implements both the stat advertisement and matching digest
+// request. Old hosts omit the capability; list/create never expose it.
+fn stat_item(v: &V, prefix: &str) -> R<V> {
+    let mut out = item(v, prefix, true)?;
+    if let Some(version) = v.get("digestVersion") {
+        if v["mime"] == DIR || v["trashed"] == true || !thumbnail_version(version)
+            || !v["size"].as_u64().is_some_and(|s| s <= DIGEST_MAX)
+        {
+            return Err("invalid digest capability".into());
+        }
+        out["digestVersion"] = version.clone();
+    }
+    Ok(out)
+}
 fn localize(q: &mut V, prefix: &str) -> R<()> {
     for key in ["id", "parent"] {
         if let Some(v) = q.get_mut(key) {
@@ -539,6 +570,7 @@ async fn run() -> R<()> {
     }
     let result = result?;
     let reply = match op.as_str() {
+        "digest" => digest_reply(&result, &q, &id)?,
         "read" => {
             let bytes = hex::decode(result["hex"].as_str().ok_or("data")?)?;
             if bytes.len() as u64 > q["length"].as_u64().unwrap() {
@@ -574,7 +606,7 @@ async fn run() -> R<()> {
         }
         "mount" | "unmount" => mount_reply(&result, prefix)?,
         "create" | "rename" => item(&result, prefix, false)?,
-        "stat" if result["id"] == q["id"] => item(&result, prefix, true)?,
+        "stat" if result["id"] == q["id"] => stat_item(&result, prefix)?,
         _ => return Err("operation failed".into()),
     };
     println!("{}", reply);
@@ -632,6 +664,43 @@ mod tests {
         assert_eq!(listed["trashed"], true);
         assert_eq!(listed["trashedAt"], 145);
         assert_eq!(listed["originalName"], "Notes");
+    }
+
+    #[test]
+    fn digest_bounds_and_exact_receipt() {
+        let v = "a".repeat(64);
+        let mut req = json!({"op":"digest","id":"file","size":DIGEST_MAX,"version":v});
+        assert!(valid(&req));
+        req["size"] = json!(DIGEST_MAX + 1);
+        assert!(!valid(&req));
+        req["size"] = json!(0);
+        assert!(valid(&req));
+        req["version"] = json!("../file");
+        assert!(!valid(&req));
+        req["version"] = json!(v);
+        let mut result = json!({"id":"file","size":0,"version":v,"sha256":"b".repeat(64)});
+        assert_eq!(digest_reply(&result, &req, "peer.file").unwrap()["id"], "peer.file");
+        for (field, value) in [("id",json!("other")),("size",json!(1)),("version",json!("c".repeat(64))),
+            ("sha256",json!("not a hash")),("extra",json!(true))] {
+            let mut changed=result.clone(); changed[field]=value;
+            assert!(digest_reply(&changed,&req,"peer.file").is_err());
+        }
+        result.as_object_mut().unwrap().remove("id");
+        assert!(digest_reply(&result,&req,"peer.file").is_err());
+        let mut file = json!({"id":"file","name":"note.txt","mime":"text/plain","size":10,
+            "digestVersion":v});
+        assert!(item(&file,"peer",false).unwrap().get("digestVersion").is_none());
+        assert_eq!(stat_item(&file,"peer").unwrap()["digestVersion"], v);
+        file["size"] = json!(DIGEST_MAX+1);
+        assert!(stat_item(&file,"peer").is_err());
+        file["size"] = json!(10);file["mime"] = json!(DIR);
+        assert!(stat_item(&file,"peer").is_err());
+        file["mime"] = json!("text/plain");file["trashed"] = json!(true);
+        assert!(stat_item(&file,"peer").is_err());
+        file["trashed"]=json!(false);file["digestVersion"]=json!("bad");
+        assert!(stat_item(&file,"peer").is_err());
+        file.as_object_mut().unwrap().remove("digestVersion");
+        assert!(stat_item(&file,"peer").unwrap().get("digestVersion").is_none());
     }
 
     #[test]

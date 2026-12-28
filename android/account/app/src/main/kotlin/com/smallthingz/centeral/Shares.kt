@@ -22,6 +22,29 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit.SECONDS
 
+private const val DIGEST_LIMIT = 256L * 1024 * 1024
+private val digestHex = Regex("[a-f0-9]{64}")
+
+private fun digestSize(json: JSONObject): Long {
+    val value = json.opt("size")
+    require(value is Int || value is Long)
+    return (value as Number).toLong().also { require(it in 0L..DIGEST_LIMIT) }
+}
+
+internal fun digestRequestSize(request: JSONObject): Long {
+    require(request.length()==4 && request.opt("op")=="digest" &&
+        (request.opt("id") as? String)?.isNotEmpty()==true &&
+        (request.opt("version") as? String)?.matches(digestHex)==true)
+    return digestSize(request)
+}
+internal fun checkedDigestReceipt(request: JSONObject, receipt: JSONObject): JSONObject {
+    val size = digestRequestSize(request)
+    check(receipt.length()==4 && receipt.opt("id")==request.opt("id") &&
+        digestSize(receipt)==size && receipt.opt("version")==request.opt("version") &&
+        (receipt.opt("sha256") as? String)?.matches(digestHex)==true)
+    return receipt
+}
+
 private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS, Doc.COLUMN_LAST_MODIFIED)
 
 // Android document grants may outlive the provider process. Keep the mapping
@@ -354,6 +377,21 @@ internal class Shares(app: Context, private val account: String) {
             db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
             return@synchronized JSONObject().put("ok", true)
         }
+        if(request.getString("op")=="digest") {
+            require(id!=root && grant.getString("tree").startsWith("volume:"))
+            digestRequestSize(request)
+            val key=grant.getString("tree")
+            // Public native volumes only. The helper opens the pinned inode,
+            // revalidates its version and live mount after hashing, and runs
+            // in the existing bounded publicVolume subprocess.
+            val receipt=checkedDigestReceipt(request,JSONObject(context.publicVolume(key,false,command,whole)))
+            val current=context.shareableVolumes(false).singleOrNull { it.sharedKey()==key }?.directory
+            check(prefs.getString(prefix+root,null)==grant.toString() && publicStorageEnabled() &&
+                current!=null && current.absoluteFile==current.canonicalFile &&
+                current.absolutePath==command.getString("base"))
+            check(!whole || !prefs.contains(blocked(key)) && FolderGrants(context).active(account))
+            return@synchronized receipt
+        }
         if(request.getString("op")=="thumbnail") {
             require(id!=root && grant.getString("tree").startsWith("volume:"))
             thumbnailRequest(request)
@@ -372,13 +410,18 @@ internal class Shares(app: Context, private val account: String) {
             else context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command, whole)
         fun export(item: JSONObject): JSONObject {
             val path = item.remove("node") as String
-            if (path == "$binding/") return item.put("id", root).put("name", grant.getString("name"))
+            if (path == "$binding/") return item.apply { remove("digestVersion") }.put("id", root).put("name", grant.getString("name"))
             val extension=item.getString("name").substringAfterLast('.',"").lowercase()
             val thumbMime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
             if (!grant.getString("tree").startsWith("volume:") ||
                 !java.io.File(context.applicationInfo.nativeLibraryDir,"libcenteral-folders.so").canExecute() ||
                 thumbMime==null || !(thumbMime.startsWith("image/") || thumbMime.startsWith("video/") || thumbMime=="application/pdf"))
                 item.remove("thumbnailVersion")
+            // The elevated root-provider path is not qualified for this
+            // receipt; SAF document rows never advertise it either.
+            if (request.getString("op")!="stat" || !grant.getString("tree").startsWith("volume:") ||
+                !java.io.File(context.applicationInfo.nativeLibraryDir,"libcenteral-folders.so").canExecute())
+                item.remove("digestVersion")
             if (canTrash && item.optBoolean("delete")) item.put("trash", true)
             val child = handle(root, path)
             db.execSQL("INSERT OR REPLACE INTO ids(root,handle,doc) VALUES(?,?,?)", arrayOf(root, child, path))
@@ -534,6 +577,7 @@ internal class Shares(app: Context, private val account: String) {
         val entry = requireNotNull(prefs.getString(prefix + root, null))
         val grant = JSONObject(entry)
         if (grant.has("binding")) return volume(root, grant, request)
+        require(op!="digest") // SAF has no exact pinned native volume version.
         val tree = Uri.parse(grant.getString("tree"))
         if (op !in setOf("list", "stat", "read", "thumbnail")) return synchronized(lock) {
             require(prefs.getString(prefix + root, null) == entry && JSONObject(entry).optBoolean("writable"))

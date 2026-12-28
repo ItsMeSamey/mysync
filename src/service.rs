@@ -5107,9 +5107,10 @@ impl CenteralService {
                     platform,
                     signature,
                 ) {
-                    let (trusted, same_account) = {
+                    let (trusted, same_account, device_enrolled) = {
                         let mut state = self.state.lock().await;
                         let same_account = account_public_key == &state.local_public_key;
+                        let mut device_enrolled = false;
                         let own_device = if same_account {
                             if let Some(index) = state
                                 .devices
@@ -5146,12 +5147,40 @@ impl CenteralService {
                                     true
                                 }
                             } else {
-                                // Account-key possession proves the stable account identity but
-                                // does not enroll an unknown transport. Every linked device also
-                                // receives the account key today, so auto-enrollment here would let
-                                // a revoked device generate a fresh transport key and bypass
-                                // revocation. Fresh transports must complete explicit pairing.
-                                false
+                                // The account-key signature authorizes this device. Preserve a
+                                // revoked exact identity, but do not require a second pairing or
+                                // passphrase when the account key is already present.
+                                if state.devices.len() >= MAX_ACCOUNT_DEVICES {
+                                    false
+                                } else {
+                                    let now = unix_millis();
+                                    let enrolled = DeviceRecord {
+                                        id: device_id.clone(),
+                                        name: device_name.clone(),
+                                        platform: platform.clone(),
+                                        added_at: now,
+                                        last_seen_at: now,
+                                        current: false,
+                                        revoked: false,
+                                    };
+                                    state.devices.push(enrolled.clone());
+                                    let event_rollback = broadcast_event_with_rollback(
+                                        &mut state,
+                                        Event::DeviceChanged(enrolled),
+                                    );
+                                    if let Err(error) = self.persist(&state) {
+                                        state.devices.pop();
+                                        restore_broadcast_events(&mut state, event_rollback);
+                                        tracing::error!(
+                                            %error,
+                                            "failed to persist account-authorized device; rolled back enrollment"
+                                        );
+                                        false
+                                    } else {
+                                        device_enrolled = true;
+                                        true
+                                    }
+                                }
                             }
                         } else {
                             false
@@ -5163,6 +5192,7 @@ impl CenteralService {
                                         && person.status == ConnectionStatus::Connected
                                 }),
                             same_account,
+                            device_enrolled,
                         )
                     };
                     let (mapping_bound, mapping_inserted) = {
@@ -5254,6 +5284,9 @@ impl CenteralService {
                     if mapping_inserted {
                         self.notify_authenticated_route_changed(peer, account_public_key)
                             .await;
+                    }
+                    if device_enrolled {
+                        self.broadcast_devices().await;
                     }
                     self.send_pending_connection_request(peer, account_public_key)
                         .await;
@@ -53626,7 +53659,7 @@ fn account_device_proofs_bind_the_transport_key_to_the_account() {
 }
 
 #[tokio::test]
-async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
+async fn signed_unknown_same_account_transport_is_auto_enrolled() {
     let temp = tempfile::tempdir().unwrap();
     let account_seed = [51; 32];
     let account = SigningKey::from_bytes(&account_seed);
@@ -53683,11 +53716,15 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
         .await;
 
     let state = service.state.lock().await;
-    assert!(!state.devices.iter().any(|entry| entry.id == device_id));
+    let enrolled = state.devices.iter().find(|entry| entry.id == device_id).unwrap();
+    assert_eq!(enrolled.name, device_name);
+    assert_eq!(enrolled.platform, platform);
+    assert!(!enrolled.current);
+    assert!(!enrolled.revoked);
     drop(state);
     assert_eq!(
         service.peer_account_id(device.public_key),
-        hex::encode(device.public_key)
+        account_id
     );
 }
 

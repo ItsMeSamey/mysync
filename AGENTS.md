@@ -29,8 +29,9 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
 - The 32-byte Ed25519 account key is the public connection ID. Linked devices
   use separate transport keys and receive the account seed only over an
   encrypted, single-use pairing exchange.
-- Unknown physical peers are never account connections. Connection approval is
-  represented by explicit encrypted request/decision frames.
+- A device with a valid account-key signature may join that same account
+  automatically. Other account connections still require explicit encrypted
+  request/decision frames.
 - Own devices are implicitly authorized. Accounts and groups require explicit
   resource/tunnel grants; group writes require Admin or Member.
 - `registry.json` is XChaCha20-Poly1305 encrypted in production with a key

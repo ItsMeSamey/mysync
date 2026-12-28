@@ -12,6 +12,7 @@ struct ApprovedPairing {
 }
 
 pub(crate) struct OwnedMeshPair {
+    private_enrollment_fixture: bool,
     pair: OwnedGoodputPair,
     temporary_started: bool,
     temporary_index: usize,
@@ -36,6 +37,7 @@ impl OwnedMeshPair {
     pub(crate) fn new() -> Result<Self, String> {
         Ok(Self {
             pair: OwnedGoodputPair::new()?,
+            private_enrollment_fixture: false,
             temporary_started: false,
             temporary_index: 2,
             runtime_backed: false,
@@ -56,6 +58,15 @@ impl OwnedMeshPair {
         })
     }
 
+    /// Actual fixture-only capability on both original Providers before
+    /// their first encrypted Hello. All other pair setups keep it disabled.
+    pub(crate) fn enable_enrollment_fixture(&mut self) -> Result<(), String> {
+        if !self.pair.startups.is_empty() || self.pair.shutdown_started || self.private_enrollment_fixture {
+            return Err("enrollment fixture must be selected before setup".into());
+        }
+        self.private_enrollment_fixture = true;
+        Ok(())
+    }
     pub(crate) fn pair(&self) -> &OwnedGoodputPair {
         &self.pair
     }
@@ -121,6 +132,9 @@ impl OwnedMeshPair {
         )?
         .with_network(network)
         .with_pairing_seed(Some(seed));
+        if self.private_enrollment_fixture {
+            service.enrollment_control.enable_private_fixture();
+        }
         // Retain the actual service before setters or IPC bind can fail.
         self.pair.services.push(service);
         self.pair.services[index]

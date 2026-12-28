@@ -488,6 +488,7 @@ mod retained_bind;
 mod runtime_retirement;
 mod reserved_registry_guard;
 mod reserved_admission;
+mod bettermail_registration;
 #[cfg(test)]
 mod runtime_retirement_integration_tests;
 pub use runtime_retirement::{RetirementRecord, RetirementStatus};
@@ -4233,6 +4234,7 @@ pub struct CenteralService {
     legacy_folder_ingress: Arc<legacy_folder_ingress::Runtime>,
     vpn_host_availability: Arc<vpn_host_availability::Runtime>,
     managed_runtime: Arc<managed_sync_runtime::ManagedRuntime>,
+    bettermail_registration: Arc<bettermail_registration::Runtime>,
     managed_execution: Option<Arc<managed_sync_runtime::ExecutionAdmission>>,
     native_execution_request: Option<native_folder_sessions::RequestOwner>,
     base_path: PathBuf,
@@ -4568,6 +4570,7 @@ impl CenteralService {
             mesh: Arc::default(),
             vpn_host_availability: Arc::default(),
             managed_runtime: Arc::new(managed_sync_runtime::ManagedRuntime::default()),
+            bettermail_registration: Arc::default(),
             managed_execution: None,
             native_execution_request: None,
             #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
@@ -18090,6 +18093,7 @@ impl Handler for CenteralService {
                 {
                     return rejected("app_registration", "invalid app name or protocol list");
                 }
+                let raw_protocol_count = registration.protocols.len();
                 let mut protocols = registration.protocols;
                 protocols.sort();
                 protocols.dedup();
@@ -18099,6 +18103,11 @@ impl Handler for CenteralService {
                     display_name: display_name.into(),
                     protocols,
                 };
+                match self.bettermail_registration.legacy_disposition(self,&state,&app,raw_protocol_count) {
+                    bettermail_registration::LegacyDisposition::Ordinary => (),
+                    bettermail_registration::LegacyDisposition::Preserve(original) => return Response::App(original),
+                    bettermail_registration::LegacyDisposition::Deny => return rejected("bettermail_registration","Original BetterMail registration review required"),
+                }
                 if state.apps.iter().any(|existing| existing == &app) {
                     self.tcp_v2.allow_app(app_id);
                     self.persistent_udp.allow_app(app_id);

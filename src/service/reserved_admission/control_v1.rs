@@ -147,6 +147,11 @@ fn incoming_route(svc:&CenteralService,s:&ServiceState,peer:[u8;32])->Option<Pee
 }
 fn local_capture(svc:&CenteralService,s:&ServiceState,app:&str,peer:[u8;32],role:Role,
     revision:Option<u64>)->Option<EnrollmentAdmissionV1>{
+    // BetterMail's exact actual local reviewed registration owner is a
+    // prerequisite in addition to the existing typed provider/peer grant.
+    // Metadata, generic OS-user app label, or a new owner cannot activate it.
+    if app==super::super::bettermail_registration::APP &&
+        svc.bettermail_registration.current_original(svc,s).is_none(){return None;}
     let stamp=capture_owner(svc,s,app)?;
     let route=capability_route(svc,s,peer)?;
     Some(EnrollmentAdmissionV1{account:stamp.account,local_device:stamp.local_device,owner_epoch:stamp.owner_epoch,

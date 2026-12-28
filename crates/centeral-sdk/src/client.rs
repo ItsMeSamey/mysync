@@ -1254,7 +1254,7 @@ impl Client {
             .map_err(|_| Error::Protocol("IPC request timed out".into()))?
     }
 
-    fn ensure_pinned_folder_endpoint(&self) -> Result<()> {
+    pub(crate) fn ensure_pinned_folder_endpoint(&self) -> Result<()> {
         if self.pinned_endpoint.is_none() {
             return Err(Error::Protocol(
                 "live folder reads require the original pinned Provider".into(),

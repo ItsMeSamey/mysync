@@ -132,6 +132,14 @@ async fn observation(
     let AndroidUploadNativeEvent::Observation(notice) = next(actor).await? else {
         return Err("Owned actor expected original observation".into());
     };
+    submit_observation_notice(actor, original, kind, notice).await
+}
+async fn submit_observation_notice(
+    actor: &AndroidUploadHostActor,
+    original: &Observed,
+    kind: &str,
+    notice: crate::service::android_upload_host_actor::AndroidUploadObservationNotice,
+) -> Result<()> {
     require(notice.kind == kind, "Owned actor observation kind changed")?;
     let json = serde_json::to_value(&notice).map_err(fail)?;
     require(
@@ -155,10 +163,35 @@ async fn host_work(
     actor: &AndroidUploadHostActor,
     original: &Observed,
     ce: &Path,
+    broker: ChildOwner,
+    original_session: &str,
+    account: &str,
+    instance: &str,
+) -> Result<()> {
+    host_work_with_cleanup(actor, original, ce, broker, original_session, account, instance, None).await
+}
+async fn host_work_with_cleanup(
+    actor: &AndroidUploadHostActor,
+    original: &Observed,
+    ce: &Path,
+    broker: ChildOwner,
+    original_session: &str,
+    account: &str,
+    instance: &str,
+    cleanup: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<()> {
+    host_work_for_expected(actor,original,ce,broker,original_session,account,instance,cleanup,true).await
+}
+async fn host_work_for_expected(
+    actor: &AndroidUploadHostActor,
+    original: &Observed,
+    ce: &Path,
     mut broker: ChildOwner,
     original_session: &str,
     account: &str,
     instance: &str,
+    mut cleanup: Option<tokio::sync::oneshot::Receiver<()>>,
+    expect_transfer: bool,
 ) -> Result<()> {
     let AndroidUploadNativeEvent::Session(AndroidUploadSessionEvent::Open(open)) =
         next(actor).await?
@@ -177,6 +210,23 @@ async fn host_work(
         "Owned host Open binding changed",
     )?;
     let attempt = open.attempt;
+    // A fixture caller may fail before an external effect. Retire only
+    // this actual native never-dispatched original, no reconstructed lease.
+    if let Some(signal) = cleanup.as_mut() {
+        match signal.try_recv() {
+            Ok(()) => {
+                actor.retire_session(&attempt)?;
+                require(actor.retire_setup(&attempt).await?, "Owned original no-effect retirement failed")?;
+                let settled = actor.session_settlement_status(&attempt).await?.ok_or("Owned exact no-effect settlement absent")?;
+                require(settled.lease.is_none() && settled.ack_digest.is_none() && settled.native_workers_joined, "Owned no-effect receipt changed")?;
+                actor.acknowledge_session_settlement(&settled).await?;
+                broker.finish(false)?;
+                return Err("Owned production PC failed before external Open".into());
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => cleanup = None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+    }
     let mut journal = OwnedJournal::new(ce, &attempt)?;
     let header = serde_json::to_vec(&serde_json::json!({
         "format":"centeral.myfm-upload-host.v1","attempt":attempt,"grant":original.grant,
@@ -241,7 +291,17 @@ async fn host_work(
     let mut commit = 0usize;
     let mut forget = 0usize;
     loop {
-        match next(actor).await? {
+        let event = if let Some(signal) = cleanup.as_mut() {
+            tokio::select! {
+                result = signal => {
+                    if result.is_ok() { actor.retire_session(&attempt)?; }
+                    None
+                }
+                event = next(actor) => Some(event?),
+            }
+        } else { Some(next(actor).await?) };
+        let Some(event) = event else { cleanup = None; continue; };
+        match event {
             AndroidUploadNativeEvent::Session(AndroidUploadSessionEvent::Work(work)) => {
                 require(
                     work.attempt == attempt
@@ -363,10 +423,10 @@ async fn host_work(
                     retired == attempt,
                     "Owned actor retirement original changed",
                 )?;
-                require(
-                    begin == 1 && chunks == 3 && commit == 1 && forget == 1,
-                    "Owned host actual transfer counts changed",
-                )?;
+                // Always retire the actual original broker/queue before
+                // reporting a partial-transfer test failure.
+                let counts_ok = if expect_transfer { begin == 1 && chunks == 3 && commit == 1 && forget == 1 }
+                    else { begin == 0 && chunks == 0 && commit == 0 && forget == 0 };
                 broker.submit(ipc::Outgoing::Close { lease: &lease }, &[])?;
                 let Incoming::Retirement { receipt } = broker.settle().await? else {
                     return Err("Owned broker retirement absent".into());
@@ -419,6 +479,7 @@ async fn host_work(
                 actor.acknowledge_session_settlement(&settlement).await?;
                 broker.finish(true)?;
                 eprintln!("owned dedicated actual broker ACK and native session joined");
+                require(counts_ok, "Owned host actual transfer counts changed")?;
                 return Ok(());
             }
             _ => return Err("Owned actor unexpected event while active".into()),
@@ -835,3 +896,6 @@ async fn actual_dedicated_actor_encrypted_pc_to_mit_store() {
         "Owned actual dedicated actor failed: {result:?}"
     );
 }
+
+#[path = "android_upload_production_helper_tests.rs"]
+mod production_helper;

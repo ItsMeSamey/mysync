@@ -495,7 +495,19 @@ fn localize(q: &mut V, prefix: &str) -> R<()> {
 #[path = "folders/volume.rs"]
 mod volume;
 
+#[cfg(target_os = "linux")]
+#[path = "folders/linked_upload_v1.rs"]
+mod linked_upload_v1;
+
 async fn run() -> R<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--linked-upload-v1"]) {
+        return linked_upload_v1::run(false).await.map_err(Into::into);
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--linked-upload-v1-status"]) {
+        return linked_upload_v1::run(true).await.map_err(Into::into);
+    }
     #[cfg(all(feature = "mesh-core", target_os = "android"))]
     if std::env::args().skip(1).eq(["--volume-thumbnail"]) {
         volume::thumbnail_descriptor(&line()?)?;

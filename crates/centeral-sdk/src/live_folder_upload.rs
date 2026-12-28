@@ -693,16 +693,26 @@ impl UploadRequester {
         opened: EventRecord,
         profile: UploadProfile,
     ) -> Result<Self> {
-        context.validate_for(&profile)?;
-        if opened.sequence == 0
-            || !matches!(&opened.event,Event::SessionChanged(row) if row==&context.session)
-        {
-            return Err(invalid());
-        }
         let client = Arc::new(Client::from_pinned_endpoint(
             context.session.owner_app.clone(),
             endpoint,
         )?);
+        Self::adopt_retained_client(client, context, opened, profile).await
+    }
+    async fn adopt_retained_client(
+        client: Arc<Client>,
+        context: Context,
+        opened: EventRecord,
+        profile: UploadProfile,
+    ) -> Result<Self> {
+        client.ensure_pinned_folder_endpoint()?;
+        context.validate_for(&profile)?;
+        if client.app_id() != context.session.owner_app.as_str()
+            || opened.sequence == 0
+            || !matches!(&opened.event,Event::SessionChanged(row) if row==&context.session)
+        {
+            return Err(invalid());
+        }
         let value = Self {
             client,
             context,
@@ -729,6 +739,24 @@ impl UploadRequester {
         local_device: &str,
         operation: SessionOperationId,
     ) -> Result<Self> {
+        let client = Arc::new(Client::from_pinned_endpoint(
+            context.session.owner_app.clone(),
+            endpoint,
+        )?);
+        Self::adopt_own_account_from_pinned_client(client, context, opened, offer, local_device, operation).await
+    }
+    /// Retains the exact already-pinned SDK owner used to discover and open the
+    /// selected upload. Does not expose endpoint credentials or reconnect to a
+    /// replacement Provider. The same durable operation/registration and route
+    /// guards apply as the Endpoint-based compatibility constructor.
+    pub async fn adopt_own_account_from_pinned_client(
+        client: Arc<Client>,
+        context: Context,
+        opened: EventRecord,
+        offer: &crate::android_upload_only::Offer,
+        local_device: &str,
+        operation: SessionOperationId,
+    ) -> Result<Self> {
         offer.validate_selected_requester(
             &context.registration.account_public_key,
             local_device,
@@ -749,7 +777,7 @@ impl UploadRequester {
         {
             return Err(invalid());
         }
-        let mut requester = Self::adopt_for(endpoint, context, opened, offer.scope.profile).await?;
+        let mut requester = Self::adopt_retained_client(client, context, opened, offer.scope.profile).await?;
         let write = requester
             .client
             .session_write_context(&requester.context.session.id)
@@ -802,6 +830,11 @@ impl UploadRequester {
     }
     pub fn context(&self) -> &Context {
         &self.context
+    }
+    /// Actual immutable original guarded route, not credentials or a new grant.
+    /// Only present for the dedicated own-account requester after adoption.
+    pub fn original_own_account_context(&self) -> Option<&OwnAccountFolderContext> {
+        self.original_guard.as_ref()
     }
     pub fn uncertain_operation(&self) -> Option<u64> {
         self.uncertain.as_ref().map(|(id, _)| *id)

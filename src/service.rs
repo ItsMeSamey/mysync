@@ -509,6 +509,10 @@ pub use local_integration::{
 mod folder_read;
 mod folder_read_audience;
 mod folder_read_policy;
+#[cfg(test)]
+mod legacy_folder_policy;
+#[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+mod legacy_folder_ingress;
 mod resource_access;
 pub use folder_read_audience::{FolderAudience, FolderAudienceAccount, FolderAudienceDevice};
 mod folder_read_advertisement;
@@ -4156,6 +4160,8 @@ pub struct CenteralService {
     desktop_status: Arc<desktop_status_revision::DesktopStatus>,
     #[cfg(test)]
     upload_handler_observation: Arc<upload_handler_observation::Recorder>,
+    #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+    legacy_folder_ingress: Arc<legacy_folder_ingress::Runtime>,
     vpn_host_availability: Arc<vpn_host_availability::Runtime>,
     managed_runtime: Arc<managed_sync_runtime::ManagedRuntime>,
     managed_execution: Option<Arc<managed_sync_runtime::ExecutionAdmission>>,
@@ -4540,6 +4546,8 @@ impl CenteralService {
             folder_withdrawal_barrier_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             upload_handler_observation: Arc::new(upload_handler_observation::Recorder::default()),
+            #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+            legacy_folder_ingress: Arc::default(),
             pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
             resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             replay_hints: Arc::default(),
@@ -5641,6 +5649,8 @@ impl CenteralService {
             return;
         }
         let mut new_session_rollback = None;
+        #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+        let mut legacy_folder_new_request = None;
         let mut existing_session_rollback = None;
         let mut event_rollback = None;
         let admitted_account = self.peer_account_id(peer);
@@ -5728,6 +5738,10 @@ impl CenteralService {
                             capacity: capacity_rollback,
                             event: event_rollback,
                         });
+                        #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+                        if app_id == mysync_payload_wire::APP && session.protocol == mysync_payload_wire::PROTOCOL {
+                            legacy_folder_new_request = Some(session.clone());
+                        }
                     }
                     if !route_exists {
                         if new_session_rollback.is_none() {
@@ -5878,6 +5892,16 @@ impl CenteralService {
                 if !valid {
                     return;
                 }
+                #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+                match self.legacy_folder_ingress.observe_payload(self, &state, session, peer, &payload, datagram) {
+                    legacy_folder_ingress::PayloadDisposition::Pass => (),
+                    legacy_folder_ingress::PayloadDisposition::Consumed => return,
+                    legacy_folder_ingress::PayloadDisposition::Read(plan) => {
+                        drop(state);
+                        self.legacy_folder_ingress.dispatch_read(self.clone(), plan);
+                        return;
+                    }
+                }
                 #[cfg(all(any(target_os = "linux", windows), feature = "linux-vpn"))]
                 if datagram
                     && session.protocol == centeral_sdk::vpn::PROTOCOL
@@ -5986,6 +6010,10 @@ impl CenteralService {
             }
             tracing::warn!("persist incoming peer event: {error}; rolled back in-memory event");
             return;
+        }
+        #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+        if let Some(session) = legacy_folder_new_request {
+            self.legacy_folder_ingress.observe_request(self, &state, peer, &session);
         }
         drop(state);
         if let Some(app_id) = transient_event_app {

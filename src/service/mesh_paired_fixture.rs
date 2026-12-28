@@ -842,6 +842,77 @@ impl OwnedMeshPair {
         }
     }
 
+    /// An additional real encrypted transport holding this *owned test* account
+    /// seed, without an explicit device invite or folder grant. The ordinary
+    /// signed AccountHello path must enroll the unknown identity on both sides.
+    pub(crate) async fn add_auto_enrolled_folder_test_peer(&mut self) -> Result<[u8; 32], String> {
+        if self.temporary_started || self.pair.swarms.len() != 3 || self.pair.sides.len() != 2 {
+            return Err("owned auto-enrollment fixture not ready".into());
+        }
+        let (seeds, _) = self
+            .pair
+            .configuration_identities
+            .as_ref()
+            .ok_or("owned paired account identity unavailable")?;
+        let account_seed = seeds[0];
+        if seeds[1] != account_seed {
+            return Err("owned paired account identity differs".into());
+        }
+        let account = peeroxide::KeyPair::from_seed(account_seed).public_key;
+        let account_id = hex::encode(account);
+        let device_seed: [u8; 32] = rand::random();
+        let peer = peeroxide::KeyPair::from_seed(device_seed).public_key;
+        let device_id = hex::encode(peer);
+        let inviter = self.pair.swarms[1].local_public_key();
+        {
+            let state = self.pair.services[0].state.lock().await;
+            if state.devices.iter().any(|d| d.id == device_id) {
+                return Err("fresh owned transport already enrolled".into());
+            }
+        }
+        let bootstrap_port = self.pair.startups[0]
+            .result
+            .clone()
+            .ok_or("owned bootstrap receipt absent")??;
+        let inviter_port = self.pair.startups[1]
+            .result
+            .clone()
+            .ok_or("owned inviter receipt absent")??;
+        // Any third peer, even if setup fails, invalidates restart receipts
+        // describing exactly two providers. Retain its actual owners as usual.
+        self.pair.configuration_identities = None;
+        self.pair
+            .start_swarm(
+                vec![format!("127.0.0.1:{bootstrap_port}")],
+                device_seed,
+                account,
+            )
+            .await?;
+        self.install_provider(2, account_seed).await?;
+        self.pair.swarms[3]
+            .connect_peer_at(inviter, &[format!("127.0.0.1:{inviter_port}")])
+            .await?;
+        loop {
+            self.pair.check_drivers()?;
+            let mut ready = true;
+            for (index, other) in [(0, peer), (2, inviter)] {
+                let service = &self.pair.services[index];
+                let state = service.state.lock().await;
+                ready &= state
+                    .devices
+                    .iter()
+                    .any(|d| d.id == hex::encode(other) && !d.current && !d.revoked);
+                ready &= service
+                    .own_device_route(&state, other)
+                    .is_some_and(|r| r.account == account_id);
+            }
+            if ready {
+                return Ok(peer);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     // Owned loopback fixture only: replace the exact two already-paired
     // transports using their retained original bootstrap/listener evidence.
     // No external endpoint or injected account proof.

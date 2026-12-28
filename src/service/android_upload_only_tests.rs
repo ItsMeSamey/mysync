@@ -776,3 +776,6 @@ async fn actual_direct_discovery_and_initial_open_no_replay() {
         "Owned direct discovery failed: {result:?}"
     );
 }
+
+#[path = "android_upload_actor_effect_tests.rs"]
+mod actor_effects;

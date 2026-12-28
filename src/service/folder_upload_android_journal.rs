@@ -615,10 +615,11 @@ mod actual_kotlin_cross_language {
     }
     #[test]
     fn actual_kotlin_kind6_and_open_joined_exact_native_framing() {
-        let source = std::path::PathBuf::from(
-            std::env::var_os("CENTERAL_KOTLIN_UPLOAD_FIXTURES")
-                .expect("Actual owned Kotlin fixture directory"),
-        );
+        // Fixed synthetic Kotlin CUHJ1 fixtures exported by the production
+        // journal test on SDK 28 and 35. Both SDK outputs were byte-identical
+        // for each frame and the shared binding. Keep one copy of each;
+        // hashes below pin the original cross-language artifacts.
+        const BINDING: &[u8] = include_bytes!("test_fixtures/android-upload-binding.json");
         let binding = BrokerBinding {
             provider: "1".repeat(32),
             account: "a".repeat(64),
@@ -639,36 +640,28 @@ mod actual_kotlin_cross_language {
         let native_bytes = serde_json::to_vec(&binding).unwrap();
         let grant = "2".repeat(64);
         let lease = "4".repeat(64);
-        for (name, attempt, kind, sha, terminal) in [
+        assert_eq!(native_bytes.as_slice(), BINDING);
+        assert_eq!(
+            ::hex::encode(Sha256::digest(BINDING)),
+            "ce13bca9c3839e4be7f943635797ffca4b9faf564a1ffa51b1964edcf3c998a7"
+        );
+        for (data, attempt, kind, sha, terminal) in [
             (
-                "kind6",
+                include_bytes!("test_fixtures/android-upload-kind6.cuhj").as_slice(),
                 "3".repeat(64),
                 6,
                 "cae75219aecb1699ee852f0e0beb1cf11cbd193e3dd7620bcd2173fc8c2a4491",
                 "9c88d0dcdb4e772a4e1c49d4948c81b466169daa27db73c92386993ac5c2854a",
             ),
             (
-                "open-joined",
+                include_bytes!("test_fixtures/android-upload-open-joined.cuhj").as_slice(),
                 "8".repeat(64),
                 2,
                 "e270dc66e2bce4e61432b3466a4d208c78dd7cdee2906cbe1d18387601582839",
                 "3a162b2460fedbbe9e63a63de8510ddd5b5e562ec5610083a7573482ee9aa963",
             ),
         ] {
-            let data = std::fs::read(source.join(format!("owned-{name}-api28.cuhj"))).unwrap();
-            assert_eq!(
-                data,
-                std::fs::read(source.join(format!("owned-{name}-api35.cuhj"))).unwrap()
-            );
-            assert_eq!(::hex::encode(Sha256::digest(&data)), sha);
-            assert_eq!(
-                native_bytes,
-                std::fs::read(source.join(format!("owned-{name}-api28.binding"))).unwrap()
-            );
-            assert_eq!(
-                native_bytes,
-                std::fs::read(source.join(format!("owned-{name}-api35.binding"))).unwrap()
-            );
+            assert_eq!(::hex::encode(Sha256::digest(data)), sha);
             let dir = tempfile::tempdir().unwrap();
             let app = dir.path().join("app");
             let files = app.join("files");
@@ -685,7 +678,7 @@ mod actual_kotlin_cross_language {
                 .mode(0o600)
                 .open(&path)
                 .unwrap()
-                .write_all(&data)
+                .write_all(data)
                 .unwrap();
             let held=super::super::folder_upload_android_root::OriginalMobileJournalRoot::from_retained_mobile_files(&files).unwrap();
             let android = "5".repeat(64);

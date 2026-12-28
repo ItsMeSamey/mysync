@@ -16,11 +16,11 @@
       "tree": "53fcd9903700e923dc381d546fba41d4f9d4fcda"
     },
     {
-      "directory": "native-ui-components",
+      "directory": "ui",
       "role": "tree-observation",
-      "repository": "https://github.com/SmallThingz/native-ui-components.git",
-      "commit": "c65d710e601e084903bfb043ba2aa409b2ba44b6",
-      "tree": "68b2154c6784c4de9e684dc2ad3f0decfcd4eda4"
+      "repository": "https://github.com/SmallThingz/ui.git",
+      "commit": "f031ae21a857ad749a6a42c6e4a19de2893857a3",
+      "tree": "f95e65673f5f5f2ae1de44ab5534d2720b9b3cbd"
     }
   ]
 }

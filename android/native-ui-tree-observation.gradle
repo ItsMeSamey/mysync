@@ -22,10 +22,17 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
     }
     @Inject abstract ExecOperations getExecOperations()
 
-    static final String COMMIT = 'c65d710e601e084903bfb043ba2aa409b2ba44b6'
-    static final String TREE = '68b2154c6784c4de9e684dc2ad3f0decfcd4eda4'
+    static final String COMMIT = 'f031ae21a857ad749a6a42c6e4a19de2893857a3'
+    static final String TREE = 'f95e65673f5f5f2ae1de44ab5534d2720b9b3cbd'
     static final String JAVA = 'platform/android/tree-observation/src/main/java'
     static final String CLASS = 'org/smallthingz/ui/SafTreeObservation.java'
+    // Keep the packaged notice names stable while reading the same verified bytes
+    // from the shared UI repository's component-local source paths.
+    static final Map<String, String> GRANT_SOURCES = [
+        'LICENSE': 'LICENSE.txt',
+        'NOTICE': 'platform/android/tree-observation/NOTICE',
+        'LICENSES/GPL-3.0.txt': 'platform/android/tree-observation/LICENSES/GPL-3.0.txt'
+    ].asImmutable()
     static final Map<String, String> GRANTS = [
         'LICENSE': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
         'NOTICE': '2cea872b0e0d81e63b9f4039128e2ca5ef47c3fd49a708f318ea4bd3ea4460e0',
@@ -33,7 +40,7 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
     ].asImmutable()
 
     private static void requireInput(boolean valid, Object input) {
-        if (!valid) throw new GradleException("Wrong pinned native-ui-components input: ${input}")
+        if (!valid) throw new GradleException("Wrong pinned shared UI tree-observation input: ${input}")
     }
 
     private static void checkFile(Path file, String expected) {
@@ -103,7 +110,7 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
         }
         checkFile(node, '630bd5d249a276adfa69eaaf6e71c6838b2cd54118eb480ca694abf40dbd13a4')
         for (def grant : GRANTS.entrySet()) {
-            checkFile(root.resolve(grant.key), grant.value)
+            checkFile(root.resolve(GRANT_SOURCES.get(grant.key)), grant.value)
         }
         return COMMIT
     }
@@ -124,7 +131,8 @@ abstract class StageTreeObservationNotices extends DefaultTask {
             spec.into(output)
             TreeObservationSource.GRANTS.keySet().each { path ->
                 def parent = path.lastIndexOf('/')
-                spec.from(root.file(path)) {
+                spec.from(root.file(TreeObservationSource.GRANT_SOURCES.get(path))) {
+                    rename { path.substring(parent + 1) }
                     into 'third_party/native-ui-components' + (parent < 0 ? '' : '/' + path.substring(0, parent))
                 }
             }
@@ -133,7 +141,7 @@ abstract class StageTreeObservationNotices extends DefaultTask {
 }
 
 // :native-ui is the same projectDirectory in both Android builds. A settingsDir anchor is NOT equivalent.
-def supplier = layout.projectDirectory.dir('../../../native-ui-components')
+def supplier = layout.projectDirectory.dir('../../../ui')
 def feature = rootProject.findProject(':folder-sync-feature')
 providers.of(TreeObservationSource) {
     parameters.rootPath.set(supplier.asFile.toString())
@@ -143,7 +151,7 @@ android.sourceSets.getByName('main').java.srcDir(supplier.dir(TreeObservationSou
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def staged = tasks.register("stage${variant.name.capitalize()}TreeObservationNotices", StageTreeObservationNotices) {
         it.supplier.set(supplier)
-        it.grants.from(TreeObservationSource.GRANTS.keySet().collect { n -> supplier.file(n) })
+        it.grants.from(TreeObservationSource.GRANT_SOURCES.values().collect { n -> supplier.file(n) })
     }
     variant.sources.assets.addGeneratedSourceDirectory(staged) { it.assetsDirectory }
 }

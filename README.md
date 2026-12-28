@@ -42,10 +42,10 @@ set these variables in the shell running Cargo or Gradle.
 export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 ```
 
-Use the same build entry point for every supported target:
+Linux uses the [native Qt account manager](desktop-native/README.md). Android uses the normal build entry point below. Historical Iced builds for Windows/macOS and the older Linux client are retained separately, but currently require recovery of the exact upstream Git dependencies and a qualified independent lock; see [legacy Iced](legacy-iced/README.md). The commands are preserved for that recovery, not presented as currently buildable.
 
 ```bash
-python3 build-debug.py linux
+python3 build-debug.py linux --legacy-iced
 python3 build-debug.py windows
 python3 build-debug.py macos
 python3 build-debug.py android
@@ -54,9 +54,9 @@ python3 build-debug.py android
 On Windows, `py -3 build-debug.py windows` works with the standard Python
 launcher.
 
-On native Linux, the debug script also installs the executables under
-`~/.local/bin`. To build the desktop application without installing it, run
-`cargo build --locked --no-default-features --features desktop --bin centeral`.
+The explicit historical Linux debug script installs legacy executables under
+`~/.local/bin` after a successful qualified build. The active Qt build is separate. The preserved historical no-install command is
+`cargo build --manifest-path legacy-iced/Cargo.toml --locked --no-default-features --features desktop --bin centeral`.
 
 Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
 defaults to ARM64 and packages only the selected ABI. The script checks Rust
@@ -72,7 +72,7 @@ Centeral is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
 encrypted service tunnels.
 
-The desktop app is an Iced 0.14 application; Android uses Kotlin-UI native Views
+The active Linux desktop account manager uses Qt; the older Iced 0.14 frontend is preserved in its separate legacy workspace. Android uses Kotlin-UI native Views
 and Reverb appearance over a thin Rust JNI bridge. Local calendar, contact, photo,
 file, or database apps use [`centeral-sdk`](crates/centeral-sdk); it discovers
 the running desktop app and sends operations over authenticated local IPC.
@@ -155,7 +155,7 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
 cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
-cargo run --bin centeral
+cargo run --manifest-path legacy-iced/Cargo.toml --locked --bin centeral
 
 # TUI only, without pulling the desktop renderer stack.
 cargo run --no-default-features --features tui --bin centeral-tui

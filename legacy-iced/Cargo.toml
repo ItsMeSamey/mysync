@@ -1,0 +1,161 @@
+[package]
+name = "centeral-legacy-iced"
+version = "0.1.0"
+edition = "2024"
+description = "P2P account creation and sharing over HyperDHT"
+license = "GPL-3.0-only"
+repository = "https://github.com/SmallThingz/centeral"
+rust-version = "1.91"
+autobins = false
+autoexamples = false
+
+[features]
+android-exit-host = ["mesh-core", "dep:centeral-vpn", "dep:getrandom"]
+default = ["desktop"]
+local-account = ["centeral/local-account", "dep:directories"]
+desktop = ["centeral/desktop", "dep:smallthingz-centeral-stop-review", "local-account", "linux-vpn", "dep:iced", "dep:iced_winit", "dep:iced_wgpu", "dep:mundy", "dep:futures", "dep:winit", "dep:centeralsync-core", "dep:rfd", "dep:ashpd", "dep:cap-std", "dep:cap-fs-ext"]
+# Keeps historical embedded-client regressions available without linking them into the main app.
+legacy-client-regressions = ["desktop", "dep:centeralssh-core", "dep:centeralssh-host", "dep:alacritty_terminal", "dep:centeral-streaming", "centeral-streaming/desktop", "dep:bytes"]
+tui = ["local-account", "dep:ratatui", "dep:crossterm", "tokio/signal"]
+qa-app-id = ["centeral/qa-app-id", "centeralsync-core?/qa-app-id", "centeralssh-core?/qa-app-id", "centeral-streaming?/qa-app-id"]
+# Selects only the opt-in Linux native regression example, never normal startup.
+native-provider-retry-fixture = []
+# Shared same-account mesh admission/session/storage; no native backend or automatic activation.
+mesh-core = ["dep:rustix"]
+desktop-stdio-host = ["dep:rustix"]
+desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
+# Optional Linux VPN product backend; ordinary consent is still required at runtime.
+linux-vpn = ["centeral/linux-vpn", "mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
+
+[[bin]]
+name = "centeral"
+path = "../src/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "centeral-provider-retry-native"
+path = "../examples/provider_retry_native.rs"
+test = false
+required-features = ["desktop", "qa-app-id", "native-provider-retry-fixture"]
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+centeral = { path = "..", default-features = false }
+base64 = "=0.22.1"
+smallthingz-centeral-stop-review = { version = "=0.1.0", git = "https://github.com/SmallThingz/native-ui-components.git", rev = "7ca2c7e2e4533c0b08be17f519d866753c8a1ecd", optional = true }
+centeral-core = { path = "../crates/centeral-core" }
+centeral-sdk = { path = "../crates/centeral-sdk" }
+centeral-streaming = { path = "../crates/centeral-streaming", default-features = false, optional = true }
+bytes = { version = "1", optional = true }
+centeralsync-core = { path = "../../centeralsync/crates/centeralsync-core", optional = true }
+cap-std = { version = "=3.4.6", optional = true }
+cap-fs-ext = { version = "=3.4.6", optional = true }
+centeralssh-core = { path = "../../centeralssh/crates/centeralssh-core", optional = true }
+centeralssh-host = { path = "../../centeralssh/crates/centeralssh-host", features = ["terminal"], optional = true }
+alacritty_terminal = { version = "=0.26.0", default-features = false, optional = true }
+hyperdrive-rs = { path = "../crates/hyperdrive", default-features = false }
+iced = { version = "0.14", default-features = false, features = ["advanced", "crisp", "image-without-codecs", "linux-theme-detection", "qr_code", "svg", "tiny-skia", "tokio", "wayland", "web-colors", "wgpu", "x11"], optional = true }
+# Main desktop production semantics; not restricted to qa-app-id.
+iced_winit = { version = "=0.14.0", default-features = false, features = ["accessibility"], optional = true }
+iced_wgpu = { version = "=0.14.0", default-features = false, optional = true }
+peeroxide = { path = "../crates/peeroxide/peeroxide" }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memchr = "2.8.3"
+hex = "0.4"
+rand = "0.10"
+directories = { version = "6", optional = true }
+blake2 = "0.11"
+sha2 = "0.11"
+chacha20poly1305 = "0.11"
+futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tracing = "0.1"
+ed25519-dalek = "3"
+mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme", "contrast", "reduced-motion"], optional = true }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"], optional = true }
+crossterm = { version = "0.29", optional = true }
+rfd = { version = "0.15", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same locked portal API/features already used by rfd; preserve typed chooser errors.
+ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"], optional = true }
+centeral-vpn = { path = "../crates/centeral-vpn", default-features = false, optional = true }
+libudx = { path = "../crates/peeroxide/libudx", optional = true }
+rustix = { version = "1.1.4", features = ["fs", "net", "process", "event"], optional = true }
+socket2 = { version = "=0.6.5", features = ["all"], optional = true }
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"], optional = true }
+hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"], optional = true }
+getrandom = { version = "0.4", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+centeral-vpn = { path = "../crates/centeral-vpn", default-features = false, optional = true }
+getrandom = { version = "0.4", optional = true }
+rustix = { version = "1.1.4", features = ["fs", "net", "process", "event"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "=0.30.13", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+libudx-windows-unicast = { path = "../crates/peeroxide/libudx/windows-unicast", optional = true }
+hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"], optional = true }
+centeral-vpn = { path = "../crates/centeral-vpn", default-features = false, optional = true }
+libudx = { path = "../crates/peeroxide/libudx", optional = true }
+getrandom = { version = "0.4", optional = true }
+peeroxide-dht = { path = "../crates/peeroxide/peeroxide-dht", optional = true }
+atomicwrites = "=0.4.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+notify-rust = "4.18"
+
+[dev-dependencies]
+peeroxide = { path = "../crates/peeroxide/peeroxide", features = ["owned-relay-fixture"] }
+# Shared library fixtures use FutureExt without enabling the desktop feature.
+futures = { version = "0.3", default-features = false, features = ["std"] }
+peeroxide-dht = { path = "../crates/peeroxide/peeroxide-dht" }
+iced_runtime = "=0.14.0"
+tempfile = "3"
+
+[profile.android-debug]
+inherits = "dev"
+debug = 0
+strip = "debuginfo"
+incremental = false
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# hypercore_schema only uses pretty-hash for Node display. The published 0.4.1
+# crate depends on the unsound, unmaintained failure crate even though formatting
+# itself is infallible, so keep that tiny surface local instead.
+[patch.crates-io]
+lru = { path = "../crates/lru" }
+pretty-hash = { path = "../crates/pretty-hash" }
+process-wrap = { path = "../../centeralssh/crates/process-wrap" }
+windows-capture = { path = "../crates/vendor/windows-capture" }
+enigo = { path = "../crates/vendor/enigo" }
+screencapturekit = { path = "../crates/vendor/screencapturekit" }
+
+# Dispatch formatting controls through Alacritty's mode-aware newline handler.
+vte = { path = "../crates/vendor/vte" }
+
+# Keep macOS Quit pending until the application completes its shutdown path.
+winit = { path = "../crates/winit" }
+iced_winit = { path = "../crates/iced_winit" }
+# Exact versions expose an owned native window and its portal identifier.
+iced_runtime = { path = "../crates/vendor/iced_runtime-0.14.0" }
+ashpd = { path = "../crates/vendor/ashpd-0.11.1" }
+iced_wgpu = { path = "../crates/iced_wgpu" }
+
+# Keep software-rendered shadows inside their damage and layer bounds.
+iced_tiny_skia = { path = "../crates/iced_tiny_skia" }
+
+# Use random-access advice for Linux font metadata discovery.
+fontdb = { path = "../crates/fontdb" }

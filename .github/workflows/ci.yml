@@ -87,8 +87,11 @@ jobs:
       - name: Link Peeroxide fork tests
         if: matrix.os != 'ubuntu-latest'
         run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --locked --no-run
-      - name: Build desktop release
-        run: cargo build --release --no-default-features --features desktop --bin centeral
+      - name: Build active provider release
+        run: cargo build --release --locked --no-default-features --features desktop-provider-owner --bin centeral-provider
+      - name: Legacy Iced desktop release (requires recovered exact pinned sources and independent lock)
+        if: ${{ false }}
+        run: cargo build --manifest-path legacy-iced/Cargo.toml --release --locked --no-default-features --features desktop --bin centeral
       - name: Build TUI release
         run: cargo build --release --no-default-features --features tui --bin centeral-tui
 

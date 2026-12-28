@@ -4,10 +4,10 @@ Use the Windows release binaries from the same locked source revision. The layou
 
 ## Build the binaries and package
 
-From the Centeral workspace, using the installed Windows Rust toolchain and Windows SDK:
+The historical Windows frontend is preserved in [legacy Iced](../../legacy-iced/README.md), but its exact upstream Git dependency and separate lock are currently unavailable. The desktop/helper layout and signing identity are unchanged. After those sources and its independent packaging graph have been qualified, the preserved desktop build command selects that manifest explicitly; stage its artifact beside the separate helper for the release layout. The current commands are a recovery reference, not a currently qualified Windows release procedure.
 
 ```powershell
-cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features desktop -p centeral --bin centeral
+cargo build --manifest-path legacy-iced/Cargo.toml --locked --release --target x86_64-pc-windows-msvc --no-default-features --features desktop --bin centeral
 cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features windows-adapter-helper -p centeral-vpn --bin centeral-windows-adapter-helper
 python scripts/package-windows.py --arch x64 --target x86_64-pc-windows-msvc --bin-dir target/x86_64-pc-windows-msvc/release `
   --wintun-archive <local-wintun-0.14.1.zip> --output <new-layout-directory> `

@@ -434,6 +434,8 @@ def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: s
     if component not in ("full", "vpn-helper"):
         raise ValueError("Unknown Linux package component")
     helper_only = component == "vpn-helper"
+    if not helper_only:
+        raise ValueError("Historical Iced full bundle unavailable pending exact legacy source/lock and independent notice graph qualification; see legacy-iced/README.md. Use --component vpn-helper for the separate helper or desktop-native/README.md for active Qt.")
     if platform.system() != "Linux":
         raise ValueError("This release packager requires an ordinary Linux build host")
     if output.exists() or output.is_symlink():
@@ -512,7 +514,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--archive", action="store_true")
     parser.add_argument("--component", choices=("full", "vpn-helper"), default="full",
-                        help="Package the full application (default), or only the complete VPN helper component")
+                        help="Historical Iced full bundle (currently unavailable), or the separate complete VPN helper component")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")

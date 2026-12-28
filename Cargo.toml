@@ -6,18 +6,16 @@ description = "P2P account creation and sharing over HyperDHT"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autobins = false
+autoexamples = false
 
 [features]
 android-exit-host = ["mesh-core", "dep:centeral-vpn", "dep:getrandom"]
 default = ["desktop", "tui"]
 local-account = ["dep:directories"]
-desktop = ["dep:smallthingz-centeral-stop-review", "local-account", "linux-vpn", "dep:iced", "dep:iced_winit", "dep:iced_wgpu", "dep:mundy", "dep:futures", "dep:winit", "dep:centeralsync-core", "dep:rfd", "dep:ashpd", "dep:cap-std", "dep:cap-fs-ext"]
-# Keeps historical embedded-client regressions available without linking them into the main app.
-legacy-client-regressions = ["desktop", "dep:centeralssh-core", "dep:centeralssh-host", "dep:alacritty_terminal", "dep:centeral-streaming", "centeral-streaming/desktop", "dep:bytes"]
+desktop = ["local-account", "linux-vpn", "dep:futures", "dep:centeralsync-core", "dep:rfd", "dep:ashpd", "dep:cap-std", "dep:cap-fs-ext"]
 tui = ["local-account", "dep:ratatui", "dep:crossterm", "tokio/signal"]
-qa-app-id = ["centeralsync-core?/qa-app-id", "centeralssh-core?/qa-app-id", "centeral-streaming?/qa-app-id"]
-# Selects only the opt-in Linux native regression example, never normal startup.
-native-provider-retry-fixture = []
+qa-app-id = ["centeralsync-core?/qa-app-id"]
 # Shared same-account mesh admission/session/storage; no native backend or automatic activation.
 mesh-core = ["dep:rustix"]
 desktop-stdio-host = ["dep:rustix"]
@@ -46,15 +44,13 @@ path = "src/bin/centeral-provider.rs"
 required-features = ["desktop-provider-owner"]
 
 [[bin]]
-name = "centeral"
-path = "src/main.rs"
-required-features = ["desktop"]
+name = "centeral-folders"
+path = "src/bin/centeral-folders.rs"
 
+# Previously auto-discovered; preserve the same default/feature behavior.
 [[example]]
-name = "centeral-provider-retry-native"
-path = "examples/provider_retry_native.rs"
-test = false
-required-features = ["desktop", "qa-app-id", "native-provider-retry-fixture"]
+name = "replay_pair"
+path = "examples/replay_pair.rs"
 
 [[bin]]
 name = "centeral-tui"
@@ -86,7 +82,7 @@ members = [
     "crates/hyperbee",
     "crates/hyperdrive",
 ]
-exclude = ["crates/peeroxide", "crates/rocksdb-background", "crates/winit", "crates/iced_winit", "crates/iced_wgpu", "crates/iced_tiny_skia", "crates/fontdb", "crates/vendor/windows-capture", "crates/vendor/enigo", "crates/vendor/screencapturekit", "crates/vendor/vte", "crates/vendor/iced_runtime-0.14.0", "crates/vendor/ashpd-0.11.1"]
+exclude = ["legacy-iced", "crates/peeroxide", "crates/rocksdb-background", "crates/winit", "crates/iced_winit", "crates/iced_wgpu", "crates/iced_tiny_skia", "crates/fontdb", "crates/vendor/windows-capture", "crates/vendor/enigo", "crates/vendor/screencapturekit", "crates/vendor/vte", "crates/vendor/iced_runtime-0.14.0", "crates/vendor/ashpd-0.11.1"]
 
 [workspace.package]
 edition = "2024"
@@ -108,22 +104,12 @@ hex = "0.4"
 
 [dependencies]
 base64 = "=0.22.1"
-smallthingz-centeral-stop-review = { version = "=0.1.0", git = "https://github.com/SmallThingz/native-ui-components.git", rev = "7ca2c7e2e4533c0b08be17f519d866753c8a1ecd", optional = true }
 centeral-core = { path = "crates/centeral-core" }
 centeral-sdk = { path = "crates/centeral-sdk" }
-centeral-streaming = { path = "crates/centeral-streaming", default-features = false, optional = true }
-bytes = { version = "1", optional = true }
 centeralsync-core = { path = "../centeralsync/crates/centeralsync-core", optional = true }
 cap-std = { version = "=3.4.6", optional = true }
 cap-fs-ext = { version = "=3.4.6", optional = true }
-centeralssh-core = { path = "../centeralssh/crates/centeralssh-core", optional = true }
-centeralssh-host = { path = "../centeralssh/crates/centeralssh-host", features = ["terminal"], optional = true }
-alacritty_terminal = { version = "=0.26.0", default-features = false, optional = true }
 hyperdrive-rs = { path = "crates/hyperdrive", default-features = false }
-iced = { version = "0.14", default-features = false, features = ["advanced", "crisp", "image-without-codecs", "linux-theme-detection", "qr_code", "svg", "tiny-skia", "tokio", "wayland", "web-colors", "wgpu", "x11"], optional = true }
-# Main desktop production semantics; not restricted to qa-app-id.
-iced_winit = { version = "=0.14.0", default-features = false, features = ["accessibility"], optional = true }
-iced_wgpu = { version = "=0.14.0", default-features = false, optional = true }
 peeroxide = { path = "crates/peeroxide/peeroxide" }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
@@ -138,7 +124,6 @@ chacha20poly1305 = "0.11"
 futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
 tracing = "0.1"
 ed25519-dalek = "3"
-mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme", "contrast", "reduced-motion"], optional = true }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"], optional = true }
 crossterm = { version = "0.29", optional = true }
 rfd = { version = "0.15", optional = true }
@@ -160,9 +145,6 @@ centeral-vpn = { path = "crates/centeral-vpn", default-features = false, optiona
 getrandom = { version = "0.4", optional = true }
 rustix = { version = "1.1.4", features = ["fs", "net", "process", "event"], optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-winit = { version = "=0.30.13", default-features = false, optional = true }
-
 [target.'cfg(windows)'.dependencies]
 libudx-windows-unicast = { path = "crates/peeroxide/libudx/windows-unicast", optional = true }
 hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"], optional = true }
@@ -180,7 +162,6 @@ peeroxide = { path = "crates/peeroxide/peeroxide", features = ["owned-relay-fixt
 # Shared library fixtures use FutureExt without enabling the desktop feature.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 peeroxide-dht = { path = "crates/peeroxide/peeroxide-dht" }
-iced_runtime = "=0.14.0"
 tempfile = "3"
 
 [profile.android-debug]

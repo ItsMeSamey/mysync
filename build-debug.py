@@ -28,6 +28,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "centeral"
 TUI_APP_NAME = "centeral-tui"
+LEGACY_MANIFEST = ROOT / "legacy-iced/Cargo.toml"
 ANDROID_PLATFORM = "37.2"
 ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_NDK_VERSION = "29.0.14206865"
@@ -76,9 +77,12 @@ def run(command: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None)
     subprocess.run(command, cwd=cwd, check=True, env=env)
 
 
-def cargo_target_directory(env: dict[str, str]) -> Path:
+def cargo_target_directory(env: dict[str, str], manifest: Path | None = None) -> Path:
+    arguments = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    if manifest is not None:
+        arguments.extend(["--manifest-path", str(manifest)])
     result = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        arguments,
         cwd=ROOT,
         env=env,
         check=True,
@@ -601,13 +605,16 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
     # Build each frontend with only its own feature graph. Keeping desktop and
     # TUI in one Cargo invocation causes Iced/WGPU and Ratatui/Crossterm to be
     # enabled for both binaries through package-level feature unification.
+    artifacts = []
     for binary, feature in ((APP_NAME, "desktop"), (TUI_APP_NAME, "tui")):
+        manifest = LEGACY_MANIFEST if binary == APP_NAME else None
         binary_env = macos_binary_environment(build_env, binary) if os_name == "macos" else build_env
         run(
             [
                 "cargo",
                 "build",
                 "--locked",
+                *(["--manifest-path", str(manifest)] if manifest else []),
                 "--target",
                 target,
                 "--no-default-features",
@@ -618,9 +625,10 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
             ],
             env=binary_env,
         )
-    suffix = ".exe" if os_name == "windows" else ""
-    output = cargo_target_directory(build_env) / target / "debug"
-    return [output / f"{APP_NAME}{suffix}", output / f"{TUI_APP_NAME}{suffix}"]
+        suffix = ".exe" if os_name == "windows" else ""
+        output = cargo_target_directory(binary_env, manifest) / target / "debug"
+        artifacts.append(output / f"{binary}{suffix}")
+    return artifacts
 
 
 def package_windows_notices(artifacts: list[Path], arch: str) -> None:
@@ -631,7 +639,8 @@ def package_windows_notices(artifacts: list[Path], arch: str) -> None:
     for artifact, feature in zip(artifacts, ("desktop", "tui"), strict=True):
         result = subprocess.run(
             ["cargo", "metadata", "--locked", "--format-version", "1",
-             "--filter-platform", target, "--no-default-features", "--features", feature],
+             "--filter-platform", target, "--no-default-features", "--features", feature,
+             *(["--manifest-path", str(LEGACY_MANIFEST)] if feature == "desktop" else [])],
             cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
         )
         distribution_notice_helper().copy_resolved_desktop_notices(
@@ -666,7 +675,12 @@ def main() -> None:
         default=None,
         help="desktop or Android CPU architecture",
     )
+    parser.add_argument("--legacy-iced", action="store_true", help="Explicitly request the historical Iced frontend on Linux")
     args = parser.parse_args()
+    if args.target == "linux" and not args.legacy_iced:
+        fail("Linux now uses the Qt account manager; see desktop-native/README.md for the native build. Use --legacy-iced only for the older frontend.")
+    if args.target != "android" and not LEGACY_MANIFEST.with_name("Cargo.lock").is_file():
+        fail("Historical Iced frontend is not currently qualified: its exact upstream Git dependencies are unavailable. See legacy-iced/README.md. The native Qt, provider, TUI and Android graphs do not require those dependencies.")
     arch = args.arch or (
         "aarch64" if args.target == "android" or platform.machine().lower() in {"aarch64", "arm64"}
         else "x86_64"

@@ -168,7 +168,7 @@ Use it from a matching Centeral source tree:
 
        cargo fetch --offline --locked
        cargo test --workspace --offline --locked
-       cargo run --offline --locked --bin centeral
+       cargo run --offline --locked --no-default-features --features tui --bin centeral-tui
 
 The archive supplies:
 

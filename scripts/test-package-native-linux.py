@@ -59,6 +59,38 @@ class NativePackageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.make_payload_archive(payload, root / "bad.tar.gz")
 
+    def test_resume_service_payload_exact_members_and_pins(self):
+        collector = native.load_collector()
+        expected = {
+            "usr/lib/systemd/user/centeral-provider.service":
+                ("packaging/centeral-provider.service", "unit_sha256", 0o644),
+            "usr/lib/systemd/user/centeral-wake.service":
+                ("packaging/linux/centeral-wake.service", "wake_unit_sha256", 0o644),
+            "usr/lib/centeral/wake":
+                ("packaging/linux/centeral-wake", "wake_script_sha256", 0o755),
+        }
+        receipt = {pin: native.sha(native.ROOT / source)
+                   for source, pin, mode in expected.values()}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            payload = root / "payload"
+            native.stage_service_payload(collector, payload, receipt)
+            files = {p.relative_to(payload).as_posix() for p in payload.rglob("*")
+                     if p.is_file()}
+            self.assertEqual(files, set(expected))
+            for destination, (source, pin, mode) in expected.items():
+                path = payload / destination
+                self.assertEqual(native.sha(path), receipt[pin])
+                self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode)
+                self.assertEqual(path.read_bytes(), (native.ROOT / source).read_bytes())
+            self.assertIn("ExecStart=/usr/lib/centeral/wake",
+                          (payload / "usr/lib/systemd/user/centeral-wake.service").read_text())
+            for index, altered in enumerate(receipt):
+                with self.subTest(pin=altered), self.assertRaisesRegex(ValueError, "digest changed"):
+                    native.stage_service_payload(collector, root / f"bad{index}",
+                                                 {**receipt, altered: "0" * 64})
+            self.assertEqual(native.FORMAT, "centeral.native-desktop-prebuilt.v2")
+
     def test_dependency_notice_relocation_preserves_index_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -117,6 +149,8 @@ class NativePackageTests(unittest.TestCase):
                                      "$srcdir/payload/usr", "$pkgdir/"]])
         self.assertIn("sha256sums=('" + "a" * 64 + "')", recipe)
         self.assertIn("pkgrel=1", recipe)
+        dependencies = recipe.split("depends=(", 1)[1].split(")", 1)[0]
+        self.assertEqual(shlex.split(dependencies), native.RUNTIME_DEPS)
 
     def test_selected_graph_exact_features_and_ignores_inactive_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:

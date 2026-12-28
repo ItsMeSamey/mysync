@@ -18,12 +18,13 @@ import stat
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FORMAT = "centeral.native-desktop-prebuilt.v1"
+FORMAT = "centeral.native-desktop-prebuilt.v2"
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 BINARIES = ("centeral-provider", "centeral-qt", "centeral-account", "centeral-passwords")
-LIBRARY_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1"]
+RUNTIME_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1",
+                "bash", "coreutils", "systemd"]
 # Exact selected public CentralPanel Apache and derived MIT grants.
 # If the selected source closure later changes, review additional notices rather
 # than silently substituting unrelated grants from the public UI checkout.
@@ -185,6 +186,19 @@ def safe_copy(collector, source: Path, destination: Path, expected: str,
     check(destination, expected)
 
 
+SERVICE_PAYLOAD = (
+    ("packaging/centeral-provider.service", "usr/lib/systemd/user/centeral-provider.service", "unit_sha256", 0o644),
+    ("packaging/linux/centeral-wake.service", "usr/lib/systemd/user/centeral-wake.service", "wake_unit_sha256", 0o644),
+    ("packaging/linux/centeral-wake", "usr/lib/centeral/wake", "wake_script_sha256", 0o755),
+)
+
+
+def stage_service_payload(collector, payload: Path, receipt: dict) -> None:
+    # Both units and the watch consumer ship inert. Resume requires both units.
+    for source, destination, pin, mode in SERVICE_PAYLOAD:
+        safe_copy(collector, ROOT / source, payload / destination, receipt[pin], mode)
+
+
 def relocate_notices(notices: Path, licenses: Path) -> None:
     # Preserve the collector's documented relative path prefix verbatim. The
     # existing JSON records share/dependency-notices/... relative to its output
@@ -238,7 +252,7 @@ def assemble(args) -> None:
     receipt = json.loads(check(args.input, args.input_sha256).read_text())
     exact_keys(receipt, {"format", "source_commit", "source_tree", "target", "pkgrel",
                          "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256", "binaries",
-                         "unit_sha256", "ui"}, "qualified input")
+                         "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}, "qualified input")
     require(receipt["format"] == FORMAT and receipt["target"] == TARGET, "Unexpected input format/target")
     for name in ("source_commit", "source_tree"):
         require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
@@ -273,10 +287,9 @@ def assemble(args) -> None:
         require(type(row["bytes"]) is int and row["bytes"] > 64 and path.stat().st_size == row["bytes"],
                 "Invalid binary size")
         safe_copy(collector, path, payload / "usr/bin" / name, row["sha256"], 0o755, elf=True)
-    # User unit is merely a file; no daemon-reload, enable, preset, dependency
-    # link, account material, or invocation. Desktop launcher only starts Qt.
-    safe_copy(collector, ROOT / "packaging/centeral-provider.service",
-              payload / "usr/lib/systemd/user/centeral-provider.service", receipt["unit_sha256"])
+    # User units and wake script are just files; no daemon-reload, enable,
+    # preset, dependency link, account material, or invocation.
+    stage_service_payload(collector, payload, receipt)
     collector.copy(SOURCE / "native-desktop.desktop", payload / "usr/share/applications/centeral.desktop")
     collector.copy(ROOT / "desktop-native/centeral.svg", payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
     notices = args.output / "notices"
@@ -304,8 +317,8 @@ def assemble(args) -> None:
             continue
         files[path.relative_to(payload).as_posix()] = {"sha256": sha(path), "bytes": path.stat().st_size,
                                                       "mode": stat.S_IMODE(path.stat().st_mode)}
-    manifest = {**receipt, "format": "centeral.native-desktop-payload.v1",
-                "package": PACKAGE, "runtime_dependencies": LIBRARY_DEPS, "files": files}
+    manifest = {**receipt, "format": "centeral.native-desktop-payload.v2",
+                "package": PACKAGE, "runtime_dependencies": RUNTIME_DEPS, "files": files}
     manifest_path = licenses / "payload-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     manifest_path.chmod(0o644)

@@ -2,10 +2,11 @@
 
 Separate from the legacy Iced/TUI and privileged VPN release. The native package
 includes the independent Provider executable, the account and password helpers,
-the Qt account manager using the pinned shared UI, their actual source/license notices and one inert user unit.
+the Qt account manager using the pinned shared UI, their actual source/license notices,
+two inert user units and the wake script.
 It does not auto-create an account, pair devices, turn on synchronization, or
 start/enable/reload a service. A desktop click launches only the Qt application.
-Users can start the provider from the account window.
+Users can start the provider and its wake consumer from the account window.
 Neither the package nor its recipe contains a privileged helper, polkit policy,
 installer hook, VPN, Iced frontend or Android artifact.
 
@@ -28,7 +29,7 @@ call Cargo, compile, invoke an executable, mutate an account, install anything
 or access the network. Its qualified JSON input (exact SHA passed externally)
 contains:
 
-* format `centeral.native-desktop-prebuilt.v1`, exact final private source
+* format `centeral.native-desktop-prebuilt.v2`, exact final private source
   commit/tree, target `x86_64-unknown-linux-gnu`, integer pkgrel;
 * `cargo_lock_sha256`, `metadata_sha256`, `selected_graph_sha256` from the
   reviewed exact native graph (canonical sorted selected package identity,
@@ -36,7 +37,10 @@ contains:
   see selected_graph());
 * `binaries` mapping exactly centeral-provider, centeral-account, centeral-passwords and
   centeral-qt to `{"sha256": "...", "bytes": ...}`;
-* exact `unit_sha256` for the reviewed `packaging/centeral-provider.service`;
+* exact `unit_sha256`, `wake_unit_sha256` and `wake_script_sha256` for the
+  reviewed `packaging/centeral-provider.service`,
+  `packaging/linux/centeral-wake.service` and `packaging/linux/centeral-wake`
+  respectively; old v1 receipts intentionally cannot qualify v2 payloads;
 * `ui` with the exact public shared source commit/tree and `notice_files`
   mapping actual source-relative root/module license and notice paths to their
   actual SHA-256. Verbatim grants must be selected from the checked source,
@@ -44,16 +48,18 @@ contains:
 
 The package is `smallthingz.centeral` 0.1.0, one x86_64 Pacman source recipe
 generated with the exact immutable payload archive digest and no build step.
-The runtime dependencies are glibc, libgcc, libstdc++ and qt6-base>=6.12.1.
+The runtime dependencies are glibc, libgcc, libstdc++, qt6-base>=6.12.1,
+qt6-svg>=6.12.1, and bash, coreutils and systemd for the wake consumer.
 The target Qt 6.12.1 package owns the Wayland platform plugin; do not add the
 absent historical qt6-wayland package or the broad gcc-libs runtime meta-package.
 Verify actual direct/transitive ELF relocation and Qt Wayland plugin ownership
 against the target before package acceptance. Any missing/extra dependency
 requires review, not an automatic install. The package carries actual licenses
 under /usr/share/licenses/smallthingz.centeral/share (the collector index keeps
-its original relative share/ prefix). The independent user unit is
-installed only as a regular file at /usr/lib/systemd/user; there are no
-unit-enabling symlinks, hooks, privileged paths or account/configuration files.
+its original relative share/ prefix). The user units are installed only as
+regular files with mode 0644 at /usr/lib/systemd/user; the wake script is a
+regular file with mode 0755 at /usr/lib/centeral/wake. There are no unit-enabling
+symlinks, hooks, privileged paths or account/configuration files.
 Confirm source/output identities and reciprocal package member/MTREE hashes,
 exact linked binaries, native ABI, synthetic explicit owner/adapter lifecycle
 and Qt account and device management before any user install. A failed stage keeps

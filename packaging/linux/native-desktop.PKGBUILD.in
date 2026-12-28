@@ -8,13 +8,13 @@ pkgdesc='Unprivileged native Centeral desktop and independent provider'
 arch=('x86_64')
 url='https://github.com/SmallThingz/centeral'
 license=('GPL-3.0-only')
-depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1')
+depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'bash' 'coreutils' 'systemd')
 options=('!strip' '!debug' '!lto' '!buildflags' '!makeflags' '!zipman')
 source=('centeral-native-prebuilt.tar.gz')
 sha256sums=('@PAYLOAD_SHA256@')
 
 # No build(), prepare(), account initialization, package hooks or .install.
-# The packaged user unit is installed inert; no enable/start/reload.
+# The packaged units and wake script are inert; no enable/start/reload.
 package() {
     # Package ownership is assigned by fakeroot, not imported from extraction.
     cp -a --no-preserve=ownership "$srcdir/payload/usr" "$pkgdir/"

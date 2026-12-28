@@ -31,7 +31,7 @@ android {
         buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop\"")
         minSdk = 28
         targetSdk = 37
-        versionCode = 1
+        versionCode = 13
         versionName = "0.1.0-alpha"
         ndk {
             abiFilters += centeralAndroidAbi.get()

@@ -57,7 +57,7 @@ fn valid(q: &V) -> bool {
                 .is_some_and(|o| o <= i64::MAX as u64 - len)
     };
     match q["op"].as_str() {
-        Some("list" | "stat" | "delete") => n == 2,
+        Some("list" | "stat" | "delete" | "mount" | "unmount" | "trash" | "restore") => n == 2,
         Some("read") => n == 4 && q["length"].as_u64().is_some_and(range),
         Some("create") => {
             n == 4 && q["name"].as_str().is_some_and(name) && q["mime"].as_str().is_some_and(mime)
@@ -292,7 +292,42 @@ async fn request(c: &Client, account: &str, device: &str, q: &V) -> R<V> {
     result?
 }
 
-fn item(v: &V, prefix: &str) -> R<V> {
+fn partition(p: &V) -> Option<V> {
+    let label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    };
+    let device = p["device"].as_str().filter(|s| label(s))?;
+    let filesystem = p["filesystem"].as_str().filter(|s| label(s))?;
+    let bytes = p["bytes"].as_u64().filter(|n| *n <= i64::MAX as u64)?;
+    let mounted = p["mounted"].as_bool()?;
+    let can_unmount = mounted && p["canUnmount"].as_bool()?;
+    Some(
+        json!({"device":device, "filesystem":filesystem, "bytes":bytes, "mounted":mounted, "canUnmount":can_unmount}),
+    )
+}
+
+fn mount_reply(value: &V, prefix: &str) -> R<V> {
+    match value["ok"].as_bool() {
+        Some(true) if handle(&value["id"]) => {
+            let id = value["id"].as_str().ok_or("handle")?;
+            Ok(json!({"ok":true, "id":format!("{prefix}.{id}")}))
+        }
+        Some(false) => {
+            let reason = value["error"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+                .unwrap_or("Partition operation failed");
+            Ok(json!({"ok":false,"error":reason}))
+        }
+        _ => Err("invalid partition reply".into()),
+    }
+}
+
+fn item(v: &V, prefix: &str, root: bool) -> R<V> {
     if !handle(&v["id"])
         || !v["name"].as_str().is_some_and(name)
         || !v["mime"].as_str().is_some_and(mime)
@@ -300,7 +335,22 @@ fn item(v: &V, prefix: &str) -> R<V> {
         return Err("entry".into());
     }
     let mut out = json!({"id":format!("{prefix}.{}",v["id"].as_str().unwrap()),"name":v["name"],"mime":v["mime"],"writable":v["writable"].as_bool().unwrap_or(false)});
-    for flag in ["rename", "delete", "move"] {
+    if root
+        && v["mime"] == DIR
+        && let Some(info) = partition(&v["partition"])
+    {
+        out["partition"] = info;
+    }
+    if v["trashed"] == true {
+        out["trashed"] = json!(true);
+        if let Some(original) = v["originalName"].as_str().filter(|s| name(s)) {
+            out["originalName"] = json!(original);
+        }
+        if let Some(time) = v["trashedAt"].as_u64().filter(|n| *n <= i64::MAX as u64) {
+            out["trashedAt"] = json!(time);
+        }
+    }
+    for flag in ["rename", "delete", "move", "trash"] {
         if let Some(enabled) = v[flag].as_bool() {
             out[flag] = json!(enabled && out["writable"] == true);
         }
@@ -401,7 +451,7 @@ async fn run() -> R<()> {
             }
             V::Array(
                 list.iter()
-                    .map(|entry| item(entry, prefix))
+                    .map(|entry| item(entry, prefix, q["op"] == "roots"))
                     .collect::<R<_>>()?,
             )
         }
@@ -411,9 +461,17 @@ async fn run() -> R<()> {
         {
             json!({"written":result["written"]})
         }
-        "delete" | "truncate" if result["ok"] == true => json!({"ok":true}),
-        "create" | "rename" => item(&result, prefix)?,
-        "stat" if result["id"] == q["id"] => item(&result, prefix)?,
+        "delete" | "truncate" | "trash" | "restore" if result["ok"] == true => json!({"ok":true}),
+        "trash" | "restore" => {
+            let error = result["error"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+                .unwrap_or("Trash operation failed");
+            json!({"ok":false, "error":error})
+        }
+        "mount" | "unmount" => mount_reply(&result, prefix)?,
+        "create" | "rename" => item(&result, prefix, false)?,
+        "stat" if result["id"] == q["id"] => item(&result, prefix, true)?,
         _ => return Err("operation failed".into()),
     };
     println!("{}", reply);
@@ -429,6 +487,50 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partition_actions_are_peer_scoped() {
+        for op in ["mount", "unmount"] {
+            let mut q = json!({"op":op,"id":"peer.part-1"});
+            localize(&mut q, "peer").unwrap();
+            assert_eq!(q["id"], "part-1");
+            q["path"] = json!("/dev/sda");
+            assert!(!valid(&q));
+        }
+        assert_eq!(
+            mount_reply(&json!({"ok":true,"id":"next"}), "peer").unwrap()["id"],
+            "peer.next"
+        );
+        assert!(mount_reply(&json!({"ok":true,"id":"other.next"}), "peer").is_err());
+        let denied = json!({"ok":false,"error":"Drive busy"});
+        assert_eq!(mount_reply(&denied, "peer").unwrap(), denied);
+        let mut row = json!({"id":"part","name":"Disk","mime":DIR,"partition":{
+            "device":"nvme0n1p6","filesystem":"xfs","bytes":123,"mounted":true,"canUnmount":false}});
+        assert_eq!(
+            item(&row, "peer", true).unwrap()["partition"],
+            row["partition"]
+        );
+        assert!(item(&row, "peer", false).unwrap()["partition"].is_null());
+        row["partition"]["device"] = json!("../dev");
+        assert!(item(&row, "peer", true).unwrap()["partition"].is_null());
+    }
+
+    #[test]
+    fn trash_uses_opaque_ids() {
+        for op in ["trash", "restore"] {
+            let mut q = json!({"op":op,"id":"peer.trash_123"});
+            localize(&mut q, "peer").unwrap();
+            assert_eq!(q["id"], "trash_123");
+            q["path"] = json!("/storage");
+            assert!(!valid(&q));
+        }
+        let row = json!({"id":"trash_123","name":"Notes","mime":DIR,"trashed":true,"originalName":"Notes","trashedAt":145,"writable":true,"delete":true});
+        let listed = item(&row, "peer", false).unwrap();
+        assert_eq!(listed["id"], "peer.trash_123");
+        assert_eq!(listed["trashed"], true);
+        assert_eq!(listed["trashedAt"], 145);
+        assert_eq!(listed["originalName"], "Notes");
+    }
+
     #[test]
     fn write_bounds() {
         let mut q = json!({"op":"write","id":"f","offset":0,"hex":"ab".repeat(BLOCK as usize)});

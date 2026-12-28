@@ -19,6 +19,27 @@ internal fun Context.folderAccount(): String =
     launch("passwords", "--identity").reply(byteArrayOf(), 6, 65)
         .also { require(it.matches(Regex("[a-f0-9]{64}"))) }
 
+private val partitionHandle = Regex("[0-9a-f]{64}_[0-9a-f]{64}\\.[a-zA-Z0-9_-]{1,128}")
+
+internal fun partitionRequest(request: JSONObject, account: String): String {
+    require(request.length() == 2 && request.getString("op") in setOf("mount", "unmount"))
+    val id = request.getString("id")
+    require(partitionHandle.matches(id) && id.startsWith(account + "_"))
+    return id.substringBefore('.')
+}
+
+internal fun checkPartitionReply(peer: String, reply: JSONObject) {
+    require(reply.length() == 2)
+    when (reply.get("ok")) {
+        true -> {
+            val id = reply.getString("id")
+            require(partitionHandle.matches(id) && id.substringBefore('.') == peer)
+        }
+        false -> require(reply.getString("error").let { it.length in 1..512 && it.none(Char::isISOControl) })
+        else -> error("Invalid partition reply")
+    }
+}
+
 class Folders : ContentProvider() {
     private val requests = Semaphore(4)
     override fun onCreate() = true
@@ -78,7 +99,8 @@ class Folders : ContentProvider() {
                         val bytes = ByteArray(size).also { input.readFully(it) }
                         val request = JSONObject(bytes.decodeToString())
                         val op = request.getString("op")
-                        require(op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate"))
+                        val partition = if (op == "mount" || op == "unmount") partitionRequest(request, account) else null
+                        require(partition != null || op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate", "trash", "restore"))
                         // A socket can outlive a revocation or account change. The native helper
                         // validates each device ID against the active account and linked peers.
                         require(op == "roots" || request.getString("id").startsWith(account + "_"))
@@ -91,6 +113,7 @@ class Folders : ContentProvider() {
                             val limit = if (op == "read") request.getInt("length").also { require(it in 1..262144) } else 800000
                             val result = child.inputStream.use { it.readNBytes(limit + 1) }
                             check(result.size <= limit && child.waitFor(2, SECONDS) && child.exitValue() == 0)
+                            if (partition != null) checkPartitionReply(partition, JSONObject(result.decodeToString()))
                             if (op == "roots") {
                                 val roots = org.json.JSONArray(result.decodeToString())
                                 for (i in 0 until roots.length())

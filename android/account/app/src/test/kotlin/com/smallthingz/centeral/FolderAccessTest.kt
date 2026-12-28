@@ -35,6 +35,21 @@ class FolderAccessTest {
     private val app = RuntimeEnvironment.getApplication()
     private val grants = FolderGrants(app)
 
+    @Test fun partitionHandlesStayOnTheSelectedPeer() {
+        val peer = ACCOUNT + "_" + "b".repeat(64)
+        val request = org.json.JSONObject().put("op", "mount").put("id", "$peer.part")
+        assertEquals(peer, partitionRequest(request, ACCOUNT))
+        request.put("op", "unmount")
+        assertEquals(peer, partitionRequest(request, ACCOUNT))
+        assertThrows(IllegalArgumentException::class.java) { partitionRequest(request, "c".repeat(64)) }
+        request.put("path","/dev/example")
+        assertThrows(IllegalArgumentException::class.java) { partitionRequest(request, ACCOUNT) }
+        val reply = org.json.JSONObject().put("ok", true).put("id", "$peer.next")
+        checkPartitionReply(peer, reply)
+        assertThrows(IllegalArgumentException::class.java) { checkPartitionReply(peer.replace('b','c'),reply) }
+        checkPartitionReply(peer, org.json.JSONObject().put("ok",false).put("error","Busy"))
+    }
+
     @Test fun defaultsHonorScopeAndRevocation() {
         val client = installFolderClient()
         grants.allow(client, ACCOUNT, false)

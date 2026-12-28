@@ -32,6 +32,7 @@
             </intent-filter>
         </receiver>
         <service android:name=".PeerService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+        <service android:name="app.smallthingz.trash.TrashExpiry" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE"/>
         <activity android:name=".FolderAccess" android:exported="true" android:excludeFromRecents="true"/>
         <activity android:name=".ChooseFolder" android:exported="true" android:excludeFromRecents="true"/>
         <provider android:name=".Folders" android:authorities="${applicationId}.folders"

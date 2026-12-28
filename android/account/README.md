@@ -35,9 +35,21 @@ Use `content://com.smallthingz.centeral.folders` for release and append `.folder
 
 Each socket carries one UTF-8 JSON request and one response, each prefixed with a four-byte big-endian byte count. Send `{"op":"roots"}` to discover linked devices. Use returned opaque IDs with `list`, `stat`, `read`, `create`, `rename`, `delete`, `write` or `truncate`. Reads return raw bytes. Other responses are JSON. An incomplete frame means the operation failed.
 
+### Partition controls
+
+Version code 5 accepts explicit `mount` and `unmount` requests on the same authorized folder socket. Pass only `op` and the full peer-scoped `id` from a partition directory. Listing a drive does not mount it. The optional `partition` object contains `device`, `filesystem`, `bytes`, `mounted` and `canUnmount`. Device names are for display only.
+
+The host decides whether the operation is allowed. On `ok: true`, replace the old ID with the returned `id` and refresh the listing. On `ok: false`, show the supplied `error`. Never repeat a mount operation automatically after a transport failure.
+
+### Trash
+
+Version code 6 exposes one virtual **Trash** folder per linked device. Only entries with `trash: true` support moving to Trash. Send `trash` with the item ID, list the `trash` directory again, and use the new item ID for `restore` or permanent `delete`. Restoring requires the original parent directory and never replaces an existing file. A trashed folder is restored or permanently deleted as a unit.
+
+Android stores these items in `.MyFM-Trash` on the original volume. Listings include locally trashed files on authorized writable whole-volume shares, subject to the same name exclusions. Each item carries `trashed: true`, `originalName` and a `trashedAt` timestamp in milliseconds. A daily Android job removes items at least 30 days old when the volume is available. Permanent deletion skips this recovery period.
+
 ## Shared storage on linked devices
 
-Starting with version code 4, connecting a folder client enables automatic sharing for that account. Existing approved clients also qualify after an update. In Centeral, choose **Settings → All files access** and enable the Android permission. Current and future linked devices can read, create, edit and delete files on mounted writable storage, including root-level files and removable drives. Android restrictions and helper exclusions still apply. Unavailable drives are skipped and retried on the next listing.
+Starting with version code 4, connecting a folder client enables automatic sharing for that account. Existing approved clients also qualify after an update. In Centeral, choose **Settings → All files access** and enable the Android permission. Current and future linked devices can read, create, edit and delete files on mounted writable storage, including root-level files and removable drives. Whole-volume shares include ordinary dotfiles. Android restrictions, link checks and secret-file exclusions still apply. Unavailable drives are skipped and retried on the next listing.
 
 **Settings → Shared storage → Stop sharing** keeps a volume off across restarts. Version 3 did not retain removed shares, so earlier removals cannot be detected. Existing explicit volume grants retain their scope. A read-only Android external storage tree prevents automatic sharing of its volume. Explicit public-folder shares still use the public-folder filter.
 

@@ -12,6 +12,34 @@ fn require(ok: bool) -> R<()> {
     Ok(())
 }
 fn member(s: &str, whole: bool) -> bool {
+    if whole && s.starts_with('.') {
+        let visible = s.trim_start_matches('.');
+        let stem = visible
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        return name(s)
+            && component(visible)
+            && !matches!(
+                stem.as_str(),
+                "myfm-trash"
+                    | "ssh"
+                    | "aws"
+                    | "env"
+                    | "netrc"
+                    | "npmrc"
+                    | "pypirc"
+                    | "git-credentials"
+                    | "authinfo"
+                    | "docker"
+                    | "kube"
+                    | "password-store"
+                    | "mozilla"
+                    | "config"
+                    | "git"
+            );
+    }
     component(s) || whole && matches!(s, "Android" | "data" | "obb" | "media")
 }
 fn component(s: &str) -> bool {
@@ -147,6 +175,22 @@ fn serve(root: &File, input: &V) -> R<V> {
         return Ok(json!({"binding":token(&base)}));
     }
     require(input["binding"] == token(&base))?;
+    // Only a local whole-volume grant can ask which original paths may appear in Trash.
+    if let Some(paths) = input["trashPaths"].as_array() {
+        require(input["whole"] == true && input["edit"] == true && paths.len() <= 1024)?;
+        return Ok(V::Array(
+            paths
+                .iter()
+                .map(|path| {
+                    json!(
+                        path.as_str().is_some_and(
+                            |s| s.len() <= 4096 && s.split('/').all(|p| member(p, true))
+                        )
+                    )
+                })
+                .collect(),
+        ));
+    }
     let q = &input["request"];
     require(valid(q))?;
     let op = q["op"].as_str().ok_or("op")?;
@@ -306,6 +350,29 @@ mod tests {
     use super::*;
     use std::{fs as io, os::unix::fs::symlink};
     #[test]
+    fn ordinary_dotfiles_require_whole_storage() {
+        for s in [".hidden", ".nomedia", ".gitignore", ".settings.json"] {
+            assert!(member(s, true));
+            assert!(!member(s, false));
+        }
+        for s in [
+            ".",
+            "..",
+            "../x",
+            ".a/b",
+            ".MyFM-Trash",
+            ".ssh",
+            "..gnupg",
+            ".env.local",
+            ".vault.kdbx",
+            ".id_ed25519",
+            ".private",
+        ] {
+            assert!(!member(s, true));
+        }
+    }
+
+    #[test]
     fn public_volume() -> R<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -382,6 +449,9 @@ mod tests {
             )
             .is_err()
         );
+        let check = json!({"binding":binding,"whole":true,"edit":true,
+            "trashPaths":["Documents/notes.txt","../secret",".ssh/id_rsa",".MyFM-Trash/foo"]});
+        assert_eq!(serve(&root, &check)?, json!([true, false, false, false]));
         let account = |node: &str, mut request: V| {
             request["id"] = json!("handle");
             serve(

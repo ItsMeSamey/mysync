@@ -1,6 +1,8 @@
 package com.smallthingz.centeral
 
 import android.content.Context
+import app.smallthingz.trash.SharedTrash
+import app.smallthingz.trash.TrashItem
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -331,11 +333,29 @@ internal class Shares(app: Context, private val account: String) {
         if (request.has("parent")) command.put("destination", node(request.getString("parent")))
         val whole = grant.optBoolean("whole")
         if (whole) check(!prefs.contains(blocked(grant.getString("tree"))) && FolderGrants(context).active(account))
+        val canTrash = whole && grant.getBoolean("writable") && grant.getString("tree").startsWith("volume:")
+        if (request.getString("op") == "trash") {
+            require(canTrash && id != root)
+            val key = grant.getString("tree")
+            // The native helper rechecks binding, path, inode and link restrictions.
+            command.put("request", JSONObject().put("op", "stat").put("id", id))
+            val checked = JSONObject(context.publicVolume(key, true, command, true))
+            val path = checked.getString("node")
+            require(checked.getBoolean("delete") && path == node(id))
+            val base = requireNotNull(context.shareableVolumes(true).single { it.sharedKey() == key }.directory)
+            val file = base.resolve(path.substringAfter('/'))
+            val stat = android.system.Os.lstat(file.path)
+            check("${stat.st_dev}:${stat.st_ino}" == path.substringBefore('/'))
+            SharedTrash.trash(context, file)
+            db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
+            return@synchronized JSONObject().put("ok", true)
+        }
         val wire = if (whole && grant.getString("tree") == "root:android") context.myFmRoot(command)
             else context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command, whole)
         fun export(item: JSONObject): JSONObject {
             val path = item.remove("node") as String
             if (path == "$binding/") return item.put("id", root).put("name", grant.getString("name"))
+            if (canTrash && item.optBoolean("delete")) item.put("trash", true)
             val child = handle(root, path)
             db.execSQL("INSERT OR REPLACE INTO ids(root,handle,doc) VALUES(?,?,?)", arrayOf(root, child, path))
             if (item.getString("mime") != Doc.MIME_TYPE_DIR) {
@@ -411,7 +431,62 @@ internal class Shares(app: Context, private val account: String) {
         return write(ParcelFileDescriptor.open(test.file, ParcelFileDescriptor.MODE_READ_WRITE), request)
     }
 
-    fun answer(request: JSONObject): Any {
+    private fun trashRoot() = JSONObject().put("id","trash").put("name","Trash")
+        .put("mime",Doc.MIME_TYPE_DIR).put("writable",false)
+
+    private fun trashEntries(): Map<String, TrashItem> {
+        if (!publicStorageEnabled() || !FolderGrants(context).active(account)) return emptyMap()
+        val entries = linkedMapOf<String, TrashItem>()
+        val volumes = context.shareableVolumes(true)
+        for ((root, grant) in saved()) {
+            val key = grant.getString("tree")
+            if (!grant.optBoolean("whole") || !grant.optBoolean("writable") || prefs.contains(blocked(key))) continue
+            val base = volumes.singleOrNull { it.sharedKey() == key }?.directory ?: continue
+            val items = SharedTrash.items(base)
+            for (batch in items.chunked(48)) {
+                val paths = JSONArray(batch.map { it.original.relativeTo(base).invariantSeparatorsPath })
+                val check = JSONObject().put("binding",grant.getString("binding")).put("trashPaths",paths)
+                val allowed = runCatching { JSONArray(context.publicVolume(key,true,check,true)) }.getOrNull() ?: continue
+                batch.forEachIndexed { index, item ->
+                    if (allowed.optBoolean(index)) entries[handle("trash", root + item.id)] = item
+                }
+            }
+        }
+        return entries
+    }
+
+    private fun trashEntry(id: String, item: TrashItem): JSONObject {
+        val dir = item.file.isDirectory
+        return JSONObject().put("id",id).put("name",item.originalName).put("originalName",item.originalName)
+            .put("trashed",true).put("trashedAt",item.trashedAt).put("size",if (dir) 0L else item.file.length())
+            .put("mime",if (dir) Doc.MIME_TYPE_DIR else "application/octet-stream")
+            .put("writable",true).put("delete",true).put("rename",false).put("move",false)
+    }
+
+    private fun trashOperation(op: String, id: String): Any = synchronized(lock) {
+        if (id == "trash" && op == "stat") return@synchronized trashRoot()
+        val entries = trashEntries()
+        if (id == "trash" && op == "list")
+            return@synchronized JSONArray(entries.map { (key, item) -> trashEntry(key,item) })
+        val item = requireNotNull(entries[id])
+        when (op) {
+            "stat" -> return@synchronized trashEntry(id,item)
+            "restore" -> SharedTrash.restore(item)
+            "delete" -> SharedTrash.delete(item)
+            else -> error("Unsupported trash operation")
+        }
+        JSONObject().put("ok",true)
+    }
+
+    fun answer(request: JSONObject): Any = try {
+        dispatch(request)
+    } catch (e: Exception) {
+        if (request.optString("op") !in setOf("trash","restore")) throw e
+        JSONObject().put("ok",false).put("error", if (e is java.nio.file.FileAlreadyExistsException)
+            "A file already exists at the original location" else "Trash operation unavailable")
+    }
+
+    private fun dispatch(request: JSONObject): Any {
         val op = request.getString("op")
         val probe = synchronized(lock) {
             checkFile?.takeIf { it.owner == prefix && android.os.SystemClock.elapsedRealtime() < it.expires }?.let {
@@ -427,9 +502,11 @@ internal class Shares(app: Context, private val account: String) {
             val tree = Uri.parse(entry.getString("tree"))
             runCatching { query(tree, root, Docs.getTreeDocumentId(tree), false).getJSONObject(0) }
                 .getOrNull()?.takeIf { prefs.contains(prefix + root) }
-        }).apply { if (probe != null) put(probe) }
+        }).apply { if (probe != null) put(probe); put(trashRoot()) }
         val id = request.getString("id")
         val root = id.substringBefore('_')
+        if (root == "trash") return trashOperation(op,id)
+        require(op != "restore")
         val entry = requireNotNull(prefs.getString(prefix + root, null))
         val grant = JSONObject(entry)
         if (grant.has("binding")) return volume(root, grant, request)

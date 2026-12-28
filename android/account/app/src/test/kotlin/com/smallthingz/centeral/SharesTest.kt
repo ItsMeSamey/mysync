@@ -53,7 +53,7 @@ class SharesTest {
         assertThrows(IllegalArgumentException::class.java) { shares.answer(write.put("offset",4096)) }
         shares.answer(write.put("offset",0))
         assertEquals("verified", shares.diagnostic("finish"))
-        assertEquals(0, roots().length())
+        assertEquals("trash", roots().getJSONObject(0).getString("id"))
     }
 
     @Test fun localScope() {
@@ -62,7 +62,7 @@ class SharesTest {
         val shares=Shares(app,account)
         shares.add(local)
         val roots=shares.answer(JSONObject().put("op","roots")) as JSONArray
-        assertEquals(1,roots.length())
+        assertEquals(2,roots.length())
         val root=roots.getJSONObject(0).getString("id")
         val children=shares.answer(JSONObject().put("op","list").put("id",root)) as JSONArray
         val id=children.getJSONObject(0).getString("id")

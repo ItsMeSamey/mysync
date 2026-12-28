@@ -33,18 +33,32 @@ fn thumbnail_version(v: &V) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
-fn thumbnail_reply(result: &V, q: &V) -> R<Vec<u8>> {
-    let png = result["png"].as_str().ok_or("thumbnail")?;
+fn thumbnail_reply(result: &V, q: &V) -> Result<Vec<u8>, &'static str> {
+    if let Some(code) = result["error"].as_str() {
+        // Only a finite protocol code from an authenticated host is reported.
+        return Err(match code {
+            "thumbnail_host_admission" => "thumbnail_host_admission",
+            "thumbnail_host_broker_pin" => "thumbnail_host_broker_pin",
+            "thumbnail_host_broker_handoff" => "thumbnail_host_broker_handoff",
+            "thumbnail_host_decode" => "thumbnail_host_decode",
+            "thumbnail_host_version" => "thumbnail_host_version",
+            "thumbnail_host_png" => "thumbnail_host_png",
+            "thumbnail_host_busy" => "thumbnail_host_busy",
+            "thumbnail_host_timeout" => "thumbnail_host_timeout",
+            _ => "thumbnail_host_unclassified",
+        });
+    }
+    let png = result["png"].as_str().ok_or("thumbnail_host_unclassified")?;
     if result["version"] != q["version"]
         || png.len() > THUMBNAIL_MAX.div_ceil(3) * 4
         || png.len() % 4 != 0
     {
-        return Err("thumbnail".into());
+        return Err("thumbnail_response_version_or_encoding");
     }
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(png)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png).map_err(|_| "thumbnail_response_encoding")?;
     if bytes.len() > THUMBNAIL_MAX {
-        return Err("thumbnail size".into());
+        return Err("thumbnail_response_size");
     }
     if bytes.len() < 33
         || &bytes[..8] != b"\x89PNG\r\n\x1a\n"
@@ -54,21 +68,21 @@ fn thumbnail_reply(result: &V, q: &V) -> R<Vec<u8>> {
                 .contains(&u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()))
         })
     {
-        return Err("thumbnail dimensions".into());
+        return Err("thumbnail_response_dimensions");
     }
     // Reject metadata-bearing/compressed ancillary chunks and unknown
     // decoders before a client sees a PNG from its linked peer.
     let (mut offset, mut count, mut image_data) = (8usize, 0usize, false);
     loop {
         if offset + 12 > bytes.len() || count >= 64 {
-            return Err("PNG chunk".into());
+            return Err("thumbnail_response_chunk");
         }
         let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let end = offset
             .checked_add(12)
             .and_then(|n| n.checked_add(size))
             .filter(|n| *n <= bytes.len())
-            .ok_or("PNG length")?;
+            .ok_or("thumbnail_response_chunk_length")?;
         let tag = &bytes[offset + 4..offset + 8];
         match tag {
             b"IHDR" if count == 0 && size == 13 => {}
@@ -81,7 +95,7 @@ fn thumbnail_reply(result: &V, q: &V) -> R<Vec<u8>> {
             b"pHYs" if size == 9 => {}
             b"cHRM" if size == 32 => {}
             b"sBIT" if (1..=4).contains(&size) => {}
-            _ => return Err("PNG metadata or shape".into()),
+            _ => return Err("thumbnail_response_chunk_type"),
         }
         count += 1;
         offset = end;
@@ -510,12 +524,21 @@ async fn run() -> R<()> {
     } else {
         localize(&mut q, prefix)?;
     }
-    let result = request(&c, &account, prefix.split_once('_').ok_or("prefix")?.1, &q).await?;
+    let result = request(&c, &account, prefix.split_once('_').ok_or("prefix")?.1, &q).await;
+    if op == "thumbnail" {
+        let result = result.map_err(|_| {
+            eprintln!("thumbnail_transport");
+            "thumbnail_transport"
+        })?;
+        let bytes = thumbnail_reply(&result, &q).map_err(|code| {
+            eprintln!("{code}");
+            code
+        })?;
+        io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
+    let result = result?;
     let reply = match op.as_str() {
-        "thumbnail" => {
-            io::stdout().write_all(&thumbnail_reply(&result, &q)?)?;
-            return Ok(());
-        }
         "read" => {
             let bytes = hex::decode(result["hex"].as_str().ok_or("data")?)?;
             if bytes.len() as u64 > q["length"].as_u64().unwrap() {
@@ -628,6 +651,10 @@ mod tests {
         let png=thumbnail_reply(&json!({"version":req["version"],"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"}), &req).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert!(thumbnail_reply(&json!({"version":req["version"],"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAAXpUWHR4Rg2tcgAAAAxJREFUeJxj+M/AAAADAQEAyf6S7wAAAABJRU5ErkJggg=="}), &req).is_err());
+        assert_eq!(thumbnail_reply(&json!({"error":"thumbnail_host_broker_pin"}), &req), Err("thumbnail_host_broker_pin"));
+        assert_eq!(thumbnail_reply(&json!({"error":"untrusted/path/or/id"}), &req), Err("thumbnail_host_unclassified"));
+        assert_eq!(thumbnail_reply(&V::Null, &req), Err("thumbnail_host_unclassified"));
+        assert_eq!(thumbnail_reply(&json!({"version":req["version"],"png":"0000"}), &req), Err("thumbnail_response_dimensions"));
         let file = json!({"id":"file","name":"image.png","mime":"image/png","size":10,
             "thumbnailVersion":"a".repeat(64)});
         assert_eq!(

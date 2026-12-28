@@ -32,27 +32,36 @@ internal fun Context.publicVolume(key: String, edit: Boolean, command: JSONObjec
 // Only the local host may request this descriptor. The native helper owns
 // the read-only checked inode and verifies its version once decoding ends.
 internal fun Context.publicVolumeThumbnail(key: String, command: JSONObject, whole: Boolean, mime: String): ByteArray {
-    volumeCommand(key,false,command,whole)
+    thumbnailStage(ThumbnailStage.Admission) { volumeCommand(key,false,command,whole) }
     val random=ByteArray(32).also(java.security.SecureRandom()::nextBytes).toHexString()
     command.put("socket",random)
-    val child=launch("folders","--volume-thumbnail")
+    val child=thumbnailStage(ThumbnailStage.BrokerPin) { launch("folders","--volume-thumbnail") }
     val timeout=deadlines.schedule({ child.destroyForcibly() },5,java.util.concurrent.TimeUnit.SECONDS)
     try {
-        child.outputStream.use { it.write(command.toString().toByteArray()) }
-        check(child.inputStream.bufferedReader().readLine()=="ready")
+        thumbnailStage(ThumbnailStage.BrokerPin) {
+            child.outputStream.use { it.write(command.toString().toByteArray()) }
+            check(child.inputStream.bufferedReader().readLine()=="ready")
+        }
         android.net.LocalSocket().use { socket ->
-            socket.soTimeout=3000
-            socket.connect(android.net.LocalSocketAddress(random,android.net.LocalSocketAddress.Namespace.ABSTRACT))
-            check(socket.peerCredentials.uid==android.os.Process.myUid())
-            check(socket.inputStream.read()==84)
-            val fds=requireNotNull(socket.ancillaryFileDescriptors)
+            val fds=thumbnailStage(ThumbnailStage.BrokerHandoff) {
+                socket.soTimeout=3000
+                socket.connect(android.net.LocalSocketAddress(random,android.net.LocalSocketAddress.Namespace.ABSTRACT))
+                check(socket.peerCredentials.uid==android.os.Process.myUid())
+                check(socket.inputStream.read()==84)
+                requireNotNull(socket.ancillaryFileDescriptors)
+            }
             val result=try {
-                check(fds.size==1)
-                android.os.ParcelFileDescriptor.dup(fds.single()).use { thumbnailFromDescriptor(it.fileDescriptor,mime) }
+                val descriptor=thumbnailStage(ThumbnailStage.BrokerHandoff) {
+                    check(fds.size==1)
+                    android.os.ParcelFileDescriptor.dup(fds.single())
+                }
+                descriptor.use { thumbnailStage(ThumbnailStage.Decode) { thumbnailFromDescriptor(it.fileDescriptor,mime) } }
             } finally { fds.forEach { runCatching { android.system.Os.close(it) } } }
-            socket.outputStream.write(75)
-            socket.outputStream.flush()
-            check(child.waitFor(1,java.util.concurrent.TimeUnit.SECONDS) && child.exitValue()==0)
+            thumbnailStage(ThumbnailStage.Version) {
+                socket.outputStream.write(75)
+                socket.outputStream.flush()
+                check(child.waitFor(1,java.util.concurrent.TimeUnit.SECONDS) && child.exitValue()==0)
+            }
             return result
         }
     } finally { timeout.cancel(false); if(child.isAlive)child.destroyForcibly() }

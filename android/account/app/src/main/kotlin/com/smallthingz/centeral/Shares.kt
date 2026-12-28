@@ -362,8 +362,10 @@ internal class Shares(app: Context, private val account: String) {
             val mime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(filename.substringAfterLast('.',"").lowercase()) ?: error("Unsupported thumbnail")
             val png=decodeThumbnail { signal -> signal.throwIfCanceled()
                 context.publicVolumeThumbnail(grant.getString("tree"),command,whole,mime) }
-            check(prefs.getString(prefix+root,null)==grant.toString() && publicStorageEnabled() && context.shareableVolumes(false).any { it.sharedKey()==grant.getString("tree") })
-            check(!whole || !prefs.contains(blocked(grant.getString("tree"))) && FolderGrants(context).active(account))
+            thumbnailStage(ThumbnailStage.Version) {
+                check(prefs.getString(prefix+root,null)==grant.toString() && publicStorageEnabled() && context.shareableVolumes(false).any { it.sharedKey()==grant.getString("tree") })
+                check(!whole || !prefs.contains(blocked(grant.getString("tree"))) && FolderGrants(context).active(account))
+            }
             return@synchronized thumbnailReply(request,png)
         }
         val wire = if (whole && grant.getString("tree") == "root:android") context.myFmRoot(command)
@@ -544,10 +546,14 @@ internal class Shares(app: Context, private val account: String) {
             "read" -> read(resolver.openFileDescriptor(Docs.buildDocumentUriUsingTree(tree, doc), "r")!!, request)
             "thumbnail" -> {
                 val version=thumbnailRequest(request)
-                require(id!=root && query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                thumbnailStage(ThumbnailStage.Version) {
+                    require(id!=root && query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                }
                 val uri=Docs.buildDocumentUriUsingTree(tree,doc)
                 val png=decodeThumbnail { signal -> thumbnailFromProvider(resolver,uri,signal) }
-                check(query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                thumbnailStage(ThumbnailStage.Version) {
+                    check(query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                }
                 thumbnailReply(request,png)
             }
             else -> error("Unknown operation")
@@ -587,11 +593,15 @@ internal class FolderServer {
                             val request = input.readLine() ?: break
                             if (active !== provider || !provider.isAlive) break
                             delay = 1L
+                            val parsed=runCatching { JSONObject(request) }.getOrNull()
                             val response = runCatching {
-                                shares.answer(JSONObject(request)).toString().also {
+                                shares.answer(requireNotNull(parsed)).toString().also {
                                     require(it.toByteArray().size < 600000)
                                 }
-                            }.getOrDefault("null")
+                            }.getOrElse { error ->
+                                if(parsed?.optString("op")=="thumbnail") thumbnailError(error).toString()
+                                else "null"
+                            }
                             if (active !== provider || !provider.isAlive) break
                             output.appendLine(response)
                             output.flush()

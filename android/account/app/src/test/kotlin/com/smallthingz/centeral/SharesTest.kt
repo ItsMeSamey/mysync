@@ -80,6 +80,25 @@ class SharesTest {
         assertThrows(IllegalArgumentException::class.java) { shares.answer(request.put("edge",128)) }
     }
 
+    @Test fun canonicalThumbnailRemovesEncoderMetadataAndRejectsCorruption() {
+        // 1x1 RGB PNG; valid CRCs. Ancillary data emulates stock encoder
+        // profile/density additions, never a user's image or metadata.
+        val original=java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+        fun chunk(tag:String,data:ByteArray):ByteArray {
+            val type=tag.toByteArray(Charsets.US_ASCII)
+            val crc=java.util.zip.CRC32().apply { update(type);update(data) }
+            return java.nio.ByteBuffer.allocate(data.size+12).putInt(data.size).put(type).put(data).putInt(crc.value.toInt()).array()
+        }
+        val withMetadata=original.copyOfRange(0,33)+chunk("iCCP",byteArrayOf(1,2,3,4))+
+            chunk("tEXt","fixture only".toByteArray())+original.copyOfRange(33,original.size)
+        assertArrayEquals(original,canonicalThumbnailPng(withMetadata))
+        assertThrows(ThumbnailFault::class.java) { canonicalThumbnailPng(withMetadata.clone().also { it[45]=(it[45].toInt() xor 1).toByte() }) }
+        assertThrows(ThumbnailFault::class.java) { canonicalThumbnailPng(original.copyOfRange(0,33)+chunk("ABCD",byteArrayOf(1))+original.copyOfRange(33,original.size)) }
+        assertThrows(ThumbnailFault::class.java) { canonicalThumbnailPng(original+byteArrayOf(0)) }
+        assertEquals("thumbnail_host_png",thumbnailError(ThumbnailFault(ThumbnailStage.Png)).getString("error"))
+        assertEquals("thumbnail_host_admission",thumbnailError(IllegalArgumentException("private path never echoed")).getString("error"))
+    }
+
     @Test fun localScope() {
         provider.attachInfo(app,ProviderInfo().apply { authority="local.fixture" })
         ShadowContentResolver.registerProviderInternal("local.fixture",provider)

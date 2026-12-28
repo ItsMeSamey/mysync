@@ -29,6 +29,12 @@ internal fun Context.publicVolume(key: String, edit: Boolean, command: JSONObjec
     return launch("folders", "--volume").reply(command.toString().toByteArray(), 12, 2_000_000)
 }
 
+// LocalSocket allocates its underlying descriptor lazily in connect().
+internal fun connectThumbnailListener(socket:android.net.LocalSocket,address:android.net.LocalSocketAddress) {
+    socket.connect(address)
+    socket.soTimeout=3000
+}
+
 // Only the local host may request this descriptor. The native helper owns
 // the read-only checked inode and verifies its version once decoding ends.
 internal fun Context.publicVolumeThumbnail(key: String, command: JSONObject, whole: Boolean, mime: String): ByteArray {
@@ -43,16 +49,19 @@ internal fun Context.publicVolumeThumbnail(key: String, command: JSONObject, who
             check(child.inputStream.bufferedReader().readLine()=="ready")
         }
         android.net.LocalSocket().use { socket ->
-            val fds=thumbnailStage(ThumbnailStage.BrokerHandoff) {
-                socket.soTimeout=3000
-                socket.connect(android.net.LocalSocketAddress(random,android.net.LocalSocketAddress.Namespace.ABSTRACT))
+            val marker=thumbnailStage(ThumbnailStage.BrokerHandoff) {
+                connectThumbnailListener(socket,android.net.LocalSocketAddress(random,android.net.LocalSocketAddress.Namespace.ABSTRACT))
                 check(socket.peerCredentials.uid==android.os.Process.myUid())
-                check(socket.inputStream.read()==84)
-                requireNotNull(socket.ancillaryFileDescriptors)
+                socket.inputStream.read()
+            }
+            val fds=thumbnailStage(ThumbnailStage.BrokerHandoff) {
+                socket.ancillaryFileDescriptors ?: emptyArray()
             }
             val result=try {
                 val descriptor=thumbnailStage(ThumbnailStage.BrokerHandoff) {
-                    check(fds.size==1)
+                    // Always close received descriptors, even when a bad marker
+                    // or descriptor count is rejected.
+                    check(marker==84 && fds.size==1)
                     android.os.ParcelFileDescriptor.dup(fds.single())
                 }
                 descriptor.use { thumbnailStage(ThumbnailStage.Decode) { thumbnailFromDescriptor(it.fileDescriptor,mime) } }

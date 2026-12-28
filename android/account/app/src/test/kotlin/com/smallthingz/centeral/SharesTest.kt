@@ -99,6 +99,31 @@ class SharesTest {
         assertEquals("thumbnail_host_admission",thumbnailError(IllegalArgumentException("private path never echoed")).getString("error"))
     }
 
+    @Test fun thumbnailSocketConnectsBeforeApplyingTimeout() {
+        // Android's actual LocalSocket creates the descriptor lazily.
+        // No connection or native fd is created by this failing old order.
+        val unconnected=android.net.LocalSocket()
+        assertNull(unconnected.fileDescriptor)
+        assertThrows(java.io.IOException::class.java) { unconnected.soTimeout=3000 }
+        assertNull(unconnected.fileDescriptor)
+
+        val events=mutableListOf<String>()
+        val synthetic=object:android.net.LocalSocket() {
+            override fun connect(endpoint:android.net.LocalSocketAddress) {
+                assertTrue(events.isEmpty())
+                events.add("connect")
+            }
+            override fun setSoTimeout(timeout:Int) {
+                assertEquals(listOf("connect"),events)
+                assertEquals(3000,timeout)
+                events.add("timeout")
+            }
+        }
+        connectThumbnailListener(synthetic,android.net.LocalSocketAddress("synthetic-thumbnail-order",
+            android.net.LocalSocketAddress.Namespace.ABSTRACT))
+        assertEquals(listOf("connect","timeout"),events)
+    }
+
     @Test fun localScope() {
         provider.attachInfo(app,ProviderInfo().apply { authority="local.fixture" })
         ShadowContentResolver.registerProviderInternal("local.fixture",provider)

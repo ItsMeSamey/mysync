@@ -16,7 +16,7 @@ android {
         applicationId = 'com.smallthingz.centeral'
         minSdk = 34
         targetSdk = 37
-        versionCode = 9
+        versionCode = 10
         def signer = providers.gradleProperty('keyboardSigner').getOrElse('3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe')
         if (!(signer ==~ /[0-9a-f]{64}/)) throw new GradleException('Invalid keyboard signing digest')
         manifestPlaceholders['keyboardSigner'] = signer.toUpperCase(Locale.ROOT)

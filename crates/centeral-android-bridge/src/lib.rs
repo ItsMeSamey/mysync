@@ -56,6 +56,8 @@ const BUILTIN_SYNC_APP_ID: &str = "com.smallthingz.centeralsync";
 
 struct MobileRuntime {
     files_dir: PathBuf,
+    account_path: PathBuf,
+    data_dir: PathBuf,
     endpoint_path: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
     #[cfg(feature = "legacy-client-regressions")]
@@ -76,6 +78,36 @@ struct MobileRuntime {
 
 impl MobileRuntime {
     fn new(files_dir: PathBuf) -> Result<Self, String> {
+        let current_account = files_dir.join("account.json");
+        let legacy_root = files_dir.join("config").join("centeral");
+        let legacy_account = legacy_root.join("account.json");
+        let legacy = match std::fs::symlink_metadata(&current_account) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err("account location is not a regular file".into());
+                }
+                false
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&legacy_account) {
+                    Ok(metadata) if metadata.file_type().is_file() => true,
+                    Ok(_) => return Err("legacy account location is not a regular file".into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(format!("inspect legacy account location: {error}")),
+                }
+            }
+            Err(error) => return Err(format!("inspect account location: {error}")),
+        };
+        let account_path = if legacy {
+            legacy_account
+        } else {
+            current_account
+        };
+        let data_dir = if legacy {
+            files_dir.join("data").join("centeral")
+        } else {
+            files_dir.join("data")
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -83,6 +115,8 @@ impl MobileRuntime {
         Ok(Self {
             endpoint_path: files_dir.join("centeral-ipc.json"),
             files_dir,
+            account_path,
+            data_dir,
             #[cfg(feature = "legacy-client-regressions")]
             desktop: Arc::new(streaming::DesktopRegistry::new()),
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -97,7 +131,7 @@ impl MobileRuntime {
     }
 
     fn account_store(&self) -> AccountStore {
-        AccountStore::new(self.files_dir.join("account.json"))
+        AccountStore::new(self.account_path.clone())
     }
 
     fn device_seed_path(&self) -> PathBuf {
@@ -133,7 +167,7 @@ impl MobileRuntime {
         centeral::account::recover_pending_enrollment_locked(
             guard,
             &store,
-            &self.files_dir.join("data"),
+            &self.data_dir,
             Some(&self.files_dir),
         )
     }
@@ -146,7 +180,7 @@ impl MobileRuntime {
         centeral::account::save_approved_enrollment_locked(
             guard,
             &self.account_store(),
-            &self.files_dir.join("data"),
+            &self.data_dir,
             Some(&self.files_dir),
             enrollment,
         )
@@ -190,10 +224,7 @@ impl MobileRuntime {
         let provider = self
             .runtime
             .block_on(centeral::service::start_with_pairing_identity_at(
-                self.files_dir
-                    .join("data")
-                    .join("accounts")
-                    .join(&public_key),
+                self.data_dir.join("accounts").join(&public_key),
                 Some(swarm.clone()),
                 Some(public_key.clone()),
                 Some(seed),
@@ -341,8 +372,7 @@ impl MobileRuntime {
             .map_err(|_| "account seed is invalid".to_string())?;
         let snapshot = centeral::service::load_ui_snapshot_with_seed(
             &self
-                .files_dir
-                .join("data")
+                .data_dir
                 .join("accounts")
                 .join(identity.public_key_hex()),
             &seed,
@@ -1838,6 +1868,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn mobile_runtime_reuses_legacy_android_account_storage() {
+        let temp = TestDir::new();
+        let legacy = temp.path().join("config").join("centeral");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("account.json"), b"legacy").unwrap();
+        let mobile = MobileRuntime::new(temp.path().to_path_buf()).unwrap();
+        assert_eq!(mobile.account_path, legacy.join("account.json"));
+        assert_eq!(mobile.data_dir, temp.path().join("data").join("centeral"));
+    }
+
+    #[test]
+    fn mobile_runtime_prefers_current_android_account_storage() {
+        let temp = TestDir::new();
+        let legacy = temp.path().join("config").join("centeral");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("account.json"), b"legacy").unwrap();
+        std::fs::write(temp.path().join("account.json"), b"current").unwrap();
+        let mobile = MobileRuntime::new(temp.path().to_path_buf()).unwrap();
+        assert_eq!(mobile.account_path, temp.path().join("account.json"));
+        assert_eq!(mobile.data_dir, temp.path().join("data"));
     }
 
     fn local_mobile(path: &Path) -> MobileRuntime {

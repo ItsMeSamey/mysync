@@ -53686,46 +53686,50 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
         platform,
     ));
 
-    service
-        .handle_peer_frame(
-            device.public_key,
-            PeerFrame::AccountHello {
-                stream_control_v1: false,
-                tcp_stream_v2: false,
-                tcp_payload_v1: false,
-                tcp_window_v1: false,
-                vpn_packet_v1: false,
-                file_payload_v1: false,
-            mysync_payload_v1: false,
-                account_only_v1: false,
-            enrollment_control_v1: false,
-            owned_record_v1: false,
-                late_lan_prepare_v1: false,
-                late_lan_activate_v1: false,
-                late_lan_refresh_v1: false,
-                managed_folder_run_v1: false,
-                completed_folder_view_v1: false,
-                folder_action_report_v1: false,
-                account_public_key: account_id.clone(),
-                device_id: device_id.clone(),
-                device_name: device_name.into(),
-                platform: platform.into(),
-                signature: hex::encode(signature.to_bytes()),
-            },
-        )
-        .await;
+    let hello = || PeerFrame::AccountHello {
+        stream_control_v1: false,
+        tcp_stream_v2: false,
+        tcp_payload_v1: false,
+        tcp_window_v1: false,
+        vpn_packet_v1: false,
+        file_payload_v1: false,
+        mysync_payload_v1: false,
+        account_only_v1: false,
+        enrollment_control_v1: false,
+        owned_record_v1: false,
+        late_lan_prepare_v1: false,
+        late_lan_activate_v1: false,
+        late_lan_refresh_v1: false,
+        managed_folder_run_v1: false,
+        completed_folder_view_v1: false,
+        folder_action_report_v1: false,
+        account_public_key: account_id.clone(),
+        device_id: device_id.clone(),
+        device_name: device_name.into(),
+        platform: platform.into(),
+        signature: hex::encode(signature.to_bytes()),
+    };
+    tokio::join!(
+        service.handle_peer_frame(device.public_key, hello()),
+        service.handle_peer_frame(device.public_key, hello()),
+    );
 
     let state = service.state.lock().await;
+    assert_eq!(
+        state
+            .devices
+            .iter()
+            .filter(|entry| entry.id == device_id)
+            .count(),
+        1
+    );
     let enrolled = state.devices.iter().find(|entry| entry.id == device_id).unwrap();
     assert_eq!(enrolled.name, device_name);
     assert_eq!(enrolled.platform, platform);
     assert!(!enrolled.current);
     assert!(!enrolled.revoked);
     drop(state);
-    assert_eq!(
-        service.peer_account_id(device.public_key),
-        account_id
-    );
+    assert_eq!(service.peer_account_id(device.public_key), account_id);
 }
 
 #[cfg(all(test, target_os = "linux", feature = "linux-vpn"))]

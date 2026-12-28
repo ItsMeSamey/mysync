@@ -24,6 +24,70 @@ fn line() -> R<V> {
     Ok(serde_json::from_slice(&data)?)
 }
 const BLOCK: u64 = 262144;
+const THUMBNAIL_EDGE: u64 = 128;
+const THUMBNAIL_MAX: usize = 96 * 1024;
+fn thumbnail_version(v: &V) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+fn thumbnail_reply(result: &V, q: &V) -> R<Vec<u8>> {
+    let png = result["png"].as_str().ok_or("thumbnail")?;
+    if result["version"] != q["version"]
+        || png.len() > THUMBNAIL_MAX.div_ceil(3) * 4
+        || png.len() % 4 != 0
+    {
+        return Err("thumbnail".into());
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png)?;
+    if bytes.len() > THUMBNAIL_MAX {
+        return Err("thumbnail size".into());
+    }
+    if bytes.len() < 33
+        || &bytes[..8] != b"\x89PNG\r\n\x1a\n"
+        || &bytes[8..16] != b"\0\0\0\rIHDR"
+        || [16, 20].iter().any(|&i| {
+            !(1..=THUMBNAIL_EDGE as u32)
+                .contains(&u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()))
+        })
+    {
+        return Err("thumbnail dimensions".into());
+    }
+    // Reject metadata-bearing/compressed ancillary chunks and unknown
+    // decoders before a client sees a PNG from its linked peer.
+    let (mut offset, mut count, mut image_data) = (8usize, 0usize, false);
+    loop {
+        if offset + 12 > bytes.len() || count >= 64 {
+            return Err("PNG chunk".into());
+        }
+        let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let end = offset
+            .checked_add(12)
+            .and_then(|n| n.checked_add(size))
+            .filter(|n| *n <= bytes.len())
+            .ok_or("PNG length")?;
+        let tag = &bytes[offset + 4..offset + 8];
+        match tag {
+            b"IHDR" if count == 0 && size == 13 => {}
+            b"IDAT" if count > 0 => image_data = true,
+            b"IEND" if image_data && size == 0 && end == bytes.len() => break,
+            b"PLTE" if !image_data && size <= 768 => {}
+            b"tRNS" if !image_data && size <= 256 => {}
+            b"sRGB" if size == 1 => {}
+            b"gAMA" if size == 4 => {}
+            b"pHYs" if size == 9 => {}
+            b"cHRM" if size == 32 => {}
+            b"sBIT" if (1..=4).contains(&size) => {}
+            _ => return Err("PNG metadata or shape".into()),
+        }
+        count += 1;
+        offset = end;
+    }
+    Ok(bytes)
+}
 fn name(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.len() <= 255
@@ -59,6 +123,9 @@ fn valid(q: &V) -> bool {
     match q["op"].as_str() {
         Some("list" | "stat" | "delete" | "mount" | "unmount" | "trash" | "restore") => n == 2,
         Some("read") => n == 4 && q["length"].as_u64().is_some_and(range),
+        Some("thumbnail") => {
+            n == 4 && q["edge"].as_u64() == Some(THUMBNAIL_EDGE) && thumbnail_version(&q["version"])
+        }
         Some("create") => {
             n == 4 && q["name"].as_str().is_some_and(name) && q["mime"].as_str().is_some_and(mime)
         }
@@ -355,6 +422,10 @@ fn item(v: &V, prefix: &str, root: bool) -> R<V> {
             out[flag] = json!(enabled && out["writable"] == true);
         }
     }
+    // Missing capability is intentional for old hosts and unsupported files.
+    if v["mime"] != DIR && v["trashed"] != true && thumbnail_version(&v["thumbnailVersion"]) {
+        out["thumbnailVersion"] = v["thumbnailVersion"].clone();
+    }
     if let Some(size) = v["size"].as_u64().filter(|n| *n <= i64::MAX as u64) {
         out["size"] = json!(size)
     }
@@ -380,6 +451,11 @@ fn localize(q: &mut V, prefix: &str) -> R<()> {
 mod volume;
 
 async fn run() -> R<()> {
+    #[cfg(all(feature = "mesh-core", target_os = "android"))]
+    if std::env::args().skip(1).eq(["--volume-thumbnail"]) {
+        volume::thumbnail_descriptor(&line()?)?;
+        return Ok(());
+    }
     #[cfg(all(feature = "mesh-core", target_os = "android"))]
     if std::env::args().skip(1).eq(["--volume"]) {
         println!("{}", volume::dispatch(&line()?)?);
@@ -436,6 +512,10 @@ async fn run() -> R<()> {
     }
     let result = request(&c, &account, prefix.split_once('_').ok_or("prefix")?.1, &q).await?;
     let reply = match op.as_str() {
+        "thumbnail" => {
+            io::stdout().write_all(&thumbnail_reply(&result, &q)?)?;
+            return Ok(());
+        }
         "read" => {
             let bytes = hex::decode(result["hex"].as_str().ok_or("data")?)?;
             if bytes.len() as u64 > q["length"].as_u64().unwrap() {
@@ -529,6 +609,39 @@ mod tests {
         assert_eq!(listed["trashed"], true);
         assert_eq!(listed["trashedAt"], 145);
         assert_eq!(listed["originalName"], "Notes");
+    }
+
+    #[test]
+    fn thumbnail_bounds_and_capability() {
+        let req = json!({"op":"thumbnail","id":"file","edge":128,"version":"a".repeat(64)});
+        assert!(valid(&req));
+        for edge in [0, 129, 1024] {
+            let mut wrong = req.clone();
+            wrong["edge"] = json!(edge);
+            assert!(!valid(&wrong));
+        }
+        let mut wrong = req.clone();
+        wrong["version"] = json!("../file");
+        assert!(!valid(&wrong));
+        assert!(thumbnail_reply(&json!({"version":req["version"],"png":"00"}), &req).is_err());
+        assert!(thumbnail_reply(&json!({"version":"b".repeat(64),"png":"00"}), &req).is_err());
+        let png=thumbnail_reply(&json!({"version":req["version"],"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"}), &req).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(thumbnail_reply(&json!({"version":req["version"],"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAAXpUWHR4Rg2tcgAAAAxJREFUeJxj+M/AAAADAQEAyf6S7wAAAABJRU5ErkJggg=="}), &req).is_err());
+        let file = json!({"id":"file","name":"image.png","mime":"image/png","size":10,
+            "thumbnailVersion":"a".repeat(64)});
+        assert_eq!(
+            item(&file, "peer", false).unwrap()["thumbnailVersion"],
+            req["version"]
+        );
+        let mut legacy = file;
+        legacy.as_object_mut().unwrap().remove("thumbnailVersion");
+        assert!(
+            item(&legacy, "peer", false)
+                .unwrap()
+                .get("thumbnailVersion")
+                .is_none()
+        );
     }
 
     #[test]

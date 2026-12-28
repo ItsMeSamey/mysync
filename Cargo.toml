@@ -107,6 +107,7 @@ serde_json = "1"
 hex = "0.4"
 
 [dependencies]
+base64 = "=0.22.1"
 smallthingz-centeral-stop-review = { version = "=0.1.0", git = "https://github.com/SmallThingz/native-ui-components.git", rev = "7ca2c7e2e4533c0b08be17f519d866753c8a1ecd", optional = true }
 centeral-core = { path = "crates/centeral-core" }
 centeral-sdk = { path = "crates/centeral-sdk" }

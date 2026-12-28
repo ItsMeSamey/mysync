@@ -155,12 +155,56 @@ fn resolve(
     require(token(&st) == expected)?;
     Ok((dir, st, path.to_owned()))
 }
+fn thumb_version(st: &Stat) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime,
+            st.st_mtime_nsec,
+            st.st_ctime,
+            st.st_ctime_nsec
+        )
+        .as_bytes(),
+    ))
+}
+fn thumb_file(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "pdf"
+    )
+}
 fn item(path: &str, stat: &Stat, edit: bool, whole: bool) -> V {
     let dir = directory(stat);
     let mutable = edit && !path.is_empty() && (whole || path.contains('/'));
-    json!({"node":format!("{}/{}",token(stat),path),"name":path.rsplit('/').next(),
+    let mut out = json!({"node":format!("{}/{}",token(stat),path),"name":path.rsplit('/').next(),
         "mime":if dir {DIR} else {"application/octet-stream"},"size":stat.st_size,
-        "writable":edit && (whole || !path.is_empty()),"rename":mutable,"move":mutable,"delete":mutable})
+        "writable":edit && (whole || !path.is_empty()),"rename":mutable,"move":mutable,"delete":mutable});
+    if !dir && thumb_file(path) {
+        out["thumbnailVersion"] = json!(thumb_version(stat));
+    }
+    out
 }
 fn join(path: &str, leaf: &str) -> String {
     if path.is_empty() {
@@ -327,7 +371,7 @@ pub(super) fn android_files(user: u32, mut input: V) -> R<V> {
     serve(&root, &input)
 }
 
-pub(super) fn dispatch(input: &V) -> R<V> {
+fn volume_root(input: &V) -> R<File> {
     let path = input["base"].as_str().ok_or("base")?;
     let suffix = path.strip_prefix("/storage/").ok_or("storage")?;
     require(
@@ -337,18 +381,178 @@ pub(super) fn dispatch(input: &V) -> R<V> {
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
     )?;
     require(!matches!(suffix, "self" | "emulated"))?;
-    let root = File::from(fs::open(
+    Ok(File::from(fs::open(
         path,
         flags() | F::DIRECTORY | F::RDONLY,
         Mode::empty(),
-    )?);
-    serve(&root, input)
+    )?))
+}
+pub(super) fn dispatch(input: &V) -> R<V> {
+    serve(&volume_root(input)?, input)
+}
+
+// Local-only capability handoff. The peer protocol never carries socket
+// names or FDs; the Android host creates a random abstract endpoint, and
+// the native helper opens the exact admitted file using existing confinement.
+#[cfg(target_os = "android")]
+pub(super) fn thumbnail_descriptor(input: &V) -> R<()> {
+    thumbnail_from_root(&volume_root(input)?, input)
+}
+#[cfg(any(target_os = "android", test))]
+fn thumbnail_from_root(root: &File, input: &V) -> R<()> {
+    use rustix::net::{
+        self, AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
+        SocketFlags, SocketType,
+    };
+    use std::{
+        io::{IoSlice, Read, Write},
+        mem::MaybeUninit,
+        os::fd::AsFd,
+    };
+    let sockname = input["socket"].as_str().ok_or("socket")?;
+    require(sockname.len() == 64 && sockname.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let base = fs::fstat(root)?;
+    require(input["binding"] == token(&base))?;
+    let q = &input["request"];
+    require(valid(q) && q["op"] == "thumbnail")?;
+    let node = input["node"].as_str().ok_or("node")?;
+    let whole = input["whole"] == true;
+    let (f, st, path) = resolve(root, &base, node, false, whole)?;
+    require(!directory(&st) && thumb_file(&path) && q["version"] == thumb_version(&st))?;
+    let listener = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::bind(
+        &listener,
+        &SocketAddrUnix::new_abstract_name(sockname.as_bytes())?,
+    )?;
+    net::listen(&listener, 1)?;
+    net::sockopt::set_socket_timeout(
+        &listener,
+        net::sockopt::Timeout::Recv,
+        Some(std::time::Duration::from_secs(3)),
+    )?;
+    println!("ready");
+    std::io::stdout().flush()?;
+    let peer = net::accept_with(&listener, SocketFlags::CLOEXEC)?;
+    require(net::sockopt::socket_peercred(&peer)?.uid == rustix::process::getuid())?;
+    net::sockopt::set_socket_timeout(
+        &peer,
+        net::sockopt::Timeout::Recv,
+        Some(std::time::Duration::from_secs(5)),
+    )?;
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    let fds = [f.as_fd()];
+    require(ancillary.push(SendAncillaryMessage::ScmRights(&fds)))?;
+    require(
+        net::sendmsg(
+            &peer,
+            &[IoSlice::new(b"T")],
+            &mut ancillary,
+            SendFlags::NOSIGNAL,
+        )? == 1,
+    )?;
+    // Final version fence: an image rewritten during decode is not returned.
+    let mut ack = [0u8; 1];
+    File::from(peer).read_exact(&mut ack)?;
+    require(ack == [b'K'] && q["version"] == thumb_version(&fs::fstat(&f)?))?;
+    let (_, now, _) = resolve(root, &base, node, false, whole)?;
+    require(q["version"] == thumb_version(&now))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs as io, os::unix::fs::symlink};
+    #[test]
+    fn thumbnail_descriptor_is_pinned_and_rechecks_current_identity() -> R<()> {
+        use rustix::net::{
+            self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendFlags,
+            SocketAddrUnix, SocketFlags, SocketType,
+        };
+        use std::{io::IoSliceMut, mem::MaybeUninit, thread, time::Duration};
+        let temp = tempfile::tempdir()?;
+        let pictures = temp.path().join("Pictures");
+        io::create_dir(&pictures)?;
+        let path = pictures.join("sample.png");
+        io::write(&path, b"synthetic source")?;
+        let root = File::open(temp.path())?;
+        let base = fs::fstat(&root)?;
+        let binding = token(&base);
+        let (_, st) = child(&base, &File::open(&pictures)?, "sample.png", false, false)?;
+        let node = format!("{}/Pictures/sample.png", token(&st));
+        let version = thumb_version(&st);
+        let request = json!({"op":"thumbnail","id":"opaque","edge":128,"version":version});
+        let command = json!({"binding":binding,"node":node,"request":request});
+        let run = |replace: bool| -> R<bool> {
+            let nonce = hex::encode(rand::random::<[u8; 32]>());
+            let mut input = command.clone();
+            input["socket"] = json!(nonce);
+            let owned = root.try_clone()?;
+            let worker = thread::spawn(move || thumbnail_from_root(&owned, &input).is_ok());
+            let addr = SocketAddrUnix::new_abstract_name(nonce.as_bytes())?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let peer = loop {
+                let try_socket = net::socket_with(
+                    AddressFamily::UNIX,
+                    SocketType::STREAM,
+                    SocketFlags::CLOEXEC,
+                    None,
+                )?;
+                if net::connect(&try_socket, &addr).is_ok() {
+                    break try_socket;
+                }
+                if std::time::Instant::now() >= deadline {
+                    assert!(!worker.join().unwrap());
+                    return Err("socket timeout".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            net::sockopt::set_socket_timeout(
+                &peer,
+                net::sockopt::Timeout::Recv,
+                Some(Duration::from_secs(2)),
+            )?;
+            let mut marker = [0u8; 1];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let received = net::recvmsg(
+                &peer,
+                &mut [IoSliceMut::new(&mut marker)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )?;
+            assert_eq!(received.bytes, 1);
+            assert_eq!(marker, [b'T']);
+            let mut descriptors = control
+                .drain()
+                .flat_map(|msg| match msg {
+                    RecvAncillaryMessage::ScmRights(fds) => fds.collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(descriptors.len(), 1);
+            let f = File::from(descriptors.pop().unwrap());
+            let mut data = [0u8; 16];
+            assert_eq!(f.read_at(&mut data, 0)?, 16);
+            assert_eq!(&data, b"synthetic source");
+            if replace {
+                io::rename(&path, pictures.join("old.png"))?;
+                io::write(&path, b"newer fixture!!")?;
+            }
+            assert_eq!(net::send(&peer, b"K", SendFlags::NOSIGNAL)?, 1);
+            Ok(worker.join().unwrap())
+        };
+        assert!(run(false)?);
+        assert!(!run(true)?);
+        Ok(())
+    }
+
     #[test]
     fn ordinary_dotfiles_require_whole_storage() {
         for s in [".hidden", ".nomedia", ".gitignore", ".settings.json"] {

@@ -22,7 +22,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit.SECONDS
 
-private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS)
+private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS, Doc.COLUMN_LAST_MODIFIED)
 
 // Android document grants may outlive the provider process. Keep the mapping
 // private, scoped to the random share ID and erase it when the grant is removed.
@@ -167,6 +167,7 @@ internal class Shares(app: Context, private val account: String) {
         val discovered = mutableMapOf<String, String>()
         resolver.query(uri, columns, null, null, null)!!.use { rows ->
             check(!rows.extras.getBoolean(Docs.EXTRA_LOADING))
+            val modified=rows.getColumnIndex(Doc.COLUMN_LAST_MODIFIED)
             while (rows.moveToNext()) {
                 check(result.length() < 1024)
                 val child = rows.getString(0)
@@ -184,6 +185,9 @@ internal class Shares(app: Context, private val account: String) {
                     .put("delete", childEditable && flags and Doc.FLAG_SUPPORTS_DELETE != 0)
                     .put("move", childEditable && flags and Doc.FLAG_SUPPORTS_MOVE != 0)
                 if (!rows.isNull(3) && rows.getLong(3) >= 0) item.put("size", rows.getLong(3))
+                if(!directory && flags and Doc.FLAG_SUPPORTS_THUMBNAIL != 0 &&
+                    !rows.isNull(3) && rows.getLong(3)>=0 && modified>=0 && !rows.isNull(modified) && rows.getLong(modified)>0)
+                    item.put("thumbnailVersion",thumbVersion(id,rows.getLong(3),rows.getLong(modified)))
                 result.put(item)
             }
         }
@@ -350,11 +354,29 @@ internal class Shares(app: Context, private val account: String) {
             db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
             return@synchronized JSONObject().put("ok", true)
         }
+        if(request.getString("op")=="thumbnail") {
+            require(id!=root && grant.getString("tree").startsWith("volume:"))
+            thumbnailRequest(request)
+            // The local native helper checks the version and opens a pinned FD.
+            val filename=node(id).substringAfterLast('/')
+            val mime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(filename.substringAfterLast('.',"").lowercase()) ?: error("Unsupported thumbnail")
+            val png=decodeThumbnail { signal -> signal.throwIfCanceled()
+                context.publicVolumeThumbnail(grant.getString("tree"),command,whole,mime) }
+            check(prefs.getString(prefix+root,null)==grant.toString() && publicStorageEnabled() && context.shareableVolumes(false).any { it.sharedKey()==grant.getString("tree") })
+            check(!whole || !prefs.contains(blocked(grant.getString("tree"))) && FolderGrants(context).active(account))
+            return@synchronized thumbnailReply(request,png)
+        }
         val wire = if (whole && grant.getString("tree") == "root:android") context.myFmRoot(command)
             else context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command, whole)
         fun export(item: JSONObject): JSONObject {
             val path = item.remove("node") as String
             if (path == "$binding/") return item.put("id", root).put("name", grant.getString("name"))
+            val extension=item.getString("name").substringAfterLast('.',"").lowercase()
+            val thumbMime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            if (!grant.getString("tree").startsWith("volume:") ||
+                !java.io.File(context.applicationInfo.nativeLibraryDir,"libcenteral-folders.so").canExecute() ||
+                thumbMime==null || !(thumbMime.startsWith("image/") || thumbMime.startsWith("video/") || thumbMime=="application/pdf"))
+                item.remove("thumbnailVersion")
             if (canTrash && item.optBoolean("delete")) item.put("trash", true)
             val child = handle(root, path)
             db.execSQL("INSERT OR REPLACE INTO ids(root,handle,doc) VALUES(?,?,?)", arrayOf(root, child, path))
@@ -511,7 +533,7 @@ internal class Shares(app: Context, private val account: String) {
         val grant = JSONObject(entry)
         if (grant.has("binding")) return volume(root, grant, request)
         val tree = Uri.parse(grant.getString("tree"))
-        if (op !in setOf("list", "stat", "read")) return synchronized(lock) {
+        if (op !in setOf("list", "stat", "read", "thumbnail")) return synchronized(lock) {
             require(prefs.getString(prefix + root, null) == entry && JSONObject(entry).optBoolean("writable"))
             change(tree, root, id, request)
         }
@@ -520,6 +542,14 @@ internal class Shares(app: Context, private val account: String) {
             "list" -> query(tree, root, doc, true)
             "stat" -> query(tree, root, doc, false).getJSONObject(0)
             "read" -> read(resolver.openFileDescriptor(Docs.buildDocumentUriUsingTree(tree, doc), "r")!!, request)
+            "thumbnail" -> {
+                val version=thumbnailRequest(request)
+                require(id!=root && query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                val uri=Docs.buildDocumentUriUsingTree(tree,doc)
+                val png=decodeThumbnail { signal -> thumbnailFromProvider(resolver,uri,signal) }
+                check(query(tree,root,doc,false).getJSONObject(0).optString("thumbnailVersion")==version)
+                thumbnailReply(request,png)
+            }
             else -> error("Unknown operation")
         }
         check(prefs.getString(prefix + root, null) == entry)

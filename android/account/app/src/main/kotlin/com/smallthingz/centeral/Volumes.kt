@@ -16,14 +16,46 @@ internal fun Context.shareableVolumes(edit: Boolean) =
     }
 
 // No peer-supplied path. Recheck each request, including already open files.
-internal fun Context.publicVolume(key: String, edit: Boolean, command: JSONObject, whole: Boolean = false): String {
+private fun Context.volumeCommand(key: String, edit: Boolean, command: JSONObject, whole: Boolean) {
     check(publicStorageEnabled())
     val volume = shareableVolumes(edit).single { it.sharedKey() == key }
     val dir = requireNotNull(volume.directory)
     check(dir.absoluteFile == dir.canonicalFile && dir.absolutePath.startsWith("/storage/"))
     command.put("base", dir.absolutePath).put("edit", edit)
     if (whole) command.put("whole", true)
+}
+internal fun Context.publicVolume(key: String, edit: Boolean, command: JSONObject, whole: Boolean = false): String {
+    volumeCommand(key,edit,command,whole)
     return launch("folders", "--volume").reply(command.toString().toByteArray(), 12, 2_000_000)
+}
+
+// Only the local host may request this descriptor. The native helper owns
+// the read-only checked inode and verifies its version once decoding ends.
+internal fun Context.publicVolumeThumbnail(key: String, command: JSONObject, whole: Boolean, mime: String): ByteArray {
+    volumeCommand(key,false,command,whole)
+    val random=ByteArray(32).also(java.security.SecureRandom()::nextBytes).toHexString()
+    command.put("socket",random)
+    val child=launch("folders","--volume-thumbnail")
+    val timeout=deadlines.schedule({ child.destroyForcibly() },5,java.util.concurrent.TimeUnit.SECONDS)
+    try {
+        child.outputStream.use { it.write(command.toString().toByteArray()) }
+        check(child.inputStream.bufferedReader().readLine()=="ready")
+        android.net.LocalSocket().use { socket ->
+            socket.soTimeout=3000
+            socket.connect(android.net.LocalSocketAddress(random,android.net.LocalSocketAddress.Namespace.ABSTRACT))
+            check(socket.peerCredentials.uid==android.os.Process.myUid())
+            check(socket.inputStream.read()==84)
+            val fds=requireNotNull(socket.ancillaryFileDescriptors)
+            val result=try {
+                check(fds.size==1)
+                android.os.ParcelFileDescriptor.dup(fds.single()).use { thumbnailFromDescriptor(it.fileDescriptor,mime) }
+            } finally { fds.forEach { runCatching { android.system.Os.close(it) } } }
+            socket.outputStream.write(75)
+            socket.outputStream.flush()
+            check(child.waitFor(1,java.util.concurrent.TimeUnit.SECONDS) && child.exitValue()==0)
+            return result
+        }
+    } finally { timeout.cancel(false); if(child.isAlive)child.destroyForcibly() }
 }
 
 // Some profiles have no primary storage volume. Keep Settings usable there.

@@ -24,6 +24,8 @@ class SharesTest {
     private val local = Uri.parse("content://local.fixture/tree/root")
     private val account = "a".repeat(64)
     private val file = File(app.cacheDir, "sample").apply { writeText("example") }
+    private var supported=false
+    private var modified=1000L
     private val provider = object : ContentProvider() {
         override fun onCreate() = true
         override fun getType(u:Uri) = null
@@ -33,8 +35,8 @@ class SharesTest {
         override fun query(u:Uri,p:Array<out String>?,s:String?,a:Array<out String>?,o:String?) =
             MatrixCursor(p!!).apply {
                 require(Docs.getTreeDocumentId(u)=="root")
-                if (u.lastPathSegment=="root") addRow(arrayOf<Any?>("root","Shared",Doc.MIME_TYPE_DIR,null,Doc.FLAG_DIR_SUPPORTS_CREATE))
-                else addRow(arrayOf<Any?>("note","Note","text/plain",7,Doc.FLAG_SUPPORTS_WRITE))
+                if (u.lastPathSegment=="root") addRow(arrayOf<Any?>("root","Shared",Doc.MIME_TYPE_DIR,null,Doc.FLAG_DIR_SUPPORTS_CREATE,null))
+                else addRow(arrayOf<Any?>("note","Note","text/plain",7,Doc.FLAG_SUPPORTS_WRITE or (if(supported)Doc.FLAG_SUPPORTS_THUMBNAIL else 0),modified))
             }
         override fun openFile(u: Uri, mode:String):ParcelFileDescriptor {
             require(Docs.getTreeDocumentId(u)=="root" && Docs.getDocumentId(u)=="note")
@@ -54,6 +56,28 @@ class SharesTest {
         shares.answer(write.put("offset",0))
         assertEquals("verified", shares.diagnostic("finish"))
         assertEquals("trash", roots().getJSONObject(0).getString("id"))
+    }
+
+    @Test fun thumbnailMetadataReadOnlyAndStaleReceipt() {
+        provider.attachInfo(app,ProviderInfo().apply { authority="local.fixture" })
+        ShadowContentResolver.registerProviderInternal("local.fixture",provider)
+        val shares=Shares(app,account)
+        shares.add(local)
+        val root=(shares.answer(JSONObject().put("op","roots")) as JSONArray).getJSONObject(0).getString("id")
+        fun row()=(shares.answer(JSONObject().put("op","list").put("id",root)) as JSONArray).getJSONObject(0)
+        assertFalse(row().has("thumbnailVersion"))
+        supported=true
+        val item=row();val version=item.getString("thumbnailVersion")
+        assertTrue(version.matches(Regex("[a-f0-9]{64}")))
+        assertFalse(item.getBoolean("writable"))
+        modified++
+        val request=JSONObject().put("op","thumbnail").put("id",item.getString("id"))
+            .put("edge",128).put("version",version)
+        assertThrows(IllegalArgumentException::class.java) { shares.answer(request) }
+        assertNotEquals(version,row().getString("thumbnailVersion"))
+        assertThrows(IllegalArgumentException::class.java) { thumbnailRequest(request.put("edge",129)) }
+        shares.remove(root)
+        assertThrows(IllegalArgumentException::class.java) { shares.answer(request.put("edge",128)) }
     }
 
     @Test fun localScope() {

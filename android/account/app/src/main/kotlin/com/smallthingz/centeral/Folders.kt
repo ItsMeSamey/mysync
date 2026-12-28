@@ -100,7 +100,7 @@ class Folders : ContentProvider() {
                         val request = JSONObject(bytes.decodeToString())
                         val op = request.getString("op")
                         val partition = if (op == "mount" || op == "unmount") partitionRequest(request, account) else null
-                        require(partition != null || op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate", "trash", "restore"))
+                        require(partition != null || op in setOf("roots", "stat", "list", "read", "create", "rename", "delete", "write", "truncate", "trash", "restore", "thumbnail"))
                         // A socket can outlive a revocation or account change. The native helper
                         // validates each device ID against the active account and linked peers.
                         require(op == "roots" || request.getString("id").startsWith(account + "_"))
@@ -110,7 +110,11 @@ class Folders : ContentProvider() {
                         val kill = deadlines.schedule({ child.destroyForcibly() }, 25, SECONDS)
                         try {
                             child.outputStream.bufferedWriter().use { it.appendLine(request.toString()) }
-                            val limit = if (op == "read") request.getInt("length").also { require(it in 1..262144) } else 800000
+                            val limit = when (op) {
+                                "read" -> request.getInt("length").also { require(it in 1..262144) }
+                                "thumbnail" -> 96*1024
+                                else -> 800000
+                            }
                             val result = child.inputStream.use { it.readNBytes(limit + 1) }
                             check(result.size <= limit && child.waitFor(2, SECONDS) && child.exitValue() == 0)
                             if (partition != null) checkPartitionReply(partition, JSONObject(result.decodeToString()))

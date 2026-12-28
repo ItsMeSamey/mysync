@@ -191,6 +191,7 @@ async fn generic_raw_and_typed_calls_require_original_provider_before_io() {
         app_id: "owned.udp.test".into(),
         endpoint_path: "udp-must-not-discover-endpoint".into(),
         compact_session_write: false,
+        guarded_compact_session_write: false,
         pinned_endpoint: None,
     };
     let target = Target::Device {

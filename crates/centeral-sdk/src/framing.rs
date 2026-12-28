@@ -219,9 +219,37 @@ pub(crate) async fn read_message_with_budget<R: AsyncRead + Unpin>(
     reader: &mut R,
     budget: &Arc<Semaphore>,
 ) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
+    read_message_with_prefix_limit(reader, budget, None).await
+}
+
+/// Apply an additional local protocol bound before allocating or reading its
+/// body. Generic requests keep the existing 16 MiB limit.
+pub(crate) async fn read_message_with_prefix_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    budget: &Arc<Semaphore>,
+    prefix_limit: Option<(&[u8; 4], usize)>,
+) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
     let length = reader.read_u32().await? as usize;
     if length > MAX_MESSAGE {
         return Err(Error::Protocol("message exceeds 16 MiB".into()));
+    }
+    let mut prefix = [0; 4];
+    let prefix_len = if prefix_limit.is_some() {
+        length.min(prefix.len())
+    } else {
+        0
+    };
+    if prefix_len != 0 {
+        reader.read_exact(&mut prefix[..prefix_len]).await?;
+    }
+    if let Some((magic, max)) = prefix_limit
+        && prefix_len == prefix.len()
+        && prefix == *magic
+        && length > max
+    {
+        return Err(Error::Protocol(
+            "compact guarded request exceeds frame limit".into(),
+        ));
     }
     let permits = u32::try_from(length.max(1))
         .map_err(|_| Error::Protocol("message exceeds IPC byte budget".into()))?;
@@ -231,7 +259,8 @@ pub(crate) async fn read_message_with_budget<R: AsyncRead + Unpin>(
         .await
         .map_err(|_| Error::Protocol("IPC byte budget closed".into()))?;
     let mut bytes = vec![0; length];
-    reader.read_exact(&mut bytes).await?;
+    bytes[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+    reader.read_exact(&mut bytes[prefix_len..]).await?;
     Ok((bytes, permit))
 }
 

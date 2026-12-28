@@ -1,6 +1,6 @@
 #[cfg(not(test))]
 use crate::framing::write_json_with_budget;
-use crate::framing::{read_json, read_message_with_budget, write_json};
+use crate::framing::{read_json, read_message_with_prefix_limit, write_json};
 use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
 use std::future::Future;
@@ -348,7 +348,11 @@ async fn serve_connection<H: Handler>(
     loop {
         let (envelope, request_byte_permit) =
             match tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, async {
-                let (body, permit) = read_message_with_budget(&mut stream, &io_bytes).await?;
+                let (body, permit) = read_message_with_prefix_limit(
+                    &mut stream, &io_bytes,
+                    Some((crate::compact_session_write::GUARDED_MAGIC,
+                          crate::compact_session_write::MAX_GUARDED_BODY)),
+                ).await?;
                 Ok::<_, Error>((crate::compact_session_write::decode(body)?, permit))
             })
             .await
@@ -370,6 +374,7 @@ async fn serve_connection<H: Handler>(
         let crate::compact_wait::WireEnvelope {
             accept_events_compact_v1,
             offer_session_write_compact_v1,
+            offer_guarded_session_write_compact_v1,
             offer_native_folder_actions_v1,
             token: provided_token,
             app_id,
@@ -377,6 +382,8 @@ async fn serve_connection<H: Handler>(
         } = envelope;
         let announce_compact_writes =
             offer_session_write_compact_v1 && matches!(&request, Request::Ping);
+        let announce_guarded_compact_writes =
+            offer_guarded_session_write_compact_v1 && matches!(&request, Request::Ping);
         if provided_token == token
             && validate_app_id(&app_id)
             && let Request::OpenNativeFolderSession { context } = request
@@ -497,6 +504,7 @@ async fn serve_connection<H: Handler>(
                 compact,
             },
             announce: announce_compact_writes,
+            announce_guarded: announce_guarded_compact_writes,
         };
         #[cfg(not(test))]
         let write_result = tokio::time::timeout(

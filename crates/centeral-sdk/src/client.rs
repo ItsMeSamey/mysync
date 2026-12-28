@@ -44,6 +44,7 @@ pub struct Client {
     pinned_endpoint: Option<Endpoint>,
     // Only set by the authenticated Ping on this immutable pinned endpoint.
     compact_session_write: bool,
+    guarded_compact_session_write: bool,
     #[cfg(test)]
     test_transport: crate::framing::TestTransportMode,
 }
@@ -739,6 +740,7 @@ impl Client {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         };
         match client.request(Request::Ping).await? {
@@ -909,6 +911,7 @@ impl Client {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: Some(endpoint),
         })
     }
@@ -921,11 +924,13 @@ impl Client {
         endpoint: Endpoint,
     ) -> Result<Self> {
         let mut client = Self::from_pinned_endpoint(app_id, endpoint)?;
-        client.compact_session_write = client.probe_compact_session_write().await?;
+        let capabilities = client.probe_compact_session_write().await?;
+        client.compact_session_write = capabilities.session_write_compact_v1;
+        client.guarded_compact_session_write = capabilities.guarded_session_write_compact_v1;
         Ok(client)
     }
 
-    async fn probe_compact_session_write(&self) -> Result<bool> {
+    async fn probe_compact_session_write(&self) -> Result<crate::compact_session_write::Capabilities> {
         let endpoint = self
             .pinned_endpoint
             .as_ref()
@@ -934,6 +939,7 @@ impl Client {
             let envelope = crate::compact_wait::WireEnvelope {
                 accept_events_compact_v1: false,
                 offer_session_write_compact_v1: true,
+                offer_guarded_session_write_compact_v1: true,
                 offer_native_folder_actions_v1: false,
                 token: endpoint.token.clone(),
                 app_id: self.app_id.clone(),
@@ -952,13 +958,7 @@ impl Client {
             crate::framing::write_json_test(&mut stream, &envelope, self.test_transport).await?;
             let reply = crate::framing::read_message(&mut stream).await?;
             match serde_json::from_slice(&reply)? {
-                Response::Pong => {
-                    let reply: serde_json::Value = serde_json::from_slice(&reply)?;
-                    Ok(reply
-                        .get("session_write_compact_v1")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true))
-                }
+                Response::Pong => Ok(serde_json::from_slice(&reply)?),
                 Response::Error { code, message } => Err(Error::Rejected { code, message }),
                 response => unexpected(response),
             }
@@ -1201,10 +1201,30 @@ impl Client {
                     payload,
                 )
                 .await?;
+            } else if self.guarded_compact_session_write
+                && let Request::SessionWriteIfCurrent { context, payload } = &request
+                && let Some(metadata) = crate::compact_session_write::guarded_metadata(
+                    &endpoint.token,
+                    &self.app_id,
+                    context,
+                    payload,
+                )
+            {
+                // A write attempt has uncertain completion on transport failure.
+                // Never reconnect, repin, refresh context or retry in JSON.
+                crate::compact_session_write::write_guarded(
+                    &mut stream,
+                    &endpoint.token,
+                    &self.app_id,
+                    &metadata,
+                    payload,
+                )
+                .await?;
             } else {
                 let envelope = crate::compact_wait::WireEnvelope {
                     accept_events_compact_v1: compact_wait,
                     offer_session_write_compact_v1: false,
+                    offer_guarded_session_write_compact_v1: false,
                     offer_native_folder_actions_v1: false,
                     token: endpoint.token,
                     app_id: self.app_id.clone(),
@@ -3449,6 +3469,7 @@ mod controlled_terminal_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: Some(Endpoint {
                 port,
                 token: token.repeat(32),
@@ -4320,6 +4341,7 @@ mod underlay_endpoint_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         }
     }
@@ -4526,6 +4548,7 @@ mod persistent_tcp_endpoint_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         }
     }
@@ -4708,6 +4731,7 @@ mod managed_sync_endpoint_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         };
         let operation_id = ManagedSyncOperationId {
@@ -4758,6 +4782,7 @@ mod app_unregister_endpoint_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         }
     }
@@ -4855,6 +4880,7 @@ mod vpn_packet_endpoint_tests {
                 #[cfg(test)]
                 test_transport: Default::default(),
                 compact_session_write: false,
+                guarded_compact_session_write: false,
                 pinned_endpoint: None,
             };
             let binding = crate::vpn_packet_lane::VpnPacketBinding {
@@ -4890,6 +4916,7 @@ mod live_folder_endpoint_tests {
             #[cfg(test)]
             test_transport: Default::default(),
             compact_session_write: false,
+            guarded_compact_session_write: false,
             pinned_endpoint: None,
         };
         use crate::live_folder_policy::*;

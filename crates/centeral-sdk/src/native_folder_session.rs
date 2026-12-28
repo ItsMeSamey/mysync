@@ -288,6 +288,7 @@ impl NativeFolderSession {
                     offer_native_folder_actions_v1: offer_actions,
                     accept_events_compact_v1: false,
                     offer_session_write_compact_v1: false,
+                    offer_guarded_session_write_compact_v1: false,
                     token: endpoint.token.clone(),
                     app_id: app_id.clone(),
                     request: Request::OpenNativeFolderSession { context },

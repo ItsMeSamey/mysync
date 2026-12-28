@@ -14,6 +14,8 @@ pub(crate) struct WireEnvelope {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offer_session_write_compact_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offer_guarded_session_write_compact_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offer_native_folder_actions_v1: bool,
 }
 

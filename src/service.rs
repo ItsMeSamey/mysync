@@ -520,6 +520,9 @@ mod folder_stop_notification;
 pub use folder_stop_notification::PendingWithdrawal as FolderPendingWithdrawal;
 mod folder_read_platform;
 mod legacy_folder_reservations;
+mod android_upload_reservations;
+#[cfg(all(test,target_os="linux"))]
+mod folder_upload_android_journal;
 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
 mod legacy_folder_platform;
 pub use folder_read_platform::{
@@ -695,12 +698,13 @@ const ENCRYPTED_REGISTRY_V2_MAGIC: &[u8; 6] = b"CTRAL2";
 // that ignores unknown fields. Same existing framing/cipher; version-specific
 // authenticated domains prevent relabeling the fenced registry as CTRAL2.
 const SCOPED_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL3";
+const ANDROID_UPLOAD_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL4";
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum RegistryFormat { V2, ScopedV3 }
+enum RegistryFormat { V2, ScopedV3, AndroidUploadV4 }
 impl RegistryFormat {
-    fn magic(self)->&'static [u8;6]{match self {Self::V2=>ENCRYPTED_REGISTRY_V2_MAGIC,Self::ScopedV3=>SCOPED_REGISTRY_MAGIC}}
-    fn data_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-data",Self::ScopedV3=>b"centeral-registry-v3-scoped-data"}}
-    fn final_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-final",Self::ScopedV3=>b"centeral-registry-v3-scoped-final"}}
+    fn magic(self)->&'static [u8;6]{match self {Self::V2=>ENCRYPTED_REGISTRY_V2_MAGIC,Self::ScopedV3=>SCOPED_REGISTRY_MAGIC,Self::AndroidUploadV4=>ANDROID_UPLOAD_REGISTRY_MAGIC}}
+    fn data_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-data",Self::ScopedV3=>b"centeral-registry-v3-scoped-data",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-data"}}
+    fn final_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-final",Self::ScopedV3=>b"centeral-registry-v3-scoped-final",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-final"}}
 }
 const ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES: usize = 16;
 const ENCRYPTED_REGISTRY_V2_CHUNK_BYTES: usize = 1024 * 1024;
@@ -3439,6 +3443,8 @@ struct ServiceState {
     legacy_host_root: Option<legacy_folder_reservations::RootDebt>,
     #[serde(default,skip_serializing_if="legacy_folder_reservations::SessionDebts::is_empty")]
     legacy_host_sessions: legacy_folder_reservations::SessionDebts,
+    #[serde(default,skip_serializing_if="android_upload_reservations::Reservations::is_empty")]
+    android_upload_reservations: android_upload_reservations::Reservations,
     #[serde(default)]
     tcp_v2_sessions: BTreeMap<String, tcp_v2_bridge::Stored>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4351,6 +4357,7 @@ impl CenteralService {
             return Err("persisted device registry has no capacity for the current device".into());
         }
         let mut dirty = legacy_folder_reservations::recover_cold(&mut state)?;
+        dirty |= android_upload_reservations::recover_cold(&mut state)?;
         dirty |= sanitize_persisted_events(&mut state);
         state.next_event_sequence = state
             .next_event_sequence
@@ -5728,6 +5735,11 @@ impl CenteralService {
                     && Self::app_accepts_protocol(&state, &app_id, &session.protocol)
                     && self.incoming_target_is_current(&state, peer, &admitted_account, &session.target)
                 {
+                    if android_upload_reservations::blocks_request(&state,&app_id,&session) {
+                        drop(state);
+                        android_upload_reservations::reject_reserved_request(self,peer,&app_id,&session).await;
+                        return;
+                    }
                     if legacy_folder_reservations::blocks_request(&state,&app_id,&session,&admitted_account) {
                         #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                         if let Some(facade)=self.legacy_host.get() {
@@ -5811,6 +5823,7 @@ impl CenteralService {
                 {
                     return;
                 }
+                if android_upload_reservations::blocks(&state,&app_id,&session_id){return;}
                 if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                     if let Some(facade)=self.legacy_host.get(){
@@ -5943,6 +5956,7 @@ impl CenteralService {
                 if !valid {
                     return;
                 }
+                if android_upload_reservations::blocks(&state,&app_id,&session_id){return;}
                 if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                     if let Some(facade)=self.legacy_host.get(){
@@ -7882,6 +7896,9 @@ impl CenteralService {
         let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
         let pending = {
             let state = self.state.lock().await;
+            if android_upload_reservations::blocks(&state,&expected.owner_app,&expected.id) {
+                return Err("typed Android upload host requires original reply ticket".into());
+            }
             if legacy_folder_reservations::blocks(&state,&expected.owner_app,&expected.id) {
                 return Err("typed legacy host requires original reply ticket".into());
             }
@@ -8551,7 +8568,7 @@ impl CenteralService {
         app_id: &str,
     ) -> bool {
         let state = self.state.lock().await;
-        if legacy_folder_reservations::blocks(&state,app_id,session_id) {
+        if legacy_folder_reservations::blocks(&state,app_id,session_id) || android_upload_reservations::blocks(&state,app_id,session_id) {
             return false;
         }
         let session = state.sessions.iter().find(|session| {
@@ -8575,7 +8592,7 @@ impl CenteralService {
                 .sessions
                 .iter()
                 .filter(|session| {
-                    if legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) {
+                    if legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) || android_upload_reservations::blocks(&state,&session.owner_app,&session.id) {
                         return false;
                     }
                     state.session_routes.get(&session.id).is_some_and(|routes| {
@@ -8607,7 +8624,7 @@ impl CenteralService {
                 else {
                     continue;
                 };
-                if legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) {
+                if legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) || android_upload_reservations::blocks(&state,&session.owner_app,&session_id) {
                     continue;
                 }
                 let Some(route) = state.session_routes.get(&session_id).and_then(|routes| {
@@ -16550,6 +16567,9 @@ impl CenteralService {
             );
         }
         let mut state = self.state.lock().await;
+        if android_upload_reservations::blocks(&state,app_id,session_id) {
+            return rejected("android_upload_owner","Typed Android upload host transition requires original owner ticket");
+        }
         if legacy_folder_reservations::blocks(&state,app_id,session_id) {
             return rejected("legacy_folder_owner","Typed legacy host transition requires original owner ticket");
         }
@@ -16654,6 +16674,9 @@ impl CenteralService {
             };
             if context.as_ref().is_some_and(|expected| datagram || self.current_session_write_context(&state, app_id, &session_id).as_ref() != Some(expected)) {
                 return rejected("session_write_context_changed", "review the exact current own-account session and provider again");
+            }
+            if android_upload_reservations::blocks(&state,app_id,&session_id) {
+                return rejected("android_upload_owner","Typed Android upload host output requires original broker ticket");
             }
             if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
                 return rejected("legacy_folder_owner","Typed legacy host output requires original read ticket");
@@ -20401,7 +20424,7 @@ impl Handler for CenteralService {
             }
             Request::GetSession { session_id } => {
                 let state = self.state.lock().await;
-                if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                if legacy_folder_reservations::blocks(&state,app_id,&session_id) || android_upload_reservations::blocks(&state,app_id,&session_id) {
                     return rejected("not_found","application session does not exist");
                 }
                 if !state.apps.iter().any(|app| app.id == app_id) {
@@ -20419,7 +20442,7 @@ impl Handler for CenteralService {
             #[cfg(not(test))]
             Request::GetSessionPeer { session_id } => {
                 let state = self.state.lock().await;
-                if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                if legacy_folder_reservations::blocks(&state,app_id,&session_id) || android_upload_reservations::blocks(&state,app_id,&session_id) {
                     return rejected("not_found","application session does not exist");
                 }
                 if !state
@@ -20458,7 +20481,7 @@ impl Handler for CenteralService {
             Request::GetSessionPeer { session_id } => {
                 let response = async {
                     let state = self.state.lock().await;
-                    if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                    if legacy_folder_reservations::blocks(&state,app_id,&session_id) || android_upload_reservations::blocks(&state,app_id,&session_id) {
                         return rejected("not_found","application session does not exist");
                     }
                     if !state
@@ -20540,6 +20563,9 @@ impl Handler for CenteralService {
             }
             Request::GetSessionWriteContext { session_id } => {
                 let state = self.state.lock().await;
+                if android_upload_reservations::blocks(&state,app_id,&session_id) {
+                    return rejected("android_upload_owner","Typed Android upload host context is private");
+                }
                 if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
                     return rejected("legacy_folder_owner","Typed legacy host context is private");
                 }
@@ -23163,7 +23189,7 @@ fn next_event_record(
     // Terminal generic route cleanup may visit native typed host rows. Never
     // expose an exact reserved session through the generic app event queues,
     // including rollback-aware pushes and broadcasts, on any provider build.
-    if legacy_folder_reservations::is_reserved_event(&event, &state.legacy_host_sessions) {
+    if legacy_folder_reservations::is_reserved_event(&event, &state.legacy_host_sessions) || android_upload_reservations::is_reserved_event(&event,&state.android_upload_reservations) {
         return None;
     }
     let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
@@ -28045,8 +28071,13 @@ impl<'de> Deserialize<'de> for GuardedServiceState {
     }
 }
 
-fn registry_scope_matches_format(state:ServiceState,scoped:bool)->Result<ServiceState,String>{
-    if legacy_folder_reservations::requires_guarded_format(&state)!=scoped {
+fn required_registry_format(state:&ServiceState)->RegistryFormat{
+    if android_upload_reservations::requires_guarded_format(state){RegistryFormat::AndroidUploadV4}
+    else if legacy_folder_reservations::requires_guarded_format(state){RegistryFormat::ScopedV3}
+    else{RegistryFormat::V2}
+}
+fn registry_scope_matches_format(state:ServiceState,format:RegistryFormat)->Result<ServiceState,String>{
+    if required_registry_format(&state)!=format {
         return Err("service registry scope requires its authenticated guarded format".into())
     }
     Ok(state)
@@ -28077,8 +28108,8 @@ fn decode_registry_file(
         }
         prefix_len += read;
     }
-    if prefix_len == prefix.len() && (&prefix == ENCRYPTED_REGISTRY_V2_MAGIC || &prefix==SCOPED_REGISTRY_MAGIC) {
-        let format=if &prefix==SCOPED_REGISTRY_MAGIC {RegistryFormat::ScopedV3}else{RegistryFormat::V2};
+    if prefix_len == prefix.len() && (&prefix == ENCRYPTED_REGISTRY_V2_MAGIC || &prefix==SCOPED_REGISTRY_MAGIC || &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC) {
+        let format=if &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC {RegistryFormat::AndroidUploadV4}else if &prefix==SCOPED_REGISTRY_MAGIC {RegistryFormat::ScopedV3}else{RegistryFormat::V2};
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         let mut nonce_prefix = [0_u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES];
         file.read_exact(&mut nonce_prefix).map_err(|error| {
@@ -28091,7 +28122,7 @@ fn decode_registry_file(
         let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix,format);
         let decoded=serde_json::from_reader::<_,GuardedServiceState>(reader)
             .map_err(|error|format!("decode service registry: {error}"))?;
-        return registry_scope_matches_format(decoded.0,format==RegistryFormat::ScopedV3);
+        return registry_scope_matches_format(decoded.0,format);
     }
     if prefix_len == prefix.len() && &prefix == b"CTRAL1" {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
@@ -28127,7 +28158,7 @@ fn decode_registry_file(
         .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
         let decoded=serde_json::from_slice::<GuardedServiceState>(&bytes[HEADER_BYTES..plaintext_end])
             .map_err(|error|format!("decode service registry: {error}"))?;
-        return registry_scope_matches_format(decoded.0,false);
+        return registry_scope_matches_format(decoded.0,RegistryFormat::V2);
     }
     if key.is_some() {
         return Err("service registry is not authenticated for this account".into());
@@ -28140,7 +28171,7 @@ fn decode_registry_file(
     let remaining_limit = (MAX_SERVICE_REGISTRY_BYTES + 1).saturating_sub(prefix_len) as u64;
     let decoded=serde_json::from_reader::<_, GuardedServiceState>(prefix_reader.chain(file.take(remaining_limit)))
         .map_err(|error| format!("decode service registry: {error}"))?;
-    registry_scope_matches_format(decoded.0,false)
+    registry_scope_matches_format(decoded.0,RegistryFormat::V2)
 }
 
 fn persist_state(
@@ -28148,8 +28179,8 @@ fn persist_state(
     state: &ServiceState,
     key: Option<&[u8; 32]>,
 ) -> Result<(), String> {
-    let scoped=legacy_folder_reservations::requires_guarded_format(state);
-    if scoped && key.is_none(){return Err("scoped service registry requires authenticated state key".into())}
+    let format=required_registry_format(state);
+    if format!=RegistryFormat::V2 && key.is_none(){return Err("scoped service registry requires authenticated state key".into())}
     let path = state_path(base_path);
     let parent = path
         .parent()
@@ -28182,7 +28213,7 @@ fn persist_state(
             publication_timing::start(base_path, publication_timing::Stage::SerializeAndWrite);
         if let Some(key) = key {
             let mut writer =
-                EncryptedRegistryV2Writer::new_with_format(&mut file, key, MAX_SERVICE_REGISTRY_BYTES,if scoped{RegistryFormat::ScopedV3}else{RegistryFormat::V2})
+                EncryptedRegistryV2Writer::new_with_format(&mut file, key, MAX_SERVICE_REGISTRY_BYTES,format)
                     .map_err(|error| format!("initialize encrypted registry: {error}"))?;
             serde_json::to_writer(&mut writer, state).map_err(|error| {
                 format!(

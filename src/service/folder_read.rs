@@ -1349,6 +1349,12 @@ impl CenteralService {
             .await?;
         let mut state = self.state.lock().await;
         let mut pending = self.folder_reads.with_active_admission(|| {
+            // Existing read/Linux platform lease cannot accept a reserved
+            // Android upload host session. Future typed owner must use its
+            // distinct original durable lease admission and exact generation.
+            if super::android_upload_reservations::blocks(&state,&approved.app,&requested.id){
+                return Err("Typed Android upload host requires original broker admission".into());
+            }
             if requested_folder_peer(
                 &state,
                 &self.persistent_forward_instance,
@@ -1456,6 +1462,9 @@ impl CenteralService {
             .ok_or("Folder peer transport unavailable")?;
         let (peer, generation) = {
             let mut state = self.state.lock().await;
+            if super::android_upload_reservations::blocks(&state,&approved.app,&requested.id){
+                return Err("Typed Android upload host requires original broker rejection".into());
+            }
             if state.local_public_key != approved.account {
                 return Err("Original folder account changed".into());
             }

@@ -46,8 +46,8 @@ class Folders : ContentProvider() {
         require(method in setOf("identity", "local", "remove"))
         return authorized(method != "identity") { app, _, account ->
             val reply = Bundle().apply { putString("account", account) }
-            if (method != "identity") {
-                val shares = Shares(app, account)
+            val shares = Shares(app, account)
+            if (method == "identity") shares.defaults() else {
                 if (method == "remove") {
                     require(extras?.getString("account") == account)
                     shares.remove(requireNotNull(arg))

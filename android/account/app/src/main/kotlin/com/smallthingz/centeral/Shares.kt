@@ -33,7 +33,7 @@ private class Documents(app: Context) : SQLiteOpenHelper(app, "folder-ids.db", n
     }
 }
 
-internal class Shares(app: Context, account: String) {
+internal class Shares(app: Context, private val account: String) {
     private val context = app.applicationContext
     private val resolver = app.contentResolver
     private val prefix = account + ":"
@@ -50,10 +50,55 @@ internal class Shares(app: Context, account: String) {
     private fun saved() = prefs.all.filterKeys { it.startsWith(prefix) }
         .mapKeys { it.key.removePrefix(prefix) }.mapValues { JSONObject(it.value as String) }
 
-    fun local() = JSONArray(saved().map { (id, record) ->
-        JSONObject().put("id", id).put("name", record.getString("name"))
-            .put("writable", record.optBoolean("writable"))
-    })
+    private fun blocked(key: String) = "blocked:$prefix${key.lowercase()}"
+
+    private fun externalVolume(tree: Uri): String? {
+        if (tree.authority != "com.android.externalstorage.documents") return null
+        return "volume:" + Docs.getTreeDocumentId(tree).substringBefore(':')
+    }
+
+    fun defaults() {
+        if (!publicStorageEnabled() || !FolderGrants(context).active(account)) return
+        runCatching {
+            context.myFmRoot()
+            defaultVolume("root:android","Android (Root)") {
+                JSONObject(context.myFmRoot(JSONObject().put("approve",true))).getString("binding")
+            }
+        }
+        val volumes = runCatching { context.shareableVolumes(true) }.getOrNull() ?: return
+        for (volume in volumes) runCatching {
+            val key = requireNotNull(volume.sharedKey())
+            defaultVolume(key, volume.getDescription(context)) {
+                JSONObject(context.publicVolume(key, true, JSONObject().put("approve", true), whole = true))
+                    .getString("binding")
+            }
+        }
+    }
+
+    internal fun defaultVolume(key: String, name: String, bind: () -> String) = synchronized(lock) {
+        if (prefs.contains(blocked(key))) return@synchronized
+        val current = saved()
+        // A read-only tree must not acquire a second writable path through a volume.
+        if (current.size >= 64 || current.values.any {
+            val tree = it.getString("tree")
+            tree.equals(key, true) || !it.has("binding") && !it.optBoolean("writable") &&
+                externalVolume(Uri.parse(tree)).equals(key, ignoreCase = true)
+        }) return@synchronized
+        val record = JSONObject().put("tree", key).put("name", name).put("binding", bind())
+            .put("writable", true).put("whole", true)
+        check(prefs.edit().putString(prefix + UUID.randomUUID(), record.toString()).commit())
+    }
+
+    fun automatic() = saved().filterValues { it.optBoolean("whole") }
+        .mapValues { it.value.getString("name") }
+
+    fun local(): JSONArray {
+        defaults()
+        return JSONArray(saved().map { (id, record) ->
+            JSONObject().put("id", id).put("name", record.getString("name"))
+                .put("writable", record.optBoolean("writable")).put("whole", record.optBoolean("whole"))
+        })
+    }
 
     fun add(tree: Uri, writable: Boolean = false) {
         val root = Docs.getTreeDocumentId(tree)
@@ -63,6 +108,10 @@ internal class Shares(app: Context, account: String) {
         }
         synchronized(lock) {
             val current = saved()
+            if (!writable) externalVolume(tree)?.let { key ->
+                current.entries.firstOrNull { it.value.optBoolean("whole") &&
+                    it.value.getString("tree").equals(key, ignoreCase = true) }?.let { remove(it.key) }
+            }
             val previous = current.entries.find { it.value.getString("tree") == tree.toString() }
             if (previous == null) require(current.size < 64)
             val flags = FLAG_GRANT_READ_URI_PERMISSION or (if (writable) FLAG_GRANT_WRITE_URI_PERMISSION else 0)
@@ -81,7 +130,7 @@ internal class Shares(app: Context, account: String) {
     }
 
     private fun releaseUnused(tree: Uri) {
-        val remaining = prefs.all.values.map { JSONObject(it as String) }.filter { it.getString("tree") == tree.toString() }
+        val remaining = prefs.all.values.filterIsInstance<String>().map { JSONObject(it) }.filter { it.getString("tree") == tree.toString() }
         if (remaining.none { it.optBoolean("writable") })
             runCatching { resolver.releasePersistableUriPermission(tree, FLAG_GRANT_WRITE_URI_PERMISSION) }
         if (remaining.isEmpty())
@@ -92,7 +141,11 @@ internal class Shares(app: Context, account: String) {
         val record = requireNotNull(saved()[id])
         val uri = record.getString("tree")
         documents.writableDatabase.delete("ids", "root=?", arrayOf(id))
-        check(prefs.edit().remove(prefix + id).commit())
+        val editor = prefs.edit().remove(prefix + id)
+        // Keep a per-account opt-out even after reboot, reconnect or app updates.
+        val key = if (record.has("binding")) uri else externalVolume(Uri.parse(uri))
+        if (key != null) editor.putBoolean(blocked(key), true)
+        check(editor.commit())
         if (!record.has("binding")) releaseUnused(Uri.parse(uri))
         Unit
     }
@@ -276,7 +329,10 @@ internal class Shares(app: Context, account: String) {
         val id = request.getString("id")
         val command = JSONObject().put("binding", binding).put("node", node(id)).put("request", request)
         if (request.has("parent")) command.put("destination", node(request.getString("parent")))
-        val wire = context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command)
+        val whole = grant.optBoolean("whole")
+        if (whole) check(!prefs.contains(blocked(grant.getString("tree"))) && FolderGrants(context).active(account))
+        val wire = if (whole && grant.getString("tree") == "root:android") context.myFmRoot(command)
+            else context.publicVolume(grant.getString("tree"), grant.getBoolean("writable"), command, whole)
         fun export(item: JSONObject): JSONObject {
             val path = item.remove("node") as String
             if (path == "$binding/") return item.put("id", root).put("name", grant.getString("name"))
@@ -363,6 +419,7 @@ internal class Shares(app: Context, account: String) {
                 it.entry(it.root)
             }
         }
+        if (op == "roots") defaults()
         if (op == "roots") return JSONArray(saved().mapNotNull { (root, entry) ->
             if (entry.has("binding")) return@mapNotNull runCatching {
                 volume(root, entry, JSONObject().put("op", "stat").put("id", root)) as JSONObject

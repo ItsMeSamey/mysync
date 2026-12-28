@@ -35,6 +35,16 @@ Use `content://com.smallthingz.centeral.folders` for release and append `.folder
 
 Each socket carries one UTF-8 JSON request and one response, each prefixed with a four-byte big-endian byte count. Send `{"op":"roots"}` to discover linked devices. Use returned opaque IDs with `list`, `stat`, `read`, `create`, `rename`, `delete`, `write` or `truncate`. Reads return raw bytes. Other responses are JSON. An incomplete frame means the operation failed.
 
+## Shared storage on linked devices
+
+Starting with version code 4, connecting a folder client enables automatic sharing for that account. Existing approved clients also qualify after an update. In Centeral, choose **Settings → All files access** and enable the Android permission. Current and future linked devices can read, create, edit and delete files on mounted writable storage, including root-level files and removable drives. Android restrictions and helper exclusions still apply. Unavailable drives are skipped and retried on the next listing.
+
+**Settings → Shared storage → Stop sharing** keeps a volume off across restarts. Version 3 did not retain removed shares, so earlier removals cannot be detected. Existing explicit volume grants retain their scope. A read-only Android external storage tree prevents automatic sharing of its volume. Explicit public-folder shares still use the public-folder filter.
+
+Turning off All files access blocks volume access. Removing the last authorized app suspends automatic shares for that account. Separately selected folder grants remain independent. The local list marks automatic shares with `whole: true`.
+
+With the same signing certificate, MyFM can also offer **Android (Root)** while its Root session is active. This uses the current Android user’s Android folder. File requests go through a fixed native helper. Ending the MyFM process or disabling Root stops that route.
+
 ## MyPass unlock session
 
 The password provider accepts `call("unlockedSession", null, null)` from the signed MyPass app with its own verified UID. A running provider returns a copy of a 32-byte random nonce in the `nonce` byte array only on a secure, unlocked and interactive device. No available session returns null. The nonce stays in memory and changes across screen-off and service restarts. Discard the returned bytes after use.

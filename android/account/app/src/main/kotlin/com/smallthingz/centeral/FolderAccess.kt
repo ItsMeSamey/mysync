@@ -42,6 +42,12 @@ internal class FolderGrants(private val app: Context) {
 
     fun all() = prefs.all.map { Grant(it.key, it.value == true) }.sortedBy { it.name }
 
+    fun active(account: String) = all().any { grant ->
+        grant.account == account && runCatching {
+            grant.key == "$account:${app.folderClient(grant.name).identity}"
+        }.getOrDefault(false)
+    }
+
     fun allow(client: FolderClient, account: String, manage: Boolean) {
         require(accountId.matches(account))
         val key = "$account:${client.identity}"
@@ -91,12 +97,13 @@ class FolderAccess : Activity() {
                 if (account == null) { setResult(RESULT_FIRST_USER); finish(); return@runOnUiThread }
                 val extra = if (manage) " It can also list and stop this phone’s shares and ask you to share new folders." else ""
                 approval.show("Centeral · ${account.take(12)}",
-                    "Allow ${client.name} to see linked devices and read shared files? It can change and delete files where permitted.$extra",
+                    "Allow ${client.name} to access linked devices and edit shared files where permitted?$extra\n\nWith All files access, current and future linked devices can automatically read, change and delete files across this phone’s shared storage, including volume roots and removable drives. Existing restrictions remain.",
                     "Allow", cancel = ::finish) {
                     Thread {
                         val saved = runCatching {
                             check(folderAccount() == account)
                             FolderGrants(applicationContext).allow(client, account, manage)
+                            Shares(applicationContext, account).defaults()
                         }.isSuccess
                         runOnUiThread {
                             setResult(if (saved) RESULT_OK else RESULT_FIRST_USER)

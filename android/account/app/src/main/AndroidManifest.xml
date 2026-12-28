@@ -10,6 +10,7 @@
     <uses-permission android:name="${applicationId}.permission.SYNC"/>
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
     <queries>
+        <package android:name="dev.myfm"/>
         <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
     </queries>

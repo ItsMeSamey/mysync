@@ -35,6 +35,46 @@ class FolderAccessTest {
     private val app = RuntimeEnvironment.getApplication()
     private val grants = FolderGrants(app)
 
+    @Test fun defaultsHonorScopeAndRevocation() {
+        val client = installFolderClient()
+        grants.allow(client, ACCOUNT, false)
+        assertTrue(grants.active(ACCOUNT))
+        assertFalse(grants.active("b".repeat(64)))
+        val shares = Shares(app, ACCOUNT)
+        val key = "volume:primary"
+        shares.defaultVolume(key, "Storage") { "binding" }
+        shares.defaultVolume(key, "Storage") { error("duplicate approval") }
+        val grant = shares.local().getJSONObject(0)
+        assertTrue(grant.getBoolean("writable"))
+        assertTrue(grant.getBoolean("whole"))
+        shares.remove(grant.getString("id"))
+        Shares(app, ACCOUNT).defaultVolume(key, "Storage") { error("revoked volume") }
+        assertTrue(shares.automatic().isEmpty())
+        val other = Shares(app, "b".repeat(64))
+        other.defaultVolume(key, "Storage") { "other" }
+        assertEquals(1, other.automatic().size)
+        grants.revoke(grants.all().single())
+        assertFalse(grants.active(ACCOUNT))
+    }
+
+    @Test fun explicitRulesWinAndFailedBindingsCanRetry() {
+        val prefs = app.getSharedPreferences("shared-trees", android.content.Context.MODE_PRIVATE)
+        val shares = Shares(app, ACCOUNT)
+        prefs.edit().putString("$ACCOUNT:manual", org.json.JSONObject().put("tree", "volume:primary")
+            .put("binding", "manual").put("name", "Phone").put("writable", false).toString())
+            .putString("$ACCOUNT:tree", org.json.JSONObject().put("tree",
+                "content://com.android.externalstorage.documents/tree/ABCD%3ADocs")
+                .put("name", "Docs").put("writable", false).toString()).commit()
+        shares.defaultVolume("volume:primary", "Phone") { error("explicit volume") }
+        shares.defaultVolume("volume:abcd", "Card") { error("read-only subtree") }
+        assertTrue(shares.automatic().isEmpty())
+        assertThrows(IllegalStateException::class.java) {
+            shares.defaultVolume("volume:usb", "USB") { error("unavailable") }
+        }
+        shares.defaultVolume("volume:usb", "USB") { "ok" }
+        assertEquals(listOf("USB"),shares.automatic().values.toList())
+    }
+
     @Test fun permissionsArePersistentScopedAndRevocable() {
         val client = installFolderClient()
         assertThrows(SecurityException::class.java) { grants.authorizedAccount(client, false) }

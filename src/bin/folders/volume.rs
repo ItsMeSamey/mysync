@@ -11,6 +11,9 @@ fn require(ok: bool) -> R<()> {
     }
     Ok(())
 }
+fn member(s: &str, whole: bool) -> bool {
+    component(s) || whole && matches!(s, "Android" | "data" | "obb" | "media")
+}
 fn component(s: &str) -> bool {
     let lower = s.to_lowercase();
     let stem = lower.split('.').next().unwrap_or_default();
@@ -88,8 +91,8 @@ fn token(s: &Stat) -> String {
 fn directory(s: &Stat) -> bool {
     FileType::from_raw_mode(s.st_mode) == FileType::Directory
 }
-fn child(base: &Stat, dir: &File, s: &str, write: bool) -> R<(File, Stat)> {
-    require(component(s))?;
+fn child(base: &Stat, dir: &File, s: &str, write: bool, whole: bool) -> R<(File, Stat)> {
+    require(member(s, whole))?;
     let kind = FileType::from_raw_mode(fs::statat(dir, s, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
     require(matches!(kind, FileType::Directory | FileType::RegularFile))?;
     let mode = if write { F::WRONLY } else { F::RDONLY };
@@ -103,27 +106,33 @@ fn child(base: &Stat, dir: &File, s: &str, write: bool) -> R<(File, Stat)> {
     )?;
     Ok((f, st))
 }
-fn resolve(root: &File, base: &Stat, node: &str, write: bool) -> R<(File, Stat, String)> {
+fn resolve(
+    root: &File,
+    base: &Stat,
+    node: &str,
+    write: bool,
+    whole: bool,
+) -> R<(File, Stat, String)> {
     let (expected, path) = node.split_once('/').ok_or("node")?;
     let mut dir = root.try_clone()?;
     let mut st = fs::fstat(&dir)?;
     if !path.is_empty() {
         require(path.len() <= 4096)?;
         let mut parts = path.split('/').peekable();
-        require(public(parts.peek().ok_or("public")?))?;
+        require(whole || public(parts.peek().ok_or("public")?))?;
         while let Some(part) = parts.next() {
-            (dir, st) = child(base, &dir, part, write && parts.peek().is_none())?;
+            (dir, st) = child(base, &dir, part, write && parts.peek().is_none(), whole)?;
         }
     }
     require(token(&st) == expected)?;
     Ok((dir, st, path.to_owned()))
 }
-fn item(path: &str, stat: &Stat, edit: bool) -> V {
+fn item(path: &str, stat: &Stat, edit: bool, whole: bool) -> V {
     let dir = directory(stat);
-    let mutable = edit && path.contains('/');
+    let mutable = edit && !path.is_empty() && (whole || path.contains('/'));
     json!({"node":format!("{}/{}",token(stat),path),"name":path.rsplit('/').next(),
         "mime":if dir {DIR} else {"application/octet-stream"},"size":stat.st_size,
-        "writable":edit && !path.is_empty(),"rename":mutable,"move":mutable,"delete":mutable})
+        "writable":edit && (whole || !path.is_empty()),"rename":mutable,"move":mutable,"delete":mutable})
 }
 fn join(path: &str, leaf: &str) -> String {
     if path.is_empty() {
@@ -141,6 +150,8 @@ fn serve(root: &File, input: &V) -> R<V> {
     let q = &input["request"];
     require(valid(q))?;
     let op = q["op"].as_str().ok_or("op")?;
+    // Only the local host chooses the scope, never the peer request.
+    let whole = input["whole"] == true;
     let edit = input["edit"] == true;
     require(edit || matches!(op, "read" | "stat" | "list"))?;
     let (f, st, path) = resolve(
@@ -148,9 +159,10 @@ fn serve(root: &File, input: &V) -> R<V> {
         &base,
         input["node"].as_str().ok_or("node")?,
         matches!(op, "write" | "truncate"),
+        whole,
     )?;
     match op {
-        "stat" => Ok(item(&path, &st, edit)),
+        "stat" => Ok(item(&path, &st, edit, whole)),
         "list" if directory(&st) => {
             let mut result = vec![];
             for entry in Dir::read_from(&f)? {
@@ -158,17 +170,17 @@ fn serve(root: &File, input: &V) -> R<V> {
                 let Ok(s) = e.file_name().to_str() else {
                     continue;
                 };
-                if path.is_empty() && !public(s) {
+                if !whole && path.is_empty() && !public(s) {
                     continue;
                 }
-                let Ok((_, stat)) = child(&base, &f, s, false) else {
+                let Ok((_, stat)) = child(&base, &f, s, false, whole) else {
                     continue;
                 };
-                if path.is_empty() && !directory(&stat) {
+                if !whole && path.is_empty() && !directory(&stat) {
                     continue;
                 }
                 require(result.len() < 1024)?;
-                result.push(item(&join(&path, s), &stat, edit));
+                result.push(item(&join(&path, s), &stat, edit, whole));
             }
             Ok(V::Array(result))
         }
@@ -188,9 +200,9 @@ fn serve(root: &File, input: &V) -> R<V> {
             f.sync_data()?;
             Ok(json!({"ok":true}))
         }
-        "create" if directory(&st) && !path.is_empty() => {
+        "create" if directory(&st) && (whole || !path.is_empty()) => {
             let leaf = q["name"].as_str().ok_or("name")?;
-            require(component(leaf))?;
+            require(member(leaf, whole))?;
             if q["mime"] == DIR {
                 fs::mkdirat(&f, leaf, Mode::RWXU)?;
             } else {
@@ -203,17 +215,22 @@ fn serve(root: &File, input: &V) -> R<V> {
             }
             Ok(item(
                 &join(&path, leaf),
-                &child(&base, &f, leaf, false)?.1,
+                &child(&base, &f, leaf, false, whole)?.1,
                 edit,
+                whole,
             ))
         }
         "rename" | "delete" => {
-            let (parent, old) = path.rsplit_once('/').ok_or("protected")?;
+            let (parent, old) = match path.rsplit_once('/') {
+                Some(pair) => pair,
+                None if whole && !path.is_empty() => ("", path.as_str()),
+                None => return Err("protected".into()),
+            };
             let mut src = root.try_clone()?;
-            for part in parent.split('/') {
-                src = child(&base, &src, part, false)?.0;
+            for part in parent.split('/').filter(|p| !p.is_empty()) {
+                src = child(&base, &src, part, false, whole)?.0;
             }
-            require(token(&child(&base, &src, old, false)?.1) == token(&st))?;
+            require(token(&child(&base, &src, old, false, whole)?.1) == token(&st))?;
             if op == "delete" {
                 fs::unlinkat(
                     &src,
@@ -227,15 +244,16 @@ fn serve(root: &File, input: &V) -> R<V> {
                 return Ok(json!({"ok":true}));
             }
             let leaf = q["name"].as_str().ok_or("name")?;
-            require(component(leaf))?;
+            require(member(leaf, whole))?;
             let (dest, target) = if q.get("parent").is_some() {
                 let (dest, dst, target) = resolve(
                     root,
                     &base,
                     input["destination"].as_str().ok_or("parent")?,
                     false,
+                    whole,
                 )?;
-                require(directory(&dst) && !target.is_empty())?;
+                require(directory(&dst) && (whole || !target.is_empty()))?;
                 (dest, target)
             } else {
                 (src.try_clone()?, parent.to_owned())
@@ -243,13 +261,28 @@ fn serve(root: &File, input: &V) -> R<V> {
             fs::renameat_with(&src, old, &dest, leaf, RenameFlags::NOREPLACE)?;
             Ok(item(
                 &join(&target, leaf),
-                &child(&base, &dest, leaf, false)?.1,
+                &child(&base, &dest, leaf, false, whole)?.1,
                 edit,
+                whole,
             ))
         }
         _ => Err("unsupported".into()),
     }
 }
+// Android chooses the user profile. Neither base nor profile is taken from the request.
+#[cfg(target_os = "android")]
+pub(super) fn android_files(user: u32, mut input: V) -> R<V> {
+    let dir = format!("/storage/emulated/{user}/Android");
+    let root = File::from(fs::open(
+        dir.as_str(),
+        flags() | F::DIRECTORY | F::RDONLY,
+        Mode::empty(),
+    )?);
+    input["whole"] = json!(true);
+    input["edit"] = json!(true);
+    serve(&root, &input)
+}
+
 pub(super) fn dispatch(input: &V) -> R<V> {
     let path = input["base"].as_str().ok_or("base")?;
     let suffix = path.strip_prefix("/storage/").ok_or("storage")?;
@@ -349,6 +382,24 @@ mod tests {
             )
             .is_err()
         );
+        let account = |node: &str, mut request: V| {
+            request["id"] = json!("handle");
+            serve(
+                &root,
+                &json!({"binding":binding,"node":node,"edit":true,"whole":true,"request":request}),
+            )
+        };
+        let file = account(
+            &base,
+            json!({"op":"create","name":"one","mime":"text/plain"}),
+        )?;
+        assert_eq!(file["rename"], true);
+        let next = account(
+            file["node"].as_str().unwrap(),
+            json!({"op":"rename","name":"two"}),
+        )?;
+        account(next["node"].as_str().unwrap(), json!({"op":"delete"}))?;
+        assert!(account(&base, json!({"op":"delete"})).is_err());
         io::remove_dir_all(temp)?;
         Ok(())
     }

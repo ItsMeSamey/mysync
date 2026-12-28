@@ -463,7 +463,7 @@ open class MainActivity : Activity() {
             action("App permissions") {
                 openSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, warning)
             }
-            if (publicStorageEnabled()) action("All files access") {
+            if (publicStorageEnabled() || FolderGrants(this).all().isNotEmpty()) action("All files access") {
                 openSettings(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, warning)
             }
         }
@@ -483,6 +483,19 @@ open class MainActivity : Activity() {
             }
         }
         val account = state?.optString("account").orEmpty()
+        if (account.isNotBlank()) {
+            val shares = Shares(this, account)
+            if (clients.any { it.account == account }) panel {
+                label("Shared storage", TITLE_MEDIUM)
+                label("With All files access, linked devices can read, change and delete files on shared storage and removable drives, including files at the root.")
+                for ((id, name) in shares.automatic()) action("Stop sharing $name") {
+                    approval.show("Stop sharing $name?", "This drive will stay off after reconnecting. Separate folder shares remain.", "Stop sharing") {
+                        runCatching { shares.remove(id) }
+                        settings(state)
+                    }
+                }
+            }
+        }
         if (account.isNotBlank()) panel {
             label("Account ID", TITLE_MEDIUM)
             label(account, BODY_MEDIUM, true)

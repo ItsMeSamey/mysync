@@ -335,6 +335,12 @@ async fn run() -> R<()> {
         println!("{}", volume::dispatch(&line()?)?);
         return Ok(());
     }
+    #[cfg(all(feature = "mesh-core", target_os = "android"))]
+    if std::env::args().nth(1).as_deref() == Some("--root-volume") {
+        let user = std::env::args().nth(2).ok_or("user")?.parse::<u32>()?;
+        println!("{}", volume::android_files(user, line()?)?);
+        return Ok(());
+    }
     let c = Client::connect(APP)
         .await?
         .pin_provider_generation()

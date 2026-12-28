@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
+import gzip
 import json
 from pathlib import Path
 import stat
@@ -168,6 +170,44 @@ class NativePackageTests(unittest.TestCase):
         for field in ("conflicts", "replaces"):
             value = template.split(field + "=(", 1)[1].split(")", 1)[0]
             self.assertNotIn("smallthingz.central-runtime", value)
+
+    def test_retained_binary_provenance_and_exact_mtree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "desc").write_text("%NAME%\nsmallthingz.centeral\n\n%VERSION%\n0.1.0-3\n")
+            entries = ["./usr/bin/" + n + " size=128 sha256digest=" + "a" * 64
+                       for n in native.BINARIES if n != "centeral-folders"]
+            (root / "mtree").write_bytes(gzip.compress(("\n".join(entries) + "\n").encode()))
+            pin = {"name": native.PACKAGE, "version": "0.1.0-3",
+                   "desc_sha256": native.sha(root / "desc"), "mtree_sha256": native.sha(root / "mtree")}
+            receipt = {"format": native.RETAINED_FORMAT, "source_commit": "1" * 40,
+                       "source_tree": "2" * 40, "retained_package": pin,
+                       "binaries": {}}
+            for name in native.BINARIES:
+                provenance = ({"kind": "compiled", "source_commit": "1" * 40, "source_tree": "2" * 40}
+                              if name == "centeral-folders" else
+                              {"kind": "retained_installed", "source_commit": None,
+                               "package": native.PACKAGE, "version": "0.1.0-3"})
+                receipt["binaries"][name] = {"sha256": "a" * 64, "bytes": 128, "provenance": provenance}
+            native.binary_identities(receipt, root)
+            with self.assertRaises(ValueError):
+                native.binary_identities(receipt, None)
+            for name, key, value in (("centeral-qt", "sha256", "b" * 64),
+                                     ("centeral-account", "bytes", 129)):
+                altered = copy.deepcopy(receipt); altered["binaries"][name][key] = value
+                with self.assertRaisesRegex(ValueError, "MTREE"):
+                    native.binary_identities(altered, root)
+            altered = copy.deepcopy(receipt)
+            altered["binaries"]["centeral-qt"]["provenance"]["source_commit"] = "1" * 40
+            with self.assertRaisesRegex(ValueError, "not be attributed"):
+                native.binary_identities(altered, root)
+            altered = copy.deepcopy(receipt)
+            altered["binaries"]["centeral-folders"]["provenance"]["source_tree"] = "3" * 40
+            with self.assertRaisesRegex(ValueError, "source mismatch"):
+                native.binary_identities(altered, root)
+            (root / "desc").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "digest changed"):
+                native.binary_identities(receipt, root)
 
     def test_selected_graph_exact_features_and_ignores_inactive_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,6 +19,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "centeral.native-desktop-prebuilt.v2"
+RETAINED_FORMAT = "centeral.native-desktop-prebuilt.v3"
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
@@ -248,14 +249,72 @@ def make_payload_archive(payload: Path, archive: Path) -> None:
                         packed.addfile(item, stream)
 
 
+def retained_package_rows(metadata: Path, pin: dict) -> dict:
+    exact_keys(pin, {"name", "version", "mtree_sha256", "desc_sha256"}, "retained package")
+    require(pin["name"] == PACKAGE and isinstance(pin["version"], str)
+            and re.fullmatch(r"[0-9A-Za-z.+_:-]+", pin["version"]) is not None,
+            "Invalid retained installed package identity")
+    root = directory(metadata)
+    desc = check(root / "desc", pin["desc_sha256"]).read_text().splitlines()
+    for field, expected in (("%NAME%", pin["name"]), ("%VERSION%", pin["version"])):
+        require(desc.count(field) == 1 and desc.index(field) + 1 < len(desc)
+                and desc[desc.index(field) + 1] == expected, "Retained package metadata identity changed")
+    mtree = check(root / "mtree", pin["mtree_sha256"])
+    rows = {}
+    with gzip.open(mtree, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            parts = line.split()
+            if not parts or not parts[0].startswith("./usr/bin/"):
+                continue
+            name = parts[0].removeprefix("./usr/bin/")
+            if name not in BINARIES:
+                continue
+            fields = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
+            require(name not in rows and HEX.fullmatch(fields.get("sha256digest", "")) is not None
+                    and fields.get("size", "").isdecimal(), "Invalid retained binary MTREE entry")
+            rows[name] = {"sha256": fields["sha256digest"], "bytes": int(fields["size"])}
+    return rows
+
+
+def binary_identities(receipt: dict, metadata: Path | None) -> None:
+    exact_keys(receipt["binaries"], set(BINARIES), "binary set")
+    retained = receipt["format"] == RETAINED_FORMAT
+    require(retained == (metadata is not None), "Retained installed metadata must match receipt format")
+    old = retained_package_rows(metadata, receipt["retained_package"]) if retained else {}
+    for name, row in receipt["binaries"].items():
+        exact_keys(row, {"sha256", "bytes", "provenance"} if retained else {"sha256", "bytes"},
+                   "binary identity")
+        require(isinstance(row["sha256"], str) and HEX.fullmatch(row["sha256"]) is not None
+                and type(row["bytes"]) is int and row["bytes"] > 64, "Invalid binary identity")
+        if not retained:
+            continue
+        provenance = row["provenance"]
+        if name == "centeral-folders":
+            exact_keys(provenance, {"kind", "source_commit", "source_tree"}, "compiled binary provenance")
+            require(provenance == {"kind": "compiled", "source_commit": receipt["source_commit"],
+                                   "source_tree": receipt["source_tree"]}, "New folder helper source mismatch")
+        else:
+            exact_keys(provenance, {"kind", "source_commit", "package", "version"}, "retained binary provenance")
+            pin = receipt["retained_package"]
+            require(provenance == {"kind": "retained_installed", "source_commit": None,
+                                   "package": pin["name"], "version": pin["version"]},
+                    "Retained binary source must not be attributed to new commit")
+            require(old.get(name) == {"sha256": row["sha256"], "bytes": row["bytes"]},
+                    "Retained binary differs from exact installed package MTREE")
+
+
 def assemble(args) -> None:
     # The external reviewed build receipt fixes every input manifest digest.
     # This packager never claims a checksum is evidence of runtime acceptance.
     receipt = json.loads(check(args.input, args.input_sha256).read_text())
-    exact_keys(receipt, {"format", "source_commit", "source_tree", "target", "pkgrel",
-                         "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256", "binaries",
-                         "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}, "qualified input")
-    require(receipt["format"] == FORMAT and receipt["target"] == TARGET, "Unexpected input format/target")
+    require(isinstance(receipt, dict) and receipt.get("format") in (FORMAT, RETAINED_FORMAT)
+            and receipt.get("target") == TARGET, "Unexpected input format/target")
+    expected = {"format", "source_commit", "source_tree", "target", "pkgrel",
+                "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256", "binaries",
+                "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}
+    if receipt["format"] == RETAINED_FORMAT:
+        expected.add("retained_package")
+    exact_keys(receipt, expected, "qualified input")
     for name in ("source_commit", "source_tree"):
         require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
                 "Invalid source identity")
@@ -265,7 +324,7 @@ def assemble(args) -> None:
     collector = load_collector()
     selected, graph = selected_graph(metadata, directory(args.vendor), collector)
     require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
-    exact_keys(receipt["binaries"], set(BINARIES), "binary set")
+    binary_identities(receipt, args.retained_package_metadata)
     ui = receipt["ui"]
     exact_keys(ui, {"commit", "tree", "notice_files"}, "shared UI identity")
     for key in ("commit", "tree"):
@@ -284,7 +343,6 @@ def assemble(args) -> None:
     payload.mkdir(mode=0o755)
     for name in BINARIES:
         row = receipt["binaries"][name]
-        exact_keys(row, {"sha256", "bytes"}, "binary identity")
         path = physical(artifacts / name)
         require(type(row["bytes"]) is int and row["bytes"] > 64 and path.stat().st_size == row["bytes"],
                 "Invalid binary size")
@@ -319,7 +377,8 @@ def assemble(args) -> None:
             continue
         files[path.relative_to(payload).as_posix()] = {"sha256": sha(path), "bytes": path.stat().st_size,
                                                       "mode": stat.S_IMODE(path.stat().st_mode)}
-    manifest = {**receipt, "format": "centeral.native-desktop-payload.v2",
+    manifest = {**receipt, "format": ("centeral.native-desktop-payload.v3"
+                                      if receipt["format"] == RETAINED_FORMAT else "centeral.native-desktop-payload.v2"),
                 "package": PACKAGE, "runtime_dependencies": RUNTIME_DEPS, "files": files}
     manifest_path = licenses / "payload-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -342,6 +401,7 @@ def main() -> None:
     for option in ("input", "metadata", "vendor", "artifacts", "ui-root", "output"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--input-sha256", required=True)
+    parser.add_argument("--retained-package-metadata", type=Path)
     args = parser.parse_args()
     assemble(args)
 

@@ -39,6 +39,17 @@ contains:
   see selected_graph());
 * `binaries` mapping exactly centeral-folders, centeral-account, centeral-passwords and
   centeral-qt to `{"sha256": "...", "bytes": ...}`;
+* for a narrowly scoped folder-helper update preserving the user's actual other
+  installed desktop executables, format `centeral.native-desktop-prebuilt.v3`
+  additionally takes `retained_package` (name, version, exact old Pacman desc
+  and MTREE hashes) and `--retained-package-metadata` pointing at their backed
+  up copies. The new folder helper must identify the current compiled source
+  commit/tree. The three unchanged account, passwords and Qt rows must declare
+  retained installed provenance with `source_commit: null` and match the
+  old MTREE SHA-256 and size. A package source commit does not imply these
+  retained executables were built from it. The qualified input and payload
+  manifest retain the per-binary provenance; v2 homogeneous receipts remain
+  supported and cannot supply retained metadata.
 * exact `unit_sha256`, `wake_unit_sha256` and `wake_script_sha256` for the
   reviewed `packaging/centeral-provider.service`,
   `packaging/linux/centeral-wake.service` and `packaging/linux/centeral-wake`

@@ -500,9 +500,11 @@ mod persistent_operations;
 mod persistent_tcp;
 mod persistent_udp;
 mod persistent_udp_bridge;
+#[cfg(any(feature="typed-keyboard-broker",test))]
+pub use local_integration::{KeyboardSelectionReceipt,KeyboardOfferHint,KeyboardOpenReceipt};
 pub use local_integration::{
     LocalIntegrationController, LocalIntegrationPolicy, LocalPackageAuthorization,
-    LocalPackagePrincipal, LocalSharingAction, LocalSharingApproval,
+    LocalPackagePrincipal, LocalSharingAction, LocalSharingApproval, PasswordsExchange, PasswordsTransport,
 };
 mod folder_read;
 mod folder_read_audience;
@@ -5633,6 +5635,11 @@ impl CenteralService {
         let mut close_session_runtime = None;
         let mut transient_event_app = None;
         let mut state = self.state.lock().await;
+        if let PeerFrame::Message { app_id,target,protocol,payload } = &frame
+            && local_integration::route_keyboard_message(self,&state,peer,app_id,target,protocol,payload)
+        {
+            return;
+        }
         let mut new_session_rollback = None;
         let mut existing_session_rollback = None;
         let mut event_rollback = None;
@@ -22972,7 +22979,14 @@ fn sanitize_persisted_events(state: &mut ServiceState) -> bool {
 
         let previous_len = events.len();
         events.retain(|record| {
-            !is_transient_session_event(&record.event)
+            // Legacy keyboard offers contain ephemeral connection proof, not
+            // resumable data. The active typed Android graph never replays or
+            // retains these old generic events. Other Android/desktop builds
+            // and all unrelated app events keep their existing behavior.
+            !(cfg!(all(target_os="android",feature="typed-keyboard-broker"))
+                && app_id=="dev.mykb"
+                && matches!(&*record.event,Event::Message{protocol,..} if protocol=="mykb.sync"))
+                && !is_transient_session_event(&record.event)
                 && event_record_bytes(record) <= MAX_EVENT_BYTES_PER_APP
         });
         dirty |= events.len() != previous_len;

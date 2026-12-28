@@ -27,6 +27,9 @@ internal enum class LocalIntegrationScope(val wire: String, val title: String) {
     DeviceAdmin("device_admin", "Manage linked devices"),
     UseConnections("use_connections", "Use connections"),
     PublishServices("publish_services", "Publish services"),
+    KeyboardSync("keyboard_sync", "Selected keyboard sync"),
+    PasswordsSync("passwords_sync", "MyPass login synchronization"),
+    PasswordsLocalResume("passwords_local_resume", "MyPass local unlock session"),
 }
 
 internal data class LocalResourceGrant(
@@ -68,6 +71,18 @@ internal data class LocalIntegrationGrant(
         require(schemaVersion != 1 || (connectionRules.isEmpty() && publicationRules.isEmpty() &&
             LocalIntegrationScope.UseConnections !in scopes && LocalIntegrationScope.PublishServices !in scopes))
         require(!revoked || (scopes.isEmpty() && resources.isEmpty() && connectionRules.isEmpty() && publicationRules.isEmpty() && sharingApprovals.isEmpty()))
+        // A previous generic MyPass grant remains readable for explicit
+        // revocation/re-review; it never authorizes the new typed broker.
+        if (!revoked && (LocalIntegrationScope.PasswordsSync in scopes ||
+            LocalIntegrationScope.PasswordsLocalResume in scopes)) {
+            require(isExactPasswordsGrant(this))
+        }
+        if (LocalIntegrationScope.KeyboardSync in scopes) {
+            require(schemaVersion == 3 && principal.packageName == KEYBOARD_PACKAGE &&
+                scopes == setOf(LocalIntegrationScope.KeyboardSync) && resources.isEmpty() &&
+                publicationRules.isEmpty() && sharingApprovals.isEmpty() &&
+                connectionRules.singleOrNull()?.let(::isExactKeyboardRule) == true)
+        }
     }
 }
 
@@ -117,6 +132,8 @@ internal object LocalIntegrationPolicy {
             "session_write_if_current" -> "Send to reviewed session"
             "enrollment_control_v1" -> "Review linked-device enrollment"
             "owned_record_v1" -> "Use reviewed linked-device records"
+            "keyboard_sync" -> "Selected keyboard sync"
+            "passwords_sync" -> "MyPass login synchronization"
             else -> null
         }
         if (action != null) return action
@@ -156,6 +173,8 @@ internal object LocalIntegrationPolicy {
         grant: LocalIntegrationGrant?,
         pendingTransition: Boolean,
     ): LocalRequestAdmission {
+        if (principal.packageName == KEYBOARD_PACKAGE) return LocalRequestAdmission.Denied("Keyboard requires its dedicated broker.")
+        if (requiresTypedPasswords(principal.packageName)) return LocalRequestAdmission.Denied("Passwords require the dedicated broker.")
         val operation = operation(request)
         if (operation == "ping" || operation == "get_identity" || operation == "list_app_data_devices") return LocalRequestAdmission.Bootstrap
         if (operation == "list_devices" && (owner == null || pendingTransition || grant == null || grant.revoked || grant.principal != principal || grant.accountId != owner.accountId)) {
@@ -170,6 +189,9 @@ internal object LocalIntegrationPolicy {
         if (pendingTransition) return LocalRequestAdmission.Denied("A permission change is still being reconciled. Review it in Centeral.")
         if (grant == null || grant.revoked || grant.principal != principal || grant.accountId != owner.accountId) {
             return LocalRequestAdmission.Denied("This app needs permission review in Centeral.")
+        }
+        if (LocalIntegrationScope.KeyboardSync in grant.scopes) {
+            return LocalRequestAdmission.Denied("Keyboard synchronization uses its dedicated permission.")
         }
         val permitted = when {
             isTypedEnrollmentOperation(operation) -> typedEnrollmentRoutes(principal, owner.accountId, request).any { it.allowed(grant) }

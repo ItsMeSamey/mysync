@@ -13,6 +13,8 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 
+#[path="tcp_v2_bridge_keyboard.rs"]
+mod keyboard;
 const PROTOCOL: &str = "centeral.tunnel.tcp.v2";
 const MAX_OWNERS: usize = 1024;
 const ADMISSION: Duration = Duration::from_secs(20);
@@ -86,6 +88,8 @@ pub(super) struct Stored {
     account: String,
     device: String,
     initiated_here: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    keyboard_owner: Option<super::local_integration::KeyboardForwardOwner>,
     #[serde(default = "remote_may_own_default")]
     remote_may_own_socket: bool,
     #[serde(default)]
@@ -122,6 +126,9 @@ pub(super) fn valid_stored_records(records: &BTreeMap<String, Stored>) -> bool {
                 && stored.generation.len() <= MAX_SESSION_ID_BYTES
                 && validate_public_key(&stored.account).is_ok()
                 && validate_public_key(&stored.device).is_ok()
+                && stored.keyboard_owner.as_ref().is_none_or(|typed|
+                    stored.initiated_here && stored.forward_id.is_none()
+                        && typed.matches_record(&stored.session,&stored.account,&stored.device))
                 && stored
                     .forward_id
                     .as_ref()
@@ -314,6 +321,8 @@ struct Tables {
 pub(super) struct Bridge {
     #[cfg(test)]
     timing_enabled: AtomicBool,
+    #[cfg(test)]
+    keyboard_disclosure_gate: std::sync::Mutex<Option<Arc<keyboard::DisclosureGate>>>,
     pub(super) listeners: super::persistent_tcp::Registry,
     capabilities: super::tcp_v2_capabilities::Capabilities,
     payload_capabilities: super::tcp_v2_capabilities::Capabilities,
@@ -1012,6 +1021,13 @@ impl CenteralService {
         binding: Binding,
         event: WireEvent,
     ) -> Result<(), String> {
+        if owner.stored.keyboard_owner.is_some()
+            && (!matches!(&event,WireEvent::Abort{}|WireEvent::Joined{..}|WireEvent::AckJoined{})
+                || binding.peer!=owner.binding.peer
+                || !self.peer_accounts.read().ok().is_some_and(|accounts|
+                    accounts.get(&binding.peer)==Some(&owner.stored.account))) {
+            return Err("keyboard forward requires typed live send or exact original cleanup".into());
+        }
         #[cfg(test)]
         let timing = match (&event, owner.timing.get()) {
             (
@@ -1053,7 +1069,12 @@ impl CenteralService {
         result
     }
     async fn tcp_v2_store_new(&self, owner: &Arc<Owner>, negative: bool) -> Result<(), String> {
+        if owner.stored.keyboard_owner.is_some() { return Err("keyboard forward requires typed storage".into()); }
         let mut state = self.state.lock().await;
+        self.tcp_v2_store_new_locked(&mut state,owner,negative,())
+    }
+    fn tcp_v2_store_new_locked<G>(&self,state:&mut ServiceState,owner:&Arc<Owner>,negative:bool,
+        guard:G)->Result<(),String> {
         if !negative {
             if !state
                 .apps
@@ -1114,7 +1135,7 @@ impl CenteralService {
         state
             .tcp_v2_sessions
             .insert(owner.stored.session.id.clone(), owner.stored.clone());
-        if let Err(error) = self.persist(&state) {
+        if let Err(error) = self.persist_with_commit_guard(state,guard) {
             if let Some(previous) = before_prune {
                 state.tcp_v2_sessions = previous;
             } else {
@@ -1130,6 +1151,171 @@ impl CenteralService {
         }
         Ok(())
     }
+    // Typed owner and original generation must be current at initial store.
+    // Not reachable from generic Request or production Android until the
+    // trusted selection/one-shot driver is integrated.
+    async fn tcp_v2_store_keyboard(&self,owner:&Arc<Owner>)->Result<(),String> {
+        let result=async {
+        let expected=owner.stored.keyboard_owner.as_ref().ok_or("keyboard owner missing")?;
+        if *owner.stop.borrow() || !owner.stored.initiated_here || owner.stored.remote_may_own_socket
+            || owner.stored.forward_id.is_some() || owner.endpoint.is_some()
+            || owner.stored.local.is_some() || owner.stored.remote.is_some()
+            || owner.stored.peer_received_local_join || owner.stored.listener_released
+            || owner.stored.session.protocol!=PROTOCOL
+            || owner.stored.session.transport!=SessionTransport::ReliableStream
+            || owner.stored.session.status!=SessionStatus::Requested
+            || !valid_session_record_shape(&owner.stored.session.owner_app,&owner.stored.session)
+            || owner.stored.generation.is_empty() || owner.stored.generation.len()>MAX_SESSION_ID_BYTES
+            || owner.request_attempted.load(Ordering::Acquire)
+            || !expected.matches_record(&owner.stored.session,&owner.stored.account,&owner.stored.device)
+            || !expected.matches_binding(owner.binding.peer,owner.binding.generation)
+            || !self.tcp_v2.capabilities.supports(&owner.binding.peer,owner.binding.generation) {
+            return Err("keyboard forward owner or capability invalid".into());
+        }
+        let mut state=self.state.lock().await;
+        let grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+        self.tcp_v2_store_new_locked(&mut state,owner,false,grant)
+        }.await;
+        // Failed or uncertain initial store must not be retried as this owner.
+        if result.is_err(){owner.stop();}
+        result
+    }
+
+    fn keyboard_request_current(&self,state:&ServiceState,owner:&Arc<Owner>)->bool {
+        let Some(expected)=owner.stored.keyboard_owner.as_ref() else{return false;};
+        !*owner.stop.borrow()
+            && owner.stored.initiated_here
+            && expected.matches_record(&owner.stored.session,&owner.stored.account,&owner.stored.device)
+            && expected.matches_binding(owner.binding.peer,owner.binding.generation)
+            && self.tcp_v2.capabilities.supports(&owner.binding.peer,owner.binding.generation)
+            && self.tcp_v2.owner(&owner.stored.session.id).is_some_and(|current|Arc::ptr_eq(&current,owner))
+            && state.tcp_v2_sessions.get(&owner.stored.session.id).is_some_and(|stored|
+                stored.generation==owner.stored.generation && stored.session==owner.stored.session
+                    && stored.account==owner.stored.account && stored.device==owner.stored.device
+                    && stored.keyboard_owner.as_ref()==Some(expected) && stored.initiated_here)
+    }
+
+    // No dynamic target selection or raw/persistent-listener fallback. Reserve
+    // exact generation capacity before holding state/owner gates. Attempt
+    // journal precedes enqueue; reacquire exact grant after persist guard is
+    // released for existing post-commit observers. Never retry this owner.
+    async fn tcp_v2_commit_keyboard_request(&self,owner:&Arc<Owner>)->Result<(),String> {
+        let result=async {
+            let expected=owner.stored.keyboard_owner.as_ref().ok_or("keyboard owner missing")?;
+            {
+                let state=self.state.lock().await;
+                let _grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+                if owner.request_attempted.load(Ordering::Acquire)||!self.keyboard_request_current(&state,owner){
+                    return Err("keyboard forward request not current".into());
+                }
+            }
+            let bytes=super::tcp_payload_wire::encode_frame(
+                &owner.stored.session.owner_app,&owner.stored.session.id,&owner.stored.generation,
+                WireEvent::Request{session:owner.stored.session.clone()},
+                self.tcp_v2.payload_supported(&owner.binding.peer,owner.binding.generation))?;
+            let network=self.network.as_ref().ok_or("network unavailable")?;
+            let reservation=network.reserve_shared(owner.binding.peer,Some(owner.binding.generation),Arc::from(bytes)).await?;
+            let pending={
+                let mut state=self.state.lock().await;
+                let grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+                if !self.keyboard_request_current(&state,owner)
+                    || owner.request_attempted.swap(true,Ordering::AcqRel) {
+                    return Err("keyboard forward request already attempted or retired".into());
+                }
+                let stored=state.tcp_v2_sessions.get_mut(&owner.stored.session.id)
+                    .ok_or("keyboard forward journal missing")?;
+                if stored.remote_may_own_socket {
+                    return Err("keyboard forward journal already attempted".into());
+                }
+                // Conservative memory and disk debt even if persist is uncertain.
+                // No actual wire mutation before successful durable write.
+                stored.remote_may_own_socket=true;
+                self.persist_with_commit_guard(&state,grant)?;
+                let _grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+                if !self.keyboard_request_current(&state,owner) {
+                    return Err("keyboard forward owner retired before wire commit".into());
+                }
+                reservation.commit()?
+            };
+            pending.wait().await
+        }.await;
+        if result.is_err(){owner.stop();}
+        result
+    }
+
+    // Every live Data/Consumed/EOF send is admitted on original selected
+    // owner and exact transport generation at both reservation and commit.
+    async fn tcp_v2_keyboard_data(&self,owner:&Arc<Owner>,data:WireData)->Result<(),String>{
+        let result=async{
+            let expected=owner.stored.keyboard_owner.as_ref().ok_or("keyboard owner missing")?;
+            {
+                let state=self.state.lock().await;
+                let _grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+                if !self.keyboard_live_ready(&state,owner){return Err("keyboard data not admitted".into());}
+            }
+            let bytes=super::tcp_payload_wire::encode_frame(
+                &owner.stored.session.owner_app,&owner.stored.session.id,&owner.stored.generation,
+                WireEvent::Data{data},
+                self.tcp_v2.payload_supported(&owner.binding.peer,owner.binding.generation))?;
+            let network=self.network.as_ref().ok_or("network unavailable")?;
+            let reservation=network.reserve_shared(owner.binding.peer,Some(owner.binding.generation),Arc::from(bytes)).await?;
+            let pending={
+                let state=self.state.lock().await;
+                let _grant=super::local_integration::keyboard_forward_grant(self,&state,expected)?;
+                if !self.keyboard_live_ready(&state,owner){return Err("keyboard data owner retired".into());}
+                reservation.commit()?
+            };
+            pending.wait().await
+        }.await;
+        if result.is_err(){owner.stop();}
+        result
+    }
+    fn keyboard_live_ready(&self,state:&ServiceState,owner:&Arc<Owner>)->bool{
+        self.keyboard_request_current(state,owner)
+            && owner.request_attempted.load(Ordering::Acquire)
+            && owner.local.borrow().is_none() && owner.remote.borrow().is_none()
+            && matches!(owner.ready.borrow().as_ref(),Some(Ok(())))
+    }
+    async fn tcp_v2_keyboard_live_event(&self,owner:&Arc<Owner>,transport_generation:u64,event:WireEvent){
+        // Original authenticated peer, account, session/wire owner were checked
+        // by the caller. No replacement Ready/Data or generic path.
+        if transport_generation!=owner.binding.generation{return;}
+        let Some(expected)=owner.stored.keyboard_owner.as_ref()else{return;};
+        match event {
+            WireEvent::Ready{window}=>{
+                let state=self.state.lock().await;
+                let Ok(_grant)=super::local_integration::keyboard_forward_grant(self,&state,expected)else{owner.stop();return;};
+                if !self.keyboard_request_current(&state,owner)||!owner.request_attempted.load(Ordering::Acquire)
+                    ||owner.local.borrow().is_some()||owner.remote.borrow().is_some(){
+                    owner.stop();return;
+                }
+                if owner.accept_ready(window,self.tcp_v2.window_supported(owner.binding)).is_err(){
+                    owner.ready.send_replace(Some(Err(transient("keyboard readiness rejected"))));
+                    owner.stop();
+                }
+            }
+            WireEvent::Data{data}=>{
+                let state=self.state.lock().await;
+                let Ok(_grant)=super::local_integration::keyboard_forward_grant(self,&state,expected)else{owner.stop();return;};
+                if !self.keyboard_live_ready(&state,owner)||owner.incoming.try_send(data).is_err(){
+                    owner.stop();
+                }
+            }
+            // Explicit original remote no-socket receipt; do not log or relay
+            // peer-controlled error message, and never grant live readiness.
+            WireEvent::Rejected{mut outcome,..} if outcome.local_joined=>{
+                if outcome.io_error.is_some(){outcome.io_error=Some("keyboard peer socket rejected".into());}
+                if self.tcp_v2_store_join(owner,false,outcome.clone()).await.is_ok(){
+                    owner.remote.send_replace(Some(outcome));
+                    let _=tokio::time::timeout(SETTLEMENT,self.tcp_v2_send(owner,owner.binding,WireEvent::AckJoined{})).await;
+                }
+                owner.ready.send_replace(Some(Err(transient("keyboard peer rejected"))));
+                owner.stop();
+            }
+            _=>{}
+        }
+    }
+
     async fn tcp_v2_store_join(
         &self,
         owner: &Owner,
@@ -1143,6 +1329,7 @@ impl CenteralService {
             .ok_or_else(|| "TCP settlement record missing".to_string())?;
         if stored.generation != owner.stored.generation
             || stored.session.owner_app != owner.stored.session.owner_app
+            || stored.keyboard_owner!=owner.stored.keyboard_owner
         {
             return Err("TCP settlement identity changed".into());
         }
@@ -1151,6 +1338,12 @@ impl CenteralService {
             stored.local = Some(outcome);
         } else {
             stored.remote = Some(outcome);
+        }
+        if stored.keyboard_owner.is_some() && stored.confirmed() {
+            // Typed local receipt is emitted only after its one-shot listener
+            // and socket/queue are gone. A later authenticated cleanup-only
+            // receipt can durably settle that exact original ownership.
+            stored.listener_released=true;
         }
         if let Err(error) = self.persist(&state) {
             state
@@ -1172,15 +1365,20 @@ impl CenteralService {
         if local {
             owner.local_persisted.store(true, Ordering::Release);
         }
+        if state.tcp_v2_sessions.get(&owner.stored.session.id)
+            .is_some_and(|stored|stored.keyboard_owner.is_some()&&stored.listener_released){
+            owner.listener_released.store(true,Ordering::Release);
+        }
         Ok(())
     }
     async fn tcp_v2_mark_attempted(&self, owner: &Owner) -> Result<(), String> {
+        if owner.stored.keyboard_owner.is_some(){return Err("keyboard forward requires typed attempt".into());}
         let mut state = self.state.lock().await;
         let stored = state
             .tcp_v2_sessions
             .get_mut(&owner.stored.session.id)
             .ok_or_else(|| "TCP admission record missing".to_string())?;
-        if stored.generation != owner.stored.generation {
+        if stored.generation != owner.stored.generation || stored.keyboard_owner.is_some() {
             return Err("TCP admission identity changed".into());
         }
         let previous = stored.remote_may_own_socket;
@@ -1203,6 +1401,7 @@ impl CenteralService {
             .get_mut(&owner.stored.session.id)
             .ok_or_else(|| "TCP acknowledgement record missing".to_string())?;
         if record.generation != owner.stored.generation
+            || record.keyboard_owner!=owner.stored.keyboard_owner
             || !record.local.as_ref().is_some_and(SocketJoin::confirms_join)
         {
             return Err("TCP acknowledgement precedes local join".into());
@@ -1228,8 +1427,13 @@ impl CenteralService {
             .tcp_v2_sessions
             .get_mut(&owner.stored.session.id)
             .ok_or_else(|| "TCP listener settlement record missing".to_string())?;
-        if record.generation != owner.stored.generation || !record.confirmed() {
+        if record.generation != owner.stored.generation
+            || record.keyboard_owner!=owner.stored.keyboard_owner || !record.confirmed() {
             return Err("TCP listener settlement is not durably confirmed".into());
+        }
+        if record.keyboard_owner.is_some()&&record.listener_released{
+            owner.listener_released.store(true,Ordering::Release);
+            return Ok(());
         }
         let previous = record.listener_released;
         record.listener_released = true;
@@ -1251,7 +1455,7 @@ impl CenteralService {
         incoming: mpsc::Receiver<WireData>,
     ) -> SocketJoin {
         let capacity = owner.incoming.max_capacity();
-        let (outgoing, mut outbound) = mpsc::channel(capacity);
+        let (outgoing, outbound) = mpsc::channel(capacity);
         let pumps = super::tcp_v2::run_window(
             socket,
             incoming,
@@ -1260,6 +1464,20 @@ impl CenteralService {
             owner.window.load(Ordering::Acquire),
             capacity,
         );
+        self.tcp_v2_coordinate_pumps(owner.clone(),outbound,pumps).await
+    }
+    async fn tcp_v2_keyboard_duplex(&self,owner:Arc<Owner>,socket:tokio::io::DuplexStream,
+        incoming:mpsc::Receiver<WireData>)->SocketJoin {
+        let capacity=owner.incoming.max_capacity();
+        let (outgoing,outbound)=mpsc::channel(capacity);
+        let pumps=super::tcp_v2::run_duplex_window(socket,incoming,outgoing,owner.stop.subscribe(),
+            owner.window.load(Ordering::Acquire),capacity);
+        self.tcp_v2_coordinate_pumps(owner.clone(),outbound,pumps).await
+    }
+    async fn tcp_v2_coordinate_pumps(
+        &self,owner:Arc<Owner>,mut outbound:mpsc::Receiver<WireData>,
+        pumps:impl std::future::Future<Output=SocketJoin>,
+    )->SocketJoin {
         let sender = async {
             let mut stop = owner.stop.subscribe();
             loop {
@@ -1267,7 +1485,14 @@ impl CenteralService {
                 let Some(data) = data else {
                     return Ok(());
                 };
-                let sent = tokio::select! { biased; _ = stopped(&mut stop) => return Ok(()), sent = self.tcp_v2_send(&owner, owner.binding, WireEvent::Data { data }) => sent };
+                let send=async{
+                    if owner.stored.keyboard_owner.is_some(){
+                        self.tcp_v2_keyboard_data(&owner,data).await
+                    }else{
+                        self.tcp_v2_send(&owner,owner.binding,WireEvent::Data{data}).await
+                    }
+                };
+                let sent=tokio::select!{biased;_=stopped(&mut stop)=>return Ok(()),sent=send=>sent};
                 if let Err(error) = sent {
                     owner.stop();
                     return Err(error);
@@ -1385,6 +1610,7 @@ impl CenteralService {
             account,
             device: hex::encode(binding.peer),
             initiated_here: true,
+            keyboard_owner:None,
             remote_may_own_socket: false,
             peer_received_local_join: false,
             listener_released: false,
@@ -1542,7 +1768,8 @@ impl CenteralService {
         forward_id: &str,
     ) -> Result<(), String> {
         if let Some(owner) = self.tcp_v2.owners().into_iter().find(|owner| {
-            owner.stored.session.owner_app == app
+            owner.stored.keyboard_owner.is_none()
+                && owner.stored.session.owner_app == app
                 && owner.stored.forward_id.as_deref() == Some(forward_id)
         }) {
             self.tcp_v2_abort_and_wait(&owner).await?;
@@ -1555,7 +1782,8 @@ impl CenteralService {
                 .tcp_v2_sessions
                 .values()
                 .find(|record| {
-                    record.initiated_here
+                    record.keyboard_owner.is_none()
+                        && record.initiated_here
                         && record.session.owner_app == app
                         && record.forward_id.as_deref() == Some(forward_id)
                 })
@@ -1658,9 +1886,11 @@ impl CenteralService {
             event,
             WireEvent::Abort {} | WireEvent::Joined { .. } | WireEvent::AckJoined {}
         );
-        if !cleanup && transport_generation != owner.binding.generation {
+        if !cleanup && owner.stored.keyboard_owner.is_some() {
+            self.tcp_v2_keyboard_live_event(&owner,transport_generation,event).await;
             return;
         }
+        if !cleanup && transport_generation != owner.binding.generation {return;}
         match event {
             WireEvent::Ready { window } if owner.stored.initiated_here => {
                 if let Err(error) =
@@ -1755,7 +1985,10 @@ impl CenteralService {
             WireEvent::AckJoined {} => {
                 let _ = self.tcp_v2_record_ack(&owner).await;
             }
-            WireEvent::Joined { outcome } => {
+            WireEvent::Joined { mut outcome } => {
+                if owner.stored.keyboard_owner.is_some() && outcome.io_error.is_some() {
+                    outcome.io_error=Some("keyboard peer socket error".into());
+                }
                 if !outcome.local_joined {
                     return;
                 }
@@ -1825,6 +2058,7 @@ impl CenteralService {
             account,
             device: hex::encode(binding.peer),
             initiated_here: false,
+            keyboard_owner:None,
             remote_may_own_socket: true,
             peer_received_local_join: false,
             listener_released: false,
@@ -1863,6 +2097,10 @@ impl CenteralService {
         let Some(stored) = stored else {
             return false;
         };
+        if stored.keyboard_owner.is_some() && matches!(event,WireEvent::Request{..}) {
+            // Original local-only typed record is never an incoming request.
+            return true;
+        }
         // An existing ID with mismatching identity blocks reuse but grants no reply.
         let mapped = self
             .peer_accounts
@@ -1907,6 +2145,10 @@ impl CenteralService {
             WireEvent::Joined { outcome } | WireEvent::Rejected { outcome, .. }
                 if outcome.local_joined =>
             {
+                let mut outcome=outcome.clone();
+                if owner.stored.keyboard_owner.is_some() && outcome.io_error.is_some(){
+                    outcome.io_error=Some("keyboard peer socket error".into());
+                }
                 if self
                     .tcp_v2_store_join(&owner, false, outcome.clone())
                     .await
@@ -1969,6 +2211,7 @@ impl CenteralService {
             return;
         }
         if let Some(existing) = self.tcp_v2.owner(session_id) {
+            if existing.stored.keyboard_owner.is_some() {return;}
             if existing.matches(app, session_id, generation, peer)
                 && existing.stored.session == session
             {
@@ -2013,6 +2256,7 @@ impl CenteralService {
             account,
             device: hex::encode(peer),
             initiated_here: false,
+            keyboard_owner:None,
             remote_may_own_socket: true,
             peer_received_local_join: false,
             listener_released: false,

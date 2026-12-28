@@ -81,6 +81,15 @@ object RustBridge {
     external fun nativeManagedSyncInvoke(invocationJson: String): String
     external fun nativeManagedSyncPeer(invocationJson: String): String
     external fun nativeSnapshot(): String
+    // Trusted selected-IME bridge only. Never exposed through generic .ipc.
+    external fun nativeKeyboardSelect(account: String, providerGeneration: String, authorization: String, attempt: Long): String
+    external fun nativeKeyboardAbandon(account: String, providerGeneration: String, principal: String, revision: Long, attempt: Long): String
+    external fun nativeKeyboardRetire(account: String, providerGeneration: String, principal: String, lease: Long): String
+    external fun nativeKeyboardOfferHint(account: String, providerGeneration: String, principal: String, revision: Long, lease: Long, after: Long): String
+    external fun nativeKeyboardWake(account: String, providerGeneration: String, principal: String, revision: Long, lease: Long): String
+    external fun nativeKeyboardOpen(account: String, providerGeneration: String, principal: String, revision: Long, lease: Long): String
+    external fun nativePasswordsReview(account: String, providerGeneration: String, principal: String): String
+    external fun nativePasswordsDialogue(account: String, providerGeneration: String, authorization: String, socket: PasswordsSocket?): String
     external fun nativeApplyPackagePolicy(expectedAccount: String, expectedProviderGeneration: String, policyJson: String): String
     external fun nativeRequestForPackage(requestJson: String, expectedAccount: String, expectedProviderGeneration: String, authorizationJson: String): String
     external fun nativePackageBootstrap(packageName: String, requestJson: String, expectedAccount: String?, expectedProviderGeneration: String?): String

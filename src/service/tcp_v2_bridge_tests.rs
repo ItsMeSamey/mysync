@@ -153,6 +153,7 @@ impl Fixture {
             account: self.account.clone(),
             device: hex::encode(self.peer),
             initiated_here: true,
+            keyboard_owner:None,
             remote_may_own_socket: false,
             peer_received_local_join: false,
             listener_released: false,
@@ -201,6 +202,57 @@ impl Fixture {
         assert!(self.service.tcp_v2.tasks.is_finished());
         self.service.backends.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn keyboard_local_record_is_not_a_wire_or_generic_admission() {
+    let fixture=Fixture::new().await;
+    let legacy=serde_json::to_value(fixture.record()).unwrap();
+    assert!(legacy.get("keyboard_owner").is_none());
+    let restored:Stored=serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(),legacy);
+
+    // Synthetic durable shape only; this is not actual selected-owner proof.
+    let mut typed=legacy;
+    let peer=hex::encode(fixture.peer);
+    typed["session"]["owner_app"]=serde_json::json!("dev.mykb");
+    typed["session"]["target"]=serde_json::json!({"type":"device","device_id":peer});
+    typed["session"]["metadata"]=serde_json::json!({"tunnel_id":"mykb"});
+    typed["forward_id"]=serde_json::Value::Null;
+    typed["keyboard_owner"]=serde_json::json!({
+        "account":fixture.account.clone(),"local_device":"c".repeat(64),
+        "provider_generation":"owned-provider","principal":{
+            "package_name":"dev.mykb","uid":12345,"signer_sha256":["d".repeat(64)]
+        },"revision":1,"selected_lease":1,"peer":fixture.peer,
+        "peer_generation":fixture.binding().generation,"tunnel":"mykb"
+    });
+    let record:Stored=serde_json::from_value(typed.clone()).unwrap();
+    assert!(valid_stored_records(&BTreeMap::from([(SESSION.into(),record.clone())])));
+    let mut invalid=typed.clone();invalid["forward_id"]=serde_json::json!("generic-child");
+    let invalid:Stored=serde_json::from_value(invalid).unwrap();
+    assert!(!valid_stored_records(&BTreeMap::from([(SESSION.into(),invalid)])));
+    let mut invalid=typed;invalid["keyboard_owner"]["tunnel"]=serde_json::json!("other");
+    let invalid:Stored=serde_json::from_value(invalid).unwrap();
+    assert!(!valid_stored_records(&BTreeMap::from([(SESSION.into(),invalid)])));
+
+    // Real wire serializer sees only SessionRecord, never local owner identity.
+    let wire=super::super::tcp_payload_wire::encode_frame(
+        &record.session.owner_app,&record.session.id,&record.generation,
+        WireEvent::Request{session:record.session.clone()},false).unwrap();
+    let encoded=std::str::from_utf8(&wire).unwrap();
+    assert!(!encoded.contains("keyboard_owner")&&!encoded.contains("selected_lease")
+        &&!encoded.contains("signer_sha256")&&!encoded.contains("owned-provider"));
+    let (owner,incoming)=Owner::new(record,fixture.binding(),None);
+    assert!(fixture.service.tcp_v2_store_new(&owner,false).await.is_err());
+    assert!(fixture.service.tcp_v2_mark_attempted(&owner).await.is_err());
+    assert!(fixture.service.tcp_v2_send(&owner,owner.binding,
+        WireEvent::Request{session:owner.stored.session.clone()}).await.is_err());
+    // No real selected owner/network so typed storage also rejects.
+    assert!(fixture.service.tcp_v2_store_keyboard(&owner).await.is_err());
+    assert!(*owner.stop.borrow());
+    assert!(fixture.service.state.lock().await.tcp_v2_sessions.is_empty());
+    drop(incoming);
+    fixture.shutdown().await;
 }
 
 async fn bounded<F: Future>(work: F) -> F::Output {
@@ -833,4 +885,144 @@ async fn binary_payload_decode_preserves_original_owner_matching() {
         assert!(fixture.service.state.lock().await.tcp_v2_sessions.is_empty());
         fixture.shutdown().await;
     }).await;
+}
+
+// Exact paired transport test for the initial reservation/commit boundary.
+// This initial-boundary test deliberately does not invoke the one-shot local
+// listener or typed data driver; local resource is solely the original queue.
+// Remote TCP socket
+// really opens once and must really join; no fake remote proof or device.
+#[cfg(all(feature="mesh-core",any(target_os="linux",target_os="android")))]
+mod owned_keyboard_boundary_pair {
+    use super::*;
+    use crate::service::loopback_goodput::paired_fixture::OwnedMeshPair;
+    use crate::service::local_integration::{KeyboardForwardOwner,test_select_keyboard_forward};
+
+    fn check(ok:bool)->Result<(),String>{
+        if ok {Ok(())}else{Err("owned keyboard boundary assertion failed".into())}
+    }
+    fn no_detail(_:impl std::fmt::Debug)->String{"owned keyboard boundary operation failed".into()}
+    fn typed_owner(snapshot:KeyboardForwardOwner,account:&str,peer:[u8;32],binding:Binding)
+        ->(Arc<Owner>,mpsc::Receiver<WireData>){
+        let device=hex::encode(peer);
+        Owner::new(Stored{
+            session:SessionRecord{id:new_id(),owner_app:"dev.mykb".into(),target:Target::Device{device_id:device.clone()},
+                protocol:PROTOCOL.into(),transport:SessionTransport::ReliableStream,status:SessionStatus::Requested,
+                created_at:unix_millis(),metadata:BTreeMap::from([("tunnel_id".into(),"mykb-wake".into())])},
+            generation:new_id(),forward_id:None,account:account.into(),device,initiated_here:true,
+            keyboard_owner:Some(snapshot),remote_may_own_socket:false,peer_received_local_join:false,listener_released:false,
+            local:None,remote:None,
+        },binding,None)
+    }
+    async fn close_no_local_socket(service:&CenteralService,owner:&Arc<Owner>,incoming:mpsc::Receiver<WireData>,stage:&std::cell::Cell<&'static str>,phases:[&'static str;3])->Result<(),String>{
+        owner.stop();drop(incoming);
+        // This boundary-only fixture never bound/accepted a local socket or
+        // created a local pump task. The actual original queue is now gone.
+        stage.set(phases[0]);
+        service.tcp_v2_finish(owner,closed(true,None)).await;
+        if owner.request_attempted.load(Ordering::Acquire) {
+            stage.set(phases[1]);
+            service.tcp_v2_abort_and_wait(owner).await?;
+        }
+        stage.set(phases[2]);
+        service.tcp_v2_release_listener_proof(owner).await
+    }
+
+    async fn exercise(pair:&mut OwnedMeshPair,stage:&std::cell::Cell<&'static str>)->Result<(),String>{
+        stage.set("pair setup");
+        pair.setup().await?;
+        stage.set("current peer generation");
+        let source=pair.service(0)?;let dest=pair.service(1)?;
+        let left=pair.pair().side(0)?;let right=pair.pair().side(1)?;
+        let peer=decode_public_key(&right.device_id)?;
+        let binding=loop{
+            if let Some((generation,true))=source.tcp_v2.observed_capability(&peer)
+                && source.network.as_ref().is_some_and(|n|n.is_current_generation(&peer,generation)){
+                break Binding{peer,generation};
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        stage.set("registered app and tunnel");
+        let client=pair.pair().client(1,"dev.mykb").await?;
+        pair.pair().client(0,"dev.mykb").await?.register_app("owned keyboard boundary",vec!["mykb.sync".into()]).await.map_err(no_detail)?;
+        client.register_app("owned keyboard boundary",vec!["mykb.sync".into()]).await.map_err(no_detail)?;
+        let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.map_err(no_detail)?;
+        let port=listener.local_addr().map_err(no_detail)?.port();
+        client.register_tunnel("mykb-wake","owned wake",TunnelTransport::Tcp,"127.0.0.1",port).await.map_err(no_detail)?;
+
+        stage.set("initial selected owner");
+        let snapshot=test_select_keyboard_forward(&source,peer,binding.generation,"mykb-wake").await?;
+        let (old,incoming)=typed_owner(snapshot,&left.account_id,peer,binding);
+        stage.set("initial store");
+        source.tcp_v2_store_keyboard(&old).await?;
+        stage.set("replacement selected owner");
+        let fresh=test_select_keyboard_forward(&source,peer,binding.generation,"mykb-wake").await?;
+        stage.set("stale commit denial");
+        check(source.tcp_v2_commit_keyboard_request(&old).await.is_err())?;
+        check(!old.request_attempted.load(Ordering::Acquire))?;
+        check(!source.state.lock().await.tcp_v2_sessions[&old.stored.session.id].remote_may_own_socket)?;
+        check(!dest.state.lock().await.tcp_v2_sessions.contains_key(&old.stored.session.id))?;
+        stage.set("stale queue cleanup");
+        close_no_local_socket(&source,&old,incoming,stage,["stale queue finish","stale queue abort","stale queue release"]).await?;
+
+        stage.set("fresh owner");
+        let (owner,incoming)=typed_owner(fresh,&left.account_id,peer,binding);
+        stage.set("fresh store");
+        source.tcp_v2_store_keyboard(&owner).await?;
+        stage.set("fresh commit");
+        source.tcp_v2_commit_keyboard_request(&owner).await?;
+        stage.set("remote accept");
+        let (mut remote_socket,_)=listener.accept().await.map_err(no_detail)?;
+        // Actual remote endpoint has connected; original local attempted
+        // record was already durably written before the exact queue commit.
+        stage.set("durable remote debt");
+        let disk=load_state(&source.base_path,source.state_key.as_ref())?;
+        check(disk.tcp_v2_sessions[&owner.stored.session.id].remote_may_own_socket)?;
+        check(disk.tcp_v2_sessions[&owner.stored.session.id].keyboard_owner.is_some())?;
+        stage.set("duplicate denial");
+        check(source.tcp_v2_commit_keyboard_request(&owner).await.is_err())?;
+        check(source.tcp_v2_mark_attempted(&owner).await.is_err())?;
+        check(dest.state.lock().await.tcp_v2_sessions.values().filter(|r|r.session.id==owner.stored.session.id).count()==1)?;
+        // No second endpoint accept after replay/duplicate attempt.
+        check(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err())?;
+        drop(listener);
+        stage.set("fresh queue cleanup");
+        close_no_local_socket(&source,&owner,incoming,stage,["fresh queue finish","fresh queue abort","fresh queue release"]).await?;
+        stage.set("remote EOF");
+        check(remote_socket.read(&mut [0;1]).await.map_err(no_detail)?==0)?;
+        drop(remote_socket);
+        let disk=load_state(&source.base_path,source.state_key.as_ref())?;
+        stage.set("durable settlement");
+        check(disk.tcp_v2_sessions[&owner.stored.session.id].confirmed())?;
+        check(disk.tcp_v2_sessions[&owner.stored.session.id].listener_released)?;
+        stage.set("completed");
+        Ok(())
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    #[ignore="owned actual paired TCP-v2 initial commit boundary, no external endpoints"]
+    async fn exact_selected_store_then_commit_once_remote_socket_and_cleanup(){
+        let mut pair=OwnedMeshPair::new().expect("owned paired fixture");
+        let stage=std::cell::Cell::new("initial");
+        let result={
+            let future=exercise(&mut pair,&stage);tokio::pin!(future);
+            let guarded=std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||future.as_mut().poll(cx))){
+                Ok(result)=>result,Err(_)=>std::task::Poll::Ready(Err("owned boundary fixture panic".into()))
+            });
+            tokio::time::timeout(Duration::from_secs(90),guarded).await
+        };
+        let cleanup=tokio::time::timeout(Duration::from_secs(60),pair.cleanup()).await;
+        let owners=pair.owned_remaining();
+        // Only fixed phase and owner-kind counters; never print a peer ID,
+        // account, proof, path, port, error text or retained record bytes.
+        let tcp_pending=matches!(&cleanup,Ok(Err(error)) if error.contains("TCP cleanup pending"));
+        let runtime_unconfirmed=owners.iter().filter(|owner|owner.contains("runtime-or-backend-closure-unconfirmed")).count();
+        let service_owners=owners.iter().filter(|owner|owner.starts_with("service-owner:")).count();
+        let swarm_owners=owners.iter().filter(|owner|owner.starts_with("swarm-owner:")||owner.starts_with("closing-swarm-owner:")).count();
+        eprintln!("owned_boundary_phase={} exercise_ok={} exercise_timeout={} cleanup_ok={} cleanup_timeout={} tcp_pending={} owners={} runtime_unconfirmed={} service_owners={} swarm_owners={}",
+            stage.get(),matches!(&result,Ok(Ok(()))),result.is_err(),matches!(&cleanup,Ok(Ok(()))),cleanup.is_err(),tcp_pending,
+            owners.len(),runtime_unconfirmed,service_owners,swarm_owners);
+        assert!(matches!(cleanup,Ok(Ok(())))&&owners.is_empty(),"owned paired cleanup incomplete");
+        assert!(matches!(result,Ok(Ok(()))),"owned keyboard TCP-v2 boundary failed at {}",stage.get());
+    }
 }

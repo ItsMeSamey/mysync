@@ -81,49 +81,48 @@ pub(super) async fn run(
     run_window(socket, incoming, outgoing, stop, 1, WIRE_QUEUE_CAPACITY).await
 }
 
+fn valid_window(window:usize,queue_capacity:usize,incoming:usize,outgoing:usize)->bool{
+    (1..=controlled_io::MAX_TCP_WINDOW).contains(&window)
+        && (WIRE_QUEUE_CAPACITY..=WINDOW_WIRE_QUEUE_CAPACITY).contains(&queue_capacity)
+        && queue_capacity>=2*window && incoming<=queue_capacity && outgoing<=queue_capacity
+}
+async fn coordinate_window<F,Fut>(mut stop:watch::Receiver<bool>,pumps:F)->SocketJoin
+where F:FnOnce(watch::Receiver<bool>)->Fut,
+    Fut:std::future::Future<Output=Result<controlled_io::PumpOutcome,String>>{
+    let (cancelled,result)={
+        let (abort,aborted)=watch::channel(*stop.borrow());
+        let pumps=pumps(aborted);tokio::pin!(pumps);
+        tokio::select!{biased;
+            _=stop_requested(&mut stop)=>{abort.send_replace(true);(true,pumps.await)},
+            result=&mut pumps=>(*stop.borrow(),result),
+        }
+    };
+    let io_error=match result{Ok(outcome)=>outcome.write_error,Err(error)=>Some(error)};
+    SocketJoin::joined(cancelled,io_error)
+}
 pub(super) async fn run_window(
     socket: TcpStream,
     incoming: mpsc::Receiver<WireData>,
     outgoing: mpsc::Sender<WireData>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     window: usize,
     queue_capacity: usize,
 ) -> SocketJoin {
-    if !(1..=controlled_io::MAX_TCP_WINDOW).contains(&window)
-        || !(WIRE_QUEUE_CAPACITY..=WINDOW_WIRE_QUEUE_CAPACITY).contains(&queue_capacity)
-        || queue_capacity < 2 * window
-        || incoming.max_capacity() > queue_capacity
-        || outgoing.max_capacity() > queue_capacity
-    {
-        drop(socket);
-        drop(incoming);
-        drop(outgoing);
-        return SocketJoin::joined(
-            false,
-            Some("TCP socket coordinator queue exceeds its bound".into()),
-        );
+    if !valid_window(window,queue_capacity,incoming.max_capacity(),outgoing.max_capacity()){
+        drop(socket);drop(incoming);drop(outgoing);
+        return SocketJoin::joined(false,Some("TCP socket coordinator queue exceeds its bound".into()));
     }
-
-    let (cancelled, result) = {
-        let (abort, aborted) = watch::channel(*stop.borrow());
-        let pumps = controlled_io::run_window(socket, incoming, outgoing, aborted, window);
-        tokio::pin!(pumps);
-        tokio::select! {
-            biased;
-            _ = stop_requested(&mut stop) => {
-                abort.send_replace(true);
-                (true, pumps.await)
-            }
-            result = &mut pumps => (*stop.borrow(), result),
-        }
-    };
-    // The pinned pump future and any retained socket halves have now been
-    // dropped, including its error path, before reporting local closure.
-    let io_error = match result {
-        Ok(outcome) => outcome.write_error,
-        Err(error) => Some(error),
-    };
-    SocketJoin::joined(cancelled, io_error)
+    coordinate_window(stop,|aborted|controlled_io::run_window(socket,incoming,outgoing,aborted,window)).await
+}
+pub(super) async fn run_duplex_window(
+    socket:tokio::io::DuplexStream,incoming:mpsc::Receiver<WireData>,
+    outgoing:mpsc::Sender<WireData>,stop:watch::Receiver<bool>,window:usize,queue_capacity:usize,
+)->SocketJoin{
+    if !valid_window(window,queue_capacity,incoming.max_capacity(),outgoing.max_capacity()){
+        drop(socket);drop(incoming);drop(outgoing);
+        return SocketJoin::joined(false,Some("TCP socket coordinator queue exceeds its bound".into()));
+    }
+    coordinate_window(stop,|aborted|controlled_io::run_duplex_window(socket,incoming,outgoing,aborted,window)).await
 }
 
 #[cfg(test)]

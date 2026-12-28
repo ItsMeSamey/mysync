@@ -47,6 +47,8 @@ internal interface LocalPackagePermissionNative {
     fun currentOwner(): LocalProviderOwner?
     /** Resolves the installed package again; never returns a caller-provided principal. */
     fun currentPrincipal(packageName: String): LocalPackagePrincipal
+    fun passwordsReview(owner: LocalProviderOwner, principal: LocalPackagePrincipal): PasswordsReviewMetadata =
+        throw IllegalStateException("Passwords review unavailable.")
     /** Native checks typed request, actual resource identity, owner, and latest applied revision. */
     fun request(principal: LocalPackagePrincipal, owner: LocalProviderOwner, request: String, policy: LocalIntegrationGrant?): String
     /** Applies only the exact revision/content; returns after closing prior admission and its barrier. */
@@ -59,12 +61,16 @@ internal data class LocalPermissionReview(
     val principal: LocalPackagePrincipal,
     val expectedRevision: Long,
     val request: LocalAccessRequest? = null,
+    val passwords: PasswordsReviewMetadata? = null,
 )
 
 /** One process-local coordinator, shared by the Binder adapter and the trusted UI. */
 internal class LocalIntegrationAccess(
     private val persistence: LocalPermissionPersistence,
     private val native: LocalPackagePermissionNative,
+    private val ownerPolicyChanging: (LocalProviderOwner, LocalIntegrationGrant) -> Unit = { _, _ -> },
+    private val ownerPolicyAcknowledged: (LocalProviderOwner, LocalIntegrationGrant) -> Unit = { _, _ -> },
+    private val policyChanged: (LocalIntegrationGrant) -> Unit = {},
 ) {
     private val lock = Any()
 
@@ -72,12 +78,14 @@ internal class LocalIntegrationAccess(
 
     fun review(owner: LocalProviderOwner, principal: LocalPackagePrincipal): LocalPermissionReview {
         requireCurrent(owner, principal)
+        val passwords = if (isPinnedPasswordsPrincipal(principal))
+            runCatching { native.passwordsReview(owner, principal) }.getOrNull() else null
         return synchronized(lock) {
         val state = persistence.load().also { it.validate() }
         val current = state.entry(owner.accountId, principal.packageName)
         check(current?.pending != true) { "Reconcile the pending permission change before reviewing another one." }
         LocalPermissionReview(owner, principal, current?.policy?.revision ?: 0,
-            state.requests.singleOrNull { it.accountId == owner.accountId && it.principal == principal })
+            state.requests.singleOrNull { it.accountId == owner.accountId && it.principal == principal }, passwords)
         }
     }
 
@@ -104,6 +112,25 @@ internal class LocalIntegrationAccess(
     ): LocalGrantEntry {
         if (revoke) check(native.currentOwner() == review.owner) { "The account or Provider changed." }
         else requireCurrent(review.owner, review.principal)
+        if (!revoke && (requiresTypedPasswords(review.principal.packageName) ||
+            LocalIntegrationScope.PasswordsSync in scopes || LocalIntegrationScope.PasswordsLocalResume in scopes ||
+            connectionRules.any { PASSWORDS_REVIEW in it.protocols })) {
+            check(isPinnedPasswordsPrincipal(review.principal) && scopes == setOf(LocalIntegrationScope.PasswordsSync)) {
+                "Passwords require their dedicated verified review."
+            }
+            val shown = checkNotNull(review.passwords) { "Passwords review unavailable." }
+            check(native.passwordsReview(review.owner, review.principal) == shown &&
+                resources == shown.resources && connectionRules.toSet() == shown.connections.toSet() &&
+                connectionRules.size == shown.connections.size &&
+                publicationRules.isEmpty() && sharingApprovals.isEmpty()) {
+                "Linked devices or the passwords resource changed. Review again."
+            }
+        }
+        if (!revoke && LocalIntegrationScope.KeyboardSync in scopes) {
+            check(isPinnedKeyboardPrincipal(review.principal, KEYBOARD_SIGNER_SHA256)) {
+                "The installed keyboard signing identity changed."
+            }
+        }
         val pending = synchronized(lock) {
         val state = persistence.load().also { it.validate() }
         val current = state.entry(review.owner.accountId, review.principal.packageName)
@@ -126,11 +153,12 @@ internal class LocalIntegrationAccess(
         persistence.save(next)
         pending
         }
-        return applyPending(review.owner, pending, review.request)
+        return applyPending(review.owner, pending, review.request).also { policyChanged(it.policy) }
     }
 
     /** Trusted editor can remove exact previously granted remote services when verification is unavailable. */
     fun reduceSavedConnections(review: LocalPermissionReview, connections: List<LocalConnectionRule>): LocalGrantEntry {
+        check(!requiresTypedPasswords(review.principal.packageName)) { "Passwords require the dedicated review." }
         requireReductionOwner(review.owner, review.principal)
         val pending = synchronized(lock) {
             val state = persistence.load().also { it.validate() }
@@ -165,11 +193,12 @@ internal class LocalIntegrationAccess(
         persistence.save(state.replace(pending))
         pending
         }
-        return applyPending(owner, pending)
+        return applyPending(owner, pending).also { policyChanged(it.policy) }
     }
 
     /** The Binder adapter performs dangerous-permission enforcement before entering here. */
     fun dispatch(principal: LocalPackagePrincipal, owner: LocalProviderOwner?, requestJson: String, expectedAccountOnly: String? = null): String {
+        if (requiresTypedPasswords(principal.packageName)) throw SecurityException("Passwords require the dedicated broker.")
         check(native.currentPrincipal(principal.packageName) == principal) { "The installed package identity changed." }
         val request = JSONObject(requestJson)
         val operation = LocalIntegrationPolicy.operation(request)
@@ -221,6 +250,62 @@ internal class LocalIntegrationAccess(
         }
     }
 
+    /** Actual selected principal comes from the trusted keyboard adapter, not
+     * generic request extras. Remember a review request once, never auto-grant
+     * or restore a broad generic policy for this dedicated interface. */
+    fun keyboardAuthorization(principal: LocalPackagePrincipal, owner: LocalProviderOwner,
+        restore: Boolean): LocalIntegrationGrant? {
+        requireCurrent(owner, principal)
+        val known = synchronized(lock) {
+            val state = persistence.load().also { it.validate() }
+            val entry = state.entry(owner.accountId, principal.packageName)
+            if (entry == null || entry.policy.revoked || entry.policy.principal != principal ||
+                entry.policy.scopes != setOf(LocalIntegrationScope.KeyboardSync)) {
+                if (restore) rememberRequest(state, LocalAccessRequest(principal, owner.accountId, "keyboard_sync"))
+                null
+            } else if (entry.pending) null else entry
+        } ?: return null
+        if (known.appliedProviderGeneration != owner.providerGeneration) {
+            if (!restore) return null
+            restoreReviewedPolicy(owner, principal)
+        }
+        return synchronized(lock) {
+            val state = persistence.load().also { it.validate() }
+            state.entry(owner.accountId, principal.packageName)?.takeIf {
+                !it.pending && it.appliedProviderGeneration == owner.providerGeneration &&
+                    it.policy == known.policy && !it.policy.revoked
+            }?.policy
+        }
+    }
+
+    /** Exact typed broker lookup only. Missing/stale grant records a review
+     * request; never restores a legacy generic policy or stale roster. */
+    fun passwordsPolicy(owner: LocalProviderOwner, principal: LocalPackagePrincipal,
+        restore: Boolean): LocalIntegrationGrant? {
+        require(isPinnedPasswordsPrincipal(principal))
+        requireCurrent(owner, principal)
+        val actual = runCatching { native.passwordsReview(owner, principal) }.getOrNull()
+        val known = synchronized(lock) {
+            val state = persistence.load().also { it.validate() }
+            val entry = state.entry(owner.accountId, principal.packageName)
+            if (entry == null || entry.policy.principal != principal || actual?.matches(entry.policy) != true) {
+                if (restore) rememberRequest(state, LocalAccessRequest(principal, owner.accountId, "passwords_sync"))
+                null
+            } else if (entry.pending) null else entry
+        } ?: return null
+        if (known.appliedProviderGeneration != owner.providerGeneration) {
+            if (!restore) return null
+            restoreReviewedPolicy(owner, principal)
+        }
+        return synchronized(lock) {
+            val state = persistence.load().also { it.validate() }
+            state.entry(owner.accountId, principal.packageName)?.takeIf {
+                !it.pending && it.appliedProviderGeneration == owner.providerGeneration &&
+                    it.policy == known.policy && actual?.matches(it.policy) == true
+            }?.policy
+        }
+    }
+
     /** Restore a known acknowledged grant to a fresh Provider; unknown Apply results are never retried here. */
     fun restoreReviewedPolicy(owner: LocalProviderOwner, principal: LocalPackagePrincipal) {
         requireCurrent(owner, principal)
@@ -246,10 +331,11 @@ internal class LocalIntegrationAccess(
         reviewedRequest: LocalAccessRequest? = null,
     ): LocalGrantEntry {
         requireTransitionOwner(owner, entry)
+        ownerPolicyChanging(owner, entry.policy)
         val applied = native.apply(owner, entry.policy)
         check(applied == entry.policy.revision) { "The native permission acknowledgment has a different revision." }
         requireTransitionOwner(owner, entry)
-        return synchronized(lock) {
+        val appliedEntry = synchronized(lock) {
         val state = persistence.load().also { it.validate() }
         val current = state.entry(owner.accountId, entry.policy.principal.packageName)
         if (current?.policy == entry.policy && !current.pending && current.appliedProviderGeneration == owner.providerGeneration) return@synchronized current
@@ -264,6 +350,10 @@ internal class LocalIntegrationAccess(
         persistence.save(next)
         ready
         }
+        // Only after the exact native acknowledgment and durable ready
+        // journal. Never call the broker while holding the access lock.
+        ownerPolicyAcknowledged(owner, appliedEntry.policy)
+        return appliedEntry
     }
 
     private fun requireTransitionOwner(owner: LocalProviderOwner, entry: LocalGrantEntry) {

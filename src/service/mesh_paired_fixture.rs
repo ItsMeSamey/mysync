@@ -655,6 +655,18 @@ impl OwnedMeshPair {
     }
 
     pub(crate) async fn setup(&mut self) -> Result<(), String> {
+        self.setup_before_pairing(|_| async { Ok(()) }).await
+    }
+
+    /// Test-only hook after the first original Provider is installed and
+    /// before any recipient pairing/transport exists. Reuse this actual
+    /// fixture and its retained cleanup; historical records can be created
+    /// without fabricating ingress or adding a second network implementation.
+    pub(crate) async fn setup_before_pairing<T, F, Fut>(&mut self, before: F) -> Result<T, String>
+    where
+        F: FnOnce(CenteralService) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
         if !self.pair.startups.is_empty() || self.pair.shutdown_started {
             return Err("mesh fixture setup is single-use".into());
         }
@@ -677,6 +689,7 @@ impl OwnedMeshPair {
             .start_swarm(bootstrap.clone(), device_seeds[0], account)
             .await?;
         self.install_provider(0, account_seed).await?;
+        let before_result = before(self.service(0)?).await?;
         let client = self.pair.client(0, CONTROL_APP).await?;
         let invite = client
             .create_device_invite(Duration::from_secs(120))
@@ -777,6 +790,122 @@ impl OwnedMeshPair {
                 ready &= self.pair.swarms[index + 1]
                     .connection_generation(&peer)
                     .is_some();
+            }
+            if ready {
+                return Ok(before_result);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // Test-only actual signed same-account fresh transport. Deliberately no
+    // invite, roster injection or fabricated peer event: user policy now
+    // auto-enrolls it from real account proof on the live encrypted connection.
+    // Return only after both original authenticated account routes/generations.
+    pub(crate) async fn auto_enroll_keyboard_test_peer(&mut self, receiver: usize) -> Result<[u8;32],String> {
+        if receiver > 1 || self.temporary_started || self.pair.swarms.len()!=3 || self.pair.sides.len()!=2 {
+            return Err("owned auto-enrollment fixture not ready".into());
+        }
+        let account_seed=self.pair.configuration_identities.as_ref().ok_or("owned account absent")?.0[0];
+        self.pair.configuration_identities=None;
+        let account=peeroxide::KeyPair::from_seed(account_seed).public_key;
+        let fresh_seed:[u8;32]=rand::random();
+        let fresh=peeroxide::KeyPair::from_seed(fresh_seed).public_key;
+        let old=self.pair.swarms[receiver+1].local_public_key();
+        let fresh_id=hex::encode(fresh);
+        if self.pair.services[receiver].state.lock().await.devices.iter().any(|d|d.id==fresh_id) {
+            return Err("fresh fixture device already enrolled".into());
+        }
+        let bootstrap=vec![format!("127.0.0.1:{}",self.pair.startups[0].result.clone().ok_or("owned bootstrap port absent")??)];
+        let old_port=self.pair.startups[receiver+1].result.clone().ok_or("owned receiver port absent")??;
+        let fresh_port=self.pair.start_swarm(bootstrap,fresh_seed,account).await?;
+        self.install_provider(2,account_seed).await?;
+        if old>fresh {
+            self.pair.swarms[receiver+1].connect_peer_at(fresh,&[format!("127.0.0.1:{fresh_port}")]).await?;
+        } else {
+            self.pair.swarms[3].connect_peer_at(old,&[format!("127.0.0.1:{old_port}")]).await?;
+        }
+        loop {
+            self.pair.check_drivers()?;
+            let mut ready=true;
+            for (i,remote) in [(receiver,fresh),(2,old)] {
+                let service=&self.pair.services[i];
+                let g=self.pair.swarms[i+1].connection_generation(&remote);
+                ready &= g.is_some_and(|generation|service.tcp_v2.observed_capability(&remote)==Some((generation,true)));
+                ready &= service.peer_accounts.read().map_err(|_|"owned account route poisoned")?
+                    .get(&remote).is_some_and(|v|v==&hex::encode(account));
+                let state=service.state.lock().await;
+                ready &= state.devices.iter().any(|d|d.id==hex::encode(remote)&&!d.revoked);
+            }
+            if ready { return Ok(fresh); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // Owned loopback fixture only: replace the exact two already-paired
+    // transports using their retained original bootstrap/listener evidence.
+    // No external endpoint or injected account proof.
+    pub(crate) async fn replace_keyboard_test_transport(&self) -> Result<(), String> {
+        if self.temporary_started || self.pair.swarms.len() != 3 || self.pair.sides.len() != 2 {
+            return Err("owned replacement fixture not ready".into());
+        }
+        let peers = [
+            decode_public_key(&self.pair.sides[0].device_id)?,
+            decode_public_key(&self.pair.sides[1].device_id)?,
+        ];
+        let left = &self.pair.swarms[1];
+        let right = &self.pair.swarms[2];
+        let old = [
+            left.connection_generation(&peers[1])
+                .ok_or("left generation missing")?,
+            right
+                .connection_generation(&peers[0])
+                .ok_or("right generation missing")?,
+        ];
+        let left_port = self
+            .pair
+            .startups
+            .get(1)
+            .and_then(|s| s.result.as_ref())
+            .and_then(|r| r.as_ref().ok())
+            .copied()
+            .ok_or("left port missing")?;
+        let right_port = self
+            .pair
+            .startups
+            .last()
+            .and_then(|s| s.result.as_ref())
+            .and_then(|r| r.as_ref().ok())
+            .copied()
+            .ok_or("right port missing")?;
+        left.disconnect_generation(peers[1], old[0]);
+        right.disconnect_generation(peers[0], old[1]);
+        // Preserve the normal preferred direction to avoid racing duplicate
+        // arbitration on the test's deliberately replaced generation.
+        if peers[0] > peers[1] {
+            left.connect_peer_at(peers[1], &[format!("127.0.0.1:{right_port}")])
+                .await?;
+        } else {
+            right
+                .connect_peer_at(peers[0], &[format!("127.0.0.1:{left_port}")])
+                .await?;
+        }
+        loop {
+            self.pair.check_drivers()?;
+            let mut ready = true;
+            for i in 0..2 {
+                let service = &self.pair.services[i];
+                let peer = peers[1 - i];
+                let generation = self.pair.swarms[i + 1].connection_generation(&peer);
+                ready &= generation.is_some_and(|g| {
+                    g != old[i] && service.tcp_v2.observed_capability(&peer) == Some((g, true))
+                });
+                ready &= service
+                    .peer_accounts
+                    .read()
+                    .map_err(|_| "owned account proof unavailable")?
+                    .get(&peer)
+                    == Some(&self.pair.sides[i].account_id);
             }
             if ready {
                 return Ok(());

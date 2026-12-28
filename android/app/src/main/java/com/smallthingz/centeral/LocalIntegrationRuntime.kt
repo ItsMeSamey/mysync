@@ -11,7 +11,14 @@ internal object LocalIntegrationRuntime {
     @Synchronized
     fun access(context: Context): LocalIntegrationAccess = processAccess ?: run {
         val app = context.applicationContext
-        LocalIntegrationAccess(LocalIntegrationStore(app), NativeLocalPackagePermissions(app)).also { processAccess = it }
+        LocalIntegrationAccess(LocalIntegrationStore(app), NativeLocalPackagePermissions(app),
+            ownerPolicyChanging = { owner, policy ->
+                if (policy.principal.packageName == PASSWORDS_PACKAGE) PasswordsBrokerRuntime.retirePolicy(owner, policy)
+            }, ownerPolicyAcknowledged = { owner, policy ->
+                if (policy.principal.packageName == PASSWORDS_PACKAGE) PasswordsBrokerRuntime.acknowledgePolicy(owner, policy)
+            }) { policy ->
+            if (policy.principal.packageName == KEYBOARD_PACKAGE) KeyboardBrokerRuntime.permissionsChanged()
+        }.also { processAccess = it }
     }
 
     fun owner(): LocalProviderOwner? = readLocalPermissionOwner()
@@ -20,6 +27,12 @@ internal object LocalIntegrationRuntime {
 private class NativeLocalPackagePermissions(private val app: Context) : LocalPackagePermissionNative {
     override fun currentOwner(): LocalProviderOwner? = readLocalPermissionOwner()
     override fun currentPrincipal(packageName: String): LocalPackagePrincipal = installedLocalPackage(app, packageName)
+    override fun passwordsReview(owner: LocalProviderOwner, principal: LocalPackagePrincipal): PasswordsReviewMetadata {
+        check(verifiedPasswordsPrincipal(app, principal.packageName, principal.uid) == principal &&
+            currentOwner() == owner) { "Passwords review unavailable." }
+        return PasswordsReviewMetadata.parse(RustBridge.nativePasswordsReview(owner.accountId,
+            owner.providerGeneration, passwordsPrincipalJson(principal).toString()), owner)
+    }
 
     override fun bootstrap(principal: LocalPackagePrincipal, request: String, expectedAccount: String?, expectedProviderGeneration: String?): String =
         RustBridge.nativePackageBootstrap(principal.packageName, request, expectedAccount, expectedProviderGeneration)

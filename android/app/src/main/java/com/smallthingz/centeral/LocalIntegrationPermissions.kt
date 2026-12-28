@@ -102,6 +102,8 @@ internal class NativeLocalPermissionDialog(
     private var verificationIssue = verificationIssue
     private val initial = existing?.policy?.takeIf { it.principal == review.principal && !it.revoked }
     private var scopes = initial?.scopes.orEmpty()
+    private var keyboardPeer = initial?.takeIf { it.scopes == setOf(LocalIntegrationScope.KeyboardSync) }
+        ?.connectionRules?.singleOrNull()?.takeIf(::isExactKeyboardRule)?.target?.deviceId
     private var resources = initial?.resources.orEmpty()
     private var connections = initial?.connectionRules.orEmpty()
     private val removedSavedTunnels = mutableSetOf<LocalSavedTunnel>()
@@ -149,6 +151,14 @@ internal class NativeLocalPermissionDialog(
 
     private fun render() {
         if (closed) return
+        if (review.principal.packageName == KEYBOARD_PACKAGE) {
+            renderKeyboard()
+            return
+        }
+        if (requiresTypedPasswords(review.principal.packageName)) {
+            renderPasswords()
+            return
+        }
         val entry = existing
         val pending = entry?.pending == true
         val reduction = entry?.policy?.takeIf {
@@ -289,7 +299,7 @@ internal class NativeLocalPermissionDialog(
             }
             divider("capabilities")
             title("Account capabilities")
-            for (scope in LocalIntegrationScope.entries) {
+            for (scope in LocalIntegrationScope.entries.filter { it !in setOf(LocalIntegrationScope.KeyboardSync, LocalIntegrationScope.PasswordsSync, LocalIntegrationScope.PasswordsLocalResume) }) {
                 val row = toggle(scope.title, scope in scopes, draftEnabled, key = scope) {
                     scopes = if (it) scopes + scope else scopes - scope
                 }
@@ -358,6 +368,101 @@ internal class NativeLocalPermissionDialog(
                 else -> action("Save permissions", !busy && allowGrant && unavailable.isEmpty(), tier = CenteralButtonTier.FILLED) {
                     onConfirm(scopes, resources, connections, publications, sharing)
                 }
+            }
+            action("Cancel", !busy, onClick = modal::requestDismiss)
+        }
+    }
+
+    /** Dedicated review only: one actual linked desktop and the fixed
+     * keyboard protocol/tunnels. No generic capability checklist or automatic
+     * peer selection. A prior broad grant is not silently imported. */
+    private fun renderKeyboard() {
+        val entry = existing
+        val pending = entry?.pending == true
+        val pinned = isPinnedKeyboardPrincipal(review.principal, KEYBOARD_SIGNER_SHA256)
+        val devices = snapshot.getJSONArray("devices")
+        val linked = (0 until devices.length()).map(devices::getJSONObject).filter {
+            !it.getBoolean("current") && !it.getBoolean("revoked") &&
+                !it.getString("platform").contains("android", ignoreCase = true)
+        }
+        val choices = linked.map { it.getString("id") }.toSet()
+        check(choices.size == linked.size && choices.all { localPermissionHex(it, 64) })
+        val enabled = !busy && !pending && allowGrant && pinned
+        modal.setDismissalAllowed(!busy)
+        modal.header.render { text(displayName ?: "MyKB", NativeTypographyRole.BODY_MEDIUM, key = "keyboard title") }
+        modal.body.render {
+            small("Allow the selected keyboard to sync with one linked desktop on this account.")
+            if (!pinned) error("The installed keyboard signing identity could not be verified.")
+            verificationIssue?.let { error(it.message) }
+            error?.let { error(it) }
+            if (busy) progress()
+            if (pending) small("Reconcile the saved permission change before continuing.")
+            if (linked.isEmpty()) small("No linked desktop is available.")
+            linked.forEach { device ->
+                val id = device.getString("id")
+                val name = device.optString("name").ifBlank { "Linked desktop" }
+                val duplicate = linked.count { it.optString("name") == device.optString("name") } > 1
+                val label = if (duplicate) "$name · ${id.takeLast(8)}" else name
+                toggle(label, keyboardPeer == id, enabled, key = id) { selected ->
+                    keyboardPeer = if (selected) id else null
+                }
+            }
+            if (entry != null) action("Revoke keyboard access", !busy, onClick = onRevoke)
+        }
+        modal.actions.render {
+            if (pending) action("Reconcile change", !busy && (allowGrant || entry?.policy?.revoked == true),
+                tier = CenteralButtonTier.FILLED, onClick = onReconcile)
+            else action("Allow keyboard sync", enabled && keyboardPeer?.let { it in choices } == true,
+                tier = CenteralButtonTier.FILLED) {
+                val peer = checkNotNull(keyboardPeer)
+                check(peer in choices)
+                onConfirm(setOf(LocalIntegrationScope.KeyboardSync), emptyList(), listOf(keyboardRule(peer)), emptyList(), emptyList())
+            }
+            action("Cancel", !busy, onClick = modal::requestDismiss)
+        }
+    }
+
+    /** Only the exact reviewed resource and all current linked devices.
+     * No generic toggles, implicit approval, provisioning or local resume. */
+    private fun renderPasswords() {
+        val entry = existing
+        val pending = entry?.pending == true
+        val pinned = isPinnedPasswordsPrincipal(review.principal)
+        val meta = review.passwords
+        val enabled = !busy && !pending && allowGrant && pinned && meta != null
+        modal.setDismissalAllowed(!busy)
+        modal.header.render {
+            text("MyPass login synchronization", NativeTypographyRole.BODY_MEDIUM, key = "passwords title")
+        }
+        modal.body.render {
+            small("Allow MyPass to sync encrypted login history with all current linked devices.")
+            small("Centeral already replicates encrypted account data to linked devices.")
+            if (!pinned) error("The installed MyPass signing identity could not be verified.")
+            verificationIssue?.let { error(it.message) }
+            error?.let { error(it) }
+            if (busy) progress()
+            if (pending) small("Reconcile or revoke the saved permission change.")
+            if (meta == null && !pending && pinned) error("The existing login-sync resource is unavailable. No resource will be created.")
+            meta?.let { shown ->
+                small("Login history · ${shown.resourceKey.takeLast(12)}", key = "passwords resource")
+                if (shown.devices.isEmpty()) small("No other linked devices.")
+                for (device in shown.devices) {
+                    val name = device.name.filterNot(Char::isISOControl).take(128).ifBlank { "Linked device" }
+                    val suffix = device.id.takeLast(12)
+                    val identity = if (shown.devices.count { it.id.takeLast(12) == suffix } > 1) device.id else suffix
+                    small("$name · $identity", key = "passwords device-${device.id}")
+                }
+            }
+            if (entry != null) action("Revoke MyPass access", !busy, onClick = onRevoke)
+        }
+        modal.actions.render {
+            if (pending) {
+                val canRetry = entry?.policy?.let { it.revoked || isExactPasswordsGrant(it) } == true
+                action("Reconcile change", !busy && canRetry && (allowGrant || entry?.policy?.revoked == true),
+                    tier = CenteralButtonTier.FILLED, onClick = onReconcile)
+            } else action("Allow login sync", enabled, tier = CenteralButtonTier.FILLED) {
+                val shown = checkNotNull(meta)
+                onConfirm(setOf(LocalIntegrationScope.PasswordsSync), shown.resources, shown.connections, emptyList(), emptyList())
             }
             action("Cancel", !busy, onClick = modal::requestDismiss)
         }

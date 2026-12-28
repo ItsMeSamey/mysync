@@ -13,13 +13,13 @@ use jni::{Env, EnvUnowned};
 use serde_json::json;
 const MAX_POLICY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-fn parse<T: serde::de::DeserializeOwned>(raw: &str, limit: usize) -> Result<T, String> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(raw: &str, limit: usize) -> Result<T, String> {
     if raw.len() > limit {
         return Err("Package request exceeds boundary limit".into());
     }
     serde_json::from_str(raw).map_err(|_| "Invalid typed package request".into())
 }
-fn owner(
+pub(super) fn owner(
     account: &str,
     generation: &str,
 ) -> Result<(super::MobileRequest, LocalIntegrationController), String> {
@@ -52,6 +52,16 @@ fn owner(
 }
 fn apply(account: &str, generation: &str, raw: &str) -> Result<String, String> {
     let policy: LocalIntegrationPolicy = parse(raw, MAX_POLICY_BYTES)?;
+    // Old revoked policies remain revocable, but no active legacy/broad
+    // alias grant or unsupported local resume may enter this mobile path.
+    if matches!(policy.package_name.as_str(), "dev.mypass" | "org.smallthingz.mypass")
+        && !policy.scopes.is_empty()
+    {
+        super::passwords_policy::check_principal(&policy.principal())?;
+        if !LocalIntegrationController::valid_mobile_passwords_grant(&policy) {
+            return Err("Passwords require the dedicated reviewed login scope".into());
+        }
+    }
     if policy.account_id != account {
         return Err("Package policy account mismatch".into());
     }
@@ -69,6 +79,9 @@ fn request(
 ) -> Result<String, String> {
     let request: Request = parse(raw, MAX_REQUEST_BYTES)?;
     let authorization: LocalPackageAuthorization = parse(authorization, MAX_POLICY_BYTES)?;
+    if matches!(authorization.principal.package_name.as_str(), "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") {
+        return Err("Application requires its dedicated broker".into());
+    }
     let (context, controller) = owner(account, generation)?;
     // The controller owns an actual request task; no select drops its future on
     // a policy change. Revocation/Provider retirement joins that original owner.
@@ -93,7 +106,7 @@ fn bootstrap(
     account: Option<&str>,
     generation: Option<&str>,
 ) -> Result<String, String> {
-    if package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
+    if matches!(package, "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") || package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
         return Err("Invalid verified package".into());
     }
     let request: Request = parse(raw, MAX_REQUEST_BYTES)?;

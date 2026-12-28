@@ -14,6 +14,18 @@ mod connections;
 mod events;
 #[path = "local_integration_sharing.rs"]
 mod sharing;
+#[path = "local_integration_keyboard.rs"]
+mod keyboard;
+#[path = "local_integration_passwords.rs"]
+mod passwords;
+#[path = "local_integration_passwords_bridge.rs"]
+mod passwords_bridge;
+pub use passwords_bridge::{PasswordsExchange, PasswordsTransport};
+pub(super) use keyboard::{KeyboardForwardOwner,KeyboardAdmission,Proof,KeyboardCallFence,keyboard_forward_grant,capture_keyboard_admission};
+#[cfg(any(feature="typed-keyboard-broker",test))]
+pub use keyboard::{KeyboardSelectionReceipt,KeyboardOfferHint,KeyboardOpenReceipt};
+#[cfg(test)]
+pub(super) use keyboard::{test_select_keyboard_forward,test_revoke_keyboard_forward,test_wait_keyboard_idle};
 pub(super) use connections::Bindings;
 pub(super) use connections::persist_session;
 pub(super) use connections::retain_forward;
@@ -62,6 +74,9 @@ pub enum LocalIntegrationScope {
     DeviceAdmin,
     UseConnections,
     PublishServices,
+    KeyboardSync,
+    PasswordsSync,
+    PasswordsLocalResume,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +164,18 @@ impl LocalIntegrationPolicy {
             return Err(boxed_denied("Invalid package policy"));
         }
         sharing::validate(self)?;
+        if self.scopes.contains(&LocalIntegrationScope::KeyboardSync)
+            && !keyboard::valid_policy(self)
+        {
+            return Err(boxed_denied("Invalid typed keyboard policy"));
+        }
+        if (passwords::scoped(self) && !passwords::valid_policy(self))
+            || (!passwords::scoped(self) && passwords::has_review_marker(self))
+            || (passwords::requires_typed_package(&self.package_name)
+                && self.status == LocalPolicyStatus::Active && !passwords::scoped(self))
+        {
+            return Err(boxed_denied("Invalid typed passwords policy"));
+        }
         let mut ids = BTreeSet::new();
         for r in &self.resources {
             if !centeral_sdk::protocol::validate_resource_id(&r.resource_id)
@@ -224,16 +251,31 @@ pub(super) struct Owner {
     tasks: OwnedServiceTasks,
     slots: Arc<tokio::sync::Semaphore>,
     debt: StdMutex<Vec<String>>,
+    keyboard_offers: StdMutex<keyboard::Offers>,
+    keyboard_slot: Option<Arc<tokio::sync::Semaphore>>,
+    keyboard_closed: Option<watch::Sender<bool>>,
+    keyboard_offer_version:Option<watch::Sender<u64>>,
 }
 impl Owner {
     fn new(policy: LocalIntegrationPolicy) -> Self {
+        let keyboard=policy.scopes.contains(&LocalIntegrationScope::KeyboardSync);
         Self {
             open: AtomicBool::new(policy.status == LocalPolicyStatus::Active),
             policy,
             tasks: OwnedServiceTasks::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
             debt: StdMutex::new(Vec::new()),
+            keyboard_offers: StdMutex::new(keyboard::Offers::default()),
+            keyboard_slot:keyboard.then(||Arc::new(tokio::sync::Semaphore::new(1))),
+            keyboard_closed:keyboard.then(||watch::channel(false).0),
+            keyboard_offer_version:keyboard.then(||watch::channel(0).0),
         }
+    }
+    fn close(&self) {
+        self.open.store(false, Ordering::Release);
+        if let Some(closed)=&self.keyboard_closed{closed.send_replace(true);}
+        // Poison still means closed admission; discard any unconsumed proof.
+        self.keyboard_offers.lock().unwrap_or_else(|p|p.into_inner()).retire();
     }
 }
 struct Slot {
@@ -247,6 +289,7 @@ pub(super) struct Runtime {
     cleanup: OwnedServiceTasks,
     cleanup_slots: Arc<tokio::sync::Semaphore>,
     cleanup_debt: AtomicBool,
+    keyboard_selection: StdMutex<keyboard::Selection>,
 }
 impl Runtime {
     pub(super) fn new() -> Self {
@@ -257,13 +300,15 @@ impl Runtime {
             cleanup: OwnedServiceTasks::default(),
             cleanup_slots: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
             cleanup_debt: AtomicBool::new(false),
+            keyboard_selection: StdMutex::new(keyboard::Selection::default()),
         }
     }
     pub(super) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
+        self.keyboard_selection.lock().unwrap_or_else(|p|p.into_inner()).retire();
         if let Ok(slots) = self.packages.lock() {
             for slot in slots.values() {
-                slot.applied.open.store(false, Ordering::Release);
+                slot.applied.close();
             }
         }
     }
@@ -300,9 +345,15 @@ impl Runtime {
         if self.closed.load(Ordering::Acquire) {
             return Err(boxed_denied("Provider package admission is closed"));
         }
-        if service.state.lock().await.local_public_key != policy.account_id {
+        let state = service.state.lock().await;
+        if state.local_public_key != policy.account_id {
             return Err(boxed_denied("Package policy account changed"));
         }
+        let typed_state = if policy.scopes.contains(&LocalIntegrationScope::PasswordsSync) {
+            passwords::validate_policy_review_locked(service, &state, &policy)
+                .map_err(|_| boxed_denied("Passwords review changed"))?;
+            Some(state)
+        } else { drop(state); None };
         let key = (policy.account_id.clone(), policy.package_name.clone());
         let previous = {
             let mut slots = self
@@ -330,14 +381,14 @@ impl Runtime {
                 } else {
                     slot.pending = Some(policy.clone());
                 }
-                slot.applied.open.store(false, Ordering::Release);
+                slot.applied.close();
                 Some(slot.applied.clone())
             } else {
                 if slots.len() >= MAX_PACKAGES {
                     return Err(boxed_denied("Package policy capacity reached"));
                 }
                 let owner = Arc::new(Owner::new(policy.clone()));
-                owner.open.store(false, Ordering::Release);
+                owner.close();
                 slots.insert(
                     key.clone(),
                     Slot {
@@ -348,6 +399,7 @@ impl Runtime {
                 Some(owner)
             }
         };
+        drop(typed_state);
         // Announce and close admission BEFORE waiting for a previous Apply. A newer
         // persisted revoke cannot be reopened by an older completion's late ACK.
         let _control = self.controls.lock().await;
@@ -370,13 +422,18 @@ impl Runtime {
                 )
                 .await?;
             }
-            if service.state.lock().await.local_public_key != policy.account_id
-                || self.closed.load(Ordering::Acquire)
-            {
-                return Err(boxed_denied(
-                    "Original Provider closed before policy acknowledgment",
-                ));
+            let state = service.state.lock().await;
+            if state.local_public_key != policy.account_id || self.closed.load(Ordering::Acquire) {
+                return Err(boxed_denied("Original Provider closed before policy acknowledgment"));
             }
+            // A roster/registration/resource can change while old tasks
+            // drain. For this dedicated scope keep exact State through
+            // final slot commitment; never widen a stale reviewed policy.
+            let typed_state = if policy.scopes.contains(&LocalIntegrationScope::PasswordsSync) {
+                passwords::validate_policy_review_locked(service, &state, &policy)
+                    .map_err(|_| boxed_denied("Passwords review changed while draining"))?;
+                Some(state)
+            } else { drop(state); None };
             let mut slots = self
                 .packages
                 .lock()
@@ -389,6 +446,8 @@ impl Runtime {
             }
             slot.applied = Arc::new(Owner::new(policy.clone()));
             slot.pending = None;
+            drop(slots);
+            drop(typed_state);
         }
         Ok(policy.revision)
     }
@@ -449,6 +508,12 @@ impl Runtime {
         }
         Ok(slot.applied.clone())
     }
+}
+// Consume only the reserved keyboard topic after the platform owner enables
+// the typed ingress. No generic event persistence/fallback after retirement.
+pub(super) fn route_keyboard_message(service:&CenteralService,state:&ServiceState,peer:[u8;32],
+    app:&str,target:&Target,protocol:&str,payload:&[u8]) -> bool {
+    keyboard::route_message(service,state,peer,app,target,protocol,payload)
 }
 #[derive(Clone)]
 struct ClosedObservation {
@@ -540,7 +605,7 @@ impl Drop for Completion {
             if let Ok(mut debt) = self.owner.debt.lock() {
                 debt.push("Package request interrupted before actual completion".into());
             }
-            self.owner.open.store(false, Ordering::Release);
+            self.owner.close();
         }
     }
 }
@@ -557,6 +622,18 @@ impl ServiceRuntime {
     }
 }
 impl LocalIntegrationController {
+
+    /// Additional typed-package bootstrap fence before Android can call the
+    /// ordinary account-private native path. Existing bootstrap shape and
+    /// permission checks remain required for all other packages.
+    pub fn permits_package_bootstrap(package: &str, request: &Request) -> bool {
+        if passwords::reserved_wire_namespace(package) { return false; }
+        if passwords::requires_typed_package(package) {
+            return matches!(request, Request::Ping | Request::GetIdentity
+                | Request::ListDevices | Request::ListAppDataDevices);
+        }
+        true
+    }
     /// A retained Binder/controller capability, never a generic SDK grant.
     /// The platform retains the actual Binder death fence and caller identity.
     pub async fn open_native_folder_session(
@@ -567,6 +644,12 @@ impl LocalIntegrationController {
     ) -> centeral_sdk::Result<
         Box<dyn centeral_sdk::native_folder_session::NativeFolderSessionHandler>,
     > {
+        if passwords::requires_typed_package(&authorization.principal.package_name) {
+            return Err(centeral_sdk::Error::Protocol("Passwords package requires typed admission".into()));
+        }
+        if passwords::requires_typed_package(&authorization.principal.package_name) {
+            return Err(centeral_sdk::Error::Protocol("Passwords package requires typed admission".into()));
+        }
         let service = self
             .service(false)
             .map_err(|_| {
@@ -610,12 +693,50 @@ impl LocalIntegrationController {
         let service = self.service(false)?;
         service.local_integrations.apply(service, policy).await
     }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub async fn select_keyboard(&self,account:String,authorization:LocalPackageAuthorization,attempt:u64)->Result<KeyboardSelectionReceipt,String>{
+        let service=self.service(false).map_err(|_|"original Provider unavailable")?;
+        keyboard::select_reviewed_owner(service,&account,authorization,attempt).await
+    }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub fn retire_keyboard(&self,account:&str,principal:&LocalPackagePrincipal,lease:u64)->Result<(),String>{
+        let service=self.service(true).map_err(|_|"original Provider unavailable")?;
+        keyboard::retire_selected_owner(service,account,principal,lease)
+    }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub fn abandon_keyboard_attempt(&self,account:&str,principal:&LocalPackagePrincipal,revision:u64,attempt:u64)->Result<(),String>{
+        let service=self.service(true).map_err(|_|"original Provider unavailable")?;
+        keyboard::abandon_selection_attempt(service,account,principal,revision,attempt)
+    }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub async fn keyboard_offer_hint(&self,account:String,principal:LocalPackagePrincipal,revision:u64,lease:u64,after:u64)->Result<KeyboardOfferHint,String>{
+        let service=self.service(false).map_err(|_|"original Provider unavailable")?;
+        keyboard::wait_offer_hint(service,KeyboardCallFence{account,principal,revision,lease},after).await
+    }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub async fn keyboard_wake(&self,account:String,principal:LocalPackagePrincipal,revision:u64,lease:u64)->Result<(),String>{
+        let service=self.service(false).map_err(|_|"original Provider unavailable")?;
+        service.wake_keyboard_forward_for(KeyboardCallFence{account,principal,revision,lease}).await
+    }
+    #[cfg(any(feature="typed-keyboard-broker",test))]
+    pub async fn keyboard_open(&self,account:String,principal:LocalPackagePrincipal,revision:u64,lease:u64)->Result<KeyboardOpenReceipt,String>{
+        let service=self.service(false).map_err(|_|"original Provider unavailable")?;
+        let result=service.open_keyboard_forward_for(KeyboardCallFence{account,principal,revision,lease}).await?;
+        // Proof is returned only to the verified in-process JNI/Binder bridge.
+        // DTO has no Debug and is never part of generic serializable Response.
+        let proof=std::str::from_utf8(result.proof.as_ascii()).map_err(|_|"keyboard proof unavailable")?.to_owned();
+        Ok(KeyboardOpenReceipt{port:result.port,proof})
+    }
     pub async fn request(
         &self,
         account: String,
         authorization: LocalPackageAuthorization,
         request: Request,
     ) -> serde_json::Value {
+        if passwords::requires_typed_package(&authorization.principal.package_name) {
+            return serde_json::to_value(denied("Passwords package requires typed admission"))
+                .unwrap_or_else(|_| serde_json::json!({"result":"error","data":{"code":"local_integration_serialization","message":"Package response serialization failed"}}));
+        }
         let approved_query = if let Ok(service) = self.service(false) {
             if let Ok(owner) = service
                 .local_integrations
@@ -673,6 +794,9 @@ impl LocalIntegrationController {
         cleanup: bool,
         observation_owner: Option<Arc<Owner>>,
     ) -> PackageResponse {
+        if passwords::requires_typed_package(&authorization.principal.package_name) {
+            return denied("Passwords package requires typed admission").into();
+        }
         if !authorization.principal.valid() || !hex(&account, 64) {
             return denied("Invalid package request owner").into();
         }
@@ -787,6 +911,12 @@ fn classify(
     policy: &LocalIntegrationPolicy,
     request: &Request,
 ) -> Result<Vec<(String, Access)>, Box<Response>> {
+    if policy.scopes.contains(&LocalIntegrationScope::KeyboardSync) {
+        return Err(boxed_denied("Keyboard synchronization requires typed admission"));
+    }
+    if passwords::scoped(policy) || passwords::requires_typed_package(&policy.package_name) {
+        return Err(boxed_denied("Passwords synchronization requires typed admission"));
+    }
     if let Some(approval) = sharing::classify(policy, request) {
         approval?;
         return Ok(Vec::new());
@@ -957,6 +1087,14 @@ async fn dispatch(
     service.local_package_principal = Some(owner.policy.principal());
     service.local_package_cleanup = false;
     service.local_package_owner = Some(owner.clone());
+    // A dedicated keyboard grant cannot reach generic polling, connection
+    // preparation, durable reservation or raw Request dispatch.
+    if owner.policy.scopes.contains(&LocalIntegrationScope::KeyboardSync) {
+        return denied("Keyboard synchronization requires typed admission");
+    }
+    if passwords::scoped(&owner.policy) || passwords::requires_typed_package(&owner.policy.package_name) {
+        return denied("Passwords synchronization requires typed admission");
+    }
     if let Request::PollEvents {
         after_sequence,
         limit,
@@ -1131,10 +1269,17 @@ fn active_package_grant<'a>(
         return Ok(ActivePackageGrant { _slot: None, revision: None });
     };
     let owner = service.local_package_owner.as_ref().ok_or("original package grant unavailable")?;
+    active_owner_grant(&service.local_integrations,owner,principal,account,changed_error,authorized)
+}
+// Shared original-owner slot check; no desktop bypass at this layer.
+fn active_owner_grant<'a>(
+    runtime:&'a Runtime,owner:&Arc<Owner>,principal:&LocalPackagePrincipal,account:&str,
+    changed_error:&str,authorized:impl FnOnce(&LocalIntegrationPolicy)->bool,
+)->Result<ActivePackageGrant<'a>,String>{
     let policy = &owner.policy;
-    let slots = service.local_integrations.packages.lock().map_err(|_| "package grant unavailable")?;
+    let slots = runtime.packages.lock().map_err(|_| "package grant unavailable")?;
     let slot = slots.get(&(policy.account_id.clone(), policy.package_name.clone())).ok_or("package grant retired")?;
-    if service.local_integrations.closed.load(Ordering::Acquire) || slot.pending.is_some()
+    if runtime.closed.load(Ordering::Acquire) || slot.pending.is_some()
         || !Arc::ptr_eq(&slot.applied, owner) || !owner.open.load(Ordering::Acquire)
         || policy.status != LocalPolicyStatus::Active || policy.principal() != *principal
         || policy.account_id != account || !authorized(policy)

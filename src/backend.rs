@@ -108,6 +108,42 @@ struct BackendReply<T> {
     _byte_permit: OwnedSemaphorePermit,
 }
 
+/// Exact nonblocking queue capacity reserved for one completion-owned append.
+/// The command bytes, path and private reply are fixed at reservation. Dropping
+/// this before commit releases both permits without a backend effect.
+pub(crate) struct PreparedCompletionAppend {
+    slot: mpsc::OwnedPermit<QueuedCommand>,
+    bytes: OwnedSemaphorePermit,
+    command: Command,
+    reply: oneshot::Receiver<BackendReply<u64>>,
+}
+
+pub(crate) struct PendingCompletionAppend {
+    reply: oneshot::Receiver<BackendReply<u64>>,
+}
+
+impl PreparedCompletionAppend {
+    /// Infallible synchronous queue commitment: caller retains its original
+    /// grant through this call and moves the actual resource/State guards
+    /// into ownership. A reserved queue slot survives receiver.close() so
+    /// an already-admitted command drains during ordinary worker retirement.
+    /// Actor failure or a lost reply remains an unknown post-admission result.
+    pub(crate) fn commit(self, ownership: CompletionOwnership) -> PendingCompletionAppend {
+        let _ = self.slot.send(QueuedCommand {
+            command: self.command,
+            byte_permit: self.bytes,
+            ownership: Some(ownership),
+        });
+        PendingCompletionAppend { reply: self.reply }
+    }
+}
+
+impl PendingCompletionAppend {
+    pub(crate) async fn wait(self) -> Result<u64, String> {
+        self.reply.await.map_err(|_| "storage worker dropped its reply".to_string())?.result
+    }
+}
+
 fn send_backend_reply<T>(
     reply: oneshot::Sender<BackendReply<T>>,
     result: Result<T, String>,
@@ -674,6 +710,34 @@ impl BackendWorker {
             .await
     }
 
+    /// Private Provider seam for a typed exact commit, after materializing its
+    /// prior value and before persisting any durable reservation. Do not wait
+    /// here: full-budget reads and other queued operations must not deadlock
+    /// against the caller's original State/lifecycle lock. Either both exact
+    /// permits are reserved or no append can be admitted.
+    pub(crate) fn try_prepare_completion_append(
+        &self, path: PathBuf, block: Vec<u8>,
+    ) -> Result<PreparedCompletionAppend, String> {
+        if self.admission.is_some() || self.completion_ownership.is_some() {
+            return Err("prepared append requires the original storage worker".into());
+        }
+        if *self.stop.borrow() {
+            return Err("storage worker stopped".into());
+        }
+        if block.is_empty() || block.len() > BACKEND_QUEUE_BYTES {
+            return Err("storage command exceeds queue byte budget".into());
+        }
+        let bytes = self.queue_bytes.clone().try_acquire_many_owned(block.len() as u32)
+            .map_err(|_| "storage append capacity unavailable".to_string())?;
+        let slot = self.sender.clone().try_reserve_owned()
+            .map_err(|_| "storage append capacity unavailable".to_string())?;
+        let (reply, receive) = oneshot::channel();
+        Ok(PreparedCompletionAppend {
+            slot, bytes, command: Command::Append { path, block, reply },
+            reply: receive,
+        })
+    }
+
     /// Retain original Provider guards in every accepted command, independently
     /// of request-task cancellation. Only the typed Provider seam uses this clone.
     pub(crate) fn with_completion_ownership(&self, ownership: CompletionOwnership) -> Self {
@@ -699,6 +763,24 @@ impl BackendWorker {
             .unwrap()
             .unwrap();
         resume
+    }
+
+    // Enqueue an owned synthetic pause after a real compare-read, before
+    // the typed append reserves capacity. Do not consume read byte budget
+    // while the actor is paused. Production has no such entry point.
+    #[cfg(test)]
+    pub(crate) fn pause_before_completion_append_for_test(&self)
+        -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let byte_permit = self.queue_bytes.clone().try_acquire_many_owned(1).unwrap();
+        let slot = self.sender.clone().try_reserve_owned().unwrap();
+        let (entered, observed) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let _ = slot.send(QueuedCommand {
+            command: Command::TestPauseWithoutBudget { entered, resume: resumed },
+            byte_permit,
+            ownership: None,
+        });
+        (observed, resume)
     }
 
     #[cfg(test)]

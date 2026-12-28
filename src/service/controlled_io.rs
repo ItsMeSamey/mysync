@@ -114,6 +114,18 @@ pub(super) async fn run_window(
     .await
 }
 
+// Private in-process wake duplex shares the same exact bounded sequenced
+// pump without opening a local TCP port or changing the native TCP fast path.
+pub(super) async fn run_duplex_window(
+    socket:tokio::io::DuplexStream,incoming:mpsc::Receiver<WireData>,
+    outgoing:mpsc::Sender<WireData>,abort:watch::Receiver<bool>,window:usize,
+)->Result<PumpOutcome,String>{
+    let (reader,writer)=tokio::io::split(socket);
+    let (_read,read_finished)=watch::channel(false);
+    let (_write,write_finished)=watch::channel(false);
+    run_parts_window(reader,writer,incoming,outgoing,(abort,read_finished,write_finished),window).await
+}
+
 async fn run_parts_window<R, W>(
     reader: R,
     writer: W,

@@ -23,6 +23,7 @@ class CenteralProvider : ContentProvider() {
         if (caller != envelope.appId) {
             throw SecurityException("app_id must match the calling Android package")
         }
+        if (caller == KEYBOARD_PACKAGE) throw SecurityException("Keyboard requires its dedicated broker")
         val app = context?.applicationContext
             ?: throw IllegalStateException("Centeral provider has no application context")
         return dispatchLocalIntegrationCaller(

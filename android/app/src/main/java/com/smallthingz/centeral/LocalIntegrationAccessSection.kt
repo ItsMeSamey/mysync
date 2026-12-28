@@ -232,6 +232,16 @@ internal class NativeLocalIntegrationAccessSection(private val ui: CenteralNativ
                         check(localPermissionEntryMatchesReview(entry, review)) {
                             "The saved permissions changed during review. Open them again to review the current choices."
                         }
+                        if (requiresTypedPasswords(packageName)) {
+                            check(!sharingOnly) { "Passwords use their dedicated review." }
+                            // Dedicated review metadata is carried on the typed
+                            // review, not manufactured from the generic snapshot.
+                            check(LocalIntegrationRuntime.owner() == owner) { "The Provider changed during review." }
+                            return@localPackageReviewResult PreparedLocalPermissions(
+                                review, JSONObject(), emptyList(), emptyList(), emptyList(), entry,
+                                installed == review.principal && isPinnedPasswordsPrincipal(review.principal),
+                                null, null, false, (verification as? LocalPackageVerification.Unavailable)?.issue)
+                        }
                         val fresh = JSONObject(RustBridge.nativeSnapshot())
                         check(fresh.getString("local_public_key") == account && LocalIntegrationRuntime.owner() == owner) { "The Provider changed during permission review." }
                         val impact = localPackageReviewResult { readSavedAppFolderCount(owner, packageName) }

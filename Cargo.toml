@@ -16,6 +16,8 @@ local-account = ["dep:directories"]
 desktop = ["local-account", "linux-vpn", "dep:futures", "dep:centeralsync-core", "dep:rfd", "dep:ashpd", "dep:cap-std", "dep:cap-fs-ext"]
 tui = ["local-account", "dep:ratatui", "dep:crossterm", "tokio/signal"]
 qa-app-id = ["centeralsync-core?/qa-app-id"]
+# Only the active Android JNI app opts into typed keyboard offer ingress.
+typed-keyboard-broker = []
 # Shared same-account mesh admission/session/storage; no native backend or automatic activation.
 mesh-core = ["dep:rustix"]
 desktop-stdio-host = ["dep:rustix"]

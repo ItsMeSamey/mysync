@@ -34,6 +34,8 @@ mod live_folder_upload_requester;
 mod managed_sync;
 mod native_folder_session;
 mod package_policy;
+mod keyboard_policy;
+mod passwords_policy;
 mod provider_continuity;
 mod runtime_slot;
 mod session_write;

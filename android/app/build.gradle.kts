@@ -1,3 +1,5 @@
+import java.util.Locale
+
 plugins {
     id("com.android.application")
 }
@@ -24,6 +26,16 @@ android {
 
     defaultConfig {
         applicationId = "com.smallthingz.centeral"
+        // Same explicitly approved MyKB release signer as the prior account
+        // variant, not a new generated or generic dangerous permission.
+        // The production admission source is the single reviewed pin.
+        // Track its contents as a Gradle configuration input and fail closed
+        // unless exactly one literal lowercase SHA-256 constant is present.
+        val keyboardAdmissionSource = providers.fileContents(layout.projectDirectory.file(
+            "src/main/java/com/smallthingz/centeral/KeyboardAdmission.kt")).asText.get()
+        val keyboardSigner = Regex("""(?m)^internal const val KEYBOARD_SIGNER_SHA256 = "([0-9a-f]{64})"$""")
+            .findAll(keyboardAdmissionSource).single().groupValues[1]
+        manifestPlaceholders["keyboardSigner"] = keyboardSigner.uppercase(Locale.ROOT)
         buildConfigField("String", "BUILTIN_SSH_APP_ID", "\"com.smallthingz.centeralssh\"")
         buildConfigField("String", "BUILTIN_SYNC_APP_ID", "\"com.smallthingz.centeralsync\"")
         manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync"

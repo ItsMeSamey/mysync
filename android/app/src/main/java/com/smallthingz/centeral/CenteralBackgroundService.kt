@@ -19,13 +19,14 @@ import com.smallthingz.centeral.transfer.TransferForegroundSession
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
-// PRIVATE PROPOSAL: replace the canonical file only after combined source review/admission.
 open class CenteralBackgroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var startupAttempt: Any? = null
     private var latestStartId = 0
     private var transferForeground: TransferForegroundSession? = null
     private var accountObserver: AutoCloseable? = null
+    private var keyboardBroker: KeyboardBrokerSession? = null
+    private var passwordsBroker: PasswordsBrokerRuntime.Session? = null
     private var listenIdentity: Pair<String, Long>? = null
     private val transfers by lazy { FileTransferRuntime.get(applicationContext) }
 
@@ -52,11 +53,21 @@ open class CenteralBackgroundService : Service() {
             startupAttempt = attempt
             try {
                 initializeProvider()
+                keyboardBroker = KeyboardBrokerRuntime.start(applicationContext)
+                passwordsBroker = PasswordsBrokerRuntime.start(applicationContext)
                 transferForegroundReady()
                 // subscribe() drives Bootstrap through the one account worker. Do not also run
                 // the old independent nativeBootstrap thread, which would duplicate startup.
                 accountObserver = observeTransferAccount(reconcile = !providerReady) { state ->
-                    if (startupAttempt !== attempt || state.operation != null) return@observeTransferAccount
+                    if (startupAttempt !== attempt) return@observeTransferAccount
+                    // Account operations, lock/logout and bootstrap failure close
+                    // keyboard admission synchronously; no JNI runs on UI thread.
+                    val brokerAccount = state.identity?.takeIf {
+                        it.authenticated && state.operation == null && state.bootstrapError == null
+                    }?.publicId
+                    keyboardBroker?.accountChanged(brokerAccount, state.accountGeneration)
+                    passwordsBroker?.accountChanged(brokerAccount, state.accountGeneration)
+                    if (state.operation != null) return@observeTransferAccount
                     val identity = state.identity
                     if (state.bootstrapError != null) {
                         startupAttempt = null
@@ -102,6 +113,12 @@ open class CenteralBackgroundService : Service() {
         val previous = accountObserver
         accountObserver = null
         listenIdentity = null
+        val keyboard = keyboardBroker
+        keyboardBroker = null
+        keyboard?.close()
+        val passwords = passwordsBroker
+        passwordsBroker = null
+        passwords?.close()
         previous?.close()
     }
 

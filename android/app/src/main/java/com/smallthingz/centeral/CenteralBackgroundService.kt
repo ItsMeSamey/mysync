@@ -27,6 +27,7 @@ open class CenteralBackgroundService : Service() {
     private var accountObserver: AutoCloseable? = null
     private var keyboardBroker: KeyboardBrokerSession? = null
     private var passwordsBroker: PasswordsBrokerRuntime.Session? = null
+    private var myFmUploadOwner:MyFmUploadHostSession?=null
     private var listenIdentity: Pair<String, Long>? = null
     private val transfers by lazy { FileTransferRuntime.get(applicationContext) }
 
@@ -55,6 +56,7 @@ open class CenteralBackgroundService : Service() {
                 initializeProvider()
                 keyboardBroker = KeyboardBrokerRuntime.start(applicationContext)
                 passwordsBroker = PasswordsBrokerRuntime.start(applicationContext)
+                myFmUploadOwner=MyFmUploadHostRuntime.start(applicationContext)
                 transferForegroundReady()
                 // subscribe() drives Bootstrap through the one account worker. Do not also run
                 // the old independent nativeBootstrap thread, which would duplicate startup.
@@ -67,6 +69,7 @@ open class CenteralBackgroundService : Service() {
                     }?.publicId
                     keyboardBroker?.accountChanged(brokerAccount, state.accountGeneration)
                     passwordsBroker?.accountChanged(brokerAccount, state.accountGeneration)
+                    myFmUploadOwner?.accountChanged(brokerAccount,state.accountGeneration)
                     if (state.operation != null) return@observeTransferAccount
                     val identity = state.identity
                     if (state.bootstrapError != null) {
@@ -119,6 +122,9 @@ open class CenteralBackgroundService : Service() {
         val passwords = passwordsBroker
         passwordsBroker = null
         passwords?.close()
+        val upload=myFmUploadOwner
+        myFmUploadOwner=null
+        upload?.close()
         previous?.close()
     }
 

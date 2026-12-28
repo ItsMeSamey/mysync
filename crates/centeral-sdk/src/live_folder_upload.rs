@@ -4,7 +4,8 @@
 use crate::app_unregister::AppRegistrationBinding;
 use crate::live_folder::{MAX_CHUNK_BYTES, validate_id};
 use crate::protocol::{
-    Event, EventRecord, SessionPeerRecord, SessionRecord, SessionStatus, SessionTransport,
+    Event, EventRecord, OwnAccountFolderContext, SessionOperationId, SessionPeerRecord,
+    SessionRecord, SessionStatus, SessionTransport, SessionWriteContext, Target,
 };
 use crate::{Client, Endpoint, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -679,6 +680,7 @@ pub struct UploadRequester {
     originals: BTreeMap<u64, Intent>,
     acknowledged: u64,
     decoder: Decoder,
+    original_guard: Option<OwnAccountFolderContext>,
 }
 
 impl UploadRequester {
@@ -711,9 +713,58 @@ impl UploadRequester {
             originals: BTreeMap::new(),
             acknowledged: 0,
             decoder: Decoder::for_profile(profile)?,
+            original_guard: None,
         };
         value.verify().await?;
         Ok(value)
+    }
+    /// Dedicated own-account upload-only path. The caller must retain its
+    /// exact selected direct offer and original durable Open operation. No
+    /// ordinary write fallback, no context refresh on transport replacement.
+    pub async fn adopt_own_account_for(
+        endpoint: Endpoint,
+        context: Context,
+        opened: EventRecord,
+        offer: &crate::android_upload_only::Offer,
+        local_device: &str,
+        operation: SessionOperationId,
+    ) -> Result<Self> {
+        offer.validate_selected_requester(
+            &context.registration.account_public_key,
+            local_device,
+            &context.peer.device_id,
+        )?;
+        if offer.scope.export != context.export_id
+            || offer.scope.revision != context.export_revision
+            || context.peer.account_public_key != context.registration.account_public_key
+            || context.peer.device_id == local_device
+            || context
+                .session
+                .metadata
+                .get(crate::android_upload_only::OUTGOING_MARKER)
+                .map(String::as_str)
+                != Some(crate::android_upload_only::OUTGOING_MARKER_VALUE)
+            || !operation.is_valid()
+            || !matches!(&context.session.target,Target::Device{device_id} if device_id==&context.peer.device_id)
+        {
+            return Err(invalid());
+        }
+        let mut requester = Self::adopt_for(endpoint, context, opened, offer.scope.profile).await?;
+        let write = requester
+            .client
+            .session_write_context(&requester.context.session.id)
+            .await?;
+        if !own_upload_write_matches(&requester.context, local_device, &write) {
+            return Err(invalid());
+        }
+        let original = OwnAccountFolderContext {
+            write,
+            registration: requester.context.registration.clone(),
+            operation,
+        };
+        requester.original_guard = Some(original);
+        requester.verify().await?;
+        Ok(requester)
     }
     async fn verify(&self) -> Result<()> {
         if self.client.app_registration_binding().await?.as_ref()
@@ -721,6 +772,28 @@ impl UploadRequester {
             || self.client.session_peer(&self.context.session.id).await? != self.context.peer
         {
             return Err(invalid());
+        }
+        if let Some(original) = &self.original_guard {
+            if self
+                .client
+                .current_session(&self.context.session.id)
+                .await?
+                .as_ref()
+                != Some(&self.context.session)
+                || self
+                    .client
+                    .session_operation(original.operation.clone())
+                    .await?
+                    .as_ref()
+                    != Some(&self.context.session)
+                || self
+                    .client
+                    .session_write_context(&self.context.session.id)
+                    .await?
+                    != original.write
+            {
+                return Err(invalid());
+            }
         }
         Ok(())
     }
@@ -741,7 +814,13 @@ impl UploadRequester {
     }
     /// Ordinary original-session closure. This does not assert remote IO joined.
     pub async fn close(&self) -> Result<()> {
-        self.client.close_session(&self.context.session.id).await
+        if let Some(original) = &self.original_guard {
+            self.client
+                .close_own_account_folder_if_current(original.clone())
+                .await
+        } else {
+            self.client.close_session(&self.context.session.id).await
+        }
     }
     /// An unknown outcome permits only exact Get/Cancel, never another mutation.
     /// Get may reconcile a lost reply; it does not resume after process restart.
@@ -813,9 +892,16 @@ impl UploadRequester {
     }
     async fn perform(&mut self, request: Request) -> Result<Response> {
         self.verify().await?;
-        self.client
-            .session_write(&self.context.session.id, request.encode_for(&self.profile)?)
-            .await?;
+        let payload = request.encode_for(&self.profile)?;
+        if let Some(original) = &self.original_guard {
+            self.client
+                .write_own_account_folder_if_current(original.clone(), payload)
+                .await?;
+        } else {
+            self.client
+                .session_write(&self.context.session.id, payload)
+                .await?;
+        }
         loop {
             for event in self
                 .client
@@ -893,6 +979,28 @@ impl UploadRequester {
     }
 }
 
+fn own_upload_write_matches(
+    context: &Context,
+    local_device: &str,
+    write: &SessionWriteContext,
+) -> bool {
+    AppRegistrationBinding::valid_account(local_device)
+        && context.registration.account_public_key == context.peer.account_public_key
+        && write.expected_account == context.registration.account_public_key
+        && write.expected_local_device == local_device
+        && context.peer.device_id != local_device
+        && write.expected_peer_device == context.peer.device_id
+        && write.expected_initiated_by_local
+        && context.peer.initiated_by_local
+        && write.session_id == context.session.id
+        && write.session_created_at == context.session.created_at
+        && write.expected_protocol == PROTOCOL
+        && context.session.protocol == PROTOCOL
+        && write.peer_transport_generation > 0
+        && !write.provider_generation.is_empty()
+        && write.local_policy_revision.is_none()
+        && matches!(&context.session.target,Target::Device{device_id} if device_id==&context.peer.device_id)
+}
 fn original_receipt(originals: &BTreeMap<u64, Intent>, receipt: &Receipt) -> bool {
     originals.get(&receipt.operation) == Some(&receipt.intent)
 }

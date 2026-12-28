@@ -165,6 +165,7 @@ pub(super) enum ExpectedFrame<'a> {
     WorkPending(&'a [u8]),
     WorkJoined(&'a [u8]),
     RetirementObserved(&'a [u8]),
+    OpenNotAdmitted(&'a [u8]),
 }
 impl ExpectedFrame<'_> {
     fn kind(&self) -> u8 {
@@ -174,6 +175,7 @@ impl ExpectedFrame<'_> {
             Self::WorkPending(_) => 3,
             Self::WorkJoined(_) => 4,
             Self::RetirementObserved(_) => 5,
+            Self::OpenNotAdmitted(_) => 6,
         }
     }
     fn matches(&self, body: &[u8]) -> bool {
@@ -182,7 +184,8 @@ impl ExpectedFrame<'_> {
             Self::OpenJoined(expected)
             | Self::WorkPending(expected)
             | Self::WorkJoined(expected)
-            | Self::RetirementObserved(expected) => *expected == body,
+            | Self::RetirementObserved(expected)
+            | Self::OpenNotAdmitted(expected) => *expected == body,
         }
     }
 }
@@ -216,6 +219,10 @@ impl Sequence {
         self.phase = match (self.phase, kind) {
             (Phase::Initial, 1) => Phase::Prepared,
             (Phase::Prepared, 2) if body.len() == 64 => Phase::Open,
+            // Actual signed MyFM exact original NotAdmitted receipt. It
+            // cannot follow a lease, a work frame, or another terminal frame.
+            (Phase::Prepared, 6) if body.len() == 96 => Phase::Retiring,
+
             (Phase::Open | Phase::Joined, 3) if body.len() == 148 => {
                 let request = number(&body[..8]);
                 let sequence = number(&body[8..16]);
@@ -593,5 +600,214 @@ mod tests {
         let raw = serde_json::to_vec(&header).unwrap();
         let digest = f.write(&[(1, &raw)]);
         assert!(verify(&f.app, &f.expected(), ExpectedFrame::OpenPending, 1, digest).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
+mod actual_kotlin_cross_language {
+    use super::*;
+    use crate::service::folder_read::upload::android_broker::BrokerBinding;
+    use centeral_sdk::live_folder_upload as upload;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fn digest(value: &str) -> [u8; 32] {
+        ::hex::decode(value).unwrap().try_into().unwrap()
+    }
+    #[test]
+    fn actual_kotlin_kind6_and_open_joined_exact_native_framing() {
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CENTERAL_KOTLIN_UPLOAD_FIXTURES")
+                .expect("Actual owned Kotlin fixture directory"),
+        );
+        let binding = BrokerBinding {
+            provider: "1".repeat(32),
+            account: "a".repeat(64),
+            device: "b".repeat(64),
+            app: "centeral.shared-folders".into(),
+            resource: format!("account-only-v1:android-upload:{}", "9".repeat(64)),
+            public_key: "e".repeat(64),
+            export: "root-1".into(),
+            revision: 1,
+            root_identity: "f".repeat(64),
+            session: "owned-session".into(),
+            peer_account: "a".repeat(64),
+            peer_device: "d".repeat(64),
+            profile: upload::UploadProfile::large_chunks(),
+            registration_revision: "owned-revision".into(),
+            protocol: upload::PROTOCOL.into(),
+        };
+        let native_bytes = serde_json::to_vec(&binding).unwrap();
+        let grant = "2".repeat(64);
+        let lease = "4".repeat(64);
+        for (name, attempt, kind, sha, terminal) in [
+            (
+                "kind6",
+                "3".repeat(64),
+                6,
+                "cae75219aecb1699ee852f0e0beb1cf11cbd193e3dd7620bcd2173fc8c2a4491",
+                "9c88d0dcdb4e772a4e1c49d4948c81b466169daa27db73c92386993ac5c2854a",
+            ),
+            (
+                "open-joined",
+                "8".repeat(64),
+                2,
+                "e270dc66e2bce4e61432b3466a4d208c78dd7cdee2906cbe1d18387601582839",
+                "3a162b2460fedbbe9e63a63de8510ddd5b5e562ec5610083a7573482ee9aa963",
+            ),
+        ] {
+            let data = std::fs::read(source.join(format!("owned-{name}-api28.cuhj"))).unwrap();
+            assert_eq!(
+                data,
+                std::fs::read(source.join(format!("owned-{name}-api35.cuhj"))).unwrap()
+            );
+            assert_eq!(::hex::encode(Sha256::digest(&data)), sha);
+            assert_eq!(
+                native_bytes,
+                std::fs::read(source.join(format!("owned-{name}-api28.binding"))).unwrap()
+            );
+            assert_eq!(
+                native_bytes,
+                std::fs::read(source.join(format!("owned-{name}-api35.binding"))).unwrap()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let app = dir.path().join("app");
+            let files = app.join("files");
+            let backup = app.join("no_backup");
+            let root = backup.join(ROOT);
+            let original = root.join(&attempt);
+            for path in [&app, &files, &backup, &root, &original] {
+                std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            }
+            let path = original.join(FILE);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap()
+                .write_all(&data)
+                .unwrap();
+            let held=super::super::folder_upload_android_root::OriginalMobileJournalRoot::from_retained_mobile_files(&files).unwrap();
+            let android = "5".repeat(64);
+            let fgs = "6".repeat(64);
+            let install = "7".repeat(64);
+            let mut header = ExpectedJournalHeader {
+                attempt: &attempt,
+                grant: &grant,
+                root_identity: &binding.root_identity,
+                service_instance: &binding.provider,
+                android_provider_generation: &android,
+                account: &binding.account,
+                account_generation: 2,
+                fgs_owner_nonce: &fgs,
+                uid: 12345,
+                install_epoch: &install,
+                native_binding_bytes: &native_bytes,
+            };
+            if kind == 6 {
+                let mut body = [0u8; 96];
+                body[..32].copy_from_slice(&digest(&grant));
+                body[32..64].copy_from_slice(&digest(&attempt));
+                body[64..].copy_from_slice(&Sha256::digest(&native_bytes));
+                held.verify_frame(|fd| {
+                    verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenNotAdmitted(&body),
+                        2,
+                        digest(terminal),
+                    )
+                })
+                .unwrap();
+                body[0] ^= 1;
+                assert!(
+                    held.verify_frame(|fd| verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenNotAdmitted(&body),
+                        2,
+                        digest(terminal)
+                    ))
+                    .is_err()
+                );
+                body[0] ^= 1;
+                let wrong = "0".repeat(64);
+                header.grant = &wrong;
+                assert!(
+                    held.verify_frame(|fd| verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenNotAdmitted(&body),
+                        2,
+                        digest(terminal)
+                    ))
+                    .is_err()
+                );
+            } else {
+                let mut h = Sha256::new();
+                h.update(b"centeral-myfm-original-upload-open-v1");
+                for fact in [
+                    native_bytes.as_slice(),
+                    attempt.as_bytes(),
+                    grant.as_bytes(),
+                    lease.as_bytes(),
+                ] {
+                    h.update((fact.len() as u64).to_be_bytes());
+                    h.update(fact);
+                }
+                let joined: [u8; 32] = h.finalize().into();
+                assert_eq!(
+                    ::hex::encode(joined),
+                    "e6827f77692c7128ee244ec6be99b0ab29ed3309efe933dbec9b91c322aa2f36"
+                );
+                let mut body = [0u8; 64];
+                body[..32].copy_from_slice(&digest(&lease));
+                body[32..].copy_from_slice(&joined);
+                held.verify_frame(|fd| {
+                    verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenJoined(&body),
+                        2,
+                        digest(terminal),
+                    )
+                })
+                .unwrap();
+                body[32] ^= 1;
+                assert!(
+                    held.verify_frame(|fd| verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenJoined(&body),
+                        2,
+                        digest(terminal)
+                    ))
+                    .is_err()
+                );
+                body[32] ^= 1;
+                let mut wrong_binding = native_bytes.clone();
+                wrong_binding[10] ^= 1;
+                header.native_binding_bytes = &wrong_binding;
+                assert!(
+                    held.verify_frame(|fd| verify(
+                        fd,
+                        &header,
+                        ExpectedFrame::OpenJoined(&body),
+                        2,
+                        digest(terminal)
+                    ))
+                    .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(path).unwrap(), data);
+        }
+        let mut phase = Sequence::new();
+        phase.advance(1, b"").unwrap();
+        phase.advance(2, &[1; 64]).unwrap();
+        assert!(phase.advance(6, &[2; 96]).is_err());
+        let mut phase = Sequence::new();
+        phase.advance(1, b"").unwrap();
+        phase.advance(6, &[2; 96]).unwrap();
+        assert!(phase.advance(6, &[2; 96]).is_err());
     }
 }

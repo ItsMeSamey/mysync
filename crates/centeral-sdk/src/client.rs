@@ -1072,7 +1072,9 @@ impl Client {
         }
         // These owners belong to the original Provider; never rediscover a replacement endpoint.
         match &request {
-            Request::ListFolderExports | Request::ListFolderUploadOffers { .. } => {
+            Request::ListFolderExports | Request::ListFolderUploadOffers { .. }
+                | Request::ListAndroidUploadOnlyOffers{..}|Request::OpenAndroidUploadOnlySelected{..}
+                | Request::WriteOwnAccountFolderIfCurrent{..}|Request::CloseOwnAccountFolderIfCurrent{..} => {
                 self.ensure_pinned_folder_endpoint()?
             }
             Request::GetFolderPolicy(value) => {
@@ -2224,6 +2226,26 @@ impl Client {
     /// Opens or recovers one durable admission operation without duplicating its session.
     /// Persist the operation before dispatch, and repeat the same immutable arguments
     /// after an uncertain response. A retired operation is never admitted again.
+    /// Direct selected own-device upload-only offers. Requires current pinned
+    /// native Provider and never falls back to read/go-through generic catalog.
+    pub async fn list_android_upload_only_offers(&self,device_id:&str)->Result<Vec<crate::android_upload_only::DiscoveredOffer>>{
+        self.ensure_pinned_folder_endpoint()?;
+        match self.request(Request::ListAndroidUploadOnlyOffers{device_id:device_id.into()}).await?{
+            Response::AndroidUploadOnlyOffers(offers)=>{
+                if offers.len()>crate::live_folder::MAX_EXPORTS{return Err(Error::Protocol("Too many original upload-only offers".into()));}
+                for offer in &offers{offer.validate()?;}
+                Ok(offers)
+            }
+            other=>Err(Error::Protocol(format!("Unexpected original upload-only catalog response: {}",response_kind(&other)))),
+        }
+    }
+    pub async fn open_android_upload_only_selected(&self,selection:&str,operation:SessionOperationId)->Result<SessionRecord>{
+        self.ensure_pinned_folder_endpoint()?;
+        match self.request(Request::OpenAndroidUploadOnlySelected{selection:selection.into(),operation}).await?{
+            Response::Session(session)=>Ok(session),
+            other=>Err(Error::Protocol(format!("Unexpected original upload-only Open response: {}",response_kind(&other)))),
+        }
+    }
     pub async fn open_session_idempotent(
         &self,
         operation: SessionOperationId,
@@ -2352,6 +2374,16 @@ impl Client {
             return Err(Error::Protocol("session write context requires pin_provider_generation()".into()));
         }
         self.expect_applied(Request::SessionWriteIfCurrent { context, payload }).await
+    }
+
+    /// Typed own-account folder path, no old generic fallback.
+    pub async fn write_own_account_folder_if_current(&self,context:crate::protocol::OwnAccountFolderContext,payload:Vec<u8>)->Result<()> {
+        if self.pinned_endpoint.is_none(){return Err(Error::Protocol("guarded folder requires pinned Provider".into()))}
+        self.expect_applied(Request::WriteOwnAccountFolderIfCurrent{context,payload}).await
+    }
+    pub async fn close_own_account_folder_if_current(&self,context:crate::protocol::OwnAccountFolderContext)->Result<()> {
+        if self.pinned_endpoint.is_none(){return Err(Error::Protocol("guarded folder requires pinned Provider".into()))}
+        self.expect_applied(Request::CloseOwnAccountFolderIfCurrent{context}).await
     }
 
     pub async fn session_write(&self, session_id: &str, payload: Vec<u8>) -> Result<()> {
@@ -3136,6 +3168,7 @@ fn response_kind(response: &Response) -> &'static str {
         Response::FolderRead(_) => "folder_read",
         Response::FolderExports(_) => "folder_exports",
         Response::FolderUploadOffers(_) => "folder_upload_offers",
+        Response::AndroidUploadOnlyOffers(_) => "android_upload_only_offers",
         Response::FolderPolicy(_) => "folder_policy",
         Response::FolderPolicyPreview(_) => "folder_policy_preview",
         Response::FolderReadsRetired(_) => "folder_reads_retired",

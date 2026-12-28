@@ -297,6 +297,12 @@ impl CenteralService {
         if !session_metadata_within_limits(&metadata) {
             return rejected("metadata", "session metadata exceeds provider limits");
         }
+        if centeral_sdk::android_upload_only::is_dedicated_metadata(&metadata) {
+            return rejected(
+                "reserved_upload",
+                "upload-only initial Open requires original typed selection",
+            );
+        }
         let _dispatch = self
             .session_operation_dispatch_lock(app_id)
             .lock_owned()
@@ -449,7 +455,267 @@ impl CenteralService {
         Response::Session(session)
     }
 
+    /// Dedicated new-file-only initial Open from a one-use original direct
+    /// discovery selection. Never resends an existing operation or a new
+    /// transport generation. Original durable receipt remains status-only.
+    #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+    pub(super) async fn open_android_upload_selected(
+        &self,
+        app_id: &str,
+        selection_token: String,
+        operation: SessionOperationId,
+    ) -> Response {
+        use centeral_sdk::{android_upload_only as wire, live_folder_upload as upload};
+        if !cfg!(target_os = "linux")
+            || self.local_package_principal.is_some()
+            || app_id != wire::APP
+            || !operation.is_valid()
+        {
+            return rejected("upload_owner", "original desktop upload requester required");
+        }
+        let _dispatch = self
+            .session_operation_dispatch_lock(app_id)
+            .lock_owned()
+            .await;
+        let (session, route) = {
+            let mut state = self.state.lock().await;
+            if Self::udp_internal_namespace(&state, app_id, &operation.namespace) {
+                return rejected(
+                    "operation_reserved",
+                    "session namespace belongs to retained UDP listener",
+                );
+            }
+            // Existing operation is status-only even with a fresh selection;
+            // caller must Get exact original ledger, never re-open/replay.
+            if state
+                .session_operations
+                .get(app_id)
+                .and_then(|rows| rows.get(&operation.namespace))
+                .is_some_and(|row| {
+                    operation.sequence <= row.retired_through
+                        || row.sessions.contains_key(&operation.sequence)
+                })
+            {
+                return rejected("operation_exists", "original upload Open is status-only");
+            }
+            let selected =
+                match self
+                    .android_upload_discovery
+                    .take_selection(self, &state, &selection_token)
+                {
+                    Ok(selected) => selected,
+                    Err(_) => {
+                        return rejected("upload_selection", "original upload selection changed");
+                    }
+                };
+            let target = Target::Device {
+                device_id: hex::encode(selected.route.peer),
+            };
+            let mut metadata = BTreeMap::from([
+                (
+                    "centeral.live_folder.export_id".into(),
+                    selected.offer.scope.export.clone(),
+                ),
+                (
+                    "centeral.live_folder.export_revision".into(),
+                    selected.offer.scope.revision.to_string(),
+                ),
+                (
+                    wire::OUTGOING_MARKER.into(),
+                    wire::OUTGOING_MARKER_VALUE.into(),
+                ),
+            ]);
+            if selected
+                .offer
+                .scope
+                .profile
+                .bind_metadata(&mut metadata)
+                .is_err()
+                || !session_metadata_within_limits(&metadata)
+            {
+                return rejected(
+                    "upload_selection",
+                    "original selected upload metadata invalid",
+                );
+            }
+            if !namespace_admission_available(&state, app_id, &operation.namespace)
+                || operation_count(&state) >= MAX_DURABLE_SESSIONS
+            {
+                return rejected(
+                    "operation_limit",
+                    "original upload operation ledger capacity",
+                );
+            }
+            let app_operations = state
+                .session_operations
+                .get(app_id)
+                .into_iter()
+                .flat_map(BTreeMap::values)
+                .fold(0usize, |count, row| {
+                    count.saturating_add(row.sessions.len())
+                });
+            if app_operations >= MAX_DURABLE_SESSIONS {
+                return rejected(
+                    "operation_limit",
+                    "original upload application operation ledger capacity",
+                );
+            }
+            if let Err(response) = Self::validate_target(&state, &target) {
+                return *response;
+            }
+            let routes = Self::target_session_routes(&state, &target);
+            let Some(capacity) = Self::ensure_session_capacity(&mut state) else {
+                return rejected("session_limit", "durable session limit reached");
+            };
+            let session = SessionRecord {
+                id: new_id(),
+                owner_app: app_id.into(),
+                target,
+                protocol: upload::PROTOCOL.into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Requested,
+                metadata,
+                created_at: unix_millis(),
+            };
+            let previous_routes = state.session_routes.insert(session.id.clone(), routes);
+            state.sessions.push(session.clone());
+            let event = push_event_with_rollback(
+                &mut state,
+                app_id,
+                Event::SessionChanged(session.clone()),
+            );
+            let namespace_was_present = state
+                .session_operations
+                .get(app_id)
+                .is_some_and(|rows| rows.contains_key(&operation.namespace));
+            state
+                .session_operations
+                .entry(app_id.into())
+                .or_default()
+                .entry(operation.namespace.clone())
+                .or_default()
+                .sessions
+                .insert(operation.sequence, session.id.clone());
+            let outgoing_fence = android_upload_reservations::reserve_outgoing_format(&mut state);
+            if let Err(error) = local_integration::persist_session(self, &mut state, &session) {
+                android_upload_reservations::restore_uncommitted_outgoing_format(
+                    &mut state,
+                    outgoing_fence,
+                );
+
+                if namespace_was_present {
+                    state
+                        .session_operations
+                        .get_mut(app_id)
+                        .unwrap()
+                        .get_mut(&operation.namespace)
+                        .unwrap()
+                        .sessions
+                        .remove(&operation.sequence);
+                } else {
+                    restore_namespace(&mut state, app_id, &operation.namespace, None);
+                }
+                restore_new_session(
+                    &mut state,
+                    NewSessionRollback {
+                        session_id: session.id.clone(),
+                        previous_routes,
+                        capacity,
+                        event,
+                    },
+                );
+                return rejected("storage", &error);
+            }
+            // File commit already happened. No rollback after an unconfirmed
+            // directory barrier and no dispatch/replay of uncertain initial Open.
+            if sync_service_state_directory(&self.base_path).is_err() {
+                self.notify_app_event(app_id);
+                return rejected(
+                    "upload_open_uncertain",
+                    "original upload operation durable barrier unconfirmed; query original status only",
+                );
+            }
+            let route = selected.route.clone();
+            if self
+                .android_upload_discovery
+                .retain_outgoing(self, &state, selected, operation.clone(), &session)
+                .is_err()
+            {
+                self.notify_app_event(app_id);
+                return rejected(
+                    "upload_open_uncertain",
+                    "original upload operation retained without current transport",
+                );
+            }
+            (session, route)
+        };
+        self.notify_app_event(app_id);
+        let frame = PeerFrame::SessionRequest {
+            app_id: app_id.into(),
+            session: session.clone(),
+        };
+        let Ok((bytes, _permit)) = self
+            .serialize_peer_value(&frame, "Original upload request exceeds peer frame")
+            .await
+        else {
+            return rejected(
+                "upload_open_uncertain",
+                "original upload operation retained without dispatch",
+            );
+        };
+        let Some(network) = self.network.as_ref() else {
+            return rejected("upload_open_uncertain", "original upload transport absent");
+        };
+        let Ok(reservation) = network
+            .reserve_shared(route.peer, Some(route.generation), bytes)
+            .await
+        else {
+            return rejected("upload_open_uncertain", "original upload transport changed");
+        };
+        let pending = {
+            let state = self.state.lock().await;
+            if !route.current(self, &state)
+                || !self.android_upload_discovery.outgoing_current(
+                    self,
+                    &state,
+                    &session,
+                    &operation,
+                    route.generation,
+                )
+                || !state.sessions.iter().any(|row| row == &session)
+                || !state
+                    .session_operations
+                    .get(app_id)
+                    .and_then(|rows| rows.get(&operation.namespace))
+                    .is_some_and(|row| row.sessions.get(&operation.sequence) == Some(&session.id))
+            {
+                return rejected(
+                    "upload_open_uncertain",
+                    "original upload operation changed before queue commit",
+                );
+            }
+            let Ok(pending) = reservation.commit() else {
+                return rejected(
+                    "upload_open_uncertain",
+                    "original upload queue commit unconfirmed",
+                );
+            };
+            pending
+        };
+        if pending.wait().await.is_err() {
+            return rejected(
+                "upload_open_uncertain",
+                "original upload delivery uncertain; query original status only",
+            );
+        }
+        Response::Session(session)
+    }
+
     async fn resend_requested_operation(&self, expected: &SessionRecord) {
+        if centeral_sdk::android_upload_only::is_dedicated_metadata(&expected.metadata) {
+            return;
+        }
+
         // Re-read immediately before dispatch. A retry never allocates a session
         // and never replays unrelated application sessions.
         let (session, peers) = {
@@ -513,6 +779,10 @@ impl CenteralService {
         expected: &SessionRecord,
         peer: [u8; 32],
     ) -> bool {
+        if centeral_sdk::android_upload_only::is_dedicated_metadata(&expected.metadata) {
+            return false;
+        }
+
         self.udp_child_dispatch_current(state, expected)
             && state.sessions.iter().any(|record| {
                 matches!(
@@ -583,7 +853,9 @@ impl CenteralService {
                         .iter()
                         .find(|session| session.id == *session_id && session.owner_app == *app_id)
                         .is_some_and(|session| {
-                            session.status == *status
+                            !centeral_sdk::android_upload_only::is_dedicated_metadata(
+                                &session.metadata,
+                            ) && session.status == *status
                                 && state.session_routes.get(session_id).is_some_and(|routes| {
                                     routes.iter().any(|route| {
                                         self.session_route_matches_peer(
@@ -603,8 +875,12 @@ impl CenteralService {
             // The single-peer branch does not spawn a task. Cancellation either
             // drops an uncommitted reservation or leaves an already ordered frame.
             let result = match &frame {
-                PeerFrame::SessionRequest { session, .. } if matches!(session.target, Target::Device { .. }) =>
-                    self.send_own_session_request(peer, session, bytes.clone(), true).await,
+                PeerFrame::SessionRequest { session, .. }
+                    if matches!(session.target, Target::Device { .. }) =>
+                {
+                    self.send_own_session_request(peer, session, bytes.clone(), true)
+                        .await
+                }
                 _ => self.send_transport_bytes_to(&[peer], bytes.clone()).await,
             };
             match result {

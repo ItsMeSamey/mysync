@@ -807,6 +807,11 @@ impl CenteralService {
             .unwrap_or_else(|error| error.into_inner());
         let account = accounts.remove(&peer);
         self.managed_peer_reports.forget_authenticated_peer(peer);
+        drop(accounts);
+        #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+        self.android_upload_discovery.forget_peer(peer);
+        #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+        if let Some(host)=self.android_upload_host.lock().ok().and_then(|host|host.clone()){host.forget_peer(peer);}
         account
     }
     pub(super) fn forget_account_transport_mappings(&self, account: &str) {
@@ -814,13 +819,19 @@ impl CenteralService {
             .peer_accounts
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        let mut removed=Vec::new();
         accounts.retain(|peer, mapped| {
-            if mapped != account {
-                return true;
-            }
+            if mapped != account {return true;}
             self.managed_peer_reports.forget_authenticated_peer(*peer);
+            removed.push(*peer);
             false
         });
+        drop(accounts);
+        #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+        for peer in &removed{self.android_upload_discovery.forget_peer(*peer);}
+        #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+        if let Some(host)=self.android_upload_host.lock().ok().and_then(|host|host.clone()){for peer in removed{host.forget_peer(peer);}}
+
     }
     async fn managed_report_state_before(
         &self,

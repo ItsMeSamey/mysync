@@ -14,9 +14,11 @@ use std::sync::{
 use tokio::task::JoinHandle;
 
 type Result<T> = std::result::Result<T, String>;
-#[cfg(all(target_os = "linux", feature = "desktop"))]
+#[cfg(any(all(target_os = "linux", feature = "desktop"), target_os = "android", test))]
 #[path = "folder_upload.rs"]
-mod upload;
+pub(in crate::service) mod upload;
+#[cfg(all(test,target_os="linux",feature="mesh-core"))]
+pub(super) use upload::android_broker::e2e::TestHost;
 
 /// Internal platform seam, not an IPC approval operation. A future platform
 /// controller must retain the actual reviewed root capability and use its own
@@ -329,6 +331,10 @@ fn requested_folder_peer(
 }
 
 impl Registry {
+    #[cfg(test)]
+    pub(super) fn test_has_original_claim(&self, id: &str) -> bool {
+        self.tables.lock().map_or(true, |tables| tables.sessions.contains_key(id))
+    }
     pub(super) fn with_active_admission<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
         let original = {
             let state = self
@@ -1319,12 +1325,29 @@ impl CenteralService {
         approved: &ApprovedExport,
         requested: &SessionRecord,
     ) -> Result<()> {
+        self.accept_folder_session_guarded(approved, requested, None, |state, _, _, _, _| {
+            if super::android_upload_reservations::blocks(state,&approved.app,&requested.id){return Err("Typed Android upload host requires original broker admission".into());} Ok(())
+        }).await
+    }
+    // Exact optional requested-event generation and original platform owner
+    // guard, evaluated under service state and folder registry before Open.
+    // Existing read and Linux callers retain their prior admission behavior.
+    async fn accept_folder_session_guarded<G>(
+        &self,
+        approved: &ApprovedExport,
+        requested: &SessionRecord,
+        original_generation: Option<u64>,
+        before_open: impl FnOnce(&ServiceState, &Tables, &str, [u8; 32], u64) -> Result<G>,
+    ) -> Result<()> {
         let network = self
             .network
             .as_ref()
             .ok_or("Folder peer transport unavailable")?;
         let (account, peer, generation) = {
             let state = self.state.lock().await;
+            if original_generation.is_none() && super::android_upload_reservations::blocks(&state, &approved.app, &requested.id) {
+                return Err("Typed Android upload host requires original broker admission".into());
+            }
             let (account, peer) = requested_folder_peer(
                 &state,
                 &self.persistent_forward_instance,
@@ -1334,6 +1357,9 @@ impl CenteralService {
             let generation = network
                 .connection_generation(&peer)
                 .ok_or("Folder peer transport unavailable")?;
+            if original_generation.is_some_and(|original| original != generation) {
+                return Err("Original folder request generation changed".into());
+            }
             (account, peer, generation)
         };
         let frame = PeerFrame::SessionState {
@@ -1349,10 +1375,7 @@ impl CenteralService {
             .await?;
         let mut state = self.state.lock().await;
         let mut pending = self.folder_reads.with_active_admission(|| {
-            // Existing read/Linux platform lease cannot accept a reserved
-            // Android upload host session. Future typed owner must use its
-            // distinct original durable lease admission and exact generation.
-            if super::android_upload_reservations::blocks(&state,&approved.app,&requested.id){
+            if original_generation.is_none() && super::android_upload_reservations::blocks(&state, &approved.app, &requested.id) {
                 return Err("Typed Android upload host requires original broker admission".into());
             }
             if requested_folder_peer(
@@ -1389,6 +1412,9 @@ impl CenteralService {
             {
                 return Err("Folder session admission is closed or already owned".into());
             }
+            // Original Android owner makes its already-persisted lease live
+            // here, while incoming events remain excluded by this state lock.
+            let _platform_admission = before_open(&state, &tables, &account, peer, generation)?;
             let rollback = snapshot_existing_session_state(&state, &approved.app, &requested.id)
                 .ok_or("Original folder session unavailable")?;
             let (_, event) = Self::update_session(

@@ -31,6 +31,10 @@ mod device_mesh;
 mod live_folder;
 mod live_folder_requester;
 mod live_folder_upload_requester;
+#[cfg(target_os = "android")]
+mod myfm_upload_owner;
+#[cfg(target_os = "android")]
+mod myfm_upload_jni;
 mod managed_sync;
 mod native_folder_session;
 mod package_policy;

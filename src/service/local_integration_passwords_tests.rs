@@ -1040,6 +1040,7 @@ async fn signed_auto_enrollment_does_not_extend_existing_passwords_review() {
             managed_folder_run_v1: false,
             completed_folder_view_v1: false,
             folder_action_report_v1: false,
+        android_upload_discovery_v1: false,
             account_public_key: account_id.clone(),
             device_id: device_id.clone(),
             device_name: name.into(),

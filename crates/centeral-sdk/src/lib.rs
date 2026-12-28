@@ -23,6 +23,7 @@ pub mod live_folder_catalog;
 pub mod live_folder_policy;
 pub mod live_folder_request;
 pub mod live_folder_upload;
+pub mod android_upload_only;
 pub mod local_integration;
 pub mod managed_sync;
 pub mod native_folder_session;

@@ -3,6 +3,9 @@
 //! second routing registry. Cleanup responses do not authorize new mutations.
 use super::*;
 use centeral_sdk::live_folder_upload as upload;
+#[cfg(any(target_os = "android", test))]
+#[path = "folder_upload_android_broker.rs"]
+pub(in crate::service) mod android_broker;
 
 fn original<'a>(
     state: &ServiceState,
@@ -127,8 +130,8 @@ impl CenteralService {
     ) -> Result<upload::UploadProfile> {
         Ok(self.folder_upload_binding(approved, session).await?.profile)
     }
-    /// Only the actual Linux owner calls this after retaining a newly selected
-    /// write-capable staging root and committing that exact explicit policy.
+    /// Existing Linux owner retains exact original behavior through the shared
+    /// registry authority; no change to storage/probe/recovery implementation.
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     pub(in crate::service) async fn arm_folder_uploads(
         &self,
@@ -137,9 +140,28 @@ impl CenteralService {
         profile: upload::UploadApproval,
         stopped: &watch::Sender<bool>,
     ) -> Result<()> {
+        self.arm_folder_upload_registry(approved, review, profile, stopped, |_| Ok(()))
+            .await
+    }
+    // Pure registry operation, no filesystem grant. Call only from a retained
+    // actual platform owner after explicit reviewed write-capable root proof.
+    #[cfg(any(
+        all(target_os = "linux", feature = "desktop"),
+        target_os = "android",
+        test
+    ))]
+    async fn arm_folder_upload_registry(
+        &self,
+        approved: &ApprovedExport,
+        review: &centeral_sdk::live_folder_policy::FolderPolicyUpdate,
+        profile: upload::UploadApproval,
+        stopped: &watch::Sender<bool>,
+        platform_current: impl FnOnce(&ServiceState) -> Result<()>,
+    ) -> Result<()> {
         profile.validate().map_err(|_| "Invalid upload profile")?;
         let state = self.state.lock().await;
         self.folder_reads.with_active_admission(|| {
+            platform_current(&state)?;
             let stop = stopped.borrow();
             if *stop {
                 return Err("Original upload approval stopped".into());

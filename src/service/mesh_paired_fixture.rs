@@ -365,6 +365,11 @@ impl OwnedMeshPair {
         }
     }
 
+    pub(crate) fn android_upload_test_runtime(&self,index:usize) -> Result<ServiceRuntime,String> {
+        self.runtimes.get(index).and_then(Option::as_ref).cloned()
+            .ok_or_else(|| "Original owned runtime unavailable".into())
+    }
+
     pub(crate) fn controller(
         &self,
         index: usize,

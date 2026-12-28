@@ -159,6 +159,7 @@ fn account_signature_covers_identity_not_optional_capability() {
             managed_folder_run_v1: false,
             completed_folder_view_v1: false,
             folder_action_report_v1: false,
+        android_upload_discovery_v1: false,
             account_public_key: account.clone(),
             device_id: device.clone(),
             device_name: "owned fixture".into(),

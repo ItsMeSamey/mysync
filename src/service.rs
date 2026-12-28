@@ -521,7 +521,37 @@ pub use folder_stop_notification::PendingWithdrawal as FolderPendingWithdrawal;
 mod folder_read_platform;
 mod legacy_folder_reservations;
 mod android_upload_reservations;
-#[cfg(all(test,target_os="linux"))]
+#[cfg(all(test,target_os="linux",feature="mesh-core"))]
+mod android_upload_e2e_broker;
+mod android_upload_drafts;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_only;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+pub use android_upload_only::SessionSettlementReceipt;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_discovery_host;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_host_actor;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_session_owner;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+pub use android_upload_session_owner::{AndroidUploadOpenNotice,AndroidUploadWorkNotice,AndroidUploadSessionEvent};
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+pub use android_upload_host_actor::{AndroidUploadHostActor,AndroidUploadObservedGrant,AndroidUploadObservationNotice,AndroidUploadObservationOutcome,AndroidUploadOwnerJoinReceipt,AndroidUploadNativeEvent};
+#[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+mod android_upload_discovery;
+mod own_account_folder_request;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod folder_upload_android_root;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_platform_review;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod android_upload_stop_slots;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+pub use android_upload_stop_slots::{AndroidUploadStopHandle,request_android_upload_stop};
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+pub use android_upload_platform_review::{AndroidUploadPlatformReview, AndroidUploadReviewTarget};
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
 mod folder_upload_android_journal;
 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
 mod legacy_folder_platform;
@@ -905,12 +935,16 @@ enum PeerFrame {
         completed_folder_view_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         folder_action_report_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        android_upload_discovery_v1: bool,
         account_public_key: String,
         device_id: String,
         device_name: String,
         platform: String,
         signature: String,
     },
+    AndroidUploadOnlyDiscoveryQueryV1 {query:centeral_sdk::android_upload_only::DiscoveryQuery},
+    AndroidUploadOnlyDiscoveryReplyV1 {reply:centeral_sdk::android_upload_only::DiscoveryReply},
     ReplayWindowV1 { token: u64, reply: bool },
     LateLanPrepareV1 {
         control: late_lan::Control,
@@ -4227,6 +4261,10 @@ pub struct CenteralService {
     folder_reads: Arc<folder_read::Registry>,
     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
     legacy_host: Arc<std::sync::OnceLock<Arc<legacy_folder_platform::LegacyHostFacade>>>,
+    #[cfg(all(test,target_os="linux",feature="mesh-core"))]
+    android_upload_e2e: Arc<std::sync::OnceLock<Arc<folder_read::TestHost>>>,
+    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+    android_upload_platform_owners: Arc<std::sync::Mutex<android_upload_platform_review::PlatformOwnerRegistry>>,
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     folder_linux: Arc<folder_read_linux::Registry>,
     udp_forward_inputs: Arc<Mutex<HashMap<String, persistent_udp::Ingress>>>,
@@ -4246,6 +4284,14 @@ pub struct CenteralService {
     #[cfg(test)]
     file_payload_capture: Arc<std::sync::Mutex<Option<file_payload_wire::Capture>>>,
     managed_peer_reports: Arc<managed_peer_reports::Runtime>,
+#[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+    android_upload_discovery:Arc<android_upload_discovery::Runtime>,
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+    android_upload_host:Arc<std::sync::Mutex<Option<Arc<android_upload_discovery_host::NativeHostEndpoint>>>>,
+    #[cfg(test)]
+    own_account_folder_before_commit:Arc<std::sync::Mutex<Option<Arc<own_account_folder_request::CommitHook>>>>,
+    #[cfg(test)]
+    android_upload_test_advertise:Arc<std::sync::atomic::AtomicBool>,
     persistent_forward_instance: String,
     // Deliberately volatile; never persist or reuse a provider write generation.
     provider_write_generation: Arc<str>,
@@ -4547,6 +4593,10 @@ impl CenteralService {
             folder_reads: Arc::default(),
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             legacy_host: Arc::default(),
+            #[cfg(all(test,target_os="linux",feature="mesh-core"))]
+            android_upload_e2e: Arc::default(),
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            android_upload_platform_owners: Arc::default(),
             #[cfg(all(target_os = "linux", feature = "desktop"))]
             folder_linux: Arc::default(),
             udp_forward_inputs: Arc::default(),
@@ -4566,6 +4616,15 @@ impl CenteralService {
             #[cfg(test)]
             file_payload_capture: Arc::default(),
             managed_peer_reports: Arc::default(),
+            #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+            android_upload_discovery:Arc::default(),
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            android_upload_host:Arc::default(),
+            #[cfg(test)]
+            own_account_folder_before_commit:Arc::default(),
+            #[cfg(test)]
+            android_upload_test_advertise:Arc::new(std::sync::atomic::AtomicBool::new(false)),
+
             persistent_forward_instance: new_id(),
             provider_write_generation,
             incoming_tunnel_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -5101,6 +5160,26 @@ impl CenteralService {
                 self.receive_lan_refresh(peer, control).await;
                 return;
             }
+            PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 {query}=>{
+                #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                {
+                    let endpoint=self.android_upload_host.lock().ok().and_then(|host|host.clone());
+                    if let Some(endpoint)=endpoint{
+                        let state=self.state.lock().await;
+                        let _=self.android_upload_discovery.with_capability(self,&state,peer,|capability|
+                            endpoint.queue_query(self,&state,peer,capability,query.clone()));
+                    }
+                }
+                return;
+            }
+            PeerFrame::AndroidUploadOnlyDiscoveryReplyV1 {reply}=>{
+                #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                {
+                    let state=self.state.lock().await;
+                    self.android_upload_discovery.receive(self,&state,peer,reply.clone());
+                }
+                return;
+            }
             PeerFrame::FolderActionReportQueryV1 { request } => {
                 self.receive_folder_action_query(peer, request.clone())
                     .await;
@@ -5149,6 +5228,7 @@ impl CenteralService {
                 managed_folder_run_v1,
                 completed_folder_view_v1,
                 folder_action_report_v1,
+                android_upload_discovery_v1,
             } => {
                 if verify_account_hello(
                     peer,
@@ -5331,6 +5411,11 @@ impl CenteralService {
                         if *tcp_stream_v2 {
                             self.replay_tcp_v2_cleanup(peer, generation);
                         }
+                    }
+                    #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                    {
+                        let state=self.state.lock().await;
+                        self.android_upload_discovery.authenticated_hello(self,&state,peer,*android_upload_discovery_v1&&trusted&&same_account);
                     }
                     if mapping_inserted {
                         self.notify_authenticated_route_changed(peer, account_public_key)
@@ -5735,7 +5820,20 @@ impl CenteralService {
                     && Self::app_accepts_protocol(&state, &app_id, &session.protocol)
                     && self.incoming_target_is_current(&state, peer, &admitted_account, &session.target)
                 {
-                    if android_upload_reservations::blocks_request(&state,&app_id,&session) {
+                    if android_upload_reservations::blocks_request(&state,&app_id,&session)
+                        ||centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata) {
+                        #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                        if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){
+                            let endpoint=self.android_upload_host.lock().ok().and_then(|host|host.clone());
+                            if let Some(endpoint)=endpoint{
+                                if self.android_upload_discovery.with_capability(self,&state,peer,|capability|
+                                    endpoint.queue_requested(self,&state,peer,capability,&session)).is_ok(){return;}
+                            }
+                        }
+                        #[cfg(all(test,target_os="linux",feature="mesh-core"))]
+                        if !centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){
+                            if let Some(host)=self.android_upload_e2e.get(){if host.offer(self,&mut state,peer,&admitted_account,&session){return;}}
+                        }
                         drop(state);
                         android_upload_reservations::reject_reserved_request(self,peer,&app_id,&session).await;
                         return;
@@ -5823,7 +5921,13 @@ impl CenteralService {
                 {
                     return;
                 }
-                if android_upload_reservations::blocks(&state,&app_id,&session_id){return;}
+                if android_upload_reservations::blocks(&state,&app_id,&session_id){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                    if let Some(endpoint)=self.android_upload_host.lock().ok().and_then(|host|host.clone()){
+                        endpoint.peer_state(self,&session_id,peer,status);
+                    }
+                    return;
+                }
                 if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                     if let Some(facade)=self.legacy_host.get(){
@@ -5838,6 +5942,12 @@ impl CenteralService {
                 else {
                     return;
                 };
+                if centeral_sdk::android_upload_only::is_dedicated_metadata(&state.sessions[index].metadata){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                    if !self.android_upload_discovery.outgoing_event_current(self,&state,&state.sessions[index],peer){return;}
+                    #[cfg(not(all(feature="mesh-core",any(target_os="linux",target_os="android"))))]
+                    return;
+                }
                 let selected_target = state.sessions[index].target.clone();
                 let Some(existing_routes) = state.session_routes.get(&session_id) else {
                     return;
@@ -5924,6 +6034,13 @@ impl CenteralService {
                 else {
                     return;
                 };
+                if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)
+                    &&state.session_routes.get(&session_id).is_some_and(|routes|routes.iter().all(|r|r.initiated_by_local)){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                    if !self.android_upload_discovery.outgoing_event_current(self,&state,session,peer){return;}
+                    #[cfg(not(all(feature="mesh-core",any(target_os="linux",target_os="android"))))]
+                    return;
+                }
                 let peer_open = state.session_routes.get(&session_id).is_some_and(|routes| {
                     routes.iter().any(|route| {
                         route.status == SessionStatus::Open
@@ -5956,7 +6073,19 @@ impl CenteralService {
                 if !valid {
                     return;
                 }
-                if android_upload_reservations::blocks(&state,&app_id,&session_id){return;}
+                if android_upload_reservations::blocks(&state,&app_id,&session_id){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                    if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){
+                        if let Some(endpoint)=self.android_upload_host.lock().ok().and_then(|host|host.clone()){
+                            endpoint.receive(self,&state,&session_id,peer,&payload,datagram);
+                        }
+                    }
+                    #[cfg(all(test,target_os="linux",feature="mesh-core"))]
+                    if !centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){
+                        if let Some(host)=self.android_upload_e2e.get(){host.receive(self,&state,session,peer,&payload,datagram);}
+                    }
+                    return;
+                }
                 if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                     if let Some(facade)=self.legacy_host.get(){
@@ -6041,7 +6170,9 @@ impl CenteralService {
             | PeerFrame::DevicePairApproved { .. }
             | PeerFrame::DevicePairDenied { .. }
             | PeerFrame::DevicePairCommitted => return,
-            PeerFrame::FolderActionReportQueryV1 { .. }
+            PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 { .. }
+            | PeerFrame::AndroidUploadOnlyDiscoveryReplyV1 { .. }
+            | PeerFrame::FolderActionReportQueryV1 { .. }
             | PeerFrame::FolderActionReportReplyV1 { .. }
             | PeerFrame::ReplayWindowV1 { .. }
             | PeerFrame::LateLanPrepareV1 { .. }
@@ -8577,6 +8708,7 @@ impl CenteralService {
                 && session.status == SessionStatus::Open
         });
         session.is_some_and(|session| {
+            if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){return false;}
             state.session_routes.get(session_id).is_some_and(|routes| {
                 routes.iter().any(|route| {
                     route.status == SessionStatus::Open
@@ -8592,7 +8724,7 @@ impl CenteralService {
                 .sessions
                 .iter()
                 .filter(|session| {
-                    if legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) || android_upload_reservations::blocks(&state,&session.owner_app,&session.id) {
+                    if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) || android_upload_reservations::blocks(&state,&session.owner_app,&session.id) {
                         return false;
                     }
                     state.session_routes.get(&session.id).is_some_and(|routes| {
@@ -8624,7 +8756,7 @@ impl CenteralService {
                 else {
                     continue;
                 };
-                if legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) || android_upload_reservations::blocks(&state,&session.owner_app,&session_id) {
+                if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) || android_upload_reservations::blocks(&state,&session.owner_app,&session_id) {
                     continue;
                 }
                 let Some(route) = state.session_routes.get(&session_id).and_then(|routes| {
@@ -8724,6 +8856,10 @@ impl CenteralService {
                 managed_folder_run_v1: true,
                 completed_folder_view_v1: true,
                 folder_action_report_v1: true,
+                android_upload_discovery_v1: {
+                    #[cfg(test)]{self.android_upload_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
+                    #[cfg(not(test))]{false}
+                },
                 account_public_key,
                 device_id,
                 device_name,
@@ -10033,7 +10169,10 @@ impl CenteralService {
         tunnels: Vec<TunnelRecord>,
         folder_ads: Option<&folder_read_advertisement::Incoming>,
     ) {
-        if !valid_account_revision_shape(legacy_revision, &revisions, &entities)
+        if resource_owners.keys().chain(entities.resources.keys()).chain(entities.resource_tombstones.keys())
+            .any(|entity| android_upload_drafts::reserved_entity(entity))
+            // Dedicated host-local metadata never accepts generic entity revisions.
+            || !valid_account_revision_shape(legacy_revision, &revisions, &entities)
             || !valid_account_state_shape(
                 &apps,
                 &resources,
@@ -12128,6 +12267,7 @@ impl CenteralService {
     async fn send_own_session_request(
         &self, peer: [u8; 32], session: &SessionRecord, bytes: Arc<[u8]>, scoped_operation: bool,
     ) -> Result<(), String> {
+        if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){return Err("Original upload-only Open cannot use generic replay".into());}
         let Target::Device { device_id } = &session.target else {
             return Err("not an own-device session request".into());
         };
@@ -14187,6 +14327,18 @@ impl CenteralService {
         app_id: &str,
         registration: centeral_sdk::protocol::ResourceRegistration,
     ) -> Response {
+        self.register_resource_with_draft(app_id, registration, None).await
+    }
+
+    async fn register_resource_with_draft(
+        &self,
+        app_id: &str,
+        registration: centeral_sdk::protocol::ResourceRegistration,
+        draft: Option<&android_upload_drafts::DraftRegistrationPermit>,
+    ) -> Response {
+        if android_upload_drafts::reserved_resource(app_id,&registration.id) != draft.is_some() {
+            return rejected("android_upload_draft", "Dedicated upload metadata requires original private review");
+        }
         if !validate_resource_id(&registration.id) {
             return rejected(
                 "resource_id",
@@ -14212,6 +14364,12 @@ impl CenteralService {
         let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
         {
             let state = self.state.lock().await;
+            if let Some(permit)=draft {
+                if !permit.matches(self,&state,&key) || state.resources.iter().any(|r|r.key==key)
+                    || state.pending_resource_deletions.contains(&key) {
+                    return rejected("android_upload_draft", "Original upload metadata reservation changed");
+                }
+            }
             if let Some(existing) = state.resources.iter().find(|item| item.key == key) {
                 if existing.kind == registration.kind {
                     if !same_resource_scope(&existing.metadata, &registration.metadata)
@@ -14226,7 +14384,7 @@ impl CenteralService {
                     "the resource is already registered with another kind",
                 );
             }
-            if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
+            if draft.is_none() && state.resources.len() >= MAX_ACCOUNT_RESOURCES {
                 return rejected("resource_limit", "resource registration limit reached");
             }
             if state.pending_resource_deletions.contains(&key) {
@@ -14239,10 +14397,14 @@ impl CenteralService {
 
         let path = self.resource_path(&key);
         let storage_existed = path.exists();
+        if draft.is_some() && !matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            // Any original node/unknown stat, even a dangling link, is debt.
+            return rejected("android_upload_draft", "Original upload metadata backend is unresolved");
+        }
         let public_key = match self.backends.create(path.clone(), registration.kind).await {
             Ok(key) => key,
             Err(error) => {
-                if !storage_existed {
+                if draft.is_none() && !storage_existed {
                     self.cleanup_uncommitted_resource_backend(path).await;
                 }
                 return rejected("storage", &error);
@@ -14256,6 +14418,14 @@ impl CenteralService {
             metadata: registration.metadata,
         };
         let mut state = self.state.lock().await;
+        if let Some(permit)=draft {
+            if !permit.matches(self,&state,&resource.key) || state.resources.iter().any(|r|r.key==resource.key)
+                || state.pending_resource_deletions.contains(&resource.key) {
+                // Original backend effect is retained as debt. No deletion,
+                // adoption, replay or stale publication on owner turnover.
+                return rejected("android_upload_draft", "Original upload metadata reservation changed");
+            }
+        }
         if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
             if existing.kind == resource.kind {
                 if !same_resource_scope(&existing.metadata, &resource.metadata)
@@ -14285,13 +14455,35 @@ impl CenteralService {
                 "the resource was deleted while registration was creating its backend",
             );
         }
-        if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
+        if draft.is_none() && state.resources.len() >= MAX_ACCOUNT_RESOURCES {
             let cleanup = !storage_existed;
             drop(state);
             if cleanup {
                 self.cleanup_uncommitted_resource_backend(path).await;
             }
             return rejected("resource_limit", "resource registration limit reached");
+        }
+        if let Some(permit) = draft {
+            let _admission=match permit.admission_guard(){
+                Ok(guard)=>guard,
+                Err(_)=>return rejected("android_upload_draft","Original upload owner retired"),
+            };
+            if !permit.matches(self,&state,&resource.key) {
+                return rejected("android_upload_draft","Original upload owner changed");
+            }
+            // Host-local metadata only. No resource/account-state row, event,
+            // account revision, broadcast or generic access is ever created.
+            let previous = match permit.commit_resource(&mut state,&resource) {
+                Ok(previous)=>previous,
+                Err(_) => return rejected("android_upload_draft", "Original upload metadata receipt unavailable"),
+            };
+            if self.persist(&state).is_err() {
+                permit.rollback_resource(&mut state,previous);
+                // Actual original backend remains unresolved; never replay or
+                // adopt it, even if the persistence acknowledgement was lost.
+                return rejected("storage", "Original upload metadata receipt is unresolved");
+            }
+            return Response::Resource(resource);
         }
         let previous_resource_len = state.resources.len();
         let owner_id = resource_entity_id(&resource.key);
@@ -16567,6 +16759,7 @@ impl CenteralService {
             );
         }
         let mut state = self.state.lock().await;
+        if state.sessions.iter().any(|session|session.id==session_id&&session.owner_app==app_id&&centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)){return rejected("upload_owner","original upload-only session requires typed close");}
         if android_upload_reservations::blocks(&state,app_id,session_id) {
             return rejected("android_upload_owner","Typed Android upload host transition requires original owner ticket");
         }
@@ -16672,6 +16865,7 @@ impl CenteralService {
             else {
                 return rejected("not_found", "session does not exist");
             };
+            if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata){return rejected("upload_owner","original upload-only session requires typed write");}
             if context.as_ref().is_some_and(|expected| datagram || self.current_session_write_context(&state, app_id, &session_id).as_ref() != Some(expected)) {
                 return rejected("session_write_context_changed", "review the exact current own-account session and provider again");
             }
@@ -17533,6 +17727,10 @@ impl Handler for CenteralService {
             .await
     }
     async fn handle(&self, app_id: &str, request: Request) -> Response {
+        if android_upload_drafts::blocks_generic_data(app_id,&request)
+        {
+            return rejected("android_upload_draft", "Dedicated upload metadata is not a generic data resource");
+        }
         if self.native_execution_request.is_none()
             && self.managed_execution.is_none()
             && let Some((resource, _)) = native_folder_sessions::data_resource(&request)
@@ -18243,6 +18441,27 @@ impl Handler for CenteralService {
                     .await
             }
             Request::ListFolderExports => self.folder_export_catalog(app_id).await,
+            Request::ListAndroidUploadOnlyOffers {device_id}=>{
+                #[cfg(all(feature="mesh-core",any(target_os="linux",target_os="android")))]
+                {
+                    if cfg!(target_os="linux")&&self.local_package_principal.is_none()&&app_id==centeral_sdk::android_upload_only::APP {
+                        if let Ok(peer)=decode_public_key(&device_id){
+                            return match self.android_upload_discovery.query(self,peer).await{
+                                Ok(offers)=>Response::AndroidUploadOnlyOffers(offers),
+                                Err(error)=>rejected("upload_discovery",&error),
+                            };
+                        }
+                    }
+                }
+                rejected("upload_owner","original desktop upload requester required")
+            }
+            Request::OpenAndroidUploadOnlySelected {selection,operation}=>{
+                #[cfg(all(feature="mesh-core",any(target_os="linux",target_os="android")))]
+                {return self.open_android_upload_selected(app_id,selection,operation).await;}
+                #[cfg(not(all(feature="mesh-core",any(target_os="linux",target_os="android"))))]
+                rejected("upload_owner","original desktop upload requester required")
+            }
+
             Request::ListFolderUploadOffers {
                 supported_max_chunk_bytes,
                 include_large_chunks,
@@ -20294,6 +20513,8 @@ impl Handler for CenteralService {
                 if !session_metadata_within_limits(&metadata) {
                     return rejected("metadata", "session metadata exceeds provider limits");
                 }
+                if centeral_sdk::android_upload_only::is_dedicated_metadata(&metadata){return rejected("reserved_upload","upload-only initial Open requires original typed selection");}
+
                 let mut state = self.state.lock().await;
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
@@ -20577,6 +20798,9 @@ impl Handler for CenteralService {
             Request::SessionWriteIfCurrent { context, payload } => {
                 self.send_session_payload_with_context(app_id, context.session_id.clone(), payload, false, false, Some(context)).await
             }
+            Request::WriteOwnAccountFolderIfCurrent {context,payload}=>own_account_folder_request::write(self,app_id,context,payload).await,
+            Request::CloseOwnAccountFolderIfCurrent {context}=>own_account_folder_request::close(self,app_id,context).await,
+
             #[cfg(not(test))]
             Request::SessionWrite {
                 session_id,
@@ -21139,6 +21363,10 @@ impl Drop for ServiceRuntimeTasks {
     fn drop(&mut self) {
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
+            #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+            service.android_upload_discovery.stop();
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             if let Some(facade)=service.legacy_host.get(){let _=facade.retire_provider();}
         }
@@ -21247,6 +21475,10 @@ impl ServiceRuntime {
             Box::pin(async move {
                 if let Some(service) = &tasks.managed_service {
                     service.managed_peer_reports.reset(true);
+            #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+            service.android_upload_discovery.stop();
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                     if let Some(facade)=service.legacy_host.get(){facade.retire_provider()?;}
                 }
@@ -21272,6 +21504,15 @@ impl ServiceRuntime {
                 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                 if let Some(service)=&tasks.managed_service
                     && let Some(facade)=service.legacy_host.get(){facade.require_settled()?;}
+                #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                if let Some(service)=&tasks.managed_service{
+                    let endpoint=service.android_upload_host.lock().map_err(|_|"Original Android upload host unavailable")?.clone();
+                    if let Some(endpoint)=endpoint{
+                        let state=service.state.lock().await;
+                        endpoint.require_settled(&state)?;
+                    }
+                }
+
                 #[cfg(all(windows, feature = "linux-vpn"))]
                 windows_adapter_launcher::after_provider_shutdown(&tasks.windows_adapter_launch)
                     .await?;
@@ -21400,6 +21641,10 @@ impl ServiceRuntimeTasks {
     async fn shutdown(&self) -> Result<(), String> {
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
+            #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+            service.android_upload_discovery.stop();
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
         }
         // Folder panic/debt remains latched in its original registry. Once all
         // join attempts settle, continue independent cleanup before reporting it.
@@ -27478,6 +27723,10 @@ fn resource_metadata_within_limits(metadata: &BTreeMap<String, String>) -> bool 
 }
 
 fn valid_resource_record_shape(resource: &ResourceRecord) -> bool {
+    if android_upload_drafts::reserved_resource(&resource.key.app_id,&resource.key.resource_id) {
+        return false;
+    }
+
     validate_app_id(&resource.key.app_id)
         && validate_resource_id(&resource.key.resource_id)
         && !resource.display_name.trim().is_empty()
@@ -32472,6 +32721,7 @@ mod tests {
             managed_folder_run_v1: false,
             completed_folder_view_v1: false,
             folder_action_report_v1: false,
+            android_upload_discovery_v1: false,
         })
         .unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
@@ -53891,6 +54141,7 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
         managed_folder_run_v1: false,
         completed_folder_view_v1: false,
         folder_action_report_v1: false,
+        android_upload_discovery_v1: false,
         account_public_key: account_id.clone(),
         device_id: device_id.clone(),
         device_name: device_name.into(),

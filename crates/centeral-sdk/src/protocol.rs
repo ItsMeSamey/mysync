@@ -390,6 +390,17 @@ pub struct SessionWriteContext {
     pub peer_transport_generation: u64,
 }
 
+/// Exact original own-account folder admission, independently guarded from
+/// generic session writes. The native provider verifies the durable open
+/// operation and registration again at the actual bounded queue commit.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnAccountFolderContext {
+    pub write:SessionWriteContext,
+    pub registration:crate::app_unregister::AppRegistrationBinding,
+    pub operation:SessionOperationId,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionRoute {
@@ -1007,6 +1018,8 @@ pub enum Request {
         context: crate::native_folder_session::NativeFolderSessionContext,
     },
     ListFolderExports,
+    ListAndroidUploadOnlyOffers{device_id:String},
+    OpenAndroidUploadOnlySelected{selection:String,#[serde(rename="operation_id")] operation:SessionOperationId},
     ListFolderUploadOffers {
         /// Omitted by existing clients: only the original 8KiB profiles are returned.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1387,6 +1400,8 @@ pub enum Request {
         context: SessionWriteContext,
         payload: Vec<u8>,
     },
+    WriteOwnAccountFolderIfCurrent {context:OwnAccountFolderContext,payload:Vec<u8>},
+    CloseOwnAccountFolderIfCurrent {context:OwnAccountFolderContext},
     SessionSendDatagram {
         session_id: String,
         payload: Vec<u8>,
@@ -1534,6 +1549,7 @@ pub enum Response {
     KvMutation(crate::conditional_kv::KvMutationOutcome),
     FolderExports(Vec<crate::live_folder_catalog::FolderCatalogEntry>),
     FolderUploadOffers(Vec<crate::live_folder_upload::FolderUploadOffer>),
+    AndroidUploadOnlyOffers(Vec<crate::android_upload_only::DiscoveredOffer>),
     FolderPolicy(crate::live_folder_policy::FolderPolicyState),
     FolderPolicyPreview(crate::live_folder_policy::FolderPolicyPreview),
     FolderRead(crate::live_folder::FolderReadTicket),

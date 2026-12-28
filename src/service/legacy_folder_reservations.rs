@@ -1160,6 +1160,7 @@ mod tests {
                     managed_folder_run_v1: false,
                     completed_folder_view_v1: false,
                     folder_action_report_v1: false,
+            android_upload_discovery_v1:false,
                     account_public_key: account_id.clone(),
                     device_id: original_root.peer_device.clone(),
                     device_name: "owned cold peer".into(),

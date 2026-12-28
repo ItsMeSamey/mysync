@@ -1001,7 +1001,7 @@ fn classify(
         // A package's local resource grant is not remote live-folder authority.
         // Platform attachment/worker ownership is not exposed through Binder yet.
         BeginFolderRead(_) | FolderReadOutput(_) | GetFolderRead(_) | CloseFolderRead(_)
-        | RetireFolderReads(_) => {
+        | RetireFolderReads(_) | WriteOwnAccountFolderIfCurrent{..} | CloseOwnAccountFolderIfCurrent{..} => {
             return Err(boxed_denied(
                 "Live-folder operations are not admitted for this package",
             ));
@@ -1034,7 +1034,7 @@ fn classify(
                 .map(|r| (r.resource_id.clone(), Access::Share))
                 .collect()
         }
-        ListFolderUploadOffers { .. } => {
+        ListFolderUploadOffers { .. }|ListAndroidUploadOnlyOffers{..}|OpenAndroidUploadOnlySelected{..} => {
             return Err(boxed_denied("This package operation is not admitted"));
         }
         _ => return Err(boxed_denied("This package operation is not admitted")),

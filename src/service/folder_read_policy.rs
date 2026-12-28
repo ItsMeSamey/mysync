@@ -324,7 +324,7 @@ pub(super) fn allows_upload(
     let rights = effective(state, export, Some(&row.policy), account, true);
     mode(state, instance, export) == FolderPolicyMode::Explicit && upload_rights_allow(&rights)
 }
-#[cfg(all(target_os = "linux", feature = "desktop"))]
+#[cfg(any(all(target_os = "linux", feature = "desktop"), target_os = "android", test))]
 pub(super) fn matches_upload_policy(
     state: &ServiceState,
     instance: &str,

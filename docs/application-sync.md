@@ -7,6 +7,7 @@ Use Centeral for device/account connections, replicated resources and explicit s
 | Need | Current API | Application responsibility |
 | --- | --- | --- |
 | Extension settings/configuration | `ResourceKind::KeyValue`; `kv_put`, `kv_get`, `kv_delete` | Schema validation, migrations and choosing independently editable keys |
+| Account-private application secrets | `seal_app_data`, `open_app_data` with an account-only KeyValue resource | Store only sealed output; bind reads and writes to the same app and resource |
 | Persistent shared file data | Hyperdrive/BlobStore; `file_put`, `file_get`, `file_list`, `file_delete` | Local file access, watching, reconciliation and conflict recovery |
 | Discoverable folder/configuration sync point | `SyncPointDescriptor` metadata | Register every associated resource; implement the consumer/attachment behavior |
 | Folder sync managed by Centeral | `request_managed_folder_sync` with an existing supported folder bundle | Persist the request identity and intent; let the user choose the local folder and direction in Centeral |

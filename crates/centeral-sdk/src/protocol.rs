@@ -1153,6 +1153,8 @@ pub enum Request {
     },
 
     ListDevices,
+    /// Package-bound linked-device IDs used to shard account-private app data.
+    ListAppDataDevices,
     CreateDeviceInvite {
         expires_in_ms: u64,
     },
@@ -1255,6 +1257,17 @@ pub enum Request {
     KvMutateIfCurrent {
         expected: crate::conditional_kv::KvMutationTarget,
         mutation: crate::conditional_kv::KvMutation,
+    },
+    /// Encrypt application data with an account-derived key scoped to this
+    /// authenticated app and one account-only resource.
+    SealAppData {
+        resource_id: ResourceId,
+        value: Vec<u8>,
+    },
+    /// Open data produced by SealAppData on any linked device for this account.
+    OpenAppData {
+        resource_id: ResourceId,
+        value: Vec<u8>,
     },
     KvPut {
         resource_id: ResourceId,

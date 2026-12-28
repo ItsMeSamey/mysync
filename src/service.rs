@@ -714,6 +714,10 @@ const MAX_EVENT_POLL: u32 = 1_000;
 const MAX_EVENT_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_LIST_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_507;
+const MAX_APP_SEALED_PLAINTEXT_BYTES: usize = 256 * 1024;
+const APP_SEALED_MAGIC: &[u8; 6] = b"CTRAP1";
+const APP_SEALED_NONCE_BYTES: usize = 24;
+const APP_SEALED_TAG_BYTES: usize = 16;
 const MAX_RELIABLE_PAYLOAD_CHUNK: usize = 3 * 1024 * 1024;
 const MAX_TUNNEL_STREAM_CHUNK: usize = 64 * 1024;
 const MAX_RELIABLE_RELAY_QUEUE: usize = 8;
@@ -15457,6 +15461,33 @@ impl CenteralService {
         Self::owned_resource_locked(&state, app_id, resource_id, kinds)
     }
 
+    async fn app_data_key(
+        &self,
+        app_id: &str,
+        resource_id: &str,
+    ) -> Result<[u8; 32], Box<Response>> {
+        let state = self.state.lock().await;
+        let resource = Self::owned_resource_locked(
+            &state,
+            app_id,
+            resource_id,
+            &[ResourceKind::KeyValue],
+        )?;
+        if !account_only_resource(&resource) {
+            return Err(Box::new(rejected(
+                "permission_denied",
+                "application sealing requires an account-only resource",
+            )));
+        }
+        let Some(state_key) = self.state_key.as_ref() else {
+            return Err(Box::new(rejected(
+                "unavailable",
+                "account key is unavailable",
+            )));
+        };
+        Ok(derive_app_data_key(state_key, app_id, resource_id))
+    }
+
     fn owned_resource_locked(
         state: &ServiceState,
         app_id: &str,
@@ -18656,7 +18687,7 @@ impl Handler for CenteralService {
                 Response::Applied
             }
 
-            Request::ListDevices => {
+            Request::ListDevices | Request::ListAppDataDevices => {
                 let state = self.state.lock().await;
                 match bounded_list_response(state.devices.iter(), "device list") {
                     Ok(devices) => Response::Devices(devices),
@@ -19678,6 +19709,26 @@ impl Handler for CenteralService {
             } => {
                 self.conditional_kv_read(app_id, expected, key, offset, length, expected_hash)
                     .await
+            }
+            Request::SealAppData { resource_id, value } => {
+                let key = match self.app_data_key(app_id, &resource_id).await {
+                    Ok(key) => key,
+                    Err(response) => return *response,
+                };
+                match seal_app_data(&key, value) {
+                    Ok(value) => Response::Value(Some(value)),
+                    Err(error) => rejected("app_data", error),
+                }
+            }
+            Request::OpenAppData { resource_id, value } => {
+                let key = match self.app_data_key(app_id, &resource_id).await {
+                    Ok(key) => key,
+                    Err(response) => return *response,
+                };
+                match open_app_data(&key, value) {
+                    Ok(value) => Response::Value(Some(value)),
+                    Err(error) => rejected("app_data", error),
+                }
             }
             Request::KvPut {
                 resource_id,
@@ -28045,6 +28096,72 @@ fn derive_state_key(seed: &[u8; 32]) -> [u8; 32] {
     key
 }
 
+fn derive_app_data_key(state_key: &[u8; 32], app_id: &str, resource_id: &str) -> [u8; 32] {
+    let mut hash = Blake2b512::new();
+    hash.update(b"centeral/app-sealed-data/v1");
+    hash.update(state_key);
+    hash.update((app_id.len() as u64).to_be_bytes());
+    hash.update(app_id.as_bytes());
+    hash.update((resource_id.len() as u64).to_be_bytes());
+    hash.update(resource_id.as_bytes());
+    let digest = hash.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..32]);
+    key
+}
+
+fn seal_app_data(key: &[u8; 32], value: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    if value.len() > MAX_APP_SEALED_PLAINTEXT_BYTES {
+        return Err("application data is too large");
+    }
+    let mut nonce = [0u8; APP_SEALED_NONCE_BYTES];
+    rand::rng().fill_bytes(&mut nonce);
+    let mut output = Vec::with_capacity(
+        APP_SEALED_MAGIC.len() + APP_SEALED_NONCE_BYTES + value.len() + APP_SEALED_TAG_BYTES,
+    );
+    output.extend_from_slice(APP_SEALED_MAGIC);
+    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&value);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let body_start = APP_SEALED_MAGIC.len() + APP_SEALED_NONCE_BYTES;
+    let tag = xchacha_encrypt_detached(
+        &cipher,
+        &nonce,
+        APP_SEALED_MAGIC,
+        &mut output[body_start..],
+    )
+    .map_err(|_| "could not seal application data")?;
+    output.extend_from_slice(tag.as_slice());
+    Ok(output)
+}
+
+fn open_app_data(key: &[u8; 32], mut value: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    let header = APP_SEALED_MAGIC.len() + APP_SEALED_NONCE_BYTES;
+    if value.len() < header + APP_SEALED_TAG_BYTES
+        || value.len() > header + MAX_APP_SEALED_PLAINTEXT_BYTES + APP_SEALED_TAG_BYTES
+        || !value.starts_with(APP_SEALED_MAGIC)
+    {
+        return Err("invalid sealed application data");
+    }
+    let mut nonce = [0u8; APP_SEALED_NONCE_BYTES];
+    nonce.copy_from_slice(&value[APP_SEALED_MAGIC.len()..header]);
+    let body_end = value.len() - APP_SEALED_TAG_BYTES;
+    let mut tag = [0u8; APP_SEALED_TAG_BYTES];
+    tag.copy_from_slice(&value[body_end..]);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    xchacha_decrypt_detached(
+        &cipher,
+        &nonce,
+        APP_SEALED_MAGIC,
+        &mut value[header..body_end],
+        &tag,
+    )
+    .map_err(|_| "could not open application data")?;
+    value.truncate(body_end);
+    value.drain(..header);
+    Ok(value)
+}
+
 async fn encode_kv_operation(
     state: &Arc<Mutex<ServiceState>>,
     resource: &ResourceKey,
@@ -28359,6 +28476,20 @@ mod tests {
     include!("service/managed_peer_reports_integration_tests.rs");
     include!("service/bettermail_framed_context_tests.rs");
     include!("service/enrollment_control_v1_tests.rs");
+
+    #[test]
+    fn app_data_is_account_app_and_resource_scoped() {
+        let plain = b"synthetic credential snapshot".to_vec();
+        let key = super::derive_app_data_key(&[7; 32], "mail.test", "account-only-v1:credentials");
+        let sealed = super::seal_app_data(&key, plain.clone()).unwrap();
+        assert_eq!(super::open_app_data(&key, sealed.clone()).unwrap(), plain);
+        let other_app = super::derive_app_data_key(&[7; 32], "other.test", "account-only-v1:credentials");
+        let other_resource = super::derive_app_data_key(&[7; 32], "mail.test", "account-only-v1:other");
+        let other_account = super::derive_app_data_key(&[8; 32], "mail.test", "account-only-v1:credentials");
+        assert!(super::open_app_data(&other_app, sealed.clone()).is_err());
+        assert!(super::open_app_data(&other_resource, sealed.clone()).is_err());
+        assert!(super::open_app_data(&other_account, sealed).is_err());
+    }
 
     const SHARING_HISTORY_APP: &str = "test.sharing-history";
     const SHARING_HISTORY_PROTOCOL: &str = "test.sharing-history.barrier";

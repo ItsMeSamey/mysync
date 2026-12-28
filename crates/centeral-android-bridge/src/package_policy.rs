@@ -3,7 +3,10 @@
 use centeral::service::{
     LocalIntegrationController, LocalIntegrationPolicy, LocalPackageAuthorization,
 };
-use centeral_sdk::protocol::{Request, Response};
+use centeral_sdk::protocol::{
+    ACCOUNT_ONLY_RESOURCE_ID_PREFIX, ACCOUNT_ONLY_RESOURCE_SCOPE_KEY,
+    ACCOUNT_ONLY_RESOURCE_SCOPE_V1, Request, ResourceKind, Response,
+};
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use jni::{Env, EnvUnowned};
@@ -93,13 +96,26 @@ fn bootstrap(
     if package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
         return Err("Invalid verified package".into());
     }
-    let request: Request = parse(raw, 4096)?;
-    if !matches!(
-        request,
-        Request::Ping | Request::GetIdentity | Request::ListDevices
-    ) {
+    let request: Request = parse(raw, MAX_REQUEST_BYTES)?;
+    let account_private = match &request {
+        Request::RegisterApp(registration) => !registration.display_name.trim().is_empty(),
+        Request::RegisterResource(registration) => registration.id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)
+            && registration.kind == ResourceKind::KeyValue
+            && registration.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str)
+                == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1),
+        Request::SealAppData { resource_id, .. }
+        | Request::OpenAppData { resource_id, .. }
+        | Request::KvGet { resource_id, .. }
+        | Request::KvPut { resource_id, .. }
+        | Request::KvDelete { resource_id, .. } => resource_id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX),
+        _ => false,
+    };
+    if !matches!(request, Request::Ping | Request::GetIdentity | Request::ListDevices | Request::ListAppDataDevices)
+        && !account_private
+    {
         return Err("Package bootstrap permits only identity and current local device".into());
     }
+    let current_device_only = matches!(request, Request::ListDevices);
     let mut response = match (account, generation) {
         (None, None) => {
             super::mobile_request_with_generation(super::mobile(), package.into(), request)?
@@ -119,7 +135,7 @@ fn bootstrap(
         )?,
         (None, Some(_)) => return Err("Provider generation requires its exact account".into()),
     };
-    if let Response::Devices(devices) = &mut response.response {
+    if current_device_only && let Response::Devices(devices) = &mut response.response {
         devices.retain(|device| device.current && !device.revoked);
     }
     response.json()

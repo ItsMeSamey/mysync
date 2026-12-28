@@ -62,6 +62,24 @@ class LocalIntegrationAccessTest {
         }
     }
 
+    @Test fun accountPrivateStorageUsesTheGrantedProviderPermissionWithoutAnotherReview() {
+        val store = Memory(); val native = Native(); val access = LocalIntegrationAccess(store, native)
+        val resource = "account-only-v1:credentials"
+        val requests = listOf(
+            JSONObject().put("operation", "register_app").put("display_name", "Mail").put("protocols", org.json.JSONArray()),
+            JSONObject().put("operation", "register_resource").put("id", resource).put("display_name", "Credentials")
+                .put("kind", "key_value").put("metadata", JSONObject().put("centeral.access_scope", "account_only_v1")),
+            JSONObject().put("operation", "seal_app_data").put("resource_id", resource).put("value", org.json.JSONArray()),
+            JSONObject().put("operation", "kv_put").put("resource_id", resource).put("key", "device").put("value", org.json.JSONArray()),
+            JSONObject().put("operation", "kv_get").put("resource_id", resource).put("key", "device"),
+            JSONObject().put("operation", "open_app_data").put("resource_id", resource).put("value", org.json.JSONArray()),
+        )
+        requests.forEach { assertEquals("identity-only", access.dispatch(principal, owner, it.toString())) }
+        assertTrue(store.state.entries.isEmpty())
+        assertTrue(store.state.requests.isEmpty())
+        assertEquals(0, native.requests)
+    }
+
     @Test fun unavailablePackageCanOnlyRemoveExactSavedRemoteServicesAndReconcileOriginalRevision() {
         val store = Memory()
         val native = Native()
@@ -160,11 +178,12 @@ class LocalIntegrationAccessTest {
         val store = Memory(); val native = Native(); val access = LocalIntegrationAccess(store, native)
         access.confirm(access.review(owner, principal), emptySet(), listOf(read()))
         assertEquals("native-owned-dispatch", access.dispatch(principal, owner, request("kv_get", "settings")))
-        for (operation in listOf("kv_put", "share_resource", "register_resource")) {
+        assertEquals("native-owned-dispatch", access.dispatch(principal, owner, request("open_app_data", "settings")))
+        for (operation in listOf("seal_app_data", "kv_put", "share_resource", "register_resource")) {
             assertThrows(SecurityException::class.java) { access.dispatch(principal, owner, request(operation, "settings")) }
         }
         assertThrows(SecurityException::class.java) { access.dispatch(principal, owner, request("kv_get", "other")) }
-        assertEquals(1, native.requests)
+        assertEquals(2, native.requests)
     }
 
     @Test fun changedPublicKeyNeverReusesAnExistingGrant() {

@@ -81,8 +81,8 @@ internal sealed interface LocalRequestAdmission {
 
 /** A conservative UI/Binder preflight; the typed native dispatcher enforces the same policy. */
 internal object LocalIntegrationPolicy {
-    private val reads = setOf("get_resource_access", "kv_get", "kv_get_range", "kv_get_snapshot_range", "log_read", "file_get", "file_get_range", "file_list")
-    private val writes = setOf("kv_put", "kv_delete", "log_append", "file_put", "file_delete")
+    private val reads = setOf("get_resource_access", "open_app_data", "kv_get", "kv_get_range", "kv_get_snapshot_range", "log_read", "file_get", "file_get_range", "file_list")
+    private val writes = setOf("seal_app_data", "kv_put", "kv_delete", "log_append", "file_put", "file_delete")
     private val shares = setOf("share_resource", "unshare_resource", "share_resource_if_current", "unshare_resource_if_current")
     private val bundleShares = setOf("share_resources_if_current", "unshare_resources_if_current")
     private val cleanup = setOf("get_session_operation", "retire_session_operations_through", "get_session_peer", "reject_session", "close_session", "close_local_forward", "close_persistent_tcp_forward", "list_persistent_tcp_forwards", "get_persistent_tcp_forward_operation", "close_persistent_tcp_forward_operation", "retire_persistent_tcp_forward_operations_through", "get_persistent_forward_operation", "close_persistent_forward_operation", "retire_persistent_forward_operations_through", "retire_tunnel_publication", "remove_controlled_tunnel", "get_managed_folder_sync", "cancel_managed_folder_sync", "retire_managed_folder_sync_through")
@@ -133,6 +133,22 @@ internal object LocalIntegrationPolicy {
 
     fun isOwnedCleanup(request: JSONObject): Boolean = operation(request) in cleanup || operation(request) == "remove_tunnel"
 
+    private fun accountPrivateBootstrap(request: JSONObject): Boolean {
+        val operation = operation(request)
+        if (operation == "register_app") {
+            val name = request.opt("display_name") as? String
+            val protocols = request.optJSONArray("protocols")
+            return !name.isNullOrBlank() && protocols != null
+        }
+        val resource = request.opt("resource_id") as? String ?: request.opt("id") as? String ?: return false
+        if (!resource.startsWith("account-only-v1:") || resource.length <= "account-only-v1:".length) return false
+        if (operation == "register_resource") {
+            return request.opt("kind") == "key_value" &&
+                request.optJSONObject("metadata")?.opt("centeral.access_scope") == "account_only_v1"
+        }
+        return operation in setOf("seal_app_data", "open_app_data", "kv_get", "kv_put", "kv_delete")
+    }
+
     fun decide(
         principal: LocalPackagePrincipal,
         owner: LocalProviderOwner?,
@@ -141,11 +157,15 @@ internal object LocalIntegrationPolicy {
         pendingTransition: Boolean,
     ): LocalRequestAdmission {
         val operation = operation(request)
-        if (operation == "ping" || operation == "get_identity") return LocalRequestAdmission.Bootstrap
+        if (operation == "ping" || operation == "get_identity" || operation == "list_app_data_devices") return LocalRequestAdmission.Bootstrap
         if (operation == "list_devices" && (owner == null || pendingTransition || grant == null || grant.revoked || grant.principal != principal || grant.accountId != owner.accountId)) {
             return LocalRequestAdmission.Bootstrap
         }
         if (owner == null) return LocalRequestAdmission.Denied("Reopen this integration with the current account and Provider generation.")
+        // The Binder boundary has already verified the calling package and the
+        // user-granted dangerous Provider permission. Account-only resources
+        // remain in that package namespace and never grant remote/group access.
+        if (accountPrivateBootstrap(request)) return LocalRequestAdmission.Bootstrap
         if (isOwnedCleanup(request)) return LocalRequestAdmission.OwnedCleanup
         if (pendingTransition) return LocalRequestAdmission.Denied("A permission change is still being reconciled. Review it in Centeral.")
         if (grant == null || grant.revoked || grant.principal != principal || grant.accountId != owner.accountId) {

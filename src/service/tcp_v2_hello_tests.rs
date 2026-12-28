@@ -149,6 +149,7 @@ fn account_signature_covers_identity_not_optional_capability() {
             tcp_window_v1: capability,
             vpn_packet_v1: false,
             file_payload_v1: false,
+            mysync_payload_v1: false,
             account_only_v1: false,
             enrollment_control_v1:false,
             owned_record_v1:false,

@@ -580,6 +580,7 @@ mod app_unregister_tests;
 #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
 mod device_mesh;
 mod file_payload_wire;
+mod mysync_payload_wire;
 mod late_lan;
 mod managed_sync;
 mod tcp_payload_wire;
@@ -856,6 +857,8 @@ enum PeerFrame {
         vpn_packet_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         file_payload_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        mysync_payload_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         account_only_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
@@ -3755,7 +3758,9 @@ type PendingResourceMutationMap = HashMap<([u8; 32], String), PendingResourceMut
 type FileMutationLockMap = HashMap<(String, String), std::sync::Weak<Mutex<()>>>;
 
 #[derive(Clone, Copy)]
-enum OpenSessionWire { Json, File, Vpn }
+enum OpenSessionWire { Json, File, MySync, Vpn }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawSessionPayload { Json, File, MySync }
 
 #[derive(Clone)]
 struct PeerReplayRequest {
@@ -4185,6 +4190,8 @@ pub struct CenteralService {
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     enrollment_control:Arc<reserved_admission::control_v1::Runtime>,
     file_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    mysync_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    mysync_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     late_lan_outbound: Arc<Semaphore>,
     late_lan_inbound: Arc<Semaphore>,
     #[cfg(test)]
@@ -4499,6 +4506,8 @@ impl CenteralService {
             account_scope_received_hello: Arc::default(),
             enrollment_control:Arc::default(),
             file_payload_sent_hello: Arc::default(),
+            mysync_payload_received_hello: Arc::default(),
+            mysync_payload_sent_hello: Arc::default(),
             late_lan_outbound: Arc::new(Semaphore::new(16)),
             late_lan_inbound: Arc::new(Semaphore::new(16)),
             #[cfg(test)]
@@ -4745,6 +4754,8 @@ impl CenteralService {
                     self.account_scope_received_hello.disconnect(peer, previous);
                     self.enrollment_control.disconnect(peer,previous);
                     self.file_payload_sent_hello.disconnect(peer, previous);
+                    self.mysync_payload_received_hello.disconnect(peer, previous);
+                    self.mysync_payload_sent_hello.disconnect(peer, previous);
                     self.managed_peer_reports.disconnect(*peer, previous);
                 }
                 self.handle_peer_disconnected(*peer).await;
@@ -4762,6 +4773,8 @@ impl CenteralService {
                     self.account_scope_received_hello.disconnect(peer, *generation);
                     self.enrollment_control.disconnect(peer,*generation);
                     self.file_payload_sent_hello.disconnect(peer, *generation);
+                    self.mysync_payload_received_hello.disconnect(peer, *generation);
+                    self.mysync_payload_sent_hello.disconnect(peer, *generation);
                     self.managed_peer_reports.disconnect(*peer, *generation);
                     generations.remove(peer);
                     replays.cancel(&self.peer_replays, *peer);
@@ -4797,6 +4810,16 @@ impl CenteralService {
                         "ignored oversized peer frame");
                     return;
                 }
+                if mysync_payload_wire::recognized(&bytes) {
+                    if self.mysync_payload_negotiated(&peer, generation)
+                        && let Some(frame) = mysync_payload_wire::decode(&bytes)
+                    {
+                        let mut event_service = self.clone();
+                        event_service.peer_event_generation = Some((peer, generation));
+                        event_service.handle_peer_frame_encoding(peer, frame, None, RawSessionPayload::MySync).await;
+                    }
+                    return;
+                }
                 if file_payload_wire::recognized(&bytes) {
                     // The scheduler admits queued frames in order through disconnect. Check
                     // the consumed generation, including its authenticated Hello observation.
@@ -4808,7 +4831,7 @@ impl CenteralService {
                         #[cfg(test)]
                         self.capture_file_payload(peer, generation, &frame, true, bytes.len());
                         event_service
-                            .handle_peer_frame_encoding(peer, frame, None, true)
+                            .handle_peer_frame_encoding(peer, frame, None, RawSessionPayload::File)
                             .await;
                     }
                     return;
@@ -4866,7 +4889,7 @@ impl CenteralService {
         frame: PeerFrame,
         folder_ads: Option<folder_read_advertisement::Incoming>,
     ) {
-        self.handle_peer_frame_encoding(peer, frame, folder_ads, false)
+        self.handle_peer_frame_encoding(peer, frame, folder_ads, RawSessionPayload::Json)
             .await;
     }
 
@@ -4875,8 +4898,14 @@ impl CenteralService {
         peer: [u8; 32],
         frame: PeerFrame,
         folder_ads: Option<folder_read_advertisement::Incoming>,
-        raw_file_payload: bool,
+        raw_payload: RawSessionPayload,
     ) {
+        if raw_payload == RawSessionPayload::MySync
+            && !matches!(&frame, PeerFrame::SessionPayload { app_id, datagram: false, .. }
+                if app_id == mysync_payload_wire::APP)
+        {
+            return;
+        }
         let frame = match frame {
             PeerFrame::ReplayWindowV1 { token, reply } => {
                 let target = {
@@ -5055,6 +5084,7 @@ impl CenteralService {
                 tcp_window_v1,
                 vpn_packet_v1,
                 file_payload_v1,
+                mysync_payload_v1,
                 account_only_v1,
                 enrollment_control_v1,
                 owned_record_v1,
@@ -5164,6 +5194,9 @@ impl CenteralService {
                             peer,
                             generation,
                             *file_payload_v1,
+                        );
+                        self.mysync_payload_received_hello.record_authenticated(
+                            peer, generation, *mysync_payload_v1,
                         );
                         self.account_scope_received_hello.record_authenticated(peer, generation, *account_only_v1);
                         if let Some(lane) = self
@@ -5445,7 +5478,7 @@ impl CenteralService {
                 return;
             }
         }
-        let tunnel_input = if !raw_file_payload
+        let tunnel_input = if raw_payload == RawSessionPayload::Json
             && let PeerFrame::SessionPayload {
                 app_id,
                 session_id,
@@ -5775,9 +5808,14 @@ impl CenteralService {
                             && self.session_route_matches_peer(route, &session.target, peer)
                     })
                 });
-                if raw_file_payload
+                if raw_payload == RawSessionPayload::File
                     && (!file_payload_wire::eligible(session)
                         || !self.file_payload_route_matches(&state, &session_id, peer))
+                {
+                    return;
+                }
+                if raw_payload == RawSessionPayload::MySync
+                    && (datagram || !self.mysync_payload_receive_allowed(&state, session, peer))
                 {
                     return;
                 }
@@ -7714,6 +7752,9 @@ impl CenteralService {
             let capable = match wire {
                 OpenSessionWire::Json => true,
                 OpenSessionWire::File => self.file_payload_negotiated(&target.peer, target.generation),
+                OpenSessionWire::MySync => context.is_some()
+                    && mysync_payload_wire::eligible(expected)
+                    && self.mysync_payload_negotiated(&target.peer, target.generation),
                 OpenSessionWire::Vpn => self.vpn_packet_capabilities.supports(&target.peer, target.generation),
             };
             if !capable || context.is_some_and(|context| !self.session_write_context_matches(&state, expected, target, context))
@@ -8510,6 +8551,7 @@ impl CenteralService {
                 tcp_window_v1: true,
                 vpn_packet_v1: true,
                 file_payload_v1: true,
+                mysync_payload_v1: true,
                 account_only_v1: true,
                 enrollment_control_v1:self.enrollment_control.enabled(),
                 owned_record_v1:self.enrollment_control.records_enabled(),
@@ -8532,6 +8574,7 @@ impl CenteralService {
             {
                 self.file_payload_sent_hello
                     .record_authenticated(peer, generation, true);
+                self.mysync_payload_sent_hello.record_authenticated(peer, generation, true);
                 if let Some(lane) = lan {
                     lane.hello(true, legacy_lan, legacy_lan, refresh_lan);
                 }
@@ -16583,6 +16626,22 @@ impl CenteralService {
             return match result {
                 Ok(()) => Response::Applied,
                 Err(error) => rejected("vpn_binary_transport", &error),
+            };
+        }
+        // Only an original guarded MySync own-device write can use this
+        // independently negotiated compact wire. Once selected, failure is
+        // terminal; never replay a partially admitted payload as JSON.
+        if let (Some(context), [target]) = (context.as_ref(), bindings.as_slice())
+            && !datagram
+            && mysync_payload_wire::eligible(&expected_session)
+            && mysync_payload_wire::eligible_payload(&payload)
+            && self.peer_replay_target.is_none()
+            && self.peer_event_generation.is_none()
+            && self.mysync_payload_negotiated(&target.peer, target.generation)
+        {
+            return match self.send_mysync_payload_chunks_bound(&expected_session, target, &payload, context).await {
+                Ok(()) => Response::Applied,
+                Err(error) => rejected("network", &error),
             };
         }
         // Only the ordinary, single-peer Send path opts in. Keep fanout and replay
@@ -32051,6 +32110,7 @@ mod tests {
             tcp_window_v1: false,
             vpn_packet_v1: false,
             file_payload_v1: false,
+            mysync_payload_v1: false,
             account_only_v1: false,
             enrollment_control_v1: false,
             owned_record_v1: false,
@@ -53472,6 +53532,7 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
                 tcp_window_v1: false,
                 vpn_packet_v1: false,
                 file_payload_v1: false,
+            mysync_payload_v1: false,
                 account_only_v1: false,
             enrollment_control_v1: false,
             owned_record_v1: false,

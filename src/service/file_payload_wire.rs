@@ -111,10 +111,9 @@ pub(super) fn size(session: &str, payload: &[u8]) -> Option<usize> {
     Some(HEADER + session.len() + payload.len())
 }
 
-pub(super) fn encode(tag: u8, session: &str, payload: &[u8]) -> Option<Vec<u8>> {
-    APPS.get(usize::from(tag))?;
+pub(super) fn encode_binary(magic: &[u8; 5], tag: u8, session: &str, payload: &[u8]) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(size(session, payload)?);
-    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(magic);
     bytes.push(tag);
     bytes.extend_from_slice(&u16::try_from(session.len()).ok()?.to_be_bytes());
     bytes.extend_from_slice(session.as_bytes());
@@ -122,15 +121,25 @@ pub(super) fn encode(tag: u8, session: &str, payload: &[u8]) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<PeerFrame> {
-    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
+pub(super) fn decode_binary<'a>(magic: &[u8; 5], bytes: &'a [u8]) -> Option<(u8, &'a str, &'a [u8])> {
+    let rest = bytes.strip_prefix(magic.as_slice())?;
     let (&tag, rest) = rest.split_first()?;
     let (length, rest) = rest.split_at_checked(2)?;
     let (session, payload) =
         rest.split_at_checked(usize::from(u16::from_be_bytes(length.try_into().ok()?)))?;
-    let app = APPS.get(usize::from(tag))?;
     let session = std::str::from_utf8(session).ok()?;
     size(session, payload)?;
+    Some((tag, session, payload))
+}
+
+pub(super) fn encode(tag: u8, session: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    APPS.get(usize::from(tag))?;
+    encode_binary(MAGIC, tag, session, payload)
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Option<PeerFrame> {
+    let (tag, session, payload) = decode_binary(MAGIC, bytes)?;
+    let app = APPS.get(usize::from(tag))?;
     Some(PeerFrame::SessionPayload {
         app_id: (*app).into(),
         session_id: session.into(),
@@ -313,7 +322,7 @@ mod tests {
                 }];
             }
             service
-                .handle_peer_frame_encoding(peer, decode(&wire).unwrap(), None, true)
+                .handle_peer_frame_encoding(peer, decode(&wire).unwrap(), None, super::super::RawSessionPayload::File)
                 .await;
             let state = service.state.lock().await;
             let delivered = state.events.get(APPS[0]).into_iter().flatten().any(|row| {
@@ -329,7 +338,7 @@ mod tests {
             state.events[APPS[0]].len()
         };
         service
-            .handle_peer_frame_encoding(peer, decode(&wire).unwrap(), None, true)
+            .handle_peer_frame_encoding(peer, decode(&wire).unwrap(), None, super::super::RawSessionPayload::File)
             .await;
         assert_eq!(service.state.lock().await.events[APPS[0]].len(), delivered);
     }

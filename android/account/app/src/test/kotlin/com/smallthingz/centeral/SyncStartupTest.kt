@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import org.robolectric.Robolectric
 import smallthingz.ui.components.NativeToggleRow
 import org.junit.Assert.*
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -56,6 +57,38 @@ class SyncStartupTest {
             assertTrue(sync.performClick())
             assertTrue(app.syncEnabled())
             assertEquals(PeerService::class.java.name, shadowOf(app).nextStartedService?.component?.className)
+        } finally { screen.pause().stop().destroy() }
+    }
+
+    @Test fun establishedAccountRestartsSyncOnReturnWithoutStartingPausedOrMissingAccount() {
+        val dir = File(app.filesDir, "config/centeral").apply { mkdirs() }
+        val account = File(dir, "account.json").apply { writeText("{}") }
+        val screen = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val started = { shadowOf(app).nextStartedService?.component?.className }
+            assertEquals(PeerService::class.java.name, started())
+            assertNull(started()) // initial onResume must not duplicate onCreate
+
+            // An in-flight initial provider start owns its existing deadline.
+            screen.pause().stop().restart().start().resume()
+            assertNull(started())
+
+            // Synthetic status completes startup and shows the normal account.
+            val show = MainActivity::class.java.getDeclaredMethod("show", JSONObject::class.java)
+            show.isAccessible = true
+            show.invoke(screen.get(), JSONObject("""{"account":"1111111111111111",
+                "owner":"owner","devices":[],"requests":[],"pairing":false}"""))
+            screen.pause().stop().restart().start().resume()
+            assertEquals(PeerService::class.java.name, started())
+            assertNull(started())
+
+            app.rememberSync(false)
+            screen.pause().stop().restart().start().resume()
+            assertNull(started())
+            app.rememberSync(true)
+            assertTrue(account.delete())
+            screen.pause().stop().restart().start().resume()
+            assertNull(started())
         } finally { screen.pause().stop().destroy() }
     }
 

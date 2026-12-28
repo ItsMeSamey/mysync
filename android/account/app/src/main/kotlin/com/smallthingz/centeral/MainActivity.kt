@@ -40,6 +40,7 @@ open class MainActivity : Activity() {
     private var nested = false
     private lateinit var bar: LinearLayout
     private var returningFromSettings = false
+    private var returningFromStop = false
     private val back = OnBackInvokedCallback {
         if (!hasAccount() || syncEnabled()) send() else finish()
     }
@@ -98,13 +99,27 @@ open class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val reopen = returningFromStop
+        returningFromStop = false
         if (returningFromSettings) {
             returningFromSettings = false
             if (syncEnabled() && localNetworkAllowed()) send() else settings(null)
+        } else if (reopen && waitingUntil <= SystemClock.elapsedRealtime() && syncAllowed()) {
+            // A provider that exited while this activity was stopped may have
+            // retired its service. Reopen it without leaving the current page.
+            // The service owns the live child and refuses duplicate launches.
+            try {
+                startForegroundService(Intent(this, PeerService::class.java))
+            } catch (_: IllegalStateException) {
+                // The next foreground refresh can retry a restricted start.
+            } catch (_: SecurityException) {
+                // Permission may have been withdrawn after syncAllowed().
+            }
         }
     }
 
     override fun onStop() {
+        returningFromStop = true
         approval.close()
         if (sensitive) {
             clear()

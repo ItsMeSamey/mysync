@@ -152,6 +152,23 @@ class NativePackageTests(unittest.TestCase):
         dependencies = recipe.split("depends=(", 1)[1].split(")", 1)[0]
         self.assertEqual(shlex.split(dependencies), native.RUNTIME_DEPS)
 
+    def test_folder_helper_owned_by_desktop_and_provider_remains_runtime(self):
+        expected = {"centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords"}
+        self.assertEqual(set(native.BINARIES), expected)
+        qualified = {name: {"sha256": "a" * 64, "bytes": 128} for name in expected}
+        native.exact_keys(qualified, set(native.BINARIES), "binary set")
+        with self.assertRaises(ValueError):
+            native.exact_keys({**qualified, "centeral-provider": {}}, set(native.BINARIES), "binary set")
+        with self.assertRaises(ValueError):
+            native.exact_keys({name: row for name, row in qualified.items() if name != "centeral-folders"},
+                              set(native.BINARIES), "binary set")
+        template = (native.SOURCE / "native-desktop.PKGBUILD.in").read_text()
+        self.assertIn("'smallthingz.central-runtime>=0.1.0-2'", template)
+        self.assertIn("smallthingz.central-runtime>=0.1.0-2", native.RUNTIME_DEPS)
+        for field in ("conflicts", "replaces"):
+            value = template.split(field + "=(", 1)[1].split(")", 1)[0]
+            self.assertNotIn("smallthingz.central-runtime", value)
+
     def test_selected_graph_exact_features_and_ignores_inactive_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "src"

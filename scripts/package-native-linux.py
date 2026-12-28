@@ -22,9 +22,11 @@ FORMAT = "centeral.native-desktop-prebuilt.v2"
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
-BINARIES = ("centeral-provider", "centeral-qt", "centeral-account", "centeral-passwords")
+# Provider and ui-host are owned by smallthingz.central-runtime. The
+# account package owns the folder helper used by system file managers.
+BINARIES = ("centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords")
 RUNTIME_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1",
-                "bash", "coreutils", "systemd"]
+                "bash", "coreutils", "systemd", "smallthingz.central-runtime>=0.1.0-2"]
 # Exact selected public CentralPanel Apache and derived MIT grants.
 # If the selected source closure later changes, review additional notices rather
 # than silently substituting unrelated grants from the public UI checkout.

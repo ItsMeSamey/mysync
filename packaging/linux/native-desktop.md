@@ -1,18 +1,20 @@
 # Native unprivileged Centeral desktop package
 
 Separate from the legacy Iced/TUI and privileged VPN release. The native package
-includes the independent Provider executable, the account and password helpers,
+includes the account, password and folder helpers,
 the Qt account manager using the pinned shared UI, their actual source/license notices,
 two inert user units and the wake script.
 It does not auto-create an account, pair devices, turn on synchronization, or
 start/enable/reload a service. A desktop click launches only the Qt application.
-Users can start the provider and its wake consumer from the account window.
+Users can start the independent provider, owned by the separate required
+smallthingz.central-runtime package, and its wake consumer from the account window.
+The desktop package must not include or replace that runtime binary.
 Neither the package nor its recipe contains a privileged helper, polkit policy,
 installer hook, VPN, Iced frontend or Android artifact.
 
 The root-authorized isolated actual build owns the source/projection/lock,
 public vendor, shared-UI source and target toolchain proofs. It builds the
-four named executables exactly once as needed using the approved
+account-owned helpers exactly once as needed using the approved
 `desktop-provider-owner` root features with defaults off.
 No package source should infer product qualification from the earlier libtest
 harness. Verify pairing and login sync with synthetic data before release.
@@ -35,7 +37,7 @@ contains:
   reviewed exact native graph (canonical sorted selected package identity,
   name, version, source and sorted features; hash the compact JSON plus LF,
   see selected_graph());
-* `binaries` mapping exactly centeral-provider, centeral-account, centeral-passwords and
+* `binaries` mapping exactly centeral-folders, centeral-account, centeral-passwords and
   centeral-qt to `{"sha256": "...", "bytes": ...}`;
 * exact `unit_sha256`, `wake_unit_sha256` and `wake_script_sha256` for the
   reviewed `packaging/centeral-provider.service`,
@@ -49,7 +51,8 @@ contains:
 The package is `smallthingz.centeral` 0.1.0, one x86_64 Pacman source recipe
 generated with the exact immutable payload archive digest and no build step.
 The runtime dependencies are glibc, libgcc, libstdc++, qt6-base>=6.12.1,
-qt6-svg>=6.12.1, and bash, coreutils and systemd for the wake consumer.
+qt6-svg>=6.12.1, bash, coreutils and systemd for the wake consumer,
+and smallthingz.central-runtime>=0.1.0-2 for the independent provider.
 The target Qt 6.12.1 package owns the Wayland platform plugin; do not add the
 absent historical qt6-wayland package or the broad gcc-libs runtime meta-package.
 Verify actual direct/transitive ELF relocation and Qt Wayland plugin ownership

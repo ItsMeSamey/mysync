@@ -807,3 +807,7 @@ mod tests {
         assert!(retirement_outcome(Response::Applied, "original", 3, "session", 7).is_err());
     }
 }
+
+#[cfg(all(test, feature = "mesh-core", target_os = "linux"))]
+#[path = "folder_read_guarded_requester_tests.rs"]
+mod guarded_requester_tests;

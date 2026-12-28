@@ -1077,6 +1077,11 @@ impl Client {
                 | Request::WriteOwnAccountFolderIfCurrent{..}|Request::CloseOwnAccountFolderIfCurrent{..} => {
                 self.ensure_pinned_folder_endpoint()?
             }
+            Request::CheckOwnAccountFolderReadIfCurrent{selected,..}
+                | Request::WriteOwnAccountFolderReadIfCurrent{selected,..} => {
+                self.ensure_pinned_folder_endpoint()?;
+                selected.validate()?;
+            }
             Request::GetFolderPolicy(value) => {
                 self.ensure_pinned_folder_endpoint()?;
                 value.validate()?;
@@ -2380,6 +2385,16 @@ impl Client {
     pub async fn write_own_account_folder_if_current(&self,context:crate::protocol::OwnAccountFolderContext,payload:Vec<u8>)->Result<()> {
         if self.pinned_endpoint.is_none(){return Err(Error::Protocol("guarded folder requires pinned Provider".into()))}
         self.expect_applied(Request::WriteOwnAccountFolderIfCurrent{context,payload}).await
+    }
+    /// No-effect, atomic native observation of the exact original route and
+    /// selected catalog/resource READ ACL. Never obtains a new guard.
+    pub async fn check_own_account_folder_read_if_current(&self,context:crate::protocol::OwnAccountFolderContext,selected:crate::live_folder_catalog::ReadSelection)->Result<()> {
+        self.expect_applied(Request::CheckOwnAccountFolderReadIfCurrent{context,selected}).await
+    }
+    /// Read-only protocol request under the exact original selected scope;
+    /// native rechecks selection/access at actual reserved queue commit.
+    pub async fn write_own_account_folder_read_if_current(&self,context:crate::protocol::OwnAccountFolderContext,selected:crate::live_folder_catalog::ReadSelection,payload:Vec<u8>)->Result<()> {
+        self.expect_applied(Request::WriteOwnAccountFolderReadIfCurrent{context,selected,payload}).await
     }
     pub async fn close_own_account_folder_if_current(&self,context:crate::protocol::OwnAccountFolderContext)->Result<()> {
         if self.pinned_endpoint.is_none(){return Err(Error::Protocol("guarded folder requires pinned Provider".into()))}

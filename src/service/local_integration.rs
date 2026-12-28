@@ -1001,7 +1001,8 @@ fn classify(
         // A package's local resource grant is not remote live-folder authority.
         // Platform attachment/worker ownership is not exposed through Binder yet.
         BeginFolderRead(_) | FolderReadOutput(_) | GetFolderRead(_) | CloseFolderRead(_)
-        | RetireFolderReads(_) | WriteOwnAccountFolderIfCurrent{..} | CloseOwnAccountFolderIfCurrent{..} => {
+        | RetireFolderReads(_) | WriteOwnAccountFolderIfCurrent{..} | CloseOwnAccountFolderIfCurrent{..}
+        | CheckOwnAccountFolderReadIfCurrent{..} | WriteOwnAccountFolderReadIfCurrent{..} => {
             return Err(boxed_denied(
                 "Live-folder operations are not admitted for this package",
             ));

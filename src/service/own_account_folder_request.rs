@@ -150,17 +150,66 @@ fn message_matches(session: &SessionRecord, payload: &[u8]) -> bool {
                 value.parse::<u64>().ok() == Some(revision) && *value == revision.to_string()
             })
 }
+fn selected_read_current(state:&ServiceState,app:&str,context:&OwnAccountFolderContext,session:&SessionRecord,selected:&centeral_sdk::live_folder_catalog::ReadSelection)->bool {
+    let d=&selected.descriptor;
+    app==selected.resource.app_id
+        && session.protocol==wire::PROTOCOL
+        && context.write.expected_protocol==wire::PROTOCOL
+        && d.host_account==context.write.expected_account
+        && d.host_device==context.write.expected_peer_device
+        && session.metadata.get("centeral.live_folder.export_id")==Some(&d.export_id)
+        && session.metadata.get("centeral.live_folder.export_revision")==Some(&d.export_revision.to_string())
+        && folder_read_advertisement::reviewed_read_current(state,selected)
+}
+/// Actual no-effect original selected read query under the same native state
+/// lock. No new context, registration, grant, route/operation or worker.
+pub(super) async fn check_read(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection)->Response {
+    if service.local_package_owner.is_some() || service.native_execution_request.is_some(){return denied();}
+    let state=service.state.lock().await;
+    let Some((session,route))=authority(service,&state,app,&context) else{return denied();};
+    if !selected_read_current(&state,app,&context,&session,&selected){return denied();}
+    let accounts=service.peer_accounts.read().unwrap_or_else(|e|e.into_inner());
+    if !CenteralService::open_session_payload_allowed(&state,&session,&route,accounts.get(&route.peer),service.file_payload_received_hello.observed(&route.peer))
+        || !service.network.as_ref().is_some_and(|network|network.connection_generation(&route.peer)==Some(route.generation)) {
+        return denied();
+    }
+    Response::Applied
+}
 pub(super) async fn write(
     service: &CenteralService,
     app: &str,
     context: OwnAccountFolderContext,
     payload: Vec<u8>,
 ) -> Response {
+    write_inner(service,app,context,payload,None).await
+}
+pub(super) async fn write_read(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,payload:Vec<u8>)->Response {
+    // Only a typed read request; cleanup uses the separately retained original
+    // guarded wire Close/local Close, not a fresh or generic path.
+    if service.local_package_owner.is_some() || service.native_execution_request.is_some(){return denied();}
+    let mut decoder=RequestDecoder::default();
+    if payload.is_empty() || payload.len()>MAX_REQUEST_BYTES
+        || !decoder.push(&payload).is_ok_and(|messages|matches!(messages.as_slice(),[FolderMessage::Request{..}]))
+        || decoder.finish().is_err() {
+        return denied();
+    }
+    write_inner(service,app,context,payload,Some(selected)).await
+}
+async fn write_inner(
+    service: &CenteralService,
+    app: &str,
+    context: OwnAccountFolderContext,
+    payload: Vec<u8>,
+    selected: Option<centeral_sdk::live_folder_catalog::ReadSelection>,
+) -> Response {
     let (session, route) = {
         let state = service.state.lock().await;
         let Some((s, r)) = authority(service, &state, app, &context) else {
             return denied();
         };
+        if selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&s,selection)) {
+            return denied();
+        }
         if !message_matches(&s, &payload) {
             return rejected(
                 "folder_request_frame",
@@ -212,7 +261,8 @@ pub(super) async fn write(
         let Some((current, actual)) = authority(service, &state, app, &context) else {
             return denied();
         };
-        if current != session || !exact_route(&actual, &route) {
+        if current != session || !exact_route(&actual, &route)
+            || selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&current,selection)) {
             return denied();
         }
         let accounts = service

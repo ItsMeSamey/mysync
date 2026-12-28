@@ -20809,6 +20809,8 @@ impl Handler for CenteralService {
             }
             Request::WriteOwnAccountFolderIfCurrent {context,payload}=>own_account_folder_request::write(self,app_id,context,payload).await,
             Request::CloseOwnAccountFolderIfCurrent {context}=>own_account_folder_request::close(self,app_id,context).await,
+            Request::CheckOwnAccountFolderReadIfCurrent {context,selected}=>own_account_folder_request::check_read(self,app_id,context,selected).await,
+            Request::WriteOwnAccountFolderReadIfCurrent {context,selected,payload}=>own_account_folder_request::write_read(self,app_id,context,selected,payload).await,
 
             #[cfg(not(test))]
             Request::SessionWrite {

@@ -4,8 +4,10 @@
 
 use crate::app_unregister::AppRegistrationBinding;
 use crate::live_folder::{self as wire, FolderFrameDecoder, FolderReadOperation, FolderReadResult};
+use crate::live_folder_catalog::{ExportState, FolderCatalogEntry, ReadSelection};
 use crate::protocol::{
-    Event, EventRecord, SessionPeerRecord, SessionRecord, SessionStatus, SessionTransport,
+    Event, EventRecord, OwnAccountFolderContext, SessionPeerRecord, SessionRecord,
+    SessionStatus, SessionTransport, Target,
 };
 use crate::{Client, Endpoint, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -310,6 +312,61 @@ impl RequestContext {
     }
 }
 
+/// Immutable original reviewed discovery row and native outgoing context.
+/// This does not grant a folder or refresh authority; native independently
+/// checks the original session/registration/operation/generation at queue commit.
+struct GuardedRead {
+    selected: ReadSelection,
+    original: OwnAccountFolderContext,
+    close_entered: AtomicBool,
+}
+impl GuardedRead {
+    fn validate(context: &RequestContext, catalog: &FolderCatalogEntry, original: &OwnAccountFolderContext) -> Result<()> {
+        context.validate()?;
+        catalog.validate()?;
+        let d = &catalog.descriptor;
+        let w = &original.write;
+        if context.session.owner_app != "centeral.shared-folders"
+            || catalog.resource.key.app_id != context.session.owner_app
+            || !matches!(d.state, ExportState::Active)
+            || d.host_account != context.registration.account_public_key
+            || d.host_account != context.peer.account_public_key
+            || d.host_device != context.peer.device_id
+            || d.export_id != context.export_id
+            || d.export_revision != context.export_revision
+            || context.session.metadata.get("centeral.live_folder.export_id") != Some(&d.export_id)
+            || context.session.metadata.get("centeral.live_folder.export_revision") != Some(&d.export_revision.to_string())
+            || !matches!(&context.session.target, Target::Device { device_id } if device_id == &d.host_device)
+            || !original.operation.is_valid()
+            || original.registration != context.registration
+            || w.local_policy_revision.is_some()
+            || w.expected_account != d.host_account
+            || w.expected_local_device == d.host_device
+            || !AppRegistrationBinding::valid_account(&w.expected_local_device)
+            || w.session_id != context.session.id
+            || w.session_created_at != context.session.created_at
+            || w.expected_peer_device != d.host_device
+            || w.expected_protocol != wire::PROTOCOL
+            || !w.expected_initiated_by_local
+            || w.provider_generation.len() != 32
+            || !w.provider_generation.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || w.peer_transport_generation == 0
+        {
+            return Err(invalid("original reviewed own-account folder context changed"));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn same_catalog(&self, row: &FolderCatalogEntry) -> bool {
+        ReadSelection::from_entry(row).is_ok_and(|selected| selected==self.selected)
+    }
+    async fn verify(&self, client: &Client) -> Result<()> {
+        // Single native state-lock comparison of exact selected descriptor,
+        // resource READ ACL, registration/session/operation and live generation.
+        // No full catalog rescan per block and no new guard.
+        client.check_own_account_folder_read_if_current(self.original.clone(),self.selected.clone()).await
+    }
+}
 /// Stop may run independently of a blocked requester/UI delivery path. Success
 /// here means only the local Provider accepted Close, never worker/peer join.
 #[derive(Clone)]
@@ -317,14 +374,29 @@ pub struct RequestStop {
     client: Arc<Client>,
     session_id: String,
     stopped: Arc<AtomicBool>,
+    guarded: Option<Arc<GuardedRead>>,
 }
 impl RequestStop {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
-    pub async fn close(&self) -> Result<()> {
+    fn enter_close(&self) -> Result<()> {
         self.stopped.store(true, Ordering::Release);
+        if self.guarded.as_ref().is_some_and(|original|
+            original.close_entered.swap(true, Ordering::AcqRel)) {
+            return Err(invalid("original guarded folder close already entered"));
+        }
+        Ok(())
+    }
+    async fn close_entered(&self) -> Result<()> {
+        if let Some(original) = &self.guarded {
+            return self.client.close_own_account_folder_if_current(original.original.clone()).await;
+        }
         self.client.close_session(&self.session_id).await
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.enter_close()?;
+        self.close_entered().await
     }
     pub fn stop_admission(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -352,16 +424,53 @@ impl FolderRequester {
         opened: EventRecord,
     ) -> Result<Self> {
         context.validate()?;
-        let event_sequence = opened_sequence(&context.session, &opened)?;
         let client = Arc::new(Client::from_pinned_endpoint(
             context.session.owner_app.clone(),
             endpoint,
         )?);
+        Self::adopt_retained(client, context, opened, None).await
+    }
+    /// Opt-in direct desktop requester. The caller must already own the exact
+    /// native selected-Open observation and retained durable operation/context.
+    /// No new context is captured here, and no generic fallback or replacement
+    /// route can be adopted. Existing Android/external callers use adopt().
+    /// Initial native selected-Open admission is a separate prerequisite.
+    pub async fn adopt_own_account_from_original(
+        client: Arc<Client>,
+        context: RequestContext,
+        opened: EventRecord,
+        catalog: FolderCatalogEntry,
+        original: OwnAccountFolderContext,
+    ) -> Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err(invalid("direct desktop guarded read only"));
+        }
+        GuardedRead::validate(&context, &catalog, &original)?;
+        let selected=ReadSelection::from_entry(&catalog)?;
+        let guarded = Arc::new(GuardedRead { selected, original, close_entered: AtomicBool::new(false) });
+        Self::adopt_retained(client, context, opened, Some(guarded)).await
+    }
+    async fn adopt_retained(
+        client: Arc<Client>,
+        context: RequestContext,
+        opened: EventRecord,
+        guarded: Option<Arc<GuardedRead>>,
+    ) -> Result<Self> {
+        client.ensure_pinned_folder_endpoint()?;
+        context.validate()?;
+        if client.app_id() != context.session.owner_app.as_str() {
+            return Err(invalid("original folder requester app changed"));
+        }
+        let event_sequence = opened_sequence(&context.session, &opened)?;
         verify_context(&client, &context).await?;
+        if let Some(original) = &guarded {
+            original.verify(&client).await?;
+        }
         let stop = RequestStop {
             client: client.clone(),
             session_id: context.session.id.clone(),
             stopped: Arc::new(AtomicBool::new(false)),
+            guarded,
         };
         Ok(Self {
             context,
@@ -380,6 +489,29 @@ impl FolderRequester {
     }
     pub fn stop_handle(&self) -> RequestStop {
         self.stop.clone()
+    }
+    pub fn original_own_account_context(&self) -> Option<&OwnAccountFolderContext> {
+        self.stop.guarded.as_ref().map(|owner| &owner.original)
+    }
+    pub fn next_request_id(&self) -> Result<u64> {
+        if self.poisoned || self.stop.is_stopped() || self.completed != self.acknowledged
+            || self.next_request == u64::MAX {
+            return Err(invalid("original folder request identity unavailable"));
+        }
+        Ok(self.next_request)
+    }
+    async fn send_original(&self, payload: Vec<u8>) -> Result<()> {
+        if let Some(owner) = &self.stop.guarded {
+            self.client.write_own_account_folder_read_if_current(owner.original.clone(),owner.selected.clone(),payload).await
+        } else {
+            self.client.session_write(&self.context.session.id, payload).await
+        }
+    }
+    async fn verify_original(&self) -> Result<()> {
+        if let Some(owner) = &self.stop.guarded {
+            return owner.verify(&self.client).await;
+        }
+        verify_context(&self.client, &self.context).await
     }
     pub fn acknowledge(&mut self, request: u64) -> Result<()> {
         if request != self.completed || request <= self.acknowledged || self.poisoned {
@@ -402,10 +534,19 @@ impl FolderRequester {
                 acknowledged_through: self.acknowledged,
             },
         };
-        let sent = self
-            .client
-            .session_write(&self.context.session.id, message.encode()?)
-            .await;
+        if let Some(owner) = &self.stop.guarded {
+            // Reserve original wire/local close exactly once, shared with Stop.
+            // Cleanup is permitted under retained exact route even after READ
+            // ACL loss: wire Close is not a new read. No generic fallback.
+            self.stop.enter_close()?;
+            let sent = match message.encode() {
+                Ok(payload) => self.client.write_own_account_folder_if_current(owner.original.clone(),payload).await,
+                Err(error) => Err(error),
+            };
+            let closed = self.stop.close_entered().await;
+            return sent.and(closed);
+        }
+        let sent = self.client.session_write(&self.context.session.id, message.encode()?).await;
         let closed = self.stop.close().await;
         sent.and(closed)
     }
@@ -444,7 +585,7 @@ impl FolderRequester {
         id: u64,
         operation: RequestOperation,
     ) -> Result<Vec<FolderReadResult>> {
-        verify_context(&self.client, &self.context).await?;
+        self.verify_original().await?;
         if self.stop.is_stopped() {
             return Err(invalid("live folder requester stopped"));
         }
@@ -456,9 +597,7 @@ impl FolderRequester {
             acknowledged_through: self.acknowledged,
             operation: operation.clone(),
         };
-        self.client
-            .session_write(&self.context.session.id, request.encode()?)
-            .await?;
+        self.send_original(request.encode()?).await?;
         let admitted = operation.provider_operation()?;
         let mut progress = 0;
         let mut sequence = 1;
@@ -504,7 +643,7 @@ impl FolderRequester {
             }
             if completed {
                 std::mem::take(&mut self.decoder).finish()?;
-                verify_context(&self.client, &self.context).await?;
+                self.verify_original().await?;
                 if self.stop.is_stopped() {
                     return Err(invalid("live folder requester stopped"));
                 }
@@ -694,4 +833,73 @@ mod tests {
         other.id = "replacement".into();
         assert!(opened_sequence(&other, &accepted).is_err());
     }
+    #[test]
+    fn guarded_read_requires_exact_selected_resource_export_and_native_owner_shape() {
+        use crate::live_folder_catalog::ExportDescriptor;
+        use crate::protocol::{AppRecord, ResourceKey, ResourceKind, ResourceRecord, SessionOperationId, SessionWriteContext};
+        let app = "centeral.shared-folders".to_string();
+        let account = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let local = "c".repeat(64);
+        let public_key = "d".repeat(64);
+        let registration = AppRegistrationBinding {
+            account_public_key: account.clone(), provider_instance: "e".repeat(32),
+            app: AppRecord { id: app.clone(), display_name: "Owned fixture".into(), protocols: vec![wire::PROTOCOL.into()] },
+            registration_revision: "owned-revision".into(),
+        };
+        let context = RequestContext {
+            registration: registration.clone(),
+            session: SessionRecord {
+                id: "owned-session".into(), owner_app: app.clone(), target: Target::Device { device_id: peer.clone() },
+                protocol: wire::PROTOCOL.into(), transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open, metadata: std::collections::BTreeMap::from([
+                    ("centeral.live_folder.export_id".into(), "owned-export".into()),
+                    ("centeral.live_folder.export_revision".into(), "1".into()),
+                ]), created_at: 1,
+            },
+            peer: SessionPeerRecord { session_id: "owned-session".into(), account_public_key: account.clone(),
+                device_id: peer.clone(), initiated_by_local: true },
+            export_id: "owned-export".into(), export_revision: 1,
+        };
+        let catalog = FolderCatalogEntry {
+            resource: ResourceRecord {
+                key: ResourceKey { app_id: app, resource_id: "owned-folder".into() },
+                display_name: "Owned fixtures".into(), kind: ResourceKind::BlobStore,
+                metadata: Default::default(), public_key: public_key.clone(),
+            },
+            descriptor: ExportDescriptor { version: 1, export_id: "owned-export".into(), export_revision: 1,
+                protocol: wire::PROTOCOL.into(), host_account: account.clone(), host_device: peer.clone(),
+                resource_public_key: public_key.clone(), root: wire::ROOT_HANDLE.into(), state: ExportState::Active },
+        };
+        let original = OwnAccountFolderContext {
+            write: SessionWriteContext { provider_generation:"f".repeat(32), local_policy_revision:None,
+                expected_account:account, expected_local_device:local, session_id:"owned-session".into(), session_created_at:1,
+                expected_peer_device:peer, expected_protocol:wire::PROTOCOL.into(), expected_initiated_by_local:true, peer_transport_generation:2 },
+            registration, operation:SessionOperationId { namespace:"2".repeat(32), sequence:1 }
+        };
+        assert!(GuardedRead::validate(&context,&catalog,&original).is_ok());
+        let owner = GuardedRead { selected:ReadSelection::from_entry(&catalog).unwrap(), original:original.clone(), close_entered:AtomicBool::new(false) };
+        assert!(owner.same_catalog(&catalog));
+        let mut row = catalog.clone(); row.resource.display_name = "Different UI label".into(); assert!(owner.same_catalog(&row));
+        row.resource.key.resource_id = "other-folder".into(); assert!(!owner.same_catalog(&row));
+        row = catalog.clone(); row.descriptor.export_revision += 1; assert!(!owner.same_catalog(&row));
+        assert!(GuardedRead::validate(&context,&row,&original).is_err());
+        row = catalog.clone(); row.descriptor.state = ExportState::Stopped; assert!(GuardedRead::validate(&context,&row,&original).is_err());
+        row = catalog.clone(); row.descriptor.host_device = "3".repeat(64); assert!(GuardedRead::validate(&context,&row,&original).is_err());
+        let mut changed = original.clone(); changed.write.provider_generation = "f".repeat(64);
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        changed = original.clone(); changed.write.local_policy_revision = Some(1);
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        changed = original.clone(); changed.write.session_created_at += 1;
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        changed = original.clone(); changed.registration.registration_revision = "replacement".into();
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        changed = original.clone(); changed.operation.namespace = "unknown".into();
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        changed = original.clone(); changed.write.expected_peer_device = "4".repeat(64);
+        assert!(GuardedRead::validate(&context,&catalog,&changed).is_err());
+        assert!(!owner.close_entered.swap(true, Ordering::AcqRel));
+        assert!(owner.close_entered.swap(true, Ordering::AcqRel));
+    }
+
 }

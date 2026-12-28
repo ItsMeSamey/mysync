@@ -576,6 +576,23 @@ fn state_descriptor<'a>(
         .get(entity)
         .and_then(|hosts| hosts.get(host))
 }
+/// Verify a caller's identity-only selected read against actual current
+/// account/resource/catalog state. The caller already holds ServiceState.
+pub(super) fn reviewed_read_current(state:&ServiceState,selected:&centeral_sdk::live_folder_catalog::ReadSelection)->bool {
+    if selected.validate().is_err() || state.pending_resource_deletions.contains(&selected.resource) {
+        return false;
+    }
+    let mut resources=state.resources.iter().filter(|r|r.key==selected.resource);
+    let Some(resource)=resources.next() else {return false;};
+    if resources.next().is_some() || resource.public_key!=selected.public_key {return false;}
+    let entity=resource_entity_id(&resource.key);
+    let Some(owner)=state.resource_owners.get(&entity) else {return false;};
+    let descriptor=&selected.descriptor;
+    descriptor.state==ExportState::Active
+        && valid_for(&descriptor.host_device,descriptor,resource,owner)
+        && state_descriptor(state,&entity,&descriptor.host_device)==Some(descriptor)
+        && resource_access::current_access(state,resource).can_read
+}
 fn merge_uploads(
     current: Option<&UploadHosts>,
     incoming: &UploadHosts,

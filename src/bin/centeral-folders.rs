@@ -498,8 +498,15 @@ mod volume;
 #[cfg(target_os = "linux")]
 #[path = "folders/linked_upload_v1.rs"]
 mod linked_upload_v1;
+#[cfg(target_os = "linux")]
+#[path = "folders/linked_devices_v1.rs"]
+mod linked_devices_v1;
 
 async fn run() -> R<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--linked-devices-v1"]) {
+        return linked_devices_v1::run().await.map_err(Into::into);
+    }
     #[cfg(target_os = "linux")]
     if std::env::args().skip(1).eq(["--linked-upload-v1"]) {
         return linked_upload_v1::run(false).await.map_err(Into::into);

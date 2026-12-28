@@ -1402,6 +1402,8 @@ pub enum Request {
     },
     WriteOwnAccountFolderIfCurrent {context:OwnAccountFolderContext,payload:Vec<u8>},
     CloseOwnAccountFolderIfCurrent {context:OwnAccountFolderContext},
+    CheckOwnAccountFolderReadIfCurrent { context: OwnAccountFolderContext, selected: crate::live_folder_catalog::ReadSelection },
+    WriteOwnAccountFolderReadIfCurrent { context: OwnAccountFolderContext, selected: crate::live_folder_catalog::ReadSelection, payload: Vec<u8> },
     SessionSendDatagram {
         session_id: String,
         payload: Vec<u8>,

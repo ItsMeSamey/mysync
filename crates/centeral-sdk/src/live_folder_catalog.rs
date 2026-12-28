@@ -92,6 +92,34 @@ impl FolderCatalogEntry {
         Ok(())
     }
 }
+/// Identity-only original selected read export. No resource metadata, paths,
+/// ACL assertion or reconstructed review. Native independently checks the exact
+/// current catalog and resource reader access with the retained session guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadSelection {
+    pub resource: crate::protocol::ResourceKey,
+    pub public_key: String,
+    pub descriptor: ExportDescriptor,
+}
+impl ReadSelection {
+    pub fn from_entry(entry: &FolderCatalogEntry) -> Result<Self> {
+        entry.validate()?;
+        let selected = Self {resource:entry.resource.key.clone(),public_key:entry.resource.public_key.clone(),descriptor:entry.descriptor.clone()};
+        selected.validate()?;
+        Ok(selected)
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.descriptor.validate()?;
+        if self.descriptor.state != ExportState::Active
+            || self.public_key != self.descriptor.resource_public_key
+            || !crate::protocol::validate_app_id(&self.resource.app_id)
+            || !crate::protocol::validate_resource_id(&self.resource.resource_id) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

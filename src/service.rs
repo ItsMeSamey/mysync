@@ -509,7 +509,7 @@ pub use local_integration::{
 mod folder_read;
 mod folder_read_audience;
 mod folder_read_policy;
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "android", feature = "mesh-core")))]
 mod legacy_folder_policy;
 #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
 mod legacy_folder_ingress;
@@ -519,6 +519,9 @@ mod folder_read_advertisement;
 mod folder_stop_notification;
 pub use folder_stop_notification::PendingWithdrawal as FolderPendingWithdrawal;
 mod folder_read_platform;
+mod legacy_folder_reservations;
+#[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+mod legacy_folder_platform;
 pub use folder_read_platform::{
     FolderExportIdentity, FolderHostEvents, FolderPolicyRootProof, FolderProviderClosure,
     FolderReadController, FolderReadLease, FolderRetirementOutcome, FolderRootReview,
@@ -688,6 +691,17 @@ mod publication_timing;
 
 const MAX_SERVICE_REGISTRY_BYTES: usize = 512 * 1024 * 1024;
 const ENCRYPTED_REGISTRY_V2_MAGIC: &[u8; 6] = b"CTRAL2";
+// Scoped typed authority state cannot be downgraded into an old reader
+// that ignores unknown fields. Same existing framing/cipher; version-specific
+// authenticated domains prevent relabeling the fenced registry as CTRAL2.
+const SCOPED_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL3";
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RegistryFormat { V2, ScopedV3 }
+impl RegistryFormat {
+    fn magic(self)->&'static [u8;6]{match self {Self::V2=>ENCRYPTED_REGISTRY_V2_MAGIC,Self::ScopedV3=>SCOPED_REGISTRY_MAGIC}}
+    fn data_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-data",Self::ScopedV3=>b"centeral-registry-v3-scoped-data"}}
+    fn final_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-final",Self::ScopedV3=>b"centeral-registry-v3-scoped-final"}}
+}
 const ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES: usize = 16;
 const ENCRYPTED_REGISTRY_V2_CHUNK_BYTES: usize = 1024 * 1024;
 const ENCRYPTED_REGISTRY_V2_TAG_BYTES: usize = 16;
@@ -1427,17 +1441,17 @@ fn encrypted_registry_v2_nonce(
     nonce
 }
 
-fn encrypted_registry_v2_data_aad(index: u64, len: u32) -> Vec<u8> {
+fn encrypted_registry_data_aad(format:RegistryFormat,index: u64, len: u32) -> Vec<u8> {
     let mut aad = Vec::with_capacity(32);
-    aad.extend_from_slice(b"centeral-registry-v2-data");
+    aad.extend_from_slice(format.data_domain());
     aad.extend_from_slice(&index.to_be_bytes());
     aad.extend_from_slice(&len.to_be_bytes());
     aad
 }
 
-fn encrypted_registry_v2_final_aad(chunk_count: u64, plaintext_bytes: u64) -> Vec<u8> {
+fn encrypted_registry_final_aad(format:RegistryFormat,chunk_count: u64, plaintext_bytes: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(40);
-    aad.extend_from_slice(b"centeral-registry-v2-final");
+    aad.extend_from_slice(format.final_domain());
     aad.extend_from_slice(&chunk_count.to_be_bytes());
     aad.extend_from_slice(&plaintext_bytes.to_be_bytes());
     aad
@@ -1446,6 +1460,7 @@ fn encrypted_registry_v2_final_aad(chunk_count: u64, plaintext_bytes: u64) -> Ve
 struct EncryptedRegistryV2Writer<W> {
     inner: W,
     cipher: XChaCha20Poly1305,
+    format:RegistryFormat,
     nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
     chunk: Vec<u8>,
     chunk_index: u64,
@@ -1455,19 +1470,22 @@ struct EncryptedRegistryV2Writer<W> {
 }
 
 impl<W: Write> EncryptedRegistryV2Writer<W> {
-    fn new(mut inner: W, key: &[u8; 32], limit: usize) -> std::io::Result<Self> {
+    #[cfg(test)]
+    fn new(inner:W,key:&[u8;32],limit:usize)->std::io::Result<Self>{Self::new_with_format(inner,key,limit,RegistryFormat::V2)}
+    fn new_with_format(mut inner: W, key: &[u8; 32], limit: usize,format:RegistryFormat) -> std::io::Result<Self> {
         let nonce_prefix = rand::random::<[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES]>();
-        let header_bytes = ENCRYPTED_REGISTRY_V2_MAGIC.len() + nonce_prefix.len();
+        let header_bytes = format.magic().len() + nonce_prefix.len();
         if header_bytes > limit {
             return Err(std::io::Error::other(
                 "encrypted registry size limit exceeded",
             ));
         }
-        inner.write_all(ENCRYPTED_REGISTRY_V2_MAGIC)?;
+        inner.write_all(format.magic())?;
         inner.write_all(&nonce_prefix)?;
         Ok(Self {
             inner,
             cipher: XChaCha20Poly1305::new(key.into()),
+            format,
             nonce_prefix,
             chunk: Vec::with_capacity(ENCRYPTED_REGISTRY_V2_CHUNK_BYTES),
             chunk_index: 0,
@@ -1499,7 +1517,7 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
         let len = u32::try_from(self.chunk.len())
             .map_err(|_| std::io::Error::other("encrypted registry chunk is too large"))?;
         let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
-        let aad = encrypted_registry_v2_data_aad(self.chunk_index, len);
+        let aad = encrypted_registry_data_aad(self.format,self.chunk_index, len);
         let tag = xchacha_encrypt_detached(&self.cipher, &nonce, &aad, &mut self.chunk)
             .map_err(|_| std::io::Error::other("encrypt service registry chunk"))?;
         let frame_bytes = 4usize
@@ -1527,7 +1545,7 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
     fn finish(mut self) -> std::io::Result<W> {
         self.flush_chunk()?;
         let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
-        let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
+        let aad = encrypted_registry_final_aad(self.format,self.chunk_index, self.plaintext_bytes);
         let mut empty = [];
         let tag = xchacha_encrypt_detached(&self.cipher, &nonce, &aad, &mut empty)
             .map_err(|_| std::io::Error::other("encrypt service registry final marker"))?;
@@ -1565,6 +1583,7 @@ impl<W: Write> Write for EncryptedRegistryV2Writer<W> {
 struct EncryptedRegistryV2Reader<R> {
     inner: R,
     cipher: XChaCha20Poly1305,
+    format:RegistryFormat,
     nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
     chunk: Vec<u8>,
     offset: usize,
@@ -1578,10 +1597,12 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
         inner: R,
         key: &[u8; 32],
         nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
+        format:RegistryFormat,
     ) -> Self {
         Self {
             inner,
             cipher: XChaCha20Poly1305::new(key.into()),
+            format,
             nonce_prefix,
             chunk: Vec::new(),
             offset: 0,
@@ -1612,7 +1633,7 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
         Self::read_exact_or_truncated(&mut self.inner, &mut tag)?;
         let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
         if len == 0 {
-            let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
+            let aad = encrypted_registry_final_aad(self.format,self.chunk_index, self.plaintext_bytes);
             let mut empty = [];
             xchacha_decrypt_detached(&self.cipher, &nonce, &aad, &mut empty, &tag).map_err(
                 |_| {
@@ -1640,7 +1661,7 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
         }
         self.chunk.resize(len, 0);
         Self::read_exact_or_truncated(&mut self.inner, &mut self.chunk)?;
-        let aad = encrypted_registry_v2_data_aad(self.chunk_index, len as u32);
+        let aad = encrypted_registry_data_aad(self.format,self.chunk_index, len as u32);
         xchacha_decrypt_detached(&self.cipher, &nonce, &aad, &mut self.chunk, &tag).map_err(
             |_| {
                 std::io::Error::other(
@@ -3410,6 +3431,14 @@ struct ServiceState {
     sessions: Vec<SessionRecord>,
     #[serde(default)]
     session_routes: reserved_admission::SessionRouteStorage,
+    // Native migration fence and cleanup debt, never restartable authority.
+    // Decode on every platform build to retain typed raw-path guard after cold open.
+    #[serde(default,skip_serializing_if="legacy_folder_reservations::NamespaceFences::is_empty")]
+    legacy_host_namespaces: legacy_folder_reservations::NamespaceFences,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    legacy_host_root: Option<legacy_folder_reservations::RootDebt>,
+    #[serde(default,skip_serializing_if="legacy_folder_reservations::SessionDebts::is_empty")]
+    legacy_host_sessions: legacy_folder_reservations::SessionDebts,
     #[serde(default)]
     tcp_v2_sessions: BTreeMap<String, tcp_v2_bridge::Stored>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4190,6 +4219,8 @@ pub struct CenteralService {
     tcp_v2: Arc<tcp_v2_bridge::Bridge>,
     persistent_udp: Arc<persistent_udp::Registry>,
     folder_reads: Arc<folder_read::Registry>,
+    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+    legacy_host: Arc<std::sync::OnceLock<Arc<legacy_folder_platform::LegacyHostFacade>>>,
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     folder_linux: Arc<folder_read_linux::Registry>,
     udp_forward_inputs: Arc<Mutex<HashMap<String, persistent_udp::Ingress>>>,
@@ -4319,7 +4350,8 @@ impl CenteralService {
         {
             return Err("persisted device registry has no capacity for the current device".into());
         }
-        let mut dirty = sanitize_persisted_events(&mut state);
+        let mut dirty = legacy_folder_reservations::recover_cold(&mut state)?;
+        dirty |= sanitize_persisted_events(&mut state);
         state.next_event_sequence = state
             .next_event_sequence
             .max(unix_millis().saturating_mul(1_000_000));
@@ -4506,6 +4538,8 @@ impl CenteralService {
             tcp_v2,
             persistent_udp: Arc::default(),
             folder_reads: Arc::default(),
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            legacy_host: Arc::default(),
             #[cfg(all(target_os = "linux", feature = "desktop"))]
             folder_linux: Arc::default(),
             udp_forward_inputs: Arc::default(),
@@ -5694,6 +5728,16 @@ impl CenteralService {
                     && Self::app_accepts_protocol(&state, &app_id, &session.protocol)
                     && self.incoming_target_is_current(&state, peer, &admitted_account, &session.target)
                 {
+                    if legacy_folder_reservations::blocks_request(&state,&app_id,&session,&admitted_account) {
+                        #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                        if let Some(facade)=self.legacy_host.get() {
+                            if let legacy_folder_platform::RequestDisposition::Consumed=
+                                facade.persist_offer(self,&mut state,peer,&admitted_account,&session) {return}
+                        }
+                        drop(state);
+                        legacy_folder_reservations::reject_reserved_request(self,peer,&app_id,&session,&admitted_account).await;
+                        return;
+                    }
                     let existing_session = state
                         .sessions
                         .iter()
@@ -5765,6 +5809,13 @@ impl CenteralService {
                     || session_id.is_empty()
                     || session_id.len() > MAX_SESSION_ID_BYTES
                 {
+                    return;
+                }
+                if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                    if let Some(facade)=self.legacy_host.get(){
+                        facade.peer_state(self,&mut state,&app_id,&session_id,peer,status);
+                    }
                     return;
                 }
                 let Some(index) = state
@@ -5890,6 +5941,15 @@ impl CenteralService {
                                 }
                     });
                 if !valid {
+                    return;
+                }
+                if legacy_folder_reservations::blocks(&state,&app_id,&session_id){
+                    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                    if let Some(facade)=self.legacy_host.get(){
+                        if matches!(facade.receive(self,&state,session,peer,&payload,datagram),legacy_folder_platform::RequestDisposition::CloseOriginal){
+                            drop(state);facade.close_bad_frame(self,peer,&session_id).await;return;
+                        }
+                    }
                     return;
                 }
                 #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
@@ -7486,6 +7546,7 @@ impl CenteralService {
                 .enumerate()
                 .filter(|(_, session)| {
                     !pinned.contains(&session.id)
+                        && !state.legacy_host_sessions.contains(&session.id)
                         && matches!(
                             session.status,
                             SessionStatus::Rejected | SessionStatus::Closed
@@ -7509,6 +7570,7 @@ impl CenteralService {
             .enumerate()
             .filter(|(_, session)| {
                 !pinned.contains(&session.id)
+                    && !state.legacy_host_sessions.contains(&session.id)
                     && matches!(
                         session.status,
                         SessionStatus::Rejected | SessionStatus::Closed
@@ -7820,6 +7882,9 @@ impl CenteralService {
         let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
         let pending = {
             let state = self.state.lock().await;
+            if legacy_folder_reservations::blocks(&state,&expected.owner_app,&expected.id) {
+                return Err("typed legacy host requires original reply ticket".into());
+            }
             let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
             let capable = match wire {
                 OpenSessionWire::Json => true,
@@ -8486,6 +8551,9 @@ impl CenteralService {
         app_id: &str,
     ) -> bool {
         let state = self.state.lock().await;
+        if legacy_folder_reservations::blocks(&state,app_id,session_id) {
+            return false;
+        }
         let session = state.sessions.iter().find(|session| {
             session.id == session_id
                 && session.owner_app == app_id
@@ -8501,15 +8569,15 @@ impl CenteralService {
         })
     }
 
-    async fn replay_sessions_for_peer(&self, peer: [u8; 32]) -> Result<(), String> {
-        // Retain only identities. Incoming session changes now progress during
-        // replay, so classify the current route immediately before each send.
-        let session_ids = {
+    async fn replay_session_ids_for_peer(&self,peer:[u8;32])->Vec<String>{
             let state = self.state.lock().await;
             state
                 .sessions
                 .iter()
                 .filter(|session| {
+                    if legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) {
+                        return false;
+                    }
                     state.session_routes.get(&session.id).is_some_and(|routes| {
                         routes.iter().any(|route| {
                             self.session_route_matches_peer(route, &session.target, peer)
@@ -8518,7 +8586,10 @@ impl CenteralService {
                 })
                 .map(|session| session.id.clone())
                 .collect::<Vec<_>>()
-        };
+    }
+    async fn replay_sessions_for_peer(&self, peer: [u8; 32]) -> Result<(), String> {
+        // Retain only identities. Classify exact current route again before send.
+        let session_ids=self.replay_session_ids_for_peer(peer).await;
         for session_id in session_ids {
             let _operation_dispatch = self
                 .session_operation_guard_for_session(&session_id, None)
@@ -8536,6 +8607,9 @@ impl CenteralService {
                 else {
                     continue;
                 };
+                if legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) {
+                    continue;
+                }
                 let Some(route) = state.session_routes.get(&session_id).and_then(|routes| {
                     routes
                         .iter()
@@ -16476,6 +16550,9 @@ impl CenteralService {
             );
         }
         let mut state = self.state.lock().await;
+        if legacy_folder_reservations::blocks(&state,app_id,session_id) {
+            return rejected("legacy_folder_owner","Typed legacy host transition requires original owner ticket");
+        }
         if let Some(authority) = udp_authority {
             if let Err(error) = self.validate_udp_child_authority(&state, app_id, authority, false)
             {
@@ -16577,6 +16654,9 @@ impl CenteralService {
             };
             if context.as_ref().is_some_and(|expected| datagram || self.current_session_write_context(&state, app_id, &session_id).as_ref() != Some(expected)) {
                 return rejected("session_write_context_changed", "review the exact current own-account session and provider again");
+            }
+            if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                return rejected("legacy_folder_owner","Typed legacy host output requires original read ticket");
             }
             if Self::folder_generic_write_forbidden(&state, app_id, &session_id) {
                 return rejected(
@@ -20321,6 +20401,9 @@ impl Handler for CenteralService {
             }
             Request::GetSession { session_id } => {
                 let state = self.state.lock().await;
+                if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                    return rejected("not_found","application session does not exist");
+                }
                 if !state.apps.iter().any(|app| app.id == app_id) {
                     return rejected("not_registered", "application is not registered");
                 }
@@ -20336,6 +20419,9 @@ impl Handler for CenteralService {
             #[cfg(not(test))]
             Request::GetSessionPeer { session_id } => {
                 let state = self.state.lock().await;
+                if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                    return rejected("not_found","application session does not exist");
+                }
                 if !state
                     .sessions
                     .iter()
@@ -20372,6 +20458,9 @@ impl Handler for CenteralService {
             Request::GetSessionPeer { session_id } => {
                 let response = async {
                     let state = self.state.lock().await;
+                    if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                        return rejected("not_found","application session does not exist");
+                    }
                     if !state
                         .sessions
                         .iter()
@@ -20451,6 +20540,9 @@ impl Handler for CenteralService {
             }
             Request::GetSessionWriteContext { session_id } => {
                 let state = self.state.lock().await;
+                if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
+                    return rejected("legacy_folder_owner","Typed legacy host context is private");
+                }
                 match self.current_session_write_context(&state, app_id, &session_id) {
                     Some(context) => Response::SessionWriteContext(context),
                     None => rejected("session_write_context_unavailable", "no exact open own-account reliable session route"),
@@ -21021,6 +21113,8 @@ impl Drop for ServiceRuntimeTasks {
     fn drop(&mut self) {
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
+            #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+            if let Some(facade)=service.legacy_host.get(){let _=facade.retire_provider();}
         }
         if let Some(service) = &self.local_integration_service {
             service.local_integrations.close_admission();
@@ -21127,6 +21221,8 @@ impl ServiceRuntime {
             Box::pin(async move {
                 if let Some(service) = &tasks.managed_service {
                     service.managed_peer_reports.reset(true);
+                    #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                    if let Some(facade)=service.legacy_host.get(){facade.retire_provider()?;}
                 }
                 tasks.folder_reads.stop();
                 #[cfg(all(target_os = "linux", feature = "desktop"))]
@@ -21147,6 +21243,9 @@ impl ServiceRuntime {
                 if let Some(barrier) = before_stop {
                     barrier().await?;
                 }
+                #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
+                if let Some(service)=&tasks.managed_service
+                    && let Some(facade)=service.legacy_host.get(){facade.require_settled()?;}
                 #[cfg(all(windows, feature = "linux-vpn"))]
                 windows_adapter_launcher::after_provider_shutdown(&tasks.windows_adapter_launch)
                     .await?;
@@ -23061,6 +23160,12 @@ fn next_event_record(
     event: Arc<Event>,
     event_encoded_bytes: usize,
 ) -> Option<StoredEventRecord> {
+    // Terminal generic route cleanup may visit native typed host rows. Never
+    // expose an exact reserved session through the generic app event queues,
+    // including rollback-aware pushes and broadcasts, on any provider build.
+    if legacy_folder_reservations::is_reserved_event(&event, &state.legacy_host_sessions) {
+        return None;
+    }
     let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
         tracing::error!("event sequence exhausted; refusing to emit duplicate event id");
         return None;
@@ -27033,7 +27138,8 @@ fn valid_session_route_shape(route: &SessionRoute) -> bool {
 }
 
 fn valid_persisted_state_shape(state: &ServiceState) -> bool {
-    if !managed_sync_runtime::valid_cycles(state) || !app_unregister::valid_state(state) {
+    if !managed_sync_runtime::valid_cycles(state) || !app_unregister::valid_state(state)
+        || !legacy_folder_reservations::valid_state(state) {
         return false;
     }
     if !valid_account_state_shape(
@@ -27939,6 +28045,12 @@ impl<'de> Deserialize<'de> for GuardedServiceState {
     }
 }
 
+fn registry_scope_matches_format(state:ServiceState,scoped:bool)->Result<ServiceState,String>{
+    if legacy_folder_reservations::requires_guarded_format(&state)!=scoped {
+        return Err("service registry scope requires its authenticated guarded format".into())
+    }
+    Ok(state)
+}
 fn decode_registry_file(
     mut file: std::fs::File,
     key: Option<&[u8; 32]>,
@@ -27965,7 +28077,8 @@ fn decode_registry_file(
         }
         prefix_len += read;
     }
-    if prefix_len == prefix.len() && &prefix == ENCRYPTED_REGISTRY_V2_MAGIC {
+    if prefix_len == prefix.len() && (&prefix == ENCRYPTED_REGISTRY_V2_MAGIC || &prefix==SCOPED_REGISTRY_MAGIC) {
+        let format=if &prefix==SCOPED_REGISTRY_MAGIC {RegistryFormat::ScopedV3}else{RegistryFormat::V2};
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         let mut nonce_prefix = [0_u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES];
         file.read_exact(&mut nonce_prefix).map_err(|error| {
@@ -27975,10 +28088,10 @@ fn decode_registry_file(
                 format!("read service registry header: {error}")
             }
         })?;
-        let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix);
-        return serde_json::from_reader::<_, GuardedServiceState>(reader)
-            .map(|decoded| decoded.0)
-            .map_err(|error| format!("decode service registry: {error}"));
+        let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix,format);
+        let decoded=serde_json::from_reader::<_,GuardedServiceState>(reader)
+            .map_err(|error|format!("decode service registry: {error}"))?;
+        return registry_scope_matches_format(decoded.0,format==RegistryFormat::ScopedV3);
     }
     if prefix_len == prefix.len() && &prefix == b"CTRAL1" {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
@@ -28012,9 +28125,9 @@ fn decode_registry_file(
             &tag,
         )
         .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
-        return serde_json::from_slice::<GuardedServiceState>(&bytes[HEADER_BYTES..plaintext_end])
-            .map(|decoded| decoded.0)
-            .map_err(|error| format!("decode service registry: {error}"));
+        let decoded=serde_json::from_slice::<GuardedServiceState>(&bytes[HEADER_BYTES..plaintext_end])
+            .map_err(|error|format!("decode service registry: {error}"))?;
+        return registry_scope_matches_format(decoded.0,false);
     }
     if key.is_some() {
         return Err("service registry is not authenticated for this account".into());
@@ -28025,9 +28138,9 @@ fn decode_registry_file(
     // registry that may approach the 512 MiB persisted-state ceiling.
     let prefix_reader = std::io::Cursor::new(&prefix[..prefix_len]);
     let remaining_limit = (MAX_SERVICE_REGISTRY_BYTES + 1).saturating_sub(prefix_len) as u64;
-    serde_json::from_reader::<_, GuardedServiceState>(prefix_reader.chain(file.take(remaining_limit)))
-        .map(|decoded| decoded.0)
-        .map_err(|error| format!("decode service registry: {error}"))
+    let decoded=serde_json::from_reader::<_, GuardedServiceState>(prefix_reader.chain(file.take(remaining_limit)))
+        .map_err(|error| format!("decode service registry: {error}"))?;
+    registry_scope_matches_format(decoded.0,false)
 }
 
 fn persist_state(
@@ -28035,6 +28148,8 @@ fn persist_state(
     state: &ServiceState,
     key: Option<&[u8; 32]>,
 ) -> Result<(), String> {
+    let scoped=legacy_folder_reservations::requires_guarded_format(state);
+    if scoped && key.is_none(){return Err("scoped service registry requires authenticated state key".into())}
     let path = state_path(base_path);
     let parent = path
         .parent()
@@ -28067,7 +28182,7 @@ fn persist_state(
             publication_timing::start(base_path, publication_timing::Stage::SerializeAndWrite);
         if let Some(key) = key {
             let mut writer =
-                EncryptedRegistryV2Writer::new(&mut file, key, MAX_SERVICE_REGISTRY_BYTES)
+                EncryptedRegistryV2Writer::new_with_format(&mut file, key, MAX_SERVICE_REGISTRY_BYTES,if scoped{RegistryFormat::ScopedV3}else{RegistryFormat::V2})
                     .map_err(|error| format!("initialize encrypted registry: {error}"))?;
             serde_json::to_writer(&mut writer, state).map_err(|error| {
                 format!(

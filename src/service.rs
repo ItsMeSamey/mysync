@@ -29049,6 +29049,8 @@ mod tests {
     include!("service/bettermail_framed_context_tests.rs");
     #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
     include!("service/direct_sender_pair_tests.rs");
+    #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+    include!("service/direct_sender_cli_tests.rs");
     include!("service/enrollment_control_v1_tests.rs");
 
     #[test]

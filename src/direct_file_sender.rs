@@ -602,7 +602,7 @@ pub(crate) mod tests {
     use centeral_sdk::{file_transfer::TransferBinding, file_transfer_storage::FileReceiver};
     use crate::service::loopback_goodput::{GoodputSide, OwnedGoodputPair};
 
-    async fn receive_one(client: &Client, root: PathBuf, account: String,
+    pub(crate) async fn receive_one(client: &Client, root: PathBuf, account: String,
                          expected_sender: String, bytes: Vec<u8>) -> Result<(), String> {
         let mut after = 0;
         let session = 'outer: loop {

@@ -195,3 +195,229 @@ async fn actual_encrypted_remote_new_winner_pulses_only_current_subscription() {
         Err(_)=>panic!("Owned encrypted wake fixture deadline"),
     }
 }
+
+// Add to service/local_typed_api_integration_tests.rs when private provider
+// selected graph includes desktop-native-control. Existing OwnedChild retained.
+#[cfg(feature = "desktop-native-control")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires exact native Control ABI probe/DSO in owned UID namespace"]
+async fn actual_control_mode5_public_abi_paired_and_owner_generation() {
+    use crate::service::loopback_goodput::paired_fixture::OwnedMeshPair;
+    use std::os::unix::fs::MetadataExt;
+    const APP: &str = "app.smallthingz.control";
+    const RESOURCE: &str = "account-only-v1:control.browser-sync.v1";
+    async fn exercise(pair: &mut OwnedMeshPair) -> Result<(), String> {
+        pair.setup().await?;
+        let sender = pair.service(0)?;
+        let peer = pair.service(1)?;
+        let (account, sender_id) = {
+            let state = sender.state.lock().await;
+            (
+                state.local_public_key.clone(),
+                state.current_device_id.clone(),
+            )
+        };
+        let peer_id = {
+            let state = peer.state.lock().await;
+            assert_eq!(state.local_public_key, account);
+            state.current_device_id.clone()
+        };
+        assert_ne!(sender_id, peer_id);
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let runtime = root.path().join("runtime-a");
+        let peer_runtime = root.path().join("runtime-b");
+        std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+        std::fs::create_dir(&peer_runtime).map_err(|e| e.to_string())?;
+        let ep = runtime.join("centeral/endpoint.json");
+        let peer_ep = peer_runtime.join("centeral/endpoint.json");
+        let probe = PathBuf::from("/usr/bin/control");
+        for path in ["/", "/usr", "/usr/bin", "/usr/bin/control"] {
+            let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            assert_eq!(metadata.uid(), 0);
+            assert_eq!(metadata.mode() & 0o022, 0);
+            assert!(!metadata.file_type().is_symlink());
+        }
+        assert_eq!(std::fs::canonicalize(&probe).unwrap(), probe);
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&probe).unwrap())),
+            std::env::var("MYSYNC_CONTROL_PROBE_SHA").unwrap()
+        );
+        let library = PathBuf::from(std::env::var_os("MYSYNC_ABI_LIBRARY_DIR").unwrap());
+        let loaded = std::fs::canonicalize(library.join("libmysync.so.1")).unwrap();
+        assert!(loaded.starts_with(std::fs::canonicalize(&library).unwrap()));
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&loaded).unwrap())),
+            std::env::var("MYSYNC_ABI_LIBRARY_SHA").unwrap()
+        );
+        let original = centeral_sdk::Server::bind(&ep, sender.clone()).await.map_err(|e|e.to_string())?;
+        let (stop_original, stopped) = tokio::sync::oneshot::channel::<()>();
+        let original = tokio::spawn(original.run_until(async {
+            let _ = stopped.await;
+        }));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (next_tx, next_rx) = std::sync::mpsc::channel::<()>();
+        let child = {
+            let probe = probe.clone();
+            let library = library.clone();
+            let loaded = loaded.clone();
+            let account = account.clone();
+            let sender_id = sender_id.clone();
+            let peer_id = peer_id.clone();
+            let runtime = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut child = OwnedChild(
+                    Command::new(probe)
+                        .env_clear()
+                        .env("XDG_RUNTIME_DIR", runtime)
+                        .env("LD_LIBRARY_PATH", library)
+                        .env("MYSYNC_EXPECTED_LIBRARY", loaded)
+                        .env("MYSYNC_EXPECTED_ACCOUNT", account)
+                        .env("MYSYNC_EXPECTED_LOCAL", sender_id)
+                        .env("MYSYNC_EXPECTED_OTHER", peer_id)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .unwrap(),
+                );
+                let proc_exe = std::fs::read_link(format!("/proc/{}/exe", child.0.id())).unwrap();
+                assert_eq!(proc_exe, PathBuf::from("/usr/bin/control"));
+                let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
+                let mut line = String::new();
+                let ready = stdout.read_line(&mut line).is_ok() && line == "ready\n";
+                let _ = ready_tx.send(ready);
+                if !ready || next_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+                    return false;
+                }
+                let mut input = child.0.stdin.take().unwrap();
+                if input.write_all(b"x").is_err() {
+                    return false;
+                }
+                drop(input);
+                let mut result = String::new();
+                let _ = stdout.read_line(&mut result);
+                println!("{result}");
+                child.0.wait().is_ok_and(|s| s.success())
+                    && result.contains("actual Control provider mode5")
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(55), ready_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let writer = {
+            let state = sender.state.lock().await;
+            assert!(state.apps.iter().any(|row| row.id == APP));
+            let row = state
+                .resources
+                .iter()
+                .find(|row| row.key.app_id == APP && row.key.resource_id == RESOURCE)
+                .expect("actual historical Control resource");
+            assert!(scoped_local_owner(&state, row));
+            state.current_device_id.clone()
+        };
+        // The retained peer uses its genuine independently paired account and
+        // provider. Wait for exact historical registration to replicate before
+        // allowing a read; never seed a new peer resource as a substitute.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let found = {
+                    let state = peer.state.lock().await;
+                    state
+                        .resources
+                        .iter()
+                        .any(|r| r.key.app_id == APP && r.key.resource_id == RESOURCE)
+                };
+                if found {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| "Control historical peer registration not replicated")?;
+        let peer_server = centeral_sdk::Server::bind(&peer_ep, peer.clone()).await.map_err(|e|e.to_string())?;
+        let (stop_peer, stopped_peer) = tokio::sync::oneshot::channel::<()>();
+        let peer_server = tokio::spawn(peer_server.run_until(async {
+            let _ = stopped_peer.await;
+        }));
+        let checked = tokio::task::spawn_blocking(move || {
+            let mut child = OwnedChild(
+                Command::new(probe)
+                    .env_clear()
+                    .env("XDG_RUNTIME_DIR", peer_runtime)
+                    .env("LD_LIBRARY_PATH", library)
+                    .env("MYSYNC_EXPECTED_LIBRARY", loaded)
+                    .env("MYSYNC_EXPECTED_ACCOUNT", account)
+                    .env("MYSYNC_EXPECTED_LOCAL", peer_id)
+                    .env("MYSYNC_EXPECTED_OTHER", sender_id)
+                    .env("MYSYNC_CONTROL_PROBE_PEER_WRITER", writer)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+            child.0.wait().is_ok_and(|s| s.success())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), checked)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        stop_peer.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), peer_server)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        stop_original.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), original)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        let successor = centeral_sdk::Server::bind(&ep, sender.clone()).await.map_err(|e|e.to_string())?;
+        let (stop_successor, stopped_successor) = tokio::sync::oneshot::channel::<()>();
+        let successor = tokio::spawn(successor.run_until(async {
+            let _ = stopped_successor.await;
+        }));
+        next_tx.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(20), child)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        stop_successor.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), successor)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        Ok(())
+    }
+    let mut pair = OwnedMeshPair::new().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(150),
+        AssertUnwindSafe(exercise(&mut pair)).catch_unwind(),
+    )
+    .await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(60), pair.cleanup()).await;
+    assert!(matches!(cleanup, Ok(Ok(()))) && pair.owned_remaining().is_empty());
+    match result {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => panic!("Control paired fixture: {e}"),
+        Ok(Err(_)) => panic!("Control paired fixture panicked"),
+        Err(_) => panic!("Control paired fixture deadline"),
+    }
+}

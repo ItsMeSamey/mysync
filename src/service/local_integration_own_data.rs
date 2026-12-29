@@ -16,6 +16,20 @@ const OWNER_MARKER: &str = "centeral.owner_binding_v1";
 const WIKIDICT_NAMESPACE: &str = "app.smallthingz.dict";
 const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
 const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
+const CONTROL_NAMESPACE:&str="app.smallthingz.control";
+const CONTROL_RESOURCE:&str="account-only-v1:control.browser-sync.v1";
+#[cfg(all(target_os="linux",feature="desktop-native-control"))]
+#[path="local_integration_control.rs"]
+mod control;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum HistoricalOwned{WikiDict,Control}
+impl HistoricalOwned{
+    fn resource(self)->(&'static str,&'static str){
+        match self{Self::WikiDict=>(WIKIDICT_RESOURCE,"Learning"),Self::Control=>(CONTROL_RESOURCE,"Control settings and scripts")}
+    }
+}
+
 
 // This digest is a namespace identity, not a secret/encryption layer. The
 // account already owns the resource and the ordinary peer channel replicates
@@ -26,11 +40,12 @@ pub(super) struct OwnDataDescriptor {
     historical_package: bool,
     namespace: String,
     binding: String,
-    known_wikidict: bool,
+    historical: Option<HistoricalOwned>,
 }
 
 pub(in crate::service) fn reserved_namespace(app: &str) -> bool {
     app.starts_with(NAMESPACE_PREFIX) || ((cfg!(all(target_os="linux", feature="desktop-owned-data")) || cfg!(all(target_os="android", feature="android-owned-data"))) && app == WIKIDICT_NAMESPACE)
+        || (cfg!(all(target_os="linux",feature="desktop-native-control"))&&app==CONTROL_NAMESPACE)
 }
 
 fn ordinary_package(package: &str) -> bool {
@@ -50,6 +65,7 @@ fn ordinary_package(package: &str) -> bool {
             "dev.mypass"
                 | "org.smallthingz.mypass"
                 | "dev.mykb"
+                | "app.smallthingz.control"
                 | "com.smallthingz.centeral"
                 | "com.smallthingz.centeral.qa"
                 | "com.smallthingz.centeral.ownedwakeqa"
@@ -91,7 +107,7 @@ impl OwnDataDescriptor {
             historical_package: true,
             namespace: format!("{NAMESPACE_PREFIX}{namespace}"),
             binding,
-            known_wikidict: false,
+            historical: None,
         })
     }
 
@@ -100,7 +116,7 @@ impl OwnDataDescriptor {
         if identity.known_wikidict {
             return Self::wikidict();
         }
-        Self{package:identity.label.clone(),historical_package:false,namespace:identity.namespace.clone(),binding:identity.binding.clone(),known_wikidict:false}
+        Self{package:identity.label.clone(),historical_package:false,namespace:identity.namespace.clone(),binding:identity.binding.clone(),historical:None}
     }
 
     // The exact previously published package/signer and privileged installed
@@ -112,16 +128,21 @@ impl OwnDataDescriptor {
             historical_package: false,
             namespace: WIKIDICT_NAMESPACE.into(),
             binding: String::new(),
-            known_wikidict: true,
+            historical: Some(HistoricalOwned::WikiDict),
         }
     }
+    #[cfg(all(target_os="linux",feature="desktop-native-control"))]
+    fn control()->Self{
+        Self{package:"Control".into(),historical_package:false,namespace:CONTROL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Control)}
+    }
+    fn known_control(&self)->bool{self.historical==Some(HistoricalOwned::Control)}
     fn permits_resource(&self, id: &str) -> bool {
-        !self.known_wikidict || id == WIKIDICT_RESOURCE
+        self.historical.is_none_or(|owner|owner.resource().0==id)
     }
     fn registration_allowed(&self, reg: &ResourceRegistration) -> bool {
         reg.kind == ResourceKind::KeyValue && self.permits_resource(&reg.id)
-            && if self.known_wikidict {
-                reg.display_name == "Learning" && reg.metadata.len() == 1
+            && if let Some(owner)=self.historical {
+                reg.display_name == owner.resource().1 && reg.metadata.len() == 1
                     && reg.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
             } else {
                 reg.metadata.get(OWNER_MARKER) == Some(&self.binding) && reg.metadata.len() == 2
@@ -170,8 +191,8 @@ impl OwnDataDescriptor {
         // A bare registration contains no verified signer binding. The new
         // actor commits first resource marker and app row atomically; never
         // adopt a historic unbound app registration or signer replacement.
-        if (!self.known_wikidict && registered.is_some() != resources.peek().is_some())
-            || (self.known_wikidict && registered.is_none() && resources.peek().is_some()) {
+        if (self.historical.is_none() && registered.is_some() != resources.peek().is_some())
+            || (self.historical.is_some() && registered.is_none() && resources.peek().is_some()) {
             return Err("Historical namespace binding unavailable");
         }
         if resources.any(|resource| !self.owns_resource(state, resource))
@@ -191,8 +212,8 @@ impl OwnDataDescriptor {
             && account_only_resource(resource)
             && scoped_local_owner(state, resource)
             && self.permits_resource(&resource.key.resource_id)
-            && if self.known_wikidict {
-                resource.display_name == "Learning" && resource.metadata.len() == 1
+            && if let Some(owner)=self.historical {
+                resource.display_name == owner.resource().1 && resource.metadata.len() == 1
                     && resource.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
             } else {
                 resource.metadata.get(OWNER_MARKER) == Some(&self.binding) && resource.metadata.len() == 2
@@ -204,7 +225,7 @@ impl OwnDataDescriptor {
             ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(),
             ACCOUNT_ONLY_RESOURCE_SCOPE_V1.into(),
         )]);
-        if !self.known_wikidict {
+        if self.historical.is_none() {
             metadata.insert(OWNER_MARKER.into(), self.binding.clone());
         }
         ResourceRegistration {
@@ -249,6 +270,25 @@ impl OwnDataDescriptor {
     }
 }
 
+fn active_roster<'a>(state:&'a ServiceState,local:&str)->Result<BTreeSet<&'a str>,&'static str>{
+    let mut seen=BTreeSet::new();
+    let mut active=BTreeSet::new();
+    for row in &state.devices{
+        if !hex(&row.id,64)||!seen.insert(row.id.as_str()){return Err("Own-data roster invalid");}
+        if !row.revoked{
+            active.insert(row.id.as_str());
+            if active.len()>128{return Err("Own-data roster limit");}
+        }
+    }
+    if !active.contains(local){return Err("Own-data roster changed");}
+    Ok(active)
+}
+#[cfg(all(target_os="linux",feature="desktop-native-control"))]
+pub(in crate::service) trait ControlRetainedTransport:PasswordsTransport{
+    fn start_control_frame(&mut self)->std::io::Result<()>;
+    fn finish_control_frame(&mut self)->std::io::Result<()>;
+}
+
 /// Exact process-local lease; neither its descriptor nor a retirement handle
 /// is minted from a generic Provider request. State → lease lock order.
 pub(in crate::service) struct OwnDataOwner {
@@ -257,6 +297,7 @@ pub(in crate::service) struct OwnDataOwner {
     local: String,
     core_generation: Arc<str>,
     mobile_epoch: Option<String>,
+    control_active:Option<BTreeSet<String>>,
     open: AtomicBool,
     gate: StdMutex<()>,
 }
@@ -287,6 +328,11 @@ impl OwnDataOwner {
             || current.next().is_some()
         {
             return Err("Own-data local device changed");
+        }
+        if let Some(expected)=&self.control_active{
+            if !active_roster(state,&self.local)?.iter().copied().eq(expected.iter().map(String::as_str)){
+                return Err("Original Control active roster changed");
+            }
         }
         Ok(())
     }
@@ -415,9 +461,15 @@ pub(in crate::service) async fn open_desktop(
     let account=service.state.lock().await.local_public_key.clone();
     open_descriptor(service,account,OwnDataDescriptor::desktop(identity),None).await
 }
+#[cfg(all(target_os="linux",feature="desktop-native-control"))]
+pub(in crate::service) async fn open_control_desktop(service:CenteralService,identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Result<OwnDataExchange,String>{
+    if !identity.known_control{return Err("Original Control executable unavailable".into());}
+    let account=service.state.lock().await.local_public_key.clone();
+    open_descriptor(service,account,OwnDataDescriptor::control(),None).await
+}
 async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor,mobile_epoch:Option<String>)->Result<OwnDataExchange,String>{
     if mobile_epoch.as_ref().is_some_and(|epoch| !hex(epoch,64)){return Err("Original mobile Provider owner invalid".into());}
-    let local = {
+    let (local,control_active) = {
         let state = service.state.lock().await;
         descriptor.check_current(&state, &account)?;
         let mut current = state
@@ -432,7 +484,8 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         if current.next().is_some() || state.current_device_id != id || !hex(&id, 64) {
             return Err("Own-data local device unavailable".into());
         }
-        id
+        let roster=if descriptor.known_control(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
+        (id,roster)
     };
     let owner = Arc::new(OwnDataOwner {
         descriptor,
@@ -440,6 +493,7 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         local: local.clone(),
         core_generation: service.provider_write_generation.clone(),
         mobile_epoch,
+        control_active,
         open: AtomicBool::new(true),
         gate: StdMutex::new(()),
     });
@@ -493,19 +547,7 @@ impl OwnDataExchange {
         })
     }
 
-    /// Trusted selected desktop dispatcher shares the same original
-    /// ordinary identity prelude, never a caller-chosen app or account.
-    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
-    pub(in crate::service) async fn confirm_desktop_modes(&self,io:&mut impl PasswordsTransport,modes:&[u8])->Result<u8,String>{
-        if self.owner.mobile_epoch.is_some(){return Err("Original desktop owner unavailable".into());}
-        let closed=|_|"Resource exchange closed";
-        self.verify().await?;io.check_live().map_err(closed)?;
-        resource_exchange::write_identity(io,&self.owner.account,&self.local)?;
-        let mode=resource_exchange::read_confirmation_mode_checked(io,modes,&self.owner.account,|original|original.check_live().map_err(closed))?;
-        io.check_live().map_err(closed)?;self.verify().await?;
-        Ok(mode)
-    }
-    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+    #[cfg(all(target_os="linux",any(feature="desktop-native-folder",feature="desktop-native-control")))]
     pub(in crate::service) fn desktop_identity(&self)->(&str,&str){(&self.owner.account,&self.local)}
     /// ORE1 common local prelude; mode 0 identity only, mode 2 typed one-op.
     /// No generic remote request, no arbitrary account/namespace, no repeat
@@ -526,6 +568,7 @@ impl OwnDataExchange {
         self.serve_confirmed(io).await
     }
     pub(in crate::service) async fn serve_confirmed(self,io:&mut impl PasswordsTransport)->Result<(),String>{
+        if self.owner.descriptor.known_control(){return Err("Control requires its original typed exchange".into());}
         let closed=|_|"Resource exchange closed";
         let op=resource_exchange::read_operation(io)?;
         self.verify().await?;
@@ -554,22 +597,7 @@ impl OwnDataExchange {
                 let state = self.service.state.lock().await;
                 let _admission = admit(&self.service, &state, app)?;
                 io.check_live().map_err(|_| "Own-data roster cancelled")?;
-                let mut seen = BTreeSet::new();
-                let mut active = BTreeSet::new();
-                for row in &state.devices {
-                    if !hex(&row.id, 64) || !seen.insert(row.id.as_str()) {
-                        return Err("Own-data roster invalid".into());
-                    }
-                    if !row.revoked {
-                        active.insert(row.id.as_str());
-                        if active.len() > 128 {
-                            return Err("Own-data roster limit".into());
-                        }
-                    }
-                }
-                if !active.contains(self.local.as_str()) {
-                    return Err("Own-data roster changed".into());
-                }
+                let active=active_roster(&state,&self.local)?;
                 let mut value = Vec::with_capacity(2 + 64 * active.len());
                 value.extend_from_slice(&(active.len() as u16).to_be_bytes());
                 for id in active {

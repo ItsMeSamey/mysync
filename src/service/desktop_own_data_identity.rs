@@ -65,6 +65,7 @@ pub(super) struct DesktopOwnIdentity {
     pub(super) known_wikidict: bool,
     known_mykb: bool,
     known_myfm: bool,
+    pub(super) known_control:bool,
 }
 
 pub(super) struct DesktopPeerLease {
@@ -242,6 +243,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         known_wikidict: stamp.uid == 0 && path == Path::new("/usr/bin/wikidict-gui"),
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
         known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
+        known_control:stamp.uid==0&&path==Path::new("/usr/bin/control"),
     })
 }
 
@@ -385,6 +387,61 @@ impl super::desktop_folder_rw::FolderTransport for DesktopSocket{
     fn retirement_signal(&self)->io::Result<impl std::future::Future<Output=io::Result<()>>+'_>{DesktopSocket::retirement_signal(self)}
 }
 
+#[cfg(feature="desktop-native-control")]
+impl super::local_integration::own_data::ControlRetainedTransport for DesktopSocket{
+    fn start_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(Some(Instant::now()+std::time::Duration::from_secs(40)))}
+    fn finish_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(None)}
+}
+
+/// Shared specialized desktop identity; no ordinary resource or active
+/// roster is read before selecting the authorized mode. The original
+/// service instance and native session-write epoch are retained.
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+struct DesktopIdentitySnapshot{
+    account:String,local:String,provider:std::sync::Arc<str>,write_generation:Option<String>,
+}
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+impl DesktopIdentitySnapshot{
+    fn exact_local(state:&super::ServiceState)->io::Result<(&str,&str)>{
+        let account=state.local_public_key.as_str();let local=state.current_device_id.as_str();
+        if ![account,local].iter().all(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){
+            return Err(unavailable());
+        }
+        let mut current=state.devices.iter().filter(|row|row.current);
+        if !current.next().is_some_and(|row|!row.revoked&&row.id==local)||current.next().is_some(){return Err(retired());}
+        Ok((account,local))
+    }
+    async fn capture(service:&super::CenteralService)->io::Result<Self>{
+        let state=service.state.lock().await;
+        if service.local_integrations.admission_closed(){return Err(retired());}
+        let (account,local)=Self::exact_local(&state)?;
+        Ok(Self{account:account.into(),local:local.into(),provider:service.provider_write_generation.clone(),
+            write_generation:state.session_write_generation.as_ref().and_then(|generation|generation.current_for(&service.provider_write_generation)).map(str::to_owned)})
+    }
+    async fn verify(&self,service:&super::CenteralService)->io::Result<()>{
+        let state=service.state.lock().await;
+        if service.local_integrations.admission_closed()
+            ||!std::sync::Arc::ptr_eq(&self.provider,&service.provider_write_generation)
+            ||Self::exact_local(&state)?!=(self.account.as_str(),self.local.as_str())
+            ||state.session_write_generation.as_ref().and_then(|generation|generation.current_for(&service.provider_write_generation))!=self.write_generation.as_deref(){
+            return Err(retired());
+        }
+        Ok(())
+    }
+}
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+async fn confirm_specialized(service:&super::CenteralService,socket:&mut DesktopSocket,allowed:&[u8])->Result<(DesktopIdentitySnapshot,u8),String>{
+    use centeral_sdk::resource_exchange;
+    let original=DesktopIdentitySnapshot::capture(service).await.map_err(|_|"Original provider identity unavailable")?;
+    socket.check_original().map_err(|_|"Original application retired")?;
+    resource_exchange::write_identity(socket,&original.account,&original.local)?;
+    let mode=resource_exchange::read_confirmation_mode_checked(socket,allowed,&original.account,
+        |socket|socket.check_original().map_err(|_|"Original application retired"))?;
+    original.verify(service).await.map_err(|_|"Original provider identity changed")?;
+    socket.check_original().map_err(|_|"Original application retired")?;
+    Ok((original,mode))
+}
+
 /// The Provider's ordinary local FD handler. Only the actual accepted
 /// kernel-bound socket can construct this peer lease, no caller identity DTO.
 pub(super) fn serve_connection(
@@ -398,21 +455,40 @@ pub(super) fn serve_connection(
         return runtime.block_on(super::desktop_keyboard_offer::serve(service,&mut socket))
             .map_err(|_|"Original keyboard offer unavailable");
     }
+    #[cfg(feature="desktop-native-control")]
+    if peer.identity.known_control{
+        use centeral_sdk::resource_exchange::{IDENTITY_ONLY,CONTROL_PORTABLE};
+        let mut socket=DesktopSocket::new(connection,peer);
+        return runtime.block_on(async{
+            let (original,mode)=confirm_specialized(&service,&mut socket,&[CONTROL_PORTABLE]).await?;
+            if mode==IDENTITY_ONLY{return Ok(());}
+            let exchange=super::local_integration::own_data::open_control_desktop(service.clone(),socket.peer.identity()).await?;
+            if exchange.desktop_identity()!=(original.account.as_str(),original.local.as_str()){return Err("Original Control owner changed".into());}
+            original.verify(&service).await.map_err(|_|"Original Control provider identity changed")?;
+            socket.configure_role(mode).map_err(|_|"Original Control role unavailable")?;
+            original.verify(&service).await.map_err(|_|"Original Control provider identity changed")?;
+            // Only this actual verified Linux desktop route may seed. Android
+            // future adapter must independently bind existing replicated data.
+            exchange.serve_control_confirmed(&mut socket,true).await
+        }).map_err(|_|"Original typed Control exchange unavailable");
+    }
     #[cfg(feature="desktop-native-folder")]
     if peer.identity.known_myfm {
         use centeral_sdk::resource_exchange::{IDENTITY_ONLY,ORDINARY_OWN_DATA,FOLDER_REQUEST,FOLDER_HOST,REVIEWED_FOLDER};
-        let exchange=runtime.block_on(super::local_integration::own_data::open_desktop(service.clone(),peer.identity()))
-            .map_err(|_|"Original application data owner unavailable")?;
         let mut socket=DesktopSocket::new(connection,peer);
         return runtime.block_on(async {
-            let mode=exchange.confirm_desktop_modes(&mut socket,&[ORDINARY_OWN_DATA,FOLDER_REQUEST,FOLDER_HOST,REVIEWED_FOLDER]).await?;
+            let (original,mode)=confirm_specialized(&service,&mut socket,&[ORDINARY_OWN_DATA,FOLDER_REQUEST,FOLDER_HOST,REVIEWED_FOLDER]).await?;
             if mode==IDENTITY_ONLY{return Ok(());}
-            if mode==ORDINARY_OWN_DATA{return exchange.serve_confirmed(&mut socket).await;}
-            let (account,local)=exchange.desktop_identity();let account=account.to_owned();let local=local.to_owned();
-            drop(exchange);
+            if mode==ORDINARY_OWN_DATA{
+                let exchange=super::local_integration::own_data::open_desktop(service.clone(),socket.peer.identity()).await?;
+                if exchange.desktop_identity()!=(original.account.as_str(),original.local.as_str()){return Err("Original ordinary owner changed".into());}
+                original.verify(&service).await.map_err(|_|"Original provider identity changed")?;
+                return exchange.serve_confirmed(&mut socket).await;
+            }
             socket.configure_role(mode).map_err(|_|"Original folder role unavailable")?;
+            original.verify(&service).await.map_err(|_|"Original provider identity changed")?;
             let hosts=service.desktop_folder_hosts.clone();
-            super::desktop_folder_rw::serve_native(service,&mut socket,mode,account,local,&hosts).await
+            super::desktop_folder_rw::serve_native(service,&mut socket,mode,original.account,original.local,&hosts).await
         }).map_err(|_|"Original native folder exchange unavailable");
     }
     let exchange=runtime.block_on(super::local_integration::own_data::open_desktop(service,peer.identity()))

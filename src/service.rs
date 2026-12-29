@@ -15658,7 +15658,13 @@ impl CenteralService {
         length: u32,
         hash: bool,
     ) -> Result<Option<kv_range_projection::Page>, String> {
-        let Some(winner) = self.read_kv_winner(resource, key, &self.backends).await? else {
+        self.materialize_kv_range_with_backend(resource,key,offset,length,hash,&self.backends).await
+    }
+
+    async fn materialize_kv_range_with_backend(
+        &self,resource:&ResourceRecord,key:&str,offset:u64,length:u32,hash:bool,backends:&BackendWorker,
+    )->Result<Option<kv_range_projection::Page>,String>{
+        let Some(winner) = self.read_kv_winner(resource, key, backends).await? else {
             return Ok(None);
         };
         let (_, payload) = decode_core_entry_ref(&resource.key, winner.physical_index, &winner.block);
@@ -17675,6 +17681,7 @@ impl Handler for CenteralService {
     fn permits_raw_app(&self, app: &str) -> bool {
         (!cfg!(all(target_os="linux", feature="desktop-owned-data")) || app != "dev.mykb")
             && (!cfg!(all(target_os="linux",feature="desktop-native-folder")) || !matches!(app,"dev.itsmesamey.mysync"|"centeral.shared-folders"))
+            && (!cfg!(all(target_os="linux",feature="desktop-native-control")) || app!="app.smallthingz.control")
     }
     fn owned_resource_supported(&self)->bool{
         cfg!(all(target_os="linux",feature="desktop-owned-data"))

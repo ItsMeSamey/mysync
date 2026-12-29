@@ -26,6 +26,8 @@ desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
 desktop-owned-data = ["desktop-provider-owner", "dep:nix", "centeral-sdk/owned-resource-unix"]
 # Unactivated until the exact specialized provider/client pair is qualified.
 desktop-native-folder = ["desktop-owned-data"]
+# Private exact Control portable actor until consumer and provider qualify.
+desktop-native-control = ["desktop-owned-data"]
 # Explicit future coordinated Android product opt-in; not enabled by existing builds.
 android-owned-data = []
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.

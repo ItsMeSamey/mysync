@@ -80,6 +80,11 @@ impl CenteralService {
         self.conditional_kv_read_inner(app,expected,key,0,0,None,true,live).await
     }
 
+    pub(super) async fn conditional_kv_read_range_owned(&self,app:&str,expected:KvMutationTarget,key:String,
+        offset:u64,length:u32,expected_hash:Option<String>,live:impl FnMut()->bool)->Response{
+        self.conditional_kv_read_inner(app,expected,key,offset,length,expected_hash,false,live).await
+    }
+
     async fn conditional_kv_read_inner(
         &self,
         app: &str,
@@ -129,47 +134,37 @@ impl CenteralService {
         let backends = self.backends.with_completion_ownership(ownership);
         // This clone and every queued read own the same guards. Cancellation cannot
         // make already queued storage work open a replacement path.
-        match self
-            .materialize_kv_resource_with_backend(&expected.resource, &key, &backends)
-            .await
-        {
-            Ok(Some(value)) => {
-                if full && value.len() > centeral_sdk::conditional_kv::MAX_VALUE_BYTES {
-                    return rejected("range", "full conditional snapshot exceeds value bound");
+        if !full {
+            // The common projected reader retains the exact completion
+            // owner and lifecycle. A zero-length hash check does not build
+            // another full ciphertext Vec; legacy row grammar retains its
+            // existing exact decoder fallback.
+            return match self.materialize_kv_range_with_backend(&expected.resource,&key,offset,length,true,&backends).await {
+                Ok(Some(page))=>{
+                    let Some(digest)=page.digest else{return rejected("storage","conditional snapshot hash unavailable");};
+                    let content_hash=hex::encode(digest);
+                    if expected_hash.as_ref().is_some_and(|hash|hash!=&content_hash){
+                        return rejected("snapshot_changed","value changed during snapshot read");
+                    }
+                    if offset>page.total_size{return rejected("range","value range starts past the end of the value");}
+                    Response::ValueRange(centeral_sdk::ValueRange{value:Some(page.bytes),content_hash:Some(content_hash),total_size:page.total_size})
+                },
+                Ok(None) if expected_hash.is_some()=>rejected("snapshot_changed","value disappeared during snapshot read"),
+                Ok(None)=>Response::ValueRange(centeral_sdk::ValueRange{value:None,content_hash:None,total_size:0}),
+                Err(error)=>rejected("storage",&error),
+            };
+        }
+        match self.materialize_kv_resource_with_backend(&expected.resource,&key,&backends).await {
+            Ok(Some(value))=>{
+                if value.len()>centeral_sdk::conditional_kv::MAX_VALUE_BYTES{
+                    return rejected("range","full conditional snapshot exceeds value bound");
                 }
-                let content_hash = hex::encode(Sha256::digest(&value));
-                if full {
-                    let total_size = value.len() as u64;
-                    return Response::ValueRange(centeral_sdk::ValueRange {
-                        value: Some(value), content_hash: Some(content_hash), total_size,
-                    });
-                }
-                if expected_hash
-                    .as_ref()
-                    .is_some_and(|hash| hash != &content_hash)
-                {
-                    return rejected("snapshot_changed", "value changed during snapshot read");
-                }
-                if offset > value.len() as u64 {
-                    return rejected("range", "value range starts past the end of the value");
-                }
-                let start = offset as usize;
-                let end = start.saturating_add(length as usize).min(value.len());
-                Response::ValueRange(centeral_sdk::ValueRange {
-                    value: Some(value[start..end].to_vec()),
-                    content_hash: Some(content_hash),
-                    total_size: value.len() as u64,
-                })
-            }
-            Ok(None) if expected_hash.is_some() => {
-                rejected("snapshot_changed", "value disappeared during snapshot read")
-            }
-            Ok(None) => Response::ValueRange(centeral_sdk::ValueRange {
-                value: None,
-                content_hash: None,
-                total_size: 0,
-            }),
-            Err(error) => rejected("storage", &error),
+                let content_hash=hex::encode(Sha256::digest(&value));
+                let total_size=value.len() as u64;
+                Response::ValueRange(centeral_sdk::ValueRange{value:Some(value),content_hash:Some(content_hash),total_size})
+            },
+            Ok(None)=>Response::ValueRange(centeral_sdk::ValueRange{value:None,content_hash:None,total_size:0}),
+            Err(error)=>rejected("storage",&error),
         }
     }
 

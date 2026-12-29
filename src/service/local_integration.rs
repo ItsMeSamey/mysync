@@ -312,6 +312,7 @@ impl Runtime {
             resource_wake: resource_wake::Registry::new(),
         }
     }
+    pub(super) fn admission_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
     pub(super) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
         self.resource_wake.close();

@@ -14,6 +14,8 @@ use std::{
 };
 #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
 mod actual_tests;
+#[cfg(all(test,target_os="linux",feature="mesh-core"))]
+mod abi_actual_tests;
 mod adapter;
 mod provider;
 mod reviewed;

@@ -4330,11 +4330,16 @@ pub struct CenteralService {
     state_key: Option<[u8; 32]>,
 }
 
+#[path = "service/personal_apps.rs"]
+mod personal_apps;
+pub use personal_apps::{PersonalAppSummary, PersonalAppResource};
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UiSnapshot {
     pub local_public_key: String,
     pub connection_policy: ConnectionPolicy,
     pub apps: Vec<AppRecord>,
+    pub personal_apps: Vec<PersonalAppSummary>,
     pub resources: Vec<ResourceRecord>,
     pub people: Vec<AccountRecord>,
     pub connection_requests: Vec<ConnectionRequestRecord>,
@@ -22311,7 +22316,9 @@ pub fn authenticated_mobile_migration_device(base_path:&Path, account_seed:&[u8;
 }
 
 fn snapshot_from_state(state: ServiceState) -> UiSnapshot {
+    let personal_apps = personal_apps::project(&state);
     UiSnapshot {
+        personal_apps,
         local_public_key: state.local_public_key,
         connection_policy: state.connection_policy,
         apps: state.apps,

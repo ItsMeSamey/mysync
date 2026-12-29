@@ -97,3 +97,18 @@ exact linked binaries, native ABI, synthetic explicit owner/adapter lifecycle
 and Qt account and device management before any user install. A failed stage keeps
 INCOMPLETE, never success. An installed package by itself does not claim
 paired devices or real BetterMail sync.
+
+For a native account/Qt-only update, `centeral.native-desktop-prebuilt.v5`
+requires the actual selected root graph and **only** the normal optimized
+`centeral-account` Cargo executable stream. The new Qt and account executable
+receipts identify the new exact source, while the folder and password helpers
+retain the prior installed package MTREE identities. No provider build or
+payload is involved; the installed runtime dependency remains >=0.1.0-5.
+The retained-package input directory includes the prior exact `desc`, `mtree`,
+`payload-manifest.json`, and `dependency-notices.json` from the installed
+package. The manifest digest joins `desc_sha256` and `mtree_sha256` in the
+retained pin. The manifest and every dependency/project notice identity must
+match the exact installed MTREE, the Cargo lock must be unchanged, and the
+actual new account graph's semantic notice closure must match the retained
+binary closure. Cargo path label changes alone do not invalidate actual grant
+bytes. A difference requires separate review, not omission of retained grants.

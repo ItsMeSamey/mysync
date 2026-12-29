@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "centeral.native-desktop-prebuilt.v2"
 RETAINED_FORMAT = "centeral.native-desktop-prebuilt.v3"
 PRODUCTION_FORMAT = "centeral.native-desktop-prebuilt.v4"
-RETAINED_FORMATS = (RETAINED_FORMAT, PRODUCTION_FORMAT)
+ACCOUNT_UI_FORMAT = "centeral.native-desktop-prebuilt.v5"
+PRODUCTION_FORMATS = (PRODUCTION_FORMAT, ACCOUNT_UI_FORMAT)
+RETAINED_FORMATS = (RETAINED_FORMAT, *PRODUCTION_FORMATS)
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
@@ -94,6 +96,11 @@ UI_SELECTED_PATHS = {
     "qt/applications/central/CMakeLists.txt",
     "qt/applications/central/README.md",
     "qt/applications/central/include/smallthingz/central/panel.hpp",
+    "qt/applications/central/include/smallthingz/central/account.hpp",
+    "qt/applications/central/include/smallthingz/central/personal_apps.hpp",
+    "qt/include/smallthingz/chrome.hpp",
+    "qt/include/smallthingz/properties.hpp",
+    "qt/properties.cpp",
     "qt/applications/central/panel_tests.cpp",
     "qt/include/smallthingz/sharp_style.hpp",
     "qt/include/smallthingz/surface_palette.hpp",
@@ -193,7 +200,8 @@ TREE_LINE = re.compile(r"([A-Za-z0-9_-]+) v([0-9A-Za-z.+-]+)(?: \((/[^()]+)\))?"
                        r"(?: \(proc-macro\))?\|([A-Za-z0-9_,+./-]*)(?: \(\*\))?\Z")
 
 
-def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str) -> tuple[list[dict], str, dict]:
+def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str,
+                     product_bins: frozenset[str] = frozenset({"centeral-provider", "centeral-folders"})) -> tuple[list[dict], str, dict]:
     require(Path(metadata["workspace_root"]) == ROOT, "Metadata must name this private source root")
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
@@ -264,10 +272,11 @@ def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str) ->
         require(row["profile"]["test"] is False, "Test artifact selected")
         if kinds == ["bin"]:
             name = target["name"]
-            require(p["id"] == root and name in ("centeral-provider", "centeral-folders") and name not in binaries,
+            require(p["id"] == root and name in product_bins and name not in binaries,
                     "Unexpected or duplicate product executable")
             binaries[name] = row
     require(finished and actual == selected, "Cargo tree and actual artifact feature variants differ")
+    require(set(binaries) == product_bins, "Actual product executable set differs")
     rows = [{"id": key, "name": packages[key]["name"], "version": packages[key]["version"],
              "source": packages[key]["source"], "features": list(features)}
             for key, features in sorted(selected)]
@@ -276,8 +285,11 @@ def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str) ->
 
 
 def verify_release_binaries(binaries: dict, receipt: dict) -> None:
-    exact_keys(binaries, {"centeral-provider", "centeral-folders"}, "actual product executable set")
-    exact_keys(receipt["release_provider"], {"sha256", "bytes"}, "release provider identity")
+    account_ui = receipt.get("format") == ACCOUNT_UI_FORMAT
+    expected = {"centeral-account"} if account_ui else {"centeral-provider", "centeral-folders"}
+    exact_keys(binaries, expected, "actual product executable set")
+    if not account_ui:
+        exact_keys(receipt["release_provider"], {"sha256", "bytes"}, "release provider identity")
     for name, row in binaries.items():
         profile = row["profile"]
         require(profile["opt_level"] == "3" and profile["debug_assertions"] is False and profile["test"] is False,
@@ -357,8 +369,11 @@ def make_payload_archive(payload: Path, archive: Path) -> None:
                         packed.addfile(item, stream)
 
 
-def retained_package_rows(metadata: Path, pin: dict) -> dict:
-    exact_keys(pin, {"name", "version", "mtree_sha256", "desc_sha256"}, "retained package")
+def retained_package_rows(metadata: Path, pin: dict, account_ui: bool = False) -> dict:
+    keys = {"name", "version", "mtree_sha256", "desc_sha256"}
+    if account_ui:
+        keys.add("manifest_sha256")
+    exact_keys(pin, keys, "retained package")
     require(pin["name"] == PACKAGE and isinstance(pin["version"], str)
             and re.fullmatch(r"[0-9A-Za-z.+_:-]+", pin["version"]) is not None,
             "Invalid retained installed package identity")
@@ -388,7 +403,9 @@ def binary_identities(receipt: dict, metadata: Path | None) -> None:
     exact_keys(receipt["binaries"], set(BINARIES), "binary set")
     retained = receipt["format"] in RETAINED_FORMATS
     require(retained == (metadata is not None), "Retained installed metadata must match receipt format")
-    old = retained_package_rows(metadata, receipt["retained_package"]) if retained else {}
+    account_ui = receipt["format"] == ACCOUNT_UI_FORMAT
+    old = retained_package_rows(metadata, receipt["retained_package"], account_ui) if retained else {}
+    compiled = {"centeral-account", "centeral-qt"} if account_ui else {"centeral-folders"}
     for name, row in receipt["binaries"].items():
         exact_keys(row, {"sha256", "bytes", "provenance"} if retained else {"sha256", "bytes"},
                    "binary identity")
@@ -397,10 +414,10 @@ def binary_identities(receipt: dict, metadata: Path | None) -> None:
         if not retained:
             continue
         provenance = row["provenance"]
-        if name == "centeral-folders":
+        if name in compiled:
             exact_keys(provenance, {"kind", "source_commit", "source_tree"}, "compiled binary provenance")
             require(provenance == {"kind": "compiled", "source_commit": receipt["source_commit"],
-                                   "source_tree": receipt["source_tree"]}, "New folder helper source mismatch")
+                                   "source_tree": receipt["source_tree"]}, "New compiled binary source mismatch")
         else:
             exact_keys(provenance, {"kind", "source_commit", "package", "version"}, "retained binary provenance")
             pin = receipt["retained_package"]
@@ -409,6 +426,95 @@ def binary_identities(receipt: dict, metadata: Path | None) -> None:
                     "Retained binary source must not be attributed to new commit")
             require(old.get(name) == {"sha256": row["sha256"], "bytes": row["bytes"]},
                     "Retained binary differs from exact installed package MTREE")
+
+
+def retained_notice_proof(metadata: Path, receipt: dict) -> tuple[list[dict], dict]:
+    """Retain exact prior Rust dependency grants for unchanged installed binaries.
+
+    An old package's payload manifest is not trusted by itself: its exact bytes
+    and every referenced notice identity are anchored to the installed MTREE.
+    Reuse is permitted only with the same lock and a byte-equivalent semantic
+    notice closure. No old artifact is attributed to the new source commit.
+    """
+    pin = receipt["retained_package"]
+    root = directory(metadata)
+    manifest_file = check(root / "payload-manifest.json", pin["manifest_sha256"])
+    old = json.loads(manifest_file.read_text())
+    require(old.get("format") in ("centeral.native-desktop-payload.v4", "centeral.native-desktop-payload.v5")
+            and old.get("package") == PACKAGE and old.get("target") == TARGET
+            and "0.1.0-" + str(old.get("pkgrel")) == pin["version"]
+            and old.get("cargo_lock_sha256") == receipt["cargo_lock_sha256"],
+            "Retained payload or Cargo lock differs")
+    prefix = f"usr/share/licenses/{PACKAGE}/"
+    manifest_path = prefix + "payload-manifest.json"
+    paths = {manifest_path: {"sha256": sha(manifest_file), "bytes": manifest_file.stat().st_size}}
+    old_files = old.get("files")
+    require(isinstance(old_files, dict), "Missing retained payload file identities")
+    index_path = prefix + "share/dependency-notices.json"
+    index = physical(root / "dependency-notices.json")
+    paths[index_path] = {"sha256": sha(index), "bytes": index.stat().st_size}
+    for key in (index_path,):
+        require(old_files.get(key) == {**paths[key], "mode": 0o644}, "Retained notice index differs from payload")
+    rows = json.loads(index.read_text())
+    require(isinstance(rows, list) and rows, "Missing retained dependency notices")
+    for row in rows:
+        require(isinstance(row.get("files"), list) and row["files"], "Invalid retained notice row")
+        for entry in row["files"]:
+            rel = entry["path"]
+            require(rel.startswith("share/dependency-notices/") and PurePosixPath(rel).as_posix() == rel
+                    and ".." not in PurePosixPath(rel).parts, "Invalid retained notice path")
+            name = prefix + rel
+            identity = old_files.get(name)
+            require(isinstance(identity, dict) and identity.get("sha256") == entry["sha256"]
+                    and identity.get("mode") == 0o644 and type(identity.get("bytes")) is int
+                    and identity["bytes"] > 0 and name not in paths, "Retained notice file differs from payload")
+            paths[name] = {"sha256": identity["sha256"], "bytes": identity["bytes"]}
+    require({name for name in old_files if name.startswith(prefix + "share/dependency-notices/")}
+            == {name for name in paths if name.startswith(prefix + "share/dependency-notices/")},
+            "Unindexed retained dependency notice")
+    project = {}
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
+        key = prefix + "share/" + name
+        identity = old_files.get(key)
+        require(isinstance(identity, dict) and identity.get("mode") == 0o644
+                and type(identity.get("bytes")) is int and identity["bytes"] > 0
+                and HEX.fullmatch(identity.get("sha256", "")) is not None, "Missing retained project grant")
+        project[name] = paths[key] = {"sha256": identity["sha256"], "bytes": identity["bytes"]}
+    observed = {}
+    with gzip.open(check(root / "mtree", pin["mtree_sha256"]), "rt", encoding="utf-8") as stream:
+        for line in stream:
+            parts = line.split()
+            if not parts or not parts[0].startswith("./") or parts[0][2:] not in paths:
+                continue
+            name = parts[0][2:]
+            fields = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
+            require(name not in observed and fields.get("size", "").isdecimal(), "Invalid retained notice MTREE row")
+            observed[name] = {"sha256": fields.get("sha256digest"), "bytes": int(fields["size"])}
+    require(observed == paths, "Retained notice evidence differs from exact installed MTREE")
+    return rows, project
+
+
+def canonical_notice_rows(rows: list[dict]) -> list[str]:
+    # Cargo path package IDs can change label directories between physical
+    # checkouts. Compare full package/source/license metadata and each actual
+    # license filename/digest instead of mistaking a path hash for provenance.
+    out = []
+    for row in rows:
+        fields = {k: v for k, v in row.items() if k != "files"}
+        fields["files"] = sorted((PurePosixPath(f["path"]).name.split("-", 1)[-1], f["sha256"])
+                                 for f in row["files"])
+        out.append(json.dumps(fields, sort_keys=True, separators=(",", ":")))
+    return sorted(out)
+
+
+def verify_retained_notice_closure(notices: Path, evidence: tuple[list[dict], dict]) -> None:
+    old, project = evidence
+    current = json.loads(physical(notices / "share/dependency-notices.json").read_text())
+    require(canonical_notice_rows(current) == canonical_notice_rows(old),
+            "New account release and retained Rust binary notice closures differ")
+    for name, pin in project.items():
+        path = check(notices / "share" / name, pin["sha256"])
+        require(path.stat().st_size == pin["bytes"], "Retained project grant differs")
 
 
 def assemble(args) -> None:
@@ -422,9 +528,12 @@ def assemble(args) -> None:
                 "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}
     if receipt["format"] in RETAINED_FORMATS:
         expected.add("retained_package")
-    production = receipt["format"] == PRODUCTION_FORMAT
+    account_ui = receipt["format"] == ACCOUNT_UI_FORMAT
+    production = receipt["format"] in PRODUCTION_FORMATS
     if production:
-        expected.update({"production_tree_sha256", "release_artifacts_sha256", "release_provider"})
+        expected.update({"production_tree_sha256", "release_artifacts_sha256"})
+        if not account_ui:
+            expected.add("release_provider")
     exact_keys(receipt, expected, "qualified input")
     for name in ("source_commit", "source_tree"):
         require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
@@ -437,13 +546,15 @@ def assemble(args) -> None:
         require(args.production_tree is not None and args.release_artifacts is not None, "Missing actual production graph evidence")
         selected, graph, binaries = production_graph(metadata, directory(args.vendor),
             check(args.production_tree, receipt["production_tree_sha256"]).read_text(),
-            check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text())
+            check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text(),
+            frozenset({"centeral-account"}) if account_ui else frozenset({"centeral-provider", "centeral-folders"}))
         verify_release_binaries(binaries, receipt)
     else:
         require(args.production_tree is None and args.release_artifacts is None, "Unexpected production evidence for legacy receipt")
         selected, graph = selected_graph(metadata, directory(args.vendor), collector)
     require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
     binary_identities(receipt, args.retained_package_metadata)
+    retained_notices = retained_notice_proof(args.retained_package_metadata, receipt) if account_ui else None
     ui = receipt["ui"]
     exact_keys(ui, {"commit", "tree", "notice_files"}, "shared UI identity")
     for key in ("commit", "tree"):
@@ -474,6 +585,8 @@ def assemble(args) -> None:
     notices = args.output / "notices"
     collector.package_project_notices(notices)
     collector.package_selected_dependency_notices(selected, notices)
+    if retained_notices is not None:
+        verify_retained_notice_closure(notices, retained_notices)
     # Retain verbatim actual public UI grants/attribution, by explicitly
     # reviewed source relative paths and digest, never a guessed license.
     for n, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):

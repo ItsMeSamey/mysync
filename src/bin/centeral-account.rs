@@ -21,6 +21,7 @@ const OFFLINE: &str = "Start the Centeral provider first.";
 #[serde(rename_all = "lowercase")]
 enum Op {
     Status,
+    Apps,
     Create,
     Join,
     Invite,
@@ -191,6 +192,17 @@ async fn run(cmd: Command) -> Result<Value> {
     }
     current().await?;
     match cmd.op {
+        Op::Apps => {
+            let expected_account = account.clone();
+            let root = dirs.data_dir().join("centeral").join("accounts").join(&expected_account);
+            let snapshot = tokio::task::spawn_blocking(move ||
+                service::load_ui_snapshot_for_account(&root, &expected_account))
+                .await.map_err(|_| "Could not read app data inventory.")?
+                .map_err(|_| "Could not read app data inventory.")?;
+            if snapshot.local_public_key != account { return Err(CHANGED); }
+            current().await?;
+            return Ok(json!({"personal_apps": snapshot.personal_apps}));
+        }
         Op::Invite => {
             let invite = client
                 .create_device_invite_exact(&account, local, Duration::from_secs(300))

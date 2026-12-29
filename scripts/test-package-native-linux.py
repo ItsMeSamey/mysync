@@ -337,6 +337,88 @@ class ProductionGraphTests(unittest.TestCase):
                 self.assertEqual(native.PRODUCTION_RUNTIME_DEPS[-1],"smallthingz.central-runtime>=0.1.0-5")
                 self.assertEqual(native.RUNTIME_DEPS[:-1],native.PRODUCTION_RUNTIME_DEPS[:-1])
 
+    def test_account_ui_actual_single_rust_binary_and_retained_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,_=self.fixture(Path(tmp))
+            account=copy.deepcopy(artifacts[1]);account["target"]["name"]="centeral-account"
+            exe=Path(account["executable"]).with_name("centeral-account")
+            exe.write_bytes(b"new account product"*10)
+            account["executable"]=str(exe);account["filenames"]=[str(exe)]
+            pins={"format":native.ACCOUNT_UI_FORMAT,"binaries":{"centeral-account":{"sha256":native.sha(exe),"bytes":exe.stat().st_size}}}
+            current=[artifacts[0],account,artifacts[-1]]
+            with patch.object(native,"ROOT",root):
+                _,_,bins=native.production_graph(metadata,vendor,tree,self.stream(current),frozenset({"centeral-account"}))
+                native.verify_release_binaries(bins,pins)
+                for invalid in (current[:1]+current[-1:], current[:2]+[artifacts[1],current[-1]]):
+                    with self.assertRaises(ValueError):
+                        native.production_graph(metadata,vendor,tree,self.stream(invalid),frozenset({"centeral-account"}))
+                wrong=copy.deepcopy(pins);wrong["binaries"]["centeral-account"]["sha256"]="0"*64
+                with self.assertRaises(ValueError):native.verify_release_binaries(bins,wrong)
+
+
+class AccountUiRetainedTests(unittest.TestCase):
+    def fixture(self,root):
+        prefix=f"usr/share/licenses/{native.PACKAGE}/"
+        (root/"desc").write_text("%NAME%\nsmallthingz.centeral\n\n%VERSION%\n0.1.0-6\n")
+        notice=root/"dependency-notices.json"
+        rows=[{"name":"fixture","version":"1.0.0","source":None,"license_expression":"MIT",
+               "files":[{"path":"share/dependency-notices/old-id/00-LICENSE","sha256":"c"*64}]}]
+        notice.write_text(json.dumps(rows))
+        project={name:{"sha256":"d"*64,"bytes":300,"mode":420} for name in ("LICENSE","NOTICE","THIRD_PARTY_LICENSES.md")}
+        files={prefix+"share/"+name:pin for name,pin in project.items()}
+        files[prefix+"share/dependency-notices.json"]={"sha256":native.sha(notice),"bytes":notice.stat().st_size,"mode":420}
+        files[prefix+rows[0]["files"][0]["path"]]={"sha256":"c"*64,"bytes":200,"mode":420}
+        manifest=root/"payload-manifest.json"
+        old={"format":"centeral.native-desktop-payload.v4","package":native.PACKAGE,"target":native.TARGET,
+             "pkgrel":6,"cargo_lock_sha256":"e"*64,"files":files}
+        manifest.write_text(json.dumps(old))
+        old_rows={**files,prefix+"payload-manifest.json":{"sha256":native.sha(manifest),"bytes":manifest.stat().st_size}}
+        for name in native.BINARIES:old_rows["usr/bin/"+name]={"sha256":"a"*64,"bytes":128}
+        (root/"mtree").write_bytes(gzip.compress("".join(f"./{p} size={v['bytes']} sha256digest={v['sha256']}\n" for p,v in old_rows.items()).encode()))
+        retained={"name":native.PACKAGE,"version":"0.1.0-6","desc_sha256":native.sha(root/"desc"),
+                  "mtree_sha256":native.sha(root/"mtree"),"manifest_sha256":native.sha(manifest)}
+        receipt={"format":native.ACCOUNT_UI_FORMAT,"source_commit":"1"*40,"source_tree":"2"*40,
+                 "cargo_lock_sha256":"e"*64,"retained_package":retained,"binaries":{}}
+        for name in native.BINARIES:
+            compiled=name in {"centeral-account","centeral-qt"}
+            receipt["binaries"][name]={"sha256":("b" if compiled else "a")*64,"bytes":256 if compiled else 128,
+                "provenance":{"kind":"compiled","source_commit":"1"*40,"source_tree":"2"*40} if compiled else
+                    {"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,"version":"0.1.0-6"}}
+        return receipt,rows
+
+    def test_exact_v5_compiled_and_retained_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();receipt,_=self.fixture(root)
+            native.binary_identities(receipt,root)
+            for name in ("centeral-folders","centeral-passwords"):
+                wrong=copy.deepcopy(receipt);wrong["binaries"][name]["sha256"]="f"*64
+                with self.assertRaisesRegex(ValueError,"MTREE"):native.binary_identities(wrong,root)
+            for name in ("centeral-account","centeral-qt"):
+                wrong=copy.deepcopy(receipt);wrong["binaries"][name]["provenance"]["source_tree"]="3"*40
+                with self.assertRaisesRegex(ValueError,"source mismatch"):native.binary_identities(wrong,root)
+            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-folders"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
+            with self.assertRaises(ValueError):native.binary_identities(wrong,root)
+
+    def test_retained_notice_index_exact_mtree_and_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();receipt,rows=self.fixture(root)
+            old,project=native.retained_notice_proof(root,receipt)
+            self.assertEqual(native.canonical_notice_rows(old),native.canonical_notice_rows(rows))
+            renamed=copy.deepcopy(rows);renamed[0]["files"][0]["path"]="share/dependency-notices/new-id/01-LICENSE"
+            self.assertEqual(native.canonical_notice_rows(old),native.canonical_notice_rows(renamed))
+            changed=copy.deepcopy(renamed);changed[0]["files"][0]["sha256"]="f"*64
+            self.assertNotEqual(native.canonical_notice_rows(old),native.canonical_notice_rows(changed))
+            self.assertEqual(set(project),{"LICENSE","NOTICE","THIRD_PARTY_LICENSES.md"})
+            wrong=copy.deepcopy(receipt);wrong["cargo_lock_sha256"]="f"*64
+            with self.assertRaisesRegex(ValueError,"lock differs"):native.retained_notice_proof(root,wrong)
+            notice=root/"dependency-notices.json";notice.write_text("[]")
+            with self.assertRaisesRegex(ValueError,"index differs"):native.retained_notice_proof(root,receipt)
+            # Even a recomputed manifest digest cannot replace the historical installed MTREE.
+            self.fixture(root);oldfile=root/"payload-manifest.json"
+            data=json.loads(oldfile.read_text());data["pkgrel"]=7;oldfile.write_text(json.dumps(data))
+            wrong=copy.deepcopy(receipt);wrong["retained_package"]["manifest_sha256"]=native.sha(oldfile)
+            with self.assertRaises(ValueError):native.retained_notice_proof(root,wrong)
+
 
 if __name__ == "__main__":
     unittest.main()

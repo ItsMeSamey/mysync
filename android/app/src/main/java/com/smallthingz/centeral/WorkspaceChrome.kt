@@ -41,7 +41,7 @@ internal class WorkspaceChrome(
     private val title = ui.text(MobileTab.Overview.label, NativeTypographyRole.TITLE_LARGE)
     private val toolbarStyle = ui.environment.appearance.toolbars
     private val settings = ReverbToolbarActionView(context, resources.displayMetrics.density,
-        ui.environment.palette, MobileTab.Account.label, { this }, rolePresent = true)
+        ui.environment.palette, inputRoot = { this }, label = MobileTab.Account.label, rolePresent = true)
     private val toolbar = ReverbTitledTopBarLayout(context, resources.displayMetrics.density,
         ui.environment.palette, mark, title, settings, toolbarStyle)
     private val settingsBar = ReverbSettingsTopBar(context, ui.environment.theme, this)

@@ -637,7 +637,23 @@ class WorkspaceChromeRailInsetsTest {
             assertTrue(labels.indexOf("Phone") in 0 until labels.indexOf("Apps"))
             assertTrue(labels.indexOf("Keyboard") > labels.indexOf("Apps"))
             assertFalse(labels.any { it == "Internal" || it == "Revoked" })
-            assertEquals(2, children.filterIsInstance<NativeGroupLayout>().size)
+            val groups = children.filterIsInstance<NativeGroupLayout>()
+            assertEquals(2, groups.size)
+            val deviceRows = groups[0].pointerContent
+            val appRows = groups[1].pointerContent
+            // Use real grouped rows, not one custom column painted inside an
+            // outer card. Pairing details and controls share one row.
+            assertEquals(4, deviceRows.childCount)
+            assertEquals(1, appRows.childCount)
+            assertEquals(listOf(false, true, true, true),
+                (0 until deviceRows.childCount).map {
+                    (deviceRows.getChildAt(it).layoutParams as NativeGroupLayout.LayoutParams).dividerTop
+                })
+            assertFalse((appRows.getChildAt(0).layoutParams as NativeGroupLayout.LayoutParams).dividerTop)
+            val retainedDeviceRow = deviceRows.getChildAt(3)
+            assertFalse(groups.any { it.tree().filterIsInstance<ParagraphView>().any { label ->
+                label.getText() == "Devices" || label.getText() == "Apps"
+            } })
             assertFalse(children.any { it is smallthingz.ui.components.NativeHorizontalSeparator })
             fun button(desc: String) = overview.view.tree().filterIsInstance<NativeMaterialButtonView>()
                 .single { it.contentDescription?.toString() == desc }
@@ -645,6 +661,7 @@ class WorkspaceChromeRailInsetsTest {
             val removeApp = button("Delete saved data for Keyboard")
             val approval = button("Approve Tablet")
             bind(deviceReady = false)
+            assertSame(retainedDeviceRow, deviceRows.getChildAt(3))
             assertSame(revoke, button("Remove Desktop"))
             assertSame(removeApp, button("Delete saved data for Keyboard"))
             assertSame(approval, button("Approve Tablet"))

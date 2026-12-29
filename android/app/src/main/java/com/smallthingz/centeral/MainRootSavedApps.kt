@@ -46,18 +46,22 @@ internal fun JSONObject.personalAppInventory(): PersonalAppInventory {
 }
 
 internal class MainRootSavedApps(private val ui: CenteralNativeUi) : AutoCloseable {
-    private val rows = MainPageRows(ui, gapDp = 6)
-    val view get() = rows.column
+    private val surface = ui.group()
+    private val rows = MainPageRows(ui, surface.pointerContent, surface = surface)
+    val view = ui.column(sectionHeading(ui, "Apps"), surface)
 
     fun bind(snapshot: JSONObject, ready: Boolean, remove: (String) -> Unit) {
         val inventory = snapshot.personalAppInventory()
         val registrations = snapshot.array("apps").groupingBy { it.optString("id") }.eachCount()
         rows.render {
-            heading("heading", "Apps")
             when (inventory) {
-                is PersonalAppInventory.Unavailable -> label("unavailable", inventory.detail)
+                is PersonalAppInventory.Unavailable -> group("unavailable") {
+                    label("detail", inventory.detail)
+                }
                 is PersonalAppInventory.Available -> {
-                    if (inventory.rows.isEmpty()) label("empty", "No saved app data")
+                    if (inventory.rows.isEmpty()) group("empty") {
+                        label("detail", "No saved app data")
+                    }
                     else for ((id, name, count) in inventory.rows) {
                         val detail = if (count == 1) "1 item" else "$count items"
                         // Replicated inventory exists even without a registered app row;

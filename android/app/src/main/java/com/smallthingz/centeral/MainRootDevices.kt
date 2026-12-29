@@ -12,6 +12,8 @@ import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
 import org.json.JSONObject
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.text.NativeTypographyRole
 import kotlin.math.roundToInt
 
@@ -48,6 +50,7 @@ internal open class MainPageActions(
     private val ui: CenteralNativeUi,
     private val column: ViewGroup,
     private val gapDp: Int,
+    private val surface: NativeGroupLayout? = null,
 ) {
     private data class Slot(val key: Any, val occurrence: Int)
     private val views = mutableMapOf<Slot, View>()
@@ -69,10 +72,20 @@ internal open class MainPageActions(
         }
         order.forEachIndexed { index, child ->
             if (child.parent !== column) {
-                val params = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-                column.addView(child, index, params)
+                if (surface != null) {
+                    surface.addRow(index, child, NativeGroupLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                } else {
+                    column.addView(child, index, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                }
             }
-            if (column is LinearLayout && column !is MainPageActionRow) {
+            if (surface != null) {
+                val params = child.layoutParams as NativeGroupLayout.LayoutParams
+                val divided = index > 0
+                if (params.dividerTop != divided) {
+                    params.dividerTop = divided
+                    child.layoutParams = params
+                }
+            } else if (column is LinearLayout && column !is MainPageActionRow) {
                 val params = child.layoutParams as LinearLayout.LayoutParams
                 val margin = if (index == 0) 0 else (gapDp * column.resources.displayMetrics.density).toInt()
                 if (params.topMargin != margin) {
@@ -100,7 +113,16 @@ internal open class MainPageActions(
     fun <V : View> widget(key: Any, create: () -> V): V {
         val occurrence = occurrences.getOrElse(key) { 0 }
         occurrences[key] = occurrence + 1
-        val child = views.getOrPut(Slot(key, occurrence), create) as V
+        val child = views.getOrPut(Slot(key, occurrence)) {
+            create().apply {
+                if (surface != null) {
+                    val density = resources.displayMetrics.density
+                    val horizontal = (NativeScreenSpacing.SECTION_VERTICAL_DP * density).roundToInt()
+                    val vertical = (NativeScreenSpacing.CONTROL_GAP_DP * density).roundToInt()
+                    setPaddingRelative(horizontal, vertical, horizontal, vertical)
+                }
+            }
+        } as V
         order.add(child)
         return child
     }
@@ -121,14 +143,15 @@ internal open class MainPageActions(
 
 internal class MainPageRows(
     private val ui: CenteralNativeUi,
-    val column: LinearLayout = ui.column(),
+    val column: ViewGroup = ui.column(),
     gapDp: Int = 8,
-) : MainPageActions(ui, column, gapDp) {
+    surface: NativeGroupLayout? = null,
+) : MainPageActions(ui, column, gapDp, surface) {
     fun render(content: MainPageRows.() -> Unit) = reconcile(this, content)
 
-    fun group(key: Any, content: MainPageRows.() -> Unit): View {
+    fun group(key: Any, gapDp: Int = 0, content: MainPageRows.() -> Unit): View {
         val card = widget(key) {
-            val nested = MainPageRows(ui, gapDp = 0)
+            val nested = MainPageRows(ui, gapDp = gapDp)
             nested.column.also { groups[it] = nested }
         }
         (groups.getValue(card) as MainPageRows).render(content)
@@ -169,8 +192,9 @@ internal class MainPageRows(
 }
 
 internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable {
-    private val rows = MainPageRows(ui, gapDp = 6)
-    val view get() = rows.column
+    private val surface = ui.group()
+    private val rows = MainPageRows(ui, surface.pointerContent, surface = surface)
+    val view = ui.column(sectionHeading(ui, "Devices"), surface)
 
     fun bind(snapshot: JSONObject, live: DeviceLiveStatusState, ready: Boolean,
         invite: () -> Unit, revoke: (String) -> Unit, respond: (String, Boolean) -> Unit) {
@@ -178,15 +202,18 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
         fun name(device: JSONObject) = deviceDisplayName(device.opt("name") as? String, device.optBoolean("current"))
         val counts = devices.groupingBy(::name).eachCount()
         rows.render {
-            heading("heading", "Devices")
-            action("invite", "Invite device", ready, CenteralButtonTier.FILLED, onClick = invite)
+            group("invite") {
+                action("invite", "Invite device", ready, CenteralButtonTier.FILLED, onClick = invite)
+            }
             for (request in snapshot.array("device_pairing_requests")) {
                 val id = request.optString("id")
                 val title = deviceDisplayName(request.opt("device_name") as? String, false)
-                item("request:$id", title, devicePlatformLabel(request.optString("platform")) + " · Wants to join", ready)
-                actionRow("respond:$id") {
-                    action("decline", "Decline", ready, description = "Decline $title") { respond(id, false) }
-                    action("approve", "Approve", ready, CenteralButtonTier.OUTLINED, "Approve $title") { respond(id, true) }
+                group("request:$id", NativeScreenSpacing.CONTROL_GAP_DP) {
+                    item("details", title, devicePlatformLabel(request.optString("platform")) + " · Wants to join", ready)
+                    actionRow("respond") {
+                        action("decline", "Decline", ready, description = "Decline $title") { respond(id, false) }
+                        action("approve", "Approve", ready, CenteralButtonTier.OUTLINED, "Approve $title") { respond(id, true) }
+                    }
                 }
             }
             for (device in devices) {
@@ -203,3 +230,8 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
 
     override fun close() = ui.release(view)
 }
+
+internal fun sectionHeading(ui: CenteralNativeUi, label: String) =
+    ui.text(label, NativeTypographyRole.TITLE_MEDIUM).apply {
+        ViewCompat.setAccessibilityHeading(this, true)
+    }

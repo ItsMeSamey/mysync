@@ -1,6 +1,5 @@
 package com.smallthingz.centeral
 
-import android.widget.LinearLayout
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONObject
 import smallthingz.ui.components.NativeScreenSpacing
@@ -11,12 +10,7 @@ internal class MainRootOverview(private val ui: CenteralNativeUi) : AutoCloseabl
     private val devices = MainRootDevices(ui)
     private val apps = MainRootSavedApps(ui)
 
-    private fun section(content: LinearLayout) = ui.group(content.apply {
-        val inset = (NativeScreenSpacing.SECTION_VERTICAL_DP * resources.displayMetrics.density).roundToInt()
-        setPaddingRelative(inset, inset, inset, inset)
-    })
-
-    val view = ui.column(section(devices.view), section(apps.view),
+    val view = ui.column(devices.view, apps.view,
         gapDp = NativeScreenSpacing.SECTION_VERTICAL_DP).apply {
         val density = resources.displayMetrics.density
         val horizontal = (NativeScreenSpacing.HORIZONTAL_DP * density).roundToInt()

@@ -105,7 +105,6 @@ class DashboardRowIdentityTest {
                 val originalPreference = preferences.getString(preference, null)
                 val originallyPresent = preferences.contains(preference)
                 val warning = "Press Back again to discard appearance changes."
-                val guidance = "Apply or Undo first. Press Back twice to discard."
                 var body: ScrollView? = null
                 fun option(mode: NativeThemeMode): NativeChip? {
                     val selector = activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull()
@@ -117,8 +116,6 @@ class DashboardRowIdentityTest {
                 fun action(label: String) = activityNodes(controller).filterIsInstance<ReverbSettingsTopBar>()
                     .singleOrNull()?.let { bar -> nodes(bar).filterIsInstance<ReverbToolbarActionView>()
                         .singleOrNull { it.accessibilityAction.tooltipText == label }?.accessibilityAction }
-                fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
-                    .singleOrNull { it.label.getText() == "Settings · Choose section" }
                 fun message(text: String) = activityNodes(controller).filterIsInstance<ParagraphView>()
                     .singleOrNull { it.isShown && it.getText() == text }
                 fun whole(target: View?): Boolean {
@@ -220,7 +217,7 @@ class DashboardRowIdentityTest {
                 click(requireNotNull(settingsEntry()))
                 awaitFrame(controller, "real clean Settings theme selector") {
                     option(NativeThemeMode.SYSTEM)?.isChecked == true && option(NativeThemeMode.DARK)?.isLaidOut == true &&
-                        action("Apply")?.isEnabled == false && chooser() != null
+                        action("Apply")?.isEnabled == false && action("Back") != null
                 }
                 val dark = requireNotNull(option(NativeThemeMode.DARK))
                 body = ancestors(dark).filterIsInstance<ScrollView>().first()
@@ -245,60 +242,21 @@ class DashboardRowIdentityTest {
                 val oldMessage = requireNotNull(message(warning))
                 assertCompleteMessage(oldMessage, "Fixture existing Back warning")
                 reveal(light, "Fixture existing Back warning")
-                assertTrue("Fixture: old warning leaves navigation usable", admitted(chooser()))
+                assertTrue("Fixture: old warning leaves navigation usable", admitted(action("Undo")))
                 assertTrue("Fixture: old warning leaves Undo and Apply usable",
                     admitted(action("Undo")) && admitted(action("Apply")))
                 val viewport = requireNotNull(body)
                 val oldViewportHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
-                val oldMessageHeight = oldMessage.height
-                val oldLineCount = textGeometry(oldMessage).lineCount
                 assertTrue("Fixture: a whole theme choice fits below the old warning", oldViewportHeight >= light.height)
                 assertTrue(dark.isChecked && !light.isChecked)
                 unchanged()
 
-                // Only real compact navigation: open its dialog and activate the visible Devices row.
-                click(requireNotNull(chooser()))
-                awaitFrame(controller, "current section chooser attaches") {
-                    removeDialog("Choose section")?.first?.window?.decorView?.isAttachedToWindow == true
-                }
-                val dialog = requireNotNull(removeDialog("Choose section")).first
-                val dialogDecor = requireNotNull(dialog.window).decorView
-                // Existing Robolectric window-focus model only; no control focus or layout is manufactured.
-                controller.windowFocusChanged(false)
-                if (!dialogDecor.hasWindowFocus()) {
-                    val windowRoot = requireNotNull(dialogDecor.parent)
-                    check(windowRoot.javaClass.name == "android.view.ViewRootImpl")
-                    Shadow.extract<org.robolectric.shadows.ShadowViewRootImpl>(windowRoot).callWindowFocusChanged(true)
-                }
-                fun devices() = button(nodes(dialogDecor), "Devices")
-                awaitFrame(controller, "visible Devices choice in the current focused dialog") {
-                    dialog.isShowing && admitted(devices(), dialogDecor)
-                }
-                click(requireNotNull(devices()))
-                awaitFrame(controller, "section chooser dismissed after its one activation") { !dialog.isShowing }
-                controller.windowFocusChanged(true)
-                settle()
-                unchanged()
-                assertNotNull("Rejected navigation must keep the Settings route", chooser())
-                assertSame(dark, option(NativeThemeMode.DARK))
-                assertSame(light, option(NativeThemeMode.LIGHT))
-                assertTrue("Rejected navigation must retain Dark without saving", dark.isChecked && !light.isChecked)
-                val guidanceMessage = requireNotNull(message(guidance))
-                val newViewportHeight = viewport.height - viewport.paddingTop - viewport.paddingBottom
-                val newText = textGeometry(guidanceMessage)
-                println("Appearance guidance layout: window=${decor.width}x${decor.height}; " +
-                    "font=${newText.fontScale}; messageHeight=$oldMessageHeight->${guidanceMessage.height}; " +
-                    "lines=$oldLineCount->${newText.lineCount}; body=$oldViewportHeight->$newViewportHeight; " +
-                    "choice=${light.nativeLocalBounds()}; bodyBounds=${viewport.nativeLocalBounds()}; " +
-                    "chrome=${chrome.width}x${chrome.height}; insets=${content.paddingTop}/${content.paddingBottom}")
-                assertCompleteMessage(guidanceMessage, "Navigation guidance")
-                assertTrue("Navigation guidance must leave Undo and Apply fully usable",
-                    admitted(action("Undo")) && admitted(action("Apply")))
-                assertTrue("Navigation guidance must leave compact navigation fully usable", admitted(chooser()))
-                assertTrue("Navigation guidance must leave room to reveal a complete appearance choice: " +
-                    "oldBody=$oldViewportHeight, newBody=$newViewportHeight, choiceHeight=${light.height}",
-                    light.height in 1..newViewportHeight &&
-                        light.width in 1..(viewport.width - viewport.paddingLeft - viewport.paddingRight))
+                // The dashboard no longer has an alternate route selector in Settings.
+                // Undo/Apply and Back remain the only ways to leave an edited draft.
+                assertTrue(dark.isChecked && !light.isChecked)
+                assertTrue("No stale section chooser is mounted", activityNodes(controller)
+                    .filterIsInstance<NativeMaterialButtonView>()
+                    .none { it.isShown && it.label.getText().contains("Choose section") })
                 reveal(light, "Navigation guidance")
                 click(light)
                 awaitFrame(controller, "reachable Light choice accepts one public click") { light.isChecked && !dark.isChecked }
@@ -310,178 +268,6 @@ class DashboardRowIdentityTest {
             finally { mainSyncNaturalFrames = false }
         }
     }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
-    fun nonBackNavigationCannotConsumeAppearanceDiscardConfirmation() {
-        withDashboard(snapshot()) { controller, _ ->
-            val activity = controller.get()
-            val decor = activity.window.decorView
-            val appearance = ReflectionHelpers.getField<MainRootAppearance>(activity, "appearance")
-            val originalClock = ReflectionHelpers.getField<() -> Long>(appearance, "now")
-            var now = 100L
-            val preferences = activity.getPreferences(Context.MODE_PRIVATE)
-            val preference = "appearance_theme"
-            val initialPreference = preferences.getString(preference, null)
-            val initiallyPresent = preferences.contains(preference)
-            val warning = "Press Back again to discard appearance changes."
-            fun navigation(label: String) = activityNodes(controller).singleOrNull {
-                it.isTab && hasText(it, label)
-            }
-            fun option(mode: NativeThemeMode): NativeChip? {
-                val selector = activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull()
-                    ?: return null
-                val label = activity.getString(mode.labelRes)
-                return nodes(selector).filterIsInstance<NativeChip>().singleOrNull { it.text.toString() == label }
-            }
-            fun settingsAction(label: String): View? = activityNodes(controller)
-                .filterIsInstance<ReverbSettingsTopBar>().singleOrNull()?.let { bar ->
-                    nodes(bar).filterIsInstance<ReverbToolbarActionView>()
-                        .singleOrNull { it.accessibilityAction.tooltipText == label }?.accessibilityAction
-                }
-            fun admitted(target: View?): Boolean {
-                target ?: return false
-                val visible = android.graphics.Rect()
-                return target.rootView === decor && target.isAttachedToWindow && target.isShown &&
-                    target.hasWindowFocus() && target.isEnabled && target.isClickable &&
-                    target.isLaidOut && !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
-                    target.getGlobalVisibleRect(visible) && visible.width() == target.width &&
-                    visible.height() == target.height &&
-                    ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
-            }
-            fun assertPreferenceUnchanged() {
-                assertEquals(initialPreference, preferences.getString(preference, null))
-                assertEquals(initiallyPresent, preferences.contains(preference))
-            }
-            fun assertSameActiveWindow() {
-                assertSame(activity, controller.get())
-                assertSame(decor, controller.get().window.decorView)
-                assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.lifecycle.currentState)
-                assertTrue(decor.isAttachedToWindow && decor.hasWindowFocus())
-                assertTrue(ShadowDialog.getShownDialogs().none { it.isShowing })
-            }
-
-            // Only the clock is injected. Draft edits, Back and navigation use real public UI.
-            ReflectionHelpers.setField(appearance, "now", { now })
-            try {
-                awaitFrame(controller, "visible Settings rail control") { admitted(navigation("Settings")) }
-                assertTrue(requireNotNull(navigation("Devices")).isSelected)
-                click(requireNotNull(navigation("Settings")))
-                awaitFrame(controller, "clean System Settings and an admitted Dark choice") {
-                    navigation("Settings")?.isSelected == true && option(NativeThemeMode.SYSTEM)?.isChecked == true &&
-                        settingsAction("Apply")?.isEnabled == false && admitted(option(NativeThemeMode.DARK))
-                }
-                assertFalse(appearance.dirty)
-                assertFalse(appearance.saving)
-                assertPreferenceUnchanged()
-                val dark = requireNotNull(option(NativeThemeMode.DARK))
-                click(dark)
-                awaitFrame(controller, "public Dark preview with Undo and Apply available") {
-                    option(NativeThemeMode.DARK) === dark && dark.isChecked &&
-                        settingsAction("Undo")?.isEnabled == true && settingsAction("Apply")?.isEnabled == true
-                }
-                assertTrue(appearance.dirty)
-                assertFalse(appearance.saving)
-                assertFalse(activityNodes(controller).any { hasText(it, warning) })
-                assertSameActiveWindow()
-                assertPreferenceUnchanged()
-
-                // Exactly one actual Back, followed by a different kind of action in the same window.
-                activity.onBackPressedDispatcher.onBackPressed()
-                awaitFrame(controller, "first dirty Back warns and Devices navigation is admitted") {
-                    activityNodes(controller).any { it.isShown && hasText(it, warning) } &&
-                        admitted(navigation("Devices"))
-                }
-                assertTrue(requireNotNull(navigation("Settings")).isSelected)
-                val devices = requireNotNull(navigation("Devices"))
-                assertFalse(devices.isSelected)
-                assertSame(dark, option(NativeThemeMode.DARK))
-                assertTrue(dark.isChecked && appearance.dirty)
-                assertEquals(ThemeMode.Dark, appearance.mode)
-                assertFalse(appearance.saving)
-                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
-                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
-                assertSameActiveWindow()
-                assertPreferenceUnchanged()
-                assertTrue(NoNativeLibrary.requests.isEmpty())
-
-                now = 200L // Within the two-second interval regardless of fixture-frame duration.
-                click(devices)
-                // Do not await the expected Settings result or repair focus/navigation after input.
-                repeat(8) { awaitFrame(controller, "settled frame after ordinary Devices navigation") { true } }
-                assertSameActiveWindow()
-                assertPreferenceUnchanged()
-                assertFalse(appearance.saving)
-                assertTrue(NoNativeLibrary.requests.isEmpty())
-                assertTrue("Ordinary destination navigation must not consume Back-to-discard confirmation",
-                    requireNotNull(navigation("Settings")).isSelected)
-                assertFalse(requireNotNull(navigation("Devices")).isSelected)
-                assertSame("The existing Dark draft control must remain mounted", dark, option(NativeThemeMode.DARK))
-                assertTrue(dark.isChecked && appearance.dirty)
-                assertEquals(ThemeMode.Dark, appearance.mode)
-                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
-                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
-
-                val guidance = "Apply or Undo first. Press Back twice to discard."
-                val guidanceView = activityNodes(controller).singleOrNull { hasText(it, guidance) }
-                val guidanceBounds = android.graphics.Rect()
-                assertTrue("Rejected destination selection must display the navigation guidance",
-                    guidanceView != null && guidanceView.isShown && guidanceView.width > 0 && guidanceView.height > 0 &&
-                        guidanceView.getGlobalVisibleRect(guidanceBounds) && guidanceBounds.width() == guidanceView.width &&
-                        guidanceBounds.height() == guidanceView.height)
-                assertFalse("Navigation guidance must replace the old Back warning",
-                    activityNodes(controller).any { it.isShown && hasText(it, warning) })
-                assertNull("Ordinary navigation must leave no armed Back warning", appearance.backWarning)
-
-                // Dirty Settings exposes Undo in the toolbar. The two-Back action here is Android system Back.
-                now = 300L
-                activity.onBackPressedDispatcher.onBackPressed()
-                repeat(8) { awaitFrame(controller, "settled frame after the fresh system Back") { true } }
-                assertSameActiveWindow()
-                assertPreferenceUnchanged()
-                assertFalse(appearance.saving)
-                assertTrue(NoNativeLibrary.requests.isEmpty())
-                assertTrue("The next system Back must start a fresh confirmation and retain Settings",
-                    requireNotNull(navigation("Settings")).isSelected)
-                assertFalse(requireNotNull(navigation("Devices")).isSelected)
-                assertTrue(admitted(navigation("Devices")))
-                assertSame(dark, option(NativeThemeMode.DARK))
-                assertTrue(dark.isChecked && appearance.dirty)
-                assertEquals(ThemeMode.Dark, appearance.mode)
-                assertTrue(requireNotNull(settingsAction("Undo")).isEnabled)
-                assertTrue(requireNotNull(settingsAction("Apply")).isEnabled)
-                val freshWarningView = activityNodes(controller).singleOrNull { hasText(it, warning) }
-                val warningBounds = android.graphics.Rect()
-                assertTrue("The first system Back after navigation must show a fresh visible Back warning",
-                    freshWarningView != null && freshWarningView.isShown && freshWarningView.width > 0 && freshWarningView.height > 0 &&
-                        freshWarningView.getGlobalVisibleRect(warningBounds) && warningBounds.width() == freshWarningView.width &&
-                        warningBounds.height() == freshWarningView.height)
-                assertNotNull(appearance.backWarning)
-                assertFalse(activityNodes(controller).any { it.isShown && hasText(it, guidance) })
-
-                now = 400L
-                activity.onBackPressedDispatcher.onBackPressed()
-                repeat(8) { awaitFrame(controller, "settled frame after the confirming system Back") { true } }
-                assertSameActiveWindow()
-                assertPreferenceUnchanged()
-                assertFalse(appearance.saving)
-                assertTrue(NoNativeLibrary.requests.isEmpty())
-                assertTrue("The second explicit system Back must discard and return to Devices",
-                    requireNotNull(navigation("Devices")).isSelected)
-                assertFalse(requireNotNull(navigation("Settings")).isSelected)
-                assertTrue(admitted(navigation("Devices")))
-                assertTrue(activityNodes(controller).any { it.isShown && hasText(it, "Your devices") })
-                assertNull(option(NativeThemeMode.DARK))
-                assertFalse(appearance.dirty)
-                assertEquals(ThemeMode.System, appearance.mode)
-                assertNull(appearance.backWarning)
-                assertNull(appearance.message)
-            } finally {
-                ReflectionHelpers.setField(appearance, "now", originalClock)
-            }
-        }
-    }
-
 
     @Test
     @Config(sdk = [28, 35], qualifiers = "w900dp-h640dp-land-notnight-mdpi")
@@ -640,7 +426,7 @@ class DashboardRowIdentityTest {
                 dispatcher.onBackPressed()
                 awaitFrame(controller, "committed clean Back takes the existing route with its original pose") {
                     settings.translationX == 0f && option(controller, system) == null &&
-                        activityNodes(controller).any { hasText(it, "Your devices") }
+                        activityNodes(controller).any { hasText(it, "Devices") }
                 }
                 openPrimary(controller, "Settings")
                 awaitFrame(controller, "System choice returns when Settings is reopened") {
@@ -655,7 +441,7 @@ class DashboardRowIdentityTest {
                 assertTrue(checkNotNull(settingsAction(controller, "Apply")).performClick())
                 awaitFrame(controller, "durable dark apply returns to Devices") {
                     preferences.getString(preference, null) == ThemeMode.Dark.name &&
-                        option(controller, dark) == null && activityNodes(controller).any { hasText(it, "Your devices") }
+                        option(controller, dark) == null && activityNodes(controller).any { hasText(it, "Devices") }
                 }
                 // Close the activity, then start a new launcher without saved state. The shared
                 // process owners stay live until withDashboard retires them after both windows.
@@ -669,7 +455,7 @@ class DashboardRowIdentityTest {
                     assertSame(owner, processAccountOwner())
                     awaitFrame(relaunched, "fresh launcher opens Devices in the joined fixture") {
                         replacement.window.decorView.isAttachedToWindow &&
-                            activityNodes(relaunched).any { hasText(it, "Your devices") }
+                            activityNodes(relaunched).any { hasText(it, "Devices") }
                     }
                     relaunched.windowFocusChanged(true)
                     assertEquals(ThemeMode.Dark.name,
@@ -692,83 +478,13 @@ class DashboardRowIdentityTest {
         }
     }
 
-    /** The natural large-font fixture waits for each current navigation surface before one click. */
-    private fun openMeasuredPrimary(controller: ActivityController<MainActivity>, label: String) {
-        check(mainSyncNaturalFrames)
-        fun state(target: View): String = (sequenceOf(target) + ancestors(target)).joinToString { view ->
-            val bounds = android.graphics.Rect()
-            val visible = view.getGlobalVisibleRect(bounds)
-            val admitted = (view as? NativeSurfaceInputAdmission)?.admitsSurfaceInput(target)
-            "${view.javaClass.simpleName}[enabled=${view.isEnabled},shown=${view.isShown}," +
-                "attached=${view.isAttachedToWindow},focus=${view.hasWindowFocus()}," +
-                "layout=${view.isLaidOut}/${view.isLayoutRequested},size=${view.width}x${view.height}," +
-                "visible=$visible:$bounds,surfaceAccepts=$admitted]"
-        }
-        fun readyTarget(description: String, resolve: () -> Pair<View, View>?): View {
-            var ready: View? = null
-            var lastState = "No current target"
-            try {
-                awaitFrame(controller, description) {
-                    val pair = resolve()
-                    if (pair == null) false else {
-                        val (root, target) = pair
-                        val bounds = android.graphics.Rect()
-                        lastState = "sameRoot=${target.rootView === root}; " + state(target)
-                        val accepts = target.rootView === root && root.isAttachedToWindow && root.windowToken != null &&
-                            target.isAttachedToWindow && target.isShown && target.isEnabled && target.isClickable &&
-                            (target.hasOnClickListeners() || target is NativeChip) &&
-                            target.isLaidOut && !target.isLayoutRequested && target.width > 0 && target.height > 0 &&
-                            target.getGlobalVisibleRect(bounds) && bounds.width() == target.width && bounds.height() == target.height &&
-                            ancestors(target).filterIsInstance<NativeSurfaceInputAdmission>().all { it.admitsSurfaceInput(target) }
-                        if (accepts) ready = target
-                        accepts
-                    }
-                }
-            } catch (failure: Throwable) {
-                println("navigation-readiness[$description]: $lastState")
-                throw failure
-            }
-            return requireNotNull(ready)
-        }
-        fun activate(target: View) {
-            try { click(target) } catch (failure: Throwable) {
-                println("rejected-navigation[labels=${viewLabels(target)}]: ${state(target)}")
-                throw failure
-            }
-        }
-        val navigation = readyTarget("measured navigation to $label") {
-            val root = controller.get().window.decorView
-            val all = nodes(root)
-            val target = all.singleOrNull { hasText(it, label) && it.isTab }
-                ?: all.filterIsInstance<NativeMaterialButtonView>()
-                    .singleOrNull { it.label.getText().endsWith(" · Choose section") }
-            target?.let { root to it }
-        }
-        val isTab = navigation.isTab
-        activate(navigation)
-        if (!isTab) {
-            val choice = readyTarget("current chooser admits $label") {
-                removeDialog("Choose section")?.let { (dialog, all) ->
-                    if (!dialog.isShowing) null else button(all, label)?.let { requireNotNull(dialog.window).decorView to it }
-                }
-            }
-            activate(choice)
-        }
-    }
-
     private fun openPrimary(controller: ActivityController<MainActivity>, label: String) {
-        fun primary() = activityNodes(controller).singleOrNull { hasText(it, label) && it.isTab }
-        fun chooser() = activityNodes(controller).filterIsInstance<NativeMaterialButtonView>()
-            .singleOrNull { it.label.getText().endsWith(" · Choose section") }
-        awaitFrame(controller, "available navigation to $label") { primary() != null || chooser() != null }
-        val tab = primary()
-        if (tab != null) {
-            click(tab)
-        } else {
-            click(requireNotNull(chooser()))
-            awaitFrame(controller, "section chooser") { removeDialog("Choose section") != null }
-            click(requireNotNull(button(requireNotNull(removeDialog("Choose section")).second, label)))
-        }
+        require(label == "Settings")
+        fun action() = activityNodes(controller).filterIsInstance<ReverbToolbarActionView>()
+            .singleOrNull { it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()?.contentDescription?.toString() == label }
+            ?.accessibilityAction
+        awaitFrame(controller, "available toolbar action $label") { action()?.isLaidOut == true }
+        click(requireNotNull(action()))
     }
 
     private fun awaitRows(controller: ActivityController<MainActivity>, action: String, labels: List<String>) {
@@ -850,13 +566,6 @@ class DashboardRowIdentityTest {
 
     private val View.actionable get() = isClickable && this !is EditText &&
         !(this is TextView && isTextSelectable && !hasOnClickListeners())
-
-    private val View.isTab: Boolean get() {
-        if (!actionable) return false
-        val info = createAccessibilityNodeInfo() ?: return false
-        return info.className == "android.app.ActionBar\$Tab" ||
-            AccessibilityNodeInfoCompat.wrap(info).roleDescription?.toString().equals("tab", ignoreCase = true)
-    }
 
     private val View.checkable get() = this is CheckBox || this is NativeToggleRow
     private val View.checked get() = when (this) {
@@ -1319,7 +1028,7 @@ class DashboardRowIdentityTest {
                 val decor = controller.get().window.decorView
                 decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null &&
                     owner.snapshot().let { it.operation == null && it.identity?.authenticated == true } &&
-                    activityNodes(controller).any { hasText(it, "Your devices") }
+                    activityNodes(controller).any { hasText(it, "Devices") }
             }
             controller.windowFocusChanged(true)
             originalTouchMode = controller.get().window.decorView.isInTouchMode

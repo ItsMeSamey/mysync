@@ -43,16 +43,15 @@ internal class MainRootDashboard(
         transferReady = { transfers.snapshot().let { it.operation == null && !it.cleanupPending } },
         exportOwnerCurrent = { state -> !closed && matches(state.identity, state.accountGeneration, state.sessionGeneration) },
     )
-    private val devices = MainRootDevices(ui)
     private val settings = MainRootSettings(ui, saved, debugLogout, canChangeTheme)
-    private val savedApps = MainRootSavedApps(ui)
+    private val overview = MainRootOverview(ui)
     private val spinner = ReverbOnboardingScreenLayout.createLoading(activity, ui.environment, ui.scope)
     private val spinnerPalette = ui.observePalette { ReverbOnboardingScreenLayout.bindLoading(spinner, ui.environment) }
     private val loading = ui.column(gapDp = 8).apply {
         gravity = Gravity.CENTER
         val side = (40 * resources.displayMetrics.density).toInt()
         addView(spinner, LinearLayout.LayoutParams(side, side))
-        addView(ui.text("Loading provider data…", tone = CenteralTextTone.MUTED), LinearLayout.LayoutParams(-2, -2))
+        spinner.contentDescription = "Loading provider data"
     }
     private val pages = mutableMapOf<MobileTab, CenteralNativeScroll>()
     private var tab = MobileTab.Overview
@@ -116,7 +115,7 @@ internal class MainRootDashboard(
         val invite = if (state.dashboard.inviteAvailable) account.dashboardInvite(token) else null
         sensitive.bind(identity, invite, !accountBusy, { current() && account.dashboardInvite(token) == it },
             { if (current()) account.discardDashboardInvite(token) })
-        chrome.bind(tab, identity.publicId, when {
+        chrome.bind(tab, when {
             state.dashboard.operation != null -> "Applying change…"
             busy -> "Updating account…"
             else -> null
@@ -133,11 +132,11 @@ internal class MainRootDashboard(
         val ready = responses(displayed)
         when (tab) {
             MobileTab.Overview -> {
-                mountScroll(devices.view, tab)
-                devices.bind(displayed.value, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
+                mountScroll(overview.view, tab)
+                overview.bind(displayed.value, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
                     ready && refreshError == null && displayed.value.optString("local_public_key").equals(identity.publicId, true),
-                    ::addDevice, dialogs::revoke,
-                    { id, accept -> respond(displayed, IncomingRequestKind.DevicePairing, id, accept) })
+                    ready && dialogs.removalReady, ::addDevice, dialogs::revoke,
+                    { id, accept -> respond(displayed, IncomingRequestKind.DevicePairing, id, accept) }, dialogs::removeApp)
             }
             MobileTab.Account -> {
                 mountScroll(settings.view, tab)
@@ -147,17 +146,15 @@ internal class MainRootDashboard(
                     { value -> if (current()) activity.getSystemService(ClipboardManager::class.java)
                         .setPrimaryClip(ClipData.newPlainText("MySync", value)) })
             }
-            MobileTab.Apps -> {
-                mountScroll(savedApps.view, tab)
-                savedApps.bind(displayed.value, ready && dialogs.removalReady, dialogs::removeApp)
-            }
         }
     }
 
     private fun mountScroll(content: View, tab: MobileTab) {
         val scroll = pages.getOrPut(tab) {
-            val inset = (16 * activity.resources.displayMetrics.density).toInt()
-            content.setPaddingRelative(inset, inset / 2, inset, inset + inset / 2)
+            if (tab == MobileTab.Account) {
+                val inset = (16 * activity.resources.displayMetrics.density).toInt()
+                content.setPaddingRelative(inset, inset / 2, inset, inset + inset / 2)
+            }
             ui.scroll(content, saved?.getInt("scroll." + tab.name) ?: 0)
         }
         mount(scroll)
@@ -304,8 +301,7 @@ internal class MainRootDashboard(
         dialogs.close()
         sensitive.close()
         live.close()
-        savedApps.close()
-        devices.close()
+        overview.close()
         settings.close()
         pages.values.forEach { ui.release(it) }
         spinnerPalette.close()

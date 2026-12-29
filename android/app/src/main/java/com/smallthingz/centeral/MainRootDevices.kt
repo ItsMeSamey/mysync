@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
+import androidx.core.view.ViewCompat
 import android.view.Gravity
 import android.view.ViewGroup
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
@@ -149,8 +150,12 @@ internal class MainPageRows(
         contentDescription = description
     }
 
+    fun heading(key: String, value: String) =
+        label(key, value, NativeTypographyRole.TITLE_MEDIUM, CenteralTextTone.DEFAULT).apply {
+            ViewCompat.setAccessibilityHeading(this, true)
+        }
+
     fun item(key: String, name: String, detail: String, enabled: Boolean, remove: (() -> Unit)? = null) {
-        widget("line:$key") { ui.divider() }
         actionRow("item:$key", compactTrailing = true) {
             group("details") {
                 label("name", name, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.DEFAULT)
@@ -162,7 +167,7 @@ internal class MainPageRows(
 }
 
 internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable {
-    private val rows = MainPageRows(ui)
+    private val rows = MainPageRows(ui, gapDp = 6)
     val view get() = rows.column
 
     fun bind(snapshot: JSONObject, live: DeviceLiveStatusState, ready: Boolean,
@@ -171,6 +176,7 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
         fun name(device: JSONObject) = deviceDisplayName(device.opt("name") as? String, device.optBoolean("current"))
         val counts = devices.groupingBy(::name).eachCount()
         rows.render {
+            heading("heading", "Devices")
             action("invite", "Invite device", ready, CenteralButtonTier.FILLED, onClick = invite)
             for (request in snapshot.array("device_pairing_requests")) {
                 val id = request.optString("id")

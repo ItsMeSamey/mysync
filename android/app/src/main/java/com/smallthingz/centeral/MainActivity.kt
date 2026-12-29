@@ -401,17 +401,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @android.annotation.SuppressLint("RestrictedApi")
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (::host.isInitialized) host.cancelNavigationFocusRestore()
-        return super.dispatchKeyEvent(event)
-    }
-
-    override fun onUserInteraction() {
-        if (::host.isInitialized) host.cancelNavigationFocusRestore()
-        super.onUserInteraction()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         val prefs = getPreferences(Context.MODE_PRIVATE)
         mode = ThemePreference.load { prefs.getString("appearance_theme", null) }

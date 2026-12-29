@@ -39,7 +39,6 @@ internal class MainRootHost(
     private var tab = mobileDestination(saved?.getString("main.destination") ?: debugTab)
     private val chrome = WorkspaceChrome(ui, ::navigate)
     private val pages = FrameLayout(activity)
-    private var previousSection = mobileDestination(saved?.getString("main.beforeSettings")).takeUnless { it == MobileTab.Account } ?: MobileTab.Overview
     val view = ui.column(gapDp = 0)
     private var session: MainRootDashboard? = null
     private var closed = false
@@ -57,23 +56,12 @@ internal class MainRootHost(
         chrome.visibility = View.GONE
         onboarding.view.visibility = View.VISIBLE
         cleanup.visibility = View.GONE
-        chrome.restoreChooser(saved?.getBundle("main.navigationChooser"))
-        saved?.getString("main.navigationFocus")?.let { name ->
-            mobileDestinations.firstOrNull { it.name == name }
-        }?.let { chrome.restoreNavigationFocus(it, tab, view) }
-    }
-
-    fun cancelNavigationFocusRestore() {
-        chrome.cancelNavigationFocusRestore()
-        chrome.cancelChooserRestore()
     }
 
     private fun navigate(next: MobileTab) = navigateTo(next, fromBack = false)
 
     private fun navigateTo(next: MobileTab, fromBack: Boolean) {
-        cancelNavigationFocusRestore()
-        val route = next.visibleDestination()
-        if (route == tab) return
+        if (next == tab) return
         if (tab == MobileTab.Account) {
             if (!appearance.leave(fromBack = fromBack)) {
                 // Bind both navigation guidance and Back cues without waiting for a coalesced frame.
@@ -83,8 +71,7 @@ internal class MainRootHost(
             applyFromRevision = null
             appearance.discard()
         }
-        if (route == MobileTab.Account) previousSection = tab
-        tab = route
+        tab = next
         invalidate()
     }
 
@@ -141,7 +128,7 @@ internal class MainRootHost(
             if (attempted != null && !appearance.saving) {
                 applyFromRevision = null
                 if (appearance.successfulApplyRevision > attempted && tab == MobileTab.Account)
-                    navigate(previousSection)
+                    navigate(MobileTab.Overview)
             }
             dashboard.bind(state, transition, tab, mode, started, resumed)
             bindSettingsAppearance()
@@ -151,7 +138,7 @@ internal class MainRootHost(
 
     private fun bindSettingsAppearance() {
         chrome.bindSettings(appearance.dirty, appearance.saving, appearance.message,
-            { navigateTo(previousSection, fromBack = true) }, appearance::undo, {
+            { navigateTo(MobileTab.Overview, fromBack = true) }, appearance::undo, {
                 if (appearance.dirty && !appearance.saving) {
                     applyFromRevision = appearance.successfulApplyRevision
                     appearance.apply()
@@ -172,16 +159,14 @@ internal class MainRootHost(
     }
 
     fun onBack(): Boolean {
-        cancelNavigationFocusRestore()
         if (!authenticated) return false
         if (tab == MobileTab.Account) {
-            navigateTo(previousSection, fromBack = true)
+            navigateTo(MobileTab.Overview, fromBack = true)
             return true
         }
         return false
     }
     fun pause() {
-        chrome.cancelNavigationFocusRestore()
         chrome.endSettingsBackPreview(animate = false)
         session?.pause()
     }
@@ -189,9 +174,6 @@ internal class MainRootHost(
 
     fun save(out: Bundle) {
         out.putString("main.destination", tab.name)
-        out.putString("main.navigationFocus", chrome.keyboardNavigationDestination()?.name)
-        out.putBundle("main.navigationChooser", chrome.saveChooser())
-        out.putString("main.beforeSettings", previousSection.name)
         applyFromRevision?.let { out.putLong("main.applyFromRevision", it) }
         out.putBundle("main.dashboard", session?.save() ?: restored)
         onboarding.save(out)

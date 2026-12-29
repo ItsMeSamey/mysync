@@ -57,7 +57,6 @@ import kotlin.math.roundToInt
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class WorkspaceChromeRailInsetsTest {
-    private val primary = mobileDestinations.filter { it.primary }
 
     private class Scene(
         private val controller: ActivityController<ComponentActivity>,
@@ -66,7 +65,6 @@ class WorkspaceChromeRailInsetsTest {
         val activity = controller.get()
         val root = ui.column(gapDp = 0)
         var selected = MobileTab.Overview
-        var account = "a".repeat(64)
         val selections = mutableListOf<MobileTab>()
         val content = ui.text("")
         var width = activity.resources.displayMetrics.widthPixels
@@ -98,8 +96,8 @@ class WorkspaceChromeRailInsetsTest {
 
         fun bind(tab: MobileTab = selected) {
             selected = tab
-            chrome.bind(tab, account, null)
-            content.setText("Chosen: ${tab.visibleDestination().label}")
+            chrome.bind(tab, null)
+            content.setText("Chosen: ${tab.label}")
         }
 
         private fun select(tab: MobileTab) {
@@ -230,25 +228,6 @@ class WorkspaceChromeRailInsetsTest {
         assertTrue(v.height - v.paddingTop - v.paddingBottom >= v.intrinsicTextHeight(w))
     }
 
-    private fun assertTab(button: NativeMaterialButtonView, tab: MobileTab, selected: MobileTab) {
-        assertTarget(button)
-        assertLabel(button.label, tab.label)
-        assertTrue(bounds(button).contains(bounds(button.label)))
-        val info = AccessibilityNodeInfoCompat.wrap(requireNotNull(button.createAccessibilityNodeInfo()))
-        assertEquals(button.context.getString(smallthingz.ui.R.string.tab), info.roleDescription?.toString())
-        assertEquals(tab == selected, info.isSelected)
-        assertTrue(info.isEnabled && info.isFocusable)
-    }
-
-    @Test
-    fun onlyDevicesAndAppsArePrimaryDestinations() {
-        assertEquals(listOf("Devices", "Apps"), mobileDestinations.filter { it.primary }.map { it.label })
-        assertEquals(MobileTab.Apps, mobileDestination("Integrations"))
-        for (legacy in listOf("Files", "Tunnels", "People", "Ssh", "Desktops")) {
-            assertEquals(MobileTab.Overview, mobileDestination(legacy))
-        }
-    }
-
     @Test
     fun rowsRetainWidgetsAcrossPollsAndOnlyRemoveActiveNoncurrentDevices() = withScene {
         val snapshot = JSONObject("""{"devices":[
@@ -283,65 +262,6 @@ class WorkspaceChromeRailInsetsTest {
             button.performClick()
             assertEquals("example.keyboard", removed)
         }
-    }
-
-    @Test
-    fun scrollingRailKeepsSystemBarsOutsideViewportAndAccountReachable() {
-        for (scale in listOf(1f, 2f)) withScene(scale) {
-            resize(900, 412)
-            bind(MobileTab.Apps)
-            for (start in listOf(0, 35)) {
-                insets(start = start)
-                val apps = root.button("Apps")
-                val viewport = generateSequence(apps.parent as View) { it.parent as? View }
-                    .filterIsInstance<ScrollView>().first()
-                assertTrue(viewport.width >= 104)
-                assertEquals(bounds(root).left + start, bounds(viewport).left)
-                assertEquals(bounds(root).top + 32, bounds(viewport).top)
-                assertEquals(bounds(root).bottom - 24, bounds(viewport).bottom)
-                assertTab(apps, MobileTab.Apps, MobileTab.Apps)
-                resize(900, 290)
-                assertTrue("Shrinking the viewport must reveal Apps", viewport.scrollY > 0)
-                assertSame(apps, root.button("Apps"))
-                assertTab(apps, MobileTab.Apps, MobileTab.Apps)
-                viewport.scrollTo(0, 0)
-                repeat(4) { frame() }
-                assertEquals("Manual browsing keeps its position", 0, viewport.scrollY)
-                assertTrue(selections.isEmpty())
-                viewport.scrollTo(0, viewport.getChildAt(0).height)
-                val settings = root.button("Settings")
-                assertTarget(settings)
-                assertTrue(bounds(viewport).contains(bounds(settings)))
-                resize(900, 412)
-            }
-            val settings = root.button("Settings")
-            settings.requestRectangleOnScreen(Rect(0, 0, settings.width, settings.height), true)
-            assertTrue(settings.performClick())
-            frame()
-            assertEquals(listOf(MobileTab.Account), selections)
-            assertTarget(settings)
-            assertTrue(settings.isSelected)
-        }
-    }
-
-    @Test
-    @Config(qualifiers = "w900dp-h412dp-land-xhdpi")
-    fun denseRailRestoresSelectedDestinationInPhysicalPixels() = withScene {
-        resize(1800, 824)
-        insets(64, 48, 70)
-        bind(MobileTab.Account)
-        frame()
-        val settings = root.button("Settings")
-        val viewport = generateSequence(settings.parent as View) { it.parent as? View }
-            .filterIsInstance<ScrollView>().first()
-        assertEquals(2f, activity.resources.displayMetrics.density, 0f)
-        assertTrue(viewport.width >= 208)
-        assertEquals(bounds(root).left + 70, bounds(viewport).left)
-        assertEquals(bounds(root).top + 64, bounds(viewport).top)
-        assertEquals(bounds(root).bottom - 48, bounds(viewport).bottom)
-        assertTrue(viewport.scrollY > 0)
-        assertTab(settings, MobileTab.Account, MobileTab.Account)
-        assertTrue(selections.isEmpty())
     }
 
     @Test
@@ -384,504 +304,6 @@ class WorkspaceChromeRailInsetsTest {
         }
         assertSame(action, settings())
         assertPaintedInk("Light preview")
-    }
-
-    @Test
-    @Config(qualifiers = "w412dp-h800dp-port-mdpi")
-    fun ordinaryBarPreservesFullLabelsSelectionAndPage() = withScene {
-        resize(412, 800)
-        insets()
-        for (tab in primary) assertTab(root.button(tab.label), tab, MobileTab.Overview)
-        assertTrue(root.button("Apps").performClick())
-        frame()
-        assertTab(root.button("Apps"), MobileTab.Apps, MobileTab.Apps)
-        assertEquals(listOf(MobileTab.Apps), selections)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
-        val apps = root.button("Apps")
-        resize(300, 800)
-        val opener = root.button("Apps · Choose section")
-        assertTarget(opener)
-        assertTrue(opener.performClick())
-        await("Chooser opens after the bar becomes too narrow") { dialogs().size == 1 }
-        resize(412, 800)
-        assertTrue(dialogs().isEmpty())
-        assertSame(apps, root.button("Apps"))
-        assertTab(apps, MobileTab.Apps, MobileTab.Apps)
-        assertEquals(listOf(MobileTab.Apps), selections)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
-    fun restoredNavigationDoesNotReplacePageEditorFocus() = withScene {
-        val editor = android.widget.EditText(activity).apply { setText("Family documents") }
-        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
-        frame()
-        assertTrue(root.button("Devices").requestFocusFromTouch())
-        assertEquals(MobileTab.Overview, chrome.keyboardNavigationDestination())
-        assertEquals(MobileTab.Overview, selected)
-        assertTrue(editor.requestFocusFromTouch())
-        editor.setSelection(7, 16)
-        assertSame(editor, root.findFocus())
-        assertNull("Page-editor focus must not be saved as navigation focus", chrome.keyboardNavigationDestination())
-
-        chrome.restoreNavigationFocus(MobileTab.Overview, selected, root)
-        repeat(3) { frame() }
-        assertSame("An existing page-editor owner wins over saved navigation focus", editor, root.findFocus())
-        assertEquals("Family documents", editor.text.toString())
-        assertEquals(7, editor.selectionStart)
-        assertEquals(16, editor.selectionEnd)
-        assertEquals(MobileTab.Overview, selected)
-        assertTrue(selections.isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
-    fun newerAccessibilityFocusCancelsNavigationRestoration() = withScene {
-        val editor = android.widget.EditText(activity).apply { setText("Newer input") }
-        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
-        frame()
-        assertTrue(root.requestFocusFromTouch())
-        assertSame(root, root.findFocus())
-        chrome.restoreNavigationFocus(MobileTab.Overview, selected, root)
-        assertNotSame("The accessibility request must actually change the focus owner", editor, root.findFocus())
-        assertTrue(editor.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
-        assertSame(editor, root.findFocus())
-        editor.setSelection(2, 5)
-        // Return to the same neutral root before any layout: comparing only the final owner
-        // would miss the intervening accepted focus choice and replay the obsolete restore.
-        assertTrue(root.requestFocusFromTouch())
-        assertSame(root, root.findFocus())
-        repeat(3) { frame() }
-        assertSame("Newer focus permanently supersedes the pending navigation restore", root, root.findFocus())
-        assertEquals("Newer input", editor.text.toString())
-        assertEquals(2, editor.selectionStart)
-        assertEquals(5, editor.selectionEnd)
-        assertEquals(MobileTab.Overview, selected)
-        assertTrue(selections.isEmpty())
-        assertTrue(dialogs().isEmpty())
-    }
-
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
-    fun resizingNavigationKeepsKeyboardFocusOnTheSameDestination() = withScene {
-        resize(412, 800)
-        val appsBar = root.button("Apps")
-        assertTrue(appsBar.requestFocusFromTouch())
-        assertSame(appsBar, root.findFocus())
-        assertEquals(MobileTab.Overview, selected)
-
-        resize(900, 412)
-        val appsRail = root.button("Apps")
-        assertNotSame(appsBar, appsRail)
-        assertFalse(appsBar.isShown)
-        await("Resizing from bar to rail must preserve the focused destination") {
-            root.findFocus() === appsRail
-        }
-        assertTarget(appsRail)
-        assertEquals("Resizing must not activate a destination", emptyList<MobileTab>(), selections)
-
-        resize(412, 800)
-        await("Returning to the bar must retain the same keyboard destination") {
-            root.findFocus() === appsBar
-        }
-        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
-        }
-        frame()
-        assertEquals(listOf(MobileTab.Apps), selections)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
-
-        resize(300, 800)
-        val chooser = root.button("Apps · Choose section")
-        await("The compact chooser replaces the focused navigation item") {
-            root.findFocus() === chooser
-        }
-        resize(900, 412)
-        await("Expanding the focused chooser returns to the current destination") {
-            root.findFocus() === appsRail
-        }
-        assertEquals(listOf(MobileTab.Apps), selections)
-        assertTrue(dialogs().isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w900dp-h800dp-land-mdpi")
-    fun resizingWithOpenCompactChooserReturnsKeyboardFocusToSelectedSection() {
-        for (focusEditor in listOf(false, true)) withScene(2f, automaticVsync = true) {
-            val editor = android.widget.EditText(activity).apply { setText("Newer input") }
-            chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
-            resize(360, 800)
-            bind(MobileTab.Overview)
-            frame()
-            val opener = root.button("Devices · Choose section")
-            assertTrue(opener.requestFocusFromTouch())
-            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
-            }
-            await("Compact chooser attaches") { dialogs().singleOrNull()?.window?.decorView?.isAttachedToWindow == true }
-            val dialog = dialogs().single()
-            val decor = requireNotNull(dialog.window).decorView
-            windowFocus(false)
-            if (!decor.hasWindowFocus()) {
-                Shadow.extract<ShadowViewRootImpl>(requireNotNull(decor.parent)).callWindowFocusChanged(true)
-            }
-            val apps = decor.button("Apps")
-            await("Chooser receives window focus with its Apps choice visible") {
-                val visible = Rect()
-                decor.hasWindowFocus() && !root.hasWindowFocus() && apps.height > 0 &&
-                    apps.getLocalVisibleRect(visible) && visible.height() == apps.height
-            }
-            assertTrue(apps.requestFocusFromTouch())
-            assertSame(apps, decor.findFocus())
-            assertTrue(decor.hasWindowFocus())
-            assertFalse(root.hasWindowFocus())
-            assertFalse(opener.isInTouchMode)
-            assertSame(opener, root.findFocus())
-
-            // The host can finish reflow before the window manager returns focus from the sheet.
-            width = 900
-            root.layoutParams = root.layoutParams.apply { width = 900 }
-            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-            assertFalse(opener.isShown)
-            assertFalse(dialog.isShowing)
-            assertFalse(root.hasWindowFocus())
-            if (focusEditor) {
-                assertNotSame("The editor must differ from the fallback captured during measure", editor, root.findFocus())
-                assertTrue(editor.requestFocusFromTouch())
-                editor.setSelection(2, 5)
-                assertSame(editor, root.findFocus())
-            }
-            assertFalse("Layout must run before host window focus returns", root.hasWindowFocus())
-            root.layout(0, 0, width, height)
-            assertFalse(root.hasWindowFocus())
-            val devices = root.button("Devices")
-            val expectedFocus = if (focusEditor) editor else devices
-            assertSame("Layout must honor the latest keyboard focus choice", expectedFocus, root.findFocus())
-            if (focusEditor) {
-                assertEquals(2, editor.selectionStart)
-                assertEquals(5, editor.selectionEnd)
-            }
-
-            windowFocus(true)
-            await("Host window focus returns after the chooser closes") { root.hasWindowFocus() }
-            assertSame("Window focus gain must preserve the layout's keyboard owner", expectedFocus, root.findFocus())
-            if (focusEditor) {
-                assertEquals(2, editor.selectionStart)
-                assertEquals(5, editor.selectionEnd)
-            }
-            assertEquals(MobileTab.Overview, selected)
-            assertTrue(devices.isSelected)
-            assertTrue(selections.isEmpty())
-            assertTrue(dialogs().isEmpty())
-        }
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
-    fun resizingNavigationDoesNotTakeFocusFromThePageEditor() = withScene {
-        val editor = android.widget.EditText(activity).apply { setText("Family documents") }
-        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
-        resize(412, 800)
-        assertTrue(editor.requestFocusFromTouch())
-        editor.setSelection(7, 16)
-        for ((w, h) in listOf(900 to 412, 300 to 800, 412 to 800)) {
-            resize(w, h)
-            repeat(3) { frame() }
-            assertSame("Navigation reflow must leave the page's focus alone", editor, root.findFocus())
-            assertEquals("Family documents", editor.text.toString())
-            assertEquals(7, editor.selectionStart)
-            assertEquals(16, editor.selectionEnd)
-        }
-        assertTrue(selections.isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
-    fun resizingSettingsNavigationKeepsItsEquivalentKeyboardTarget() = withScene {
-        resize(412, 800)
-        val settingsAction = root.tree().filterIsInstance<ReverbToolbarActionView>()
-            .single { it.isShown }.accessibilityAction
-        assertTrue(settingsAction.requestFocusFromTouch())
-        resize(900, 412)
-        val settingsRail = root.button("Settings")
-        await("Growing the focused Settings action must focus its rail counterpart") {
-            root.findFocus() === settingsRail
-        }
-        repeat(3) { frame() }
-        assertTarget(settingsRail)
-        resize(300, 800)
-        await("Narrowing the rail must retain Settings rather than open the primary chooser") {
-            root.findFocus() === settingsAction
-        }
-        assertTarget(settingsAction)
-        resize(900, 412)
-        await("The focused Settings toolbar returns to its rail row") {
-            root.findFocus() === settingsRail
-        }
-        repeat(3) { frame() }
-        assertTarget(settingsRail)
-        resize(412, 800)
-        await("Shrinking Settings navigation must return focus to the toolbar counterpart") {
-            root.findFocus() === settingsAction
-        }
-        resize(300, 800)
-        repeat(3) { frame() }
-        assertSame("The still-visible Settings toolbar action keeps its focus", settingsAction, root.findFocus())
-        assertEquals(MobileTab.Overview, selected)
-        assertTrue(selections.isEmpty())
-        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
-        }
-        frame()
-        assertEquals(listOf(MobileTab.Account), selections)
-        assertTrue(dialogs().isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w900dp-h412dp-land-mdpi")
-    fun heightOnlyRailResizeKeepsFocusedUnselectedDestinationVisible() = withScene {
-        resize(900, 412)
-        val settingsRail = root.button("Settings")
-        val viewport = generateSequence(settingsRail.parent as View) { it.parent as? View }
-            .filterIsInstance<ScrollView>().first()
-        assertTrue(settingsRail.requestFocusFromTouch())
-        repeat(3) { frame() }
-        assertSame(settingsRail, root.findFocus())
-        assertTarget(settingsRail)
-        assertTrue(bounds(viewport).contains(bounds(settingsRail)))
-        assertEquals(MobileTab.Overview, selected)
-        assertFalse(settingsRail.isSelected)
-        val oldHeight = viewport.height
-
-        resize(900, 220)
-        // No focus request, rectangle request, scroll or input after the resize.
-        repeat(3) { frame() }
-        assertEquals(900, root.width)
-        assertEquals(220, root.height)
-        assertTrue("The real rail viewport must shrink", viewport.height in 1 until oldHeight)
-        assertSame(settingsRail, root.button("Settings"))
-        assertSame("Height-only layout must retain the keyboard owner", settingsRail, root.findFocus())
-        assertTarget(settingsRail)
-        assertTrue("The whole focused row must remain inside the shortened rail",
-            bounds(viewport).contains(bounds(settingsRail)))
-        assertEquals(MobileTab.Overview, selected)
-        assertFalse(settingsRail.isSelected)
-        assertTrue(selections.isEmpty())
-
-        // A separate, explicit user scroll may browse away from the focused row.
-        // Unchanged later layouts must not repeatedly force that row back on screen.
-        val revealedY = viewport.scrollY
-        assertTrue(revealedY > 0 && viewport.canScrollVertically(-1))
-        assertTrue(viewport.performAccessibilityAction(
-            android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null))
-        repeat(32) { frame(); viewport.computeScroll() }
-        val manualY = viewport.scrollY
-        assertTrue("Accepted manual browsing must move the viewport", manualY < revealedY)
-        assertSame(settingsRail, root.findFocus())
-        bind()
-        chrome.requestLayout()
-        repeat(4) {
-            frame()
-            viewport.computeScroll()
-            assertEquals("Unchanged layout must preserve the user's scroll", manualY, viewport.scrollY)
-        }
-        assertEquals(MobileTab.Overview, selected)
-        assertFalse(settingsRail.isSelected)
-        assertTrue(selections.isEmpty())
-        assertTrue(dialogs().isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
-    fun repeatedMeasureKeepsThePendingNavigationDestination() = withScene {
-        resize(412, 800)
-        assertTrue(root.button("Apps").requestFocusFromTouch())
-        // Parents can measure multiple candidate widths before committing the layout.
-        for ((w, h) in listOf(300 to 800, 900 to 412)) {
-            width = w
-            height = h
-            root.layoutParams = root.layoutParams.apply { width = w; height = h }
-            root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
-        }
-        root.layout(0, 0, width, height)
-        repeat(3) { frame() }
-        assertSame("Coalesced navigation presentations retain the original unselected target",
-            root.button("Apps"), root.findFocus())
-        assertEquals(MobileTab.Overview, selected)
-        assertTrue(selections.isEmpty())
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
-    fun newerPageFocusSupersedesNavigationHandoffBeforeLayout() = withScene {
-        val editor = android.widget.EditText(activity).apply { setText("Newer input") }
-        chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
-        resize(412, 800)
-        assertTrue(root.button("Apps").requestFocusFromTouch())
-        // Split the ordinary measure/layout traversal at the pending focus handoff.
-        width = 900
-        height = 412
-        root.layoutParams = root.layoutParams.apply { width = 900; height = 412 }
-        root.measure(View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(412, View.MeasureSpec.EXACTLY))
-        assertNotSame("Fixture must introduce a different focus owner after measure", editor, root.findFocus())
-        assertTrue(editor.requestFocusFromTouch())
-        editor.setSelection(2, 5)
-        root.layout(0, 0, 900, 412)
-        repeat(3) { frame() }
-        assertSame("A newer explicit focus request must win", editor, root.findFocus())
-        assertEquals(2, editor.selectionStart)
-        assertEquals(5, editor.selectionEnd)
-        assertTrue(selections.isEmpty())
-    }
-
-    @Test
-    @Config(qualifiers = "w360dp-h800dp-port-mdpi")
-    fun compactNavigationKeepsFullLabelsSelectionAndDismissalAtLargeText() = withScene(2f) {
-        resize(360, 800)
-        insets()
-        bind(MobileTab.Apps)
-        frame()
-        val nextSection = root.button("Apps · Choose section")
-        fun open(): Dialog {
-            assertTarget(nextSection)
-            assertLabel(nextSection.label, "${selected.label} · Choose section", singleLine = false)
-            val info = requireNotNull(nextSection.createAccessibilityNodeInfo())
-            assertEquals("Current section: ${selected.label}", info.stateDescription?.toString())
-            assertTrue(nextSection.requestFocusFromTouch())
-            assertTrue(nextSection.performClick())
-            await("Chooser choices must finish entering the visible window") {
-                val decor = dialogs().singleOrNull()?.window?.decorView ?: return@await false
-                val last = decor.button("Apps")
-                val visible = Rect()
-                last.height > 0 && last.getLocalVisibleRect(visible) && visible.height() == last.height
-            }
-            val dialog = dialogs().single()
-            val decor = requireNotNull(dialog.window).decorView
-            for (tab in primary) assertTab(decor.button(tab.label), tab, selected)
-            val tabs = decor.tree().filterIsInstance<NativeMaterialButtonView>().filter { button ->
-                button.isShown && button.createAccessibilityNodeInfo()?.let {
-                    AccessibilityNodeInfoCompat.wrap(it).roleDescription == button.context.getString(smallthingz.ui.R.string.tab)
-                } == true
-            }
-            assertEquals(primary.map { it.label }, tabs.map { it.label.getText() }.toList())
-            return dialog
-        }
-        fun closed() = await("Chooser closes and returns keyboard focus to its retained opener") {
-            dialogs().isEmpty() && nextSection.isFocused
-        }
-        var dialog = open()
-        assertTrue(requireNotNull(dialog.window).decorView.button("Devices").requestFocusFromTouch())
-        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            dialog.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ESCAPE))
-        }
-        closed()
-        dialog = open()
-        @Suppress("DEPRECATION")
-        dialog.onBackPressed()
-        closed()
-        assertTrue(requireNotNull(open().window).decorView.button("Cancel").performClick())
-        closed()
-        assertTrue(selections.isEmpty())
-        for (tab in primary) {
-            assertTrue(requireNotNull(open().window).decorView.button(tab.label).performClick())
-            closed()
-            assertEquals(tab, selected)
-            assertSame(content, chrome.page.text("Chosen: ${tab.label}"))
-        }
-        val settings = root.tree().filterIsInstance<ReverbToolbarActionView>().single { it.isShown }.accessibilityAction
-        assertEquals("Settings", requireNotNull(settings.createAccessibilityNodeInfo()).contentDescription.toString())
-        assertTarget(settings)
-        assertTrue(settings.requestFocusFromTouch())
-        assertTrue(settings.performClick())
-        frame()
-        assertTrue(dialogs().isEmpty())
-        assertEquals(primary + MobileTab.Account, selections)
-        assertTrue(requireNotNull(open().window).decorView.button("Apps").performClick())
-        closed()
-        resize(360, 480)
-        for (dark in listOf(false, true)) {
-            ui.setDark(dark)
-            account = if (dark) "b".repeat(64) else "a".repeat(64)
-            bind()
-            frame()
-            val caption = root.text("Account · ${account.take(6)}…${account.takeLast(4)}")
-            assertLabel(caption, caption.getText(), singleLine = false)
-            assertTrue(bounds(chrome.page).top >= bounds(caption).bottom)
-            assertTarget(settings)
-            assertTarget(nextSection)
-            assertTrue(nextSection.isFocused)
-            assertSame(nextSection, root.button("Apps · Choose section"))
-        }
-    }
-
-    @Test
-    @Config(sdk = [28, 35], qualifiers = "w360dp-h320dp-land-notnight-mdpi")
-    fun openCompactSectionChooserKeepsFocusAndScrollAcrossLightAndDark() = withScene(2f, automaticVsync = true) {
-        bind(MobileTab.Apps)
-        val hostDecor = activity.window.decorView
-        await("The short landscape window and workspace must share the display bounds") {
-            hostDecor.width == 360 && hostDecor.height == 320 && root.width == hostDecor.width && root.height == hostDecor.height
-        }
-        val opener = root.button("Apps · Choose section")
-        assertTarget(opener)
-        assertTrue(opener.requestFocusFromTouch())
-        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
-        }
-        await("Compact chooser attaches") { dialogs().singleOrNull()?.window?.decorView?.isAttachedToWindow == true }
-        val dialog = dialogs().single()
-        val window = requireNotNull(dialog.window)
-        val decor = window.decorView
-        if (!decor.hasWindowFocus()) {
-            val viewRoot = requireNotNull(decor.parent)
-            Shadow.extract<ShadowViewRootImpl>(viewRoot).callWindowFocusChanged(true)
-        }
-        val apps = decor.button("Apps")
-        val cancel = decor.button("Cancel")
-        val viewport = decor.tree().filterIsInstance<NativeVerticalViewport>().single()
-        val bars = WindowCompat.getInsetsController(window, decor)
-        await("The focused light chooser exposes an overflowing body") {
-            decor.hasWindowFocus() && bars.isAppearanceLightNavigationBars && viewport.canScrollVertically(1) &&
-                viewport.createAccessibilityNodeInfo()?.actionList?.any {
-                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                } == true
-        }
-        assertEquals(0, viewport.saveScrollPosition())
-        assertTrue(viewport.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
-        await("User scroll reveals the Apps choice in the body") {
-            val visible = Rect()
-            viewport.canScrollVertically(-1) && !viewport.canScrollVertically(1) &&
-                apps.height > 0 && apps.getLocalVisibleRect(visible) && visible.height() == apps.height
-        }
-        assertTrue(apps.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null))
-        assertSame(apps, decor.findFocus())
-        val offset = viewport.saveScrollPosition()
-        assertTrue(offset > 0)
-
-        for (dark in listOf(true, false)) {
-            ui.setDark(dark)
-            await("The existing chooser window adopts the new system bar appearance") {
-                bars.isAppearanceLightNavigationBars == !dark
-            }
-            assertSame(dialog, dialogs().single())
-            assertSame(apps, decor.findFocus())
-            assertEquals(offset, viewport.saveScrollPosition())
-            assertTarget(apps)
-            assertEquals(listOf(MobileTab.Apps), primary.filter { decor.button(it.label).isSelected })
-            assertSame(content, chrome.page.text("Chosen: Apps"))
-        }
-
-        assertTarget(cancel)
-        assertTrue(cancel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
-        await("Cancel dismisses the chooser and returns focus to its opener") { dialogs().isEmpty() && opener.isFocused }
-        assertEquals(MobileTab.Apps, selected)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
-        assertTrue(selections.isEmpty())
     }
 
     @Test
@@ -973,7 +395,6 @@ class WorkspaceChromeRailInsetsTest {
         val apply = action("Apply")
         assertVisible(bar)
         assertSame(content, chrome.page.text("Chosen: Settings"))
-        assertTarget(root.button("Settings · Choose section"))
         assertFalse(apply.isEnabled)
         assertTrue(navigation.performClick())
         val warning = "Press Back again to discard changes."
@@ -994,7 +415,6 @@ class WorkspaceChromeRailInsetsTest {
         resize(900, 412)
         ui.setDark(true)
         repeat(4) { frame(); assertFalse(cueVisible()) }
-        assertTrue(root.button("Settings").isSelected)
         assertSame(bar, root.tree().filterIsInstance<ReverbSettingsTopBar>().single())
         assertSame(content, chrome.page.text("Chosen: Settings"))
         draft(true, message = "Could not save changes.")
@@ -1013,11 +433,11 @@ class WorkspaceChromeRailInsetsTest {
         frame()
         assertSame(notice, root.text("Changes saved."))
         assertSame(navigation, action("Back"))
-        bind(MobileTab.Apps)
+        bind(MobileTab.Overview)
         frame()
         assertFalse(bar.isShown)
         assertFalse(notice.isShown)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
+        assertSame(content, chrome.page.text("Chosen: MySync"))
     }
 
     @Test
@@ -1107,12 +527,12 @@ class WorkspaceChromeRailInsetsTest {
         draft()
         chrome.startSettingsBackPreview(fromRight = false, progress = 0.8f)
         assertTrue(chrome.page.translationX > 0f)
-        bind(MobileTab.Apps)
+        bind(MobileTab.Overview)
         chrome.updateSettingsBackPreview(1f)
         frame()
         assertEquals(0f, chrome.page.translationX, 0f)
         assertEquals(0f, bar.translationX, 0f)
-        assertSame(content, chrome.page.text("Chosen: Apps"))
+        assertSame(content, chrome.page.text("Chosen: MySync"))
     }
 
     @Test
@@ -1149,146 +569,127 @@ class WorkspaceChromeRailInsetsTest {
     }
 
     @Test
-    fun railSkipsButtonWidthsAndNarrowNavigationUsesItsIntegerShare() {
-        // The fractional breakpoint rounds up to 751px, not down to 750.
-        val density = 1.2515f
-        val noFitProbe: (Int) -> Boolean = { error("Bar widths cannot decide this layout") }
-        assertEquals(MainRootNavigationLayout.Rail, mainRootNavigationLayout(751, density, 5, noFitProbe))
-        assertEquals(MainRootNavigationLayout.Chooser, mainRootNavigationLayout(750, density, 0, noFitProbe))
-        for ((width, expected) in listOf(750 to MainRootNavigationLayout.Bar, 749 to MainRootNavigationLayout.Chooser)) {
-            var calls = 0
-            assertEquals(expected, mainRootNavigationLayout(width, density, 5) { share ->
-                calls++
-                assertEquals(if (width == 750) 150 else 149, share)
-                150 <= share
-            })
-            assertEquals(1, calls)
+    fun onlyDashboardAndSettingsAreDestinations() {
+        assertEquals(listOf(MobileTab.Overview, MobileTab.Account), mobileDestinations)
+        for (removed in listOf("Apps", "Devices", "Integrations", "People", "Files", "Tunnels")) {
+            assertEquals(MobileTab.Overview, mobileDestination(removed))
         }
     }
 
     @Test
-    fun inlineAccountSkipsTextProbeUnlessAllCheapPredicatesPass() {
-        var scaleReads = 0
-        var fitCalls = 0
-        fun decide(account: Boolean = true, tab: MobileTab = MobileTab.Overview,
-                   layout: MainRootNavigationLayout = MainRootNavigationLayout.Rail,
-                   height: Int = 600, scale: Float = 1f, fits: Boolean = true) =
-            mainRootInlineAccount(account, tab, layout, height, 1.2515f, { scaleReads++; scale }) {
-                fitCalls++
-                fits
+    @Config(qualifiers = "w360dp-h640dp-port-mdpi")
+    fun dashboardHasSharedHeaderAndNoBottomNavigationAtLargeText() = withScene(2f) {
+        resize(360, 640)
+        insets()
+        await("The shared header is fully measured") {
+            root.tree().filterIsInstance<smallthingz.ui.reverb.ReverbTitledTopBarLayout>()
+                .single().isLaidOut
+        }
+        assertEquals("MySync", root.text("MySync").getText())
+        assertFalse(root.tree().filterIsInstance<NativeMaterialButtonView>().any {
+            it.isShown && (it.label.getText().contains("Choose section") ||
+                it.label.getText() in listOf("Devices", "Apps"))
+        })
+        val header = root.tree().filterIsInstance<smallthingz.ui.reverb.ReverbTitledTopBarLayout>().single()
+        assertVisible(header)
+        val settings = root.tree().filterIsInstance<ReverbToolbarActionView>().single {
+            it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()?.contentDescription?.toString() == "Settings"
+        }
+        assertTrue(settings.accessibilityAction.performClick())
+        frame()
+        assertEquals(listOf(MobileTab.Account), selections)
+        assertFalse(header.isShown)
+        assertTrue(root.tree().filterIsInstance<ReverbSettingsTopBar>().single().isShown)
+        assertSame(content, chrome.page.text("Chosen: Settings"))
+    }
+    @Test
+    fun combinedDashboardRetainsRowsAndIndependentActionsAcrossPolls() = withScene {
+        val snapshot = JSONObject("""{
+            "devices":[{"id":"local","name":"Phone","current":true},
+                {"id":"pc","name":"Desktop"},{"id":"old","name":"Revoked","revoked":true}],
+            "apps":[{"id":"example.keyboard","display_name":"Keyboard"},
+                {"id":"${BuildConfig.BUILTIN_SYNC_APP_ID}","display_name":"Internal"}],
+            "device_pairing_requests":[{"id":"pair","device_name":"Tablet","platform":"android"}]
+        }""")
+        val calls = mutableListOf<String>()
+        MainRootOverview(ui).use { overview ->
+            chrome.page.removeAllViews()
+            val scroll = ui.scroll(overview.view)
+            chrome.page.addView(scroll)
+            fun bind(deviceReady: Boolean = true, appsReady: Boolean = true) =
+                overview.bind(snapshot, DeviceLiveStatusState(), deviceReady, appsReady,
+                    { calls += "invite" }, { calls += "device:$it" },
+                    { id, accept -> calls += "pair:$id:$accept" }, { calls += "app:$it" })
+            bind()
+            frame()
+            val children = overview.view.tree().toList()
+            val labels = children.filterIsInstance<ParagraphView>().map { it.getText() }
+            assertTrue(labels.indexOf("Devices") in 0 until labels.indexOf("Apps"))
+            assertTrue(labels.indexOf("Phone") in 0 until labels.indexOf("Apps"))
+            assertTrue(labels.indexOf("Keyboard") > labels.indexOf("Apps"))
+            assertFalse(labels.any { it == "Internal" || it == "Revoked" })
+            assertEquals(2, children.filterIsInstance<NativeGroupLayout>().size)
+            assertFalse(children.any { it is smallthingz.ui.components.NativeHorizontalSeparator })
+            fun button(desc: String) = overview.view.tree().filterIsInstance<NativeMaterialButtonView>()
+                .single { it.contentDescription?.toString() == desc }
+            val revoke = button("Remove Desktop")
+            val removeApp = button("Remove Keyboard")
+            val approval = button("Approve Tablet")
+            bind(deviceReady = false)
+            assertSame(revoke, button("Remove Desktop"))
+            assertSame(removeApp, button("Remove Keyboard"))
+            assertSame(approval, button("Approve Tablet"))
+            assertFalse(revoke.isEnabled)
+            assertFalse(approval.isEnabled)
+            assertTrue(removeApp.isEnabled)
+            bind()
+            assertTrue(revoke.performClick())
+            assertTrue(approval.performClick())
+            assertTrue(removeApp.performClick())
+            assertEquals(listOf("device:pc", "pair:pair:true", "app:example.keyboard"), calls)
+        }
+    }
+
+    @Test
+    fun sharedScreenMotionSettlesAfterRouteChangesAndWindowFocusLoss() = withScene(automaticVsync = true) {
+        bind(MobileTab.Account)
+        await("Settings route settles") { chrome.page.alpha == 1f && chrome.page.translationY == 0f }
+        bind(MobileTab.Overview)
+        bind(MobileTab.Account)
+        windowFocus(false)
+        assertEquals(1f, chrome.page.alpha, 0f)
+        assertEquals(0f, chrome.page.translationY, 0f)
+        windowFocus(true)
+        bind(MobileTab.Overview)
+        await("Latest dashboard route settles") {
+            chrome.page.alpha == 1f && chrome.page.translationY == 0f
+        }
+        assertSame(content, chrome.page.text("Chosen: MySync"))
+    }
+
+    @Test
+    fun toolbarUsesTheSameAdaptiveDrawableAsLauncher() = withScene {
+        val mark = root.tree().filterIsInstance<CenteralMark>().single()
+        frame()
+        val width = mark.width
+        val height = mark.height
+        assertTrue(width > 0 && height > 0)
+        val actual = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val expected = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            mark.draw(Canvas(actual))
+            val edge = (minOf(width, height) * .78f).toInt()
+            val left = (width - edge) / 2
+            val top = (height - edge) / 2
+            requireNotNull(activity.getDrawable(R.mipmap.ic_launcher)).mutate().apply {
+                setBounds(left, top, left + edge, top + edge)
+                draw(Canvas(expected))
             }
-
-        assertFalse(decide(account = false))
-        assertFalse(decide(tab = MobileTab.Apps))
-        assertFalse(decide(layout = MainRootNavigationLayout.Bar))
-        assertFalse(decide(layout = MainRootNavigationLayout.Chooser))
-        assertFalse(decide(height = 601)) // the rounded 480dp boundary itself is ineligible
-        assertEquals(0, scaleReads)
-        assertFalse(decide(scale = 1.01f))
-        assertEquals(0, fitCalls)
-        assertTrue(decide())
-        assertFalse(decide(fits = false))
-        assertEquals(3, scaleReads)
-        assertEquals(2, fitCalls)
+            assertTrue("In-app mark must paint the same launcher drawable", actual.sameAs(expected))
+        } finally {
+            actual.recycle()
+            expected.recycle()
+        }
     }
 
-    @Test
-    @Config(qualifiers = "w900dp-h412dp-land-180dpi")
-    fun shortDevicesHeaderSwitchesAtExactRetainedParagraphWidth() = withScene {
-        val density = activity.resources.displayMetrics.density
-        fun px(dp: Float) = (dp * density).roundToInt()
-        resize(px(900f), px(412f))
-        insets(top = 0, bottom = 0)
-        bind(MobileTab.Overview)
-        frame()
-        val devices = root.button("Devices")
-        val heading = chrome.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it !== devices.label && it.getText() == "Devices"
-        }
-        val label = "Account · aaaaaa…aaaa"
-        val inline = root.text(label)
-        val stacked = chrome.tree().filterIsInstance<ParagraphView>().single { it !== inline && it.getText() == label }
-        assertFalse(stacked.isShown)
-        val style = ui.environment.appearance.toolbars
-        val edge = px(48f) + px(style.compactEdgeInsetDp) + px(style.centeredPaddingDp)
-        assertEquals(edge, stacked.paddingStart)
-        val needed = 2 * edge + heading.maxIntrinsicTextWidth() + px(16f) + inline.maxIntrinsicTextWidth()
-
-        // Control only the offered pane width; the retained chrome measures its own real paragraphs.
-        val rail = generateSequence(devices as View) { it.parent as? View }.first { it.parent === chrome }
-        val railWidth = chrome.width - chrome.paddingLeft - chrome.paddingRight - needed
-        assertTrue(railWidth > 0)
-        rail.layoutParams = rail.layoutParams.apply { width = railWidth }
-        frame()
-        assertSame(inline, root.text(label))
-        assertTrue(devices.requestFocusFromTouch())
-        val fitWidth = width
-        resize(fitWidth - 1, height)
-        assertSame(stacked, root.text(label))
-        resize(fitWidth, height)
-        assertSame(inline, root.text(label))
-        assertSame(devices, root.button("Devices"))
-        assertTrue(devices.isFocused && selections.isEmpty())
-    }
-
-    @Test
-    fun shortDevicesHeaderPreservesAccountAndFocusWhileRecoveringContentSpace() = withScene {
-        resize(900, 412)
-        insets(start = 35)
-        bind(MobileTab.Overview)
-        frame()
-        val devices = root.button("Devices")
-        assertTrue(devices.requestFocusFromTouch())
-        val title = root.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it.getText() == "Devices" && it !== devices.label
-        }
-        fun caption() = root.text("Account · ${account.take(6)}…${account.takeLast(4)}")
-        fun assertInline() {
-            val accountText = caption()
-            assertLabel(title, "Devices")
-            assertLabel(accountText, accountText.getText())
-            val t = bounds(title)
-            val c = bounds(accountText)
-            assertTrue(t.top < c.bottom && c.top < t.bottom)
-            assertTrue("Inline title and account need a gap", c.left >= t.right + 16)
-            assertTrue(c.right <= bounds(chrome.page).right - 16)
-            assertTrue(bounds(content).top >= maxOf(t.bottom, c.bottom))
-        }
-        assertInline()
-        val inlineTop = bounds(content).top
-        account = "b".repeat(64)
-        bind()
-        frame()
-        assertInline()
-        assertEquals(inlineTop, bounds(content).top)
-        resize(900, 720)
-        val stacked = caption()
-        assertLabel(stacked, stacked.getText())
-        assertTrue(bounds(stacked).top >= bounds(title).bottom)
-        assertEquals(bounds(title).left, bounds(stacked).left + stacked.paddingLeft)
-        assertEquals("Inline Devices recovers the entire caption line and its bottom padding",
-            stacked.height, bounds(content).top - inlineTop)
-        assertSame(devices, root.button("Devices"))
-        assertTrue(devices.isFocused && devices.isSelected)
-        resize(412, 800)
-        assertTrue(bounds(caption()).top >= bounds(title).bottom)
-        assertSame(content, chrome.page.text("Chosen: Devices"))
-        assertTrue(selections.isEmpty())
-    }
-
-    @Test
-    fun shortDevicesHeaderStacksAtLargeText() = withScene(2f) {
-        resize(900, 412)
-        insets(start = 35)
-        bind(MobileTab.Overview)
-        frame()
-        val caption = root.text("Account · aaaaaa…aaaa")
-        val heading = root.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it.getText() == "Devices" && it !== root.button("Devices").label
-        }
-        assertLabel(caption, caption.getText(), singleLine = false)
-        assertLabel(heading, "Devices")
-        assertTrue(bounds(caption).top >= bounds(heading).bottom)
-        assertTrue(bounds(content).top >= bounds(caption).bottom)
-    }
 }

@@ -183,6 +183,80 @@ mod direct_sender_cli_tests {
         Ok(())
     }
 
+    // The normal Control product, not an adapter reimplementation. Stdio is
+    // the actual existing private PC worker transport; no listener or tunnel.
+    struct ControlWorker {
+        child: Child,
+        input: Option<std::process::ChildStdin>,
+        output: std::io::BufReader<std::process::ChildStdout>,
+        next: u64,
+    }
+    impl ControlWorker {
+        fn launch(product:&Path,cli:&Cli,root:&Path)->Result<Self,String>{
+            use std::os::unix::fs::DirBuilderExt;
+            let config=root.join("control-worker.json");
+            let state=cli.home.join(".config/control");
+            let mut builder=std::fs::DirBuilder::new();builder.mode(0o700).recursive(true);
+            builder.create(&state).map_err(|e|e.to_string())?;
+            std::fs::write(&config,serde_json::to_vec(&json!({"workDir":root,"mcpServers":{},"artifactEgress":{"enabled":true,"maxFileBytes":1048576,"maxCachedBytes":2097152,"maxReferences":4,"referenceTtlMs":60000}})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            let mut cmd=Command::new(product);cmd.env_clear().env("HOME",&cli.home).env("XDG_RUNTIME_DIR",&cli.runtime).env("XDG_CONFIG_HOME",&cli.config).env("XDG_DATA_HOME",cli.home.join("data")).env("TMPDIR",&cli.home).env("PATH","/usr/bin").env("REMOTE_CONTROL_CONFIG",config).arg("pc-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child=cmd.spawn().map_err(|e|e.to_string())?;
+            let input=child.stdin.take().ok_or("Control stdio input missing")?;let output=child.stdout.take().ok_or("Control stdio output missing")?;
+            let mut worker=Self{child,input:Some(input),output:std::io::BufReader::new(output),next:1};
+            worker.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"owned-Control-Centeral-pair","version":"1"}}))?;
+            worker.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+            Ok(worker)
+        }
+        fn write(&mut self,v:Value)->Result<(),String>{use std::io::Write;let input=self.input.as_mut().ok_or("Control stdio closed")?;serde_json::to_writer(&mut *input,&v).map_err(|e|e.to_string())?;input.write_all(b"\n").and_then(|_|input.flush()).map_err(|e|e.to_string())}
+        fn rpc(&mut self,method:&str,params:Value)->Result<Value,String>{
+            use std::io::{BufRead,Read};let id=self.next;self.next+=1;
+            self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+            loop{let mut line=Vec::new();let read=(&mut self.output).take(1_048_577).read_until(b'\n',&mut line).map_err(|e|e.to_string())?;if read==0||line.len()>1_048_576||!line.ends_with(b"\n"){return Err("Control stdio response unavailable".into());}let v:Value=serde_json::from_slice(&line).map_err(|_|"invalid Control stdio response")?;if v["id"]!=id{continue;}if let Some(result)=v.get("result"){return Ok(result.clone());}return Err("Control RPC rejected".into());}
+        }
+        fn tool(&mut self,scope:&str,name:&str,args:Value)->Result<Value,String>{self.rpc("tools/call",json!({"name":name,"arguments":args,"_meta":{"openai/session":scope}}))}
+        fn close(mut self)->Result<(),String>{drop(self.input.take());let status=self.child.wait().map_err(|e|e.to_string())?;if !status.success(){return Err("Control worker failed".into());}Ok(())}
+    }
+    impl Drop for ControlWorker { fn drop(&mut self){drop(self.input.take());if self.child.try_wait().ok().flatten().is_none(){let _=self.child.kill();let _=self.child.wait();}} }
+    type ControlPipe=std::sync::Arc<std::sync::Mutex<Option<ControlWorker>>>;
+    async fn control_tool(pipe:&ControlPipe,scope:&str,name:&str,args:Value)->Result<Value,String>{let pipe=pipe.clone();let scope=scope.to_owned();let name=name.to_owned();tokio::task::spawn_blocking(move||pipe.lock().map_err(|_|"Control worker lock")?.as_mut().ok_or("Control worker closed")?.tool(&scope,&name,args)).await.map_err(|e|e.to_string())?}
+    async fn exchange(pipe:&ControlPipe,scope:&str,args:Value)->Result<Value,String>{control_tool(pipe,scope,"mcp",json!({"source":"rd","tool":"exchange","arguments":args})).await}
+    fn success(v:&Value)->Result<&Value,String>{if v["isError"].as_bool().unwrap_or(false){return Err("actual Control Exchange returned an error".into());}v.get("structuredContent").ok_or_else(||"Control structured receipt missing".into())}
+    fn failed(v:&Value)->bool{v["isError"].as_bool()==Some(true)}
+    async fn control_status(pipe:&ControlPipe,scope:&str,owner:&Value,account:&str,peer:&str,id:&str)->Result<Value,String>{exchange(pipe,scope,json!({"direction":"linked_transfer_status","owner":owner,"account":account,"device":peer,"offer_id":id})).await}
+    async fn control_terminal(pipe:&ControlPipe,scope:&str,owner:&Value,account:&str,peer:&str,id:&str,expected:&str)->Result<Value,String>{
+        tokio::time::timeout(Duration::from_secs(45),async{
+            loop{let raw=control_status(pipe,scope,owner,account,peer,id).await?;let value=success(&raw)?;if value["local_process_retained"]==false{if value["receipt"]["status"]!=expected{return Err("original Control transfer terminal receipt differs".into());}return Ok(value["receipt"].clone());}tokio::time::sleep(Duration::from_millis(100)).await;}
+        }).await.map_err(|_|"Control original status deadline".to_owned())?
+    }
+    async fn exercise_control(product:PathBuf,cli:Cli,root:PathBuf,account:String,local:String,peer:String,sender:Client,receiver:Client)->Result<(),String>{
+        for c in [&receiver,&sender]{c.register_app("Centeral file transfers",vec![PROTOCOL.into()]).await.map_err(|e|e.to_string())?;}
+        let launch_root=root.clone();let open=tokio::task::spawn_blocking(move||ControlWorker::launch(&product,&cli,&launch_root)).await.map_err(|e|e.to_string())??;
+        let pipe=std::sync::Arc::new(std::sync::Mutex::new(Some(open)));let scope="owned-Control-pair-original";
+        let roster=exchange(&pipe,scope,json!({"direction":"linked_device_roster"})).await?;let roster=success(&roster)?;let owner=roster["owner"].clone();assert_eq!(roster["account"],account);assert_eq!(roster["devices"].as_array().ok_or("Control linked roster missing")?.iter().filter(|d|d["id"]==peer&&d["platform"].is_string()).count(),1);assert!(!roster["devices"].as_array().unwrap().iter().any(|d|d["id"]==local));
+        let review=exchange(&pipe,scope,json!({"direction":"linked_device_review","owner":owner,"account":account,"device":peer})).await?;let reviewed=success(&review)?["reviewed_offer"].clone();let id=reviewed["offer_id"].as_str().ok_or("Control original ID missing")?.to_owned();
+        let bytes=(0..70_001).map(|n|(n%247)as u8).collect::<Vec<_>>();let sha=hex::encode(Sha256::digest(&bytes));let project=root.join("owned-source-project");std::fs::create_dir(&project).map_err(|e|e.to_string())?;std::fs::write(project.join("source.bin"),&bytes).map_err(|e|e.to_string())?;
+        success(&control_tool(&pipe,scope,"cd",json!({"path":project})).await?)?;
+        let send=json!({"direction":"rd_to_linked_device","path":"source.bin","bytes":bytes.len(),"sha256":sha,"reviewed_offer":reviewed});let answer=exchange(&pipe,scope,send.clone()).await?;assert_eq!(success(&answer)?["offer_id"],id);
+        let incoming=wait_requested(&receiver,&id).await?;
+        assert!(failed(&control_status(&pipe,"other-owned-conversation",&owner,&account,&peer,&id).await?));
+        assert!(failed(&exchange(&pipe,scope,send).await?));
+        std::fs::remove_file(project.join("source.bin")).map_err(|e|e.to_string())?;std::fs::remove_dir(&project).map_err(|e|e.to_string())?;
+        let active=control_status(&pipe,scope,&owner,&account,&peer,&id).await?;assert_eq!(success(&active)?["local_process_retained"],true);
+        let dst=root.join("owned-native-receiver");std::fs::create_dir(&dst).map_err(|e|e.to_string())?;
+        crate::direct_file_sender::tests::receive_one(&receiver,dst,account.clone(),local,bytes.clone()).await?;
+        let receipt=control_terminal(&pipe,scope,&owner,&account,&peer,&id,"completed").await?;assert_eq!(receipt["acknowledged"],bytes.len());assert_eq!(receipt["sha256"],sha);
+        let cancel_review=exchange(&pipe,scope,json!({"direction":"linked_device_review","owner":owner,"account":account,"device":peer})).await?;let cancel_review=success(&cancel_review)?["reviewed_offer"].clone();let cancel_id=cancel_review["offer_id"].as_str().ok_or("Control cancel ID missing")?.to_owned();
+        let project=root.join("owned-cancel-project");std::fs::create_dir(&project).map_err(|e|e.to_string())?;std::fs::write(project.join("source.bin"),&bytes).map_err(|e|e.to_string())?;success(&control_tool(&pipe,scope,"cd",json!({"path":project})).await?)?;
+        success(&exchange(&pipe,scope,json!({"direction":"rd_to_linked_device","path":"source.bin","bytes":bytes.len(),"sha256":sha,"reviewed_offer":cancel_review})).await?)?;
+        let cancelled_session=wait_requested(&receiver,&cancel_id).await?;std::fs::remove_file(project.join("source.bin")).map_err(|e|e.to_string())?;std::fs::remove_dir(&project).map_err(|e|e.to_string())?;
+        success(&exchange(&pipe,scope,json!({"direction":"linked_transfer_cancel","owner":owner,"account":account,"device":peer,"offer_id":cancel_id})).await?)?;
+        let cancelled=control_terminal(&pipe,scope,&owner,&account,&peer,&cancel_id,"local_stopped_remote_unconfirmed").await?;assert_eq!(cancelled["acknowledged"],0);
+        tokio::time::timeout(Duration::from_secs(10),async{loop{if receiver.current_session(&cancelled_session).await.map_err(|e|e.to_string())?.is_some_and(|s|s.status==SessionStatus::Closed){return Ok::<(),String>(())}tokio::time::sleep(Duration::from_millis(100)).await;}}).await.map_err(|_|"Control original cancel close deadline")??;
+        assert_ne!(incoming,cancelled_session);
+        let worker=pipe.lock().map_err(|_|"Control worker lock")?.take().ok_or("missing worker")?;tokio::task::spawn_blocking(move||worker.close()).await.map_err(|e|e.to_string())??;
+        eprintln!("ACTUAL_CONTROL_EXCHANGE_NATIVE_PAIR_PASS bytes=70001 exact_receipt=yes deleted_project_status_cancel=yes same_account=yes no_replay=yes");Ok(())
+    }
+
     #[tokio::test(flavor="current_thread")]
     #[ignore="actual optimized account CLI with privately enrolled encrypted pair"]
     async fn actual_optimized_sender_cli_descriptor_review_and_cancel(){
@@ -220,7 +294,12 @@ mod direct_sender_cli_tests {
             let local=hex::encode(pair.swarms[1].local_public_key());
             let receiver=clients.pop().unwrap();
             let sender=clients.pop().unwrap();
-            let actor=tokio::spawn(exercise(cli,root,account,local,peer,sender,receiver));
+            let control=std::env::var_os("CENTERAL_OWNED_CONTROL_PRODUCT").map(PathBuf::from);
+            let actor=if let Some(product)=control {
+                let expected=std::env::var("CENTERAL_OWNED_CONTROL_PRODUCT_SHA").map_err(|_|"Control exact product SHA missing")?;
+                if hex::encode(Sha256::digest(std::fs::read(&product).map_err(|e|e.to_string())?))!=expected {return Err("Control exact product SHA differs".into());}
+                tokio::spawn(exercise_control(product,cli,root,account,local,peer,sender,receiver))
+            } else {tokio::spawn(exercise(cli,root,account,local,peer,sender,receiver))};
             let mut drive_error=None;
             while !actor.is_finished(){
                 if let Err(e)=pair.drive().await{drive_error.get_or_insert(e);tokio::time::sleep(Duration::from_millis(100)).await;}

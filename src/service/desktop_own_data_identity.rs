@@ -8,6 +8,8 @@ use nix::sys::socket::{
     sockopt::{PeerCredentials, PeerPidfd},
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use super::desktop_resource_retirement::{RetirementMonitor,retired};
+use std::time::Instant;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
@@ -62,6 +64,7 @@ pub(super) struct DesktopOwnIdentity {
     pub(super) label: String,
     pub(super) known_wikidict: bool,
     known_mykb: bool,
+    known_myfm: bool,
 }
 
 pub(super) struct DesktopPeerLease {
@@ -78,12 +81,6 @@ fn unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         "Application executable identity unavailable",
-    )
-}
-fn retired() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "Original application executable retired",
     )
 }
 fn proc_executable(pid: i32) -> PathBuf {
@@ -244,6 +241,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         label: label.to_owned(),
         known_wikidict: stamp.uid == 0 && path == Path::new("/usr/bin/wikidict-gui"),
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
+        known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
     })
 }
 
@@ -290,6 +288,103 @@ impl DesktopPeerLease {
     }
 }
 
+pub(super) struct DesktopSocket{
+    connection:centeral_sdk::OwnedResourceConnection,
+    peer:DesktopPeerLease,
+    monitor:Option<RetirementMonitor>,
+    role:Option<u8>,
+}
+impl DesktopSocket{
+    fn new(connection:centeral_sdk::OwnedResourceConnection,peer:DesktopPeerLease)->Self{
+        Self{connection,peer,monitor:None,role:None}
+    }
+    /// Called by the single trusted dispatcher AFTER exact OS identity,
+    /// account and mode confirmation. The role can never switch on this FD.
+    pub(super) fn configure_role(&mut self,mode:u8)->io::Result<()>{
+        use centeral_sdk::RetainedResourceRole::*;
+        if self.role.is_some(){return Err(retired());}
+        self.connection.check_live()?;self.peer.check_current()?;
+        let retained=match mode {5=>Some(ControlPortable),9=>Some(FolderHost),10=>Some(ReviewedBrowse),6|7|8=>None,_=>return Err(unavailable())};
+        let monitor=RetirementMonitor::new(self.connection.socket(),&self.peer.pidfd,retained.is_some())?;
+        if let Some(role)=retained{self.connection.begin_retained(role)?;}
+        self.monitor=Some(monitor);self.role=Some(mode);
+        self.check_original()
+    }
+    pub(super) fn begin_retained(&self)->io::Result<()>{
+        // The verified dispatcher already upgraded exactly once; this
+        // assertion never changes the frame timer or original role.
+        if self.connection.is_retained(){self.check_original()}else{Err(retired())}
+    }
+    pub(super) fn set_frame_deadline(&mut self,deadline:Option<Instant>)->io::Result<()>{
+        self.check_original()?;self.connection.set_frame_deadline(deadline)
+    }
+    pub(super) fn retirement_signal(&self)->io::Result<impl std::future::Future<Output=io::Result<()>>+'_>{
+        self.check_original()?;
+        Ok(self.monitor.as_ref().ok_or_else(unavailable)?.wait())
+    }
+    pub(super) fn endpoint_marker(&self)->&str{self.connection.endpoint_marker()}
+    pub(super) fn retain_endpoint(&self)->centeral_sdk::EndpointRetention{self.connection.retain_endpoint()}
+    fn check_original(&self)->io::Result<()>{
+        self.connection.check_live()?;
+        if let Some(monitor)=self.monitor.as_ref(){monitor.check_live()?;}
+        self.peer.check_current()?;
+        self.connection.check_live()?;
+        if let Some(monitor)=self.monitor.as_ref(){monitor.check_live()?;}
+        Ok(())
+    }
+    fn wait_fd(&self,interest:PollFlags)->io::Result<()>{
+        if self.monitor.is_none(){return Ok(());}
+        let socket=self.connection.socket();
+        let mut events=interest|PollFlags::HUP|PollFlags::ERR;
+        if self.connection.is_retained(){events|=PollFlags::RDHUP;}
+        loop{
+            let timeout=self.connection.io_deadline()?.map(|at|{
+                let duration=at.saturating_duration_since(Instant::now());
+                Timespec{tv_sec:i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),tv_nsec:i64::from(duration.subsec_nanos())}
+            });
+            let mut watched=[PollFd::new(&self.peer.pidfd,PollFlags::IN),PollFd::new(socket,events)];
+            match poll(&mut watched,timeout.as_ref()){
+                Err(rustix::io::Errno::INTR)=>continue,
+                Err(error)=>return Err(error.into()),
+                Ok(0)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"Original resource frame timed out")),
+                Ok(_)=>{}
+            }
+            if !watched[0].revents().is_empty(){return Err(retired());}
+            let ready=watched[1].revents();
+            if ready.intersects(PollFlags::HUP|PollFlags::ERR|PollFlags::NVAL)
+                || (self.connection.is_retained()&&ready.contains(PollFlags::RDHUP)){return Err(retired());}
+            if ready.intersects(interest){self.connection.check_live()?;return Ok(());}
+            return Err(retired());
+        }
+    }
+}
+impl Read for DesktopSocket{
+    fn read(&mut self,b:&mut[u8])->io::Result<usize>{
+        if !b.is_empty(){self.wait_fd(PollFlags::IN)?;}
+        self.connection.read(b)
+    }
+}
+impl Write for DesktopSocket{
+    fn write(&mut self,b:&[u8])->io::Result<usize>{
+        if !b.is_empty(){
+            if self.monitor.is_some(){self.connection.start_frame()?;}
+            self.wait_fd(PollFlags::OUT)?;
+        }
+        self.connection.write(b)
+    }
+    fn flush(&mut self)->io::Result<()>{self.connection.flush()}
+}
+impl super::local_integration::PasswordsTransport for DesktopSocket{
+    fn check_live(&mut self)->io::Result<()>{self.check_original()}
+}
+
+#[cfg(feature="desktop-native-folder")]
+impl super::desktop_folder_rw::FolderTransport for DesktopSocket{
+    fn begin_retained(&mut self)->io::Result<()>{DesktopSocket::begin_retained(self)}
+    fn set_frame_deadline(&mut self,deadline:Option<Instant>)->io::Result<()>{DesktopSocket::set_frame_deadline(self,deadline)}
+    fn retirement_signal(&self)->io::Result<impl std::future::Future<Output=io::Result<()>>+'_>{DesktopSocket::retirement_signal(self)}
+}
+
 /// The Provider's ordinary local FD handler. Only the actual accepted
 /// kernel-bound socket can construct this peer lease, no caller identity DTO.
 pub(super) fn serve_connection(
@@ -297,26 +392,32 @@ pub(super) fn serve_connection(
     connection:centeral_sdk::OwnedResourceConnection,
     runtime:&tokio::runtime::Handle,
 )->Result<(),&'static str>{
-    struct DesktopSocket{connection:centeral_sdk::OwnedResourceConnection,peer:DesktopPeerLease}
-    impl std::io::Read for DesktopSocket{
-        fn read(&mut self,b:&mut[u8])->io::Result<usize>{self.connection.read(b)}
-    }
-    impl std::io::Write for DesktopSocket{
-        fn write(&mut self,b:&[u8])->io::Result<usize>{self.connection.write(b)}
-        fn flush(&mut self)->io::Result<()>{self.connection.flush()}
-    }
-    impl super::local_integration::PasswordsTransport for DesktopSocket{
-        fn check_live(&mut self)->io::Result<()>{self.connection.check_live()?;self.peer.check_current()}
-    }
     let peer=DesktopPeerLease::capture(connection.socket()).map_err(|_|"Application executable identity unavailable")?;
     if peer.identity.known_mykb {
-        let mut socket=DesktopSocket{connection,peer};
+        let mut socket=DesktopSocket::new(connection,peer);
         return runtime.block_on(super::desktop_keyboard_offer::serve(service,&mut socket))
             .map_err(|_|"Original keyboard offer unavailable");
     }
+    #[cfg(feature="desktop-native-folder")]
+    if peer.identity.known_myfm {
+        use centeral_sdk::resource_exchange::{IDENTITY_ONLY,ORDINARY_OWN_DATA,FOLDER_REQUEST,FOLDER_HOST,REVIEWED_FOLDER};
+        let exchange=runtime.block_on(super::local_integration::own_data::open_desktop(service.clone(),peer.identity()))
+            .map_err(|_|"Original application data owner unavailable")?;
+        let mut socket=DesktopSocket::new(connection,peer);
+        return runtime.block_on(async {
+            let mode=exchange.confirm_desktop_modes(&mut socket,&[ORDINARY_OWN_DATA,FOLDER_REQUEST,FOLDER_HOST,REVIEWED_FOLDER]).await?;
+            if mode==IDENTITY_ONLY{return Ok(());}
+            if mode==ORDINARY_OWN_DATA{return exchange.serve_confirmed(&mut socket).await;}
+            let (account,local)=exchange.desktop_identity();let account=account.to_owned();let local=local.to_owned();
+            drop(exchange);
+            socket.configure_role(mode).map_err(|_|"Original folder role unavailable")?;
+            let hosts=service.desktop_folder_hosts.clone();
+            super::desktop_folder_rw::serve_native(service,&mut socket,mode,account,local,&hosts).await
+        }).map_err(|_|"Original native folder exchange unavailable");
+    }
     let exchange=runtime.block_on(super::local_integration::own_data::open_desktop(service,peer.identity()))
         .map_err(|_|"Original application data owner unavailable")?;
-    let mut socket=DesktopSocket{connection,peer};
+    let mut socket=DesktopSocket::new(connection,peer);
     runtime.block_on(exchange.serve(&mut socket)).map_err(|_|"Resource exchange unavailable")
 }
 

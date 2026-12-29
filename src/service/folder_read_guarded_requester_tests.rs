@@ -22,24 +22,31 @@ fn owned_dir(path:&Path)->Result<File>{
     std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).map_err(fail)?;
     Ok(File::from(open(path,OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(fail)?))
 }
+// Test-only actual owned Linux descriptor proof. Use existing private
+// FolderPolicyRootProof field here, never broaden a production constructor.
+pub(in crate::service) fn owned_linux_root_proof(root:&File)->Result<FolderPolicyRootProof>{
+    let metadata=root.metadata().map_err(fail)?;
+    check(metadata.is_dir(),"Owned root is not directory")?;
+    Ok(FolderPolicyRootProof{digest:hex::encode(Sha256::digest(serde_json::to_vec(&("owned-linux-root-test",metadata.dev(),metadata.ino())).map_err(fail)?))})
+}
 fn stamp(file:&File)->Result<(u64,u64,u64,i64,i64,i64,i64)>{
     let m=file.metadata().map_err(fail)?;
     check(m.is_file(),"Owned exact source is not regular")?;
     Ok((m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()))
 }
-struct Host {
+pub(in crate::service) struct Host {
     root:File, source:Option<File>, original_stamp:Option<(u64,u64,u64,i64,i64,i64,i64)>,
     descriptor:Option<CopyDescriptor>, digest:Sha256, offset:u64, complete:bool,
-    cursor:u64, decoder:RequestDecoder, observed:u64,
+    pub(in crate::service) cursor:u64, decoder:RequestDecoder, pub(in crate::service) observed:u64,
     paged_entries:Option<Vec<FolderEntry>>,next_page:Option<usize>,
 }
 impl Host {
-    fn new(root:File)->Self{Self{root,source:None,original_stamp:None,descriptor:None,
+    pub(in crate::service) fn new(root:File)->Self{Self{root,source:None,original_stamp:None,descriptor:None,
         digest:Sha256::new(),offset:0,complete:false,cursor:0,decoder:RequestDecoder::default(),observed:0,paged_entries:None,next_page:None}}
     fn file(&self)->Result<File>{
         Ok(File::from(openat(&self.root,"owned-source.bin",OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(fail)?))
     }
-    async fn message(&mut self,lease:&FolderReadLease,session:&str)->Result<FolderMessage>{
+    pub(in crate::service) async fn message(&mut self,lease:&FolderReadLease,session:&str)->Result<FolderMessage>{
         loop{
             let batch=lease.wait_host_events(self.cursor,128,250).await?;
             self.cursor=batch.after_sequence;
@@ -54,13 +61,13 @@ impl Host {
             }
         }
     }
-    async fn settle_prefix(&self,lease:&FolderReadLease,session:&str,through:u64)->Result<()>{
+    pub(in crate::service) async fn settle_prefix(&self,lease:&FolderReadLease,session:&str,through:u64)->Result<()>{
         if through==0{return Ok(())}
         check(matches!(lease.retire(session,through).await?,
             FolderRetirementOutcome::Acknowledged(receipt) if receipt.through_request==through),
             "Owned consumed prefix retirement not acknowledged")
     }
-    async fn serve(&mut self,lease:&FolderReadLease,session:&str)->Result<()>{
+    pub(in crate::service) async fn serve(&mut self,lease:&FolderReadLease,session:&str)->Result<()>{
         let FolderMessage::Request{request:FolderRequest{request_id,export_id,export_revision,acknowledged_through,operation,..}}=self.message(lease,session).await? else{return Err("Owned typed request absent".into())};
         check(request_id==self.observed+1&&acknowledged_through==self.observed&&export_id==lease.identity().id&&export_revision==lease.identity().revision,
             "Owned original native request/ACK lineage changed")?;
@@ -189,8 +196,7 @@ async fn transfer(pair:&mut OwnedMeshPair)->Result<()>{
     let mut source=OpenOptions::new().create_new(true).write(true).mode(0o600).open(source_dir.join("owned-source.bin")).map_err(fail)?;
     source.write_all(&expected).and_then(|_|source.sync_all()).map_err(fail)?;drop(source);root.sync_all().map_err(fail)?;
     // Actual owned Linux root descriptor, never a fake SAF URI/proof.
-    let metadata=root.metadata().map_err(fail)?;check(metadata.is_dir(),"Owned root is not directory")?;
-    let proof=FolderPolicyRootProof{digest:hex::encode(Sha256::digest(serde_json::to_vec(&("owned-linux-root-test",metadata.dev(),metadata.ino())).map_err(fail)?))};
+    let proof=owned_linux_root_proof(&root)?;
     let controller=pair.android_upload_test_runtime(0)?.folder_read_controller()?;
     let identity=FolderExportIdentity{id:hex::encode(rand::random::<[u8;16]>()),revision:1,
         account:local.account_id.clone(),device:local.device_id.clone(),app:APP.into(),resource:resource.key.clone(),public_key:resource.public_key.clone(),

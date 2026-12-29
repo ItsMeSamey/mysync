@@ -164,10 +164,17 @@ fn selected_read_current(state:&ServiceState,app:&str,context:&OwnAccountFolderC
 /// Actual no-effect original selected read query under the same native state
 /// lock. No new context, registration, grant, route/operation or worker.
 pub(super) async fn check_read(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection)->Response {
+    check_read_inner(service,app,context,selected,false,|_|Ok(())).await
+}
+pub(super) async fn check_read_admitted(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,admit:impl FnOnce(&ServiceState)->Result<(),String>)->Response {
+    check_read_inner(service,app,context,selected,true,admit).await
+}
+async fn check_read_inner(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,native:bool,admit:impl FnOnce(&ServiceState)->Result<(),String>)->Response {
     if service.local_package_owner.is_some() || service.native_execution_request.is_some(){return denied();}
     let state=service.state.lock().await;
     let Some((session,route))=authority(service,&state,app,&context) else{return denied();};
-    if !selected_read_current(&state,app,&context,&session,&selected){return denied();}
+    if session_operation::native_read_session(&state,app,&session.id)!=native
+        || !selected_read_current(&state,app,&context,&session,&selected)||admit(&state).is_err(){return denied();}
     let accounts=service.peer_accounts.read().unwrap_or_else(|e|e.into_inner());
     if !CenteralService::open_session_payload_allowed(&state,&session,&route,accounts.get(&route.peer),service.file_payload_received_hello.observed(&route.peer))
         || !service.network.as_ref().is_some_and(|network|network.connection_generation(&route.peer)==Some(route.generation)) {
@@ -181,9 +188,15 @@ pub(super) async fn write(
     context: OwnAccountFolderContext,
     payload: Vec<u8>,
 ) -> Response {
-    write_inner(service,app,context,payload,None).await
+    write_inner(service,app,context,payload,None,false,|_|Ok(())).await
 }
 pub(super) async fn write_read(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,payload:Vec<u8>)->Response {
+    write_read_inner(service,app,context,selected,payload,false,|_|Ok(())).await
+}
+pub(super) async fn write_read_admitted(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,payload:Vec<u8>,admit:impl FnMut(&ServiceState)->Result<(),String>)->Response {
+    write_read_inner(service,app,context,selected,payload,true,admit).await
+}
+async fn write_read_inner(service:&CenteralService,app:&str,context:OwnAccountFolderContext,selected:centeral_sdk::live_folder_catalog::ReadSelection,payload:Vec<u8>,native:bool,admit:impl FnMut(&ServiceState)->Result<(),String>)->Response{
     // Only a typed read request; cleanup uses the separately retained original
     // guarded wire Close/local Close, not a fresh or generic path.
     if service.local_package_owner.is_some() || service.native_execution_request.is_some(){return denied();}
@@ -193,7 +206,17 @@ pub(super) async fn write_read(service:&CenteralService,app:&str,context:OwnAcco
         || decoder.finish().is_err() {
         return denied();
     }
-    write_inner(service,app,context,payload,Some(selected)).await
+    write_inner(service,app,context,payload,Some(selected),native,admit).await
+}
+/// Retiring original provider actor can only send its exact typed wire
+/// Close. It cannot submit a read after ACL loss or FD retirement.
+pub(super) async fn write_close_admitted(service:&CenteralService,app:&str,context:OwnAccountFolderContext,payload:Vec<u8>,admit:impl FnMut(&ServiceState)->Result<(),String>)->Response {
+    if service.local_package_owner.is_some() || service.native_execution_request.is_some(){return denied();}
+    let mut decoder=RequestDecoder::default();
+    if payload.is_empty() || payload.len()>MAX_REQUEST_BYTES
+        || !decoder.push(&payload).is_ok_and(|messages|matches!(messages.as_slice(),[FolderMessage::Close{..}]))
+        || decoder.finish().is_err(){return denied();}
+    write_inner(service,app,context,payload,None,true,admit).await
 }
 async fn write_inner(
     service: &CenteralService,
@@ -201,13 +224,16 @@ async fn write_inner(
     context: OwnAccountFolderContext,
     payload: Vec<u8>,
     selected: Option<centeral_sdk::live_folder_catalog::ReadSelection>,
+    native:bool,
+    mut admit: impl FnMut(&ServiceState)->Result<(),String>,
 ) -> Response {
     let (session, route) = {
         let state = service.state.lock().await;
         let Some((s, r)) = authority(service, &state, app, &context) else {
             return denied();
         };
-        if selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&s,selection)) {
+        if session_operation::native_read_session(&state,app,&s.id)!=native
+            || selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&s,selection)) || admit(&state).is_err() {
             return denied();
         }
         if !message_matches(&s, &payload) {
@@ -262,7 +288,9 @@ async fn write_inner(
             return denied();
         };
         if current != session || !exact_route(&actual, &route)
-            || selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&current,selection)) {
+            || session_operation::native_read_session(&state,app,&current.id)!=native
+            || selected.as_ref().is_some_and(|selection| !selected_read_current(&state,app,&context,&current,selection))
+            || admit(&state).is_err() {
             return denied();
         }
         let accounts = service
@@ -307,6 +335,12 @@ pub(super) async fn close(
     app: &str,
     context: OwnAccountFolderContext,
 ) -> Response {
+    close_inner(service,app,context,false).await
+}
+pub(super) async fn close_native(service:&CenteralService,app:&str,context:OwnAccountFolderContext)->Response{
+    close_inner(service,app,context,true).await
+}
+async fn close_inner(service:&CenteralService,app:&str,context:OwnAccountFolderContext,native:bool)->Response{
     // Serializes closure with actual original open-operation dispatch.
     let Some(_op) = service
         .session_operation_guard_for_session(&context.write.session_id, Some(app))
@@ -319,6 +353,7 @@ pub(super) async fn close(
         let Some(value) = authority(service, &state, app, &context) else {
             return denied();
         };
+        if session_operation::native_read_session(&state,app,&value.0.id)!=native{return denied();}
         value
     };
     let frame = PeerFrame::SessionState {
@@ -346,7 +381,8 @@ pub(super) async fn close(
         let Some((current, actual)) = authority(service, &state, app, &context) else {
             return denied();
         };
-        if current != session || !exact_route(&actual, &route) {
+        if current != session || !exact_route(&actual, &route)
+            || session_operation::native_read_session(&state,app,&current.id)!=native {
             return denied();
         }
         let Some(rollback) = snapshot_existing_session_state(&state, app, &session.id) else {

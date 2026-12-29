@@ -24,6 +24,8 @@ desktop-stdio-host = ["dep:rustix"]
 desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
 # Exact Linux kernel peer pidfd identity foundation; no listener by itself.
 desktop-owned-data = ["desktop-provider-owner", "dep:nix", "centeral-sdk/owned-resource-unix"]
+# Unactivated until the exact specialized provider/client pair is qualified.
+desktop-native-folder = ["desktop-owned-data"]
 # Explicit future coordinated Android product opt-in; not enabled by existing builds.
 android-owned-data = []
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.

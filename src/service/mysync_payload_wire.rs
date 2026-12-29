@@ -107,23 +107,56 @@ impl CenteralService {
         payload: &[u8],
         context: &SessionWriteContext,
     ) -> Result<(), String> {
-        if !eligible(expected)
-            || !eligible_payload(payload)
-            || !self.mysync_payload_negotiated(&target.peer, target.generation)
-        {
-            return Err("MySync payload session or capability changed".into());
+        if !self.mysync_payload_negotiated(&target.peer,target.generation){
+            return Err("MySync payload capability changed".into());
         }
-        for chunk in payload.chunks(MAX_TUNNEL_STREAM_CHUNK) {
-            let size = file_payload_wire::size(&expected.id, chunk)
-                .ok_or("invalid MySync session payload")?;
-            let _permit = self.reserve_peer_frame_serialization(size).await?;
-            let bytes = encode(&expected.id, chunk).ok_or("invalid MySync session payload")?;
-            self.send_open_session_bytes(
-                expected, target, bytes.into(), OpenSessionWire::MySync, Some(context),
-            ).await?;
+        self.send_mysync_frames_admitted(expected,target,payload,context,OpenSessionWire::MySync,|_|Ok(()))
+            .await.map_err(|(_,error)|error)
+    }
+
+    /// One complete typed broad folder message on the existing exact route.
+    /// Select the already supported compact or JSON encoding BEFORE sending
+    /// any fragment, never retry/fallback after a partial commitment.
+    pub(super) async fn send_mysync_folder_payload_admitted(
+        &self,expected:&SessionRecord,target:&PeerReplayRequest,payload:&[u8],
+        context:&SessionWriteContext,admit:impl FnMut(&ServiceState)->Result<(),String>,
+    )->Result<(),(bool,String)>{
+        if self.peer_replay_target.is_some()||self.peer_event_generation.is_some(){
+            return Err((false,"Original local folder actor unavailable".into()));
+        }
+        let wire=if self.mysync_payload_negotiated(&target.peer,target.generation){OpenSessionWire::MySync}else{OpenSessionWire::Json};
+        self.send_mysync_frames_admitted(expected,target,payload,context,wire,admit).await
+    }
+
+    async fn send_mysync_frames_admitted(
+        &self,expected:&SessionRecord,target:&PeerReplayRequest,payload:&[u8],
+        context:&SessionWriteContext,wire:OpenSessionWire,mut admit:impl FnMut(&ServiceState)->Result<(),String>,
+    )->Result<(),(bool,String)>{
+        if !eligible(expected)||!eligible_payload(payload){
+            return Err((false,"MySync payload session or message changed".into()));
+        }
+        let mut committed=false;
+        for chunk in payload.chunks(MAX_TUNNEL_STREAM_CHUNK){
+            let (bytes,_permit)=match wire{
+                OpenSessionWire::MySync=>{
+                    let size=file_payload_wire::size(&expected.id,chunk).ok_or((committed,"invalid MySync session payload".into()))?;
+                    let permit=self.reserve_peer_frame_serialization(size).await.map_err(|error|(committed,error))?;
+                    let bytes=encode(&expected.id,chunk).ok_or((committed,"invalid MySync session payload".into()))?;
+                    (bytes.into(),permit)
+                },
+                OpenSessionWire::Json=>self.serialize_peer_value(&super::SessionPayloadFrameRef{
+                    frame:"session_payload",app_id:&expected.owner_app,session_id:&expected.id,payload:chunk,datagram:false,
+                },"session payload exceeds the peer-frame limit").await.map_err(|error|(committed,error))?,
+                _=>return Err((committed,"Original MySync wire unavailable".into())),
+            };
+            match self.send_open_session_bytes_admitted(expected,target,bytes,wire,Some(context),|state|admit(state)).await{
+                Ok(())=>committed=true,
+                Err((sent,error))=>return Err((committed||sent,error)),
+            }
         }
         Ok(())
     }
+
 }
 
 #[cfg(test)]
@@ -289,5 +322,104 @@ mod tests {
         service.peer_accounts.write().unwrap().insert(peer,account);
         service.mysync_payload_received_hello.record_authenticated(peer,8,true);
         assert!(!service.mysync_payload_receive_allowed(&state,&record,peer));
+    }
+
+    #[cfg(all(target_os="linux",feature="mesh-core"))]
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    #[ignore="owned encrypted paired provider fixture"]
+    async fn actual_local_folder_fragment_admission_and_uncertain_partial(){
+        use crate::service::loopback_goodput::paired_fixture::OwnedMeshPair;
+        use centeral_sdk::protocol::Event;
+        use futures::FutureExt;
+        use std::{time::Duration,panic::AssertUnwindSafe};
+
+        async fn exercise(pair:&mut OwnedMeshPair)->Result<(),String>{
+            pair.setup_runtime_pair().await?;
+            let sender=pair.service(0)?;
+            let receiver=pair.service(1)?;
+            let target_id=pair.pair().side(1)?.device_id.clone();
+            let peer=super::super::decode_public_key(&target_id)?;
+            for service in [&sender,&receiver]{
+                if !matches!(service.handle(APP,Request::RegisterApp(AppRegistration{
+                    display_name:"Owned folder admission test".into(),protocols:vec![PROTOCOL.into()],
+                })).await,Response::App(_)){return Err("Owned folder registration unavailable".into());}
+            }
+            let Response::Session(session)=sender.handle(APP,Request::OpenSession{
+                target:Target::Device{device_id:target_id},protocol:PROTOCOL.into(),
+                transport:SessionTransport::ReliableStream,metadata:Default::default(),
+            }).await else{return Err("Owned original folder Open unavailable".into());};
+            let id=session.id;
+            tokio::time::timeout(Duration::from_secs(10),async{
+                loop{
+                    if receiver.state.lock().await.sessions.iter().any(|row|row.id==id&&row.status==SessionStatus::Requested){break;}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.map_err(|_|"Owned receiver Open absent")?;
+            if receiver.handle(APP,Request::AcceptSession{session_id:id.clone()}).await!=Response::Applied{
+                return Err("Owned receiver Accept unavailable".into());
+            }
+            let (session,route,context)=tokio::time::timeout(Duration::from_secs(10),async{
+                loop{
+                    let found={
+                        let state=sender.state.lock().await;
+                        state.sessions.iter().find(|row|row.id==id&&row.status==SessionStatus::Open)
+                            .and_then(|row|Some((row.clone(),sender.open_session_payload_route(&state,row,peer)?,
+                                                sender.current_session_write_context(&state,APP,&id)?)))
+                    };
+                    if let Some((row,route,context))=found{
+                        if sender.mysync_payload_negotiated(&route.peer,route.generation){break (row,route,context);}
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.map_err(|_|"Owned exact compact encrypted route unavailable")?;
+            let body_len=MAX_TUNNEL_STREAM_CHUNK*2+11;
+            let mut message=(body_len as u32).to_be_bytes().to_vec();
+            message.extend((0..body_len).map(|i|(i%251) as u8));
+            let mut calls=0;
+            let rejected=sender.send_mysync_folder_payload_admitted(&session,&route,&message,&context,|_|{
+                calls+=1;Err("Owned original local admission refused".into())
+            }).await;
+            if !matches!(rejected,Err((false,_)))||calls!=1{return Err("Before-effect refusal receipt changed".into());}
+            let marker=[0,0,0,1,0xc7];
+            sender.send_mysync_folder_payload_admitted(&session,&route,&marker,&context,|_|Ok(()))
+                .await.map_err(|(_,error)|error)?;
+            let mut calls=0;
+            let partial=sender.send_mysync_folder_payload_admitted(&session,&route,&message,&context,|_|{
+                calls+=1;if calls==1{Ok(())}else{Err("Owned original local admission retired".into())}
+            }).await;
+            if !matches!(partial,Err((true,_)))||calls!=2{return Err("Partial commitment uncertainty changed".into());}
+            // Close the exact original after unknown partial effect. No
+            // replacement/retry/fallback or later payload on this session.
+            if sender.handle(APP,Request::CloseSession{session_id:id.clone()}).await!=Response::Applied{
+                return Err("Owned original session Close unavailable".into());
+            }
+            let expected=[marker.as_slice(),&message[..MAX_TUNNEL_STREAM_CHUNK]].concat();
+            let received=tokio::time::timeout(Duration::from_secs(10),async{
+                loop{
+                    let state=receiver.state.lock().await;
+                    let closed=state.sessions.iter().any(|row|row.id==id&&row.status==SessionStatus::Closed);
+                    if closed{
+                        let bytes=state.events.get(APP).into_iter().flatten().filter_map(|row|match row.event.as_ref(){
+                            Event::SessionData{session_id,payload}if session_id.as_str()==id.as_str()=>Some(payload.as_slice()),
+                            _=>None,
+                        }).flatten().copied().collect::<Vec<_>>();
+                        break bytes;
+                    }
+                    drop(state);tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.map_err(|_|"Owned receiver terminal Close unavailable")?;
+            if received!=expected{return Err("Owned actual peer bytes differ or forbidden fragment replayed".into());}
+            Ok(())
+        }
+        let mut pair=OwnedMeshPair::new().expect("owned actual paired folder fixture");
+        let result=tokio::time::timeout(Duration::from_secs(90),AssertUnwindSafe(exercise(&mut pair)).catch_unwind()).await;
+        let cleanup=tokio::time::timeout(Duration::from_secs(60),pair.cleanup()).await;
+        assert!(matches!(cleanup,Ok(Ok(())))&&pair.owned_remaining().is_empty(),"Owned paired folder cleanup incomplete");
+        match result{
+            Ok(Ok(Ok(())))=>{},
+            Ok(Ok(Err(error)))=>panic!("Owned actual folder fragment admission failed: {error}"),
+            Ok(Err(_))=>panic!("Owned actual folder fragment admission panicked"),
+            Err(_)=>panic!("Owned actual folder fragment admission timed out"),
+        }
     }
 }

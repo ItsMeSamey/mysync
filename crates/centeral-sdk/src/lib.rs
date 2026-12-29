@@ -41,7 +41,7 @@ pub use publication_lease::OwnedTunnelPublication;
 mod server;
 mod owned_resource_unix;
 #[cfg(all(target_os="linux",feature="owned-resource-unix"))]
-pub use owned_resource_unix::{OwnedResourceConnection,socket_path as owned_resource_socket_path};
+pub use owned_resource_unix::{OwnedResourceConnection,RetainedResourceRole,socket_path as owned_resource_socket_path};
 
 pub use client::Client;
 pub use error::{Error, Result};

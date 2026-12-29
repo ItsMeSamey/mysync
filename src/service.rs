@@ -3,6 +3,10 @@ mod conditional_kv;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_own_data_identity;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+mod desktop_resource_retirement;
+#[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+mod desktop_folder_rw;
+#[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_keyboard_offer;
 #[cfg(all(test, target_os="linux", feature="desktop-owned-data"))]
 mod local_typed_api_integration_tests;
@@ -4297,6 +4301,8 @@ pub struct CenteralService {
     local_package_cleanup: bool,
     local_package_owner: Option<Arc<local_integration::Owner>>,
     local_own_data_owner: Option<Arc<local_integration::own_data::OwnDataOwner>>,
+    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+    desktop_folder_hosts:Arc<desktop_folder_rw::HostRegistry>,
     vpn_packet_capabilities: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
@@ -4636,6 +4642,8 @@ impl CenteralService {
             local_package_cleanup: false,
             local_package_owner: None,
             local_own_data_owner: None,
+            #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+            desktop_folder_hosts:Arc::default(),
             vpn_packet_capabilities: Arc::default(),
             file_payload_received_hello: Arc::default(),
             account_scope_received_hello: Arc::default(),
@@ -8055,15 +8063,26 @@ impl CenteralService {
 
     async fn send_open_session_bytes(&self, expected: &SessionRecord, target: &PeerReplayRequest,
         bytes: Arc<[u8]>, wire: OpenSessionWire, context: Option<&SessionWriteContext>) -> Result<(), String> {
-        let network = self.network.as_ref().ok_or("network unavailable")?;
-        let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
+        self.send_open_session_bytes_admitted(expected,target,bytes,wire,context,|_|Ok(())).await.map_err(|(_,error)|error)
+    }
+
+    /// Original typed local actor can add its exact liveness and owner fence
+    /// at the existing per-fragment queue commitment. The error flag means
+    /// this frame was committed and its final receipt is uncertain.
+    /// Admission must not reacquire state or peer_accounts (already held).
+    async fn send_open_session_bytes_admitted(&self,expected:&SessionRecord,target:&PeerReplayRequest,
+        bytes:Arc<[u8]>,wire:OpenSessionWire,context:Option<&SessionWriteContext>,
+        admit:impl FnOnce(&ServiceState)->Result<(),String>)->Result<(),(bool,String)>{
+        let network=self.network.as_ref().ok_or((false,"network unavailable".into()))?;
+        let reservation=network.reserve_shared(target.peer,Some(target.generation),bytes).await.map_err(|error|(false,error))?;
         let pending = {
             let state = self.state.lock().await;
+            if session_operation::native_read_session(&state,&expected.owner_app,&expected.id){return Err((false,"Native reviewed folder requires original owner".into()));}
             if android_upload_reservations::blocks(&state,&expected.owner_app,&expected.id) {
-                return Err("typed Android upload host requires original reply ticket".into());
+                return Err((false,"typed Android upload host requires original reply ticket".into()));
             }
             if legacy_folder_reservations::blocks(&state,&expected.owner_app,&expected.id) {
-                return Err("typed legacy host requires original reply ticket".into());
+                return Err((false,"typed legacy host requires original reply ticket".into()));
             }
             let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
             let capable = match wire {
@@ -8077,16 +8096,20 @@ impl CenteralService {
             if !capable || context.is_some_and(|context| !self.session_write_context_matches(&state, expected, target, context))
                 || !Self::open_session_payload_allowed(&state, expected, target, accounts.get(&target.peer),
                 self.file_payload_received_hello.observed(&target.peer)) {
-                return Err("open session route, account, or transport changed".into());
+                return Err((false,"open session route, account, or transport changed".into()));
             }
             if let Some(context) = context {
                 local_integration::with_session_write_grant(self, &state, &expected.id, |revision| {
                     if revision != context.local_policy_revision { return Err("package session write grant changed".into()); }
+                    admit(&state)?;
                     reservation.commit()
-                })?
-            } else { reservation.commit()? }
+                }).map_err(|error|(false,error))?
+            } else {
+                admit(&state).map_err(|error|(false,error))?;
+                reservation.commit().map_err(|error|(false,error))?
+            }
         };
-        pending.wait().await
+        pending.wait().await.map_err(|error|(true,error))
     }
 
     fn open_session_transport_generation(&self, state: &ServiceState, session_id: &str, peer: [u8; 32]) -> Option<u64> {
@@ -8756,6 +8779,7 @@ impl CenteralService {
                 .sessions
                 .iter()
                 .filter(|session| {
+                    if session_operation::native_read_session(&state,&session.owner_app,&session.id)&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){return false;}
                     if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) || android_upload_reservations::blocks(&state,&session.owner_app,&session.id) {
                         return false;
                     }
@@ -8788,6 +8812,7 @@ impl CenteralService {
                 else {
                     continue;
                 };
+                if session_operation::native_read_session(&state,&session.owner_app,&session_id)&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){continue;}
                 if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) || android_upload_reservations::blocks(&state,&session.owner_app,&session_id) {
                     continue;
                 }
@@ -12356,6 +12381,7 @@ impl CenteralService {
                 if !own_device_generation_authorized(&state, &target, accounts.get(&peer),
                     self.file_payload_received_hello.observed(&peer)) { return Err("own-device session authorization changed".into()); }
             }
+            if session_operation::native_read_session(&state,&session.owner_app,&session.id){return Err("Original native reviewed read owner required".into());}
             let valid = if scoped_operation {
                 self.operation_request_peer_is_current(&state, session, peer)
             } else {
@@ -16893,6 +16919,7 @@ impl CenteralService {
             );
         }
         let mut state = self.state.lock().await;
+        if session_operation::native_read_session(&state,app_id,session_id){return rejected("folder_original_owner_changed","Original native reviewed read owner required");}
         if state.sessions.iter().any(|session|session.id==session_id&&session.owner_app==app_id&&centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)){return rejected("upload_owner","original upload-only session requires typed close");}
         if android_upload_reservations::blocks(&state,app_id,session_id) {
             return rejected("android_upload_owner","Typed Android upload host transition requires original owner ticket");
@@ -17009,6 +17036,7 @@ impl CenteralService {
             if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
                 return rejected("legacy_folder_owner","Typed legacy host output requires original read ticket");
             }
+            if session_operation::native_read_session(&state,app_id,&session_id){return rejected("folder_original_owner_changed","Original native reviewed read owner required");}
             if Self::folder_generic_write_forbidden(&state, app_id, &session_id) {
                 return rejected(
                     "folder_read_output",
@@ -17645,7 +17673,8 @@ impl CenteralService {
 
 impl Handler for CenteralService {
     fn permits_raw_app(&self, app: &str) -> bool {
-        !cfg!(all(target_os="linux", feature="desktop-owned-data")) || app != "dev.mykb"
+        (!cfg!(all(target_os="linux", feature="desktop-owned-data")) || app != "dev.mykb")
+            && (!cfg!(all(target_os="linux",feature="desktop-native-folder")) || !matches!(app,"dev.itsmesamey.mysync"|"centeral.shared-folders"))
     }
     fn owned_resource_supported(&self)->bool{
         cfg!(all(target_os="linux",feature="desktop-owned-data"))

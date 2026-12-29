@@ -493,6 +493,20 @@ impl OwnDataExchange {
         })
     }
 
+    /// Trusted selected desktop dispatcher shares the same original
+    /// ordinary identity prelude, never a caller-chosen app or account.
+    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+    pub(in crate::service) async fn confirm_desktop_modes(&self,io:&mut impl PasswordsTransport,modes:&[u8])->Result<u8,String>{
+        if self.owner.mobile_epoch.is_some(){return Err("Original desktop owner unavailable".into());}
+        let closed=|_|"Resource exchange closed";
+        self.verify().await?;io.check_live().map_err(closed)?;
+        resource_exchange::write_identity(io,&self.owner.account,&self.local)?;
+        let mode=resource_exchange::read_confirmation_mode_checked(io,modes,&self.owner.account,|original|original.check_live().map_err(closed))?;
+        io.check_live().map_err(closed)?;self.verify().await?;
+        Ok(mode)
+    }
+    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+    pub(in crate::service) fn desktop_identity(&self)->(&str,&str){(&self.owner.account,&self.local)}
     /// ORE1 common local prelude; mode 0 identity only, mode 2 typed one-op.
     /// No generic remote request, no arbitrary account/namespace, no repeat
     /// after unknown. Values are opaque and bounded before writing.
@@ -509,6 +523,10 @@ impl OwnDataExchange {
         };
         io.check_live().map_err(closed)?;
         if !confirmed{return Ok(());}
+        self.serve_confirmed(io).await
+    }
+    pub(in crate::service) async fn serve_confirmed(self,io:&mut impl PasswordsTransport)->Result<(),String>{
+        let closed=|_|"Resource exchange closed";
         let op=resource_exchange::read_operation(io)?;
         self.verify().await?;
         io.check_live().map_err(closed)?;

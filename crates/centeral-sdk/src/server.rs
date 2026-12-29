@@ -179,6 +179,7 @@ pub struct EndpointReservation {
 
 /// Keeps the original reservation's OS lock held without authority to bind
 /// or publish an endpoint. Dropping the final owner releases the exact lock.
+#[derive(Clone)]
 pub struct EndpointRetention {
     _locks: Vec<Arc<std::fs::File>>,
 }
@@ -251,7 +252,7 @@ impl<H: Handler> Server<H> {
             port: listener.local_addr()?.port(),
             token: token.clone(),
         };
-        let owned_resources=crate::owned_resource_unix::OwnedResources::bind(&endpoint_path,&token,handler.owned_resource_supported());
+        let owned_resources=crate::owned_resource_unix::OwnedResources::bind(&endpoint_path,&endpoint,handler.owned_resource_supported());
         write_endpoint(&endpoint_path, &endpoint).await?;
         Ok(Self {
             listener,

@@ -878,6 +878,7 @@ fn capacity_pruning_preserves_operation_pins_in_single_and_multiple_eviction_bra
                 SessionOperationNamespace {
                     retired_through: 0,
                     sessions: BTreeMap::from([(1, "capacity-0".into())]),
+                    native_read_owner:false,
                 },
             );
         let before = serde_json::to_value(&state).unwrap();

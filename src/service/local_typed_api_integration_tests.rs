@@ -43,6 +43,13 @@ async fn actual_public_abi_real_provider_uds_generation_and_raw_spoof() {
         // Real authenticated legacy socket cannot claim either privileged
         // app now assigned to the opt-in verified executable descriptor.
         assert!(centeral_sdk::Client::connect_to("dev.mykb", &endpoint).await.is_err());
+        // Feature-off releases must retain the existing MyFM raw connect
+        // contract; only the explicitly selected new native flavor fences it.
+        for app in ["dev.itsmesamey.mysync", "centeral.shared-folders"] {
+            let result = centeral_sdk::Client::connect_to(app, &endpoint).await;
+            assert_eq!(result.is_ok(), !cfg!(feature="desktop-native-folder"),
+                "Unexpected typed folder admission gate for {app}");
+        }
         let raw = centeral_sdk::Client::connect_to("app.smallthingz.dict", &endpoint).await.unwrap();
         assert!(raw.register_app("WikiDict", vec![]).await.is_err());
         drop(raw);

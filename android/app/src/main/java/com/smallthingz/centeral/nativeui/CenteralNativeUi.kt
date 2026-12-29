@@ -412,6 +412,9 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
         control.rebind(environment)
     }
 
+    internal fun dashboardRow(): com.smallthingz.centeral.DashboardNativeRow =
+        track(com.smallthingz.centeral.DashboardNativeRow(this)) { row, _ -> row.bindDashboardPalette() }
+
     fun group(vararg children: View): NativeGroupLayout {
         checkOpen()
         val recipe = environment.appearance.groupSurfaces.settingsGroup

@@ -237,8 +237,8 @@ class WorkspaceChromeRailInsetsTest {
         val removed = mutableListOf<String>()
         MainRootDevices(ui).use { devices ->
             fun bindDevices() = devices.bind(snapshot, DeviceLiveStatusState(), true, {}, { removed.add(it) }, { _, _ -> })
-            fun removeButton() = devices.view.tree().filterIsInstance<NativeMaterialButtonView>()
-                .single { it.label.getText() == "Remove" }
+            fun removeButton() = devices.view.tree().filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>()
+                .single { it.visual.glyph.contentDescription == "Remove Desktop" }
             bindDevices()
             chrome.page.removeAllViews()
             chrome.page.addView(ui.scroll(devices.view))
@@ -246,8 +246,8 @@ class WorkspaceChromeRailInsetsTest {
             val original = removeButton()
             bindDevices()
             assertSame(original, removeButton())
-            assertEquals("Remove Desktop", original.contentDescription)
-            assertTrue(original.performClick())
+            assertEquals("Remove Desktop", original.visual.glyph.contentDescription)
+            assertTrue(original.visual.performClick())
             assertEquals(listOf("b"), removed)
         }
     }
@@ -267,14 +267,14 @@ class WorkspaceChromeRailInsetsTest {
             chrome.page.removeAllViews()
             chrome.page.addView(ui.scroll(apps.view))
             await("Saved app action mounts in the actual page") {
-                apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single().let { it.isShown && it.isLaidOut }
+                apps.view.tree().filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>().single().let { it.isShown && it.isLaidOut }
             }
-            val button = apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single()
-            assertEquals("Delete saved data for Keyboard", button.contentDescription)
-            val labels = apps.view.tree().filterIsInstance<ParagraphView>().map { it.getText() }.toList()
+            val button = apps.view.tree().filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>().single()
+            assertEquals("Delete saved data for Keyboard", button.visual.glyph.contentDescription)
+            val labels = apps.view.tree().filterIsInstance<DashboardNativeRow>().map { it.titleView.text.toString() }.toList()
             assertTrue("Remote account app data stays visible without local registration", "Remote app" in labels)
             assertFalse("Raw transport registrations must not appear", "Sync" in labels)
-            assertTrue(button.performClick())
+            assertTrue(button.visual.performClick())
             assertEquals("example.keyboard", removed)
         }
     }
@@ -642,7 +642,13 @@ class WorkspaceChromeRailInsetsTest {
             bind()
             frame()
             val children = overview.view.tree().toList()
-            val labels = children.filterIsInstance<ParagraphView>().map { it.getText() }
+            val labels = children.mapNotNull {
+                when (it) {
+                    is ParagraphView -> it.getText().toString()
+                    is DashboardNativeRow -> it.titleView.text.toString()
+                    else -> null
+                }
+            }
             assertTrue(labels.indexOf("Devices") in 0 until labels.indexOf("Apps"))
             assertTrue(labels.indexOf("Phone") in 0 until labels.indexOf("Apps"))
             assertTrue(labels.indexOf("Keyboard") > labels.indexOf("Apps"))
@@ -665,8 +671,9 @@ class WorkspaceChromeRailInsetsTest {
                 label.getText() == "Devices" || label.getText() == "Apps"
             } })
             assertFalse(children.any { it is smallthingz.ui.components.NativeHorizontalSeparator })
-            fun button(desc: String) = overview.view.tree().filterIsInstance<NativeMaterialButtonView>()
-                .single { it.contentDescription?.toString() == desc }
+            fun button(desc: String) = overview.view.tree()
+                .filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>()
+                .single { it.visual.glyph.contentDescription?.toString() == desc }
             val revoke = button("Remove Desktop")
             val removeApp = button("Delete saved data for Keyboard")
             val approval = button("Approve Tablet")
@@ -675,13 +682,13 @@ class WorkspaceChromeRailInsetsTest {
             assertSame(revoke, button("Remove Desktop"))
             assertSame(removeApp, button("Delete saved data for Keyboard"))
             assertSame(approval, button("Approve Tablet"))
-            assertFalse(revoke.isEnabled)
-            assertFalse(approval.isEnabled)
-            assertTrue(removeApp.isEnabled)
+            assertFalse(revoke.visual.isEnabled)
+            assertFalse(approval.visual.isEnabled)
+            assertTrue(removeApp.visual.isEnabled)
             bind()
-            assertTrue(revoke.performClick())
-            assertTrue(approval.performClick())
-            assertTrue(removeApp.performClick())
+            assertTrue(revoke.visual.performClick())
+            assertTrue(approval.visual.performClick())
+            assertTrue(removeApp.visual.performClick())
             assertEquals(listOf("device:pc", "pair:pair:true", "app:example.keyboard"), calls)
         }
     }

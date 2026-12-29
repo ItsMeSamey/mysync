@@ -2,6 +2,8 @@ package com.smallthingz.centeral
 
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONObject
+import smallthingz.ui.icons.MaterialRoundedIcon
+import smallthingz.ui.reverb.ReverbIcon
 
 /**
  * Read the same account-owned data inventory as the desktop app. This is not
@@ -68,8 +70,9 @@ internal class MainRootSavedApps(private val ui: CenteralNativeUi) : AutoCloseab
                         // no permission or fake registration is needed to display it.
                         // Explicit saved-data deletion still uses the existing exact review.
                         val deletable = registrations[id] == 1
-                        item(id, name, detail, ready, remove = if (deletable) ({ remove(id) }) else null,
-                            removeLabel = "Delete data", removeDescription = "Delete saved data for $name")
+                        entry(id, name, detail, MaterialRoundedIcon.FormatListBulleted,
+                            actions = if (deletable) listOf(DashboardRowAction(ReverbIcon.Delete,
+                                "Delete saved data for $name", ready, destructive = true) { remove(id) }) else emptyList())
                     }
                 }
             }

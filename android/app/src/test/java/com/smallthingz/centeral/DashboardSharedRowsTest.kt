@@ -101,13 +101,26 @@ class DashboardSharedRowsTest {
                             })
                             assertFalse((apps.getChildAt(0).layoutParams as NativeGroupLayout.LayoutParams).dividerTop)
                             assertTrue(surfaces.all { it.paintedFillColor != 0 })
-                            val labels = overview.view.tree().filterIsInstance<ParagraphView>().map { it.getText() }.toList()
+                            val labels = overview.view.tree().mapNotNull {
+                                when (it) {
+                                    is ParagraphView -> it.getText().toString()
+                                    is DashboardNativeRow -> it.titleView.text.toString()
+                                    else -> null
+                                }
+                            }.toList()
+                            assertTrue((0 until devices.childCount).all { devices.getChildAt(it) is DashboardNativeRow })
+                            assertTrue(apps.getChildAt(0) is DashboardNativeRow)
+                            assertFalse(labels.any { it == "Remove" || it == "Approve" || it == "Decline" || it == "Delete data" })
+                            val local = devices.getChildAt(2) as DashboardNativeRow
+                            assertEquals("This device", androidx.core.view.ViewCompat.getStateDescription(local.titleView)?.toString())
+                            assertFalse(local.detailView.text.toString().contains("This device"))
                             assertTrue(labels.indexOf("Devices") in 0 until labels.indexOf("Apps"))
                             assertTrue(labels.indexOf("Phone") in 0 until labels.indexOf("Apps"))
                             assertTrue(labels.indexOf("Keyboard") > labels.indexOf("Apps"))
-                            fun button(desc: String) = overview.view.tree().filterIsInstance<NativeMaterialButtonView>().single {
-                                it.contentDescription?.toString() == desc
-                            }
+                            fun button(desc: String) = overview.view.tree()
+                                .filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>().single {
+                                    it.visual.glyph.contentDescription?.toString() == desc
+                                }
                             val revoke = button("Remove Desktop")
                             val remove = button("Delete saved data for Keyboard")
                             val approve = button("Approve Tablet")
@@ -120,14 +133,14 @@ class DashboardSharedRowsTest {
                             frame()
                             assertSame(retained, devices.getChildAt(3))
                             assertSame(revoke, button("Remove Desktop"))
-                            assertFalse(revoke.isEnabled)
-                            assertFalse(approve.isEnabled)
-                            assertTrue(remove.isEnabled)
+                            assertFalse(revoke.visual.isEnabled)
+                            assertFalse(approve.visual.isEnabled)
+                            assertTrue(remove.visual.isEnabled)
                             bind()
                             frame()
-                            assertTrue(revoke.performClick())
-                            assertTrue(approve.performClick())
-                            assertTrue(remove.performClick())
+                            assertTrue(revoke.visual.performClick())
+                            assertTrue(approve.visual.performClick())
+                            assertTrue(remove.visual.performClick())
                             assertEquals(listOf("device:remote","pair:pair:true","app:example.keyboard"),calls)
                             fun render(name: String) {
                                 val bitmap = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)

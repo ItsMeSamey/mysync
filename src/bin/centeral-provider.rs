@@ -47,9 +47,9 @@ async fn drain_failed_startup() {
     }
 }
 #[cfg(unix)]
-async fn run(retention:&mut Option<centeral_sdk::EndpointRetention>)->std::process::ExitCode {
+async fn run(retention:&mut Option<centeral_sdk::EndpointRetention>, args: &[std::ffi::OsString])->std::process::ExitCode {
     use tokio::signal::unix::{signal,SignalKind};
-    if std::env::args_os().len()!=1 {
+    if !args.is_empty() {
         eprintln!("Centeral Provider accepts no arguments.");
         return std::process::ExitCode::from(2)
     }
@@ -107,11 +107,11 @@ async fn run(retention:&mut Option<centeral_sdk::EndpointRetention>)->std::proce
     std::process::ExitCode::SUCCESS
 }
 #[cfg(unix)]
-fn main()->std::process::ExitCode{
+pub(crate) fn run_cli(args: Vec<std::ffi::OsString>)->std::process::ExitCode{
     let Ok(runtime)=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
         else{return std::process::ExitCode::from(1)};
     let mut retention=None;
-    let result=runtime.block_on(run(&mut retention));
+    let result=runtime.block_on(run(&mut retention, &args));
     // SwarmStartupTask and Swarm Drop request task abortion, but Tokio
     // must actually retire those owners before another process may acquire
     // this same endpoint lock. Never call shutdown_background/timeout.
@@ -120,7 +120,10 @@ fn main()->std::process::ExitCode{
     result
 }
 #[cfg(not(unix))]
-fn main()->std::process::ExitCode{
+pub(crate) fn run_cli(_args: Vec<std::ffi::OsString>)->std::process::ExitCode{
     eprintln!("Independent Provider service is not yet qualified on this platform.");
     std::process::ExitCode::from(2)
 }
+
+#[allow(dead_code)]
+fn main() -> std::process::ExitCode { run_cli(std::env::args_os().skip(1).collect()) }

@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <QThread>
+#include <QByteArray>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <smallthingz/desktop_ui.hpp>
 #include <smallthingz/central/account.hpp>
 #include <smallthingz/chrome.hpp>
@@ -20,8 +28,56 @@ static void button(QBoxLayout *row, QString text, Action action) {
     QObject::connect(b,&QPushButton::clicked,b,action);row->addWidget(b);
 }
 
+// Private in-process interface supplied by the exact mysync launcher.
+// No public app API, helper process, executable search or shell invocation.
+using AccountReply = int (*)(void *, const unsigned char *, std::size_t);
+using AccountRequest = int (*)(const unsigned char *, std::size_t, int, void *, AccountReply);
+
+#ifndef MYSYNC_ACCOUNT_TEST
+struct NativeAccountCall {
+    int readFd = -1, writeFd = -1;
+    QByteArray output;
+    int result = 1;
+
+    bool prepare() {
+#ifdef __linux__
+        int fds[2];
+        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+        readFd = fds[0]; writeFd = fds[1];
+        return true;
+#else
+        return false;
+#endif
+    }
+    void cancel() {
+#ifdef __linux__
+        if (writeFd >= 0) { ::close(writeFd); writeFd = -1; }
+#endif
+    }
+    ~NativeAccountCall() {
+        cancel();
+#ifdef __linux__
+        if (readFd >= 0) ::close(readFd);
+#endif
+    }
+    static int reply(void *context, const unsigned char *bytes, std::size_t len) noexcept {
+        if (!context || !bytes || len > 1024 * 1024) return 1;
+        try {
+            static_cast<NativeAccountCall *>(context)->output =
+                QByteArray(reinterpret_cast<const char *>(bytes), qsizetype(len));
+            return 0;
+        } catch (...) { return 1; }
+    }
+};
+#endif
+
 class Account : public AccountFrame {
     DesktopUi &desktop;
+    AccountRequest accountRequest_ = nullptr;
+#ifndef MYSYNC_ACCOUNT_TEST
+    QThread *accountThread_ = nullptr;
+    std::shared_ptr<NativeAccountCall> accountCall_;
+#endif
     QSettings prefs{QSettings::IniFormat,QSettings::UserScope,"centeral","desktop"};
     IconButton preferences{"Settings","preferences-system",QStyle::SP_FileDialogDetailedView};
     IconButton back{"Back","go-previous",QStyle::SP_ArrowBack};
@@ -332,11 +388,66 @@ class Account : public AccountFrame {
         failed(std::move(error));
     }
 
+    void completeAccountRequest(const QString &op, qint64 expiry, QByteArray output,
+                                int exitCode, bool timedOut)
+    {
+        if (timedOut) {
+            requestFailed(op,"Request timed out. Refresh to check the account.");
+            return;
+        }
+        auto doc = QJsonDocument::fromJson(output);
+        auto reply = doc.object();
+        auto error = reply["error"].toString();
+        if (!error.isEmpty() || exitCode || !doc.isObject()
+            || (op == "status" && !reply["account"].isString())
+            || (op == "invite" && reply["code"].toString().isEmpty())) {
+            requestFailed(op,error.isEmpty() ? "Account request failed." : error);
+            return;
+        }
+        if (op == "status") {
+            if (reply["offline"].toBool()) {
+                prefs.sync();
+                if (prefs.status() != QSettings::NoError) {
+                    failed("Could not read the sync setting.");
+                    return;
+                }
+                if (!prefs.value("paused", false).toBool()) {
+                    if (!startupChecks) setSync(true);
+                    else if (--startupChecks) QTimer::singleShot(1200, this, &Account::status);
+                    else failed("Could not start sync.");
+                    return;
+                }
+            }
+            startupChecks = 0;
+            display(reply);
+            return;
+        }
+        if(op=="removeapp") { closeSettings();send({{"op","registrations"}});return; }
+        if(op=="registrations") {
+            if(!reply["registered_apps"].isArray()) {requestFailed(op,tr("App list unavailable"));return;}
+            ready();apps(reply["registered_apps"].toArray());return;
+        }
+        if (op == "invite") {
+            ready();
+            invite(reply["code"].toString(), reply["expires_ms"].toInteger(expiry));
+            return;
+        }
+        status();
+    }
+
     void send(QJsonObject request)
     {
+#ifndef MYSYNC_ACCOUNT_TEST
+        // The pending owner must finish before another action can be admitted.
+        if (accountThread_) return;
+#endif
         const auto op = request["op"].toString();
         if (!owner.isEmpty() && op != "status") request.insert("owner", owner);
         busy(op == "join" ? "Approve this device on the other device." : QString());
+        const auto expiry = QDateTime::currentMSecsSinceEpoch() + 300000;
+        const int deadlineMs = op == "join" ? 640000 : op == "status" ? 10000 : 30000;
+#ifdef MYSYNC_ACCOUNT_TEST
+        // Existing test-only helper is an owned synthetic account fixture.
         auto helper = new QProcess(this);
         auto timeout = new QTimer(helper);
         timeout->setSingleShot(true);
@@ -344,63 +455,67 @@ class Account : public AccountFrame {
         connect(helper, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error){
             if (error != QProcess::FailedToStart) return;
             helper->deleteLater();
-            requestFailed(op,"Cannot start centeral-account. Check the installation.");
+            requestFailed(op,"Cannot start MySync account test fixture.");
         });
-        const auto expiry = QDateTime::currentMSecsSinceEpoch() + 300000;
         connect(helper, &QProcess::finished, this, [=](int exitCode, QProcess::ExitStatus result){
-            helper->deleteLater();
-            if (!timeout->isActive()) {
-                requestFailed(op,"Request timed out. Refresh to check the account.");
-                return;
-            }
+            const bool timedOut = !timeout->isActive();
             timeout->stop();
-            auto doc = QJsonDocument::fromJson(helper->readAllStandardOutput());
-            auto reply = doc.object();
-            auto error = reply["error"].toString();
-            if (!error.isEmpty() || exitCode || result != QProcess::NormalExit || !doc.isObject()
-                || (op == "status" && !reply["account"].isString())
-                || (op == "invite" && reply["code"].toString().isEmpty())) {
-                requestFailed(op,error.isEmpty() ? "Account request failed." : error);
-                return;
-            }
-            if (op == "status") {
-                if (reply["offline"].toBool()) {
-                    prefs.sync();
-                    if (prefs.status() != QSettings::NoError) {
-                        failed("Could not read the sync setting.");
-                        return;
-                    }
-                    if (!prefs.value("paused", false).toBool()) {
-                        if (!startupChecks) setSync(true);
-                        else if (--startupChecks) QTimer::singleShot(1200, this, &Account::status);
-                        else failed("Could not start sync.");
-                        return;
-                    }
-                }
-                startupChecks = 0;
-                display(reply);
-                return;
-            }
-            if(op=="removeapp") { closeSettings();send({{"op","registrations"}});return; }
-            if(op=="registrations") {
-                if(!reply["registered_apps"].isArray()) {requestFailed(op,tr("App list unavailable"));return;}
-                ready();apps(reply["registered_apps"].toArray());return;
-            }
-            if (op == "invite") {
-                ready();
-                invite(reply["code"].toString(), reply["expires_ms"].toInteger(expiry));
-                return;
-            }
-            status();
+            auto output = helper->readAllStandardOutput();
+            helper->deleteLater();
+            completeAccountRequest(op, expiry, std::move(output),
+                result == QProcess::NormalExit ? exitCode : 1, timedOut);
         });
-        timeout->start(op == "join" ? 640000 : op == "status" ? 10000 : 30000);
-        helper->start(QCoreApplication::applicationDirPath() + "/centeral-account");
+        timeout->start(deadlineMs);
+        helper->start(QCoreApplication::applicationDirPath() + "/centeral-account-fixture");
         helper->write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
         helper->closeWriteChannel();
+#else
+        auto call = std::make_shared<NativeAccountCall>();
+        if (!accountRequest_ || !call->prepare()) {
+            requestFailed(op,"Cannot start MySync account request. Check the installation.");
+            return;
+        }
+        const auto input = QJsonDocument(request).toJson(QJsonDocument::Compact);
+        const auto rpc = accountRequest_;
+        auto *worker = QThread::create([call,input,rpc] {
+            call->result = rpc(reinterpret_cast<const unsigned char *>(input.constData()),
+                               std::size_t(input.size()), call->readFd, call.get(),
+                               NativeAccountCall::reply);
+        });
+        worker->setParent(this);
+        auto *timeout = new QTimer(worker);
+        timeout->setSingleShot(true);
+        accountCall_ = call;
+        accountThread_ = worker;
+        connect(timeout, &QTimer::timeout, this, [call] { call->cancel(); });
+        connect(worker, &QThread::finished, this, [=] {
+            // Only the exact completed worker can retire this request. During
+            // destruction the receiver context is disconnected automatically.
+            if (accountThread_ != worker) return;
+            const bool timedOut = !timeout->isActive();
+            timeout->stop();
+            accountThread_ = nullptr;
+            accountCall_.reset();
+            worker->deleteLater();
+            completeAccountRequest(op, expiry, std::move(call->output),
+                                   call->result, timedOut);
+        });
+        timeout->start(deadlineMs);
+        worker->start();
+#endif
     }
 
 public:
-    explicit Account(DesktopUi &ui):desktop(ui) {
+    ~Account() override {
+#ifndef MYSYNC_ACCOUNT_TEST
+        // Cancel by closing only this request's original pipe. The Rust
+        // runtime joins its own work before the DSO/Qt owner is destroyed.
+        if (accountCall_) accountCall_->cancel();
+        if (accountThread_) accountThread_->wait();
+#endif
+    }
+    explicit Account(DesktopUi &ui, AccountRequest accountRequest = nullptr)
+        :desktop(ui), accountRequest_(accountRequest) {
         const int mode=prefs.value("appearance",0).toInt();
         if(mode>=0&&mode<=2)desktop.setThemeMode(static_cast<ThemeMode>(mode));
         setWindowTitle(tr("MySync"));setWindowIcon(qApp->windowIcon());
@@ -423,7 +538,7 @@ public:
     }
 };
 
-int main(int argc,char **argv) {
+extern "C" Q_DECL_EXPORT int mysync_ui_main_v2(int argc,char **argv, AccountRequest accountRequest) {
     QApplication app(argc,argv);
     app.setDesktopFileName("centeral");app.setApplicationName("Centeral");
     app.setApplicationDisplayName("MySync");app.setOrganizationName("SmallThingz");
@@ -437,6 +552,10 @@ int main(int argc,char **argv) {
         case centeral::desktop::Instance::Result::Primary:break;
     }
     DesktopUi ui(app);
-    Account account(ui);window=&account;account.show();
+    Account account(ui,accountRequest);window=&account;account.show();
     return app.exec();
 }
+
+#ifdef MYSYNC_ACCOUNT_TEST
+int main(int argc, char **argv) { return mysync_ui_main_v2(argc, argv, nullptr); }
+#endif

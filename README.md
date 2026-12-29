@@ -129,7 +129,11 @@ cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bri
 cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
 
-# TUI only, without pulling the desktop renderer stack.
+# Active Linux product: one native executable (Qt library built separately).
+cargo build --release --locked --no-default-features --features desktop-owned-data --bin mysync
+# See desktop-native/README.md for the matching Qt library and split packaging.
+
+# Development-only standalone TUI fixture, not an installed product.
 cargo build --locked --no-default-features --features desktop-provider-owner,tui --bin centeral-account --bin centeral-tui
 ./target/debug/centeral-tui
 

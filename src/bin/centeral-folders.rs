@@ -505,36 +505,36 @@ mod linked_devices_v1;
 #[path = "folders/linked_browse_v1.rs"]
 mod linked_browse_v1;
 
-async fn run() -> R<()> {
+async fn run(args: Vec<String>) -> R<()> {
     #[cfg(target_os = "linux")]
-    if std::env::args().skip(1).eq(["--linked-browse-v1"]) {
+    if args.iter().map(String::as_str).eq(["--linked-browse-v1"]) {
         return linked_browse_v1::run().await.map_err(Into::into);
     }
     #[cfg(target_os = "linux")]
-    if std::env::args().skip(1).eq(["--linked-devices-v1"]) {
+    if args.iter().map(String::as_str).eq(["--linked-devices-v1"]) {
         return linked_devices_v1::run().await.map_err(Into::into);
     }
     #[cfg(target_os = "linux")]
-    if std::env::args().skip(1).eq(["--linked-upload-v1"]) {
+    if args.iter().map(String::as_str).eq(["--linked-upload-v1"]) {
         return linked_upload_v1::run(false).await.map_err(Into::into);
     }
     #[cfg(target_os = "linux")]
-    if std::env::args().skip(1).eq(["--linked-upload-v1-status"]) {
+    if args.iter().map(String::as_str).eq(["--linked-upload-v1-status"]) {
         return linked_upload_v1::run(true).await.map_err(Into::into);
     }
     #[cfg(all(feature = "mesh-core", target_os = "android"))]
-    if std::env::args().skip(1).eq(["--volume-thumbnail"]) {
+    if args.iter().map(String::as_str).eq(["--volume-thumbnail"]) {
         volume::thumbnail_descriptor(&line()?)?;
         return Ok(());
     }
     #[cfg(all(feature = "mesh-core", target_os = "android"))]
-    if std::env::args().skip(1).eq(["--volume"]) {
+    if args.iter().map(String::as_str).eq(["--volume"]) {
         println!("{}", volume::dispatch(&line()?)?);
         return Ok(());
     }
     #[cfg(all(feature = "mesh-core", target_os = "android"))]
-    if std::env::args().nth(1).as_deref() == Some("--root-volume") {
-        let user = std::env::args().nth(2).ok_or("user")?.parse::<u32>()?;
+    if args.first().map(String::as_str) == Some("--root-volume") {
+        let user = args.get(1).ok_or("user")?.parse::<u32>()?;
         println!("{}", volume::android_files(user, line()?)?);
         return Ok(());
     }
@@ -543,7 +543,6 @@ async fn run() -> R<()> {
         .pin_provider_generation()
         .await?;
     let (account, _) = c.identity().await?;
-    let args: Vec<_> = std::env::args().skip(1).collect();
     if !args.is_empty() && args != ["--serve", &account] {
         return Err("account".into());
     }
@@ -639,8 +638,8 @@ async fn run() -> R<()> {
     Ok(())
 }
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    if run().await.is_err() {
+pub(crate) async fn run_cli(args: Vec<String>) {
+    if run(args).await.is_err() {
         std::process::exit(1)
     }
 }
@@ -802,3 +801,6 @@ mod tests {
         assert!(Frame::default().push(&[0, 0, 0, 2, b'{', b'}', 0]).is_err());
     }
 }
+
+#[allow(dead_code)]
+fn main() { run_cli(std::env::args().skip(1).collect()); }

@@ -1,22 +1,25 @@
 # Linux release and optional VPN setup
 
-The full release bundle contains the normal unprivileged Centeral desktop and TUI plus an optional administrator-owned VPN helper. The separate helper component described below omits the desktop and TUI. Installing the helper does not connect a device, approve another user, publish a service, enable forwarding or change routes or DNS. Account and application data remain with the original unprivileged user.
+The active unprivileged Linux product uses the [single executable native
+Qt release](../../desktop-native/README.md); the historical combined
+desktop/TUI distribution is retired. Its exact single app package qualification
+is documented in [native-desktop.md](native-desktop.md).
 
-## Build the release bundle
-
-The active Linux account manager uses [Qt](../../desktop-native/README.md); the independent VPN-helper command below remains available. The desktop uses `desktop,linux-vpn`, the TUI uses `tui,linux-vpn`, and the helper uses `linux-backend`. Cargo builds are locked, sequential and default to one job. `--arch` selects x86_64 or aarch64; cross builds require the corresponding existing linker/toolchain. The script installs nothing and never runs the helper.
-
-The output contains `bin/centeral`, `bin/centeral-tui`, `libexec/centeral-vpn-helper`, both polkit action files, this setup program, a configuration example, existing desktop notices and actual source license/notice files for the locked dependency graph. `manifest.json` records package file identities, the target and Cargo.lock hash. A remaining `INCOMPLETE` marker means packaging failed; do not install it. Missing dependency notice files, including any newly selected resolver dependencies, must be supplied from their actual upstream sources before packaging can complete. The source lock and copied license files determine the bundle; this document does not invent license texts or claim a static notice list covers future dependencies.
+The optional administrator-owned VPN helper below is an independent
+experimental component, not included in the normal MySync release.
+Installing it does not connect a device, approve another user, publish a
+service, enable forwarding or change routes or DNS. Account and application
+data remain with the original unprivileged user.
 
 ## Package only the VPN helper
 
 Use `python3 scripts/package-linux.py --component vpn-helper --output <new-output-directory> --archive` for a separately complete VPN helper component. This builds only `centeral-vpn` with `linux-backend`, and includes its actual dependency licenses/notices, the two unchanged polkit policies, installer and configuration example. It contains no GUI or TUI. Its manifest format is `centeral.linux-vpn-helper.v1`, with explicit component and build-feature identity; it never marks an incomplete full release as complete.
 
-Both package types must complete all their notice collection and remove `INCOMPLETE` before installation. A missing license anywhere in the helper's selected dependency graph still fails component packaging. Helper-component success does not settle license metadata for other application components or establish native routing, consent, DNS restoration or throughput. The default command above still produces the full application bundle.
+The optional helper package must complete all its notice collection and remove `INCOMPLETE` before installation. A missing license anywhere in the helper's selected dependency graph still fails component packaging. Helper-component success does not settle license metadata for other application components or establish native routing, consent, DNS restoration or throughput.
 
 ## Install the optional helper
 
-Review the complete full bundle or VPN helper component and use your normal administrator workflow to run:
+Review the complete independent VPN helper component and use your normal administrator workflow to run:
 
 ```
 python3 install-vpn-helper.py install --package <bundle-directory>

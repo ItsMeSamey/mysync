@@ -1,0 +1,22 @@
+# The one MySync app package and separate client ABI package must qualify together.
+pkgname=smallthingz.centeral
+pkgver=0.1.0
+pkgrel=@PKGREL@
+arch=('x86_64')
+url='https://github.com/ItsMeSamey/mysync'
+pkgdesc='MySync background provider and native Qt desktop app'
+# First-party MIT, actual selected dependency/UI grants and notices.
+license=(@RUNTIME_LICENSES@)
+depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'systemd')
+# Capability describes the compiled resource feature; deployment is separately qualified.
+provides=('mysync-ore1-resource=1')
+conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')
+replaces=('smallthingz.central-runtime' 'smallthingz.central-status')
+options=('!strip' '!debug' '!lto' '!buildflags' '!makeflags' '!zipman')
+source=('mysync-native-prebuilt.tar.gz')
+sha256sums=('@PAYLOAD_SHA256@')
+
+package() {
+    install -d "$pkgdir/usr"
+    cp -a --no-preserve=ownership "$srcdir/payload/usr/." "$pkgdir/usr/"
+}

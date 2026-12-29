@@ -414,8 +414,8 @@ async fn serve(r: &mut impl Read, w: &mut impl Write) -> Result<()> {
     Err("input_closed")
 }
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    if std::env::args_os().len() != 1 {
+pub(crate) async fn run_cli(args: Vec<std::ffi::OsString>) {
+    if !args.is_empty() {
         std::process::exit(2);
     }
     let mut r = io::stdin().lock();
@@ -471,3 +471,6 @@ mod tests {
         assert!(read_frame(&mut f.as_slice()).is_err());
     }
 }
+
+#[allow(dead_code)]
+fn main() { run_cli(std::env::args_os().skip(1).collect()); }

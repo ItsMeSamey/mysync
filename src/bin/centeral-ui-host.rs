@@ -321,8 +321,8 @@ async fn run()->io::Result<()>{
     }
 }
 #[tokio::main(flavor="current_thread")]
-async fn main()->std::process::ExitCode{
-    if !std::env::args_os().skip(1).eq([std::ffi::OsString::from("--desktop-stdio-v1")]){
+pub(crate) async fn run_cli(args: Vec<std::ffi::OsString>)->std::process::ExitCode{
+    if !args.into_iter().eq([std::ffi::OsString::from("--desktop-stdio-v1")]){
         return std::process::ExitCode::from(2)
     }
     match run().await{Ok(())=>std::process::ExitCode::SUCCESS,Err(_)=>std::process::ExitCode::from(1)}
@@ -371,3 +371,6 @@ mod tests{
         assert!(presentation(&owner,&[device.clone(),device],&[]).is_none());
     }
 }
+
+#[allow(dead_code)]
+fn main() -> std::process::ExitCode { run_cli(std::env::args_os().skip(1).collect()) }

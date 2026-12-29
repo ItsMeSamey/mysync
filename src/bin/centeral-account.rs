@@ -418,11 +418,83 @@ async fn file_status(cmd: FileStatusCommand) -> Result<()> {
     Ok(())
 }
 
+// Private same-process desktop call; no caller-supplied application identity.
+// The Qt caller owns the original cancellation pipe. This duplicate is
+// retired with the original request/runtime, including any blocking tasks.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_ui_request(bytes: &[u8], cancellation: std::os::fd::OwnedFd) -> Vec<u8> {
+    let mut original = std::fs::File::from(cancellation);
+    let result = match original.read(&mut [0u8; 1]) {
+        // EOF (or any cancellation byte) before admission is cancellation,
+        // independent of whether Tokio has already delivered FD readiness.
+        Ok(_) => Err("Account request interrupted. Refresh before retrying."),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    let cancellation = tokio::io::unix::AsyncFd::new(original)
+                        .map_err(|_| "Cannot observe account cancellation.")?;
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.readable() => {
+                            Err("Account request interrupted. Refresh before retrying.")
+                        }
+                        outcome = run_ui_command(bytes) => outcome,
+                    }
+                }),
+                Err(_) => Err("Cannot start account request."),
+            }
+        }
+        Err(_) => Err("Cannot observe account cancellation."),
+    };
+    serde_json::to_vec(&result.unwrap_or_else(|error| json!({"error":error})))
+        .unwrap_or_else(|_| b"{\"error\":\"Cannot encode account reply.\"}".to_vec())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod native_ui_request_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn retired_original_before_admission_is_not_a_command() {
+        let (read, write) = UnixStream::pair().unwrap();
+        read.set_nonblocking(true).unwrap();
+        drop(write);
+        let value: Value = serde_json::from_slice(&run_ui_request(b"{}", read.into())).unwrap();
+        assert_eq!(value["error"], "Account request interrupted. Refresh before retrying.");
+    }
+
+    #[test]
+    fn invalid_command_with_live_original_is_rejected() {
+        let (read, _write) = UnixStream::pair().unwrap();
+        read.set_nonblocking(true).unwrap();
+        let value: Value = serde_json::from_slice(&run_ui_request(b"{}", read.into())).unwrap();
+        assert_eq!(value["error"], "Invalid account command.");
+    }
+}
+
+async fn run_ui_command(bytes: &[u8]) -> Result<Value> {
+    const LIMIT: usize = 128 * 1024;
+    let cmd = (bytes.len() <= LIMIT)
+        .then(|| serde_json::from_slice::<Command>(bytes).ok())
+        .flatten()
+        .ok_or("Invalid account command.")?;
+    if matches!(cmd.op, Op::Create | Op::Join) {
+        run(cmd).await
+    } else {
+        tokio::time::timeout(Duration::from_secs(30), run(cmd))
+            .await
+            .unwrap_or(Err("Provider timed out. Refresh before retrying."))
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+pub(crate) async fn run_cli(args: Vec<String>) {
     #[cfg(target_os = "linux")]
     {
-        let args = std::env::args().skip(1).collect::<Vec<_>>();
         if !args.is_empty() {
             let result = if let [op, raw] = args.as_slice() {
                 if op == "send-file" && raw.len() <= 4096 {
@@ -458,14 +530,13 @@ async fn main() {
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .ok()
-        .filter(|len| *len <= LIMIT as usize)
-        .and_then(|_| serde_json::from_slice::<Command>(&bytes).ok());
+        .filter(|len| *len <= LIMIT as usize);
     let result = match cmd {
-        Some(cmd) if matches!(cmd.op, Op::Create | Op::Join) => run(cmd).await,
-        Some(cmd) => tokio::time::timeout(Duration::from_secs(30), run(cmd))
-            .await
-            .unwrap_or(Err("Provider timed out. Refresh before retrying.")),
+        Some(_) => run_ui_command(&bytes).await,
         None => Err("Invalid account command."),
     };
     println!("{}", result.unwrap_or_else(|error| json!({"error":error})));
 }
+
+#[allow(dead_code)]
+fn main() { run_cli(std::env::args().skip(1).collect()); }

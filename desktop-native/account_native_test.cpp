@@ -116,10 +116,10 @@ int main(int argc,char **argv) {
     }
     std::cout<<"Three separate launch processes forwarded exact activation and exited PASS\n";
     }
-    const auto product=QCoreApplication::applicationDirPath()+"/mysync";
+    const auto product=QCoreApplication::applicationDirPath()+"/mysync-account-test-ui";
     const int initial=receipt(fixture);
     QProcess primary;primary.start(product,QStringList{});
-    require(waitUntil([&]{return receipt(fixture)==initial+1&&primary.state()==QProcess::Running;}),"actual product first launch starts helper once");
+    require(waitUntil([&]{return receipt(fixture)==initial+1&&primary.state()==QProcess::Running;}),"isolated Qt account fixture first launch starts helper once");
     for(int i=0;i<3;++i){QProcess again;again.start(product,QStringList{});
         require(waitUntil([&]{return again.state()==QProcess::NotRunning;}),"actual repeated launcher exits");
         require(again.exitCode()==0&&receipt(fixture)==initial+1&&primary.state()==QProcess::Running,"actual singleton no duplicate helper/window owner");}
@@ -127,5 +127,5 @@ int main(int argc,char **argv) {
     QProcess recovered;recovered.start(product,QStringList{});
     require(waitUntil([&]{return receipt(fixture)==initial+2&&recovered.state()==QProcess::Running;}),"stale lock/socket cold reopen");
     recovered.terminate();if(!recovered.waitForFinished(3000)){recovered.kill();recovered.waitForFinished(3000);}
-    std::cout<<"Actual product repeated launcher and stale crash recovery PASS\n";
+    std::cout<<"Isolated Qt account fixture repeated launcher and stale crash recovery PASS\n";
 }

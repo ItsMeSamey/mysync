@@ -383,7 +383,7 @@ def package_dependency_notices(metadata: dict, output: Path, *,
     package_selected_dependency_notices([packages[key] for key in sorted(selected)], output)
 
 
-def package_selected_dependency_notices(packages: list[dict], output: Path) -> None:
+def package_selected_dependency_notices(packages: list[dict], output: Path, *, content_addressed: bool = False) -> None:
     """Write notices for an already selected set of Cargo package identities."""
     index = []
     for package in sorted(packages, key=lambda item: item["id"]):
@@ -416,9 +416,23 @@ def package_selected_dependency_notices(packages: list[dict], output: Path) -> N
         copied = []
         for number, source in enumerate(sorted(candidates)):
             regular(source)
-            destination = output / "share" / "dependency-notices" / label / f"{number:02d}-{source.name}"
-            copy(source, destination)
-            copied.append({"path": str(destination.relative_to(output)), "sha256": digest(destination)})
+            original = output / "share" / "dependency-notices" / label / f"{number:02d}-{source.name}"
+            if content_addressed:
+                expected = digest(source)
+                destination = output / "share" / "dependency-notices" / "sha256" / expected
+                if destination.exists():
+                    regular(destination)
+                    if digest(destination) != expected:
+                        raise ValueError("Notice content identity changed")
+                else:
+                    copy(source, destination)
+                if digest(destination) != expected:
+                    raise ValueError("Notice content changed during collection")
+                copied.append({"path": str(destination.relative_to(output)), "sha256": expected,
+                               "original_path": str(original.relative_to(output)), "original_filename": source.name})
+            else:
+                copy(source, original)
+                copied.append({"path": str(original.relative_to(output)), "sha256": digest(original)})
         index.append({"name": package["name"], "version": package["version"],
                       "license_expression": package.get("license"), "source": package.get("source"), "files": copied, **supplement_metadata})
     destination = output / "share" / "dependency-notices.json"

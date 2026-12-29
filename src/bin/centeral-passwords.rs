@@ -275,7 +275,7 @@ async fn probe_wake(events: &Client, peers: &Roster) -> Result<()> {
     Ok(())
 }
 
-async fn watch() -> Result<()> {
+async fn watch(mut emit: impl AsyncFnMut(&str) -> Result<()>) -> Result<()> {
     let source = Client::connect(CHANNEL).await?;
     let events = source.pin_provider_generation().await?;
     let passwords = Client::connect(APP)
@@ -357,12 +357,11 @@ async fn watch() -> Result<()> {
             return Err("provider changed".into());
         }
         if sync {
-            println!("sync");
+            emit("sync").await?;
         }
         if !updated.is_empty() && updated != digest {
-            println!("passwords");
+            emit("passwords").await?;
         }
-        io::stdout().flush()?;
         if sync || digest != updated {
             let temp = path.with_extension("tmp");
             std::fs::write(&temp, serde_json::to_vec(&(next, &updated))?)?;
@@ -521,10 +520,16 @@ async fn run(mode: &str, arg: &str) -> Result<()> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+pub(crate) async fn run_cli(args: Vec<String>) {
     if args == ["--watch"] {
-        if watch().await.is_err() {
+        if watch(async |topic| {
+            println!("{topic}");
+            io::stdout().flush()?;
+            Ok(())
+        })
+        .await
+        .is_err()
+        {
             std::process::exit(1)
         }
         return;
@@ -620,4 +625,46 @@ mod tests {
             vec![]
         )));
     }
+}
+
+#[allow(dead_code)]
+fn main() {
+    run_cli(std::env::args().skip(1).collect());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn wake() -> Result<()> {
+    let folder = std::path::PathBuf::from(
+        std::env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?,
+    )
+    .join("centeral");
+    std::fs::create_dir_all(&folder)?;
+    watch(async |topic| {
+        let name = match topic {
+            "passwords" => "passwords-changed",
+            "sync" => "sync",
+            _ => return Ok(()),
+        };
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join(name))?;
+        file.set_modified(std::time::SystemTime::now())?;
+        if topic == "sync" {
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = notify_rust::Notification::new()
+                    .appname("Centeral")
+                    .icon("centeral")
+                    .summary("Centeral")
+                    .body("A linked device requested a sync.")
+                    .timeout(5000)
+                    .show();
+            })
+            .await;
+        }
+        Ok(())
+    })
+    .await
 }

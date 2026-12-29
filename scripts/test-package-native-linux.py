@@ -32,6 +32,143 @@ class NativePackageTests(unittest.TestCase):
         self.assertIn("mysync", native.BINARIES)
         self.assertEqual(native.PACKAGE, "smallthingz.centeral")
 
+    def test_unified_package_has_one_executable_and_atomic_dependency(self):
+        recipe = (native.SOURCE / "native-unified.PKGBUILD.in").read_text()
+        self.assertIn("pkgname=smallthingz.centeral", recipe)
+        self.assertNotIn("pkgname=(", recipe)
+        self.assertIn('cp -a --no-preserve=ownership "$srcdir/payload/usr/."', recipe)
+        self.assertIn("provides=('mysync-ore1-resource=1')", recipe)
+        self.assertIn("conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
+        self.assertIn("replaces=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
+        self.assertNotIn("smallthingz.central-runtime=$pkgver-$pkgrel", recipe)
+
+    def test_unified_license_metadata_uses_selected_declarations(self):
+        selected = [{"name":"one","license":"MIT OR Apache-2.0"},
+                    {"name":"two","license":"GPL-3.0-only"},
+                    {"name":"three","license":None}]
+        result = native.runtime_recipe_licenses(selected)
+        self.assertIn("'MIT'", result)
+        self.assertIn("'GPL-3.0-only'", result)
+        self.assertIn("'MIT OR Apache-2.0'", result)
+        self.assertIn("'LicenseRef-Notice-three'", result)
+        self.assertNotIn("GPL", native.runtime_recipe_licenses(selected[:1]))
+        with self.assertRaises(ValueError):
+            native.runtime_recipe_licenses([{"name":"bad","license":"MIT'; echo bad"}])
+
+    def test_unified_provider_api_proof_is_exact_and_complete(self):
+        receipt = {"source_commit": "1"*40, "source_tree": "2"*40,
+                   "binaries": {"mysync": {"sha256": "3"*64}}}
+        proof = {"format": "mysync.native-provider-api-proof.v1",
+                 "source_commit": receipt["source_commit"],
+                 "source_tree": receipt["source_tree"],
+                 "dispatcher_sha256": "3"*64,
+                 "client_sha256": "4"*64,
+                 "client_soname": "libmysync.so.1",
+                 "capability": "mysync-ore1-resource=1",
+                 "checks": dict.fromkeys(("actual_kernel_peer_identity",
+                   "actual_ordinary_resource", "actual_roster",
+                   "cancel_without_replay", "provider_generation_refusal"), True)}
+        native.verify_provider_api_proof(proof, receipt)
+        for field, value in (
+                ("dispatcher_sha256", "5"*64), ("source_commit", "5"*40),
+                ("source_tree", "6"*40), ("client_sha256", "invalid"),
+                ("client_soname", "libmysync.so.2"),
+                ("capability", "mysync-ore1-resource=2")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                native.verify_provider_api_proof({**proof, field:value}, receipt)
+        for check in proof["checks"]:
+            with self.subTest(check=check), self.assertRaises(ValueError):
+                native.verify_provider_api_proof(
+                    {**proof, "checks": {**proof["checks"], check: False}}, receipt)
+            with self.subTest(missing=check), self.assertRaises(ValueError):
+                native.verify_provider_api_proof(
+                    {**proof, "checks": {k: v for k,v in proof["checks"].items() if k != check}}, receipt)
+
+    def test_client_library_requires_actual_bytes_soname_and_exports(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp).resolve() / "libmysync.so.1.0.0"
+            lib.write_bytes(b"owned synthetic library fixture")
+            proof = {"client_sha256": native.sha(lib), "client_soname": "libmysync.so.1"}
+            symbols = "\n".join(" 1: 0 1 FUNC GLOBAL DEFAULT 12 mysync_v1_" + name + "@@MYSYNC_1"
+                                for name in sorted(native.CLIENT_ABI_EXPORTS))
+            dynamic = "Library soname: [libmysync.so.1]"
+            with patch.object(native.subprocess, "run", side_effect=[SimpleNamespace(stdout=dynamic),
+                                                                     SimpleNamespace(stdout=symbols)]):
+                native.verify_provider_client_library(lib, proof)
+            with self.assertRaises(ValueError):
+                native.verify_provider_client_library(lib, {**proof, "client_sha256": "0"*64})
+            with self.assertRaises(FileNotFoundError):
+                native.verify_provider_client_library(lib.with_name("missing"), proof)
+            with patch.object(native.subprocess, "run", return_value=SimpleNamespace(stdout=dynamic.replace(".1]", ".2]"))):
+                with self.assertRaises(ValueError): native.verify_provider_client_library(lib, proof)
+            with patch.object(native.subprocess, "run", side_effect=[SimpleNamespace(stdout=dynamic),
+                                                                     SimpleNamespace(stdout=symbols.splitlines()[0])]):
+                with self.assertRaises(ValueError): native.verify_provider_client_library(lib, proof)
+
+    def test_consumer_readiness_rejects_stale_or_partial_actual_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proof = {"source_commit": "1"*40, "source_tree": "2"*40,
+                     "dispatcher_sha256": "3"*64, "client_sha256": "4"*64}
+            readiness = {"format": "mysync.native-consumer-readiness.v1", **proof, "consumers": {}}
+            for name in native.KNOWN_CONSUMERS:
+                package, test = root / (name + ".pkg"), root / (name + ".test")
+                package.write_bytes(b"synthetic package")
+                test.write_bytes(b"synthetic test receipt")
+                readiness["consumers"][name] = {
+                    "source_commit":"5"*40, "package_path":package.name, "package_sha256":native.sha(package),
+                    "test_path":test.name, "test_sha256":native.sha(test),
+                    "checks":dict.fromkeys(("direct_api", "retired_cli_absent", "actual_native_qualification",
+                                            "coherent_transaction"), True)}
+            native.verify_consumer_readiness(readiness, proof, root)
+            for field in proof:
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    native.verify_consumer_readiness({**readiness, field:"f"*len(proof[field])}, proof, root)
+            changed = copy.deepcopy(readiness); del changed["consumers"]["mypass"]
+            with self.assertRaises(ValueError): native.verify_consumer_readiness(changed, proof, root)
+            changed = copy.deepcopy(readiness); changed["consumers"]["myfm"]["checks"]["coherent_transaction"] = False
+            with self.assertRaises(ValueError): native.verify_consumer_readiness(changed, proof, root)
+            changed = copy.deepcopy(readiness); changed["consumers"]["mykb"]["test_path"] = "../outside"
+            with self.assertRaises(ValueError): native.verify_consumer_readiness(changed, proof, root)
+            (root / "myfm.pkg").write_bytes(b"changed")
+            with self.assertRaises(ValueError): native.verify_consumer_readiness(readiness, proof, root)
+
+    def test_ordinary_build_needs_no_private_release_receipt(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(provider_api_proof=None, provider_client_library=None,
+                               consumer_readiness=None, consumer_artifacts=None)
+        self.assertEqual(native.qualification_flags({}, args), (False, False))
+        args.provider_api_proof = Path("proof")
+        with self.assertRaises(ValueError): native.qualification_flags({"provider_api_proof_sha256":"1"*64}, args)
+        args.provider_client_library = Path("library")
+        self.assertEqual(native.qualification_flags({"provider_api_proof_sha256":"1"*64}, args), (True, False))
+        args.consumer_readiness = Path("readiness")
+        with self.assertRaises(ValueError): native.qualification_flags({"provider_api_proof_sha256":"1"*64,
+                         "consumer_readiness_sha256":"2"*64}, args)
+        args.consumer_artifacts = Path("artifacts")
+        self.assertEqual(native.qualification_flags({"provider_api_proof_sha256":"1"*64,
+                         "consumer_readiness_sha256":"2"*64}, args), (True, True))
+
+    def test_selected_product_graph_no_full_workspace_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve(); vendor=root/"vendor";vendor.mkdir()
+            ident=f"path+file://{root}#0.1.0"
+            flags=sorted(native.UNIFIED_FEATURES)
+            (root/"Cargo.toml").write_text("[package]\nname='centeral'\nversion='0.1.0'\nlicense='MIT'\n[features]\n"+"\n".join(f"{f}=[]" for f in flags))
+            (root/"Cargo.lock").write_text("[[package]]\nname='centeral'\nversion='0.1.0'\n")
+            target={"name":"mysync","kind":["bin"],"required-features":["desktop-owned-data"],"src_path":str(root/"src/bin/mysync.rs")}
+            metadata={"workspace_root":str(root),"packages":[{"id":ident,"name":"centeral","source":None,"manifest_path":str(root/"Cargo.toml"),"targets":[target]}],"resolve":None}
+            artifact={"reason":"compiler-artifact","package_id":ident,"manifest_path":str(root/"Cargo.toml"),"features":flags,"target":target,"profile":{"test":False}}
+            tree=f"centeral v0.1.0 ({root})|"+",".join(flags)+"\n"
+            def stream(row):return json.dumps(row)+"\n"+json.dumps({"reason":"build-finished","success":True})+"\n"
+            with patch.object(native,"ROOT",root):
+                selected, _, bins = native.selected_product_graph(metadata,vendor,tree,stream(artifact))
+                self.assertEqual([p["name"] for p in selected],["centeral"])
+                self.assertEqual(list(bins),["mysync"])
+                with self.assertRaises(ValueError): native.selected_product_graph(metadata,vendor,tree,stream({**artifact,"features":flags[:-1]}))
+                with self.assertRaises(ValueError): native.selected_product_graph(metadata,vendor,tree,stream({**artifact,"package_id":"path+file:///wrong#0.1.0"}))
+
     def test_physical_and_relative_input_fence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -92,7 +229,7 @@ class NativePackageTests(unittest.TestCase):
                 self.assertEqual(native.sha(path), receipt[pin])
                 self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode)
                 self.assertEqual(path.read_bytes(), (native.ROOT / source).read_bytes())
-            self.assertIn("ExecStart=/usr/lib/centeral/wake",
+            self.assertIn("ExecStart=/usr/bin/mysync wake",
                           (payload / "usr/lib/systemd/user/centeral-wake.service").read_text())
             for index, altered in enumerate(receipt):
                 with self.subTest(pin=altered), self.assertRaisesRegex(ValueError, "digest changed"):
@@ -117,6 +254,64 @@ class NativePackageTests(unittest.TestCase):
             restored = json.loads((licenses / "share/dependency-notices.json").read_text())
             self.assertEqual(restored, index)
             self.assertEqual(native.sha(licenses / restored[0]["files"][0]["path"]), digest)
+
+    def test_actual_collector_content_addressed_notices_preserve_all_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            common = b"Owned fixture permission text.\n" * 2000
+            packages = []
+            for name, license_expression in (("fixture-one", "MIT"), ("fixture-two", "MIT OR Apache-2.0")):
+                directory = root / name
+                directory.mkdir()
+                (directory / "Cargo.toml").write_text("[package]\nname='"+name+"'\n")
+                (directory / "LICENSE").write_bytes(common)
+                (directory / "NOTICE").write_bytes(("Original attribution: " + name).encode())
+                packages.append({"name":name,"version":"0.1.0","id":name+" 0.1.0",
+                    "license":license_expression,"license_file":None,"source":"registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path":str(directory/"Cargo.toml")})
+            collector = native.load_collector()
+            legacy, dedup = root / "legacy", root / "dedup"
+            collector.package_selected_dependency_notices(packages, legacy)
+            collector.package_selected_dependency_notices(packages, dedup, content_addressed=True)
+            baseline = json.loads((legacy / "share/dependency-notices.json").read_text())
+            updated = json.loads((dedup / "share/dependency-notices.json").read_text())
+            old_paths = {f["path"]: (r["name"], r["license_expression"], r["source"], f["sha256"])
+                         for r in baseline for f in r["files"]}
+            new_paths = {f["original_path"]: (r["name"], r["license_expression"], r["source"], f["sha256"])
+                         for r in updated for f in r["files"]}
+            self.assertEqual(old_paths, new_paths)
+            self.assertEqual(len({f["path"] for r in updated for f in r["files"]}), 3)
+            def allocated(directory):
+                return sum(p.stat().st_blocks * 512 for p in directory.rglob("*") if p.is_file())
+            old_allocated = allocated(legacy)
+            old_archive = root / "old-notice-payload.tar.gz"
+            native.make_payload_archive(legacy, old_archive)
+            payload = root / "payload"
+            licenses = payload / "usr/share/licenses/smallthingz.centeral"
+            native.relocate_notices(dedup, licenses, content_addressed=True)
+            new_allocated = allocated(payload)
+            self.assertLess(new_allocated, old_allocated)
+            archive = root / "notice-payload.tar.gz"
+            native.make_payload_archive(payload, archive)
+            print(f"NOTICE_FIXTURE allocated={old_allocated}->{new_allocated} bytes, archives={old_archive.stat().st_size}->{archive.stat().st_size} bytes")
+            expanded = root / "expanded"
+            expanded.mkdir()
+            with tarfile.open(archive, "r:gz") as stream:
+                stream.extractall(expanded, filter="data")
+            out = expanded / "payload/usr/share/licenses/smallthingz.centeral"
+            if not out.exists(): out = expanded / "usr/share/licenses/smallthingz.centeral"
+            for record in updated:
+                for ref in record["files"]:
+                    self.assertEqual(ref["original_filename"], Path(ref["original_path"]).name.split("-",1)[1])
+                    self.assertEqual((out/ref["path"]).read_bytes(), (legacy/ref["original_path"]).read_bytes())
+                    self.assertEqual(native.sha(out/ref["path"]), ref["sha256"])
+            self.assertEqual(len(list((out/"share/dependency-notices/sha256").iterdir())), 3)
+            # Identical text may be shared, but each original attribution must remain unique.
+            tampered = copy.deepcopy(updated)
+            tampered[1]["files"][0]["original_path"] = tampered[0]["files"][0]["original_path"]
+            (out/"share/dependency-notices.json").write_text(json.dumps(tampered))
+            with self.assertRaises(ValueError):
+                native.relocate_notices(out, root/"bad-output", content_addressed=True)
 
     def test_shared_ui_receipt_and_exact_source_pin(self):
         with tempfile.TemporaryDirectory() as tmp:

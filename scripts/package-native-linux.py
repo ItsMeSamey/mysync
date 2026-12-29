@@ -15,19 +15,27 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
+import subprocess
 import tarfile
+import tomllib
+from urllib.parse import unquote
 
-ROOT = Path(__file__).resolve().parents[1]
+POLICY_ROOT = Path(__file__).resolve().parents[1]
+ROOT = POLICY_ROOT
 FORMAT = "centeral.native-desktop-prebuilt.v2"
 RETAINED_FORMAT = "centeral.native-desktop-prebuilt.v3"
 PRODUCTION_FORMAT = "centeral.native-desktop-prebuilt.v4"
 ACCOUNT_UI_FORMAT = "centeral.native-desktop-prebuilt.v5"
 CLIENT_HELPERS_FORMAT = "centeral.native-desktop-prebuilt.v6"
+UNIFIED_FORMAT = "centeral.native-desktop-prebuilt.v9"
+PROVIDER_CAPABILITY = "mysync-ore1-resource=1"
 PRODUCTION_FORMATS = (PRODUCTION_FORMAT, ACCOUNT_UI_FORMAT, CLIENT_HELPERS_FORMAT)
 RETAINED_FORMATS = (RETAINED_FORMAT, *PRODUCTION_FORMATS)
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
+UNIFIED_FEATURES = FEATURES | {"desktop-owned-data"}
 # Provider and ui-host are owned by smallthingz.central-runtime. The
 # account package owns the folder helper used by system file managers.
 BINARIES = ("centeral-folders", "mysync", "centeral-account", "centeral-passwords")
@@ -48,7 +56,7 @@ FORBIDDEN_PREFIXES = ("iced", "wgpu", "winit", "cryoglyph", "ratatui", "crosster
                       "native-ui-iced", "native-ui-panel-layout")
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 GIT_ID = re.compile(r"[0-9a-f]{40}\Z")
-SOURCE = ROOT / "packaging/linux"
+SOURCE = POLICY_ROOT / "packaging/linux"
 
 
 def require(ok: bool, message: str) -> None:
@@ -147,10 +155,11 @@ def verify_ui_selection(pin_file: Path, ui_root: Path, ui: dict) -> None:
 
 
 def load_collector():
-    spec = importlib.util.spec_from_file_location("centeral_linux_notices", ROOT / "scripts/package-linux.py")
+    spec = importlib.util.spec_from_file_location("centeral_linux_notices", POLICY_ROOT / "scripts/package-linux.py")
     require(spec is not None and spec.loader is not None, "Missing canonical notice collector")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.ROOT = ROOT
     return module
 
 
@@ -203,7 +212,8 @@ TREE_LINE = re.compile(r"([A-Za-z0-9_-]+) v([0-9A-Za-z.+-]+)(?: \((/[^()]+)\))?"
 
 
 def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str,
-                     product_bins: frozenset[str] = frozenset({"centeral-provider", "centeral-folders"})) -> tuple[list[dict], str, dict]:
+                     product_bins: frozenset[str] = frozenset({"centeral-provider", "centeral-folders"}),
+                     root_features: set[str] = FEATURES) -> tuple[list[dict], str, dict]:
     require(Path(metadata["workspace_root"]) == ROOT, "Metadata must name this private source root")
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
@@ -212,6 +222,92 @@ def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str,
     root = metadata["resolve"]["root"]
     require(packages[root]["name"] == "centeral" and Path(packages[root]["manifest_path"]) == ROOT / "Cargo.toml"
             and packages[root]["source"] is None, "Wrong native desktop Provider root")
+    require(root in nodes, "Selected root absent from metadata resolution")
+    return verify_artifact_tree({key: p for key,p in packages.items() if key in nodes},
+                                root, vendor, tree, artifacts, product_bins, root_features)
+
+
+def manifest_value(package: dict, manifest: Path, key: str, default=None):
+    value = package.get(key, default)
+    if not (isinstance(value, dict) and value.get("workspace") is True):
+        return value
+    candidates = []
+    if package.get("workspace"):
+        candidates.append((manifest.parent / package["workspace"]).resolve() / "Cargo.toml")
+    candidates.extend(parent / "Cargo.toml" for parent in manifest.parents)
+    for candidate in candidates:
+        if candidate.is_file() and candidate.is_relative_to(ROOT):
+            values = tomllib.loads(candidate.read_text()).get("workspace", {}).get("package", {})
+            if key in values:
+                return values[key]
+    raise ValueError(f"Missing workspace package declaration: {manifest.name}:{key}")
+
+
+def manifest_features(document: dict) -> set[str]:
+    features = set(document.get("features", {}))
+    # Cargo can synthesize optional-dependency features. Actual tree and
+    # compiler-artifact variants must still agree, so don't infer selection.
+    sections = [document, *document.get("target", {}).values()]
+    for section in sections:
+        for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for name, dep in section.get(key, {}).items():
+                if isinstance(dep, dict) and dep.get("optional") is True:
+                    features.add(name)
+    return features
+
+
+def selected_product_graph(metadata: dict, vendor: Path, tree: str, artifacts: str):
+    """Normal MySync graph directly from actual artifacts, lock and manifests.
+
+    Cargo metadata without dependencies identifies this workspace/target; full
+    workspace metadata would need to download unused Android/legacy packages.
+    The actual selected tree and compiler artifact stream remain authoritative.
+    """
+    require(Path(metadata["workspace_root"]) == ROOT, "Metadata must name this private source root")
+    roots = [p for p in metadata["packages"] if p["manifest_path"] == str(ROOT / "Cargo.toml")]
+    require(len(roots) == 1 and roots[0]["name"] == "centeral" and roots[0]["source"] is None,
+            "Wrong native desktop Provider root")
+    root = roots[0]["id"]
+    targets = [t for t in roots[0]["targets"] if t["name"] == "mysync" and t["kind"] == ["bin"]]
+    require(len(targets) == 1 and targets[0]["required-features"] == ["desktop-owned-data"]
+            and targets[0]["src_path"] == str(ROOT / "src/bin/mysync.rs"), "Wrong product target")
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    locked = {(p["name"], p["version"], p.get("source")) for p in lock["package"]}
+    packages = {}
+    for line in artifacts.splitlines():
+        row = json.loads(line)
+        if row.get("reason") != "compiler-artifact":
+            continue
+        ident = row["package_id"]
+        if ident in packages:
+            require(row["manifest_path"] == packages[ident]["manifest_path"], "Artifact manifest changed")
+            continue
+        manifest = physical(Path(row["manifest_path"]))
+        kind, separator, suffix = ident.partition("#")
+        require(bool(separator), "Malformed Cargo package identity")
+        source = kind if kind.startswith("registry+") else None
+        require((source == "registry+https://github.com/rust-lang/crates.io-index"
+                 and manifest.is_relative_to(vendor)) or (source is None and kind.startswith("path+file://")
+                 and Path(unquote(kind.removeprefix("path+file://"))) == manifest.parent
+                 and manifest.is_relative_to(ROOT)), "Unexpected selected package path/source")
+        document = tomllib.loads(manifest.read_text())
+        package = document["package"]
+        name = package["name"]
+        version = manifest_value(package, manifest, "version")
+        require(isinstance(name, str) and isinstance(version, str) and (name, version, source) in locked
+                and suffix in (version, name + "@" + version), "Selected manifest differs from locked Cargo identity")
+        packages[ident] = {"id": ident, "name": name, "version": version, "source": source,
+            "manifest_path": str(manifest), "features": manifest_features(document),
+            "license": manifest_value(package, manifest, "license"),
+            "license_file": manifest_value(package, manifest, "license-file"),
+            "repository": manifest_value(package, manifest, "repository"),
+            "authors": manifest_value(package, manifest, "authors", [])}
+    require(root in packages, "Actual artifact stream lacks product root")
+    return verify_artifact_tree(packages, root, vendor, tree, artifacts, frozenset({"mysync"}), UNIFIED_FEATURES)
+
+
+def verify_artifact_tree(packages: dict, root: str, vendor: Path, tree: str, artifacts: str,
+                         product_bins: frozenset[str], root_features: set[str]) -> tuple[list[dict], str, dict]:
     by_name = {}
     for p in packages.values():
         by_name.setdefault((p["name"], p["version"]), []).append(p)
@@ -230,11 +326,10 @@ def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str,
         else:
             require(p["source"] == "registry+https://github.com/rust-lang/crates.io-index"
                     and manifest.is_relative_to(vendor), "Unexpected dependency source outside public vendor")
-        require(p["id"] in nodes, "Selected identity absent from metadata resolution")
         return p["id"], tuple(sorted(features))
 
     selected = set()
-    root_variant = (root, tuple(sorted(FEATURES)))
+    root_variant = (root, tuple(sorted(root_features)))
     require(bool(tree) and tree.endswith("\n"), "Incomplete production tree")
     for line in tree.splitlines():
         match = TREE_LINE.fullmatch(line)
@@ -348,7 +443,7 @@ def stage_service_payload(collector, payload: Path, receipt: dict) -> None:
         safe_copy(collector, ROOT / source, payload / destination, receipt[pin], mode)
 
 
-def relocate_notices(notices: Path, licenses: Path) -> None:
+def relocate_notices(notices: Path, licenses: Path, *, content_addressed: bool = False) -> None:
     # Preserve the collector's documented relative path prefix verbatim. The
     # existing JSON records share/dependency-notices/... relative to its output
     # root, not relative to share itself.
@@ -356,12 +451,26 @@ def relocate_notices(notices: Path, licenses: Path) -> None:
     index = json.loads(physical(root / "share/dependency-notices.json").read_text())
     require(isinstance(index, list) and index, "Missing dependency notice index")
     indexed = {}
+    original_paths = set()
     for record in index:
         require(isinstance(record.get("files"), list) and record["files"], "Missing package notice files")
         for row in record["files"]:
             rel = row["path"]
-            require(rel.startswith("share/dependency-notices/") and rel not in indexed,
-                    "Duplicate or out-of-root dependency notice")
+            if content_addressed:
+                exact_keys(row, {"path", "sha256", "original_path", "original_filename"}, "deduplicated notice")
+                original = row["original_path"]
+                name = row["original_filename"]
+                require(isinstance(original, str) and isinstance(name, str) and bool(name)
+                        and Path(name).name == name and "\\" not in name
+                        and re.fullmatch(r"share/dependency-notices/[0-9a-f]{16}/[0-9]{2,}-" + re.escape(name), original) is not None
+                        and original not in original_paths, "Invalid or duplicate original notice attribution")
+                original_paths.add(original)
+                require(rel == "share/dependency-notices/sha256/" + row["sha256"]
+                        and (rel not in indexed or indexed[rel] == row["sha256"]),
+                        "Conflicting content-addressed notice identity")
+            else:
+                require(rel.startswith("share/dependency-notices/") and rel not in indexed,
+                        "Duplicate or out-of-root dependency notice")
             check(relative_pin(root, rel), row["sha256"])
             indexed[rel] = row["sha256"]
     actual = {p.relative_to(root).as_posix() for p in (root / "share/dependency-notices").rglob("*")
@@ -659,16 +768,285 @@ def assemble(args) -> None:
     print("NATIVE_PREBUILT_PACKAGING_READY (no build, install, startup or account mutation)")
 
 
+def elf_role(path: Path, *, library: bool) -> None:
+    # ET_DYN alone is insufficient: PIE executable and shared library use it.
+    # Only the launcher must have PT_INTERP, and it must not link Qt.
+    with physical(path).open("rb") as stream:
+        header = stream.read(64)
+        require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01",
+                "Expected native ELF64 LE")
+        kind, machine = struct.unpack_from("<HH", header, 16)
+        offset, = struct.unpack_from("<Q", header, 32)
+        entry_size, count = struct.unpack_from("<HH", header, 54)
+        require(machine == 62 and kind in (2, 3) and entry_size == 56 and count <= 128
+                and offset + entry_size * count <= path.stat().st_size,
+                "Invalid native ELF program table")
+        stream.seek(offset)
+        types = [struct.unpack_from("<I", stream.read(entry_size))[0] for _ in range(count)]
+    require((kind == 3 and 3 not in types) if library else 3 in types,
+            "Wrong executable/shared-library ELF role")
+    dynamic = subprocess.run(["readelf", "-dW", str(path)], check=True,
+                             capture_output=True, text=True).stdout
+    dependencies = re.findall(r"Shared library: \[([^\]]+)\]", dynamic)
+    if library:
+        require(any(dep.startswith("libQt6Widgets") for dep in dependencies),
+                "Desktop library does not use expected Qt Widgets ABI")
+        symbols = subprocess.run(["readelf", "--dyn-syms", "--wide", str(path)],
+                                 check=True, capture_output=True, text=True).stdout
+        require(any(" GLOBAL " in row and (" DEFAULT " in row or " PROTECTED " in row)
+                    and " UND " not in row and row.endswith(" mysync_ui_main_v2") for row in symbols.splitlines()),
+                "Desktop library lacks exported MySync entrypoint")
+    else:
+        require(not any("Qt6" in dep for dep in dependencies), "Headless executable links Qt")
+
+
+def runtime_recipe_licenses(selected: list[dict]) -> str:
+    # First-party MIT plus exact selected declared expressions. A crate with
+    # no SPDX expression must already have a collected notice; identify that
+    # notice without claiming an unverified grant. Never inherit historical
+    # GPL metadata merely because a different companion was once packaged.
+    expressions = {"MIT", "Apache-2.0"}
+    for package in selected:
+        expression = package.get("license")
+        if not expression:
+            label = re.sub(r"[^A-Za-z0-9.-]", "-", package["name"])
+            expression = "LicenseRef-Notice-" + label
+        require(isinstance(expression, str) and 0 < len(expression) <= 256
+                and re.fullmatch(r"[A-Za-z0-9.+() /_-]+", expression) is not None,
+                "Unexpected selected package license expression")
+        expressions.add(expression)
+    return " ".join("'" + value + "'" for value in sorted(expressions))
+
+
+def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
+    # This proof is produced by a separate owned runtime fixture; assembly
+    # itself never starts a provider or touches real account state.
+    exact_keys(proof, {"format", "source_commit", "source_tree", "dispatcher_sha256",
+                       "client_sha256", "client_soname", "capability", "checks"},
+               "provider API qualification")
+    require(proof["format"] == "mysync.native-provider-api-proof.v1"
+            and proof["source_commit"] == receipt["source_commit"]
+            and proof["source_tree"] == receipt["source_tree"]
+            and proof["dispatcher_sha256"] == receipt["binaries"]["mysync"]["sha256"],
+            "Provider API proof is not bound to this exact source and executable")
+    require(isinstance(proof["client_sha256"], str)
+            and HEX.fullmatch(proof["client_sha256"]) is not None
+            and proof["client_soname"] == "libmysync.so.1"
+            and proof["capability"] == PROVIDER_CAPABILITY,
+            "Provider API proof has incompatible client or capability")
+    checks = {"actual_kernel_peer_identity", "actual_ordinary_resource",
+              "actual_roster", "cancel_without_replay", "provider_generation_refusal"}
+    exact_keys(proof["checks"], checks, "provider API runtime checks")
+    require(all(value is True for value in proof["checks"].values()),
+            "Provider API runtime proof incomplete")
+
+
+
+CLIENT_ABI_EXPORTS = frozenset({
+    "abi_version", "cancel_new", "cancel_request", "cancel_free", "client_open",
+    "client_free", "keyboard_offer", "roster", "roster_len", "roster_id", "roster_free",
+    "resource_register", "resource_get", "resource_put", "resource_delete", "resource_seal",
+    "resource_open", "buffer_data", "buffer_len", "buffer_free",
+})
+
+
+def verify_provider_client_library(path: Path, proof: dict) -> None:
+    # The client package independently owns the DSO. Read-only verification
+    # binds the assembled provider to its actual qualified client bytes.
+    check(path, proof["client_sha256"])
+    dynamic = subprocess.run(["readelf", "-dW", str(path)], check=True,
+                             capture_output=True, text=True).stdout
+    sonames = re.findall(r"Library soname: \[([^\]]+)\]", dynamic)
+    require(sonames == [proof["client_soname"]] == ["libmysync.so.1"],
+            "Actual client library SONAME differs from provider proof")
+    symbols = subprocess.run(["readelf", "--dyn-syms", "--wide", str(path)],
+                             check=True, capture_output=True, text=True).stdout
+    exports = {row.split()[-1].removeprefix("mysync_v1_").removesuffix("@@MYSYNC_1")
+               for row in symbols.splitlines() if " GLOBAL " in row and " DEFAULT " in row
+               and " UND " not in row and row.split()[-1].startswith("mysync_v1_")
+               and row.split()[-1].endswith("@@MYSYNC_1")}
+    require(exports == CLIENT_ABI_EXPORTS, "Actual client library has incomplete ABI 1 exports")
+
+
+# At least the known affected consumers must participate. The coordinator can
+# add newly discovered deployed consumers, never silently omit a known client.
+KNOWN_CONSUMERS = frozenset({"myfm", "mykb", "mypass", "control", "wikidict", "mymail"})
+
+
+def verify_consumer_readiness(readiness: dict, proof: dict, artifact_root: Path) -> None:
+    exact_keys(readiness, {"format", "source_commit", "source_tree", "dispatcher_sha256",
+                           "client_sha256", "consumers"}, "consumer readiness")
+    require(readiness["format"] == "mysync.native-consumer-readiness.v1"
+            and all(readiness[name] == proof[name] for name in
+                    ("source_commit", "source_tree", "dispatcher_sha256", "client_sha256")),
+            "Consumer readiness belongs to a different provider/client generation")
+    consumers = readiness["consumers"]
+    require(isinstance(consumers, dict) and KNOWN_CONSUMERS <= consumers.keys(),
+            "Consumer readiness omits an affected deployed application")
+    root = directory(artifact_root)
+    used_paths = set()
+    for name, record in consumers.items():
+        require(isinstance(name, str) and re.fullmatch(r"[a-z0-9.-]+", name) is not None,
+                "Invalid consumer label")
+        exact_keys(record, {"source_commit", "package_path", "package_sha256", "test_path",
+                            "test_sha256", "checks"}, "consumer readiness record")
+        require(isinstance(record["source_commit"], str)
+                and GIT_ID.fullmatch(record["source_commit"]) is not None,
+                "Invalid consumer source identity")
+        for field in ("package", "test"):
+            relative = record[field + "_path"]
+            require(isinstance(relative, str) and relative not in used_paths,
+                    "Duplicate or invalid consumer artifact")
+            used_paths.add(relative)
+            check(relative_pin(root, relative), record[field + "_sha256"])
+        checks = {"direct_api", "retired_cli_absent", "actual_native_qualification", "coherent_transaction"}
+        exact_keys(record["checks"], checks, "consumer readiness checks")
+        require(all(value is True for value in record["checks"].values()),
+                "Consumer transport or coordinated transaction is not qualified")
+
+
+def qualification_flags(receipt: dict, args) -> tuple[bool, bool]:
+    # Optional runtime/consumer receipts are release/deployment evidence, not
+    # prerequisites for an ordinary source build of the correct feature graph.
+    provider_proof = "provider_api_proof_sha256" in receipt
+    consumer_proof = "consumer_readiness_sha256" in receipt
+    require(provider_proof == (args.provider_api_proof is not None) == (args.provider_client_library is not None)
+            and consumer_proof == (args.consumer_readiness is not None) == (args.consumer_artifacts is not None)
+            and (not consumer_proof or provider_proof), "Incomplete optional release qualification inputs")
+    return provider_proof, consumer_proof
+
+def assemble_unified(args, receipt: dict) -> None:
+    required = {"format", "source_commit", "source_tree", "target", "pkgrel",
+        "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256",
+        "production_tree_sha256", "release_artifacts_sha256", "binaries",
+        "unit_sha256", "wake_unit_sha256", "ui"}
+    optional = {"provider_api_proof_sha256", "consumer_readiness_sha256",
+                "packaging_source_commit", "packaging_source_tree"}
+    require(required <= receipt.keys() <= required | optional, "Unexpected unified input fields")
+    require(receipt["format"] == UNIFIED_FORMAT and receipt["target"] == TARGET,
+            "Expected unified native product")
+    for name in ("source_commit", "source_tree", "packaging_source_commit", "packaging_source_tree"):
+        if name in receipt:
+            require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
+                    "Invalid source identity")
+    require(("packaging_source_commit" in receipt) == ("packaging_source_tree" in receipt)
+            and (ROOT == POLICY_ROOT or "packaging_source_commit" in receipt),
+            "Separate compiled source and packaging policy require both identities")
+    require(type(receipt["pkgrel"]) is int and receipt["pkgrel"] >= 11
+            and receipt["pkgrel"] <= 999999, "Unified release must advance the installed app package")
+    require(args.retained_package_metadata is None and args.production_tree is not None
+            and args.release_artifacts is not None, "Unified app output requires actual release graph")
+    provider_proof, consumer_proof = qualification_flags(receipt, args)
+    check(ROOT / "Cargo.lock", receipt["cargo_lock_sha256"])
+    metadata = json.loads(check(args.metadata, receipt["metadata_sha256"]).read_text())
+    selected, graph, binaries = selected_product_graph(metadata, directory(args.vendor),
+        check(args.production_tree, receipt["production_tree_sha256"]).read_text(),
+        check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text())
+    require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
+    exact_keys(receipt["binaries"], {"mysync", "libmysync-ui.so"}, "unified binary set")
+    artifact_root = directory(args.artifacts)
+    paths = {}
+    for name, pin in receipt["binaries"].items():
+        exact_keys(pin, {"sha256", "bytes"}, "qualified binary identity")
+        path = check(artifact_root / name, pin["sha256"])
+        require(type(pin["bytes"]) is int and path.stat().st_size == pin["bytes"] > 64,
+                "Wrong binary size")
+        elf_role(path, library=name.endswith(".so"))
+        paths[name] = path
+    row = binaries["mysync"]
+    profile = row["profile"]
+    require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
+            and profile["test"] is False, "Dispatcher is not normal optimized release")
+    executable = physical(Path(row["executable"]))
+    require(executable.name == "mysync" and executable.parent.name == "release"
+            and executable.parent.parent.name == TARGET and str(executable) in row["filenames"]
+            and sha(executable) == receipt["binaries"]["mysync"]["sha256"],
+            "Dispatcher identity differs from Cargo production artifact")
+    if provider_proof:
+        proof = json.loads(check(args.provider_api_proof, receipt["provider_api_proof_sha256"]).read_text())
+        verify_provider_api_proof(proof, receipt)
+        verify_provider_client_library(args.provider_client_library, proof)
+        if consumer_proof:
+            readiness = json.loads(check(args.consumer_readiness, receipt["consumer_readiness_sha256"]).read_text())
+            verify_consumer_readiness(readiness, proof, args.consumer_artifacts)
+    ui = receipt["ui"]
+    exact_keys(ui, {"commit", "tree", "notice_files"}, "shared UI identity")
+    require(ui["notice_files"] == UI_GRANTS, "Exact selected shared UI grants required")
+    ui_root = directory(args.ui_root)
+    verify_ui_selection(ROOT / "desktop-native/shared-ui.pin", ui_root, ui)
+    parent = directory(args.output.parent)
+    require(args.output == parent / args.output.name and not args.output.exists()
+            and not args.output.is_symlink(), "Choose new output directory")
+    args.output.mkdir(mode=0o700)
+    marker = args.output / "INCOMPLETE"
+    marker.write_text("Unified package not completed; do not install.\n")
+    payload = args.output / "payload"
+    payload.mkdir(mode=0o755)
+    collector = load_collector()
+    safe_copy(collector, paths["mysync"], payload / "usr/bin/mysync",
+              receipt["binaries"]["mysync"]["sha256"], 0o755, elf=True)
+    safe_copy(collector, paths["libmysync-ui.so"], payload / "usr/lib/mysync/libmysync-ui.so",
+              receipt["binaries"]["libmysync-ui.so"]["sha256"], 0o644, elf=True)
+    for source, destination, pin, mode in SERVICE_PAYLOAD[:2]:
+        safe_copy(collector, ROOT / source, payload / destination, receipt[pin], mode)
+    collector.copy(SOURCE / "native-desktop.desktop", payload / "usr/share/applications/centeral.desktop")
+    collector.copy(ROOT / "desktop-native/centeral-desktop.svg",
+                   payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
+    notices = args.output / "notices"
+    collector.package_project_notices(notices)
+    collector.package_selected_dependency_notices(selected, notices, content_addressed=True)
+    runtime_licenses = payload / "usr/share/licenses/smallthingz.centeral"
+    relocate_notices(notices, runtime_licenses, content_addressed=True)
+    desktop_licenses = runtime_licenses / "share/ui"
+    for index, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):
+        safe_copy(collector, relative_pin(ui_root, relative),
+                  desktop_licenses / f"{index:02d}-{Path(relative).name}", digest)
+    for path in [payload, *payload.rglob("*")]:
+        if path.is_dir():
+            path.chmod(0o755)
+    files = {path.relative_to(payload).as_posix(): {
+            "sha256": sha(path), "bytes": path.stat().st_size, "mode": stat.S_IMODE(path.stat().st_mode)}
+            for path in sorted(payload.rglob("*")) if path.is_file()}
+    manifest = {**receipt, "format": receipt["format"].replace("-prebuilt.", "-payload."),
+                "package": "smallthingz.centeral", "files": files,
+                "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof}}
+    manifest_path = runtime_licenses / "payload-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    manifest_path.chmod(0o644)
+    archive = args.output / "mysync-native-prebuilt.tar.gz"
+    make_payload_archive(payload, archive)
+    recipe = physical(SOURCE / "native-unified.PKGBUILD.in").read_text()
+    require(recipe.count("@PAYLOAD_SHA256@") == recipe.count("@PKGREL@")
+            == recipe.count("@RUNTIME_LICENSES@") == 1, "Invalid unified app recipe")
+    (args.output / "PKGBUILD").write_text(recipe.replace("@PAYLOAD_SHA256@", sha(archive))
+                                          .replace("@PKGREL@", str(receipt["pkgrel"]))
+                                          .replace("@RUNTIME_LICENSES@", runtime_recipe_licenses(selected)))
+    (args.output / "qualification-input.sha256").write_text(args.input_sha256 + "\n")
+    marker.unlink()
+    print("UNIFIED_NATIVE_PREBUILT_PACKAGING_READY (coherent app/client/consumers transaction required)")
+    if not consumer_proof:
+        print("DEPLOYMENT_NOT_QUALIFIED (ordinary build only; coordinate affected clients)")
+
+
 def main() -> None:
+    global ROOT
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("input", "metadata", "vendor", "artifacts", "ui-root", "output"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--input-sha256", required=True)
+    parser.add_argument("--source-root", type=Path, help="Exact separate compiled source (default: packaging source)")
     parser.add_argument("--retained-package-metadata", type=Path)
     parser.add_argument("--production-tree", type=Path)
     parser.add_argument("--release-artifacts", type=Path)
+    parser.add_argument("--provider-api-proof", type=Path)
+    parser.add_argument("--provider-client-library", type=Path)
+    parser.add_argument("--consumer-readiness", type=Path)
+    parser.add_argument("--consumer-artifacts", type=Path)
     args = parser.parse_args()
-    assemble(args)
+    if args.source_root is not None:
+        ROOT = directory(args.source_root)
+    receipt = json.loads(check(args.input, args.input_sha256).read_text())
+    assemble_unified(args, receipt)
 
 
 if __name__ == "__main__":

@@ -224,13 +224,15 @@ async fn run(cmd: Command) -> Result<Value> {
             for app in snapshot
                 .apps
                 .iter()
-                .filter(|app| !service::is_transport_app(&app.id))
+                .filter(|app| !service::is_transport_app(&app.id)
+                    && !matches!(app.id.as_str(), "org.smallthingz.centeral.notifications" | "org.smallthingz.mypass.probe"))
             {
                 if cmd.op == Op::RemoveApp && app.id != cmd.id {
                     continue;
                 }
-                let (peer, binding, digest) = apps::registered(&client, &account, app).await?;
+                let reviewed = apps::registered(&client, &account, app).await;
                 if cmd.op == Op::RemoveApp {
+                    let (peer, binding, digest) = reviewed?;
                     if digest != cmd.registration {
                         return Err(CHANGED);
                     }
@@ -238,9 +240,9 @@ async fn run(cmd: Command) -> Result<Value> {
                     apps::remove(dirs.config_dir().join("centeral"), peer, binding).await?;
                     return Ok(json!({}));
                 }
-                rows.push(
-                    json!({"id":app.id,"display_name":app.display_name,"registration":digest}),
-                );
+                // A legacy or concurrently changing binding is visible but cannot be removed.
+                let digest = reviewed.ok().map(|(_, _, digest)| digest);
+                rows.push(json!({"id":app.id,"display_name":app.display_name,"registration":digest}));
             }
             if cmd.op == Op::RemoveApp {
                 return Err(CHANGED);

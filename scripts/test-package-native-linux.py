@@ -5,6 +5,7 @@ import importlib.util
 import copy
 import gzip
 import json
+import os
 from pathlib import Path
 import stat
 import tarfile
@@ -420,6 +421,38 @@ class NativePackageTests(unittest.TestCase):
             row=json.loads((store/record).read_text())["files"][0]
             self.assertEqual(row["path"],"usr/share/licenses/smallthingz.centeral/APACHE")
             self.assertEqual(gzip.decompress((store/row["object"]).read_bytes()),b"Exact imported grant")
+
+    def test_unified_local_notice_receipt_public_after_private_umask(self):
+        # Reproduce the actual local-package path: the external notice store
+        # removes the whole license directory before the manifest is written.
+        old_umask = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
+                root = Path(tmp); output = root / "package-output"; payload = output / "payload"
+                notices = payload / "usr/share/licenses/smallthingz.centeral"
+                notices.mkdir(parents=True)
+                (notices / "APACHE").write_bytes(b"Exact imported grant")
+                store = root / "durable-store"
+                record = native.externalize_local_notices(True, payload, notices, str(store), output)
+                self.assertFalse(notices.exists())
+                native.normalize_unified_payload_directories(payload)
+                manifest = notices / "payload-manifest.json"
+                manifest.write_bytes(b"exact public receipt")
+                manifest.chmod(0o644)
+                archive = output / "payload.tar.gz"
+                native.make_payload_archive(payload, archive)
+                with tarfile.open(archive) as packed:
+                    for row in packed.getmembers():
+                        if row.isdir(): self.assertEqual(row.mode, 0o755, row.name)
+                    member = packed.getmember("payload/usr/share/licenses/smallthingz.centeral/payload-manifest.json")
+                    self.assertEqual(member.mode, 0o644)
+                    self.assertEqual(packed.extractfile(member).read(), b"exact public receipt")
+                row = json.loads((store / record).read_text())["files"][0]
+                self.assertEqual(gzip.decompress((store / row["object"]).read_bytes()), b"Exact imported grant")
+                self.assertEqual(stat.S_IMODE(store.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        finally:
+            os.umask(old_umask)
 
     def test_shared_ui_receipt_and_exact_source_pin(self):
         with tempfile.TemporaryDirectory() as tmp:

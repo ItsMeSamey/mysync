@@ -1007,6 +1007,15 @@ def externalize_local_notices(local_package: bool, payload: Path, notices: Path,
     return store.local_notice_export(payload, notices, Path(external),
                                      "smallthingz.centeral", disposable_roots=(output,))
 
+def normalize_unified_payload_directories(payload: Path) -> None:
+    # Local notice export retires the entire license subtree. Recreate the
+    # public receipt directory BEFORE normalizing, even under umask 077.
+    (payload / "usr/share/licenses" / PACKAGE).mkdir(parents=True, exist_ok=True)
+    for path in [payload, *payload.rglob("*")]:
+        if path.is_dir():
+            path.chmod(0o755)
+
+
 def assemble_unified(args, receipt: dict) -> None:
     required = {"format", "source_commit", "source_tree", "target", "pkgrel",
         "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256",
@@ -1101,9 +1110,7 @@ def assemble_unified(args, receipt: dict) -> None:
                   desktop_licenses / f"{index:02d}-{Path(relative).name}", digest)
     external_notice_record = externalize_local_notices(local_package, payload, runtime_licenses,
                                                         os.environ.get("MY_LOCAL_NOTICE_DIR"), args.output)
-    for path in [payload, *payload.rglob("*")]:
-        if path.is_dir():
-            path.chmod(0o755)
+    normalize_unified_payload_directories(payload)
     files = {path.relative_to(payload).as_posix(): {
             "sha256": sha(path), "bytes": path.stat().st_size, "mode": stat.S_IMODE(path.stat().st_mode)}
             for path in sorted(payload.rglob("*")) if path.is_file()}
@@ -1116,7 +1123,6 @@ def assemble_unified(args, receipt: dict) -> None:
     if external_notice_record is not None:
         manifest["external_notice_record"] = external_notice_record
     manifest_path = runtime_licenses / "payload-manifest.json"
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     manifest_path.chmod(0o644)
     archive = args.output / "mysync-native-prebuilt.tar.gz"

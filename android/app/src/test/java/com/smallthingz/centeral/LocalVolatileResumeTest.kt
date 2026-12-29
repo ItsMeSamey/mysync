@@ -17,7 +17,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [28,35], manifest = Config.NONE, application = Application::class)
 class LocalVolatileResumeTest {
     @Test fun exactVolatileNonceScreenAndOwnerRetirement() {
-        val app = RuntimeEnvironment.getApplication<Application>()
+        val app = RuntimeEnvironment.getApplication()
         val keys = shadowOf(app.getSystemService(KeyguardManager::class.java)!!)
         val power = shadowOf(app.getSystemService(PowerManager::class.java)!!)
         val users = shadowOf(app.getSystemService(UserManager::class.java)!!)

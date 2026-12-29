@@ -40,7 +40,7 @@ internal data class ResourceWakeEntry(
 
 /** One foreground owner/collector for all resource change hints. The hint
  * contains no data, app resource name, digest, or peer identifier. */
-internal class ResourceWakeCallback(
+class ResourceWakeCallback internal constructor(
     private val app: Context, private val original: List<ResourceWakeEntry>,
     private val live: () -> Boolean,
 ) {

@@ -208,7 +208,7 @@ FIRST_PARTY_MANIFESTS = {
     "Cargo.toml": ("centeral", "."),
     **{f"crates/{name}/Cargo.toml": (name, ".") for name in (
         "centeral-android-bridge", "centeral-core", "centeral-sdk", "centeral-streaming",
-        "centeral-vpn-windows-adapter", "centeral-vpn", "pretty-hash", "rocksdb-background",
+        "centeral-vpn-windows-adapter", "centeral-vpn", "pretty-hash", "rocksdb-background", "mysync-client",
     )},
     "crates/centeral-vpn/windows-peer/Cargo.toml": ("centeral-vpn-windows-peer", "."),
     "../centeralsync/Cargo.toml": ("centeralsync", "../centeralsync"),

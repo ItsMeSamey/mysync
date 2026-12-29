@@ -41,5 +41,6 @@ install: libmysync.so
 	install -d "$(DESTDIR)$(LIBDIR)/pkgconfig"
 	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' mysync.pc.in > "$(DESTDIR)$(LIBDIR)/pkgconfig/mysync.pc"
 	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/libmysync/LICENSE"
+	CARGO="$(CARGO)" python3 package-notices.py "$(DESTDIR)$(PREFIX)/share/licenses/libmysync"
 FORCE:
 .PHONY: all test install FORCE

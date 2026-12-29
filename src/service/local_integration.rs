@@ -21,6 +21,9 @@ mod passwords;
 pub use passwords::PasswordsResourceWake;
 #[path = "local_integration_own_data.rs"]
 pub(super) mod own_data;
+#[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+#[path="local_integration_control_file.rs"]
+pub(super) mod control_file;
 pub use own_data::{OwnDataExchange, OwnDataRetirement, OwnResourceWake};
 #[path = "local_integration_resource_wake.rs"]
 pub(super) mod resource_wake;

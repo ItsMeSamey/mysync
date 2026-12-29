@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub(super) struct Failure {
+pub(crate) struct Failure {
     pub code: Option<String>,
     pub message: String,
 }
@@ -35,7 +35,7 @@ impl Failure {
     }
 }
 
-pub(super) trait SessionApi: Sync {
+pub(crate) trait SessionApi: Sync {
     fn current_identity(&self) -> impl Future<Output = Result<(String, String), Failure>> + Send;
     fn admit(
         &self,

@@ -77,6 +77,62 @@ impl super::CenteralService {
         Ok(())
     }
 
+    /// Original retained native file actor. The same negotiated binary or
+    /// existing JSON peer frame is selected ONCE before any fragment; neither
+    /// path can bypass the current exact immutable offer/ledger/owner guard.
+    #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+    pub(super) async fn send_native_control_file_payload(&self,
+        operation:&centeral_sdk::protocol::SessionOperationId,
+        owner:&super::local_integration::control_file::ControlReviewedFileOwner,
+        offer:&centeral_sdk::file_transfer::TransferOffer,
+        context:&super::SessionWriteContext,payload:Vec<u8>,
+        mut admit:impl FnMut(&super::ServiceState)->Result<(),String>)->Result<(),(bool,String)>{
+        use super::{SessionStatus,SessionPayloadFrameRef,OpenSessionWire,session_operation};
+        let app="com.smallthingz.centeral.files";
+        // Broker has already encoded the typed CTF1 frame. Check exact
+        // bounded header without copying/decoding its potentially full chunk.
+        if payload.len()<9||payload.len()>centeral_sdk::file_transfer::MAX_FRAME_BYTES
+            ||&payload[..4]!=b"CTF1"
+            ||u32::from_be_bytes(payload[4..8].try_into().expect("bounded header")) as usize!=payload.len()-8{
+            return Err((false,"Original Control file frame invalid".into()));
+        }
+        let (session,target)={
+            let state=self.state.lock().await;
+            let current=state.sessions.iter().find(|row|row.id==context.session_id&&row.owner_app==app&&row.status==SessionStatus::Open)
+                .ok_or((false,"Original Control file session changed".into()))?;
+            let peer=super::decode_public_key(&owner.peer).map_err(|_|(false,"Original Control linked device changed".into()))?;
+            let target=self.open_session_payload_route(&state,current,peer).ok_or((false,"Original Control file route changed".into()))?;
+            if !session_operation::native_file_operation(&state,operation,current,offer)
+                ||owner.check_original_locked(self,&state).is_err()||!self.session_write_context_matches(&state,current,&target,context)
+                ||admit(&state).is_err(){return Err((false,"Original Control file owner changed".into()));}
+            (current.clone(),target)
+        };
+        let tag=app_tag(app).ok_or((false,"Original Control file application unavailable".into()))?;
+        let binary=self.file_payload_negotiated(&target.peer,target.generation)&&self.file_payload_route_open(&session.id,target.peer).await;
+        let mut committed=false;
+        for chunk in payload.chunks(MAX_TUNNEL_STREAM_CHUNK){
+            let (bytes,_permit,wire)=if binary{
+                let size=size(&session.id,chunk).ok_or((committed,"Original Control file frame invalid".into()))?;
+                let permit=self.reserve_peer_frame_serialization(size).await.map_err(|e|(committed,e))?;
+                let bytes:std::sync::Arc<[u8]>=encode(tag,&session.id,chunk).ok_or((committed,"Original Control file frame invalid".into()))?.into();
+                (bytes,permit,OpenSessionWire::File)
+            }else{
+                let (bytes,permit)=self.serialize_peer_value(&SessionPayloadFrameRef{frame:"session_payload",app_id:app,
+                    session_id:&session.id,payload:chunk,datagram:false},"Original Control file frame exceeds bound").await.map_err(|e|(committed,e))?;
+                (bytes,permit,OpenSessionWire::Json)
+            };
+            match self.send_open_session_bytes_for_owner(&session,&target,bytes,wire,Some(context),Some(session_operation::NativeSessionOwner::ControlFile),|state|{
+                if !session_operation::native_file_operation(state,operation,&session,offer){return Err("Original Control file session changed".into());}
+                owner.check_original_locked(self,state).map_err(str::to_owned)?;
+                admit(state)
+            }).await{
+                Ok(())=>committed=true,
+                Err((effect,e))=>return Err((effect||committed,e)),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn file_payload_negotiated(&self, peer: &[u8; 32], generation: u64) -> bool {
         self.file_payload_sent_hello.supports(peer, generation)
             && self.file_payload_received_hello.supports(peer, generation)

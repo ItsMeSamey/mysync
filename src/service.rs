@@ -4,6 +4,8 @@ mod conditional_kv;
 mod desktop_own_data_identity;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_resource_retirement;
+#[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+mod desktop_resource_fd;
 #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
 mod desktop_folder_rw;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
@@ -8073,11 +8075,20 @@ impl CenteralService {
     async fn send_open_session_bytes_admitted(&self,expected:&SessionRecord,target:&PeerReplayRequest,
         bytes:Arc<[u8]>,wire:OpenSessionWire,context:Option<&SessionWriteContext>,
         admit:impl FnOnce(&ServiceState)->Result<(),String>)->Result<(),(bool,String)>{
+        self.send_open_session_bytes_for_owner(expected,target,bytes,wire,context,None,admit).await
+    }
+
+    /// Exact native owner kind must match the existing durable ledger at the
+    /// same queue commit as the old context/route grant. Generic callers use
+    /// None; no generic bypass or caller-selected owner kind.
+    async fn send_open_session_bytes_for_owner(&self,expected:&SessionRecord,target:&PeerReplayRequest,
+        bytes:Arc<[u8]>,wire:OpenSessionWire,context:Option<&SessionWriteContext>,
+        owner:Option<session_operation::NativeSessionOwner>,admit:impl FnOnce(&ServiceState)->Result<(),String>)->Result<(),(bool,String)>{
         let network=self.network.as_ref().ok_or((false,"network unavailable".into()))?;
         let reservation=network.reserve_shared(target.peer,Some(target.generation),bytes).await.map_err(|error|(false,error))?;
         let pending = {
             let state = self.state.lock().await;
-            if session_operation::native_read_session(&state,&expected.owner_app,&expected.id){return Err((false,"Native reviewed folder requires original owner".into()));}
+            if session_operation::native_session_owner(&state,&expected.owner_app,&expected.id)!=owner{return Err((false,"Native session requires original typed owner".into()));}
             if android_upload_reservations::blocks(&state,&expected.owner_app,&expected.id) {
                 return Err((false,"typed Android upload host requires original reply ticket".into()));
             }
@@ -8779,7 +8790,7 @@ impl CenteralService {
                 .sessions
                 .iter()
                 .filter(|session| {
-                    if session_operation::native_read_session(&state,&session.owner_app,&session.id)&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){return false;}
+                    if session_operation::native_session_owner(&state,&session.owner_app,&session.id).is_some()&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){return false;}
                     if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session.id) || android_upload_reservations::blocks(&state,&session.owner_app,&session.id) {
                         return false;
                     }
@@ -8812,7 +8823,7 @@ impl CenteralService {
                 else {
                     continue;
                 };
-                if session_operation::native_read_session(&state,&session.owner_app,&session_id)&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){continue;}
+                if session_operation::native_session_owner(&state,&session.owner_app,&session_id).is_some()&&matches!(session.status,SessionStatus::Requested|SessionStatus::Open){continue;}
                 if centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)||legacy_folder_reservations::blocks(&state,&session.owner_app,&session_id) || android_upload_reservations::blocks(&state,&session.owner_app,&session_id) {
                     continue;
                 }
@@ -12381,7 +12392,7 @@ impl CenteralService {
                 if !own_device_generation_authorized(&state, &target, accounts.get(&peer),
                     self.file_payload_received_hello.observed(&peer)) { return Err("own-device session authorization changed".into()); }
             }
-            if session_operation::native_read_session(&state,&session.owner_app,&session.id){return Err("Original native reviewed read owner required".into());}
+            if session_operation::native_session_owner(&state,&session.owner_app,&session.id).is_some(){return Err("Original native session owner required".into());}
             let valid = if scoped_operation {
                 self.operation_request_peer_is_current(&state, session, peer)
             } else {
@@ -16925,7 +16936,7 @@ impl CenteralService {
             );
         }
         let mut state = self.state.lock().await;
-        if session_operation::native_read_session(&state,app_id,session_id){return rejected("folder_original_owner_changed","Original native reviewed read owner required");}
+        if session_operation::native_session_owner(&state,app_id,session_id).is_some(){return rejected("folder_original_owner_changed","Original native session owner required");}
         if state.sessions.iter().any(|session|session.id==session_id&&session.owner_app==app_id&&centeral_sdk::android_upload_only::is_dedicated_metadata(&session.metadata)){return rejected("upload_owner","original upload-only session requires typed close");}
         if android_upload_reservations::blocks(&state,app_id,session_id) {
             return rejected("android_upload_owner","Typed Android upload host transition requires original owner ticket");
@@ -17042,7 +17053,7 @@ impl CenteralService {
             if legacy_folder_reservations::blocks(&state,app_id,&session_id) {
                 return rejected("legacy_folder_owner","Typed legacy host output requires original read ticket");
             }
-            if session_operation::native_read_session(&state,app_id,&session_id){return rejected("folder_original_owner_changed","Original native reviewed read owner required");}
+            if session_operation::native_session_owner(&state,app_id,&session_id).is_some(){return rejected("folder_original_owner_changed","Original native session owner required");}
             if Self::folder_generic_write_forbidden(&state, app_id, &session_id) {
                 return rejected(
                     "folder_read_output",

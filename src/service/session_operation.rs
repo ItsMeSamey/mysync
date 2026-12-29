@@ -19,31 +19,63 @@ pub(super) struct DispatchTestHook {
     pub(super) dispatch_continued: std::sync::atomic::AtomicUsize,
 }
 
+/// The existing durable operation ledger distinguishes only local typed
+/// native owners. No caller/peer supplied metadata can choose this kind.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(super) enum NativeSessionOwner{ReviewedRead,ControlFile}
+const NATIVE_READ_APP:&str="centeral.shared-folders";
+const NATIVE_FILE_APP:&str="com.smallthingz.centeral.files";
+impl NativeSessionOwner{
+    fn app(self)->&'static str{match self{Self::ReviewedRead=>NATIVE_READ_APP,Self::ControlFile=>NATIVE_FILE_APP}}
+    fn accepts_session(self,session:&SessionRecord)->bool{
+        if session.owner_app!=self.app()||session.transport!=SessionTransport::ReliableStream||!matches!(session.target,Target::Device{..}){
+            return false;
+        }
+        match self{
+            Self::ReviewedRead=>session.protocol==centeral_sdk::live_folder::PROTOCOL,
+            Self::ControlFile=>session.protocol==centeral_sdk::file_transfer::PROTOCOL
+                &&session.metadata.len()==1&&centeral_sdk::file_transfer::TransferOffer::from_metadata(&session.metadata).is_ok(),
+        }
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct SessionOperationNamespace {
     pub(super) retired_through: u64,
     pub(super) sessions: BTreeMap<u64, String>,
-    /// Local Provider-owned read namespace. No peer marker or authority is
-    /// serialized in the session request. Generic retry/write/close cannot
-    /// adopt these exact durable operation rows after local FD retirement.
-    #[serde(default,skip_serializing_if="is_false")]
-    pub(super) native_read_owner:bool,
+    /// Existing native ledger, one explicitly typed local owner kind.
+    /// Absence retains the original generic namespace shape. The private
+    /// reviewed-read prototype was not deployed; no legacy native alias.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(super) native_owner:Option<NativeSessionOwner>,
 }
-fn is_false(value:&bool)->bool{!*value}
-const NATIVE_READ_APP:&str="centeral.shared-folders";
-pub(super) fn native_read_namespace(state:&ServiceState,app:&str,namespace:&str)->bool{
-    app==NATIVE_READ_APP && state.session_operations.get(app)
-        .and_then(|rows|rows.get(namespace)).is_some_and(|row|row.native_read_owner)
+pub(super) fn native_owned_namespace(state:&ServiceState,app:&str,namespace:&str)->bool{
+    state.session_operations.get(app).and_then(|rows|rows.get(namespace)).is_some_and(|row|row.native_owner.is_some())
+}
+pub(super) fn native_session_owner(state:&ServiceState,app:&str,id:&str)->Option<NativeSessionOwner>{
+    state.session_operations.get(app).into_iter().flat_map(BTreeMap::values)
+        .find_map(|row|row.native_owner.filter(|owner|owner.app()==app&&row.sessions.values().any(|session|session==id)))
 }
 pub(super) fn native_read_session(state:&ServiceState,app:&str,id:&str)->bool{
-    app==NATIVE_READ_APP && state.session_operations.get(app).into_iter().flat_map(BTreeMap::values)
-        .any(|row|row.native_read_owner&&row.sessions.values().any(|session|session==id))
+    native_session_owner(state,app,id)==Some(NativeSessionOwner::ReviewedRead)
+}
+fn native_owned_operation(state:&ServiceState,owner:NativeSessionOwner,operation:&SessionOperationId,session:&str)->bool{
+    operation.is_valid()&&state.session_operations.get(owner.app())
+        .and_then(|rows|rows.get(&operation.namespace))
+        .is_some_and(|row|row.native_owner==Some(owner)&&row.retired_through<operation.sequence
+            &&row.sessions.get(&operation.sequence).is_some_and(|id|id==session))
 }
 fn native_read_operation(state:&ServiceState,operation:&SessionOperationId,session:&str)->bool{
-    state.session_operations.get(NATIVE_READ_APP)
-        .and_then(|rows|rows.get(&operation.namespace))
-        .is_some_and(|row|row.native_read_owner&&row.retired_through<operation.sequence
-            &&row.sessions.get(&operation.sequence).is_some_and(|id|id==session))
+    native_owned_operation(state,NativeSessionOwner::ReviewedRead,operation,session)
+}
+/// Future original file actor admission checks its immutable offered bytes
+/// as well as the same durable native operation and selected file identity.
+pub(super) fn native_file_operation(state:&ServiceState,operation:&SessionOperationId,session:&SessionRecord,
+    offer:&centeral_sdk::file_transfer::TransferOffer)->bool{
+    native_owned_operation(state,NativeSessionOwner::ControlFile,operation,&session.id)
+        &&NativeSessionOwner::ControlFile.accepts_session(session)
+        &&centeral_sdk::file_transfer::TransferOffer::from_metadata(&session.metadata).is_ok_and(|stored|stored==*offer)
+        &&state.sessions.iter().any(|row|row==session)
 }
 
 
@@ -127,7 +159,7 @@ pub(super) fn valid_operation_state(state: &ServiceState) -> bool {
         let mut app_operations = 0usize;
         for (namespace_id, namespace) in namespaces {
             if !SessionOperationId::valid_namespace(namespace_id)
-                || (namespace.native_read_owner&&app_id!=NATIVE_READ_APP) {
+                || (namespace.native_owner.is_some_and(|owner|owner.app()!=app_id)) {
                 return false;
             }
             app_operations = app_operations.saturating_add(namespace.sessions.len());
@@ -144,17 +176,17 @@ pub(super) fn valid_operation_state(state: &ServiceState) -> bool {
                 if !sessions
                     .get(session_id.as_str())
                     .is_some_and(|session| session.owner_app == *app_id
-                        && (!namespace.native_read_owner || (app_id==NATIVE_READ_APP
-                            && session.protocol==centeral_sdk::live_folder::PROTOCOL
-                            && session.transport==SessionTransport::ReliableStream
-                            && matches!(session.target,Target::Device{..}))))
+                        && namespace.native_owner.is_none_or(|owner|owner.accepts_session(session)))
                 {
                     return false;
                 }
                 if !state
                     .session_routes
                     .get(session_id)
-                    .is_some_and(|routes| routes.iter().all(|route| route.initiated_by_local))
+                    .is_some_and(|routes| routes.iter().all(|route| route.initiated_by_local)
+                        &&(namespace.native_owner!=Some(NativeSessionOwner::ControlFile)
+                            ||matches!(routes.as_slice(),[route] if route.account_public_key==state.local_public_key
+                                &&sessions.get(session_id.as_str()).is_some_and(|session|matches!(&session.target,Target::Device{device_id} if route.device_id.as_ref()==Some(device_id))))))
                 {
                     return false;
                 }
@@ -231,8 +263,8 @@ impl CenteralService {
             return rejected("operation_id", "invalid session operation identity");
         }
         let state = self.state.lock().await;
-        if native_read_namespace(&state,app_id,&operation.namespace){
-            return rejected("operation_reserved","Original typed read status requires its native owner");
+        if native_owned_namespace(&state,app_id,&operation.namespace){
+            return rejected("operation_reserved","Original typed status requires its native owner");
         }
         let Some(namespace) = state
             .session_operations
@@ -343,8 +375,8 @@ impl CenteralService {
             None
         };
         let mut state = self.state.lock().await;
-        if native_read_namespace(&state,app_id,&operation.namespace){
-            return rejected("operation_reserved","Original typed read operation requires its native owner");
+        if native_owned_namespace(&state,app_id,&operation.namespace){
+            return rejected("operation_reserved","Original typed operation requires its native owner");
         }
         if udp_authority.is_none()&&Self::udp_internal_namespace(&state,app_id,&operation.namespace){
             return rejected(
@@ -510,8 +542,8 @@ impl CenteralService {
             .await;
         let (session, route) = {
             let mut state = self.state.lock().await;
-            if native_read_namespace(&state,app_id,&operation.namespace){
-                return rejected("operation_reserved","Original typed read operation requires its native owner");
+            if native_owned_namespace(&state,app_id,&operation.namespace){
+                return rejected("operation_reserved","Original typed operation requires its native owner");
             }
             if Self::udp_internal_namespace(&state, app_id, &operation.namespace) {
                 return rejected(
@@ -753,59 +785,88 @@ impl CenteralService {
         operation:SessionOperationId, selected:&centeral_sdk::live_folder_catalog::ReadSelection,
         registration:&centeral_sdk::app_unregister::AppRegistrationBinding,
         local:&str, provider_generation:&str, deadline:std::time::Instant,
-        mut admit:impl FnMut(&ServiceState)->Result<(),String>)
+        admit:impl FnMut(&ServiceState)->Result<(),String>)
         ->Result<(SessionRecord,PeerReplayRequest,u64),String>{
-        let app=NATIVE_READ_APP;
-        if !operation.is_valid() || selected.resource.app_id!=app
-            || registration.validate_for(app).is_err() || self.local_package_principal.is_some()
-            || self.native_execution_request.is_some() {
+        if selected.resource.app_id!=NATIVE_READ_APP || selected.descriptor.host_account!=registration.account_public_key {
             return Err("Original native read selection invalid".into());
         }
-        let device=&selected.descriptor.host_device;
+        self.open_native_owned_session(NativeSessionOwner::ReviewedRead,operation,
+            &selected.descriptor.host_device,registration,local,provider_generation,
+            centeral_sdk::live_folder::PROTOCOL,BTreeMap::from([
+                ("centeral.live_folder.export_id".into(),selected.descriptor.export_id.clone()),
+                ("centeral.live_folder.export_revision".into(),selected.descriptor.export_revision.to_string())
+            ]),deadline,|state|folder_read_advertisement::reviewed_read_current(state,selected),admit).await
+    }
+
+    /// Only the original reviewed Control file actor supplies this immutable
+    /// offer and peer. The common native ledger allocates/dispatches once;
+    /// a prior receipt is queried, never submitted again.
+    #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+    pub(super) async fn open_native_control_file(&self,operation:SessionOperationId,
+        owner:&local_integration::control_file::ControlReviewedFileOwner,
+        offer:&centeral_sdk::file_transfer::TransferOffer,provider_generation:&str,
+        deadline:std::time::Instant,admit:impl FnMut(&ServiceState)->Result<(),String>)
+        ->Result<(SessionRecord,PeerReplayRequest,u64),String>{
+        offer.validate().map_err(|_|"Original Control file offer invalid")?;
+        let metadata=offer.metadata().map_err(|_|"Original Control file offer invalid")?;
+        self.open_native_owned_session(NativeSessionOwner::ControlFile,operation,&owner.peer,
+            &owner.registration,&owner.local,provider_generation,centeral_sdk::file_transfer::PROTOCOL,
+            metadata,deadline,|state|owner.check_original_locked(self,state).is_ok(),admit).await
+    }
+
+    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    async fn open_native_owned_session(&self,owner:NativeSessionOwner,operation:SessionOperationId,
+        device:&str,registration:&centeral_sdk::app_unregister::AppRegistrationBinding,
+        local:&str,provider_generation:&str,protocol:&str,metadata:BTreeMap<String,String>,
+        deadline:std::time::Instant,scope_current:impl Fn(&ServiceState)->bool,
+        mut admit:impl FnMut(&ServiceState)->Result<(),String>)
+        ->Result<(SessionRecord,PeerReplayRequest,u64),String>{
+        let app=owner.app();
+        if !operation.is_valid() || registration.validate_for(app).is_err()
+            || self.local_package_principal.is_some() || self.native_execution_request.is_some(){
+            return Err("Original native session owner invalid".into());
+        }
         let owner_current=|state:&ServiceState|->bool{
             state.current_device_id==local && state.local_public_key==registration.account_public_key
-                && selected.descriptor.host_account==state.local_public_key
                 && state.devices.iter().filter(|d|d.current&&!d.revoked).map(|d|d.id.as_str()).eq([local])
                 && state.session_write_generation.as_ref().and_then(|g|g.current_for(&self.provider_write_generation))==Some(provider_generation)
                 && self.app_registration_binding(state,app).ok().flatten().as_ref()==Some(registration)
-                && folder_read_advertisement::reviewed_read_current(state,selected)
+                && scope_current(state)
         };
         let _dispatch=self.session_operation_dispatch_lock(app).lock_owned().await;
         let (session,route,cursor,barrier_ok)={
             let mut state=self.state.lock().await;
             if std::time::Instant::now()>=deadline || !owner_current(&state) || admit(&state).is_err(){
-                return Err("Original native read owner or selection changed".into());
+                return Err("Original native session owner or selection changed".into());
             }
             if Self::udp_internal_namespace(&state,app,&operation.namespace){
                 return Err("Original read operation namespace reserved".into());
             }
             let previous=state.session_operations.get(app).and_then(|rows|rows.get(&operation.namespace)).cloned();
-            if previous.as_ref().is_some_and(|row|!row.native_read_owner||operation.sequence<=row.retired_through||row.sessions.contains_key(&operation.sequence)){
-                return Err("Original native read operation already used or belongs to another owner".into());
+            if previous.as_ref().is_some_and(|row|row.native_owner!=Some(owner)||operation.sequence<=row.retired_through||row.sessions.contains_key(&operation.sequence)){
+                return Err("Original native session operation already used or belongs to another owner".into());
             }
             if !namespace_admission_available(&state,app,&operation.namespace)||operation_count(&state)>=MAX_DURABLE_SESSIONS
                 ||state.session_operations.get(app).into_iter().flat_map(BTreeMap::values).map(|r|r.sessions.len()).sum::<usize>()>=MAX_DURABLE_SESSIONS{
-                return Err("Original native read durable operation limit".into());
+                return Err("Original native session durable operation limit".into());
             }
-            let target=Target::Device{device_id:device.clone()};
-            Self::validate_target(&state,&target).map_err(|_|"Original native read target unavailable")?;
-            let peer=decode_public_key(device).map_err(|_|"Original native read device invalid")?;
+            let target=Target::Device{device_id:device.to_owned()};
+            Self::validate_target(&state,&target).map_err(|_|"Original native session target unavailable")?;
+            let peer=decode_public_key(device).map_err(|_|"Original native session device invalid")?;
             let route=self.own_device_route(&state,peer).filter(|r|r.account==registration.account_public_key)
-                .ok_or("Original native read transport unavailable")?;
+                .ok_or("Original native session transport unavailable")?;
             let routes=Self::target_session_routes(&state,&target);
-            let capacity=Self::ensure_session_capacity(&mut state).ok_or("Durable native read session limit")?;
-            let session=SessionRecord{id:new_id(),owner_app:app.into(),target,protocol:centeral_sdk::live_folder::PROTOCOL.into(),
+            let session=SessionRecord{id:new_id(),owner_app:app.into(),target,protocol:protocol.into(),
                 transport:SessionTransport::ReliableStream,status:SessionStatus::Requested,
-                metadata:BTreeMap::from([
-                    ("centeral.live_folder.export_id".into(),selected.descriptor.export_id.clone()),
-                    ("centeral.live_folder.export_revision".into(),selected.descriptor.export_revision.to_string())
-                ]),created_at:unix_millis()};
+                metadata,created_at:unix_millis()};
+            if !owner.accepts_session(&session){return Err("Original native session scope invalid".into());}
+            let capacity=Self::ensure_session_capacity(&mut state).ok_or("Durable native session limit")?;
             let cursor=state.next_event_sequence;
             let previous_routes=state.session_routes.insert(session.id.clone(),routes);
             state.sessions.push(session.clone());
             let event=push_event_with_rollback(&mut state,app,Event::SessionChanged(session.clone()));
             let row=state.session_operations.entry(app.into()).or_default().entry(operation.namespace.clone()).or_default();
-            row.native_read_owner=true;
+            row.native_owner=Some(owner);
             row.sessions.insert(operation.sequence,session.id.clone());
             if let Err(error)=admit(&state).and_then(|_|local_integration::persist_session(self,&mut state,&session)){
                 restore_namespace(&mut state,app,&operation.namespace,previous);
@@ -819,23 +880,23 @@ impl CenteralService {
         };
         self.notify_app_event(app);
         if !barrier_ok{
-            let _=self.retire_native_read_local(&session,&operation,registration,local,provider_generation).await;
-            return Err("Original native read Open retained; durable barrier unconfirmed".into());
+            let _=self.retire_native_owned_local(owner,&session,&operation,registration,local,provider_generation).await;
+            return Err("Original native session Open retained; durable barrier unconfirmed".into());
         }
         let sent=tokio::time::timeout_at(deadline.into(),async{
             let (bytes,_permit)=self.serialize_peer_value(&PeerFrame::SessionRequest{
-                app_id:app.into(),session:session.clone()},"Native read Open frame exceeds bound").await?;
+                app_id:app.into(),session:session.clone()},"Native session Open frame exceeds bound").await?;
             self.send_own_device_bytes_with_admission(&route,bytes,false,|state|{
-                if !owner_current(state)||!native_read_operation(state,&operation,&session.id)
+                if !owner_current(state)||!native_owned_operation(state,owner,&operation,&session.id)
                     ||!state.sessions.iter().any(|row|row==&session)
-                    ||!state.session_routes.get(&session.id).is_some_and(|routes|matches!(routes.as_slice(),[r] if r.initiated_by_local&&r.status==SessionStatus::Requested&&r.device_id.as_deref()==Some(device.as_str())&&r.account_public_key==registration.account_public_key)){
-                    return Err("Original native read selection changed before queue commit".into());
+                    ||!state.session_routes.get(&session.id).is_some_and(|routes|matches!(routes.as_slice(),[r] if r.initiated_by_local&&r.status==SessionStatus::Requested&&r.device_id.as_deref()==Some(device)&&r.account_public_key==registration.account_public_key)){
+                    return Err("Original native session selection changed before queue commit".into());
                 }
                 admit(state)
             }).await.map_err(|(_,error)|error)
-        }).await.unwrap_or_else(|_|Err("Original native read Open timed out".into()));
+        }).await.unwrap_or_else(|_|Err("Original native session Open timed out".into()));
         if let Err(error)=sent{
-            let _=self.retire_native_read_local(&session,&operation,registration,local,provider_generation).await;
+            let _=self.retire_native_owned_local(owner,&session,&operation,registration,local,provider_generation).await;
             return Err(error);
         }
         Ok((session,route,cursor))
@@ -846,26 +907,129 @@ impl CenteralService {
     #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
     pub(super) async fn retire_native_read_local(&self,identity:&SessionRecord,operation:&SessionOperationId,
         registration:&centeral_sdk::app_unregister::AppRegistrationBinding,local:&str,provider_generation:&str)->Result<(),String>{
+        self.retire_native_owned_local(NativeSessionOwner::ReviewedRead,identity,operation,registration,local,provider_generation).await
+    }
+
+    /// Close an original exact typed local session only; no replacement Open.
+    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    async fn retire_native_owned_local(&self,kind:NativeSessionOwner,identity:&SessionRecord,operation:&SessionOperationId,
+        registration:&centeral_sdk::app_unregister::AppRegistrationBinding,local:&str,provider_generation:&str)->Result<(),String>{
         let mut state=self.state.lock().await;
         if state.current_device_id!=local ||state.local_public_key!=registration.account_public_key
             ||state.session_write_generation.as_ref().and_then(|g|g.current_for(&self.provider_write_generation))!=Some(provider_generation)
-            ||self.app_registration_binding(&state,NATIVE_READ_APP).ok().flatten().as_ref()!=Some(registration)
-            ||!native_read_operation(&state,operation,&identity.id){
-            return Err("Original native read retirement owner changed".into());
+            ||self.app_registration_binding(&state,kind.app()).ok().flatten().as_ref()!=Some(registration)
+            ||!native_owned_operation(&state,kind,operation,&identity.id)||!kind.accepts_session(identity){
+            return Err("Original native session retirement owner changed".into());
         }
         let current=state.sessions.iter().find(|row|Self::same_session_identity(row,identity))
-            .ok_or("Original native read session disappeared")?;
+            .ok_or("Original native session disappeared")?;
         if matches!(current.status,SessionStatus::Closed|SessionStatus::Rejected){return Ok(());}
-        let rollback=snapshot_existing_session_state(&state,NATIVE_READ_APP,&identity.id).ok_or("Original native read session disappeared")?;
-        let (_,event)=Self::update_session(&mut state,NATIVE_READ_APP,&identity.id,SessionStatus::Closed)
-            .map_err(|_|"Original native read retirement changed")?;
+        let rollback=snapshot_existing_session_state(&state,kind.app(),&identity.id).ok_or("Original native session disappeared")?;
+        let (_,event)=Self::update_session(&mut state,kind.app(),&identity.id,SessionStatus::Closed)
+            .map_err(|_|"Original native session retirement changed")?;
         if let Err(error)=self.persist(&state){
             restore_existing_session_state(&mut state,rollback);
             if let Some(event)=event{restore_app_event_push(&mut state,event);}
             return Err(error);
         }
-        if sync_service_state_directory(&self.base_path).is_err(){return Err("Original native read retirement barrier unconfirmed".into());}
+        if sync_service_state_directory(&self.base_path).is_err(){return Err("Original native session retirement barrier unconfirmed".into());}
         Ok(())
+    }
+
+    #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+    pub(super) async fn close_native_control_file(&self,operation:&SessionOperationId,
+        owner:&local_integration::control_file::ControlReviewedFileOwner,
+        offer:&centeral_sdk::file_transfer::TransferOffer,identity:&SessionRecord,
+        provider_generation:&str,original_route:Option<&PeerReplayRequest>)->Result<(),String>{
+        let app=NATIVE_FILE_APP;
+        let original=|state:&ServiceState|->bool{
+            state.local_public_key==owner.account&&state.current_device_id==owner.local
+                &&state.session_write_generation.as_ref().and_then(|g|g.current_for(&self.provider_write_generation))==Some(provider_generation)
+                &&native_owned_operation(state,NativeSessionOwner::ControlFile,operation,&identity.id)
+                &&NativeSessionOwner::ControlFile.accepts_session(identity)
+                &&centeral_sdk::file_transfer::TransferOffer::from_metadata(&identity.metadata).is_ok_and(|v|v==*offer)
+                &&matches!(&identity.target,Target::Device{device_id} if device_id==&owner.peer)
+                &&state.sessions.iter().any(|row|Self::same_session_identity(row,identity))
+                &&state.session_routes.get(&identity.id).is_some_and(|routes|matches!(routes.as_slice(),[r] if r.initiated_by_local&&r.account_public_key==owner.account&&r.device_id.as_deref()==Some(owner.peer.as_str())))
+        };
+        let _dispatch=self.session_operation_dispatch_lock(app).lock_owned().await;
+        {
+            let mut state=self.state.lock().await;
+            if !original(&state){return Err("Original Control file closure owner changed".into());}
+            if state.sessions.iter().any(|row|Self::same_session_identity(row,identity)&&matches!(row.status,SessionStatus::Closed|SessionStatus::Rejected)){
+                return Ok(());
+            }
+            let rollback=snapshot_existing_session_state(&state,app,&identity.id).ok_or("Original Control file session absent")?;
+            let (_,event)=Self::update_session(&mut state,app,&identity.id,SessionStatus::Closed)
+                .map_err(|_|"Original Control file closure changed")?;
+            if let Err(error)=self.persist(&state){
+                restore_existing_session_state(&mut state,rollback);
+                if let Some(event)=event{restore_app_event_push(&mut state,event);}
+                return Err(error);
+            }
+            if sync_service_state_directory(&self.base_path).is_err(){return Err("Original Control file closure barrier unconfirmed".into());}
+        }
+        self.notify_app_event(app);
+        // Terminal-only best effort on the original known authenticated peer
+        // generation. Closure receipt is local; never implies remote save.
+        if let Some(route)=original_route.filter(|r|r.account==owner.account&&hex::encode(r.peer)==owner.peer){
+            let frame=PeerFrame::SessionState{app_id:app.into(),session_id:identity.id.clone(),status:SessionStatus::Closed};
+            if let Ok((bytes,_permit))=self.serialize_peer_value(&frame,"Control file closure frame").await{
+                let _=self.send_own_device_bytes_with_admission(route,bytes,false,|state|{
+                    if original(state)&&state.sessions.iter().any(|row|Self::same_session_identity(row,identity)&&row.status==SessionStatus::Closed){Ok(())}
+                    else{Err("Original Control file closure changed".into())}
+                }).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The provider-owned Journal has already retained this exact operation
+    /// and positively queried its original ledger. A missing same-generation
+    /// receipt may be fenced; unknown/foreign history is never recast.
+    #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+    pub(super) async fn retire_native_control_file_operation(&self,operation:&SessionOperationId,
+        owner:&local_integration::control_file::ControlReviewedFileOwner,
+        offer:&centeral_sdk::file_transfer::TransferOffer,provider_generation:&str)->Response{
+        let app=NATIVE_FILE_APP;
+        if !operation.is_valid()||offer.validate().is_err(){return rejected("operation_id","Original Control file operation invalid");}
+        let _dispatch=self.session_operation_dispatch_lock(app).lock_owned().await;
+        let mut state=self.state.lock().await;
+        if state.local_public_key!=owner.account||state.current_device_id!=owner.local
+            ||state.session_write_generation.as_ref().and_then(|g|g.current_for(&self.provider_write_generation))!=Some(provider_generation)
+            ||Self::udp_internal_namespace(&state,app,&operation.namespace){
+            return rejected("operation_reserved","Original Control file retirement owner changed");
+        }
+        let previous=state.session_operations.get(app).and_then(|rows|rows.get(&operation.namespace)).cloned();
+        if let Some(row)=&previous{
+            if row.native_owner!=Some(NativeSessionOwner::ControlFile){
+                return rejected("operation_reserved","Original Control file native namespace changed");
+            }
+            if operation.sequence<=row.retired_through{return Response::Applied;}
+            // No unrelated offer may be retired by this specialized owner.
+            for (sequence,id) in row.sessions.range(..=operation.sequence){
+                if *sequence!=operation.sequence||!state.sessions.iter().any(|current|
+                    current.id==*id&&NativeSessionOwner::ControlFile.accepts_session(current)
+                    &&matches!(&current.target,Target::Device{device_id} if device_id==&owner.peer)
+                    &&centeral_sdk::file_transfer::TransferOffer::from_metadata(&current.metadata).is_ok_and(|v|v==*offer)){
+                    return rejected("operation_reserved","Original Control file prefix contains a different owner");
+                }
+            }
+        }
+        let (_,changed)=match Self::advance_session_operation_prefix(&mut state,app,operation.namespace.clone(),operation.sequence){
+            Ok(value)=>value,Err(response)=>return *response,
+        };
+        if !changed{return Response::Applied;}
+        let row=state.session_operations.get_mut(app).and_then(|rows|rows.get_mut(&operation.namespace)).expect("advanced operation prefix");
+        row.native_owner=Some(NativeSessionOwner::ControlFile);
+        if let Err(error)=self.persist(&state){
+            restore_namespace(&mut state,app,&operation.namespace,previous);
+            return rejected("storage",&error);
+        }
+        if sync_service_state_directory(&self.base_path).is_err(){
+            return rejected("storage","Original Control file retirement barrier unconfirmed");
+        }
+        Response::Applied
     }
 
     async fn resend_requested_operation(&self, expected: &SessionRecord) {
@@ -877,7 +1041,7 @@ impl CenteralService {
         // and never replays unrelated application sessions.
         let (session, peers) = {
             let state = self.state.lock().await;
-            if native_read_session(&state,&expected.owner_app,&expected.id){return;}
+            if native_session_owner(&state,&expected.owner_app,&expected.id).is_some(){return;}
             let Some(session) = state.sessions.iter().find(|session| {
                 session.id == expected.id
                     && session.owner_app == expected.owner_app
@@ -938,7 +1102,7 @@ impl CenteralService {
         peer: [u8; 32],
     ) -> bool {
         if centeral_sdk::android_upload_only::is_dedicated_metadata(&expected.metadata)
-            || native_read_session(state,&expected.owner_app,&expected.id) {
+            || native_session_owner(state,&expected.owner_app,&expected.id).is_some() {
             return false;
         }
 
@@ -1135,8 +1299,8 @@ impl CenteralService {
             .lock_owned()
             .await;
         let mut state = self.state.lock().await;
-        if native_read_namespace(&state,app_id,&namespace_id){
-            return rejected("operation_reserved","Original typed read retirement requires its native owner");
+        if native_owned_namespace(&state,app_id,&namespace_id){
+            return rejected("operation_reserved","Original typed retirement requires its native owner");
         }
         if Self::udp_internal_namespace(&state, app_id, &namespace_id) {
             return rejected(

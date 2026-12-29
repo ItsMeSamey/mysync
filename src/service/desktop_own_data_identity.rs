@@ -328,6 +328,23 @@ impl DesktopSocket{
         self.check_original()?;
         Ok(self.monitor.as_ref().ok_or_else(unavailable)?.wait())
     }
+    /// Only the verified Control mode-7 dispatcher may call after its
+    /// original reviewed-offer admission, before any actor reservation.
+    #[cfg(feature="desktop-native-control-file")]
+    pub(super) fn recv_control_source_fd(&mut self,expected_size:u64)->io::Result<File>{
+        if self.role!=Some(centeral_sdk::resource_exchange::CONTROL_FILE_ACTOR)||!self.peer.identity.known_control{return Err(unavailable());}
+        self.check_original()?;
+        let file=loop{
+            self.wait_fd(PollFlags::IN)?;
+            match super::desktop_resource_fd::receive_one(self.connection.socket(),expected_size){
+                Err(error) if error.kind()==io::ErrorKind::WouldBlock||error.kind()==io::ErrorKind::Interrupted=>continue,
+                result=>break result?,
+            }
+        };
+        super::desktop_resource_fd::require_eof(self)?;
+        self.check_original()?;
+        Ok(file)
+    }
     pub(super) fn endpoint_marker(&self)->&str{self.connection.endpoint_marker()}
     pub(super) fn retain_endpoint(&self)->centeral_sdk::EndpointRetention{self.connection.retain_endpoint()}
     fn check_original(&self)->io::Result<()>{

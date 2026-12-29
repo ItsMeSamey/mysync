@@ -5,7 +5,7 @@ use centeral_sdk::{
     app_unregister::AppRegistrationBinding,
     file_transfer::{PROTOCOL, PREFERRED_CHUNK_BYTES, TransferDigest, TransferFrame,
         TransferFrameDecoder, TransferOffer},
-    protocol::{Event, SessionRecord, SessionStatus, SessionWriteContext, Target},
+    protocol::{DeviceRecord, Event, EventRecord, SessionPeerRecord, SessionRecord, SessionStatus, SessionWriteContext, Target},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,9 +29,11 @@ mod operation_driver;
 macro_rules! transfer_operation_journal_tests { () => {} }
 #[path = "app/features/transfers_operation_journal.rs"]
 mod operation_journal;
-use operation_journal::{Journal, Scope};
+use operation_journal::Journal;
+pub(crate) use operation_journal::Scope;
+pub(crate) use operation_driver::{Failure as NativeOperationFailure, SessionApi as NativeOperationApi};
 
-const APP_ID: &str = "com.smallthingz.centeral.files";
+pub(crate) const APP_ID: &str = "com.smallthingz.centeral.files";
 fn describe(e: impl std::fmt::Display) -> String { e.to_string() }
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -79,8 +81,8 @@ fn create_tree(path: &Path) -> Result<(), String> {
 }
 /// Share the *same* history owner lock with the old engine, never another
 /// registration owner or separate operation namespace for the same app.
-fn history(context: &Context) -> Result<(PathBuf, File), String> {
-    let root = context.config_dir.join("file-transfers").join(&context.account_id);
+fn history(config_dir: &Path, account: &str) -> Result<(PathBuf, File), String> {
+    let root = config_dir.join("file-transfers").join(account);
     create_tree(&root)?;
     let meta = fs::symlink_metadata(&root).map_err(describe)?;
     if !meta.is_dir() || meta.mode() & 0o077 != 0 ||
@@ -196,26 +198,84 @@ fn hash_original(file: &mut File, offer: &TransferOffer, stop: &AtomicBool) -> R
     file.seek(SeekFrom::Start(0)).map_err(describe)?;
     Ok(())
 }
-async fn require_original(client: &Client, scope: &Scope, registration: &AppRegistrationBinding,
+/// Private typed file actor API. Existing socket-based clients and the
+/// in-process Provider owner use this same original broker and journal.
+/// No arbitrary external Request, app id, endpoint or path is provided
+/// through this actor interface.
+pub(crate) trait DirectFileApi: operation_driver::SessionApi {
+    fn account_id(&self) -> impl std::future::Future<Output = Result<String, String>> + Send;
+    fn app_registration_binding(&self) -> impl std::future::Future<Output = Result<Option<AppRegistrationBinding>, String>> + Send;
+    fn devices(&self) -> impl std::future::Future<Output = Result<Vec<DeviceRecord>, String>> + Send;
+    fn current_session(&self, id: &str) -> impl std::future::Future<Output = Result<Option<SessionRecord>, String>> + Send;
+    fn session_peer(&self, id: &str) -> impl std::future::Future<Output = Result<SessionPeerRecord, String>> + Send;
+    fn session_write_context(&self, id: &str) -> impl std::future::Future<Output = Result<SessionWriteContext, String>> + Send;
+    fn session_write_if_current(&self, context: SessionWriteContext, payload: Vec<u8>) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    fn wait_events(&self, after: u64, limit: u32, timeout: Duration) -> impl std::future::Future<Output = Result<Vec<EventRecord>, String>> + Send;
+    /// Cleanup may use a stricter native original-ledger fence instead of
+    /// requiring a still-active peer; existing Client retains exact behavior.
+    fn verify_retirement(&self,scope:&Scope,registration:&AppRegistrationBinding,peer:&str,peer_added_at:u64)
+        -> impl std::future::Future<Output=Result<(),String>>+Send where Self:Sized {
+        async move { require_original_fields(self,scope,registration,peer,peer_added_at).await }
+    }
+}
+impl DirectFileApi for Client {
+    async fn account_id(&self) -> Result<String, String> {
+        Ok(Client::identity(self).await.map_err(describe)?.0)
+    }
+    async fn app_registration_binding(&self) -> Result<Option<AppRegistrationBinding>, String> {
+        Client::app_registration_binding(self).await.map_err(describe)
+    }
+    async fn devices(&self) -> Result<Vec<DeviceRecord>, String> {
+        Client::devices(self).await.map_err(describe)
+    }
+    async fn current_session(&self, id: &str) -> Result<Option<SessionRecord>, String> {
+        Client::current_session(self, id).await.map_err(describe)
+    }
+    async fn session_peer(&self, id: &str) -> Result<SessionPeerRecord, String> {
+        Client::session_peer(self, id).await.map_err(describe)
+    }
+    async fn session_write_context(&self, id: &str) -> Result<SessionWriteContext, String> {
+        Client::session_write_context(self, id).await.map_err(describe)
+    }
+    async fn session_write_if_current(&self, context: SessionWriteContext, payload: Vec<u8>) -> Result<(), String> {
+        Client::session_write_if_current(self, context, payload).await.map_err(describe)
+    }
+    async fn wait_events(&self, after: u64, limit: u32, timeout: Duration) -> Result<Vec<EventRecord>, String> {
+        Client::wait_events(self, after, limit, timeout).await.map_err(describe)
+    }
+}
+
+async fn require_original(client: &impl DirectFileApi, scope: &Scope, registration: &AppRegistrationBinding,
                           request: &Request) -> Result<(), String> {
-        if client.identity().await.map_err(describe)?.0 != scope.account_id ||
+    require_original_fields(client,scope,registration,&request.device,request.peer_added_at).await
+}
+async fn require_original_fields(client:&impl DirectFileApi,scope:&Scope,registration:&AppRegistrationBinding,
+                                 peer_id:&str,peer_added_at:u64)->Result<(),String>{
+        if client.account_id().await? != scope.account_id ||
             client.app_registration_binding().await.map_err(describe)?.as_ref() != Some(registration) {
             return Err(CHANGED.into());
         }
         let devices = client.devices().await.map_err(describe)?;
         let mut local = devices.iter().filter(|row| row.current);
-        let mut peer = devices.iter().filter(|row| row.id == request.device);
+        let mut peer = devices.iter().filter(|row| row.id == peer_id);
         if !local.next().is_some_and(|row| !row.revoked && row.id == scope.device_id) ||
             local.next().is_some() ||
             !peer.next().is_some_and(|row| !row.current && !row.revoked &&
-                row.added_at == request.peer_added_at) ||
+                row.added_at == peer_added_at) ||
             peer.next().is_some() { return Err(CHANGED.into()); }
         Ok(())
     }
 
-struct Broker {
+fn validated_offer(request: &Request) -> Result<TransferOffer, String> {
+    let offer = TransferOffer { id:request.offer_id.clone(), file_name:request.name.clone(),
+        size:request.size, sha256:request.sha256.clone() };
+    offer.validate().map_err(describe)?;
+    Ok(offer)
+}
+
+struct Broker<A: DirectFileApi = Client> {
     _lock: File,
-    client: Client,
+    client: A,
     journal: Journal,
     source: Option<File>,
     staged_on_disk: bool,
@@ -230,19 +290,33 @@ struct Broker {
     frames: std::collections::VecDeque<TransferFrame>,
     report: Option<Arc<dyn Fn(PublicReceipt) + Send + Sync>>,
 }
-impl Broker {
-    /// Private owner entry. The platform adapter must call with real owner
-    /// Context, not deserialize it from external IPC or allow arbitrary app ID.
+impl Broker<Client> {
+    /// Existing independently owned socket fixture/entry. The shared Provider
+    /// actor uses prepare_with_api rather than opening another local client.
     async fn prepare(context: Context, request: Request, source: File,
                      expected_registration: AppRegistrationBinding,
                      stop: Arc<AtomicBool>) -> Result<Self, String> {
         if !valid_id(&context.account_id) || request.account != context.account_id ||
             !valid_id(&request.device) { return Err(CHANGED.into()); }
-        let offer = TransferOffer { id:request.offer_id.clone(), file_name:request.name.clone(),
-            size:request.size, sha256:request.sha256.clone() };
-        offer.validate().map_err(describe)?;
+        let offer = validated_offer(&request)?;
         let client = Client::connect_to_endpoint(APP_ID, context.endpoint.clone()).await.map_err(describe)?;
         let scope = operation_driver::live_scope(&client, &context).await?;
+        Self::prepare_verified_with_api(client, &context.config_dir, scope, request, offer, source,
+            expected_registration, stop).await
+    }
+}
+impl<A: DirectFileApi> Broker<A> {
+    /// The actual retained in-process Provider constructs this owner with its
+    /// exact private config directory, captured account/device/generation
+    /// marker, reviewed registration and trusted descriptor. Never deserialize
+    /// any of those from an external request. Same broker, no new transport.
+    async fn prepare_verified_with_api(client: A, config_dir: &Path, scope: Scope,
+                     request: Request, offer: TransferOffer, source: File,
+                     expected_registration: AppRegistrationBinding,
+                     stop: Arc<AtomicBool>) -> Result<Self, String> {
+        if !valid_id(&scope.account_id) || !valid_id(&scope.device_id) ||
+            !valid_id(&scope.endpoint_marker) || request.account != scope.account_id ||
+            !valid_id(&request.device) { return Err(CHANGED.into()); }
         let registration = client.app_registration_binding().await.map_err(describe)?
             .ok_or("Centeral's original file-transfer registration is unavailable")?;
         registration.validate_for(APP_ID).map_err(describe)?;
@@ -254,7 +328,7 @@ impl Broker {
         // debts as part of a fresh request.
         require_original(&client, &scope, &registration, &request).await?;
         if stop.load(Ordering::Acquire) { return Err("Cancelled".into()); }
-        let (root, lock) = history(&context)?;
+        let (root, lock) = history(config_dir, &scope.account_id)?;
         let receipts = root.join("direct-receipts");
         create_tree(&receipts)?;
         let receipt_root = receipts.join(&offer.id);
@@ -282,6 +356,27 @@ impl Broker {
             return Err(error);
         }
         Ok(actor)
+    }
+
+    /// Set the single local observation callback after actual Prepared is
+    /// durably retained. Caller disconnect may stop observing, but callback
+    /// failure must not abort the original accepted actor.
+    fn observe(&mut self, report: Arc<dyn Fn(PublicReceipt) + Send + Sync>) {
+        report(PublicReceipt::from(&self.status()));
+        self.report = Some(report);
+    }
+
+    /// Shared settlement of the original retained actor. The in-process
+    /// owner supplies an explicit actor-owned stop token; no process-global
+    /// SIGINT listener in this path and no inferred remote rollback.
+    async fn finish_retained(&mut self, result: Result<(), String>) -> Result<(), String> {
+        if result.is_err() && self.stop.load(Ordering::Acquire) {
+            let _ = self.stop_original().await;
+        }
+        if let Some(report) = &self.report {
+            report(PublicReceipt::from(&self.status()));
+        }
+        result
     }
 
     fn status(&self) -> Receipt { self.receipt.clone() }
@@ -422,7 +517,7 @@ impl Broker {
         }
         self.route_current().await?;
         self.record(State::ReceiverSaved)?;
-        self.original_current().await?;
+        self.client.verify_retirement(&self.receipt.scope,&self.receipt.registration,&self.receipt.request.device,self.receipt.request.peer_added_at).await?;
         operation_driver::settle_transfer(&self.journal, &self.client, &self.receipt.scope,
             &self.receipt.offer.id).await?;
         self.retire_stage()?;
@@ -448,7 +543,7 @@ impl Broker {
         if !self.stop.load(Ordering::Acquire) || self.receipt.status != State::Unresolved {
             return Err(UNKNOWN.into());
         }
-        self.original_current().await?;
+        self.client.verify_retirement(&self.receipt.scope,&self.receipt.registration,&self.receipt.request.device,self.receipt.request.peer_added_at).await?;
         operation_driver::settle_transfer(&self.journal, &self.client,
             &self.receipt.scope, &self.receipt.offer.id).await?;
         self.record(State::LocalStopped)
@@ -524,7 +619,7 @@ async fn original_endpoint(reviewed_client: &Client) -> Result<(centeral_sdk::En
     if !check.shares_pinned_provider_generation(reviewed_client) { return Err(CHANGED.into()); }
     Ok((endpoint, check))
 }
-fn review_id(owner: &str, account: &str, peer: &str, peer_added_at: u64,
+pub(crate) fn review_id(owner: &str, account: &str, peer: &str, peer_added_at: u64,
              registration: &AppRegistrationBinding) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let encoded = serde_json::to_vec(&(owner, account, peer, peer_added_at, registration)).map_err(describe)?;
@@ -584,16 +679,28 @@ pub async fn send_reviewed_descriptor(
         Ok(broker) => broker,
         Err(error) => { signal.abort(); return Err(error); }
     };
-    let report = Arc::new(report);
-    report(PublicReceipt::from(&broker.status()));
-    broker.report = Some(report.clone());
+    broker.observe(Arc::new(report));
     let result = broker.run().await;
     signal.abort(); // only the idle signal listener; never the transfer actor
-    if result.is_err() && stop.load(Ordering::Acquire) {
-        let _ = broker.stop_original().await;
-    }
-    report(PublicReceipt::from(&broker.status()));
-    result
+    broker.finish_retained(result).await
+}
+
+/// In-process provider actor entry: one reviewed peer, original durable
+/// journal, exact offer and already-owned source descriptor. All authority
+/// and the private config root are supplied by the typed local owner, never
+/// by a client frame. No self-Client or independent worker process.
+pub(crate) async fn run_native_direct_file<A: DirectFileApi>(
+    api:A, private_config:&Path, scope:Scope, peer:String, peer_added_at:u64,
+    registration:AppRegistrationBinding, offer:TransferOffer, source:File,
+    stop:Arc<AtomicBool>, report:Arc<dyn Fn(PublicReceipt)+Send+Sync>,
+)->Result<(),String>{
+    let request=Request{offer_id:offer.id.clone(),account:scope.account_id.clone(),device:peer,
+        peer_added_at,name:offer.file_name.clone(),size:offer.size,sha256:offer.sha256.clone()};
+    if validated_offer(&request)?!=offer{return Err(CHANGED.into());}
+    let mut actor=Broker::prepare_verified_with_api(api,private_config,scope,request,offer,source,registration,stop).await?;
+    actor.observe(report);
+    let result=actor.run().await;
+    actor.finish_retained(result).await
 }
 
 #[cfg(test)]
@@ -936,7 +1043,7 @@ pub async fn original_status(
     read_exact_status(&root, account, peer, peer_added_at, offer_id, &current[0].id)
 }
 
-fn read_exact_status(root: &Path, account: &str, peer: &str, peer_added_at: u64,
+pub(crate) fn read_exact_status(root: &Path, account: &str, peer: &str, peer_added_at: u64,
     offer_id: &str, local_device: &str) -> Result<PublicReceipt, String> {
     let uid = rustix::process::geteuid().as_raw();
     // Reject replaced/disallowed final directory or record. This isn't a

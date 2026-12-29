@@ -240,11 +240,14 @@ class WorkspaceChromeRailInsetsTest {
             fun removeButton() = devices.view.tree().filterIsInstance<NativeMaterialButtonView>()
                 .single { it.label.getText() == "Remove" }
             bindDevices()
+            chrome.page.removeAllViews()
+            chrome.page.addView(ui.scroll(devices.view))
+            await("Retained device action mounts in the actual page") { removeButton().isShown && removeButton().isLaidOut }
             val original = removeButton()
             bindDevices()
             assertSame(original, removeButton())
             assertEquals("Remove Desktop", original.contentDescription)
-            original.performClick()
+            assertTrue(original.performClick())
             assertEquals(listOf("b"), removed)
         }
     }
@@ -261,12 +264,17 @@ class WorkspaceChromeRailInsetsTest {
         var removed: String? = null
         MainRootSavedApps(ui).use { apps ->
             apps.bind(snapshot, true) { removed = it }
+            chrome.page.removeAllViews()
+            chrome.page.addView(ui.scroll(apps.view))
+            await("Saved app action mounts in the actual page") {
+                apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single().let { it.isShown && it.isLaidOut }
+            }
             val button = apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single()
             assertEquals("Delete saved data for Keyboard", button.contentDescription)
             val labels = apps.view.tree().filterIsInstance<ParagraphView>().map { it.getText() }.toList()
             assertTrue("Remote account app data stays visible without local registration", "Remote app" in labels)
             assertFalse("Raw transport registrations must not appear", "Sync" in labels)
-            button.performClick()
+            assertTrue(button.performClick())
             assertEquals("example.keyboard", removed)
         }
     }
@@ -590,20 +598,22 @@ class WorkspaceChromeRailInsetsTest {
         insets()
         await("The shared header is fully measured") {
             root.tree().filterIsInstance<smallthingz.ui.reverb.ReverbTitledTopBarLayout>()
-                .single().isLaidOut
+                .single { it.isShown }.isLaidOut
         }
         assertEquals("MySync", root.text("MySync").getText())
         assertFalse(root.tree().filterIsInstance<NativeMaterialButtonView>().any {
             it.isShown && (it.label.getText().contains("Choose section") ||
                 it.label.getText() in listOf("Devices", "Apps"))
         })
-        val header = root.tree().filterIsInstance<smallthingz.ui.reverb.ReverbTitledTopBarLayout>().single()
+        val header = root.tree().filterIsInstance<smallthingz.ui.reverb.ReverbTitledTopBarLayout>().single { it.isShown }
         assertVisible(header)
         val settings = root.tree().filterIsInstance<ReverbToolbarActionView>().single {
             it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()?.contentDescription?.toString() == "Settings"
         }
         assertTrue(settings.accessibilityAction.performClick())
-        frame()
+        await("Shared settings header replaces the overview header") {
+            !header.isShown && root.tree().filterIsInstance<ReverbSettingsTopBar>().single().isShown
+        }
         assertEquals(listOf(MobileTab.Account), selections)
         assertFalse(header.isShown)
         assertTrue(root.tree().filterIsInstance<ReverbSettingsTopBar>().single().isShown)

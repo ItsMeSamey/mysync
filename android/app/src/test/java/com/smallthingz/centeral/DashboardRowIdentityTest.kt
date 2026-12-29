@@ -391,8 +391,8 @@ class DashboardRowIdentityTest {
                 assertSame(darkOption, option(controller, dark))
                 assertEquals(originalMode, preferences.getString(preference, null))
 
-                val search = nodes(settings).filterIsInstance<EditText>().single()
-                focus(controller, search)
+                // Settings has no search field; exercise the real retained theme control.
+                focus(controller, darkOption)
                 val dispatcher = activity.onBackPressedDispatcher
                 dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_LEFT))
                 dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.65f, BackEventCompat.EDGE_LEFT))
@@ -401,7 +401,7 @@ class DashboardRowIdentityTest {
                 awaitFrame(controller, "gesture cancellation restores the dark draft in place") {
                     settings.translationX == 0f && option(controller, dark) === darkOption && darkOption.isChecked
                 }
-                assertSame(search, settings.findFocus())
+                assertSame(darkOption, settings.findFocus())
                 assertFalse(activityNodes(controller).any { hasText(it, "Press Back again to discard appearance changes.") })
                 assertEquals(originalMode, preferences.getString(preference, null))
 

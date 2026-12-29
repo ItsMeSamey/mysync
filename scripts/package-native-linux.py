@@ -470,7 +470,7 @@ def assemble(args) -> None:
     # preset, dependency link, account material, or invocation.
     stage_service_payload(collector, payload, receipt)
     collector.copy(SOURCE / "native-desktop.desktop", payload / "usr/share/applications/centeral.desktop")
-    collector.copy(ROOT / "desktop-native/centeral.svg", payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
+    collector.copy(ROOT / "desktop-native/centeral-desktop.svg", payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
     notices = args.output / "notices"
     collector.package_project_notices(notices)
     collector.package_selected_dependency_notices(selected, notices)

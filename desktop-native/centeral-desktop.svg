@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
+  <defs>
+    <linearGradient id="centeral" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#a5d3f6"/>
+      <stop offset="1" stop-color="#559ad4"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#centeral)" d="M30 30H51V45L63 57H78V78H57V63L45 51H30Z"/>
+</svg>

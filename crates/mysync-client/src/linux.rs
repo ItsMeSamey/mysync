@@ -377,8 +377,6 @@ impl RetainedSession {
 }
 mod control;
 pub use control::*;
-mod control_file;
-pub use control_file::*;
 mod folders;
 pub use folders::*;
 
@@ -585,6 +583,9 @@ macro_rules! require_client {
     };
 }
 mod mail_owner;
+
+mod control_file;
+pub use control_file::*;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mysync_v1_keyboard_offer(

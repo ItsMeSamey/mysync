@@ -18,6 +18,14 @@ import org.robolectric.annotation.Config
 class LocalVolatileResumeTest {
     @Test fun exactVolatileNonceScreenAndOwnerRetirement() {
         val app = RuntimeEnvironment.getApplication()
+        if (android.os.Build.VERSION.SDK_INT < 33) {
+            // Config.NONE synthetic app omits the AndroidX merged-manifest
+            // app-owned signature permission. The real app manifest declares
+            // and uses it; model that existing OS grant, not a user prompt.
+            val permission = "${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+            shadowOf(app).grantPermissions(android.os.Process.myPid(), android.os.Process.myUid(), permission)
+            assertEquals(android.content.pm.PackageManager.PERMISSION_GRANTED, app.checkSelfPermission(permission))
+        }
         val keys = shadowOf(app.getSystemService(KeyguardManager::class.java)!!)
         val power = shadowOf(app.getSystemService(PowerManager::class.java)!!)
         val users = shadowOf(app.getSystemService(UserManager::class.java)!!)

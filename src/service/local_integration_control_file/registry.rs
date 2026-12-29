@@ -45,6 +45,7 @@ struct Entry {
     owner: ControlReviewedFileOwner,
     offer: TransferOffer,
     origin: DesktopPeerLease,
+    generation:String,
     stop: Arc<AtomicBool>,
     progress: Arc<StdMutex<Progress>>,
     worker: JoinHandle<Result<(),String>>,
@@ -123,6 +124,8 @@ impl Registry {
             .ok_or("Original Control file actor is not retained")?;
         let state=service.state.lock().await;
         if !exact_current_local(service,&state,&snapshot.account,&snapshot.local)
+            || snapshot.provider_generation.as_deref()!=Some(entry.generation.as_str())
+            || state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation))!=Some(entry.generation.as_str())
             || !io.same_original_peer(&entry.origin){return Err("Original Control file cancellation owner changed".into());}
         let mut progress=entry.progress.lock().map_err(|_|"Original Control file observation unavailable")?;
         control_file_live(io)?;
@@ -158,12 +161,13 @@ impl Registry {
         });
         let worker_service=service.clone();let worker_owner=owner.clone();let worker_offer=offer.clone();
         let worker_stop=stop.clone();
+        let worker_generation=generation.clone();
         let worker=tokio::spawn(async move {
             let _retention=retention;
-            run_native_control_file(worker_service,worker_owner,worker_offer,generation,endpoint,
+            run_native_control_file(worker_service,worker_owner,worker_offer,worker_generation,endpoint,
                 &private_config,source,worker_stop,report).await
         });
-        *slot=Some(Entry{owner,offer,origin,stop,progress,worker});
+        *slot=Some(Entry{owner,offer,origin,generation,stop,progress,worker});
         // Only reservation of the original provider actor. Durable receipt,
         // remote acceptance and bytes are separate actual observations.
         Ok(Reply::Applied)
@@ -194,6 +198,7 @@ pub(in crate::service) async fn serve(
                 let command=ControlFileMetadataCommand::read(io).map_err(str::to_owned)?;
                 crate::service::desktop_resource_fd::require_eof(io).map_err(|_|"Original Control file frame invalid")?;
                 let snapshot=ControlFileSnapshot::capture(&service,account,local,matches!(command,ControlFileMetadataCommand::Review(_)),io).await?;
+                if snapshot.provider_generation!=generation{return Err("Original Control file provider generation changed".into());}
                 let bytes=match command {
                     ControlFileMetadataCommand::Roster=>snapshot.roster().encode(local).map_err(str::to_owned)?,
                     ControlFileMetadataCommand::Review(selection)=>snapshot.review(&selection)?.review.into_bytes(),
@@ -205,16 +210,21 @@ pub(in crate::service) async fn serve(
                 let command=ControlFileAction::read(io).map_err(str::to_owned)?;
                 match command {
                     ControlFileAction::Start{selection,review,offer}=>{
-                        let observed=ControlFileSnapshot::capture(&service,account,local,true,io).await?.review(&selection)?;
+                        let snapshot=ControlFileSnapshot::capture(&service,account,local,true,io).await?;
+                        if snapshot.provider_generation!=generation{return Err("Original Control file provider generation changed".into());}
+                        let observed=snapshot.review(&selection)?;
                         if observed.review!=review{return Err("Original Control file review changed".into());}
                         let descriptor=io.recv_control_source_fd(offer.size).map_err(|_|"Original Control source descriptor invalid")?;
-                        let owner=ControlFileSnapshot::capture(&service,account,local,true,io).await?.review(&selection)?;
+                        let snapshot=ControlFileSnapshot::capture(&service,account,local,true,io).await?;
+                        if snapshot.provider_generation!=generation{return Err("Original Control file provider generation changed".into());}
+                        let owner=snapshot.review(&selection)?;
                         if owner.review!=review{return Err("Original Control file review changed".into());}
-                        registry.start(&service,owner,offer,generation.ok_or("Original Control provider generation unavailable")?,config,descriptor,io).await
+                        registry.start(&service,owner,offer,generation.clone().ok_or("Original Control provider generation unavailable")?,config,descriptor,io).await
                     }
                     ControlFileAction::Cancel{selection,offer_id}=>{
                         crate::service::desktop_resource_fd::require_eof(io).map_err(|_|"Original Control file frame invalid")?;
                         let snapshot=ControlFileSnapshot::capture(&service,account,local,false,io).await?;
+                        if snapshot.provider_generation!=generation{return Err("Original Control file provider generation changed".into());}
                         registry.cancel(&service,snapshot,&selection,&offer_id,io).await
                     }
                 }
@@ -223,6 +233,12 @@ pub(in crate::service) async fn serve(
         }
     }.await;
     let reply=match result{Ok(reply)=>reply,Err(_)=>Reply::Rejected};
+    control_file_live(io)?;
+    let state=service.state.lock().await;
+    if !exact_current_local(&service,&state,account,local)
+        || state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation))!=generation.as_deref(){
+        return Err("Original Control file provider generation changed".into());
+    }
     control_file_live(io)?;
     resource_exchange::write_reply(io,&reply).map_err(str::to_owned)
 }

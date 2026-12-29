@@ -31,6 +31,7 @@ pub(in crate::service) struct ControlFileSnapshot {
     owner: String,
     devices: Vec<DeviceRecord>,
     registration: Option<AppRegistrationBinding>,
+    provider_generation:Option<String>,
 }
 
 /// Original reviewed file actor binding. Metadata alone is not the
@@ -144,6 +145,8 @@ impl ControlFileSnapshot {
             owner,
             devices,
             registration,
+            provider_generation:state.session_write_generation.as_ref().and_then(|generation|
+                generation.current_for(&service.provider_write_generation)).map(str::to_owned),
         })
     }
 
@@ -245,7 +248,8 @@ impl ControlFileSnapshot {
         // If the caller's original roster/owner or peer incarnation changed
         // while reading, no old receipt is attributed to the new selection.
         let now = Self::capture(service, &self.account, &self.local, false, io).await?;
-        if now.owner != self.owner || now.selected(selection)?.added_at != peer_added_at {
+        if now.owner != self.owner || now.provider_generation!=self.provider_generation
+            || now.selected(selection)?.added_at != peer_added_at {
             return Err("Original Control file owner changed".into());
         }
         let observation = ControlFileObservation::Durable(typed_control_file_receipt(receipt)?);

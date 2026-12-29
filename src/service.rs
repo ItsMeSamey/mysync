@@ -553,6 +553,8 @@ pub use android_upload_session_owner::{AndroidUploadOpenNotice,AndroidUploadWork
 pub use android_upload_host_actor::{AndroidUploadHostActor,AndroidUploadObservedGrant,AndroidUploadObservationNotice,AndroidUploadObservationOutcome,AndroidUploadOwnerJoinReceipt,AndroidUploadNativeEvent};
 #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
 mod android_upload_discovery;
+#[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+mod read_wake;
 mod own_account_folder_request;
 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
 mod folder_upload_android_root;
@@ -568,6 +570,8 @@ pub use android_upload_platform_review::{AndroidUploadPlatformReview, AndroidUpl
 mod folder_upload_android_journal;
 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
 mod legacy_folder_platform;
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+pub use folder_read_platform::FolderReadWakeHost;
 pub use folder_read_platform::{
     FolderExportIdentity, FolderHostEvents, FolderPolicyRootProof, FolderProviderClosure,
     FolderReadController, FolderReadLease, FolderRetirementOutcome, FolderRootReview,
@@ -950,12 +954,16 @@ enum PeerFrame {
         folder_action_report_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         android_upload_discovery_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        reviewed_read_wake_v1: bool,
         account_public_key: String,
         device_id: String,
         device_name: String,
         platform: String,
         signature: String,
     },
+    ReviewedReadWakeQueryV1 {query:centeral_sdk::read_wake::Query},
+    ReviewedReadWakeReplyV1 {reply:centeral_sdk::read_wake::Reply},
     AndroidUploadOnlyDiscoveryQueryV1 {query:centeral_sdk::android_upload_only::DiscoveryQuery},
     AndroidUploadOnlyDiscoveryReplyV1 {reply:centeral_sdk::android_upload_only::DiscoveryReply},
     ReplayWindowV1 { token: u64, reply: bool },
@@ -4321,6 +4329,8 @@ pub struct CenteralService {
     managed_peer_reports: Arc<managed_peer_reports::Runtime>,
 #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
     android_upload_discovery:Arc<android_upload_discovery::Runtime>,
+#[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+    read_wake:Arc<read_wake::Runtime>,
 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
     android_upload_host:Arc<std::sync::Mutex<Option<Arc<android_upload_discovery_host::NativeHostEndpoint>>>>,
     #[cfg(test)]
@@ -4664,6 +4674,8 @@ impl CenteralService {
             managed_peer_reports: Arc::default(),
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
             android_upload_discovery:Arc::default(),
+            #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+            read_wake:Arc::default(),
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             android_upload_host:Arc::default(),
             #[cfg(test)]
@@ -5206,6 +5218,16 @@ impl CenteralService {
                 self.receive_lan_refresh(peer, control).await;
                 return;
             }
+            PeerFrame::ReviewedReadWakeQueryV1{query}=>{
+                #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                {let state=self.state.lock().await;self.read_wake.receive_query(self,&state,peer,query.clone());}
+                return;
+            }
+            PeerFrame::ReviewedReadWakeReplyV1{reply}=>{
+                #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
+                {let state=self.state.lock().await;self.read_wake.receive_reply(self,&state,peer,reply.clone());}
+                return;
+            }
             PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 {query}=>{
                 #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
                 {
@@ -5275,6 +5297,7 @@ impl CenteralService {
                 completed_folder_view_v1,
                 folder_action_report_v1,
                 android_upload_discovery_v1,
+                reviewed_read_wake_v1,
             } => {
                 if verify_account_hello(
                     peer,
@@ -5462,6 +5485,7 @@ impl CenteralService {
                     {
                         let state=self.state.lock().await;
                         self.android_upload_discovery.authenticated_hello(self,&state,peer,*android_upload_discovery_v1&&trusted&&same_account);
+                        self.read_wake.hello(self,&state,peer,*reviewed_read_wake_v1&&trusted&&same_account);
                     }
                     if mapping_inserted {
                         self.notify_authenticated_route_changed(peer, account_public_key)
@@ -6216,7 +6240,9 @@ impl CenteralService {
             | PeerFrame::DevicePairApproved { .. }
             | PeerFrame::DevicePairDenied { .. }
             | PeerFrame::DevicePairCommitted => return,
-            PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 { .. }
+            PeerFrame::ReviewedReadWakeQueryV1 { .. }
+            | PeerFrame::ReviewedReadWakeReplyV1 { .. }
+            | PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 { .. }
             | PeerFrame::AndroidUploadOnlyDiscoveryReplyV1 { .. }
             | PeerFrame::FolderActionReportQueryV1 { .. }
             | PeerFrame::FolderActionReportReplyV1 { .. }
@@ -8928,6 +8954,7 @@ impl CenteralService {
                 managed_folder_run_v1: true,
                 completed_folder_view_v1: true,
                 folder_action_report_v1: true,
+                reviewed_read_wake_v1:cfg!(all(feature="mesh-core",any(target_os="android",target_os="linux"))),
                 android_upload_discovery_v1: {
                     #[cfg(test)]{self.android_upload_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
                     #[cfg(not(test))]{false}
@@ -21595,7 +21622,7 @@ impl Drop for ServiceRuntimeTasks {
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-            service.android_upload_discovery.stop();
+            {service.android_upload_discovery.stop();service.read_wake.stop();}
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
@@ -21709,7 +21736,7 @@ impl ServiceRuntime {
                 if let Some(service) = &tasks.managed_service {
                     service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-            service.android_upload_discovery.stop();
+            {service.android_upload_discovery.stop();service.read_wake.stop();}
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
                     #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
@@ -21870,7 +21897,7 @@ impl ServiceRuntimeTasks {
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-            service.android_upload_discovery.stop();
+            {service.android_upload_discovery.stop();service.read_wake.stop();}
             #[cfg(all(feature = "mesh-core", any(target_os = "android", all(test, target_os = "linux"))))]
             if let Some(host)=service.android_upload_host.lock().ok().and_then(|host|host.clone()){host.stop_native_admission();}
         }
@@ -33043,6 +33070,7 @@ mod tests {
             completed_folder_view_v1: false,
             folder_action_report_v1: false,
             android_upload_discovery_v1: false,
+            reviewed_read_wake_v1:false,
         })
         .unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
@@ -54463,6 +54491,7 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
         completed_folder_view_v1: false,
         folder_action_report_v1: false,
         android_upload_discovery_v1: false,
+            reviewed_read_wake_v1:false,
         account_public_key: account_id.clone(),
         device_id: device_id.clone(),
         device_name: device_name.into(),

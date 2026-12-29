@@ -811,3 +811,120 @@ mod tests {
 #[cfg(all(test, feature = "mesh-core", target_os = "linux"))]
 #[path = "folder_read_guarded_requester_tests.rs"]
 pub(super) mod guarded_requester_tests;
+
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+pub struct FolderReadWakeHost{controller:FolderReadController,original:super::read_wake::HostToken}
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+impl FolderReadController{
+    pub async fn retire_cold_reviewed_read(&self,identity:FolderExportIdentity,old_instance:&str,proof:FolderPolicyRootProof)->Result<bool>{
+        self.active()?;
+        let approved=identity.approved()?;
+        self.service.retire_cold_read(&approved,old_instance,&proof.digest).await
+    }
+    pub async fn attach_read_wake_host(&self,account:&str,device:&str)->Result<FolderReadWakeHost>{
+        self.active()?;
+        let state=self.service.state.lock().await;
+        if state.local_public_key!=account||state.current_device_id!=device{return Err("Original READ wake owner changed".into())}
+        let original=self.service.read_wake.attach()?;
+        drop(state);self.active()?;
+        Ok(FolderReadWakeHost{controller:self.clone(),original})
+    }
+}
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+impl FolderReadWakeHost{
+    pub async fn next(&self)->Result<Option<centeral_sdk::read_wake::Query>>{
+        self.controller.active()?;
+        let q=self.controller.service.read_wake.next(&self.controller.service,&self.original).await?;
+        self.controller.active()?;Ok(q)
+    }
+    pub async fn complete(&self,id:&str,hint:centeral_sdk::read_wake::Outcome,observed:Option<&FolderExportIdentity>)->Result<()>{
+        self.controller.active()?;
+        let observed=observed.map(FolderExportIdentity::approved).transpose()?;
+        self.controller.service.read_wake.complete(&self.controller.service,&self.original,id,hint,observed).await
+    }
+}
+
+#[cfg(all(test,feature="mesh-core",target_os="linux"))]
+mod reviewed_read_cold_tests {
+    use super::*;
+    use crate::service::start_with_pairing_and_device_identity_at;
+    use centeral_sdk::{live_folder_policy::{FolderGrant,FolderPrincipal,FolderRights},
+        protocol::{AppRegistration,ResourceRegistration,ResourceKind}};
+    use std::collections::BTreeMap;
+    use sha2::{Digest,Sha256};
+
+    fn owned_identity(dir:&std::path::Path)->([u8;32],String,String){
+        let seed:[u8;32]=Sha256::digest(dir.as_os_str().as_encoded_bytes()).into();
+        let account=hex::encode(peeroxide::KeyPair::from_seed(seed).public_key);
+        let device=hex::encode(peeroxide::KeyPair::from_seed(Sha256::digest(seed).into()).public_key);
+        (seed,account,device)
+    }
+    #[tokio::test]
+    #[ignore="owned child provider only"]
+    async fn cold_read_original_child()->Result<()>{
+        let dir=std::path::PathBuf::from(std::env::var_os("CENTERAL_COLD_READ_FIXTURE").ok_or("Owned fixture required")?);
+        let mode=std::env::var("CENTERAL_COLD_READ_MODE").map_err(|_|"Owned mode required")?;
+        assert!(matches!(mode.as_str(),"abrupt"|"graceful"));
+        let root=dir.join("store");
+        let endpoint=dir.join("runtime/centeral/endpoint.json");
+        std::fs::create_dir_all(endpoint.parent().ok_or("Fixture endpoint parent absent")?).map_err(|e|e.to_string())?;
+        let (seed,account,device)=owned_identity(&dir);
+        let runtime=start_with_pairing_and_device_identity_at(root,None,Some(account.clone()),Some(seed),Some(device.clone()),&endpoint).await?;
+        let app=centeral_sdk::read_wake::APP;
+        let controller=runtime.folder_read_controller()?;
+        // Trusted actual service setup. Native raw APP fence is not relaxed
+        // for this owned cold-provider fixture.
+        if !matches!(controller.service.handle(app,Request::RegisterApp(AppRegistration{
+            display_name:"Shared folders".into(),protocols:vec![centeral_sdk::live_folder::PROTOCOL.into()]
+        })).await,Response::App(_)){return Err("Owned cold fixture registration failed".into());}
+        let Response::Resource(resource)=controller.service.handle(app,Request::RegisterResource(ResourceRegistration{
+            id:"owned-cold-read".into(),display_name:"Owned cold READ".into(),kind:ResourceKind::BlobStore,metadata:BTreeMap::new()
+        })).await else{return Err("Owned cold fixture resource failed".into());};
+        let identity=FolderExportIdentity{id:"a".repeat(32),revision:1,account:account.clone(),device,app:app.into(),resource:resource.key.clone(),
+            public_key:resource.public_key.clone(),root_identity:"b".repeat(32)};
+        let instance=controller.provider_instance().to_string();
+        assert_ne!(instance,controller.service.persistent_forward_instance);
+        let mut review=controller.prepare_with_policy_root(identity.clone(),FolderPolicyRootProof::saf_document_tree("owned.fixture","tree","tree")?).await?;
+        let read=FolderRights{read:true,write:false};
+        review.preview_policy(FolderPolicy{version:1,ceiling:read,grants:vec![FolderGrant{principal:FolderPrincipal::Account{account},rights:read}]}).await?;
+        let lease=controller.approve(review).await?;lease.publish().await?;
+        let receipt=serde_json::to_vec(&(instance,resource.key,resource.public_key)).map_err(|e|e.to_string())?;
+        use std::io::Write;
+        let mut file=std::fs::File::create(dir.join("published.json")).map_err(|e|e.to_string())?;
+        file.write_all(&receipt).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
+        // Abrupt process exit intentionally skips all Rust/runtime destructors.
+        if mode=="abrupt"{std::process::exit(0)}
+        drop(lease);drop(controller);runtime.shutdown().await;Ok(())
+    }
+    #[tokio::test]
+    async fn cold_read_exact_previous_provider_scope_and_root()->Result<()>{
+        for mode in ["abrupt","graceful"]{
+            let dir=tempfile::tempdir().map_err(|e|e.to_string())?;
+            let directory=dir.path();
+            let (seed,account,device)=owned_identity(directory);
+            let status=std::process::Command::new(std::env::current_exe().map_err(|e|e.to_string())?)
+                .args(["--exact","service::folder_read_platform::reviewed_read_cold_tests::cold_read_original_child","--ignored","--nocapture"])
+                .env("CENTERAL_COLD_READ_FIXTURE",directory).env("CENTERAL_COLD_READ_MODE",mode)
+                .status().map_err(|e|e.to_string())?;
+            assert!(status.success(),"Original child failed");
+            let (instance,resource,public_key):(String,ResourceKey,String)=serde_json::from_slice(
+                &std::fs::read(directory.join("published.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            let identity=FolderExportIdentity{id:"a".repeat(32),revision:1,account:account.clone(),device:device.clone(),app:centeral_sdk::read_wake::APP.into(),
+                resource,public_key,root_identity:"b".repeat(32)};
+            let endpoint=directory.join("runtime/centeral/endpoint.json");
+            let runtime=start_with_pairing_and_device_identity_at(directory.join("store"),None,Some(account),Some(seed),Some(device),&endpoint).await?;
+            let controller=runtime.folder_read_controller()?;
+            assert_ne!(controller.provider_instance(),instance);
+            assert!(controller.retire_cold_reviewed_read(identity.clone(),&"f".repeat(32),
+                FolderPolicyRootProof::saf_document_tree("owned.fixture","tree","tree")?).await.is_err());
+            assert!(controller.retire_cold_reviewed_read(identity.clone(),&instance,
+                FolderPolicyRootProof::saf_document_tree("owned.fixture","different","different")?).await.is_err());
+            let old=controller.retire_cold_reviewed_read(identity.clone(),&instance,FolderPolicyRootProof::saf_document_tree("owned.fixture","tree","tree")?).await?;
+            assert_eq!(old,mode=="abrupt","Only abrupt active original grants continuity evidence");
+            let replay=controller.retire_cold_reviewed_read(identity,&instance,FolderPolicyRootProof::saf_document_tree("owned.fixture","tree","tree")?).await?;
+            assert!(!replay,"Already retired original cannot mint new reattachment proof");
+            drop(controller);runtime.shutdown().await;
+        }
+        Ok(())
+    }
+}

@@ -15,6 +15,8 @@ pub(super) struct StoredPolicy {
     retired: bool,
     #[serde(default)]
     durable_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed_folder_instance: Option<String>,
 }
 pub(super) fn deserialize_policies<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -38,6 +40,10 @@ pub(super) fn deserialize_policies<'de, D: Deserializer<'de>>(
                             || !value
                                 .bytes()
                                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                    || record.reviewed_folder_instance.as_ref().is_some_and(|value| {
+                        record.durable_root.is_none() || value.len()!=32 ||
+                            !value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                     })
                     || key != identity_scope(&record.scope, record.durable_root.as_deref())
                 {
@@ -257,6 +263,46 @@ fn mode(state: &ServiceState, instance: &str, export: &ApprovedExport) -> Folder
         }
         _ => FolderPolicyMode::LegacyReadOnly,
     }
+}
+/// Wake readiness requires the exact current own-account explicit READ and platform root.
+#[cfg(all(feature="mesh-core",any(target_os="linux",target_os="android")))]
+pub(super) fn read_wake_own_read(state:&ServiceState,instance:&str,export:&ApprovedExport,durable_root:&str)->bool{
+    let expected=scope(instance,export);
+    let mut rows=state.folder_policies.iter().filter(|(_,row)|row.scope==expected);
+    let Some((key,row))=rows.next()else{return false};
+    let read=FolderRights{read:true,write:false};
+    rows.next().is_none()&&!row.retired&&row.revision>0&&row.policy.validate().is_ok()&&
+        row.durable_root.as_deref()==Some(durable_root)&&*key==identity_scope(&row.scope,Some(durable_root))&&
+        row.policy.ceiling==read&&matches!(row.policy.grants.as_slice(),
+            [FolderGrant{principal:FolderPrincipal::Account{account},rights}] if account==&export.account&&*rights==read)&&
+        !state.groups.iter().any(|group|group.resources.contains(&export.resource))&&
+        allows_read(state,instance,export,&export.account)
+}
+/// Cold proof is cleanup-only and binds the exact previous Provider scope,
+/// one unique original durable policy and physical root, never a new grant.
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+pub(super) fn cold_read_policy(state:&ServiceState,current_instance:&str,current_folder_instance:&str,old_instance:&str,export:&ApprovedExport,root:&str)->Result<(String,bool),String>{
+    if old_instance.len()!=32||old_instance==current_folder_instance||root.len()!=64{return Err("Original cold READ epoch invalid".into())}
+    let mut rows=state.folder_policies.iter().filter(|(_,row)|family(row,export)&&row.scope.target.export_id==export.id&&row.scope.target.export_revision==export.revision);
+    let (key,row)=rows.next().ok_or("Original cold READ policy unavailable")?;
+    let read=FolderRights{read:true,write:false};
+    if rows.next().is_some()||row.reviewed_folder_instance.as_deref()!=Some(old_instance)||
+        row.scope.target.provider_instance==current_instance||
+        row.scope!=scope(&row.scope.target.provider_instance,export)||row.revision==0||row.policy.validate().is_err()||
+        row.durable_root.as_deref()!=Some(root)||*key!=identity_scope(&row.scope,Some(root))||row.policy.ceiling!=read||
+        !matches!(row.policy.grants.as_slice(),[FolderGrant{principal:FolderPrincipal::Account{account},rights}] if account==&export.account&&*rights==read)||
+        state.groups.iter().any(|g|g.resources.contains(&export.resource)){return Err("Original cold READ policy changed".into())}
+    Ok((key.clone(),!row.retired))
+}
+#[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+pub(super) fn retire_cold_read_policy(s:&CenteralService,state:&mut ServiceState,old_instance:&str,export:&ApprovedExport,root:&str)->Result<(),String>{
+    let (key,active)=cold_read_policy(state,&s.persistent_forward_instance,&s.folder_reads.instance,old_instance,export,root)?;
+    if !active{return Ok(())}
+    let previous=state.folder_policies.get(&key).cloned().ok_or("Original cold policy missing")?;
+    let mut next=previous.clone();next.retired=true;next.revision=next.revision.checked_add(1).ok_or("Policy revision exhausted")?;
+    state.folder_policies.insert(key.clone(),next);
+    if let Err(error)=s.persist(state){state.folder_policies.insert(key,previous);return Err(error)}
+    Ok(())
 }
 pub(super) fn allows_read(
     state: &ServiceState,
@@ -587,6 +633,7 @@ impl CenteralService {
                 policy,
                 retired: false,
                 durable_root: durable_root.map(str::to_owned),
+                reviewed_folder_instance: durable_root.map(|_|self.folder_reads.instance.clone()),
             },
         );
         if self.persist(state).is_err() {
@@ -708,6 +755,8 @@ impl CenteralService {
                 .expected_revision
                 .checked_add(1)
                 .ok_or("Folder policy revision exhausted")?;
+            let reviewed_folder_instance=state.folder_policies.get(&key)
+                .and_then(|row|row.reviewed_folder_instance.clone());
             let previous = state.folder_policies.insert(
                 key.clone(),
                 StoredPolicy {
@@ -716,6 +765,7 @@ impl CenteralService {
                     policy: update.policy,
                     retired: false,
                     durable_root,
+                    reviewed_folder_instance,
                 },
             );
             if self.persist(&state).is_err() {
@@ -867,6 +917,7 @@ pub(super) async fn verify_policy_storage(
                     policy: policy.clone(),
                     retired: true,
                     durable_root: None,
+                    reviewed_folder_instance: None,
                 },
             );
         }

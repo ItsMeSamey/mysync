@@ -19,6 +19,7 @@ pub mod folder_run;
 mod framing;
 pub mod host_control;
 pub mod live_folder;
+pub mod read_wake;
 pub mod live_folder_catalog;
 pub mod live_folder_policy;
 pub mod live_folder_request;

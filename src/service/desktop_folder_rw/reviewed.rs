@@ -28,6 +28,10 @@ enum Incoming {
         #[serde(default)]
         reasons: bool,
     },
+    WakeDevice {
+        device_id: String,
+        request_id: String,
+    },
     Open {
         selection: ReadSelection,
         operation: SessionOperationId,
@@ -680,21 +684,31 @@ pub(super) async fn serve(
 ) -> R<()> {
     io.begin_retained()
         .map_err(|_| "browse_original_retained_owner")?;
-    // Version2 requires the actual exact reviewed wake counterpart from
-    // the separately qualified provider branch. Never advertise it here.
-    match receive(io)? {
+    let (version, reasons) = match receive(io)? {
         Some(Incoming::Catalog {
             version: 1,
             reasons: false,
-        }) => {}
+        }) => (1, false),
+        Some(Incoming::Catalog {
+            version: 2,
+            reasons,
+        }) => (2, reasons),
         _ => return Err("browse_version_or_initial_control_unavailable".into()),
-    }
+    };
     let owner = ReviewedOwner::capture(&service, owner, io).await?;
-    let (selected, operation) = loop {
-        let (roots, peers) = owner.catalog(&service, io).await?;
+    let (selected, operation) = 'catalog: loop {
+        let (roots, mut peers) = owner.catalog(&service, io).await?;
+        if version == 2 {
+            for peer in &mut peers {
+                // Advertised approved roots do not prove a currently live
+                // host lease. Only an exact selected Wake receipt can do so.
+                peer["readiness"] = json!("unknown");
+            }
+        }
         send(
             io,
-            json!({"kind":"catalog_begin","version":1,"account":owner.original.account,"local_device":owner.original.local}),
+            json!({"kind":"catalog_begin","version":version,"account":owner.original.account,
+            "local_device":owner.original.local}),
             &[],
         )?;
         for page in peers.chunks(16) {
@@ -704,22 +718,73 @@ pub(super) async fn serve(
             send(io, json!({"kind":"catalog_page","roots":page}), &[])?;
         }
         send(io, json!({"kind":"catalog_end"}), &[])?;
-        match receive(io)? {
-            Some(Incoming::Catalog {
-                version: 1,
-                reasons: false,
-            }) => continue,
-            Some(Incoming::Open {
-                selection,
-                operation,
-            }) => {
-                if !operation.is_valid() || !roots.iter().any(|r| r.selection == selection) {
-                    return Err("browse_selection_changed".into());
+        loop {
+            match receive(io)? {
+                Some(Incoming::WakeDevice {
+                    device_id,
+                    request_id,
+                }) if version == 2 => {
+                    use centeral_sdk::read_wake::{Outcome, Reason, Request, State};
+                    let request = Request {
+                        device_id,
+                        request_id,
+                    };
+                    if !request.valid() {
+                        return Err("browse_wake_shape".into());
+                    }
+                    let selected = {
+                        let state = service.state.lock().await;
+                        owner.verify(&service, &state)?;
+                        live(io)?;
+                        state
+                            .devices
+                            .iter()
+                            .filter(|d| !d.revoked && !d.current && d.id == request.device_id)
+                            .count()
+                            == 1
+                    };
+                    let outcome = if selected {
+                        let receipt = service
+                            .read_wake
+                            .query_admitted(&service, request.clone(), |state| {
+                                owner.verify(&service, state)?;
+                                live(io)
+                            })
+                            .await;
+                        if !receipt.matches(&request) {
+                            return Err("browse_wake_receipt_changed".into());
+                        }
+                        receipt.outcome
+                    } else {
+                        Outcome::new(State::Unavailable, Reason::RouteUnavailable)
+                    };
+                    let mut reply = json!({"kind":"wake_result","device_id":request.device_id,
+                    "request_id":request.request_id,"state":outcome.state});
+                    if reasons {
+                        reply["reason"] = json!(outcome.reason);
+                    }
+                    send(io, reply, &[])?;
+                    // Only an explicit fresh catalog refresh may expose a
+                    // root; readiness alone never creates a reviewed selection.
                 }
-                break (selection, operation);
+                Some(Incoming::Catalog {
+                    version: requested,
+                    reasons: next_reasons,
+                }) if requested == version && next_reasons == reasons => {
+                    continue 'catalog;
+                }
+                Some(Incoming::Open {
+                    selection,
+                    operation,
+                }) => {
+                    if !operation.is_valid() || !roots.iter().any(|r| r.selection == selection) {
+                        return Err("browse_selection_changed".into());
+                    }
+                    break 'catalog (selection, operation);
+                }
+                None | Some(Incoming::Close {}) => return Ok(()),
+                _ => return Err("browse_control_changed".into()),
             }
-            None | Some(Incoming::Close {}) => return Ok(()),
-            _ => return Err("browse_control_changed".into()),
         }
     };
     let deadline = Instant::now() + OP_LIMIT;

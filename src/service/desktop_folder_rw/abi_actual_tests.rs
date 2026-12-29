@@ -265,7 +265,7 @@ async fn broad(pair: &mut OwnedMeshPair, probe: &Probe) -> R<()> {
     r?;
     run
 }
-async fn reviewed(pair: &mut OwnedMeshPair, probe: &Probe) -> R<()> {
+async fn reviewed(pair: &mut OwnedMeshPair, probe: &Probe, v2: bool) -> R<()> {
     pair.setup_runtime_pair().await?;
     let local = pair.pair().side(0)?;
     let remote = pair.pair().side(1)?;
@@ -396,9 +396,40 @@ async fn reviewed(pair: &mut OwnedMeshPair, probe: &Probe) -> R<()> {
             exact(centeral_sdk::Client::connect_to(app,&server.endpoint).await.is_err(),"Actual feature-on raw reviewed app admitted")?;
             let namespace=hex::encode(rand::random::<[u8;16]>());
             let digest=hex::encode(Sha256::digest(&expected));
-            let mut requester=probe.spawn(&server.runtime,&["reviewed",&namespace,&local.device_id,&digest])?;
+            // The durable advertisement exists before the retained native
+            // demand owner is attached. A v2 catalog must not infer Ready.
+            let wake_host=if v2 {
+                Some(controller.attach_read_wake_host(&local.account_id,&local.device_id).await?)
+            }else{None};
+            let mode=if v2{"reviewed-v2"}else{"reviewed"};
+            let mut requester=probe.spawn(&server.runtime,&[mode,&namespace,&local.device_id,&digest])?;
             let mut host=Host::new(root);
             let serving=async{
+                if let Some(wake_host)=wake_host {
+                    use centeral_sdk::read_wake::{Outcome,State,Reason};
+                    for (request_id,wrong) in [
+                        ("11111111111111111111111111111111",true),
+                        ("22222222222222222222222222222222",false),
+                    ]{
+                        let request=tokio::time::timeout(Duration::from_secs(12),async{
+                            loop{if let Some(q)=wake_host.next().await?{return Ok::<_,String>(q);}}
+                        }).await.map_err(|_|"Actual native reviewed C wake not observed")??;
+                        // A duplicate original or unrostered request must not
+                        // produce any work: only these exact two demands exist.
+                        exact(request.request_id==request_id&&request.account==remote.account_id&&
+                            request.requester_device==remote.device_id&&request.host_device==local.device_id,
+                            "Unexpected native C wake or owner changed")?;
+                        let mut observed=identity.clone();
+                        if wrong{observed.root_identity=hex::encode(rand::random::<[u8;16]>());}
+                        wake_host.complete(request_id,Outcome::new(State::Ready,Reason::VerifiedRoot),Some(&observed)).await?;
+                    }
+                    exact(tokio::time::timeout(Duration::from_millis(100),wake_host.next()).await.is_err(),
+                          "Duplicate or unrostered native C wake emitted host work")?;
+                    // Keep actual approved folder lease for the subsequent
+                    // retained reviewed read; wake query owner is no longer needed.
+                    drop(wake_host);
+                    eprintln!("actual_myfm_abi_reviewed_v2_native_demands=2 wrong_root_refused=true duplicate_not_forwarded=true");
+                }
                 let session=loop{
                     let batch=lease.wait_host_events(host.cursor,128,250).await?;
                     host.cursor=batch.after_sequence;
@@ -455,11 +486,22 @@ async fn actual_myfm_public_abi_broad_verified_principal() {
 async fn actual_myfm_public_abi_reviewed_verified_principal() {
     let probe = Probe::capture().expect("owned C probe exact artifact");
     let mut pair = OwnedMeshPair::new().expect("owned pair");
-    let run = tokio::time::timeout(Duration::from_secs(160), reviewed(&mut pair, &probe)).await;
+    let run = tokio::time::timeout(Duration::from_secs(160), reviewed(&mut pair, &probe, false)).await;
     let cleanup = tokio::time::timeout(Duration::from_secs(75), pair.cleanup()).await;
     assert!(
         matches!(cleanup, Ok(Ok(()))),
         "Original pair cleanup: {cleanup:?}"
     );
     assert!(matches!(run, Ok(Ok(()))), "Actual C ABI reviewed: {run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exact C ABI v2 and reviewed original demand/descriptor in private namespace only"]
+async fn actual_myfm_public_abi_reviewed_v2_verified_principal_cold_wake() {
+    let probe = Probe::capture().expect("owned exact v2 C probe artifact");
+    let mut pair = OwnedMeshPair::new().expect("owned pair");
+    let run = tokio::time::timeout(Duration::from_secs(180), reviewed(&mut pair, &probe, true)).await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(75), pair.cleanup()).await;
+    assert!(matches!(cleanup, Ok(Ok(()))), "Original v2 pair cleanup: {cleanup:?}");
+    assert!(matches!(run, Ok(Ok(()))), "Actual C ABI v2 reviewed: {run:?}");
 }

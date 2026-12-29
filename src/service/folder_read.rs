@@ -479,6 +479,80 @@ impl Registry {
 }
 
 impl CenteralService {
+    #[cfg(all(feature="mesh-core",any(target_os="linux",target_os="android")))]
+    pub(super) fn read_wake_ready(&self,state:&ServiceState,observed:&ApprovedExport)->bool{
+        let Ok(tables)=self.folder_reads.tables.lock()else{return false};
+        if tables.stopped{return false}
+        tables.exports.values().any(|export|{
+            let actual=&export.approved;
+            !export.closed&&actual==observed&&actual.app==centeral_sdk::read_wake::APP&&
+                actual.account==state.local_public_key&&actual.device==state.current_device_id&&approved_current(state,actual)&&
+                export.policy_root.as_deref().is_some_and(|root|super::folder_read_policy::read_wake_own_read(state,&self.persistent_forward_instance,actual,root))&&
+                super::folder_read_advertisement::folder_export_descriptor(state,&actual.resource,&actual.public_key,&actual.device)
+                    .ok().flatten().is_some_and(|ad|ad.state==centeral_sdk::live_folder_catalog::ExportState::Active&&ad.export_id==actual.id&&ad.export_revision==actual.revision)
+        })
+    }
+    #[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+    pub(super) fn validate_cold_read(&self,state:&ServiceState,export:&ApprovedExport,old_instance:&str,root:&str)->Result<bool>{
+        let tables=self.folder_reads.tables.lock().map_err(|_|"Folder registry unavailable")?;
+        if tables.stopped||tables.exports.contains_key(&export.id)||tables.sessions.values().any(|claim|claim.export.id==export.id)||
+            export.app!=centeral_sdk::read_wake::APP||export.account!=state.local_public_key||export.device!=state.current_device_id||
+            !approved_current(state,export){return Err("Original cold READ owner changed or still active".into())}
+        let (_,policy_active)=super::folder_read_policy::cold_read_policy(state,&self.persistent_forward_instance,&self.folder_reads.instance,old_instance,export,root)?;
+        let ad=super::folder_read_advertisement::folder_export_descriptor(state,&export.resource,&export.public_key,&export.device)?
+            .ok_or("Original cold READ advertisement absent")?;
+        let entity=resource_entity_id(&export.resource);
+        if ad.export_id!=export.id||ad.export_revision!=export.revision||ad.host_account!=export.account||
+            state.folder_upload_offers.get(&entity).is_some_and(|rows|rows.contains_key(&export.device))||
+            state.folder_upload_alternates.get(&entity).is_some_and(|rows|rows.contains_key(&export.device)){
+            return Err("Original cold READ advertisement scope changed".into())
+        }
+        Ok(policy_active&&ad.state==centeral_sdk::live_folder_catalog::ExportState::Active)
+    }
+    #[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+    pub(super) async fn retire_cold_read(&self,export:&ApprovedExport,old_instance:&str,root:&str)->Result<bool>{
+        let original_active={let state=self.state.lock().await;self.validate_cold_read(&state,export,old_instance,root)?};
+        self.withdraw_cold_reviewed_read(export,old_instance,root).await?;
+        let frames={
+            let mut state=self.state.lock().await;
+            self.validate_cold_read(&state,export,old_instance,root)?;
+            let ad=super::folder_read_advertisement::folder_export_descriptor(&state,&export.resource,&export.public_key,&export.device)?
+                .ok_or("Original cold READ withdrawal missing")?;
+            if ad.state!=centeral_sdk::live_folder_catalog::ExportState::Stopped{return Err("Original cold READ withdrawal not durable".into())}
+            // No old process worker exists. Retire only exact persisted incoming
+            // original READ sessions; never close an outgoing or unrelated route.
+            let matching=state.sessions.iter().filter(|row|row.owner_app==export.app&&row.protocol==centeral_sdk::live_folder::PROTOCOL&&
+                row.metadata.get("centeral.live_folder.export_id")==Some(&export.id)&&
+                row.metadata.get("centeral.live_folder.export_revision")==Some(&export.revision.to_string())&&
+                !matches!(row.status,SessionStatus::Closed|SessionStatus::Rejected)).cloned().collect::<Vec<_>>();
+            let mut frames=Vec::new();
+            for row in matching{
+                let routes=state.session_routes.get(&row.id).ok_or("Cold READ route missing")?;
+                let [route]=routes.as_slice()else{return Err("Cold READ route ambiguous".into())};
+                if route.initiated_by_local||route.controlled.is_some()||route.account_public_key!=export.account||row.transport!=SessionTransport::ReliableStream{
+                    return Err("Cold READ route not original incoming".into())
+                }
+                let device=route.device_id.as_ref().ok_or("Cold READ device absent")?;
+                let peer=decode_public_key(device).map_err(|_|"Cold READ device invalid")?;
+                let current=self.own_device_route(&state,peer);
+                let old=snapshot_existing_session_state(&state,&export.app,&row.id).ok_or("Cold READ session changed")?;
+                let (_,event)=Self::update_session(&mut state,&export.app,&row.id,SessionStatus::Closed).map_err(|_|"Cold READ closure changed")?;
+                if let Err(error)=self.persist(&state){restore_existing_session_state(&mut state,old);if let Some(event)=event{restore_app_event_push(&mut state,event);}return Err(error)}
+                if let Some(current)=current{frames.push((peer,current.generation,PeerFrame::SessionState{app_id:export.app.clone(),session_id:row.id,status:SessionStatus::Closed}));}
+            }
+            super::folder_read_policy::retire_cold_read_policy(self,&mut state,old_instance,export,root)?;
+            self.sync_folder_withdrawal_barrier()?;
+            frames
+        };
+        if let Some(network)=&self.network{
+            for (peer,generation,frame) in frames{
+                if let Ok((bytes,_permit))=self.serialize_peer_value(&frame,"Cold READ close exceeds peer frame").await{
+                    let _=network.send_shared_on_generation(peer,generation,bytes).await;
+                }
+            }
+        }
+        Ok(original_active)
+    }
     pub(super) fn validate_folder_publication(
         &self,
         state: &ServiceState,

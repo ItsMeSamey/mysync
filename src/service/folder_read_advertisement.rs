@@ -904,7 +904,7 @@ pub(super) fn install(state: &mut ServiceState, updates: Updates) -> Rollback {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
+#[cfg(any(test, all(target_os = "linux", feature = "desktop"),all(feature="mesh-core",any(target_os="linux",target_os="android"))))]
 pub(super) fn folder_export_descriptor(
     state: &ServiceState,
     resource: &ResourceKey,
@@ -1144,14 +1144,21 @@ impl CenteralService {
     }
 
     async fn publish_folder_export_checked(
-        &self,
-        approved: &ApprovedExport,
-        publish: bool,
-        reviewed: Option<(
-            &super::folder_read_audience::FolderAudience,
-            &watch::Sender<bool>,
-        )>,
-    ) -> Result<super::folder_stop_notification::PublicationOutcome> {
+        &self,approved:&ApprovedExport,publish:bool,
+        reviewed:Option<(&super::folder_read_audience::FolderAudience,&watch::Sender<bool>)>,
+    )->Result<super::folder_stop_notification::PublicationOutcome>{
+        self.publish_folder_export_inner(approved,publish,reviewed,None).await
+    }
+    #[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+    pub(super) async fn withdraw_cold_reviewed_read(&self,approved:&ApprovedExport,old_instance:&str,root:&str)->Result<()>{
+        self.publish_folder_export_inner(approved,false,None,Some((old_instance,root))).await?;
+        Ok(())
+    }
+    async fn publish_folder_export_inner(
+        &self,approved:&ApprovedExport,publish:bool,
+        reviewed:Option<(&super::folder_read_audience::FolderAudience,&watch::Sender<bool>)>,
+        cold:Option<(&str,&str)>,
+    )->Result<super::folder_stop_notification::PublicationOutcome>{
         let value = descriptor(approved, publish);
         value
             .validate()
@@ -1168,7 +1175,13 @@ impl CenteralService {
                     super::folder_read_audience::confirm(&state, approved, audience)?;
                     Some(guard)
                 } else { None };
-                self.validate_folder_publication(&state, approved, publish)?;
+                if let Some((old_instance,root))=cold{
+                    if publish||reviewed.is_some(){return Err("Cold READ cannot publish".into())}
+                    #[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
+                    self.validate_cold_read(&state,approved,old_instance,root)?;
+                    #[cfg(not(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux")))))]
+                    {let _=(old_instance,root);return Err("Cold READ recovery unavailable".into())}
+                }else{self.validate_folder_publication(&state, approved, publish)?;}
                 let entity = resource_entity_id(&approved.resource);
                 let previous = state.folder_advertisements.get(&entity).cloned();
                 let previous_uploads = state.folder_upload_offers.get(&entity).cloned();

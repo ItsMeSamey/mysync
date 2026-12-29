@@ -8,6 +8,7 @@ use centeral_sdk::{
     live_folder_catalog::ReadSelection,
     live_folder_request::RequestOperation,
     protocol::{OwnAccountFolderContext, SessionOperationId},
+    read_wake as wake,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -106,6 +107,7 @@ enum Header<'a> {
         roots: &'a RawValue,
     },
     CatalogEnd,
+    WakeResult {request_id: &'a str, device_id: &'a str, state: wake::State, reason: wake::Reason},
     Opened {
         selection: &'a RawValue,
         operation: &'a RawValue,
@@ -147,9 +149,9 @@ const FIELDS: [&str; 16] = [
     "results",
     "local_closed",
 ];
-// remote_settlement is separate to make every field index explicit.
+// Terminal settlement and explicit wake correlation fields have fixed slots.
 struct Envelope<'a> {
-    fields: [Option<&'a RawValue>; 17],
+    fields: [Option<&'a RawValue>; 19],
     count: usize,
 }
 impl<'de> Deserialize<'de> for Envelope<'de> {
@@ -166,11 +168,15 @@ impl<'de> Deserialize<'de> for Envelope<'de> {
                 self,
                 mut map: M,
             ) -> std::result::Result<Self::Value, M::Error> {
-                let mut fields = [None; 17];
+                let mut fields = [None; 19];
                 let mut count = 0;
                 while let Some(key) = map.next_key::<&str>()? {
                     let i = if key == "remote_settlement" {
                         16
+                    } else if key == "device_id" {
+                        17
+                    } else if key == "reason" {
+                        18
                     } else {
                         FIELDS
                             .iter()
@@ -229,6 +235,7 @@ fn parse(frame: &MysyncFolderFrame) -> Result<Header<'_>, Status> {
         ("catalog_connections", 2) => Header::CatalogConnections { peers: f.raw(9)? },
         ("catalog_page", 2) => Header::CatalogPage { roots: f.raw(10)? },
         ("catalog_end", 1) => Header::CatalogEnd,
+        ("wake_result",5)=>Header::WakeResult{request_id:f.read(4)?,device_id:f.read(17)?,state:f.read(2)?,reason:f.read(18)?},
         ("opened", 5) => Header::Opened {
             selection: f.raw(11)?,
             operation: f.raw(5)?,
@@ -933,17 +940,19 @@ pub struct MysyncFolderBrowse {
     state: Mutex<BrowseState>,
     account: String,
     local: String,
+    version:u16,
 }
 fn browse_begin(
     stream: &mut DeadlineStream,
     account: &str,
     local: &str,
+    version:u16,
     call: &Call<'_>,
 ) -> Result<MysyncFolderFrame, Status> {
     call.check()?;
     write_frame(
         stream,
-        br#"{"kind":"catalog","version":1}"#,
+        match version {1=>br#"{"kind":"catalog","version":1}"#.as_slice(),2=>br#"{"kind":"catalog","version":2,"reasons":true}"#.as_slice(),_=>return Err(Status::Invalid)},
         &[],
         BROWSE_META,
     )?;
@@ -953,15 +962,14 @@ fn browse_begin(
     }
     match parse(&frame)? {
         Header::CatalogBegin {
-            version: 1,
+            version: actual,
             account: a,
             local_device: l,
-        } if a == account && l == local => Ok(frame),
+        } if actual==version && a == account && l == local => Ok(frame),
         _ => Err(Status::AccountChanged),
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mysync_v1_folder_browse_open(
+unsafe fn browse_open_version(version:u16,
     client: *const MysyncClient,
     cancel: *mut MysyncCancel,
     out: *mut *mut MysyncFolderBrowse,
@@ -981,6 +989,7 @@ pub unsafe extern "C" fn mysync_v1_folder_browse_open(
                 &mut stream,
                 &client.identity.account,
                 &client.identity.local_device,
+                version,
                 &call,
             )?;
             let session = RetainedSession::new(client, stream)?;
@@ -994,6 +1003,7 @@ pub unsafe extern "C" fn mysync_v1_folder_browse_open(
                     }),
                     account: client.identity.account.clone(),
                     local: client.identity.local_device.clone(),
+                    version,
                 },
                 frame,
             ))
@@ -1009,6 +1019,22 @@ pub unsafe extern "C" fn mysync_v1_folder_browse_open(
             Err(s) => s,
         }
     })
+}
+/// Exact independent reviewed catalog v1; no wake fallback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_folder_browse_open(
+    client:*const MysyncClient,cancel:*mut MysyncCancel,
+    out:*mut *mut MysyncFolderBrowse,begin:*mut *mut MysyncFolderFrame,
+)->i32{
+    unsafe{browse_open_version(1,client,cancel,out,begin)}
+}
+/// Explicit reviewed wake v2, never silently fall back to v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_folder_browse_open_v2(
+    client:*const MysyncClient,cancel:*mut MysyncCancel,
+    out:*mut *mut MysyncFolderBrowse,begin:*mut *mut MysyncFolderFrame,
+)->i32{
+    unsafe{browse_open_version(2,client,cancel,out,begin)}
 }
 unsafe fn browse_frame_call(
     browse: *const MysyncFolderBrowse,
@@ -1091,11 +1117,32 @@ pub unsafe extern "C" fn mysync_v1_folder_browse_refresh(
             if state.phase != BrowsePhase::Idle {
                 return Err(Status::Invalid);
             }
-            let frame = browse_begin(stream, &browse.account, &browse.local, call)?;
+            let frame = browse_begin(stream, &browse.account, &browse.local,browse.version, call)?;
             state.phase = BrowsePhase::Catalog;
             Ok((Status::Ok, frame, true))
         })
     }
+}
+// One explicit wake on the original retained catalog. A successful return
+// exposes the actual typed outcome (including Unknown/Unsupported); a lost
+// transport receipt is distinct and never causes automatic replay.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_folder_browse_wake(
+    browse:*const MysyncFolderBrowse,cancel:*mut MysyncCancel,
+    device:MysyncSlice,request_id:MysyncSlice,out:*mut *mut MysyncFolderFrame,
+)->i32{
+    unsafe{browse_frame_call(browse,cancel,out,|browse,state,stream,call|{
+        if browse.version!=2||state.phase!=BrowsePhase::Idle{return Err(Status::Invalid);}
+        let request=wake::Request{device_id:text(device,64)?.to_owned(),request_id:text(request_id,32)?.to_owned()};
+        if !request.valid()||request.device_id==browse.local{return Err(Status::Invalid);}
+        let meta=metadata(&json!({"kind":"wake_device","device_id":request.device_id,"request_id":request.request_id}),BROWSE_META)?;
+        call.check()?;write_frame(stream,&meta,&[],BROWSE_META)?;
+        let frame=read_frame(stream,BROWSE_META,false)?;
+        if !frame.raw.is_empty()||call.check().is_err(){return Err(Status::Unknown);}
+        let Header::WakeResult{request_id,device_id,state,reason}=parse(&frame)? else{return Err(Status::Unknown)};
+        if request_id!=request.request_id||device_id!=request.device_id||!wake::Outcome::new(state,reason).valid(){return Err(Status::Unknown);}
+        Ok((Status::Ok,frame,true))
+    })}
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mysync_v1_folder_browse_select(
@@ -1711,6 +1758,53 @@ mod tests {
             );
             assert!(frame.is_null());
             drop(host);
+            server.join().unwrap();
+        }
+    }
+    #[test]
+    fn retained_browse_v2_explicit_wake_exact_no_rebind() {
+        for wrong in [false,true] {
+            let root=tempfile::tempdir().unwrap();let path=root.path().join("socket");let l=listener(&path);
+            let peer="c".repeat(64);let request="d".repeat(32);let peer_server=peer.clone();let request_server=request.clone();
+            let server=thread::spawn(move||{
+                drop(accept(&l,0));let mut stream=accept(&l,MODE_BROWSE);
+                let catalog=read_frame(&mut stream,BROWSE_META,false).unwrap();
+                assert_eq!(header(&catalog),json!({"kind":"catalog","version":2,"reasons":true}));
+                send(&mut stream,json!({"kind":"catalog_begin","version":2,"account":"a".repeat(64),"local_device":"b".repeat(64)}),&[]);
+                send(&mut stream,json!({"kind":"catalog_connections","peers":[{"device_id":peer_server,"device_name":"Owned peer","has_reviewed_roots":false,"readiness":"unknown"}]}),&[]);
+                send(&mut stream,json!({"kind":"catalog_end"}),&[]);
+                let first=read_frame(&mut stream,BROWSE_META,false).unwrap();
+                assert_eq!(header(&first),json!({"kind":"wake_device","device_id":peer_server,"request_id":request_server}));
+                send(&mut stream,json!({"kind":"wake_result","device_id":peer_server,"request_id":if wrong{"f".repeat(32)}else{request_server.clone()},"state":"starting","reason":"host_starting"}),&[]);
+                if !wrong{
+                    let repeat=read_frame(&mut stream,BROWSE_META,false).unwrap();
+                    assert_eq!(header(&repeat),header(&first));
+                    send(&mut stream,json!({"kind":"wake_result","device_id":peer_server,"request_id":request_server,"state":"unknown","reason":"duplicate_original"}),&[]);
+                }
+                assert_eq!(stream.read(&mut [0]).unwrap(),0);
+            });
+            let client=open_path(path,&Call::new(None).unwrap()).unwrap();let mut browse=ptr::null_mut();let mut frame=ptr::null_mut();
+            unsafe {
+                assert_eq!(mysync_v1_folder_browse_open_v2(&client,ptr::null_mut(),&mut browse,&mut frame),Status::Ok as i32);
+                mysync_v1_folder_frame_free(frame);
+                for _ in 0..2{
+                    assert_eq!(mysync_v1_folder_browse_catalog_next(browse,ptr::null_mut(),&mut frame),Status::Ok as i32);
+                    mysync_v1_folder_frame_free(frame);
+                }
+                let status=mysync_v1_folder_browse_wake(browse,ptr::null_mut(),borrowed(peer.as_bytes()),borrowed(request.as_bytes()),&mut frame);
+                if wrong{
+                    assert_eq!(status,Status::Unknown as i32);assert!(frame.is_null());
+                    assert_eq!(mysync_v1_folder_browse_wake(browse,ptr::null_mut(),borrowed(peer.as_bytes()),borrowed(request.as_bytes()),&mut frame),Status::Unavailable as i32);
+                }else{
+                    assert_eq!(status,Status::Ok as i32);
+                    assert!(matches!(parse(&*frame).unwrap(),Header::WakeResult{state:wake::State::Starting,reason:wake::Reason::HostStarting,..}));
+                    mysync_v1_folder_frame_free(frame);
+                    assert_eq!(mysync_v1_folder_browse_wake(browse,ptr::null_mut(),borrowed(peer.as_bytes()),borrowed(request.as_bytes()),&mut frame),Status::Ok as i32);
+                    assert!(matches!(parse(&*frame).unwrap(),Header::WakeResult{state:wake::State::Unknown,reason:wake::Reason::DuplicateOriginal,..}));
+                    mysync_v1_folder_frame_free(frame);
+                }
+                mysync_v1_folder_browse_free(browse);
+            }
             server.join().unwrap();
         }
     }

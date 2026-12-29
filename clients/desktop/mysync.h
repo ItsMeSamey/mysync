@@ -124,7 +124,7 @@ void mysync_v1_folder_host_free(mysync_folder_host *);
  * Open returns catalog_begin; next consumes pages through catalog_end.
  * Refresh/selection use same retained catalog; exact returned ReadSelection
  * (not an arbitrary remote path), and a new original durable operation id.
- * Version1 only until actual reviewed wake counterpart is qualified.
+ * The v1 catalog has no wake capability; v2 is explicit.
  * ACK only after actual caller/model/file consumption, not on frame receipt.
  * Close is local terminal receipt, not peer worker join. Catalog-only handle
  * may simply be freed. Every command uses original connection and a distinct
@@ -141,6 +141,13 @@ typedef struct {
 } mysync_folder_browse_query;
 mysync_status mysync_v1_folder_browse_open(const mysync_client *, mysync_cancel *,
  mysync_folder_browse **, mysync_folder_frame **begin);
+/* Explicit reviewed wake v2. Never falls back to v1. Wake returns the
+ * actual typed reason/state for the exact selected peer and request ID;
+ * an unobserved transport result is UNKNOWN, not another wake attempt. */
+mysync_status mysync_v1_folder_browse_open_v2(const mysync_client *, mysync_cancel *,
+ mysync_folder_browse **, mysync_folder_frame **begin);
+mysync_status mysync_v1_folder_browse_wake(const mysync_folder_browse *, mysync_cancel *,
+ mysync_slice device_id,mysync_slice request_id,mysync_folder_frame **);
 mysync_status mysync_v1_folder_browse_catalog_next(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **);
 mysync_status mysync_v1_folder_browse_refresh(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **begin);
 mysync_status mysync_v1_folder_browse_select(const mysync_folder_browse *, mysync_cancel *,

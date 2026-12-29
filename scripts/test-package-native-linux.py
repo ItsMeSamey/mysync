@@ -243,5 +243,100 @@ class NativePackageTests(unittest.TestCase):
                     native.selected_graph(metadata,vendor,FakeCollector)
 
 
+class ProductionGraphTests(unittest.TestCase):
+    def fixture(self, path):
+        root = path / "src"; vendor = path / "vendor"; root.mkdir(); vendor.mkdir()
+        (root / "Cargo.toml").write_text("synthetic")
+        leaf = vendor / "peeroxide-1.0.0"; leaf.mkdir(); (leaf / "Cargo.toml").write_text("synthetic")
+        p = {"id":"p", "name":"centeral", "version":"0.1.0", "source":None,
+             "manifest_path":str(root / "Cargo.toml"), "features":{x:[] for x in (*native.FEATURES,"typed-keyboard-broker")}}
+        dep = {"id":"d", "name":"peeroxide", "version":"1.0.0",
+               "source":"registry+https://github.com/rust-lang/crates.io-index",
+               "manifest_path":str(leaf / "Cargo.toml"), "features":{"normal":[],"owned-relay-fixture":[]}}
+        metadata = {"workspace_root":str(root), "packages":[p,dep], "resolve":{"root":"p","nodes":[
+            {"id":"p","features":[*native.FEATURES,"typed-keyboard-broker"],"deps":[]},
+            {"id":"d","features":["normal","owned-relay-fixture"],"deps":[]}]}}
+        features = sorted(native.FEATURES)
+        tree = f"centeral v0.1.0 ({root})|{','.join(features)}\npeeroxide v1.0.0|normal\n"
+        profile = {"opt_level":"3","debug_assertions":False,"test":False}
+        artifacts = [{"reason":"compiler-artifact","package_id":"d","manifest_path":dep["manifest_path"],
+                      "features":["normal"],"profile":profile,"target":{"kind":["lib"],"name":"peeroxide"}}]
+        pins = {}
+        build = path / native.TARGET / "release"; build.mkdir(parents=True)
+        for name in ("centeral-provider","centeral-folders"):
+            exe = build/name; exe.write_bytes(b"synthetic release identity"*10)
+            pins[name] = {"sha256":native.sha(exe),"bytes":exe.stat().st_size}
+            artifacts.append({"reason":"compiler-artifact","package_id":"p","manifest_path":p["manifest_path"],
+                              "features":features,"profile":profile,"target":{"kind":["bin"],"name":name},
+                              "executable":str(exe),"filenames":[str(exe)]})
+        artifacts.append({"reason":"build-finished","success":True})
+        receipt = {"release_provider":pins["centeral-provider"],"binaries":{"centeral-folders":pins["centeral-folders"]}}
+        return root,vendor,metadata,tree,artifacts,receipt
+
+    @staticmethod
+    def stream(artifacts):
+        return "".join(json.dumps(row)+"\n" for row in artifacts)
+
+    def test_workspace_union_is_not_actual_production(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,receipt = self.fixture(Path(tmp))
+            with patch.object(native,"ROOT",root):
+                with self.assertRaisesRegex(ValueError,"Wrong native desktop"):
+                    native.selected_graph(metadata,vendor,FakeCollector)
+                selected, digest, bins = native.production_graph(metadata,vendor,tree,self.stream(artifacts))
+                self.assertEqual({p["id"] for p in selected},{"p","d"})
+                self.assertIsNotNone(native.HEX.fullmatch(digest))
+                native.verify_release_binaries(bins,receipt)
+                # Actual host/build feature variants must not be collapsed.
+                variants = copy.deepcopy(artifacts); extra = copy.deepcopy(variants[0]); extra["features"] = []
+                variants.insert(0,extra)
+                _, other, _ = native.production_graph(metadata,vendor,tree+"peeroxide v1.0.0|\n",self.stream(variants))
+                self.assertNotEqual(digest,other)
+
+    def test_rejects_extra_missing_ambiguous_or_malformed_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,_ = self.fixture(Path(tmp)); stream=self.stream(artifacts)
+            with patch.object(native,"ROOT",root):
+                for invalid in (tree.splitlines()[0]+"\n",tree+"peeroxide v1.0.0|\n",tree+"unknown v1.0.0|\n",
+                                tree+"bogus",tree.replace("|normal\n","|normal,normal\n"),
+                                tree.replace("|normal\n","|owned-relay-fixture\n"),
+                                tree.replace("local-account,mesh-core","local-account,mesh-core,typed-keyboard-broker")):
+                    with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                        native.production_graph(metadata,vendor,invalid,stream)
+                ambiguous=copy.deepcopy(metadata); duplicate=copy.deepcopy(ambiguous["packages"][1]); duplicate["id"]="d2"
+                ambiguous["packages"].append(duplicate); ambiguous["resolve"]["nodes"].append({"id":"d2"})
+                with self.assertRaisesRegex(ValueError,"ambiguous"):
+                    native.production_graph(ambiguous,vendor,tree,stream)
+
+    def test_rejects_actual_artifact_mismatch_and_unsuccessful_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,_=self.fixture(Path(tmp))
+            with patch.object(native,"ROOT",root):
+                cases=[]
+                changed=copy.deepcopy(artifacts); changed[0]["features"]=[]; cases.append(changed)
+                changed=copy.deepcopy(artifacts); changed[0]["features"]=["owned-relay-fixture"];cases.append(changed)
+                changed=copy.deepcopy(artifacts); changed[0]["manifest_path"]=str(root/"Cargo.toml");cases.append(changed)
+                changed=copy.deepcopy(artifacts); changed[1]["profile"]["test"]=True;cases.append(changed)
+                changed=copy.deepcopy(artifacts);changed[-1]["success"]=False;cases.append(changed)
+                cases.extend([artifacts[1:],artifacts[:-1],artifacts+[artifacts[0]]])
+                for changed in cases:
+                    with self.assertRaises(ValueError):native.production_graph(metadata,vendor,tree,self.stream(changed))
+
+    def test_release_executable_receipt_and_runtime_requirement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,receipt=self.fixture(Path(tmp))
+            with patch.object(native,"ROOT",root):
+                _,_,bins=native.production_graph(metadata,vendor,tree,self.stream(artifacts))
+                native.verify_release_binaries(bins,receipt)
+                with self.assertRaises(ValueError):native.verify_release_binaries({"centeral-folders":bins["centeral-folders"]},receipt)
+                wrong=copy.deepcopy(bins); wrong["centeral-provider"]["profile"]["opt_level"]="0"
+                with self.assertRaisesRegex(ValueError,"optimized release"):native.verify_release_binaries(wrong,receipt)
+                wrong=copy.deepcopy(receipt); wrong["release_provider"]["sha256"]="0"*64
+                with self.assertRaises(ValueError):native.verify_release_binaries(bins,wrong)
+                self.assertEqual(native.RUNTIME_DEPS[-1],"smallthingz.central-runtime>=0.1.0-2")
+                self.assertEqual(native.PRODUCTION_RUNTIME_DEPS[-1],"smallthingz.central-runtime>=0.1.0-5")
+                self.assertEqual(native.RUNTIME_DEPS[:-1],native.PRODUCTION_RUNTIME_DEPS[:-1])
+
+
 if __name__ == "__main__":
     unittest.main()

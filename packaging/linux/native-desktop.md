@@ -20,12 +20,13 @@ No package source should infer product qualification from the earlier libtest
 harness. Verify pairing and login sync with synthetic data before release.
 
 Run the assembler only after independent review of the actual product
-artifacts and the shared UI license selection. It consumes the real target-
-filtered **production-only** Cargo metadata receipt (root dev-dependencies
-excluded from the isolated production projection, no owned-relay-fixture
-feature; the separate warm libtest projection retains its dev dependencies)
-within its original private physical
-`/work/source` and vendor namespace, with the notice collector and actual
+artifacts and the shared UI license selection. The v2/v3 receipt consumes the
+real target-filtered **production-only** Cargo metadata graph. New retained v4
+receipts instead use the unmodified locked workspace metadata (which may unify
+other workspace and dev features), the actual selected normal/build `cargo
+tree`, and the complete actual release compiler-artifact JSON stream. Verify
+all evidence in the original private physical source, target and vendor
+namespace, with the notice collector and actual
 upstream license supplement files projected read-only. The packager does not
 call Cargo, compile, invoke an executable, mutate an account, install anything
 or access the network. Its qualified JSON input (exact SHA passed externally)
@@ -50,6 +51,21 @@ contains:
   retained executables were built from it. The qualified input and payload
   manifest retain the per-binary provenance; v2 homogeneous receipts remain
   supported and cannot supply retained metadata.
+* for the coordinated typed-folder runtime/helper update, format
+  `centeral.native-desktop-prebuilt.v4` keeps the v3 retained-binary contract
+  and adds `production_tree_sha256`, `release_artifacts_sha256`, and
+  `release_provider` (exact SHA-256 and bytes of the independently packaged
+  provider). Supply `--production-tree` from the exact selected package
+  `cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p centeral
+  --no-default-features --features desktop-provider-owner --edges normal,build
+  --prefix none --format "{p}|{f}"` and `--release-artifacts` from the actual
+  normal release build of `centeral-provider` and `centeral-folders` together,
+  using `--message-format json`. Map each selected name/version/source
+  uniquely to the raw metadata, require the exact actual feature variant set
+  equals the successful Cargo artifact stream (including separate build-host
+  variants), and verify both optimized release executable identities. Do not
+  edit metadata, treat dev-only artifacts as product, or suppress genuine
+  dependency notices. Older v2/v3 graph and receipt validation is unchanged.
 * exact `unit_sha256`, `wake_unit_sha256` and `wake_script_sha256` for the
   reviewed `packaging/centeral-provider.service`,
   `packaging/linux/centeral-wake.service` and `packaging/linux/centeral-wake`
@@ -63,7 +79,9 @@ The package is `smallthingz.centeral` 0.1.0, one x86_64 Pacman source recipe
 generated with the exact immutable payload archive digest and no build step.
 The runtime dependencies are glibc, libgcc, libstdc++, qt6-base>=6.12.1,
 qt6-svg>=6.12.1, bash, coreutils and systemd for the wake consumer,
-and smallthingz.central-runtime>=0.1.0-2 for the independent provider.
+and smallthingz.central-runtime>=0.1.0-2 for v2/v3 receipts. The v4 typed-folder
+helper requires smallthingz.central-runtime>=0.1.0-5 for its matching native
+read-guard endpoint; installation still does not start or reload it.
 The target Qt 6.12.1 package owns the Wayland platform plugin; do not add the
 absent historical qt6-wayland package or the broad gcc-libs runtime meta-package.
 Verify actual direct/transitive ELF relocation and Qt Wayland plugin ownership

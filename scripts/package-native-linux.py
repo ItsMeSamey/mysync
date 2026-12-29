@@ -20,6 +20,8 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "centeral.native-desktop-prebuilt.v2"
 RETAINED_FORMAT = "centeral.native-desktop-prebuilt.v3"
+PRODUCTION_FORMAT = "centeral.native-desktop-prebuilt.v4"
+RETAINED_FORMATS = (RETAINED_FORMAT, PRODUCTION_FORMAT)
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
@@ -28,6 +30,7 @@ FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 BINARIES = ("centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords")
 RUNTIME_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1",
                 "bash", "coreutils", "systemd", "smallthingz.central-runtime>=0.1.0-2"]
+PRODUCTION_RUNTIME_DEPS = [*RUNTIME_DEPS[:-1], "smallthingz.central-runtime>=0.1.0-5"]
 # Exact selected public CentralPanel Apache and derived MIT grants.
 # If the selected source closure later changes, review additional notices rather
 # than silently substituting unrelated grants from the public UI checkout.
@@ -182,6 +185,111 @@ def selected_graph(metadata: dict, vendor: Path, collector) -> tuple[list[dict],
     return [packages[k] for k in sorted(selected)], fingerprint
 
 
+# Cargo metadata resolves all workspace members and dev features together; the
+# normal selected desktop build does not. Bind its exact normal/build tree to
+# the actual complete Cargo compiler-artifact stream, rather than editing the
+# metadata or admitting the Android/dev feature union as a product graph.
+TREE_LINE = re.compile(r"([A-Za-z0-9_-]+) v([0-9A-Za-z.+-]+)(?: \((/[^()]+)\))?"
+                       r"(?: \(proc-macro\))?\|([A-Za-z0-9_,+./-]*)(?: \(\*\))?\Z")
+
+
+def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str) -> tuple[list[dict], str, dict]:
+    require(Path(metadata["workspace_root"]) == ROOT, "Metadata must name this private source root")
+    packages = {p["id"]: p for p in metadata["packages"]}
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    require(len(packages) == len(metadata["packages"]) and len(nodes) == len(metadata["resolve"]["nodes"]),
+            "Duplicate graph identity")
+    root = metadata["resolve"]["root"]
+    require(packages[root]["name"] == "centeral" and Path(packages[root]["manifest_path"]) == ROOT / "Cargo.toml"
+            and packages[root]["source"] is None, "Wrong native desktop Provider root")
+    by_name = {}
+    for p in packages.values():
+        by_name.setdefault((p["name"], p["version"]), []).append(p)
+
+    def variant(p, features):
+        require(isinstance(features, list) and all(isinstance(f, str) for f in features)
+                and len(features) == len(set(features)) and set(features) <= set(p["features"]),
+                "Invalid selected feature variant")
+        name = p["name"]
+        require(not name.startswith(FORBIDDEN_PREFIXES), "Legacy frontend, VPN or other app dependency selected")
+        require("owned-relay-fixture" not in features and "typed-keyboard-broker" not in features,
+                "Dev-only or Android-only feature selected")
+        manifest = physical(Path(p["manifest_path"]))
+        if p["source"] is None:
+            require(manifest.is_relative_to(ROOT), "Unexpected local source outside projection")
+        else:
+            require(p["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                    and manifest.is_relative_to(vendor), "Unexpected dependency source outside public vendor")
+        require(p["id"] in nodes, "Selected identity absent from metadata resolution")
+        return p["id"], tuple(sorted(features))
+
+    selected = set()
+    root_variant = (root, tuple(sorted(FEATURES)))
+    require(bool(tree) and tree.endswith("\n"), "Incomplete production tree")
+    for line in tree.splitlines():
+        match = TREE_LINE.fullmatch(line)
+        require(match is not None, "Invalid production tree line")
+        name, version, path, feature_text = match.groups()
+        candidates = [p for p in by_name.get((name, version), [])
+                      if ((path is None and p["source"] is not None) or
+                          (path is not None and p["source"] is None and
+                           Path(p["manifest_path"]).parent == Path(path)))]
+        require(len(candidates) == 1, "Production tree identity is absent or ambiguous")
+        row = variant(candidates[0], feature_text.split(",") if feature_text else [])
+        require(bool(selected) or row == root_variant, "Wrong native desktop Provider root features")
+        selected.add(row)
+    require({v for v in selected if v[0] == root} == {root_variant}, "Wrong native desktop Provider root features")
+
+    actual = set()
+    binaries = {}
+    require(bool(artifacts) and artifacts.endswith("\n"), "Incomplete Cargo artifact stream")
+    finished = False
+    for line in artifacts.splitlines():
+        require(not finished, "Records after Cargo build finished")
+        row = json.loads(line)
+        reason = row["reason"]
+        if reason == "build-finished":
+            require(row.get("success") is True, "Cargo build did not finish successfully")
+            finished = True
+            continue
+        if reason in ("compiler-message", "build-script-executed"):
+            continue
+        require(reason == "compiler-artifact", "Unknown Cargo artifact record")
+        p = packages.get(row["package_id"])
+        require(p is not None and row["manifest_path"] == p["manifest_path"], "Artifact identity absent or differs from metadata")
+        actual.add(variant(p, row["features"]))
+        target = row["target"]
+        kinds = target["kind"]
+        require(kinds in (["lib"], ["rlib"], ["proc-macro"], ["custom-build"], ["bin"]), "Unexpected product artifact kind")
+        require(row["profile"]["test"] is False, "Test artifact selected")
+        if kinds == ["bin"]:
+            name = target["name"]
+            require(p["id"] == root and name in ("centeral-provider", "centeral-folders") and name not in binaries,
+                    "Unexpected or duplicate product executable")
+            binaries[name] = row
+    require(finished and actual == selected, "Cargo tree and actual artifact feature variants differ")
+    rows = [{"id": key, "name": packages[key]["name"], "version": packages[key]["version"],
+             "source": packages[key]["source"], "features": list(features)}
+            for key, features in sorted(selected)]
+    fingerprint = hashlib.sha256((json.dumps(rows, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    return [packages[key] for key in sorted({key for key, _ in selected})], fingerprint, binaries
+
+
+def verify_release_binaries(binaries: dict, receipt: dict) -> None:
+    exact_keys(binaries, {"centeral-provider", "centeral-folders"}, "actual product executable set")
+    exact_keys(receipt["release_provider"], {"sha256", "bytes"}, "release provider identity")
+    for name, row in binaries.items():
+        profile = row["profile"]
+        require(profile["opt_level"] == "3" and profile["debug_assertions"] is False and profile["test"] is False,
+                "Product executable is not normal optimized release")
+        executable = physical(Path(row["executable"]))
+        require(executable.name == name and executable.parent.name == "release" and
+                executable.parent.parent.name == TARGET and str(executable) in row["filenames"], "Unexpected product executable path")
+        pin = receipt["release_provider"] if name == "centeral-provider" else receipt["binaries"][name]
+        require(type(pin["bytes"]) is int and pin["bytes"] > 64 and executable.stat().st_size == pin["bytes"], "Wrong release executable size")
+        check(executable, pin["sha256"])
+
+
 def safe_copy(collector, source: Path, destination: Path, expected: str,
               mode: int = 0o644, elf: bool = False) -> None:
     check(source, expected)
@@ -278,7 +386,7 @@ def retained_package_rows(metadata: Path, pin: dict) -> dict:
 
 def binary_identities(receipt: dict, metadata: Path | None) -> None:
     exact_keys(receipt["binaries"], set(BINARIES), "binary set")
-    retained = receipt["format"] == RETAINED_FORMAT
+    retained = receipt["format"] in RETAINED_FORMATS
     require(retained == (metadata is not None), "Retained installed metadata must match receipt format")
     old = retained_package_rows(metadata, receipt["retained_package"]) if retained else {}
     for name, row in receipt["binaries"].items():
@@ -307,13 +415,16 @@ def assemble(args) -> None:
     # The external reviewed build receipt fixes every input manifest digest.
     # This packager never claims a checksum is evidence of runtime acceptance.
     receipt = json.loads(check(args.input, args.input_sha256).read_text())
-    require(isinstance(receipt, dict) and receipt.get("format") in (FORMAT, RETAINED_FORMAT)
+    require(isinstance(receipt, dict) and receipt.get("format") in (FORMAT, *RETAINED_FORMATS)
             and receipt.get("target") == TARGET, "Unexpected input format/target")
     expected = {"format", "source_commit", "source_tree", "target", "pkgrel",
                 "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256", "binaries",
                 "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}
-    if receipt["format"] == RETAINED_FORMAT:
+    if receipt["format"] in RETAINED_FORMATS:
         expected.add("retained_package")
+    production = receipt["format"] == PRODUCTION_FORMAT
+    if production:
+        expected.update({"production_tree_sha256", "release_artifacts_sha256", "release_provider"})
     exact_keys(receipt, expected, "qualified input")
     for name in ("source_commit", "source_tree"):
         require(isinstance(receipt[name], str) and GIT_ID.fullmatch(receipt[name]) is not None,
@@ -322,7 +433,15 @@ def assemble(args) -> None:
     check(ROOT / "Cargo.lock", receipt["cargo_lock_sha256"])
     metadata = json.loads(check(args.metadata, receipt["metadata_sha256"]).read_text())
     collector = load_collector()
-    selected, graph = selected_graph(metadata, directory(args.vendor), collector)
+    if production:
+        require(args.production_tree is not None and args.release_artifacts is not None, "Missing actual production graph evidence")
+        selected, graph, binaries = production_graph(metadata, directory(args.vendor),
+            check(args.production_tree, receipt["production_tree_sha256"]).read_text(),
+            check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text())
+        verify_release_binaries(binaries, receipt)
+    else:
+        require(args.production_tree is None and args.release_artifacts is None, "Unexpected production evidence for legacy receipt")
+        selected, graph = selected_graph(metadata, directory(args.vendor), collector)
     require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
     binary_identities(receipt, args.retained_package_metadata)
     ui = receipt["ui"]
@@ -377,9 +496,10 @@ def assemble(args) -> None:
             continue
         files[path.relative_to(payload).as_posix()] = {"sha256": sha(path), "bytes": path.stat().st_size,
                                                       "mode": stat.S_IMODE(path.stat().st_mode)}
-    manifest = {**receipt, "format": ("centeral.native-desktop-payload.v3"
-                                      if receipt["format"] == RETAINED_FORMAT else "centeral.native-desktop-payload.v2"),
-                "package": PACKAGE, "runtime_dependencies": RUNTIME_DEPS, "files": files}
+    runtime_deps = PRODUCTION_RUNTIME_DEPS if production else RUNTIME_DEPS
+    payload_format = receipt["format"].replace("-prebuilt.", "-payload.")
+    manifest = {**receipt, "format": payload_format,
+                "package": PACKAGE, "runtime_dependencies": runtime_deps, "files": files}
     manifest_path = licenses / "payload-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     manifest_path.chmod(0o644)
@@ -390,6 +510,9 @@ def assemble(args) -> None:
     template = physical(SOURCE / "native-desktop.PKGBUILD.in").read_text()
     require(template.count("@PAYLOAD_SHA256@") == template.count("@PKGREL@") == 1, "Invalid PKGBUILD template")
     recipe = template.replace("@PAYLOAD_SHA256@", sha(archive)).replace("@PKGREL@", str(receipt["pkgrel"]))
+    if production:
+        require(recipe.count(RUNTIME_DEPS[-1]) == 1, "Invalid runtime dependency template")
+        recipe = recipe.replace(RUNTIME_DEPS[-1], PRODUCTION_RUNTIME_DEPS[-1])
     (args.output / "PKGBUILD").write_text(recipe)
     (args.output / "qualification-input.sha256").write_text(args.input_sha256 + "\n")
     marker.unlink()
@@ -402,6 +525,8 @@ def main() -> None:
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--input-sha256", required=True)
     parser.add_argument("--retained-package-metadata", type=Path)
+    parser.add_argument("--production-tree", type=Path)
+    parser.add_argument("--release-artifacts", type=Path)
     args = parser.parse_args()
     assemble(args)
 

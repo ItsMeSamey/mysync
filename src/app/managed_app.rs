@@ -407,12 +407,12 @@ fn handle_effect(state: &mut State, effect: Option<presentation::Effect>) -> Tas
         Some(presentation::Effect::ChooseFolder(token)) => Task::perform(
             async move {
                 let started = std::time::Instant::now();
-                eprintln!("Centeral folder picker: started");
+                eprintln!("MySync folder picker: started");
                 let selected = folder_picker::choose().await;
                 let chooser_failed = selected.is_err();
                 let result = match selected {
                     Err(failure) => {
-                        eprintln!("Centeral folder picker: chooser error={}", failure.category());
+                        eprintln!("MySync folder picker: chooser error={}", failure.category());
                         Err(failure.message().into())
                     }
                     Ok(None) => Ok(None),
@@ -421,7 +421,7 @@ fn handle_effect(state: &mut State, effect: Option<presentation::Effect>) -> Tas
                             centeralsync_core::RootProof::open_existing(&path)
                                 .map(|root| Some(root.snapshot().clone()))
                                 .map_err(|error| {
-                                    format!("Centeral could not open or verify the selected folder '{}'. Choose a folder Centeral can access, or cancel. Details: {error}", path.display())
+                                    format!("MySync could not open or verify the selected folder '{}'. Choose a folder MySync can access, or cancel. Details: {error}", path.display())
                                 })
                         })
                         .await
@@ -443,7 +443,7 @@ fn handle_effect(state: &mut State, effect: Option<presentation::Effect>) -> Tas
                     Err(_) => "local-verification-error",
                 };
                 eprintln!(
-                    "Centeral folder picker: completed outcome={outcome} elapsed_ms={}",
+                    "MySync folder picker: completed outcome={outcome} elapsed_ms={}",
                     started.elapsed().as_millis()
                 );
                 presentation::Message::FolderChosen(token, result)
@@ -706,7 +706,7 @@ pub(super) fn prepare_removal(state: &mut State, app_id: String) -> Task<Message
     let Some(sequence) = state.managed_folders.preparation_sequence.checked_add(1) else {
         return super::validation_error(
             state,
-            "The integration review sequence is exhausted. Restart Centeral after current work finishes.",
+            "The integration review sequence is exhausted. Restart MySync after current work finishes.",
         );
     };
     let context = state

@@ -2,7 +2,7 @@
 import gzip, hashlib, pathlib, subprocess, sys, tarfile, io
 if not __debug__:
     raise RuntimeError("Verification requires normal Python mode")
-files = {'.PKGINFO','usr/bin/centeral-qt','usr/share/applications/central-status.desktop'}
+files = {'.PKGINFO','usr/bin/mysync','usr/share/applications/central-status.desktop'}
 files.update('usr/share/licenses/smallthingz.central-status/'+x
     for x in ['LICENSE','LICENSE.txt','LICENSE-myted','MyVid-MIT.txt'])
 dirs = {str(p) for f in files for p in pathlib.Path(f).parents if str(p)!='.'}
@@ -20,7 +20,7 @@ with tarfile.open(fileobj=io.BytesIO(raw)) as t:
     assert set(records)==files|dirs
     for m in t:
         assert m.uid==m.gid==0
-        assert m.mode==(0o755 if m.name in dirs or m.name=='usr/bin/centeral-qt' else 0o644)
+        assert m.mode==(0o755 if m.name in dirs or m.name=='usr/bin/mysync' else 0o644)
         if m.name=='.MTREE': continue
         entry=records[m.name]
         assert entry['uid']==entry['gid']=='0' and int(entry['mode'],8)==m.mode

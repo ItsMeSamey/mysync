@@ -52,7 +52,7 @@ class KotlinUiNoticesTest(unittest.TestCase):
             f"{name}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\n"
             for name, data in sorted(notices.items())
         )
-        self.assertEqual("bb96a1e6f684e330b6c0616b538b14965fb7930672930d81fee0f0e8bbd7bc1c",
+        self.assertEqual("5d84732af27d52690dcfdd5b447d371a3ba2a5d61484fa6f5a1ec3cc17aaed2f",
                          hashlib.sha256(roster.encode()).hexdigest())
         self.assertEqual(34, verify_archive(self.package(notices), notices))
 
@@ -62,9 +62,9 @@ class KotlinUiNoticesTest(unittest.TestCase):
             verify_source(self.root)
 
     def test_rejects_previous_host_adaptation(self):
-        # Reconstruct precisely the previous 5f7d3d3a body without an old checkout.
+        # Simulate reverting the supplier font change with the selection backport intact.
         current = (self.root / CONTROLS).read_bytes()
-        self.assertEqual("5321aded158a86afb9db7ad771bb06bdeda5670aa8632ed2b329d3e10a0300ca",
+        self.assertEqual("2b4262a80cf342fe0026e2eded33edd0540d9ba2cd50f4f26556cc2049946a10",
                          hashlib.sha256(current).hexdigest())
         stale = current.replace(b"import smallthingz.ui.text.font.legacyTypeface\n", b"", 1)
         create = b"Typeface.create(Typeface.create(style.fontFamily, Typeface.NORMAL), style.weight, style.italic)"
@@ -72,10 +72,10 @@ class KotlinUiNoticesTest(unittest.TestCase):
             b"typeface = if (Build.VERSION.SDK_INT >= 28) {\n        " + create +
             b"\n    } else legacyTypeface(style.fontFamily, style.weight, style.italic)",
             b"typeface = " + create, 1)
-        self.assertEqual("1f4068d750b51d73943fc1485d77eba6c8b53223ee325333e1b75fa261101a7b",
+        self.assertEqual("1bb7bbf28609d0d527116cc395169e1d2fa267283be08509989c341381951562",
                          hashlib.sha256(stale).hexdigest())
         self.replace(CONTROLS, stale)
-        with self.assertRaisesRegex(ValueError, "Unexpected selected supplier blob: .*NativeControls"):
+        with self.assertRaisesRegex(ValueError, "Unexpected consumer adaptation: .*NativeControls"):
             verify_source(self.root)
 
     def test_requires_supplier_local_addition(self):

@@ -1678,7 +1678,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     state.base_path = account_data_path(&state.data_root, &state.public_key);
                     invalidate_snapshot(state, true);
                     state.screen = Screen::Dashboard;
-                    state.status = Some(("Account opened. Getting Centeral ready…".into(), true));
+                    state.status = Some(("Account opened. Getting MySync ready…".into(), true));
                     let base_path = state.base_path.clone();
                     Task::batch([
                         start_swarm_task(state, start_account_swarm(keypair, base_path)),
@@ -1719,7 +1719,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 state.base_path = account_data_path(&state.data_root, &state.public_key);
                 invalidate_snapshot(state, true);
                 state.screen = Screen::Dashboard;
-                state.status = Some(("Account created. Getting Centeral ready…".into(), true));
+                state.status = Some(("Account created. Getting MySync ready…".into(), true));
                 let swarm_base_path = state.base_path.clone();
                 Task::batch([
                     start_swarm_task(state, start_account_swarm(keypair, swarm_base_path)),
@@ -1754,7 +1754,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     ));
                     return Task::batch([start_service_task(state), request_snapshot(state)]);
                 }
-                state.status = Some(("Account restored. Getting Centeral ready…".into(), true));
+                state.status = Some(("Account restored. Getting MySync ready…".into(), true));
                 Task::batch([
                     start_swarm_task(state, start_account_swarm(keypair, base_path)),
                     request_snapshot(state),
@@ -1778,7 +1778,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 state.modal = None;
                 state.device_inspection = None;
                 state.modal_error = None;
-                state.status = Some(("Device linked. Getting Centeral ready…".into(), true));
+                state.status = Some(("Device linked. Getting MySync ready…".into(), true));
                 let swarm_base_path = state.base_path.clone();
                 Task::batch([
                     start_swarm_task(state, start_account_swarm(keypair, swarm_base_path)),
@@ -3481,7 +3481,7 @@ fn load_retry_account_keypair(
 ) -> Result<peeroxide::KeyPair, String> {
     let keypair = load()?.ok_or_else(|| "account credential is not available".to_string())?;
     if account::public_key_hex(&keypair) != expected_account {
-        return Err("Account changed. Close and reopen Centeral before reconnecting.".into());
+        return Err("Account changed. Close and reopen MySync before reconnecting.".into());
     }
     Ok(keypair)
 }
@@ -4360,7 +4360,7 @@ async fn management_client() -> Result<centeral_sdk::Client, String> {
         .map_err(|error| error.to_string())?;
     client
         .register_app(
-            "Centeral",
+            "MySync",
             vec!["centeral.management".into(), "centeral.device".into()],
         )
         .await
@@ -4482,7 +4482,7 @@ async fn cancel_outgoing_request(target: OutgoingCancellation) -> Result<String,
             .map_err(|error| error.to_string())?;
     client
         .register_app(
-            "Centeral",
+            "MySync",
             vec!["centeral.management".into(), "centeral.device".into()],
         )
         .await
@@ -4695,7 +4695,7 @@ fn view_welcome_body(state: &State, viewport_height: f32) -> Element<'_, Message
         welcome::Body {
             mark: logo_mark(state.accent, 52.0),
             heading: readable_text(
-                "welcome-heading", TextRole::Heading, "Centeral".into(), false, text("Centeral").size(34),
+                "welcome-heading", TextRole::Heading, "MySync".into(), false, text("MySync").size(34),
             ),
             introduction: readable_text(
                 "welcome-guidance", TextRole::Paragraph, "Connect your apps, files, and devices privately.".into(), false,
@@ -5017,7 +5017,7 @@ fn shell_topbar(state: &State) -> dashboard_shell::Topbar<'static, Message, Shel
         color: Some(ui_tones(theme).text),
     });
     dashboard_shell::Topbar {
-        brand: "Centeral",
+        brand: "MySync",
         logo: logo_mark(state.accent, 28.0),
         menu_icon: menu_icon.into(),
         menu_caption: "Menu",
@@ -5072,7 +5072,7 @@ fn view_sidebar(state: &State) -> Element<'_, Message> {
 
 fn shell_rail(state: &State) -> dashboard_shell::Rail<'static, Message, ShellDecoration> {
     dashboard_shell::Rail {
-        brand: "Centeral",
+        brand: "MySync",
         logo: logo_mark(state.accent, 32.0),
         identity: current_account_context(&state.public_key),
         items: shell_nav_items(state),
@@ -5316,7 +5316,7 @@ fn view_page_header(state: &State, compact: bool) -> Element<'_, Message> {
         ),
         Tab::AppTunnels => (
             "App services",
-            "Services exposed by apps connected to Centeral.",
+            "Services exposed by apps connected to MySync.",
         ),
         Tab::Ssh => (
             "SSH",
@@ -5414,7 +5414,7 @@ fn view_page_header(state: &State, compact: bool) -> Element<'_, Message> {
 
 fn shell_drawer(state: &State) -> dashboard_shell::Drawer<'static, Message, ShellDecoration> {
     dashboard_shell::Drawer {
-        brand: "Centeral",
+        brand: "MySync",
         logo: logo_mark(state.accent, 32.0),
         items: shell_nav_items(state),
         id: iced::widget::Id::new("navigation-panel"),
@@ -5833,7 +5833,7 @@ fn runtime_health_banner_with_density(
             ),
             (false, true, false, _) => (
                 "Peer network offline",
-                "Local apps remain available. Centeral will keep retrying peer synchronization.",
+                "Local apps remain available. MySync will keep retrying peer synchronization.",
                 true,
             ),
             (true, false, _, true) => (
@@ -5843,16 +5843,16 @@ fn runtime_health_banner_with_density(
             ),
             (true, false, _, false) => (
                 "Local provider unavailable",
-                "Apps cannot reach Centeral until the local provider is restarted.",
+                "Apps cannot reach MySync until the local provider is restarted.",
                 true,
             ),
             (false, false, true, _) | (false, false, _, true) => (
-                "Centeral is starting",
+                "MySync is starting",
                 "Getting your apps and device connections ready.",
                 false,
             ),
             (false, false, false, false) => (
-                "Centeral is offline",
+                "MySync is offline",
                 "Device connections and access from local apps are unavailable.",
                 true,
             ),
@@ -5860,7 +5860,7 @@ fn runtime_health_banner_with_density(
     };
     // The startup title is sufficient in the compact Files workspace. Keep the
     // complete live announcement and all offline/cleanup explanations.
-    let condensed_startup = compact && title == "Centeral is starting";
+    let condensed_startup = compact && title == "MySync is starting";
     let detail_view: Element<'_, Message> = if condensed_startup {
         Space::new().height(0).into()
     } else {
@@ -6043,7 +6043,7 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
     let empty = matching.is_empty().then(|| {
         let (title, detail) = if !account_loaded {
             if state.snapshot_error.is_some() {
-                ("Device list unavailable", "Centeral could not load your account details. See the error below.")
+                ("Device list unavailable", "MySync could not load your account details. See the error below.")
             } else if waiting {
                 ("Loading your devices", "Your devices and sharing details will appear here.")
             } else {
@@ -6134,7 +6134,7 @@ fn view_overview_footer(state: &State, layout: OverviewFooterLayout) -> Element<
     let mut file_status = format!(
         "Folder sync: {}",
         if folders_waiting {
-            "Waiting for Centeral".to_owned()
+            "Waiting for MySync".to_owned()
         } else {
             features::files::status_label(&state.files)
         }
@@ -6202,7 +6202,7 @@ fn destructive_link_style(theme: &Theme, status: button::Status) -> button::Styl
 }
 
 fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
-    const GUIDANCE: &str = "Sharing rules control access for other accounts. Local apps use your OS account's access to Centeral.";
+    const GUIDANCE: &str = "Sharing rules control access for other accounts. Local apps use your OS account's access to MySync.";
     let guidance = management::guidance(
         "integration-local-authority",
         GUIDANCE.into(),
@@ -8714,11 +8714,11 @@ fn view_removal_close(state: &State) -> Element<'_, Message> {
         .map(|(window, epoch)| Message::RetryRemovalClose { window, epoch });
     let recovery_account = managed_app::removal_recovery_account(state);
     let mut detail = if recovery_account.is_none() {
-        "Integration cleanup is not finished. Keep Centeral open and review the error below. Your files stay in place.".to_owned()
+        "Integration cleanup is not finished. Keep MySync open and review the error below. Your files stay in place.".to_owned()
     } else if matches!(state.screen, Screen::Dashboard) && !state.public_key.is_empty() {
-        "Integration cleanup is not finished. Keep Centeral open to reconnect your account and safely finish cleanup. Your files stay in place.".to_owned()
+        "Integration cleanup is not finished. Keep MySync open to reconnect your account and safely finish cleanup. Your files stay in place.".to_owned()
     } else {
-        "Integration cleanup is not finished. Keep Centeral open and sign back into the account below to finish cleanup. Your files stay in place.".to_owned()
+        "Integration cleanup is not finished. Keep MySync open and sign back into the account below to finish cleanup. Your files stay in place.".to_owned()
     };
     if let Some(account) = recovery_account {
         detail.push_str(&format!("\n\nAccount: {account}"));
@@ -8798,7 +8798,7 @@ fn view_feature_cleanup(state: &State) -> Element<'_, Message> {
             && features::desktops::shutdown_error(&state.desktops).is_some());
     let detail = if errors.is_empty() {
         if state.closing_window.is_some() {
-            "Closing sessions and finishing file operations. Centeral will close when cleanup is complete."
+            "Closing sessions and finishing file operations. MySync will close when cleanup is complete."
         } else if state.logging_out {
             "Closing sessions and finishing file operations before signing out."
         } else {
@@ -8859,7 +8859,7 @@ fn view_exit_release(state: &State) -> Element<'_, Message> {
             report.errors.join("; "),
         )
     } else {
-        "Finishing input release. Centeral will close when cleanup completes.".to_owned()
+        "Finishing input release. MySync will close when cleanup completes.".to_owned()
     };
     let retry = decision.map(|(window, epoch)| Message::RetryExitRelease { window, epoch });
     let quit = decision.map(|(window, epoch)| Message::QuitWithoutInputRelease { window, epoch });
@@ -8989,7 +8989,7 @@ fn destructive_confirmation(
     match action {
         Some(DestructiveAction::DeleteApp(_)) => (
             "Remove saved integration data?",
-            "Its registration, current saved resources, and provider-owned tunnels will be removed after its folder work finishes. Local files are kept. This does not block the app from using Centeral; an app that still has access can register again.",
+            "Its registration, current saved resources, and provider-owned tunnels will be removed after its folder work finishes. Local files are kept. This does not block the app from using MySync; an app that still has access can register again.",
             "Remove saved data",
         ),
         Some(DestructiveAction::DeleteGroup(_)) => (
@@ -9785,8 +9785,8 @@ fn modal_content_layout<'a>(
             column![
                 management::guidance(
                     "connect-id-help",
-                    "Ask the other person to copy their public ID from Settings in Centeral. Paste all 64 characters (0–9, a–f).".into(),
-                    text("Ask the other person to copy their public ID from Settings in Centeral. Paste all 64 characters (0–9, a–f).")
+                    "Ask the other person to copy their public ID from Settings in MySync. Paste all 64 characters (0–9, a–f).".into(),
+                    text("Ask the other person to copy their public ID from Settings in MySync. Paste all 64 characters (0–9, a–f).")
                         .size(12).style(muted_text_style),
                 ),
                 field(
@@ -21060,7 +21060,7 @@ pub(crate) mod tests {
                 let offline = harness.inspect(&state);
                 for label in [
                     "Peer network offline",
-                    "Local apps remain available. Centeral will keep retrying peer synchronization.",
+                    "Local apps remain available. MySync will keep retrying peer synchronization.",
                 ] {
                     let bounds = offline
                         .texts
@@ -22352,7 +22352,7 @@ pub(crate) mod tests {
                 }
                 let probe = harness.inspect(&state);
                 for label in [
-                    "Centeral is starting",
+                    "MySync is starting",
                     "Getting your apps and device connections ready.",
                 ] {
                     let bounds = probe
@@ -22384,7 +22384,7 @@ pub(crate) mod tests {
                         .any(|(text, _)| text == "Ready for local apps")
                 );
                 for label in [
-                    "Centeral is offline",
+                    "MySync is offline",
                     "Device connections and access from local apps are unavailable.",
                     "Retry now",
                 ] {
@@ -22450,7 +22450,7 @@ pub(crate) mod tests {
                 invalidate_snapshot(&mut state, true);
                 state.swarm_starting = true;
                 state.service_starting = true;
-                state.status = Some(("Account created. Getting Centeral ready…".into(), true));
+                state.status = Some(("Account created. Getting MySync ready…".into(), true));
                 let request_for = |state: &State, id| SnapshotRequest {
                     id,
                     generation: state.snapshot_generation,
@@ -22486,7 +22486,7 @@ pub(crate) mod tests {
                 }
                 for label in [
                     "Loading sharing details…",
-                    "Folder sync: Waiting for Centeral",
+                    "Folder sync: Waiting for MySync",
                 ] {
                     assert!(initial.texts.iter().any(|(text, _)| text == label));
                 }
@@ -23228,7 +23228,7 @@ pub(crate) mod tests {
                     .find(|entry| entry.0 == Id::new("management-modal-form:Connect"))
                     .expect("actual Connect form scrollable");
                 let help = probe.texts.iter().find(|(label, _)| label ==
-                    "Ask the other person to copy their public ID from Settings in Centeral. Paste all 64 characters (0–9, a–f).")
+                    "Ask the other person to copy their public ID from Settings in MySync. Paste all 64 characters (0–9, a–f).")
                     .expect("complete Connect guidance").1;
                 for (bounds, label) in [
                     (help, "complete Connect guidance"),
@@ -25399,7 +25399,7 @@ pub(crate) mod tests {
 
         #[test]
         fn app_folder_picker_error_is_visible_and_preserves_previous_selection() {
-            const FAILURE: &str = "Centeral could not open or verify the selected folder '/home/a/Downloads/Centeral-QA-c09bb87d4e5240bcbdb494ad9f30e51c'. Choose a folder Centeral can access, or cancel. Details: filesystem error: No such file or directory (os error 2)";
+            const FAILURE: &str = "MySync could not open or verify the selected folder '/home/a/Downloads/Centeral-QA-c09bb87d4e5240bcbdb494ad9f30e51c'. Choose a folder MySync can access, or cancel. Details: filesystem error: No such file or directory (os error 2)";
             app_folder_picker_error_fixture(FAILURE, "picker-error");
         }
 
@@ -27478,7 +27478,7 @@ pub(crate) mod tests {
                     !probe
                         .texts
                         .iter()
-                        .any(|(value, _)| value == "Centeral is offline")
+                        .any(|(value, _)| value == "MySync is offline")
                 );
                 assert!(
                     probe
@@ -32933,7 +32933,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .1;
                 setup_visible(&expanded, first_check, "first setup detail");
-                let guidance = expanded.texts.iter().find(|(text, _)| text == "Ask your system administrator to review the Linux VPN installation: Centeral's helper and authorization policy, network tools and DNS setup.").unwrap().1;
+                let guidance = expanded.texts.iter().find(|(text, _)| text == "Ask your system administrator to review the Linux VPN installation: MySync's helper and authorization policy, network tools and DNS setup.").unwrap().1;
                 setup_visible(&expanded, guidance, "setup guidance");
                 assert!(guidance.y < first_check.y);
                 assert!(expanded.texts.iter().any(|(text, _)| text
@@ -33035,7 +33035,7 @@ pub(crate) mod tests {
                 state.network_vpn = features::network_vpn::review_render_fixture();
                 harness.settle(&mut state);
                 let review = harness.inspect(&state);
-                let limitations = review.texts.iter().find(|(text, _)| text == "Connections route IPv4; the connecting device blocks IPv6 while routing. Centeral's own device connections use the underlying network.").unwrap().1;
+                let limitations = review.texts.iter().find(|(text, _)| text == "Connections route IPv4; the connecting device blocks IPv6 while routing. MySync's own device connections use the underlying network.").unwrap().1;
                 let scope = review
                     .texts
                     .iter()
@@ -37931,7 +37931,7 @@ pub(crate) mod tests {
                                 .inspect(&state)
                                 .texts
                                 .iter()
-                                .any(|(text, _)| { text == "Centeral is starting" }),
+                                .any(|(text, _)| { text == "MySync is starting" }),
                             health_initially_visible
                         );
 
@@ -37956,7 +37956,7 @@ pub(crate) mod tests {
                             after
                                 .texts
                                 .iter()
-                                .any(|(text, _)| text == "Centeral is starting"),
+                                .any(|(text, _)| text == "MySync is starting"),
                             !health_initially_visible,
                             "the real runtime-health sibling must appear or disappear"
                         );
@@ -38476,7 +38476,7 @@ pub(crate) mod tests {
                         probe
                             .texts
                             .iter()
-                            .any(|(text, _)| text == "Centeral is starting"),
+                            .any(|(text, _)| text == "MySync is starting"),
                         "do not hide the parent health banner to make the fixture fit"
                     );
                     assert!(
@@ -38737,7 +38737,7 @@ pub(crate) mod tests {
                         );
                         let probe = harness.inspect(&state);
                         unified_visible(
-                            label(&probe, "Centeral is starting"),
+                            label(&probe, "MySync is starting"),
                             viewport,
                             "parent health banner",
                         );
@@ -38826,7 +38826,7 @@ pub(crate) mod tests {
                     );
                     let probe = harness.inspect(&state);
                     unified_visible(
-                        label(&probe, "Centeral is starting"),
+                        label(&probe, "MySync is starting"),
                         viewport,
                         "parent health banner",
                     );
@@ -39724,10 +39724,10 @@ pub(crate) mod tests {
                                 probe
                                     .texts
                                     .iter()
-                                    .any(|(text, _)| text == "Connecting to Centeral...")
+                                    .any(|(text, _)| text == "Connecting to MySync...")
                             ),
                             F::Error => assert!(probe.texts.iter().any(|(text, _)| text
-                                == "Centeral could not be reached. Try connecting again.")),
+                                == "MySync could not be reached. Try connecting again.")),
                             F::Draft => {
                                 endpoint_geometry(&mut harness, &state, size.width >= 900.0);
                                 if size.width == 1280.0 {
@@ -42614,7 +42614,7 @@ pub(crate) mod tests {
                         probe
                             .texts
                             .iter()
-                            .any(|(text, _)| text == "Centeral is starting")
+                            .any(|(text, _)| text == "MySync is starting")
                     );
                     assert!(
                         !probe
@@ -42810,7 +42810,7 @@ pub(crate) mod tests {
                             "main-desktops-idle-error-light-520x480-1x.rgba"
                         },
                     );
-                    for text in ["Your desktop, in Centeral", "Ready", "View only"] {
+                    for text in ["Your desktop, in MySync", "Ready", "View only"] {
                         unified_visible(label(&probe, text), window, text);
                     }
                     assert!(
@@ -45221,7 +45221,7 @@ pub(crate) mod tests {
                         "missing real access description: {label}"
                     );
                 }
-                assert_eq!(text_count(&initial, "Centeral is offline"), 1);
+                assert_eq!(text_count(&initial, "MySync is offline"), 1);
                 assert_eq!(
                     text_count(&initial, "Connection saved"),
                     3,
@@ -47200,7 +47200,7 @@ pub(crate) mod tests {
         assert!(!state.account_open_retry_available);
         assert_eq!(
             state.status,
-            Some(("Account opened. Getting Centeral ready…".into(), true))
+            Some(("Account opened. Getting MySync ready…".into(), true))
         );
         assert_eq!(update(&mut state, Message::RetryOpenAccount).units(), 0);
         assert_eq!(
@@ -47217,7 +47217,7 @@ pub(crate) mod tests {
         assert_eq!(state.public_key, public_key);
         assert_eq!(
             state.status,
-            Some(("Account opened. Getting Centeral ready…".into(), true))
+            Some(("Account opened. Getting MySync ready…".into(), true))
         );
 
         let mut closing = empty_state();
@@ -50561,7 +50561,7 @@ pub(crate) mod tests {
         let changed = peeroxide::KeyPair::from_seed([72; 32]);
         assert!(matches!(
             load_retry_account_keypair(&expected, || Ok(Some(changed))),
-            Err(ref error) if error == "Account changed. Close and reopen Centeral before reconnecting."
+            Err(ref error) if error == "Account changed. Close and reopen MySync before reconnecting."
         ));
         assert!(matches!(
             load_retry_account_keypair(&expected, || Ok(None)),
@@ -50860,14 +50860,14 @@ pub(crate) mod tests {
         );
         // Success progress uses the same status field; its display also cannot
         // hide an action error until the user explicitly starts a new action.
-        state.status = Some(("Centeral is ready".into(), true));
+        state.status = Some(("MySync is ready".into(), true));
         assert_eq!(
             visible_status(&state),
             Some(("credential remains on disk", false))
         );
         let _explicit_retry = update(&mut state, Message::OpenModal(Modal::ConfirmLogout));
         assert!(state.logout_error.is_none());
-        assert_eq!(visible_status(&state), Some(("Centeral is ready", true)));
+        assert_eq!(visible_status(&state), Some(("MySync is ready", true)));
     }
 
     #[test]

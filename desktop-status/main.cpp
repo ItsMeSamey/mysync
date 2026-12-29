@@ -4,7 +4,7 @@
 
 int main(int argc, char **argv) {
     QApplication app(argc,argv);
-    app.setApplicationName("Central Device Status");
+    app.setApplicationName("MySync Device Status");
     const bool check = app.arguments().mid(1) == QStringList{"--check-status"};
     if (!check && argc != 1) return 64;
     central::Window window;

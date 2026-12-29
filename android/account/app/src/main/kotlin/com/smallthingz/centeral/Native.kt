@@ -113,7 +113,7 @@ class PeerService : Service() {
                 manager.createNotificationChannel(NotificationChannel("updates", "Linked devices",
                     NotificationManager.IMPORTANCE_DEFAULT))
                 manager.notify(2, Notification.Builder(this, "updates")
-                    .setContentTitle("Centeral").setContentText("A linked device sent a notification.")
+                    .setContentTitle("MySync").setContentText("A linked device sent a notification.")
                     .setSmallIcon(R.drawable.centeral_mark).setContentIntent(open)
                     .setOnlyAlertOnce(true).setAutoCancel(true).build())
             }
@@ -132,7 +132,7 @@ class PeerService : Service() {
         manager.createNotificationChannel(NotificationChannel("peer", "Device sync", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent().setClassName(this, "$packageName.MainActivity"), PendingIntent.FLAG_IMMUTABLE)
         startForeground(1, Notification.Builder(this, "peer")
-            .setContentTitle("Centeral").setContentText("Device sync is running")
+            .setContentTitle("MySync").setContentText("Device sync is running")
             .setSmallIcon(R.drawable.centeral_mark).setContentIntent(open).setOngoing(true).build())
         val service = runCatching { launch("provider") }.getOrNull()
         if (service == null) stopSelf(startId) else {

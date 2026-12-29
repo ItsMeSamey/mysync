@@ -285,6 +285,6 @@ class VpnFailurePresentationTest {
         }
     }
     companion object {
-        private const val START_FAILURE = "Centeral could not start Internet routing. Review the selected device and permissions, then request access again."
+        private const val START_FAILURE = "MySync could not start Internet routing. Review the selected device and permissions, then request access again."
     }
 }

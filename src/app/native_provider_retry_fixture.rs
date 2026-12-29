@@ -494,7 +494,7 @@ pub(crate) fn run_if_requested() -> Result<(), String> {
             )
             .settings(settings)
             .window(window)
-            .title("Centeral")
+            .title("MySync")
             .theme(|fixture: &Fixture| theme(&fixture.app))
             .subscription(subscription_fixture)
             .run()

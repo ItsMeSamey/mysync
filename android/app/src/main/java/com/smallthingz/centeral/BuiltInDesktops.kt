@@ -313,7 +313,7 @@ internal class BuiltInDesktopModel(
         ) return
         val account = accountId ?: return
         if (nextStreamGeneration == Long.MAX_VALUE) {
-            requestError = "Reopen Centeral before starting another desktop session."
+            requestError = "Reopen MySync before starting another desktop session."
             return
         }
         val owner = DesktopStreamOwner(
@@ -411,7 +411,7 @@ internal class BuiltInDesktopModel(
 
 private fun DesktopRoute.displayLabel(): String = when (this) {
     DesktopRoute.Direct -> "Direct"
-    DesktopRoute.ProviderRelay -> "Centeral relay"
+    DesktopRoute.ProviderRelay -> "MySync relay"
 }
 
 /** Targets are connected routes; the native request checks current desktop availability. */
@@ -596,7 +596,7 @@ private class DesktopTargets(
         )
         val routes = ui.column(
             ui.text("Connection route", NativeTypographyRole.TITLE_SMALL), routeChoices,
-            ui.text("Direct is the default. Centeral relay is a compatibility option. Switching routes requires a new request and sharing approval.",
+            ui.text("Direct is the default. MySync relay is a compatibility option. Switching routes requires a new request and sharing approval.",
                 NativeTypographyRole.BODY_SMALL, CenteralTextTone.MUTED),
         )
         addView(ui.scroll(ui.column(intro, routes, providerError, requestError, loading, empty, list, gapDp = 12)))

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "P2P account creation and sharing over HyperDHT"
 license = "GPL-3.0-only"
-repository = "https://github.com/SmallThingz/centeral"
+repository = "https://github.com/ItsMeSamey/mysync"
 rust-version = "1.91"
 autobins = false
 autoexamples = false
@@ -28,7 +28,7 @@ desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
 linux-vpn = ["centeral/linux-vpn", "mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
 
 [[bin]]
-name = "centeral"
+name = "mysync"
 path = "../src/main.rs"
 required-features = ["desktop"]
 

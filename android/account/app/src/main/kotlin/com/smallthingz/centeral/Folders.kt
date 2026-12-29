@@ -187,7 +187,7 @@ class ChooseFolder : Activity() {
             }
             choices.addRow(row, NativeGroupLayout.LayoutParams(-1,-2).apply { dividerTop = index > 0 })
         }
-        approval.show("Centeral", title, "Choose folder", choices.takeIf { volumes.isNotEmpty() }, ::finish) {
+        approval.show("MySync", title, "Choose folder", choices.takeIf { volumes.isNotEmpty() }, ::finish) {
             val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
             picker.flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                 (if (writable) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
@@ -198,7 +198,7 @@ class ChooseFolder : Activity() {
     private fun confirm(key: String, name: String) {
         val enabled = publicStorageEnabled()
         val access = if (writable) "read, change and delete" else "read"
-        val note = if (enabled) "" else "\n\nEnable All files access for Centeral, then select the volume again."
+        val note = if (enabled) "" else "\n\nEnable All files access for MySync, then select the volume again."
         approval.show("Share public folders on $name?",
             "Linked devices can $access files in Documents, Download, DCIM and public media folders.$note",
             if (enabled) "Share" else "Open settings", cancel = ::finish) {

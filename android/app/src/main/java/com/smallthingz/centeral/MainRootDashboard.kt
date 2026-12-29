@@ -202,7 +202,7 @@ internal class MainRootDashboard(
                     !busy, sensitive::openExport, !busy,
                     { available() && transfers.submit(AccountOperation.Logout) { parseIdentity(RustBridge.nativeLogout()) } },
                     { value -> if (current()) activity.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("Centeral", value)) })
+                        .setPrimaryClip(ClipData.newPlainText("MySync", value)) })
             }
             MobileTab.Apps -> {
                 mountScroll(appsPage, tab)

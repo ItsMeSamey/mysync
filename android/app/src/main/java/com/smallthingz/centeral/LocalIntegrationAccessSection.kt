@@ -459,7 +459,7 @@ internal fun NativeLocalContent.nativeLocalAccessCard(
                 entry.policy.connectionRules.savedOutgoingTunnels().size
             } else 0
             small(when (savedServices) {
-                0 -> "Centeral could not verify this app at the last refresh. Use Refresh to check again. Saved permissions can still be reviewed."
+                0 -> "MySync could not verify this app at the last refresh. Use Refresh to check again. Saved permissions can still be reviewed."
                 1 -> "App unverified at last refresh. Review access to 1 saved remote service."
                 else -> "App unverified at last refresh. Review access to $savedServices saved remote services."
             }, key = "unverified warning")

@@ -201,7 +201,7 @@ async fn rename(
     }
     client
         .register_app(
-            "Centeral",
+            "MySync",
             vec!["centeral.management".into(), "centeral.device".into()],
         )
         .await

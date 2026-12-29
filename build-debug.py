@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a debug Centeral artifact for Linux, Windows, macOS, or Android.
+"""Build a debug MySync artifact for Linux, Windows, macOS, or Android.
 
 On non-macOS hosts, macOS builds require SDKROOT and executable target-specific
 CARGO_TARGET_<TARGET>_LINKER, CC_<target>, and CXX_<target> wrapper variables.
@@ -26,7 +26,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
-APP_NAME = "centeral"
+APP_NAME = "mysync"
 TUI_APP_NAME = "centeral-tui"
 LEGACY_MANIFEST = ROOT / "legacy-iced/Cargo.toml"
 ANDROID_PLATFORM = "37.2"

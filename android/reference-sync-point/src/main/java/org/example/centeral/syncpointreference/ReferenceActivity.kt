@@ -73,7 +73,7 @@ class ReferenceActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "Centeral folder sync reference"
+        title = "MySync folder sync reference"
         form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (16 * resources.displayMetrics.density).toInt()
@@ -92,11 +92,11 @@ class ReferenceActivity : Activity() {
                 form.addView(this)
             }
         }
-        action("Request Centeral Provider permission") {
+        action("Request MySync Provider permission") {
             val access = ApplicationFolderSync.access(this)
             when {
-                !access.providerInstalled -> record("The selected Centeral Provider is unavailable.")
-                access.permissionGranted -> record("Android access to the Provider is granted. Check Centeral Apps separately for any pending request.")
+                !access.providerInstalled -> record("The selected MySync Provider is unavailable.")
+                access.permissionGranted -> record("Android access to the Provider is granted. Check MySync Apps separately for any pending request.")
                 else -> requestPermissions(arrayOf(ApplicationFolderSync.PROVIDER_PERMISSION), REQUEST_PROVIDER)
             }
         }
@@ -130,7 +130,7 @@ class ReferenceActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_PROVIDER) {
             val access = ApplicationFolderSync.access(this)
-            record(if (access.permissionGranted) "Android access to the Provider is granted. Check Centeral Apps separately for any pending request."
+            record(if (access.permissionGranted) "Android access to the Provider is granted. Check MySync Apps separately for any pending request."
                 else "Android access to the Provider was not granted. This request did not start folder work.")
         }
     }
@@ -185,7 +185,7 @@ class ReferenceActivity : Activity() {
         val selectedTree = checkNotNull(tree)
         val access = ApplicationFolderSync.access(this)
         check(access.providerInstalled && access.permissionGranted) {
-            "Centeral Provider and its ordinary access permission are required."
+            "MySync Provider and its ordinary access permission are required."
         }
         val engine = ApplicationFolderSync.open(this, "Sync point reference QA")
         check(engine.appId == packageName && engine.folders().isEmpty()) {

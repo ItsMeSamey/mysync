@@ -95,7 +95,7 @@ exclude = ["legacy-iced", "crates/peeroxide", "crates/rocksdb-background", "crat
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.91"
-repository = "https://github.com/SmallThingz/centeral"
+repository = "https://github.com/ItsMeSamey/mysync"
 
 # Shared by the imported Peeroxide crates when Cargo resolves them as local
 # path dependencies from this workspace. Their standalone workspace defines

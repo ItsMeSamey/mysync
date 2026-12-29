@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Central Device Status
-Comment=Check linked devices with the local Central provider
-Exec=/usr/bin/centeral-qt
+Name=MySync Device Status
+Comment=Check linked devices with the local MySync provider
+Exec=/usr/bin/mysync
 Terminal=false
 Categories=Network;Utility;

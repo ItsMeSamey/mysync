@@ -145,7 +145,7 @@ class DeviceInviteClipboardTest {
         assertTrue(copy())
         val first = requireNotNull(clipboard.primaryClip)
         assertEquals(payload, first.getItemAt(0).text.toString())
-        assertEquals("Centeral device invitation", first.description.label.toString())
+        assertEquals("MySync device invitation", first.description.label.toString())
         assertTrue(first.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true)
 
         looper.idleFor(Duration.ofSeconds(30))

@@ -1241,7 +1241,7 @@ class ManagedFoldersUiModelTest {
                         bounds.width() >= minimum && bounds.height() >= minimum
                 }
                 assertEquals(0, f.gateway.actions)
-                assertTrue(nodes().any { hasText(it, "Centeral will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.") })
+                assertTrue(nodes().any { hasText(it, "MySync will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.") })
                 assertSame(removalDecor, action("Cancel").rootView)
                 click("Cancel")
                 frame("cancel without removal") { nodes().none { hasText(it, "Remove configuration") } &&

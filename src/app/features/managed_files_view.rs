@@ -2154,7 +2154,7 @@ fn view_form<'a>(
                     text("Before you approve").size(16).font(section_font)
                         .width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph),
                 ),
-                line("Keep other sync apps and services stopped for this folder. Centeral checks known ownership, but cannot detect every sync process."),
+                line("Keep other sync apps and services stopped for this folder. MySync checks known ownership, but cannot detect every sync process."),
                 control(
                     control_id(context, &format!("relinquished:{generation}")),
                     if *relinquished {

@@ -232,7 +232,7 @@ class Account : public AccountFrame {
             connect(roster_,&QTreeWidget::itemSelectionChanged,actions,[this,actions]{actions->setEnabled(!operationPending()&&roster_&&!roster_->selectedDevice().id.isEmpty());});
             actions->setEnabled(!rows.isEmpty());
         } else {
-            auto *title=accountHeading(offline?tr("Sync paused"):error.isEmpty()?tr("Set up Centeral"):tr("Account unavailable"));
+            auto *title=accountHeading(offline?tr("Sync paused"):error.isEmpty()?tr("Set up MySync"):tr("Account unavailable"));
             body->addWidget(title);
             if(!error.isEmpty()) {
                 auto *hint=accountLabel(error);hint->setWordWrap(true);body->addWidget(hint);
@@ -410,7 +410,7 @@ public:
     explicit Account(DesktopUi &ui):desktop(ui) {
         const int mode=prefs.value("appearance",0).toInt();
         if(mode>=0&&mode<=2)desktop.setThemeMode(static_cast<ThemeMode>(mode));
-        setWindowTitle(tr("Centeral"));setWindowIcon(qApp->windowIcon());
+        setWindowTitle(tr("MySync"));setWindowIcon(qApp->windowIcon());
         setMinimumSize(420,300);resize(860,520);
         auto &toolbar=accountToolbar();
         addBrand(windowIcon());
@@ -434,14 +434,14 @@ public:
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     app.setDesktopFileName("centeral");app.setApplicationName("Centeral");
-    app.setApplicationDisplayName("Centeral");app.setOrganizationName("SmallThingz");
+    app.setApplicationDisplayName("MySync");app.setOrganizationName("SmallThingz");
     app.setWindowIcon(QIcon(":/centeral/centeral.svg"));
     QPointer<Account> window;
     centeral::desktop::Instance instance;
     switch(instance.start([&window](const QByteArray &token){if(window)centeral::desktop::activateAccountWindow(*window,token);})) {
         case centeral::desktop::Instance::Result::Activated:return 0;
         case centeral::desktop::Instance::Result::Failed:
-            qWarning("Could not activate Centeral's existing window.");return 1;
+            qWarning("Could not activate MySync's existing window.");return 1;
         case centeral::desktop::Instance::Result::Primary:break;
     }
     DesktopUi ui(app);

@@ -101,7 +101,7 @@ pub(crate) fn file_failure(failure: ChooserFailure) -> ChooserFailure {
             "The system file chooser did not return one file. No file was selected."
         }
         "unsupported-location" => {
-            "The selected location is not a local file Centeral can use. No file was selected."
+            "The selected location is not a local file MySync can use. No file was selected."
         }
         _ => {
             "The system file chooser could not complete the request. No file was selected. Try again."
@@ -129,7 +129,7 @@ pub(crate) fn transfer_folder_failure(failure: ChooserFailure) -> ChooserFailure
             "The system folder chooser did not return one folder. No folder was selected."
         }
         "unsupported-location" => {
-            "The selected location is not a local folder Centeral can use. No folder was selected."
+            "The selected location is not a local folder MySync can use. No folder was selected."
         }
         _ => {
             "The system folder chooser could not complete the request. No folder was selected. Try again."
@@ -233,7 +233,7 @@ fn local_path(uri: &ashpd::url::Url) -> Result<PathBuf, ChooserFailure> {
     }
     uri.to_file_path().map_err(|_| ChooserFailure {
         category: "unsupported-location",
-        message: "The selected location is not a local folder Centeral can use. Choose a folder on this device, or cancel.",
+        message: "The selected location is not a local folder MySync can use. Choose a folder on this device, or cancel.",
     })
 }
 

@@ -17,7 +17,7 @@
         <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
     </queries>
-    <application android:icon="@mipmap/ic_launcher" android:label="Centeral"
+    <application android:icon="@mipmap/ic_launcher" android:label="MySync"
         android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/no_transfer"
         android:theme="@style/ReverbHostTheme" android:usesCleartextTraffic="false">

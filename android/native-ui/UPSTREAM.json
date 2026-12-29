@@ -4871,7 +4871,8 @@
     "NativeTextField preserves live selection endpoints while recoloring native handles, including animated palette changes, without replacing the editor or Editable.",
     "NativeFloatingDialog exposes read-only accepted-dismissal state derived from visibility exit and NativeFloatingPredictiveMotion commit state, allowing route owners to omit closing dialogs from saved UI state without changing animations or callbacks. In-progress and canceled predictive gestures remain distinct from committed dismissal.",
     "NativeBoundedDialogContentLayout optionally reclaims only decorative top spacing after the first natural body measurement to meet a caller-provided measured body minimum; header, horizontal gutters, footer dimensions and default callers retain their original allocation. Sync Add opts in using the current Name field height; oversized content retains normal scrolling.",
-    "NativeVerticalViewport exposes a read-only generation for accepted accessibility paging before animation starts; route owners can retire stale saved focus immediately without treating rejected actions or automatic focus reveal as new paging input."
+    "NativeVerticalViewport exposes a read-only generation for accepted accessibility paging before animation starts; route owners can retire stale saved focus immediately without treating rejected actions or automatic focus reveal as new paging input.",
+    "Post-supplier backport of text selection contrast from https://github.com/SmallThingz/ui/commit/2b36f41e3b3dbc36f97bd3682cd6ad50ec2e9ba7 for native controls and custom surfaces. TextSelection.kt is folded into SelectionContrast.kt."
   ],
   "excluded_paths": [
     "docs/qa/** (upstream generated experiment logs and results; not library source)"
@@ -5316,6 +5317,33 @@
           "bytes": 1778
         }
       }
+    }
+  },
+  "consumer_overrides": {
+    "src/main/kotlin/smallthingz/ui/components/NativeControls.kt": {
+      "supplier_blob": "1819d7df9bf5fafc2a5c683508cc9926cf353ad6",
+      "bytes": 30931,
+      "sha256": "2b4262a80cf342fe0026e2eded33edd0540d9ba2cd50f4f26556cc2049946a10"
+    },
+    "src/main/kotlin/smallthingz/ui/controls/ControlStyle.kt": {
+      "supplier_blob": "1d5bf99b76492cd5356937f0df4359885f1e2b04",
+      "bytes": 18286,
+      "sha256": "400b1e35d92191f36be9a4c19c4cb9301907573595ec3dbc9d809db3d71b9a42"
+    },
+    "src/main/kotlin/smallthingz/ui/components/NativeCaretEditText.kt": {
+      "supplier_blob": "04d24fe660c9e4016d8f14081c506b6a409b2b24",
+      "bytes": 3806,
+      "sha256": "e6898d003e2dade659860c28d85cffdf92b1751516adaf43073f23ea165e443d"
+    },
+    "src/main/kotlin/smallthingz/ui/components/NativeLabeledTextField.kt": {
+      "supplier_blob": "39a326dbb0c23849bb27eaf602ba435d4aa638b3",
+      "bytes": 44061,
+      "sha256": "94b6b20fff2fb3e8fb08381f0c410b1d86f2a7b1d41d963ecce16f71eeb68afd"
+    },
+    "src/main/kotlin/smallthingz/ui/controls/SelectionContrast.kt": {
+      "supplier_blob": "e430642b9e03ad24bb13674cc5d4e3464b0f6b2c",
+      "bytes": 9978,
+      "sha256": "04cef230c1f2834ad0522ba5c3ffe0b7a0a91b163ff2ad7930227160b27cbed8"
     }
   }
 }

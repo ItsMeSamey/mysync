@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for Centeral's Windows package layout."""
+"""Offline tests for MySync's Windows package layout."""
 from __future__ import annotations
 
 import hashlib
@@ -60,6 +60,10 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(identity.get("Publisher"), 'CN=Sample & "Partner"')
         self.assertEqual(identity.get("ProcessorArchitecture"), "x64")
         applications = manifest.findall("m:Applications/m:Application", NS)
+        self.assertEqual(manifest.findtext("m:Properties/m:DisplayName", namespaces=NS), "MySync")
+        self.assertEqual(applications[0].get("Id"), "Centeral")
+        self.assertEqual(applications[0].get("Executable"), "mysync.exe")
+        self.assertEqual(applications[0].find("uap:VisualElements", NS).get("DisplayName"), "MySync")
         self.assertEqual(tuple(app.get("Executable") for app in applications), package.PROGRAMS)
         self.assertEqual(applications[1].find("uap:VisualElements", NS).get("AppListEntry"), "none")
         self.assertEqual({app.get(f"{{{NS['uap10']}}}RuntimeBehavior") for app in applications}, {"packagedClassicApp"})
@@ -147,7 +151,7 @@ class PackageTests(unittest.TestCase):
             qualified_notices = {name: {"packaged": keep(name, name.encode())} for name in package.GNU_NOTICES}
             reference.write_text(json.dumps({"status": "PASS", "pe": {"bundled_runtime_dll_closure": qualified_dlls},
                                              "toolchain_notices": qualified_notices}))
-            imports = {"centeral.exe": {"libstdc++-6.dll"}, "libstdc++-6.dll": {"libgcc_s_seh-1.dll"},
+            imports = {"mysync.exe": {"libstdc++-6.dll"}, "libstdc++-6.dll": {"libgcc_s_seh-1.dll"},
                        "libgcc_s_seh-1.dll": {"libwinpthread-1.dll"}}
 
             def scan(image):

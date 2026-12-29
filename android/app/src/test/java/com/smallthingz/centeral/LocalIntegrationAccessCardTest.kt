@@ -115,7 +115,7 @@ class LocalIntegrationAccessCardTest {
             assertTrue("No capabilities saved" in labels())
             assertFalse(warning in labels())
 
-            val catalogWarning = "Centeral could not verify this app at the last refresh. Use Refresh to check again. Saved permissions can still be reviewed."
+            val catalogWarning = "MySync could not verify this app at the last refresh. Use Refresh to check again. Saved permissions can still be reviewed."
             update(catalog(installed = null), true)
             assertFalse(warning in labels())
             assertFalse("Saved capabilities" in labels())

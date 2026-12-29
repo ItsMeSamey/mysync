@@ -1,4 +1,4 @@
-# Centeral account
+# MySync account
 
 Build with Android SDK 37, JDK 21, Gradle 9.7.1 and the sibling UI project at `../../../ui`. Supply the ARM64 Android executables from one provider build.
 
@@ -8,20 +8,20 @@ gradle --offline :app:assembleRelease :app:assembleDebug -PunsignedDebug -Phelpe
 
 Release is unsigned. The validation command also leaves debug unsigned. Omit `-PunsignedDebug` for the usual debug key.
 
-| Build | Centeral | MyPass |
+| Build | MySync | MyPass |
 |---|---|---|
 | Release | `com.smallthingz.centeral` | `dev.mypass` |
 | Debug | `com.smallthingz.centeral.syncqa` | `dev.mypass.syncqa` |
 
-MyPass and Centeral need matching signatures. The provider uses the Centeral application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
+MyPass and MySync need matching signatures. The provider uses the MySync application ID followed by `.passwords`. Its signature permission ends in `.permission.SYNC`. Identity lookup is read-only. The duplex stream carries the bridge frames, one bounded encrypted reply and a one-byte local commit result. Peer delivery is asynchronous.
 
 The helper directory contains `centeral-provider`, `centeral-account`, `centeral-passwords` and `centeral-folders`. Packaging renames them for extraction to the app's read-only native library directory. All account files stay in private app storage.
 
-Sync starts automatically after setup, when opening a configured account, after updates and after reboot. An explicit pause survives all four. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Use the Settings gear to change **Automatic sync**, rename this device and manage permissions. Centeral runs a connected-device foreground service while linked.
+Sync starts automatically after setup, when opening a configured account, after updates and after reboot. An explicit pause survives all four. Allow local network access when prompted. For pairing, tap **Invite device** on the existing device and **Join account** on the other one. Check the name and approve the matching request. Use the Settings gear to change **Automatic sync**, rename this device and manage permissions. MySync runs a connected-device foreground service while linked.
 
 ## Android folder clients
 
-Any app with its own UID can request access. Launch `com.smallthingz.centeral.FolderAccess` for a result in the Centeral package. Set the boolean extra `manage` only when local share management is needed. Centeral shows the calling package, account prefix and scope. The result is `RESULT_OK` after approval, `RESULT_CANCELED` on dismissal or `RESULT_FIRST_USER` when the account or approval is unavailable.
+Any app with its own UID can request access. Launch `com.smallthingz.centeral.FolderAccess` for a result in the MySync package. Set the boolean extra `manage` only when local share management is needed. MySync shows the calling package, account prefix and scope. The result is `RESULT_OK` after approval, `RESULT_CANCELED` on dismissal or `RESULT_FIRST_USER` when the account or approval is unavailable.
 
 Use `content://com.smallthingz.centeral.folders` for release and append `.folders` to the debug package for debug. An unapproved client gets a `SecurityException`. Approval is tied to the account, package, UID, install time and current signing certificates. Revoke it under **Settings → Folder access**. Revoking app access leaves existing shares and saved copies intact.
 
@@ -49,7 +49,7 @@ Android stores these items in `.MyFM-Trash` on the original volume. Listings inc
 
 ## Shared storage on linked devices
 
-Starting with version code 4, connecting a folder client enables automatic sharing for that account. Existing approved clients also qualify after an update. In Centeral, choose **Settings → All files access** and enable the Android permission. Current and future linked devices can read, create, edit and delete files on mounted writable storage, including root-level files and removable drives. Whole-volume shares include ordinary dotfiles. Android restrictions, link checks and secret-file exclusions still apply. Unavailable drives are skipped and retried on the next listing.
+Starting with version code 4, connecting a folder client enables automatic sharing for that account. Existing approved clients also qualify after an update. In MySync, choose **Settings → All files access** and enable the Android permission. Current and future linked devices can read, create, edit and delete files on mounted writable storage, including root-level files and removable drives. Whole-volume shares include ordinary dotfiles. Android restrictions, link checks and secret-file exclusions still apply. Unavailable drives are skipped and retried on the next listing.
 
 **Settings → Shared storage → Stop sharing** keeps a volume off across restarts. Version 3 did not retain removed shares, so earlier removals cannot be detected. Existing explicit volume grants retain their scope. A read-only Android external storage tree prevents automatic sharing of its volume. Explicit public-folder shares still use the public-folder filter.
 
@@ -78,7 +78,7 @@ The foreground service owns one watcher. It dispatches only fixed topics. MyPass
 
 ## Check a linked drive
 
-On the phone, run `dumpsys activity provider com.smallthingz.centeral/.Folders check-start` from an authorized Android shell. The provider must be running. For three minutes, paired devices can access a single 4 KiB test file in Centeral's cache. The check grants no access to personal folders.
+On the phone, run `dumpsys activity provider com.smallthingz.centeral/.Folders check-start` from an authorized Android shell. The provider must be running. For three minutes, paired devices can access a single 4 KiB test file in MySync's cache. The check grants no access to personal folders.
 
 On the mounted peer, read `Transfer check/roundtrip.txt` and expect `CM-read-check`. Replace the contents with `DC-write-test` without a newline. Run `dumpsys activity provider com.smallthingz.centeral/.Folders check-finish` on the phone. It checks the file locally, reports `verified` on success and removes the share.
 

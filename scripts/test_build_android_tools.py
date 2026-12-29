@@ -613,7 +613,7 @@ class LocalPropertiesSdkTests(unittest.TestCase):
         def fake_process(command, **kwargs):
             self.assertEqual(Path.cwd(), self.caller)
             if command == ["cargo", "ndk", "--version"]:
-                self.assertIn(helper.APP_NAME, ("centeral", "centeralssh"))
+                self.assertIn(helper.APP_NAME, ("mysync", "centeralssh"))
                 return subprocess.CompletedProcess(command, 0, "", "")
             self.assertIn(":app:assembleDebug", command)
             self.assertEqual(kwargs["cwd"], self.android)

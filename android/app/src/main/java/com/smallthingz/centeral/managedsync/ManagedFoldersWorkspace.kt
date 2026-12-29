@@ -477,7 +477,7 @@ internal class NativeManagedFoldersWorkspace(
             if (owner == null) line("Application folders are unavailable until this account's connection service is ready.")
             if (state.peerPending && state.peerReview == null) line("The previous device report check is still closing. Folder sync controls remain available.")
             if (state.peerNeedsReconcile) action("Finish report check") { model.reconcilePeerCheck() }
-            if (sameOwner && state.binding == null && !state.busy) line("Application folders are not ready. Use Refresh after Centeral's background service is ready.")
+            if (sameOwner && state.binding == null && !state.busy) line("Application folders are not ready. Use Refresh after MySync's background service is ready.")
             if (sameOwner) {
                 if (state.notice != null || state.error != null) {
                     val key = Feedback(owner, state.binding)
@@ -799,7 +799,7 @@ internal class NativeManagedFoldersWorkspace(
             sheet = ui.dialog("Approve app folder", ::dismiss) {
                 body.heading(appName(request.appId))
                 body.line("Shared folder: ${request.intent.descriptor.name}")
-                body.line("Choose a local folder for this application. The picker grants Centeral persistent read and write access. Sync direction limits behavior; it does not revoke Android's write permission.")
+                body.line("Choose a local folder for this application. The picker grants MySync persistent read and write access. Sync direction limits behavior; it does not revoke Android's write permission.")
                 state.error?.let { body.line(it, CenteralTextTone.ERROR) }
                 fun choose() {
                     val live = model.state.value
@@ -860,7 +860,7 @@ internal class NativeManagedFoldersWorkspace(
             }
         } else if (folder != null) {
             sheet = ui.dialog("Remove ${folder.localName}?", ::dismiss) {
-                body.line("Centeral will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.")
+                body.line("MySync will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.")
                 actions.addView(ui.button("Remove configuration", enabled && folder in state.folders) {
                     val live = model.state.value
                     if (visible && !closed && removal == folder && owner != null && owner == live.owner &&

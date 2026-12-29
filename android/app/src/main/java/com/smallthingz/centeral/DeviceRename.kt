@@ -62,7 +62,7 @@ internal fun renameLinkedDevice(
             "applied" -> DeviceRenameOutcome.Applied
             "error" -> DeviceRenameOutcome.Rejected(
                 response.optJSONObject("data")?.optString("message").orEmpty()
-                    .ifBlank { "Centeral rejected the device name." },
+                    .ifBlank { "MySync rejected the device name." },
             )
             else -> DeviceRenameOutcome.Unknown
         }

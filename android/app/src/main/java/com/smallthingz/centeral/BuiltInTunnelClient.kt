@@ -109,15 +109,15 @@ internal class BuiltInTunnelClient(
             val error = response.optJSONObject("data")
             val code = error?.optString("code").orEmpty()
             if (missingOk && code == "not_found") return response
-            throw BuiltInTunnelFailure(code, error?.optString("message") ?: "Centeral rejected the request.")
+            throw BuiltInTunnelFailure(code, error?.optString("message") ?: "MySync rejected the request.")
         }
-        check(response.optString("result") == expected) { "Centeral returned an unexpected tunnel response." }
+        check(response.optString("result") == expected) { "MySync returned an unexpected tunnel response." }
         onSuccess(response)
         val actual = response.optString("provider_generation")
-        check(Regex("[0-9a-f]{64}").matches(actual)) { "Centeral did not identify its current provider session." }
+        check(Regex("[0-9a-f]{64}").matches(actual)) { "MySync did not identify its current provider session." }
         if (!cleanup) {
             check(providerGeneration == null || providerGeneration == actual) {
-                "Centeral restarted. Refresh Tunnels before continuing."
+                "MySync restarted. Refresh Tunnels before continuing."
             }
             providerGeneration = actual
         }
@@ -130,12 +130,12 @@ internal class BuiltInTunnelClient(
         val reply = JSONObject(request.send(binding, operation("get_identity").toString()))
         if (reply.optString("result") == "error") {
             val failure = reply.optJSONObject("data")
-            throw BuiltInTunnelFailure(failure?.optString("code").orEmpty(), failure?.optString("message") ?: "Centeral is unavailable.")
+            throw BuiltInTunnelFailure(failure?.optString("code").orEmpty(), failure?.optString("message") ?: "MySync is unavailable.")
         }
-        check(reply.optString("result") == "identity") { "Centeral returned an unexpected identity response." }
-        check(reply.getJSONObject("data").getString("public_key") == binding.accountId) { "The Centeral account changed." }
+        check(reply.optString("result") == "identity") { "MySync returned an unexpected identity response." }
+        check(reply.getJSONObject("data").getString("public_key") == binding.accountId) { "The MySync account changed." }
         val actual = reply.optString("provider_generation")
-        check(Regex("[0-9a-f]{64}").matches(actual)) { "Centeral did not identify its current provider session." }
+        check(Regex("[0-9a-f]{64}").matches(actual)) { "MySync did not identify its current provider session." }
         if (providerGeneration != null && providerGeneration != actual) {
             val previous = persistent
             runCatching { closeOwned() }.onFailure {
@@ -215,7 +215,7 @@ internal class BuiltInTunnelClient(
     fun load(): BuiltInTunnelCatalog {
         register()
         val devices = send(operation("list_devices"), "devices").getJSONArray("data").objects()
-        val device = devices.singleOrNull { it.optBoolean("current") } ?: error("Centeral has no current device.")
+        val device = devices.singleOrNull { it.optBoolean("current") } ?: error("MySync has no current device.")
         val deviceId = device.getString("id")
         val resources = send(operation("list_resources"), "resources").getJSONArray("data").objects()
         val descriptors = resources.mapNotNull { resource ->
@@ -257,7 +257,7 @@ internal class BuiltInTunnelClient(
         recover()
         register()
         val device = send(operation("list_devices"), "devices").getJSONArray("data").objects()
-            .singleOrNull { it.optBoolean("current") } ?: error("Centeral has no current device.")
+            .singleOrNull { it.optBoolean("current") } ?: error("MySync has no current device.")
         val descriptor = TunnelDescriptor(binding.accountId, device.getString("id"),
             UUID.randomUUID().toString().replace("-", ""), UUID.randomUUID().toString().replace("-", ""),
             label, transport, true)
@@ -312,7 +312,7 @@ internal class BuiltInTunnelClient(
                 onSuccess = { reply ->
                     val response = reply.getJSONObject("data")
                     val id = response.getString("id")
-                    require(id.isNotBlank()) { "Centeral returned an empty forward identity." }
+                    require(id.isNotBlank()) { "MySync returned an empty forward identity." }
                     val forward = BuiltInForward(id, response.optString("session_id"), remote.name,
                         response.optString("host"), response.optInt("port"))
                     returned = forward
@@ -321,7 +321,7 @@ internal class BuiltInTunnelClient(
                 })
             val forward = checkNotNull(returned)
             require(forward.id.isNotBlank() && forward.sessionId.isNotBlank() &&
-                forward.host == "127.0.0.1" && forward.port in 1..65535) { "Centeral returned an invalid local endpoint." }
+                forward.host == "127.0.0.1" && forward.port in 1..65535) { "MySync returned an invalid local endpoint." }
             check(stillCurrent()) { "The account session changed while opening the forward." }
             liveForwards[forward.id] = forward
             return forward

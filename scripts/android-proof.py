@@ -352,7 +352,7 @@ def import_hosted(android_root, linux_root, android_zip, linux_zip):
     origin = receipts["android"]["origin"]
     if origin != receipts["linux"]["origin"] or origin.get("kind") != "github-actions":
         raise RuntimeError("APK and physical test do not share the same hosted build origin")
-    repository = os.environ.get("CENTERAL_HOSTED_REPOSITORY", "SmallThingz/centeral")
+    repository = os.environ.get("CENTERAL_HOSTED_REPOSITORY", "ItsMeSamey/mysync")
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
             or origin.get("repository") != repository
             or not re.fullmatch(r"[0-9a-f]{40}", origin.get("snapshot_commit", ""))

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Synthetic owned fixture only. Never installed or linked into centeral-qt.
+// Synthetic owned fixture only. Never installed or linked into mysync.
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>

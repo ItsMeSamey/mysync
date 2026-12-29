@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a Centeral MSIX layout from existing Windows release binaries."""
+"""Stage a MySync MSIX layout from existing Windows release binaries."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "packaging/windows/AppxManifest.xml"
-PROGRAMS = ("centeral.exe", "centeral-windows-adapter-helper.exe")
+PROGRAMS = ("mysync.exe", "centeral-windows-adapter-helper.exe")
 ARCHITECTURES = {
     "x64": (("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"), "amd64", 0x8664),
     "arm64": (("aarch64-pc-windows-msvc",), "arm64", 0xAA64),

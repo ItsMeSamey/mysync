@@ -266,8 +266,8 @@ internal class CenteralNativeUi(val activity: ComponentActivity, dark: Boolean) 
             setTextIsSelectable(true)
         }
         return track(view, rebind = { label, next ->
+            label.applyPalette(next.palette.settingsControls)
             label.setTextColor(tone.color(next.palette, darkTheme))
-            label.highlightColor = next.appearance.outlinedField.selectionColor(next.palette.primary)
         })
     }
 

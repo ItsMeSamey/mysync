@@ -90,7 +90,7 @@ class Window final : public QWidget {
 #else
         const QString path = verifiedHost();
 #endif
-        if (path.isEmpty()) return retire("The required Central status adapter is missing or incompatible.", Result::Missing);
+        if (path.isEmpty()) return retire("The required MySync status adapter is missing or incompatible.", Result::Missing);
         host = new QProcess(this);
         host->setStandardErrorFile(QProcess::nullDevice());
         connect(host,&QProcess::readyReadStandardOutput,this,[this]{receive();});
@@ -104,7 +104,7 @@ class Window final : public QWidget {
 public:
     Result status() const { return result; }
     Window() {
-        setWindowTitle("Central Device Status");
+        setWindowTitle("MySync Device Status");
         resize(500,520);
         auto *layout = new QVBoxLayout(this);
         auto *row = new QHBoxLayout;

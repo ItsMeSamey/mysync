@@ -23,7 +23,7 @@ use windows_sys::{
 };
 
 const HELPER_EXE: &str = "centeral-windows-adapter-helper.exe";
-const PROVIDER_EXE: &str = "centeral.exe";
+const PROVIDER_EXE: &str = "mysync.exe";
 const MAX_WINDOWS_NAME: u32 = 32_768;
 
 pub(super) fn current_package_root() -> io::Result<PathBuf> {

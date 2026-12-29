@@ -451,7 +451,7 @@ internal class ManagedFoldersUiModel(
 
     fun refresh(): Boolean = dispatch { initial ->
         val owner = checkNotNull(initial.owner) { "Sign in to manage application folders." }
-        val binding = checkNotNull(gateway.binding(owner)) { "Application folders are not ready. Refresh after Centeral's background service is ready." }
+        val binding = checkNotNull(gateway.binding(owner)) { "Application folders are not ready. Refresh after MySync's background service is ready." }
         val page = gateway.page(binding, null)
         update(owner) { it.copy(binding = binding, folders = page.folders.forAccount(binding), requests = page.requests.requestsForAccount(binding),
             observedFolderRequests = it.folderObservations(binding, page),

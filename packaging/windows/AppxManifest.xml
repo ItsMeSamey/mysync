@@ -6,7 +6,7 @@
   IgnorableNamespaces="uap uap10 rescap">
   <Identity Name="@IDENTITY@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="@ARCH@" />
   <Properties>
-    <DisplayName>Centeral</DisplayName>
+    <DisplayName>MySync</DisplayName>
     <PublisherDisplayName>@PUBLISHER_DISPLAY@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -17,13 +17,13 @@
     <Resource Language="en-us" />
   </Resources>
   <Applications>
-    <Application Id="Centeral" Executable="centeral.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
-      <uap:VisualElements DisplayName="Centeral" Description="Centeral desktop"
+    <Application Id="Centeral" Executable="mysync.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+      <uap:VisualElements DisplayName="MySync" Description="MySync desktop"
         Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" BackgroundColor="#151D20" />
     </Application>
     <Application Id="VpnAdapterHelper" Executable="centeral-windows-adapter-helper.exe"
       uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
-      <uap:VisualElements AppListEntry="none" DisplayName="Centeral VPN helper" Description="Centeral on-demand VPN setup and recovery"
+      <uap:VisualElements AppListEntry="none" DisplayName="MySync VPN helper" Description="MySync on-demand VPN setup and recovery"
         Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" BackgroundColor="#151D20" />
     </Application>
   </Applications>

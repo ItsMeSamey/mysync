@@ -96,7 +96,7 @@ class FolderAccess : Activity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (account == null) { setResult(RESULT_FIRST_USER); finish(); return@runOnUiThread }
                 val extra = if (manage) " It can also list and stop this phone’s shares and ask you to share new folders." else ""
-                approval.show("Centeral · ${account.take(12)}",
+                approval.show("MySync · ${account.take(12)}",
                     "Allow ${client.name} to access linked devices and edit shared files where permitted?$extra\n\nWith All files access, current and future linked devices can automatically read, change and delete files across this phone’s shared storage, including volume roots and removable drives. Existing restrictions remain.",
                     "Allow", cancel = ::finish) {
                     Thread {

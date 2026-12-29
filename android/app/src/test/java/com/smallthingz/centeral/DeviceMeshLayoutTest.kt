@@ -1313,7 +1313,7 @@ class DeviceMeshLayoutTest {
                 reveal("10.22.0.0/24")
                 reveal("Only this approved IPv4 prefix will use the VPN. Internet routing and DNS remain unchanged; other IPv6 traffic bypasses it.")
                 reveal("Android will ask for VPN authorization if needed. Stop the current VPN role first. This device will not act as a router.")
-                reveal("Apps still need their own Centeral access permissions.")
+                reveal("Apps still need their own MySync access permissions.")
                 assertTrue("Subnet confirmation stays inside the captured decor", visible(action("Confirm")))
                 assertTrue("Subnet cancel stays inside the captured decor", visible(action("Cancel")))
                 capture("subnet-review")

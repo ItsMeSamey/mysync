@@ -132,7 +132,7 @@ class PhysicalLayoutInstrumentation : Instrumentation() {
                         })
                     }
                     "internet" -> {
-                        val unchanged = "Only the selected device host routes use Centeral. Internet routing and DNS are unchanged."
+                        val unchanged = "Only the selected device host routes use MySync. Internet routing and DNS are unchanged."
                         val installed = "Selected device routes and device-name DNS are active. Other DNS uses Android’s resolver on the current network. Internet routing is unchanged."
                         checkText(owned, unchanged, installed)
                         capture(owned, "$prefix-off.png")

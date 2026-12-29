@@ -186,9 +186,9 @@ internal object LocalIntegrationPolicy {
         // remain in that package namespace and never grant remote/group access.
         if (accountPrivateBootstrap(request)) return LocalRequestAdmission.Bootstrap
         if (isOwnedCleanup(request)) return LocalRequestAdmission.OwnedCleanup
-        if (pendingTransition) return LocalRequestAdmission.Denied("A permission change is still being reconciled. Review it in Centeral.")
+        if (pendingTransition) return LocalRequestAdmission.Denied("A permission change is still being reconciled. Review it in MySync.")
         if (grant == null || grant.revoked || grant.principal != principal || grant.accountId != owner.accountId) {
-            return LocalRequestAdmission.Denied("This app needs permission review in Centeral.")
+            return LocalRequestAdmission.Denied("This app needs permission review in MySync.")
         }
         if (LocalIntegrationScope.KeyboardSync in grant.scopes) {
             return LocalRequestAdmission.Denied("Keyboard synchronization uses its dedicated permission.")

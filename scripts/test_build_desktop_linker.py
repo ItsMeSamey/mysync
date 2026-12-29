@@ -68,13 +68,15 @@ class DesktopLinkerTests(unittest.TestCase):
                 triple = helper.rust_target(target, arch)
                 targets.assert_called_once_with(triple)
                 expected = [
-                    ("centeral", "desktop"), ("centeral-tui", "tui")
+                    ("mysync", "desktop"), ("centeral-tui", "tui")
                 ] if app == "centeral" else [(app, None)]
                 self.assertEqual(builds.call_count, len(expected))
                 for call, (binary, feature) in zip(builds.call_args_list, expected):
                     command = ["cargo", "build"]
                     if app == "centeral":
                         command.append("--locked")
+                        if feature == "desktop":
+                            command += ["--manifest-path", str(helper.LEGACY_MANIFEST)]
                     command.extend(["--target", triple])
                     if feature:
                         command += ["--no-default-features", "--features", feature, "--bin", binary]
@@ -89,7 +91,13 @@ class DesktopLinkerTests(unittest.TestCase):
                 metadata_env = builds.call_args_list[-1].kwargs["env"].copy()
                 if app == "centeral" and target == "macos" and "MACOSX_DEPLOYMENT_TARGET" not in environment:
                     del metadata_env["MACOSX_DEPLOYMENT_TARGET"]
-                metadata.assert_called_once_with(metadata_env)
+                if app == "centeral":
+                    self.assertEqual([call.args for call in metadata.call_args_list], [
+                        (builds.call_args_list[0].kwargs["env"], helper.LEGACY_MANIFEST),
+                        (builds.call_args_list[1].kwargs["env"], None),
+                    ])
+                else:
+                    metadata.assert_called_once_with(metadata_env)
                 suffix = ".exe" if target == "windows" else ""
                 artifacts = result if isinstance(result, list) else [result]
                 self.assertEqual(artifacts, [self.output / triple / "debug" / (binary + suffix) for binary, _ in expected])
@@ -166,7 +174,7 @@ class DesktopLinkerTests(unittest.TestCase):
 
     def windows_cli_handoff(self, app, machine, arguments, expected_arch):
         helper = self.helpers[app]
-        names = ("centeral", "centeral-tui") if app == "centeral" else (app,)
+        names = ("mysync", "centeral-tui") if app == "centeral" else (app,)
         for arch in ("aarch64", "x86_64"):
             directory = self.output / f"{arch}-pc-windows-msvc" / "debug"
             directory.mkdir(parents=True, exist_ok=True)
@@ -180,7 +188,7 @@ class DesktopLinkerTests(unittest.TestCase):
             elif argv[:2] == ["cargo", "build"]:
                 build_targets.append(argv[argv.index("--target") + 1])
                 stdout = ""
-            elif argv == ["cargo", "metadata", "--no-deps", "--format-version", "1"]:
+            elif argv[:5] == ["cargo", "metadata", "--no-deps", "--format-version", "1"]:
                 stdout = json.dumps({"target_directory": str(self.output)})
             else:
                 self.fail(f"Unexpected external command: {argv}")
@@ -194,6 +202,9 @@ class DesktopLinkerTests(unittest.TestCase):
             ]))
             stack.enter_context(patch.object(helper, "require", side_effect=lambda name, _: name))
             if app == "centeral":
+                # Model the separately locked legacy workspace without a real build.
+                (self.fixture / "Cargo.lock").touch()
+                stack.enter_context(patch.object(helper, "LEGACY_MANIFEST", self.fixture / "Cargo.toml"))
                 stack.enter_context(patch.object(helper, "validate_source_checkout"))
                 # Notice packaging is covered in test_distribution_notices.py.
                 stack.enter_context(patch.object(helper, "package_windows_notices"))
@@ -232,7 +243,7 @@ class DesktopLinkerTests(unittest.TestCase):
                 stdout = target + "\n" if installed else ""
             elif argv[:2] == ["cargo", "build"]:
                 stdout = ""
-            elif argv == ["cargo", "metadata", "--no-deps", "--format-version", "1"]:
+            elif argv[:5] == ["cargo", "metadata", "--no-deps", "--format-version", "1"]:
                 stdout = json.dumps({"target_directory": str(self.output)})
             else:
                 self.fail(f"Unexpected external command: {argv}")

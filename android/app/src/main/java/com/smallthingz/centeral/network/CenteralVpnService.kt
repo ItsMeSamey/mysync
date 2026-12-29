@@ -218,7 +218,7 @@ internal class VpnSlot(val application: Context, val owner: VpnOwner, val role: 
 /** Historical failure text survives cleanup; only the live Suspended state describes blocking. */
 internal fun VpnSlot.recordExitConnectionFailure() {
     if (!disabled.get()) failure = if (tun.get() != null) "The exit connection was interrupted."
-        else "Centeral could not start Internet routing. Review the selected device and permissions, then request access again."
+        else "MySync could not start Internet routing. Review the selected device and permissions, then request access again."
     if (!disabled.get() && tun.get() != null) VpnRun.update(this,
         VpnStatus.Suspended("The exit connection stopped; VPN routing remains selected", exit.device, allowRetry = exit.systemDns == null))
 }
@@ -624,7 +624,7 @@ class CenteralVpnService : VpnService() {
                 upstream.start(frontend.address)
                 frontend.address
             } else null
-            val builder = Builder().setSession("Centeral device connections").setMtu(lane.mtu)
+            val builder = Builder().setSession("MySync device connections").setMtu(lane.mtu)
                 .addDisallowedApplication(packageName).addAddress(lane.localAddress, 32).setBlocking(false)
                 .allowFamily(OsConstants.AF_INET6).setConfigureIntent(openInternet())
             lane.peerAddresses.values.forEach { builder.addRoute(it, 32) }
@@ -694,7 +694,7 @@ class CenteralVpnService : VpnService() {
             }
             validate()
             val destination = lane.prefix.toString().substringBefore('/')
-            val tun = checkNotNull(Builder().setSession("Centeral approved network").setMtu(lane.mtu)
+            val tun = checkNotNull(Builder().setSession("MySync approved network").setMtu(lane.mtu)
                 .addDisallowedApplication(packageName).addAddress(lane.localAddress, 32)
                 .addRoute(destination, lane.prefix.bits).allowFamily(OsConstants.AF_INET6)
                 .setBlocking(false).setConfigureIntent(openInternet()).establish()) { "Android VPN consent was revoked" }
@@ -747,7 +747,7 @@ class CenteralVpnService : VpnService() {
                     session = ProviderVpnSession(applicationContext, slot.owner, slot.exit, slot.disabled)
                     session.open(); val network = session.awaitNetwork()
                     awaitDns(slot, network); check(!slot.disabled.get()); session.verifyPeer()
-                    val builder = Builder().setSession("Centeral Internet").setMtu(network.mtu)
+                    val builder = Builder().setSession("MySync Internet").setMtu(network.mtu)
                         .addDisallowedApplication(packageName).setBlocking(false)
                         .setConfigureIntent(openInternet())
                     network.addresses.forEach { (ip, prefix) -> builder.addAddress(ip, prefix) }
@@ -831,8 +831,8 @@ class CenteralVpnService : VpnService() {
         val text = when (status) {
             VpnStatus.Stopped -> "Disconnected"
             VpnStatus.Connecting -> "Connecting to the selected device"
-            is VpnStatus.AwaitingDnsApproval -> "Review the exit device's DNS access in Centeral"
-            is VpnStatus.Connected -> "Internet routing active; Centeral itself uses the local connection"
+            is VpnStatus.AwaitingDnsApproval -> "Review the exit device's DNS access in MySync"
+            is VpnStatus.Connected -> "Internet routing active; MySync itself uses the local connection"
             is VpnStatus.MeshConnected -> "Device connections active; Internet routing is unchanged"
             is VpnStatus.SubnetConnected -> "Approved network ${status.prefix}; Internet routing and DNS are unchanged"
             is VpnStatus.Suspended -> "Traffic blocked while the exit connection is unavailable"
@@ -840,7 +840,7 @@ class CenteralVpnService : VpnService() {
             is VpnStatus.Failed -> status.reason
         }
         val stop = PendingIntent.getService(this, 0, Intent(this, CenteralVpnService::class.java).setAction(STOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync_noanim).setContentTitle(if (status is VpnStatus.MeshConnected) "Centeral device connections" else "Centeral networking")
+        return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync_noanim).setContentTitle(if (status is VpnStatus.MeshConnected) "MySync device connections" else "MySync networking")
             .setContentText(text).setContentIntent(openInternet()).setOngoing(status !is VpnStatus.Stopped && status !is VpnStatus.Failed)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
     }

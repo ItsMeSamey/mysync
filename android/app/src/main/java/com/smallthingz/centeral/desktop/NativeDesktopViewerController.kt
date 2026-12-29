@@ -20,7 +20,7 @@ import org.json.JSONObject
 
 internal enum class DesktopRoute(val wireValue: String, val label: String) {
     Direct("direct", "Direct"),
-    ProviderRelay("provider_relay", "Centeral relay");
+    ProviderRelay("provider_relay", "MySync relay");
 
     companion object {
         fun fromWire(value: String): DesktopRoute = entries.firstOrNull { it.wireValue == value }

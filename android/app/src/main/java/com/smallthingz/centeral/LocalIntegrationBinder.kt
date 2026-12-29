@@ -6,7 +6,7 @@ import android.os.Build
 import java.security.MessageDigest
 
 internal enum class LocalPackageVerificationIssue(val message: String) {
-    AppUnavailable("App is not available to Centeral."),
+    AppUnavailable("App is not available to MySync."),
     IdentityUnavailable("App identity could not be verified."),
     SigningIdentityUnavailable("App signing identity could not be verified."),
     VerificationUnavailable("App verification is unavailable."),

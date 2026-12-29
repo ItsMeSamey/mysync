@@ -843,7 +843,7 @@ pub fn view<'a>(state: &'a State, owner: &'a Accessibility) -> Element<'a, Messa
                         iced_winit::accessibility::TextRole::Status,scope.clone(),false,text(scope)));
                 }
                 body
-                .push(text(format!("Allow Centeral bootstrap DNS through {dns} on the original physical adapter for {}",
+                .push(text(format!("Allow MySync bootstrap DNS through {dns} on the original physical adapter for {}",
                     bootstrap.questions.iter().map(|(name,_)|name.as_str()).collect::<Vec<_>>().join(", "))))
                 .push(text("The other device must approve this request. Windows may ask permission to configure this connection."))
             }

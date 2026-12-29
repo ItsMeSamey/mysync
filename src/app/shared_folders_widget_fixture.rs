@@ -1504,7 +1504,7 @@
             // Render the actual workspace cleanup widget with the fixed safe
             // error that the original owner's pending join now supplies.
             let prior_size = harness.size;
-            let cleanup_error = "Shared-folder host cleanup is still pending: the operation is unavailable. Keep Centeral open.";
+            let cleanup_error = "Shared-folder host cleanup is still pending: the operation is unavailable. Keep MySync open.";
             shared_folders_app::render_fixture_cleanup_error(&mut state, Some(cleanup_error));
             harness.size = Size::new(520.0, 480.0);
             harness.render_view = render_cleanup;
@@ -2292,7 +2292,7 @@
                     || value == "You · Read-only" || value.starts_with("These are current account results.")
                     || value == "New-file additions are active for this folder."),
                 "stopped cleanup labels retained results as history even when the retained audience current bit is true");
-            assert_text_visible(&mut harness, &state, "Finishing new-file cleanup. Keep Centeral open.");
+            assert_text_visible(&mut harness, &state, "Finishing new-file cleanup. Keep MySync open.");
             assert_full_text_horizontal(&mut harness, &state, "Cleanup pending");
             assert!(!harness.inspect(&state).texts.iter().any(|(value, _)| value == "New-file cleanup complete."),
                 "zero retained receipts cannot prove that entered storage was retired");
@@ -2424,9 +2424,9 @@
             project(&mut harness, &mut state, projection.clone());
             assert!(harness.inspect(&state).texts.iter().any(|(value, _)| value == "Cleanup pending"));
             assert_full_text_horizontal(&mut harness, &state,
-                "Cleanup recovery is saved. Centeral can close normally.");
+                "Cleanup recovery is saved. MySync can close normally.");
             assert!(!harness.inspect(&state).texts.iter().any(|(value, _)|
-                value == "Finishing new-file cleanup. Keep Centeral open." || value == "New-file cleanup complete."),
+                value == "Finishing new-file cleanup. Keep MySync open." || value == "New-file cleanup complete."),
                 "retained recovery is neither a live wait nor a completed cleanup claim");
             assert!(state.shared_folders_fixture.as_ref().unwrap().target(&stop_additions).is_none(),
                 "cold recovery wording is explicit and does not rely on Stop availability");

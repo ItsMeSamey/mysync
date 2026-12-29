@@ -835,7 +835,7 @@ fn next_id(state: &mut State) -> Option<u64> {
             Some(id)
         }
         None => {
-            state.error = Some("Restart Centeral before starting another desktop session.".into());
+            state.error = Some("Restart MySync before starting another desktop session.".into());
             None
         }
     }
@@ -1285,7 +1285,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 )
             {
                 let Some(activation) = state.control_activation.checked_add(1) else {
-                    state.error = Some("Restart Centeral before enabling control again.".into());
+                    state.error = Some("Restart MySync before enabling control again.".into());
                     return Task::none();
                 };
                 state.control_activation = activation;
@@ -2152,7 +2152,7 @@ fn viewport_message(state: &State) -> Element<'_, Message> {
     } else if snap.phase.active() {
         snap.phase.label()
     } else {
-        "Your desktop, in Centeral"
+        "Your desktop, in MySync"
     };
     let subtitle = if snap.phase == Phase::SelectingSource {
         "Use the system picker to choose what you share."

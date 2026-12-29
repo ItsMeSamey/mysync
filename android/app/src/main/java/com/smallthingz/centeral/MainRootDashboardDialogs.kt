@@ -779,7 +779,7 @@ internal class MainRootDashboardDialogs(
                 "This review is no longer current. Close this dialog and review the integration again."
             } else null
         val view = sheet(Kind.APP, "Remove saved integration data?", "App ID\n" + target.id,
-            "Centeral will first stop this app's managed folder jobs. Its saved folder configuration, registration, shared data stored by Centeral, access grants, and provider-owned tunnels will then be removed. Active sessions will close. Files in your chosen folders and Android folder permissions are kept. This does not revoke the app's Android permission to use Centeral. An app with the required local access can register again.")
+            "MySync will first stop this app's managed folder jobs. Its saved folder configuration, registration, shared data stored by MySync, access grants, and provider-owned tunnels will then be removed. Active sessions will close. Files in your chosen folders and Android folder permissions are kept. This does not revoke the app's Android permission to use MySync. An app with the required local access can register again.")
         view.labels(target.displayName, confirmation.error, request.error, validation)
         if (confirmation.submitting && request.cleanupPending) {
             view.actions("Close dialog", true, if (request.cleanupRunning) "Finishing cleanup..." else "Retry cleanup",

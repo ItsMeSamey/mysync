@@ -851,11 +851,11 @@ internal class InternetRoutingContent(
             text(when (status) {
                 is VpnStatus.MeshConnected -> if (status.deviceNames)
                     "Selected device routes and device-name DNS are active. Other DNS uses Android’s resolver on the current network. Internet routing is unchanged."
-                    else "Only the selected device host routes use Centeral. Internet routing and DNS are unchanged."
+                    else "Only the selected device host routes use MySync. Internet routing and DNS are unchanged."
                 is VpnStatus.SubnetConnected -> "Only the approved IPv4 prefix " + status.prefix +
-                    " uses Centeral. Internet routing and DNS are unchanged."
+                    " uses MySync. Internet routing and DNS are unchanged."
                 is VpnStatus.Connected -> (if (status.dualStack) "IPv4 and IPv6" else "IPv4") +
-                    " internet traffic is using the approved device. Centeral's own connections stay on the underlying network."
+                    " internet traffic is using the approved device. MySync's own connections stay on the underlying network."
                 is VpnStatus.Suspended -> "Traffic remains blocked by the VPN while its connection is unavailable. Stop explicitly to restore normal routing."
                 is VpnStatus.Connecting -> "Waiting for the selected device and Android. A request is not a connected VPN."
                 is VpnStatus.AwaitingDnsApproval -> "Review the selected device's DNS service before routing starts."
@@ -865,7 +865,7 @@ internal class InternetRoutingContent(
             })
             hint(when (status) {
                 is VpnStatus.MeshConnected -> "IPv4 device connections only. Other IPv4 and IPv6 traffic keeps its normal routing."
-                is VpnStatus.SubnetConnected -> "Only the approved IPv4 prefix uses Centeral. Other IPv4 and IPv6 traffic keeps its normal routing."
+                is VpnStatus.SubnetConnected -> "Only the approved IPv4 prefix uses MySync. Other IPv4 and IPv6 traffic keeps its normal routing."
                 else -> "While connected, IPv6 is blocked unless you require it and the exit device offers it. Always-on and lockdown are unavailable."
             })
             if (!stopped || state.consent != null || state.loading) {
@@ -934,7 +934,7 @@ internal class InternetRoutingContent(
                 if (!current) text("The selected device or DNS offer changed. Cancel and review the connection again.")
                 text("Android will ask for VPN permission if needed. The selected device's owner must approve your request.")
                 text(if (review.requireIpv6) "Connect only if the exit offers both IPv4 and IPv6." else "Route IPv4 and block IPv6.")
-                text("Centeral itself stays on the underlying network.")
+                text("MySync itself stays on the underlying network.")
                 hint("Account " + review.device.account)
                 hint("Device " + review.device.device)
             }, buttons = {

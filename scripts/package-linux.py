@@ -430,12 +430,16 @@ def package_project_notices(output: Path) -> None:
         copy(ROOT / name, output / "share" / name)
 
 
+def require_legacy_desktop() -> None:
+    raise ValueError("Historical Iced full bundle unavailable pending exact legacy source/lock and independent notice graph qualification; see legacy-iced/README.md. Use --component vpn-helper for the separate helper or desktop-native/README.md for active Qt.")
+
+
 def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: str = "full") -> None:
     if component not in ("full", "vpn-helper"):
         raise ValueError("Unknown Linux package component")
     helper_only = component == "vpn-helper"
     if not helper_only:
-        raise ValueError("Historical Iced full bundle unavailable pending exact legacy source/lock and independent notice graph qualification; see legacy-iced/README.md. Use --component vpn-helper for the separate helper or desktop-native/README.md for active Qt.")
+        require_legacy_desktop()
     if platform.system() != "Linux":
         raise ValueError("This release packager requires an ordinary Linux build host")
     if output.exists() or output.is_symlink():
@@ -445,7 +449,7 @@ def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: s
     env["CARGO_BUILD_JOBS"] = str(jobs)
     # Each frontend has a separate feature graph; builds are sequential.
     graphs = (
-        ["-p", "centeral", "--no-default-features", "--features", "desktop,linux-vpn", "--bin", "centeral"],
+        ["-p", "centeral", "--no-default-features", "--features", "desktop,linux-vpn", "--bin", "mysync"],
         ["-p", "centeral", "--no-default-features", "--features", "tui,linux-vpn", "--bin", "centeral-tui"],
         ["-p", "centeral-vpn", "--no-default-features", "--features", "linux-backend", "--bin", "centeral-vpn-helper"],
     )
@@ -463,7 +467,7 @@ def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: s
     marker = output / "INCOMPLETE"
     marker.write_text("Packaging has not completed. No installation should use this directory.\n")
     if not helper_only:
-        copy(binaries / "centeral", output / "bin/centeral", 0o755, elf_target=target)
+        copy(binaries / "mysync", output / "bin/mysync", 0o755, elf_target=target)
         copy(binaries / "centeral-tui", output / "bin/centeral-tui", 0o755, elf_target=target)
     copy(binaries / "centeral-vpn-helper", output / "libexec/centeral-vpn-helper", 0o755, elf_target=target)
     source = ROOT / "packaging/linux"
@@ -480,7 +484,7 @@ def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: s
             raise ValueError("Desktop notice helper is unavailable")
         notices = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(notices)
-        notices.copy_desktop_notices(output / "bin/centeral")
+        notices.copy_desktop_notices(output / "bin/mysync")
         package_dependency_notices(metadata, output, require_desktop_ui=True)
     files = {}
     for path in sorted(output.rglob("*")):

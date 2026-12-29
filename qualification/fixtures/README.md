@@ -19,8 +19,8 @@ git apply qualification/fixtures/files-peer-overview.patch
 Restore the build assets using the root README and `source-pins.json`. Create a fresh capture directory for the selected scenario and set `CENTERAL_MINIMUM_LAYOUT_CAPTURE_DIR` to its absolute path. The Linux desktop fixtures are ignored by default. Select the matching command after applying the patch.
 
 ```sh
-CENTERAL_APPS_GROUP_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin centeral app::tests::dashboard_status_tests::app_resource_duplicate_group_identity_and_exact_review -- --ignored --exact
-CENTERAL_PEER_OVERVIEW_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin centeral app::tests::dashboard_status_tests::files_wide_peer_overview_ab_and_resize_keyboard -- --ignored --exact
+CENTERAL_APPS_GROUP_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin mysync app::tests::dashboard_status_tests::app_resource_duplicate_group_identity_and_exact_review -- --ignored --exact
+CENTERAL_PEER_OVERVIEW_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin mysync app::tests::dashboard_status_tests::files_wide_peer_overview_ab_and_resize_keyboard -- --ignored --exact
 ```
 
 ## Android

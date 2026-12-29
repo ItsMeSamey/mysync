@@ -259,7 +259,7 @@ internal class SharedFileInbox {
         val delivery = synchronized(lock) {
             val current = held ?: return
             if (current.slot.invalidated || current.slot.originalOwner == null || current.slot.originalOwner == currentOwner) return
-            check(revision < Long.MAX_VALUE) { "File review state is exhausted. Restart Centeral after cleanup." }
+            check(revision < Long.MAX_VALUE) { "File review state is exhausted. Restart MySync after cleanup." }
             held = current.copy(slot = current.slot.copy(invalidated = true))
             revision++
             listeners.values.map { it.listener to snapshotLocked(it.owner) }
@@ -388,7 +388,7 @@ internal class SharedFileInbox {
         val result: T
         val delivery: List<Pair<(SharedFileSnapshot) -> Unit, SharedFileSnapshot>>
         synchronized(lock) {
-            check(revision < Long.MAX_VALUE) { "File review state is exhausted. Restart Centeral after cleanup." }
+            check(revision < Long.MAX_VALUE) { "File review state is exhausted. Restart MySync after cleanup." }
             result = action()
             revision++
             delivery = listeners.values.map { it.listener to snapshotLocked(it.owner) }

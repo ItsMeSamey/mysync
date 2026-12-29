@@ -273,7 +273,7 @@ internal class MainRootSettings(
     private fun showLogoutIfNeeded() {
         if (closed || !logoutWanted || accountId == null || !view.isAttachedToWindow) return
         if (logoutDialog == null) {
-            logoutDialog = ui.dialog("Log out of Centeral?", onDismiss = {
+            logoutDialog = ui.dialog("Log out of MySync?", onDismiss = {
                 logoutWanted = false
                 confirmLogout = null
                 logoutDialog = null

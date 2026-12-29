@@ -34,9 +34,9 @@ internal enum class SafAncestryStage { PairComparison, SelfComparison, RootMetad
 internal class SafRootValidationException(val problem: SafRootProblem, val knownKey: String? = null,
     val ancestryStage: SafAncestryStage? = null, val accessDenied: Boolean = false) :
     IllegalStateException(when (problem) {
-        SafRootProblem.InvalidTree -> "Choose a document-tree root through Centeral's folder picker."
+        SafRootProblem.InvalidTree -> "Choose a document-tree root through MySync's folder picker."
         SafRootProblem.InvalidKnownRoots -> "The saved folder ownership list needs review."
-        SafRootProblem.RetainedAuthorityMissing -> "Centeral no longer has the required saved folder access."
+        SafRootProblem.RetainedAuthorityMissing -> "MySync no longer has the required saved folder access."
         SafRootProblem.DocumentUnavailable -> "The selected or saved folder is unavailable or changed."
         SafRootProblem.EqualRoot, SafRootProblem.SelectedContainsKnown, SafRootProblem.KnownContainsSelected ->
             "This folder overlaps an existing native or application folder. Resolve that ownership first."

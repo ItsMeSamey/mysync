@@ -274,7 +274,7 @@ open class MainActivity : Activity() {
             runOnUiThread {
                 if (ticket != generation || isFinishing) return@runOnUiThread
                 when {
-                    reply == null -> errorPage("Could not reach Centeral. Refresh to check the result.")
+                    reply == null -> errorPage("Could not reach MySync. Refresh to check the result.")
                     reply.has("error") -> errorPage(reply.optString("error"))
                     op == "status" -> show(reply)
                     op == "invite" -> invite(reply)
@@ -288,7 +288,7 @@ open class MainActivity : Activity() {
     private fun invite(reply: JSONObject) {
         clear(true)
         val ticket = generation
-        toolbar("Centeral")
+        toolbar("MySync")
         label("Invite device", HEADLINE_MEDIUM)
         label("Choose Join account on the other device.")
         panel { label(reply.getString("code"), TITLE_MEDIUM, true) }
@@ -321,7 +321,7 @@ open class MainActivity : Activity() {
 
     private fun join() {
         clear(true)
-        toolbar("Centeral")
+        toolbar("MySync")
         label("Join account", HEADLINE_MEDIUM)
         label("Device name", TITLE_MEDIUM)
         val device = field("Device name", Build.MODEL)
@@ -403,7 +403,7 @@ open class MainActivity : Activity() {
                 } catch (_: Exception) { errorPage("Could not start sync.") }
             }
         } else if (SystemClock.elapsedRealtime() < waitingUntil) waitForAccount()
-        else errorPage("Could not connect to Centeral.")
+        else errorPage("Could not connect to MySync.")
     }
 
     private fun waitForAccount() {
@@ -522,7 +522,7 @@ open class MainActivity : Activity() {
         returningFromSettings = true
         runCatching { startActivity(Intent(action, Uri.parse("package:$packageName"))) }.onFailure {
             returningFromSettings = false
-            warning.report("Open Centeral in Android Settings.")
+            warning.report("Open MySync in Android Settings.")
         }
     }
 
@@ -553,7 +553,7 @@ open class MainActivity : Activity() {
         if (account.isEmpty()) {
             page.addView(NativeDecorativeIconView(this, requireNotNull(getDrawable(R.drawable.centeral_mark)),
                 colors.onSurface), dp(76), dp(76))
-            label("Centeral", HEADLINE_MEDIUM)
+            label("MySync", HEADLINE_MEDIUM)
             val choices = LinearLayout(this).apply {
                 gravity = Gravity.CENTER
                 if (resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale > 1.1f)
@@ -566,7 +566,7 @@ open class MainActivity : Activity() {
             action("Join account",host=choices) { network { join() } }
             return
         }
-        toolbar("Centeral", parent=false)
+        toolbar("MySync", parent=false)
         icon(bar, MaterialRoundedIcon.Loop, "Refresh") { send() }
         icon(bar, MaterialRoundedIcon.Settings, "Settings") { settings(state) }
         val requests = state.getJSONArray("requests")

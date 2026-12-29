@@ -118,7 +118,7 @@ internal class BuiltinProviderRequests(context: Context) {
             current.identity?.let { !it.authenticated || !it.publicId.equals(expectedAccount, ignoreCase = true) } == true
         if (changed) {
             // Clear obsolete discovery only; never retry this operation or lose its original failure.
-            throw SyncOwnerChangedException("The Centeral account changed. Start a new sync operation.")
+            throw SyncOwnerChangedException("The MySync account changed. Start a new sync operation.")
                 .also { it.initCause(failure) }
         }
         throw failure

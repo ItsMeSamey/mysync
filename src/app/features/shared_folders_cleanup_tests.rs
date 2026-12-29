@@ -67,7 +67,7 @@ async fn live_original_join_keeps_cleanup_error_visible_and_remains_pollable() {
     assert_eq!(
         pending.errors,
         vec![
-            "Shared-folder host cleanup is still pending: local storage could not complete the operation. Keep Centeral open."
+            "Shared-folder host cleanup is still pending: local storage could not complete the operation. Keep MySync open."
         ],
         "the bridge must receive fixed stage feedback rather than raw IO details or an empty wait"
     );

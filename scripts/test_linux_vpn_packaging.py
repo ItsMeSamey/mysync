@@ -1126,8 +1126,16 @@ class HelperComponentPackagingTests(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    def test_unqualified_legacy_bundle_stops_before_build(self):
+        with self.fixture() as (base, _, calls):
+            with self.assertRaisesRegex(ValueError, "Historical Iced full bundle unavailable"):
+                PACKAGE.build_bundle(base / "full", "x86_64", 1, False)
+            self.assertFalse(calls)
+            self.assertFalse((base / "full").exists())
+
+    @mock.patch.object(PACKAGE, "require_legacy_desktop", lambda: None)
     def test_full_package_refuses_other_arch_in_each_target_named_release_slot(self):
-        names = ("centeral", "centeral-tui", "centeral-vpn-helper")
+        names = ("mysync", "centeral-tui", "centeral-vpn-helper")
         for arch, machine, other in (("x86_64", 62, 183), ("aarch64", 183, 62)):
             target = f"{arch}-unknown-linux-gnu"
             for wrong in names:
@@ -1157,6 +1165,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
                         self.assertEqual(dst.read_bytes(), data)
                         self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o755)
 
+    @mock.patch.object(PACKAGE, "require_legacy_desktop", lambda: None)
     def test_default_full_mode_keeps_three_graphs_and_desktop_metadata(self):
         with self.fixture() as (base, _, calls):
             # Stop at metadata before any payload creation; no real Cargo is invoked.
@@ -1167,7 +1176,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
                 return SimpleNamespace(stdout="")
             with mock.patch.object(PACKAGE, "cargo", side_effect=record), self.assertRaisesRegex(RuntimeError, "graph selection"):
                 PACKAGE.build_bundle(base / "full", "x86_64", 1, False)
-            self.assertEqual([c[c.index("--bin") + 1] for c in calls[:3]], ["centeral", "centeral-tui", "centeral-vpn-helper"])
+            self.assertEqual([c[c.index("--bin") + 1] for c in calls[:3]], ["mysync", "centeral-tui", "centeral-vpn-helper"])
             self.assertEqual(calls[3][-1], "centeral/desktop,centeral/tui,centeral/linux-vpn,centeral-vpn/linux-backend")
             self.assertFalse((base / "full").exists())
 

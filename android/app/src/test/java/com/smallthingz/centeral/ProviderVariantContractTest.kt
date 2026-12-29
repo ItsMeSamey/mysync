@@ -37,7 +37,7 @@ class ProviderVariantContractTest {
         }
 
     private val expectedName: String
-        get() = if (BuildConfig.BUILD_TYPE == "qa") "Centeral QA" else "Centeral"
+        get() = if (BuildConfig.BUILD_TYPE == "qa") "MySync QA" else "MySync"
 
     @Test
     fun installedIdentityAndVisibleLabelsMatchTheCompiledVariant() {

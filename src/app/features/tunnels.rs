@@ -550,7 +550,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     match kind {
                         JobKind::Publish => {
                             state.notice = Some(
-                                "Service published. It stays available while Centeral is running."
+                                "Service published. It stays available while MySync is running."
                                     .into(),
                             );
                         }
@@ -1080,7 +1080,7 @@ fn view_with_header<'a>(
             "text-5",
             TextRole::Status,
             (match pending.kind {
-                JobKind::Open => "Connecting to Centeral...",
+                JobKind::Open => "Connecting to MySync...",
                 JobKind::Refresh => "Refreshing services...",
                 JobKind::Publish => "Publishing service...",
                 JobKind::Remove => "Stopping service...",
@@ -1091,7 +1091,7 @@ fn view_with_header<'a>(
             .to_string(),
             false,
             text(match pending.kind {
-                JobKind::Open => "Connecting to Centeral...",
+                JobKind::Open => "Connecting to MySync...",
                 JobKind::Refresh => "Refreshing services...",
                 JobKind::Publish => "Publishing service...",
                 JobKind::Remove => "Stopping service...",
@@ -1132,9 +1132,9 @@ fn view_with_header<'a>(
                     state,
                     "text-7",
                     TextRole::Status,
-                    ("Connect to Centeral before publishing or opening services.").to_string(),
+                    ("Connect to MySync before publishing or opening services.").to_string(),
                     false,
-                    text("Connect to Centeral before publishing or opening services.").size(14),
+                    text("Connect to MySync before publishing or opening services.").size(14),
                 )))
                 .height(Length::Fill),
             )
@@ -1206,7 +1206,7 @@ fn view_with_header<'a>(
             control(state, owner, "new", if state.retained_draft { "Resume service draft" } else { "Publish service" }, (ready && !state.publication_blocked()).then(|| state.action(Command::NewService)), true),
         ].spacing(12)]
         .spacing(12)
-        .push(semantic_adapter::label(state, "text-10", TextRole::Paragraph, ("Available only while Centeral is running. Your linked devices have access automatically.").to_string(), false, text("Available only while Centeral is running. Your linked devices have access automatically.").size(13)));
+        .push(semantic_adapter::label(state, "text-10", TextRole::Paragraph, ("Available only while MySync is running. Your linked devices have access automatically.").to_string(), false, text("Available only while MySync is running. Your linked devices have access automatically.").size(13)));
     if state.publication_blocked() {
         content = content.push(semantic_adapter::label(state, "text-11", TextRole::Status, (if state.publication_snapshot_unknown {
             "Refresh to check the previous publication before creating another service. Your draft is saved."
@@ -2114,7 +2114,7 @@ pub(crate) fn render_fixture(fixture: RenderFixture) -> State {
         RenderFixture::Error => {
             state.presentation_override = None;
             state.needs_retry = true;
-            state.error = Some("Centeral could not be reached. Try connecting again.".into());
+            state.error = Some("MySync could not be reached. Try connecting again.".into());
         }
         RenderFixture::Draft => {
             state.draft_open = true;

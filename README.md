@@ -1,4 +1,4 @@
-# Centeral
+# MySync
 
 Build inputs are pinned in [source-pins.json](source-pins.json). Place the
 listed repositories in sibling directories and select their exact commit/tree
@@ -7,7 +7,7 @@ part of this repository.
 
 For Linux, use the [Qt account manager](desktop-native/README.md) to pair devices and sync MyPass login history.
 
-For the older clients, see [Using Centeral](docs/using-centeral.md) for device connections,
+For the older clients, see [Using MySync](docs/using-centeral.md) for device connections,
 resource access, file sending, folder sync and application tunnels. The main
 pages are Devices, Files, Network, People and Apps; SSH and remote-desktop
 clients remain separate. The guide distinguishes native folders, application
@@ -56,7 +56,7 @@ launcher.
 
 The explicit historical Linux debug script installs legacy executables under
 `~/.local/bin` after a successful qualified build. The active Qt build is separate. The preserved historical no-install command is
-`cargo build --manifest-path legacy-iced/Cargo.toml --locked --no-default-features --features desktop --bin centeral`.
+`cargo build --manifest-path legacy-iced/Cargo.toml --locked --no-default-features --features desktop --bin mysync`.
 
 Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
 defaults to ARM64 and packages only the selected ABI. The script checks Rust
@@ -68,7 +68,7 @@ the configured Rust/Xcode toolchain. Cross-compiling from another host requires
 an Apple SDK and target-specific compiler/linker wrappers;
 `python3 build-debug.py --help` describes the required environment variables.
 
-Centeral is a cross-platform management app plus a reusable Rust provider crate
+MySync is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
 encrypted service tunnels.
 
@@ -139,7 +139,7 @@ opaque messages, and open reliable-stream or datagram sessions.
 ## Compatibility boundary
 
 The Hypercore and Hyperswarm layers are wire-compatible with their JavaScript
-counterparts. Centeral app messages are framed JSON or explicitly framed binary
+counterparts. MySync app messages are framed JSON or explicitly framed binary
 as documented in [docs/protocol.md](docs/protocol.md). Use matching SDK and
 Provider versions for the alpha IPC schema. The SDK checks support before using
 optional compact encodings.
@@ -155,7 +155,7 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
 cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
-cargo run --manifest-path legacy-iced/Cargo.toml --locked --bin centeral
+cargo run --manifest-path legacy-iced/Cargo.toml --locked --bin mysync
 
 # TUI only, without pulling the desktop renderer stack.
 cargo run --no-default-features --features tui --bin centeral-tui
@@ -167,7 +167,7 @@ scripts/test-holepunch-compat.sh
 Hypercore's Tokio and async-std runtime features are alternatives, so do not
 enable every workspace feature at once. The currently disabled CI definition
 specifies checks for Linux, macOS, and Windows. Its non-Linux jobs compile and
-link the complete workspace and execute the portable Centeral runtime tests,
+link the complete workspace and execute the portable MySync runtime tests,
 while Linux also executes the JS-backed workspace and Peeroxide suites. It also
 specifies pinned ARM64 Android debug/release APK builds and packaged JNI ABI
 validation. The release APK produced by this workflow would be an unsigned
@@ -188,7 +188,7 @@ scripts/pack-cargo-offline.sh /tmp/centeral-cargo-offline.tar.gz
 The packer resolves an exact `Cargo.lock` in a temporary worktree, runs
 `cargo vendor --versioned-dirs`, and verifies the result with an empty
 `CARGO_HOME` using `cargo fetch --offline --locked`. It does not modify the
-repository. Extract the resulting archive into the same Centeral source tree;
+repository. Extract the resulting archive into the same MySync source tree;
 it supplies `Cargo.lock`, `.cargo/config.toml`, and `vendor/`, after which Cargo
 can be run with `--offline --locked`.
 
@@ -197,7 +197,7 @@ Android build requirements and commands are in [docs/android.md](docs/android.md
 
 ## License
 
-Centeral's first-party code is licensed under the
+MySync's first-party code is licensed under the
 [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 See [NOTICE](NOTICE) for the project notice.
 Imported forks retain their upstream copyright and license notices; see

@@ -18,7 +18,7 @@ internal enum class BuiltinSyncFailureKind(val presentation: String) {
     Unavailable("Folder sync is unavailable. Use Refresh and sync to check again."),
     InvalidResponse("Folder sync couldn't verify its connection. Use Refresh and sync to check again."),
     Permission("Folder sync doesn't have access. Review its permissions before trying again."),
-    Rejected("Centeral couldn't start folder sync. Use Refresh and sync to check again."),
+    Rejected("MySync couldn't start folder sync. Use Refresh and sync to check again."),
 }
 
 /** Causes remain diagnostic-only; no native message or response payload is appended to UI text. */
@@ -58,8 +58,8 @@ internal fun parseBuiltinSyncOwner(
         val error = response.optJSONObject("data")
         // Rejection codes are protocol data; arbitrary response messages are not trusted UI copy.
         when (error?.opt("code") as? String) {
-            "account_changed" -> throw SyncOwnerChangedException("The Centeral account changed. Start a new sync operation.")
-            "provider_changed" -> throw SyncOwnerChangedException("The Centeral provider changed. Start a new sync operation.")
+            "account_changed" -> throw SyncOwnerChangedException("The MySync account changed. Start a new sync operation.")
+            "provider_changed" -> throw SyncOwnerChangedException("The MySync provider changed. Start a new sync operation.")
             "permission_denied" -> throw BuiltinSyncProviderFailure(BuiltinSyncFailureKind.Permission)
             "not_found" -> throw BuiltinSyncProviderFailure(BuiltinSyncFailureKind.Unavailable)
             else -> throw BuiltinSyncProviderFailure(BuiltinSyncFailureKind.Rejected)
@@ -67,14 +67,14 @@ internal fun parseBuiltinSyncOwner(
     }
     if (response.optJSONObject("data")?.optString("public_key")
         ?.equals(accountId, ignoreCase = true) != true) {
-        throw SyncOwnerChangedException("The Centeral account changed. Start a new sync operation.")
+        throw SyncOwnerChangedException("The MySync account changed. Start a new sync operation.")
     }
     val providerGeneration = response.opt("provider_generation") as? String
     check(!providerGeneration.isNullOrBlank()) {
-        "Centeral could not verify the sync owner. Restart Centeral and try again."
+        "MySync could not verify the sync owner. Restart MySync and try again."
     }
     if (expectedProviderGeneration != null && providerGeneration != expectedProviderGeneration) {
-        throw SyncOwnerChangedException("The Centeral provider changed. Start a new sync operation.")
+        throw SyncOwnerChangedException("The MySync provider changed. Start a new sync operation.")
     }
     return BuiltinSyncOwner(accountId, accountGeneration, providerGeneration)
 }
@@ -86,7 +86,7 @@ internal class BuiltinSyncTransport(
 ) : SyncProviderTransport {
     override fun request(requestJson: String, expectedAccount: String?): String {
         check(expectedAccount == null && JSONObject(requestJson).optString("operation") == "get_identity") {
-            "Choose a Centeral sync owner before starting this operation."
+            "Choose a MySync account before starting this operation."
         }
         return identityRequest(requestJson)
     }
@@ -98,21 +98,21 @@ internal class BuiltinSyncTransport(
     ): SyncProviderTransport {
         require(ACCOUNT.matches(accountId)) { "The sync account identity is invalid." }
         check(expectedProviderGeneration == null || expectedProviderGeneration.isNotBlank()) {
-            "The Centeral provider owner is invalid. Start a new sync operation."
+            "The MySync provider owner is invalid. Start a new sync operation."
         }
         val normalized = accountId.lowercase(Locale.ROOT)
         val owner = captureOwner(normalized, expectedHostGeneration, expectedProviderGeneration)
         check(owner.accountId == normalized && owner.accountGeneration >= 0 && owner.providerGeneration.isNotBlank() &&
             (expectedHostGeneration == null || owner.accountGeneration == expectedHostGeneration) &&
             (expectedProviderGeneration == null || owner.providerGeneration == expectedProviderGeneration)) {
-            "Centeral could not verify the sync owner. Start a new sync operation."
+            "MySync could not verify the sync owner. Start a new sync operation."
         }
         return object : SyncProviderTransport {
             override val providerGeneration: String get() = owner.providerGeneration
 
             override fun request(requestJson: String, expectedAccount: String?): String {
                 check(expectedAccount?.equals(owner.accountId, ignoreCase = true) == true) {
-                    "The Centeral account changed. Start a new sync operation."
+                    "The MySync account changed. Start a new sync operation."
                 }
                 return requestOwned(requestJson, owner)
             }

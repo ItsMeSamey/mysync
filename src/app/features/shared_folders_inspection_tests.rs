@@ -474,7 +474,7 @@ async fn closing_waits_for_original_inspection_chooser_without_retiring_saved_de
     assert!(entered_pending && released && still_owned && chooser_still_pending);
     assert!(pending.actor_running && !pending.tasks_joined && !pending.can_release_current_owner());
     assert!(pending.errors.iter().any(|error| error ==
-        "Recovery inspection is waiting for the system folder chooser. Cancel the chooser to continue closing Centeral."));
+        "Recovery inspection is waiting for the system folder chooser. Cancel the chooser to continue closing MySync."));
     assert_eq!(selected, Ok(None));
     assert!(!owner.stops.lock().unwrap().inspection_picker);
     assert!(owner.actor.lock().await.is_none() && joined.tasks_joined && !joined.actor_running);

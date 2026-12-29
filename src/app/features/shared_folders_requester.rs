@@ -134,7 +134,7 @@ struct CleanupFailure {
 impl CleanupFailure {
     fn message(self) -> String {
         if matches!(self.stage, CleanupStage::InspectionPicker) {
-            return "Recovery inspection is waiting for the system folder chooser. Cancel the chooser to continue closing Centeral.".into();
+            return "Recovery inspection is waiting for the system folder chooser. Cancel the chooser to continue closing MySync.".into();
         }
         let operation = match self.stage {
             CleanupStage::Outbound => "New-file transfer cleanup",
@@ -155,7 +155,7 @@ impl CleanupFailure {
             ui::Issue::Io => "local storage could not complete the operation",
             ui::Issue::Cancelled => "the operation was cancelled",
         };
-        format!("{operation} is still pending: {reason}. Keep Centeral open.")
+        format!("{operation} is still pending: {reason}. Keep MySync open.")
     }
 }
 
@@ -965,7 +965,7 @@ impl Controller {
         let errors = match self.cleanup_failure.lock() {
             Ok(failure) => failure.map(CleanupFailure::message).into_iter().collect(),
             Err(_) => {
-                vec!["Shared-folder cleanup status is unavailable. Keep Centeral open.".into()]
+                vec!["Shared-folder cleanup status is unavailable. Keep MySync open.".into()]
             }
         };
         self.publication_closure(Closure {

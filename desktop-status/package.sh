@@ -13,14 +13,14 @@ cd "$stage"
 find usr -type d -exec chmod 755 {} +
 test "$(find usr -type f | wc -l)" -eq 6
 test "$(find usr -type l | wc -l)" -eq 0
-test -x usr/bin/centeral-qt
+test -x usr/bin/mysync
 test "$(uname -m)" = x86_64
 size=$(find usr -type f -printf '%s\n' | awk '{sum+=$1} END {print sum}')
 cat >.PKGINFO <<META
 pkgname = smallthingz.central-status
 pkgbase = smallthingz.central-status
 pkgver = 0.1.0-1
-pkgdesc = Central Device Status (read-only Qt preview, separate local runtime required)
+pkgdesc = MySync Device Status (read-only Qt preview, separate local runtime required)
 url = https://github.com/SmallThingz/ui
 builddate = ${SOURCE_DATE_EPOCH:-$(date +%s)}
 packager = Local preview

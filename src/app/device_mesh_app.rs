@@ -1009,7 +1009,7 @@ fn names_view<'a>(
         iced::widget::checkbox(checked).label("Use device names on this computer")
             .on_toggle_maybe(editable.then_some(move |checked| AppMessage::DeviceMesh(
                 Message::ToggleNames(toggle_binding.clone(), sequence, revision, checked))))),
-        text("Optional for IP networking. Local DNS covers this account's Centeral device names; unrelated DNS and your Internet route stay unchanged. The system helper may ask for authorization.")
+        text("Optional for IP networking. Local DNS covers this account's MySync device names; unrelated DNS and your Internet route stay unchanged. The system helper may ask for authorization.")
             .size(13).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph),
     ].spacing(8).width(Length::Fill);
     if editing {
@@ -1624,7 +1624,7 @@ pub(super) fn view<'a>(
             Some((DisplayReview::Native(requested), None)) => {
                 body = body.push(text("Enable local IP networking for this connection using the installed system helper. The system may ask for authorization. This adds only the two device addresses and the selected device route; your Internet route stays unchanged. The other device needs its own authorization.").size(13).wrapping(text::Wrapping::WordOrGlyph));
                 body = body.push(text(if requested {
-                    "Device names: requested for this computer. Use local DNS for this account's Centeral device names, including other authorized peers on the same host. Unrelated DNS stays unchanged. Names become available only after setup succeeds. Disconnect all devices before changing this setting."
+                    "Device names: requested for this computer. Use local DNS for this account's MySync device names, including other authorized peers on the same host. Unrelated DNS stays unchanged. Names become available only after setup succeeds. Disconnect all devices before changing this setting."
                 } else {
                     "Device names: off. This setup does not change DNS. Disconnect all devices before enabling names on an existing IP connection."
                 }).size(13).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph));

@@ -18,7 +18,7 @@ def notice_path(name: str) -> bool:
 
 def _inventory(raw: bytes) -> dict:
     # Pinned by the consumer, not by the package we are checking.
-    if hashlib.sha256(raw).hexdigest() != "c840a0f5cc4efef6f21a50fb1e3a9cd9fdfddac70f041fcd277dd7cf30d5ace4":
+    if hashlib.sha256(raw).hexdigest() != "7e1f944541c5c0f716e282343ef11f76be3aa4594b46ace83764410d746ec8f4":
         raise ValueError("Unexpected Kotlin-UI consumer inventory")
     return json.loads(raw)
 
@@ -66,10 +66,17 @@ def verify_source(root: Path) -> dict[str, bytes]:
             raise ValueError(f"Missing regular Kotlin-UI source: {name}")
         data = file.read_bytes()
         blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        # The consumer pin binds both the installed bytes and the pre-backport
+        # supplier blob. Keep the independently selected supplier map intact.
+        override = metadata["consumer_overrides"].get(name)
+        if override is not None:
+            if len(data) != override["bytes"] or hashlib.sha256(data).hexdigest() != override["sha256"]:
+                raise ValueError(f"Unexpected consumer adaptation: {name}")
+            blob = override["supplier_blob"]
         blobs[name] = blob
         if changed and blob != expected["git_blob"]:
             raise ValueError(f"Unexpected selected supplier blob: {name}")
-        if len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]:
+        if override is None and (len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]):
             raise ValueError(f"Kotlin-UI source differs from its recorded revision: {name}")
         source[name] = data
     # Reconstruct the selected supplier map *before* this consumer inventory
@@ -126,7 +133,7 @@ def verify_packaged_notices(package: zipfile.ZipFile) -> int:
     inventory = members.pop("UPSTREAM.json", None)
     if inventory is None:
         raise ValueError("Missing packaged Kotlin-UI consumer inventory")
-    metadata = _inventory(_read_member(package, inventory, 207387))
+    metadata = _inventory(_read_member(package, inventory, 208904))
     expected = {name: row for name, row, _ in _selected_files(metadata) if notice_path(name)}
     if members.keys() != expected.keys():
         raise ValueError("The package does not contain the exact Kotlin-UI notice set")

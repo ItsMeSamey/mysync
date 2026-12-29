@@ -436,7 +436,7 @@ internal class NativeLocalPermissionDialog(
         }
         modal.body.render {
             small("Allow MyPass to sync encrypted login history with all current linked devices.")
-            small("Centeral already replicates encrypted account data to linked devices.")
+            small("MySync already replicates encrypted account data to linked devices.")
             if (!pinned) error("The installed MyPass signing identity could not be verified.")
             verificationIssue?.let { error(it.message) }
             error?.let { error(it) }

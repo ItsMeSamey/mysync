@@ -293,7 +293,7 @@ internal class NativeLocalConnectionsEditor {
             }
             if (all.isEmpty() && choices.isSuccess) text("No specific connection requests are available. Ask the app to request a target and protocol or remote service ID.")
             small("New permissions are never selected for you. These rules apply on this device.")
-            small("A device-specific rule allows only the chosen device. If Centeral cannot verify it, the rule cannot be used; it never expands to the whole account.")
+            small("A device-specific rule allows only the chosen device. If MySync cannot verify it, the rule cannot be used; it never expands to the whole account.")
             small("Group rules follow current membership. Adding or removing members changes who is covered. Access on the other device is still required.")
             val construction = choices.getOrNull()
             if (construction != null) {

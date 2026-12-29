@@ -2121,7 +2121,7 @@ fn open_history(root: PathBuf) -> Result<(PathBuf, File), String> {
     }
     let lock = options.open(lock_path).map_err(describe)?;
     lock.try_lock()
-        .map_err(|_| "File transfers are already open in another Centeral window".to_owned())?;
+        .map_err(|_| "File transfers are already open in another MySync window".to_owned())?;
     Ok((root, lock))
 }
 fn restore_records(root: &std::path::Path) -> Result<BTreeMap<String, Slot>, String> {

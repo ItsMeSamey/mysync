@@ -546,7 +546,7 @@ pub(super) fn view<'a, R: Clone + 'a, M: Clone + 'a>(
         body = body.push(wrap(label.into()));
         if let Some(notice) = &owned.observation.router_notice {
             body = body.push(wrap(notice.clone()));
-            body = body.push(wrap("Centeral tracks up to 1,024 connections during this session, including connections that have ended. When full, Stop and wait for cleanup to finish, then review a new session. Stopping interrupts existing connections; Centeral will not restart automatically.".into()));
+            body = body.push(wrap("MySync tracks up to 1,024 connections during this session, including connections that have ended. When full, Stop and wait for cleanup to finish, then review a new session. Stopping interrupts existing connections; MySync will not restart automatically.".into()));
         }
         if let Some(error) = &owned.observation.operation_error {
             let label = if matches!(owned.kind, ReviewKind::Decline { .. }) {

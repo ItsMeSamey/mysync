@@ -1955,7 +1955,7 @@ fn prepare_profile(config: &Path, account: &str) -> Result<(PathBuf, File), Stri
         .open(&lock_path)
         .map_err(display)?;
     lock.try_lock()
-        .map_err(|_| "VPN controls are already owned by another Centeral window")?;
+        .map_err(|_| "VPN controls are already owned by another MySync window")?;
     Ok((root, lock))
 }
 async fn discover_host_dns(client: &Client) -> Result<HostDnsReview, String> {

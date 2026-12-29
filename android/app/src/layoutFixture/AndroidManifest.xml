@@ -4,7 +4,7 @@
     <permission tools:node="removeAll" />
     <uses-feature tools:node="removeAll" />
     <application tools:node="replace" android:name="android.app.Application"
-        android:label="Centeral layout fixture" android:testOnly="true" android:allowBackup="false"
+        android:label="MySync layout fixture" android:testOnly="true" android:allowBackup="false"
         android:theme="@style/Theme.Centeral">
         <activity android:name="com.smallthingz.centeral.PhysicalLayoutActivity" android:exported="false" />
     </application>

@@ -1399,7 +1399,7 @@ pub fn view_with_controls<'a>(
     match &state.directory {
         Some(directory) if directory.services.is_empty() => {
             let empty = if terminal_supported {
-                "Create a shell to make this device available in Centeral. Your own devices have access; sharing with a group is optional."
+                "Create a shell to make this device available in MySync. Your own devices have access; sharing with a group is optional."
             } else {
                 "No saved shells on this device. Choose Remote shells to connect to another device."
             };

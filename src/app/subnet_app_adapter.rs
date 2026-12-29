@@ -1307,13 +1307,13 @@ fn subnet_setup_hint(app: &AppState) -> &'static str {
     if app.logging_out || app.feature_retirement == Some(FeatureRetirement::ExitAccount) {
         "Subnet setup is paused while you sign out."
     } else if app.closing_window.is_some() {
-        "Subnet setup is paused while Centeral closes."
+        "Subnet setup is paused while MySync closes."
     } else if !app.runtime_stops.is_empty() || app.feature_retirement.is_some() {
         "Subnet setup is paused during local service cleanup."
     } else if app.service_runtime.is_some() {
         "Review this device's advertised subnets and local setup."
     } else if app.swarm_starting {
-        "Centeral is starting. You can wait here."
+        "MySync is starting. You can wait here."
     } else if app.service_starting {
         "The local service is starting. You can wait here."
     } else if matches!(app.screen, Screen::Dashboard) && runtime_retry_button_action(app).is_some()

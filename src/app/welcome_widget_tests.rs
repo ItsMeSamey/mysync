@@ -238,7 +238,7 @@ fn mounted_welcome_centers_the_document_and_scrolls_its_short_viewport() {
             let Some(text) = data.downcast_ref::<SemanticText>() else { return };
             let slot = if id == Some(&Id::new("welcome-heading")) {
                 assert!(matches!(text.role, TextRole::Heading) && !text.announce);
-                assert_eq!(text.value, "Centeral");
+                assert_eq!(text.value, "MySync");
                 &mut self.heading
             } else if id == Some(&Id::new("welcome-status")) {
                 assert!(matches!(text.role, TextRole::Status) && text.announce);

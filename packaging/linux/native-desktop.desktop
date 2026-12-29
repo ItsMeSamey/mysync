@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Centeral
+Name=MySync
 Icon=centeral
 GenericName=Account manager
-Comment=Link devices and manage your Centeral account
-Exec=/usr/bin/centeral-qt
+Comment=Link devices and manage your MySync account
+Exec=/usr/bin/mysync
 Terminal=false
 Categories=Network;

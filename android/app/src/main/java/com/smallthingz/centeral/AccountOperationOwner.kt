@@ -602,7 +602,7 @@ internal class AccountOperationOwner<T>(
                         } == true
                         check(!closed && state.operation == null && (state.dashboard.operation == null || cleanup) &&
                             eligible(state)) {
-                            "The Centeral account changed or is busy. Refresh and try again."
+                            "The MySync account changed or is busy. Refresh and try again."
                         }
                     }
                     // A later account action queues behind this entered request, never alongside it.
@@ -736,7 +736,7 @@ internal class AccountOperationOwner<T>(
         updateDashboard(state.dashboard.copy(operation = operation, error = null, connectionSent = false, inviteAvailable = false, inviteDiscarded = false))
         worker.execute {
             val result = runCatching {
-                action().also { if (operation == DashboardRequest.DeviceInvite) check(!it.isNullOrBlank()) { "Centeral returned an empty device invitation" } }
+                action().also { if (operation == DashboardRequest.DeviceInvite) check(!it.isNullOrBlank()) { "MySync returned an empty device invitation" } }
             }
             synchronized(lock) completion@{
                 if (closed || state.identity != expectedIdentity || state.accountGeneration != accountGeneration) return@completion

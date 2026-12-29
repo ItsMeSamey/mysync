@@ -254,9 +254,9 @@ impl<'a, F: Fn(SemanticTarget) -> Option<Target> + Copy + 'a> Pane<'a, F> {
                         || cleanup.storage_entered && !cleanup.staging_retired;
                     content = content.push(
                         text(if unresolved && cleanup.retained_recovery {
-                            "Cleanup recovery is saved. Centeral can close normally."
+                            "Cleanup recovery is saved. MySync can close normally."
                         } else if unresolved {
-                            "Finishing new-file cleanup. Keep Centeral open."
+                            "Finishing new-file cleanup. Keep MySync open."
                         } else if cleanup.staging_retired {
                             "New-file cleanup complete."
                         } else {
@@ -1633,7 +1633,7 @@ impl<'a, F: Fn(SemanticTarget) -> Option<Target> + Copy + 'a> Pane<'a, F> {
             "Stop sharing"
         };
         let consequence = if finish_cleanup {
-            "Centeral will try to finish the remaining cleanup. Copies already saved remain on their devices."
+            "MySync will try to finish the remaining cleanup. Copies already saved remain on their devices."
         } else if share.additions.is_some() {
             "New reads and new-file additions will stop. Copies already saved elsewhere cannot be recalled. Cleanup may take time."
         } else {

@@ -34,7 +34,8 @@ int main(int argc,char **argv) {
     const auto fixture=qEnvironmentVariable("CENTERAL_TEST_LOG");
     require(!fixture.isEmpty(),"owned fixture path required");
     DesktopUi ui(app);
-    Account window(ui);window.show();
+    Account window(ui);window.resize(520,480);window.show();
+    require(window.windowTitle()=="MySync","desktop title");
     // AccountRoster has no Q_OBJECT; lookup by QObject type then checked static cast.
     auto roster=[&]()->AccountRoster*{
         return dynamic_cast<AccountRoster*>(window.findChild<QTreeWidget*>("centeral-roster"));
@@ -96,7 +97,7 @@ int main(int argc,char **argv) {
     }
     std::cout<<"Three separate launch processes forwarded exact activation and exited PASS\n";
     }
-    const auto product=QCoreApplication::applicationDirPath()+"/centeral-qt";
+    const auto product=QCoreApplication::applicationDirPath()+"/mysync";
     const int initial=receipt(fixture);
     QProcess primary;primary.start(product,QStringList{});
     require(waitUntil([&]{return receipt(fixture)==initial+1&&primary.state()==QProcess::Running;}),"actual product first launch starts helper once");

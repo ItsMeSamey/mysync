@@ -116,7 +116,7 @@ static bool exactHost(qint64 pid) {
 static int hostLifecycle(QApplication &app) {
     app.setQuitOnLastWindowClosed(false);
     auto desktop=std::make_unique<Desktop>();
-    if(desktop->windowTitle()!="Centeral"||desktop->windowIcon().isNull())return 20;
+    if(desktop->windowTitle()!="MySync"||desktop->windowIcon().isNull())return 20;
     desktop->show();
     auto *status=desktop->findChild<QLabel*>("central-status");
     auto *refresh=desktop->findChild<QToolButton*>("centeral-refresh");
@@ -190,7 +190,7 @@ int main(int argc,char **argv) {
     // No hard-coded font in product; verify the stock system font path is
     // actually proportional in this private normal-font visual fixture.
     if(!theme.isEmpty()&&QFontInfo(app.font()).fixedPitch())return 21;
-    if(app.applicationName()!="Centeral"||app.applicationDisplayName()!="Centeral"
+    if(app.applicationName()!="Centeral"||app.applicationDisplayName()!="MySync"
         ||app.desktopFileName()!="centeral"||app.windowIcon().isNull()||!brandOk())return 2;
     DesktopSurface view;view.resize(900,620);view.show();app.processEvents();
     auto *title=view.findChild<QLabel*>("centeral-title");
@@ -199,7 +199,7 @@ int main(int argc,char **argv) {
     auto *roster=view.findChild<QListWidget*>("central-devices");
     auto *mail=view.findChild<QLabel*>("central-mail-status");
     auto *refresh=view.findChild<QToolButton*>("centeral-refresh");
-    if(!title||title->text()!="Centeral"||!connection||!summary||!roster||!mail||!refresh
+    if(!title||title->text()!="MySync"||!connection||!summary||!roster||!mail||!refresh
         ||refresh->icon().isNull()||refresh->accessibleName()!="Refresh linked devices")return 3;
     Frames frames;Snapshot s;
     view.connecting();

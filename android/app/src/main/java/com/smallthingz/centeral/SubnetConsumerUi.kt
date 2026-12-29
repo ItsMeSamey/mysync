@@ -185,7 +185,7 @@ internal fun bindSubnetReviewDialog(
                 else {
                     text("Only this approved IPv4 prefix will use the VPN. Internet routing and DNS remain unchanged; other IPv6 traffic bypasses it.")
                     text("Android will ask for VPN authorization if needed. Stop the current VPN role first. This device will not act as a router.")
-                    text("Apps still need their own Centeral access permissions.")
+                    text("Apps still need their own MySync access permissions.")
                     if (value.getBoolean("creates_packet_registration")) text("Creates the built-in packet application registration for this connection.")
                 }
             }

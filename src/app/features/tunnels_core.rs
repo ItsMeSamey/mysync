@@ -219,7 +219,7 @@ impl Engine {
         }
         if !failures.is_empty() {
             return Err(format!(
-                "Previous tunnel cleanup is unfinished. Retry after Centeral is ready. {}",
+                "Previous tunnel cleanup is unfinished. Retry after MySync is ready. {}",
                 failures.join("; ")
             ));
         }
@@ -705,7 +705,7 @@ impl Store {
             .open(lock_path)
             .map_err(|error| format!("Open tunnel owner lock: {error}"))?;
         lock.try_lock()
-            .map_err(|_| "Tunnels are already open in another Centeral window".to_owned())?;
+            .map_err(|_| "Tunnels are already open in another MySync window".to_owned())?;
         let path = root.join("owned.json");
         reject_link(&path)?;
         let loaded = match File::open(&path) {

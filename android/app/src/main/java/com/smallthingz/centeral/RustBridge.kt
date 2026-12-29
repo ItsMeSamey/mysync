@@ -15,7 +15,7 @@ object RustBridge {
     fun initialize(context: Context) {
         this.context = context.applicationContext
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel("centeral_apps", "Centeral apps", NotificationManager.IMPORTANCE_DEFAULT)
+            NotificationChannel("centeral_apps", "MySync apps", NotificationManager.IMPORTANCE_DEFAULT)
         )
     }
 

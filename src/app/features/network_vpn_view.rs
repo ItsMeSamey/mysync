@@ -193,7 +193,7 @@ fn setup_details<'a>(state: &'a State, owner: &'a Accessibility) -> Element<'a, 
             false,
         ),
         note(if cfg!(target_os = "linux") {
-            "Ask your system administrator to review the Linux VPN installation: Centeral's helper and authorization policy, network tools and DNS setup."
+            "Ask your system administrator to review the Linux VPN installation: MySync's helper and authorization policy, network tools and DNS setup."
         } else {
             "Review the internet-routing setup requirements for this device with your system administrator. The checks below show what is missing or still needs verification."
         }),
@@ -758,7 +758,7 @@ fn review_body<'a>(
             dns.offer.endpoint,
         );
         body = body.push(readable(state, "review-system-dns", scope.clone(), false, note(&scope)))
-            .push(note("IPv6 traffic is blocked while routing. Centeral's own device connections use the underlying network."));
+            .push(note("IPv6 traffic is blocked while routing. MySync's own device connections use the underlying network."));
     } else if let Review::Connect { require_ipv6, .. } = review {
         body = body
             .push(text("Routing addresses").size(16))
@@ -798,13 +798,13 @@ fn review_body<'a>(
                 "The exit device must approve IPv4 only. IPv6 traffic is blocked while routing."
             }));
         body = body.push(note(
-            "Centeral's own device connections use the underlying network.",
+            "MySync's own device connections use the underlying network.",
         ));
     } else {
         body = body.push(note(if matches!(review, Review::Host { enable_ipv6: true, .. }) {
             "This approval offers IPv4 and IPv6. IPv4-only clients decline this offer. DNS still uses the configured IPv4 resolvers."
         } else {
-            "Connections route IPv4; the connecting device blocks IPv6 while routing. Centeral's own device connections use the underlying network."
+            "Connections route IPv4; the connecting device blocks IPv6 while routing. MySync's own device connections use the underlying network."
         }));
     }
     if !system_dns {

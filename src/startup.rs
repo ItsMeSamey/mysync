@@ -508,10 +508,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
 
 pub fn title(state: &State) -> String {
     match &state.phase {
-        Phase::Loading => "Centeral - Starting".into(),
-        Phase::Ready => "Centeral".into(),
-        Phase::Failed(error) => format!("Centeral - {error}; close to exit"),
-        Phase::Closing => "Centeral - Closing".into(),
+        Phase::Loading => "MySync - Starting".into(),
+        Phase::Ready => "MySync".into(),
+        Phase::Failed(error) => format!("MySync - {error}; close to exit"),
+        Phase::Closing => "MySync - Closing".into(),
     }
 }
 
@@ -1026,7 +1026,7 @@ mod tests {
             "late completion must not dispatch deferred work"
         );
         assert_eq!(started.load(Ordering::SeqCst), 0);
-        assert_eq!(title(&state), "Centeral - Closing");
+        assert_eq!(title(&state), "MySync - Closing");
     }
 
     #[test]

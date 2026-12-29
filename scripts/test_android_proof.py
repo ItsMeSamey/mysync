@@ -248,9 +248,9 @@ class HostedImportTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve().relative_to(Path.cwd())
         self.raw = json.dumps({"files": [], "projects": {}, "auxiliary_files": []}).encode()
-        self.origin = {"kind": "github-actions", "repository": "SmallThingz/centeral",
+        self.origin = {"kind": "github-actions", "repository": "ItsMeSamey/mysync",
                        "snapshot_commit": "b" * 40, "run_id": "22", "run_attempt": "1",
-                       "run_url": "https://github.com/SmallThingz/centeral/actions/runs/22"}
+                       "run_url": "https://github.com/ItsMeSamey/mysync/actions/runs/22"}
         self.current = {"head": "a" * 40, "source_sha256": "c" * 64, "source_files": 1}
         self.roots = {}
         self.archives = {}

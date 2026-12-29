@@ -486,8 +486,8 @@ class BuiltinSyncTransportTest {
                 }
 
                 assertEquals(if (code == "account_changed")
-                    "The Centeral account changed. Start a new sync operation."
-                    else "The Centeral provider changed. Start a new sync operation.", failure.message)
+                    "The MySync account changed. Start a new sync operation."
+                    else "The MySync provider changed. Start a new sync operation.", failure.message)
             }
         }
     }

@@ -152,7 +152,7 @@ internal object ProcessRecoveryClipboard {
     }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
-    fun copy(context: Context, value: String, label: String = "Centeral recovery key"): Boolean {
+    fun copy(context: Context, value: String, label: String = "MySync recovery key"): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper())
         val clipboard = context.applicationContext.getSystemService(ClipboardManager::class.java)
         return get(context).copy(recoveryClipboardDigest(value)) { token ->
@@ -310,10 +310,10 @@ internal fun checkedProviderRequest(
     val response = JSONObject(RustBridge.nativeRequest(appId, request.toString()))
     if (response.optString("result") == "error") {
         val detail = response.optJSONObject("data")
-        throw IllegalStateException(detail?.optString("message") ?: "Centeral rejected the request")
+        throw IllegalStateException(detail?.optString("message") ?: "MySync rejected the request")
     }
     check(response.optString("result") == expectedResult) {
-        "Centeral returned an unexpected response; reload provider data before retrying"
+        "MySync returned an unexpected response; reload provider data before retrying"
     }
     return response
 }
@@ -475,7 +475,7 @@ internal fun copyDeviceInvite(
     now: Long = System.currentTimeMillis(),
 ): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || now >= expiresAt || !isCurrent()) return false
-    return ProcessRecoveryClipboard.copy(context, payload, label = "Centeral device invitation")
+    return ProcessRecoveryClipboard.copy(context, payload, label = "MySync device invitation")
 }
 
 internal fun ThemeMode.resolvesDark(configuration: Configuration): Boolean = when (this) {

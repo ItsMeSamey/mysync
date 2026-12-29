@@ -394,7 +394,7 @@ impl Registry {
             .overlaps(&self.private_root)
             .map_err(|e| e.to_string())?
         {
-            return Err("Choose a folder outside Centeral's private managed data".into());
+            return Err("Choose a folder outside MySync's private managed data".into());
         }
         for root in native_roots {
             let other = RootProof::open_existing(root).map_err(|e| e.to_string())?;

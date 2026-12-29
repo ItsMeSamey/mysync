@@ -25,6 +25,13 @@ class FakeCollector:
 
 
 class NativePackageTests(unittest.TestCase):
+    def test_desktop_launcher(self):
+        entry = (native.SOURCE / "native-desktop.desktop").read_text().splitlines()
+        self.assertIn("Name=MySync", entry)
+        self.assertIn("Exec=/usr/bin/mysync", entry)
+        self.assertIn("mysync", native.BINARIES)
+        self.assertEqual(native.PACKAGE, "smallthingz.centeral")
+
     def test_physical_and_relative_input_fence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -42,7 +49,7 @@ class NativePackageTests(unittest.TestCase):
             root = Path(tmp).resolve()
             payload = root / "payload"
             (payload / "usr/bin").mkdir(parents=True)
-            binary = payload / "usr/bin/centeral-qt"
+            binary = payload / "usr/bin/mysync"
             binary.write_bytes(b"synthetic")
             binary.chmod(0o755)
             archive = root / "one.tar.gz"
@@ -53,7 +60,7 @@ class NativePackageTests(unittest.TestCase):
             with tarfile.open(archive) as stream:
                 members = stream.getmembers()
                 self.assertEqual([m.name for m in members],
-                                 ["payload", "payload/usr", "payload/usr/bin", "payload/usr/bin/centeral-qt"])
+                                 ["payload", "payload/usr", "payload/usr/bin", "payload/usr/bin/mysync"])
                 self.assertTrue(all((m.uid, m.gid, m.mtime) == (0, 0, 0) for m in members))
                 self.assertEqual(stat.S_IMODE(members[-1].mode), 0o755)
                 self.assertEqual(stream.extractfile(members[-1]).read(), b"synthetic")
@@ -155,7 +162,7 @@ class NativePackageTests(unittest.TestCase):
         self.assertEqual(shlex.split(dependencies), native.RUNTIME_DEPS)
 
     def test_folder_helper_owned_by_desktop_and_provider_remains_runtime(self):
-        expected = {"centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords"}
+        expected = {"centeral-folders", "mysync", "centeral-account", "centeral-passwords"}
         self.assertEqual(set(native.BINARIES), expected)
         qualified = {name: {"sha256": "a" * 64, "bytes": 128} for name in expected}
         native.exact_keys(qualified, set(native.BINARIES), "binary set")
@@ -192,13 +199,13 @@ class NativePackageTests(unittest.TestCase):
             native.binary_identities(receipt, root)
             with self.assertRaises(ValueError):
                 native.binary_identities(receipt, None)
-            for name, key, value in (("centeral-qt", "sha256", "b" * 64),
+            for name, key, value in (("mysync", "sha256", "b" * 64),
                                      ("centeral-account", "bytes", 129)):
                 altered = copy.deepcopy(receipt); altered["binaries"][name][key] = value
                 with self.assertRaisesRegex(ValueError, "MTREE"):
                     native.binary_identities(altered, root)
             altered = copy.deepcopy(receipt)
-            altered["binaries"]["centeral-qt"]["provenance"]["source_commit"] = "1" * 40
+            altered["binaries"]["mysync"]["provenance"]["source_commit"] = "1" * 40
             with self.assertRaisesRegex(ValueError, "not be attributed"):
                 native.binary_identities(altered, root)
             altered = copy.deepcopy(receipt)
@@ -402,7 +409,7 @@ class AccountUiRetainedTests(unittest.TestCase):
         receipt={"format":native.ACCOUNT_UI_FORMAT,"source_commit":"1"*40,"source_tree":"2"*40,
                  "cargo_lock_sha256":"e"*64,"retained_package":retained,"binaries":{}}
         for name in native.BINARIES:
-            compiled=name in {"centeral-account","centeral-qt"}
+            compiled=name in {"centeral-account","mysync"}
             receipt["binaries"][name]={"sha256":("b" if compiled else "a")*64,"bytes":256 if compiled else 128,
                 "provenance":{"kind":"compiled","source_commit":"1"*40,"source_tree":"2"*40} if compiled else
                     {"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,"version":version}}
@@ -415,7 +422,7 @@ class AccountUiRetainedTests(unittest.TestCase):
             for name in ("centeral-folders","centeral-passwords"):
                 wrong=copy.deepcopy(receipt);wrong["binaries"][name]["sha256"]="f"*64
                 with self.assertRaisesRegex(ValueError,"MTREE"):native.binary_identities(wrong,root)
-            for name in ("centeral-account","centeral-qt"):
+            for name in ("centeral-account","mysync"):
                 wrong=copy.deepcopy(receipt);wrong["binaries"][name]["provenance"]["source_tree"]="3"*40
                 with self.assertRaisesRegex(ValueError,"source mismatch"):native.binary_identities(wrong,root)
             wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-folders"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
@@ -425,7 +432,7 @@ class AccountUiRetainedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();receipt,_=self.fixture(root,7,"centeral.native-desktop-payload.v5")
             receipt["format"]=native.CLIENT_HELPERS_FORMAT
-            receipt["binaries"]["centeral-qt"]={"sha256":"a"*64,"bytes":128,
+            receipt["binaries"]["mysync"]={"sha256":"a"*64,"bytes":128,
                 "provenance":{"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,
                               "version":receipt["retained_package"]["version"]}}
             receipt["binaries"]["centeral-control-sync"]={"sha256":"b"*64,"bytes":256,
@@ -434,14 +441,14 @@ class AccountUiRetainedTests(unittest.TestCase):
             self.assertEqual(set(native.package_binaries(receipt)),set(native.BINARIES)|{"centeral-control-sync"})
             self.assertEqual(native.compiled_package_binaries(receipt),{"centeral-account","centeral-control-sync"})
             native.retained_notice_proof(root,receipt)
-            for name in ("centeral-qt","centeral-folders","centeral-passwords"):
+            for name in ("mysync","centeral-folders","centeral-passwords"):
                 wrong=copy.deepcopy(receipt);wrong["binaries"][name]["sha256"]="f"*64
                 with self.assertRaisesRegex(ValueError,"MTREE"):native.binary_identities(wrong,root)
             wrong=copy.deepcopy(receipt);wrong["binaries"].pop("centeral-control-sync")
             with self.assertRaises(ValueError):native.binary_identities(wrong,root)
-            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-control-sync"]["provenance"]=wrong["binaries"]["centeral-qt"]["provenance"]
+            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-control-sync"]["provenance"]=wrong["binaries"]["mysync"]["provenance"]
             with self.assertRaises(ValueError):native.binary_identities(wrong,root)
-            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-qt"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
+            wrong=copy.deepcopy(receipt);wrong["binaries"]["mysync"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
             with self.assertRaises(ValueError):native.binary_identities(wrong,root)
 
     def test_retained_notice_index_exact_mtree_and_lock(self):

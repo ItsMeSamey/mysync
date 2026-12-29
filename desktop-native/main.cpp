@@ -14,7 +14,7 @@ namespace centeral::desktop {
 static QIcon brandIcon() { return QIcon(QStringLiteral(":/centeral/centeral.svg")); }
 static void configureApplication(QApplication &app) {
     app.setApplicationName(QStringLiteral("Centeral"));
-    app.setApplicationDisplayName(QStringLiteral("Centeral"));
+    app.setApplicationDisplayName(QStringLiteral("MySync"));
     app.setOrganizationName(QStringLiteral("SmallThingz"));
     app.setDesktopFileName(QStringLiteral("centeral"));
     app.setWindowIcon(brandIcon());
@@ -88,11 +88,11 @@ public:
         auto *inner=new QWidget(chrome);inner->setObjectName(QStringLiteral("centeral-header-inner"));
         chromeInner_=new QHBoxLayout(inner);
         brand_=new QLabel(inner);brand_->setObjectName(QStringLiteral("centeral-brand"));
-        brand_->setAccessibleName(QStringLiteral("Centeral"));
+        brand_->setAccessibleName(QStringLiteral("MySync"));
         chromeInner_->addWidget(brand_);
         auto *titles=new QWidget(inner);auto *titleLayout=new QVBoxLayout(titles);
         titleLayout->setContentsMargins(0,0,0,0);titleLayout->setSpacing(1);
-        title_=text(QStringLiteral("Centeral"),titles,true);
+        title_=text(QStringLiteral("MySync"),titles,true);
         title_->setObjectName(QStringLiteral("centeral-title"));
         titleLayout->addWidget(title_);
         titleLayout->addWidget(text(QStringLiteral("Devices and app synchronization"),titles));
@@ -245,7 +245,7 @@ public:
     Desktop() {
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
         layout->addWidget(&view_,1);
-        setWindowTitle(QStringLiteral("Centeral"));setWindowIcon(brandIcon());
+        setWindowTitle(QStringLiteral("MySync"));setWindowIcon(brandIcon());
         setMinimumSize(440,520);resize(900,620);
         view_.refreshState(false,false);
         deadline_.setSingleShot(true);stop_.setSingleShot(true);

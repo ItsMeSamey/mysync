@@ -1185,7 +1185,7 @@ fn terminal_unavailable_reason(host: &HostRecord) -> Option<&'static str> {
         Some(centeral_sdk::terminal_stream::PROTOCOL) => None,
         None => None,
         Some(_) => Some(
-            "This shell advertises an unsupported terminal protocol. Update Centeral on both devices before opening it here.",
+            "This shell advertises an unsupported terminal protocol. Update MySync on both devices before opening it here.",
         ),
     }
 }

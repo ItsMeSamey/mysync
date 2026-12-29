@@ -1,4 +1,4 @@
-# Native unprivileged Centeral desktop package
+# Native unprivileged MySync desktop package
 
 Separate from the legacy Iced/TUI and privileged VPN release. The native package
 includes the account, password and folder helpers,
@@ -39,7 +39,7 @@ contains:
   name, version, source and sorted features; hash the compact JSON plus LF,
   see selected_graph());
 * `binaries` mapping exactly centeral-folders, centeral-account, centeral-passwords and
-  centeral-qt to `{"sha256": "...", "bytes": ...}`;
+  mysync to `{"sha256": "...", "bytes": ...}`;
 * for a narrowly scoped folder-helper update preserving the user's actual other
   installed desktop executables, format `centeral.native-desktop-prebuilt.v3`
   additionally takes `retained_package` (name, version, exact old Pacman desc
@@ -96,7 +96,7 @@ Confirm source/output identities and reciprocal package member/MTREE hashes,
 exact linked binaries, native ABI, synthetic explicit owner/adapter lifecycle
 and Qt account and device management before any user install. A failed stage keeps
 INCOMPLETE, never success. An installed package by itself does not claim
-paired devices or real BetterMail sync.
+paired devices or real MyMail sync.
 
 For a native account/Qt-only update, `centeral.native-desktop-prebuilt.v5`
 requires the actual selected root graph and **only** the normal optimized

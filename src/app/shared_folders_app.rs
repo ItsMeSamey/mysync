@@ -447,7 +447,7 @@ pub(super) fn update(state: &mut State, message: Message) -> Task<AppMessage> {
                         .into(),
                 )
             } else if !closure.fully_closed() {
-                Some("Shared folders could not finish closing. Keep Centeral open.".into())
+                Some("Shared folders could not finish closing. Keep MySync open.".into())
             } else if !closure.errors.is_empty() {
                 Some("Some shared-folder operations stopped with an error.".into())
             } else {
@@ -827,7 +827,7 @@ fn assert_refresh_owner_release_and_late_completions() {
     owner.retiring = true;
     owner.observation = None;
     owner.joining = Some(waiting_join);
-    let pending_error = "Shared-folder host cleanup is still pending: the operation is unavailable. Keep Centeral open.";
+    let pending_error = "Shared-folder host cleanup is still pending: the operation is unavailable. Keep MySync open.";
     let waiting = Arc::new(requester::Closure {
         actor_running: true,
         cleanup_pending: true,

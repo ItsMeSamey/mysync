@@ -30,7 +30,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 # Provider and ui-host are owned by smallthingz.central-runtime. The
 # account package owns the folder helper used by system file managers.
-BINARIES = ("centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords")
+BINARIES = ("centeral-folders", "mysync", "centeral-account", "centeral-passwords")
 CLIENT_HELPER_BINARIES = (*BINARIES, "centeral-control-sync")
 RUNTIME_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1",
                 "bash", "coreutils", "systemd", "smallthingz.central-runtime>=0.1.0-2"]
@@ -306,7 +306,7 @@ def compiled_package_binaries(receipt: dict) -> set[str]:
     if receipt.get("format") == CLIENT_HELPERS_FORMAT:
         return {"centeral-account", "centeral-control-sync"}
     if receipt.get("format") == ACCOUNT_UI_FORMAT:
-        return {"centeral-account", "centeral-qt"}
+        return {"centeral-account", "mysync"}
     return {"centeral-folders"}
 
 

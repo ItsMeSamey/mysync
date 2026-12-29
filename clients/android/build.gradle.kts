@@ -4,7 +4,7 @@ group = "com.smallthingz.mysync"
 version = "0.1.0"
 android {
     namespace = "com.smallthingz.mysync.client"
-    compileSdk = 36
+    compileSdk = 37
     defaultConfig { minSdk = 24 }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

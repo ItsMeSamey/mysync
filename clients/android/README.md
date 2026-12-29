@@ -74,20 +74,27 @@ of notification delivery.
 
 ## Build
 
-With an installed compatible Android SDK 36, JDK 17+ and Gradle for AGP 9.5.3:
-`gradle :testDebugUnitTest :assembleRelease`. The output AAR belongs in the
-consuming app's normal Gradle dependency resolution process. Tests are synthetic
+With Android SDK 37.0, JDK 17+ and Gradle compatible with AGP 9.5.3
+(qualified with Gradle 9.8.2 and JDK 21):
+`gradle :testDebugUnitTest :assembleRelease :lintRelease`. The release AAR
+requires the consuming app's compile SDK to be at least 37.0; the client
+supports Android API 24 and later at runtime. In an existing Kotlin app,
+consume the built artifact once with
+`implementation(files("libs/mysync-android-client-release.aar"))`.
+The app's normal Kotlin standard library remains its responsibility; the AAR
+does not bundle a Kotlin runtime or duplicate native library. Tests are synthetic
 and never contact an installed Centeral or real user data. Actual deployment
 requires a provider version implementing this protocol; older installations
 may return Unavailable. No APK or service is supplied here.
 
 ## Qualification status
 
-The complete Kotlin client and its 11 synthetic JVM tests compiled and passed
-with Kotlin 2.5 and JDK 21 against a cached Android Gradle Plugin-generated
-mockable Android API jar. Tests cover framing, response validation, bounds,
+The release AAR was assembled offline with Android SDK 37.0, AGP 9.5.3,
+Gradle 9.8.2, and JDK 21. All 11 synthetic Gradle JVM tests passed and release
+lint reported no issues. A separate synthetic Kotlin consumer compiled against
+the AAR's classes.jar and official Android SDK platform jar. The AAR contains
+the client bytecode and its MIT license; no native libraries or service
+implementation. These tests cover framing, response validation, bounds,
 identity, roster and cancellation/effect state. They do not qualify actual
-Android socket-descriptor behavior, provider availability, permissions, or
-broadcast delivery. Gradle AAR assembly and physical Android-provider
-qualification remain pending. No native binary or installed service is
-included.
+Android socket-descriptor behavior, provider availability, permissions or
+broadcast delivery. Physical Android-provider qualification remains pending.

@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=MySync Device Status
-Comment=Check linked devices with the local MySync provider
-Exec=/usr/bin/mysync
-Terminal=false
-Categories=Network;Utility;

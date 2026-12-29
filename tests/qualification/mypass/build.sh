@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from the Cloud workspace root after both target builds.
 set -eu
-src=centeral/qualification/mypass
+src=centeral/tests/qualification/mypass
 for target in linux android; do
   cc=cc
   prefix=

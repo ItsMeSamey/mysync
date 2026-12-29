@@ -8,7 +8,7 @@ Each Android patch wires its scenario into `PhysicalLayoutActivity` and `Physica
 
 **Stock first Unshare / Cancel (Compose only).** In a disposable checkout of
 `4c9b6cc20e551848395fdfe49fceae24c50110ea`, check and apply its tracked
-`qualification/fixtures/sharing-choices.patch` first, then check and apply
+`tests/qualification/fixtures/sharing-choices.patch` first, then check and apply
 `stock-unshare-first-cancel.patch` from this directory. Do not apply to current
 Main. Build the opt-in `:app:assembleLayoutFixture` with
 `-PcenteralPhysicalLayoutFixture=true`. Select `arm=baseline`,

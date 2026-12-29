@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn encoding_and_stream_decode_match_shared_android_wire_vectors() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../test-fixtures/file-transfer-v1.json"))
+            serde_json::from_str(include_str!("../../../tests/protocol/file-transfer-v1.json"))
                 .unwrap();
         assert_eq!(fixture["schema_version"], 1);
         assert_eq!(fixture["protocol"], PROTOCOL);

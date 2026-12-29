@@ -17,7 +17,7 @@ import org.robolectric.annotation.Config
 class FileTransferProtocolTest {
     private fun goldens(): JSONObject {
         val input = requireNotNull(javaClass.getResourceAsStream("/file-transfer-v1.json")) {
-            "Expose the canonical centeral/test-fixtures/file-transfer-v1.json as a test resource"
+            "Expose the canonical centeral/tests/protocol/file-transfer-v1.json as a test resource"
         }
         return input.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
     }

@@ -57,7 +57,7 @@ android {
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets.getByName("test") {
-        resources.srcDir("../../test-fixtures")
+        resources.srcDir("../../tests/protocol")
         kotlin.srcDir("../../../centeralsync/android/test-support/src/main/java")
         resources.srcDir("../../../centeralsync/android/test-support/src/main/resources")
     }

@@ -3,7 +3,7 @@
 From repository root:
 cargo build --release --no-default-features --features desktop-provider-owner \
   --bin centeral-provider --bin centeral-account --bin centeral-folders --example replay_pair
-python3 qualification/replay/check.py target/release
+python3 tests/qualification/replay/check.py target/release
 """
 import json
 import subprocess as sp

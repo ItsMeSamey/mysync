@@ -7,7 +7,7 @@ Build the Linux and Android helpers in Cloud first. From the workspace root run:
 ```sh
 export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
 export CC_aarch64_linux_android=aarch64-linux-android34-clang
-sh centeral/qualification/mypass/build.sh
+sh centeral/tests/qualification/mypass/build.sh
 ```
 
 

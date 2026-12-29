@@ -266,6 +266,9 @@ mod tests{
             let actor=open_descriptor(service.clone(),account.clone(),OwnDataDescriptor::mail(),Some("e".repeat(64))).await.unwrap();
             assert!(service.state.lock().await.apps.is_empty());
             assert!(service.state.lock().await.resources.is_empty());
+            let mut precommit=Live{checks:0,retire_at:Some(2)};
+            assert!(actor.mail_execute(MailOperation::RegisterApp,&mut precommit).await.is_err());
+            assert!(service.state.lock().await.apps.is_empty());
             assert!(matches!(actor.mail_execute(MailOperation::RegisterApp,&mut living()).await.unwrap(),OwnDataReply::Applied));
             for resource in [MailResource::Credentials,MailResource::Settings]{
                 assert!(matches!(actor.mail_execute(MailOperation::RegisterResource(resource),&mut living()).await.unwrap(),OwnDataReply::Applied));

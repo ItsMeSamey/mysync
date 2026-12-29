@@ -14455,10 +14455,12 @@ impl CenteralService {
         protocols.sort();
         protocols.dedup();
         let mut state = self.state.lock().await;
-        let own_data_guard=match local_integration::own_data::admit(self,&state,app_id){
-            Ok(guard)=>guard,
-            Err(error)=>return rejected("own_data",error),
-        };
+        let own_data_guard=if self.local_own_data_owner.is_some(){
+            match local_integration::own_data::admit(self,&state,app_id){
+                Ok(guard)=>guard,
+                Err(error)=>return rejected("own_data",error),
+            }
+        }else{None};
         if !live(){return rejected("own_data","Original application registration changed");}
         let app = AppRecord {
             id: app_id.into(),
@@ -14494,12 +14496,15 @@ impl CenteralService {
         } else {
             state.apps.push(app.clone());
         }
+        let mut precommit_refused=false;
         if let Err(error) = prepare_account_state_revision_scoped(
             &mut state,
             &mut previous_revisions,
             revision_mask,
         )
-        .and_then(|_| if live(){self.persist(&state)}else{Err("Original application registration changed".into())})
+        .and_then(|_| if live(){self.persist(&state)}else{
+            precommit_refused=true;Err("Original application registration changed".into())
+        })
         {
             if let (Some(index), Some(previous)) = (existing_index, previous_app) {
                 state.apps[index] = previous;
@@ -14507,7 +14512,7 @@ impl CenteralService {
                 state.apps.truncate(previous_app_len);
             }
             previous_revisions.restore(&mut state);
-            return rejected("storage", &error);
+            return rejected(if precommit_refused{"own_data"}else{"storage"}, &error);
         }
         drop(previous_revisions);
         drop(previous_app);

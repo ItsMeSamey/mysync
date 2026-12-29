@@ -7,7 +7,7 @@ url='https://github.com/ItsMeSamey/mysync'
 pkgdesc='MySync background provider and native Qt desktop app'
 # First-party MIT, actual selected dependency/UI grants and notices.
 license=(@RUNTIME_LICENSES@)
-depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'systemd')
+depends=('glibc>=2.36' 'dbus' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'systemd')
 # Capability describes the compiled resource feature; deployment is separately qualified.
 provides=(@PROVIDER_CAPABILITIES@)
 conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')

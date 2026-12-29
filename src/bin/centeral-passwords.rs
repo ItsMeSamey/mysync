@@ -654,13 +654,10 @@ pub(crate) async fn wake() -> Result<()> {
         file.set_modified(std::time::SystemTime::now())?;
         if topic == "sync" {
             let _ = tokio::task::spawn_blocking(|| {
-                let _ = notify_rust::Notification::new()
-                    .appname("Centeral")
-                    .icon("centeral")
-                    .summary("Centeral")
-                    .body("A linked device requested a sync.")
-                    .timeout(5000)
-                    .show();
+                let _ = centeral::desktop_notifications::show(
+                    "Centeral", "centeral", "Centeral",
+                    "A linked device requested a sync.", None, 5000,
+                );
             })
             .await;
         }

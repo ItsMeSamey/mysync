@@ -29050,7 +29050,18 @@ async fn send_network_frame(
     send_network_value(network, peer, generation, frame).await
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
+async fn show_system_notification(app_id: &str, notification: NotificationRequest) -> bool {
+    let app_id = app_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::desktop_notifications::show(
+            &app_id, "", &notification.title, &notification.body,
+            Some(notification.urgency), -1,
+        )
+    }).await.unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 async fn show_system_notification(app_id: &str, notification: NotificationRequest) -> bool {
     let app_id = app_id.to_string();
     tokio::task::spawn_blocking(move || {

@@ -35,10 +35,20 @@ normal optimized product executable using defaults off and the tested opt-in
 `desktop-native-folder,desktop-native-control-file,desktop-native-mail,reviewed-read-wake` (which include `desktop-native-control`, `desktop-owned-data` and `desktop-provider-owner`):
 
 ```sh
-cargo build --release --locked --offline --target x86_64-unknown-linux-gnu \
+cargo rustc --release --locked --offline --target x86_64-unknown-linux-gnu \
   -p centeral --no-default-features --features desktop-native-folder,desktop-native-control-file,desktop-native-mail,reviewed-read-wake \
-  --bin mysync --message-format json
+  --bin mysync --message-format json -- -C link-arg=-Wl,-z,pack-relative-relocs
 ```
+
+The Arch release uses standard ELF RELR and requires glibc >= 2.36.
+The additional flag applies to the final native executable only (not
+all dependency compilations). Verify DT_RELR/DT_RELRSZ and
+GLIBC_ABI_DT_RELR on the actual artifact before qualification.
+
+Build the client library with `make -C clients/desktop PACK_RELR=1`
+for this same Arch release, then run its actual ABI and consumer tests.
+For a general non-Arch build, omit the opt-in final-link flag and target
+the loader actually supported by that distribution.
 
 Record the complete actual compiler artifact stream. Collect the unmodified
 locked workspace metadata without unused dependency resolution (`cargo metadata --locked --offline --no-deps --format-version 1`) and actual selected normal/build tree:

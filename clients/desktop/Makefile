@@ -10,6 +10,10 @@ ROOT := $(abspath ../..)
 CARGO_TARGET_DIR ?= $(ROOT)/target
 CARGO_MODE ?= release
 CARGO_BUILD_FLAGS ?= --locked
+# Enable only for packages targeting glibc >= 2.36.
+PACK_RELR ?= 0
+RELR_FLAGS = $(if $(filter 1,$(PACK_RELR)),-Wl$(comma)-z$(comma)pack-relative-relocs,)
+comma := ,
 CARGO_MODE_FLAG = $(if $(filter release,$(CARGO_MODE)),--release,)
 # The shared Rust SDK supplies framing and validation. The static archive is
 # a private build input; consumers link only the versioned shared library.
@@ -19,7 +23,7 @@ all: libmysync.so smoke
 $(RUST_ARCHIVE): FORCE
 	CARGO_TARGET_DIR="$(abspath $(CARGO_TARGET_DIR))" CARGO_PROFILE_RELEASE_STRIP=none $(CARGO) build --manifest-path "$(ROOT)/Cargo.toml" $(CARGO_BUILD_FLAGS) $(CARGO_MODE_FLAG) -p mysync-client --lib
 libmysync.so.1.0.0: $(RUST_ARCHIVE) exports.map
-	$(CC) -shared -Wl,-soname,libmysync.so.1 -Wl,--version-script,exports.map -Wl,-z,defs -Wl,--gc-sections -o $@ -Wl,--whole-archive "$(RUST_ARCHIVE)" -Wl,--no-whole-archive $(RUST_SYSTEM_LIBS)
+	$(CC) -shared $(RELR_FLAGS) -Wl,-soname,libmysync.so.1 -Wl,--version-script,exports.map -Wl,-z,defs -Wl,--gc-sections -o $@ -Wl,--whole-archive "$(RUST_ARCHIVE)" -Wl,--no-whole-archive $(RUST_SYSTEM_LIBS)
 	$(STRIP) --strip-unneeded $@
 libmysync.so.1: libmysync.so.1.0.0
 	ln -sfn $< $@

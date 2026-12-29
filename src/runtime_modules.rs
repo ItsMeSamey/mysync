@@ -4,6 +4,9 @@ pub mod installed_app_search;
 mod backend;
 pub mod net;
 pub mod service;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod desktop_notifications;
 #[cfg(feature = "tui")]
 pub mod tui;
 

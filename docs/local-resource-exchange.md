@@ -2,8 +2,8 @@
 
 The ordinary desktop provider endpoint is explicitly opt-in via the
 desktop-owned-data feature. Existing default product builds do not start the
-new socket or reserve historical application identities. The independent
-MIT client interface and neutral wire contract live in clients/desktop.
+new socket or reserve historical application identities. The native C ABI and wire contract live in clients/desktop; the desktop
+shared library uses the common first-party MIT SDK.
 This source is not a deployment receipt; the client and matching provider
 must be packaged, restarted, and integration-tested together.
 

@@ -24,6 +24,9 @@ void mysync_v1_cancel_request(mysync_cancel *);
 void mysync_v1_cancel_free(mysync_cancel *);
 mysync_status mysync_v1_client_open(mysync_cancel *, mysync_client **, mysync_identity *);
 void mysync_v1_client_free(mysync_client *);
+/* Only an admitted keyboard app may offer a 128-byte lowerhex proof.
+ * OK means native offer accepted, not a remote clipboard-data receipt. */
+mysync_status mysync_v1_keyboard_offer(const mysync_client *, mysync_cancel *, mysync_slice);
 mysync_status mysync_v1_roster(const mysync_client *, mysync_cancel *, mysync_roster **);
 size_t mysync_v1_roster_len(const mysync_roster *);
 mysync_status mysync_v1_roster_id(const mysync_roster *, size_t, uint8_t id[64]);

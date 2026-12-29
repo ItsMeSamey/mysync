@@ -40,6 +40,7 @@ get = func("resource_get", C.c_int32, P, P, Slice, Slice, C.POINTER(P))
 seal = func("resource_seal", C.c_int32, P, P, Slice, Slice, C.POINTER(P))
 unseal = func("resource_open", C.c_int32, P, P, Slice, Slice, C.POINTER(P))
 roster = func("roster", C.c_int32, P, P, C.POINTER(P))
+keyboard_offer = func("keyboard_offer", C.c_int32, P, P, Slice)
 roster_len = func("roster_len", C.c_size_t, P)
 roster_id = func("roster_id", C.c_int32, P, C.c_size_t, C.POINTER(U))
 roster_free = func("roster_free", None, P)
@@ -197,6 +198,25 @@ class ClientTests(unittest.TestCase):
                 s.check()
             finally:
                 free_client(cl)
+    def test_keyboard_offer_exact_half_close_and_receipts(self):
+        with Server() as s:
+            cl = s.connect()
+            try:
+                for invalid in (b"", b"a"*127, b"a"*129, b"A"*128, b"z"*128):
+                    self.assertEqual(keyboard_offer(cl,None,sl(invalid)),5)
+                proof = b"01ab"*32
+                for response, expected in ((b"\x01",0),(b"\x03",1),(b"\x00",2),(b"",3),(b"\x01x",3)):
+                    def check(conn):
+                        conn.sendall(GREETING)
+                        assert recvexact(conn,193)==b"\x04"+ACCOUNT+proof
+                        assert conn.recv(1)==b""
+                        if response: conn.sendall(response)
+                    s.script(check)
+                    self.assertEqual(keyboard_offer(cl,None,sl(proof)),expected)
+                    s.check()
+            finally:
+                free_client(cl)
+
     def test_boundaries_and_invalid_arguments(self):
         with Server() as s:
             cl=s.connect()

@@ -1,10 +1,17 @@
-# MySync independent local C client
+# MySync native client library
 
-New MIT implementation authored from a neutral description of the Linux socket protocol only. No daemon, GPL SDK, existing client prototype, prior branches, or prior test source was consulted. Dependencies are system libc/pthreads, OpenSSL libcrypto (Apache-2.0), and json-c (MIT). No GPL daemon code or SDK is linked.
+The MIT-licensed desktop library uses the same first-party Rust SDK as the
+provider. This replaces the earlier independent C transport implementation
+while preserving its public C ABI, SONAME, symbol version, and wire tests.
+The independent implementation remains in repository history as an original
+qualification baseline. The product API is a single native shared library;
+no app-to-app subprocess, duplicate IPC encoder, TCP fallback or caller
+identity override.
 
-The MIT LICENSE in this directory covers only this independently authored component. The repository's existing service and its licensing are unchanged. Publishing this component does not enable it in any production package or establish compatibility with a deployed daemon.
-
-**Scope:** generic ORE1 mode-2 resources and roster only. This is not a complete MyFM, MyPass, clipboard, auth or other specialized namespace implementation. It cannot create or emulate service authorization. The daemon decides the authentic caller's grants. No subprocess, TCP fallback, replay, or caller identity override.
+**Scope:** generic ORE1 mode-2 own resources and roster, plus the reviewed
+keyboard offer (mode 4). Specialized file, vault and other application
+interfaces require their explicit matching provider contracts. The daemon
+decides authentic caller permissions.
 
 ## C ABI 1
 
@@ -16,8 +23,8 @@ Cancellation tokens are one-use and distinct for concurrent calls, optionally NU
 
 ## Packaging / acceptance
 
-Build and synthetic socket checks: make -j1 test. No live service needed. The fixture uses a short, private, ephemeral directory to fit AF_UNIX pathname limits and never accesses the user's endpoint.
+Build and synthetic socket checks: make -j1 test (uses the existing locked Rust workspace build). No live service needed. The fixture uses a short, private, ephemeral directory to fit AF_UNIX pathname limits and never accesses the user's endpoint.
 
-Package the runtime as libmysync.so.1.0.0 plus .so.1 symlink with matching exact protocol-generation compatibility metadata; development package contains .so linker symlink, header and mysync.pc. Require a compatible libcrypto/json-c runtime, plus a daemon release known to provide ORE1 generic resource mode 2. The ORE1 greeting is a runtime gate; no existing deployed provider is assumed to support this candidate. Existing apps must be rebuilt against the header and depend on the qualified libmysync package major. Verify actual DT_NEEDED libmysync.so.1 on each linked consumer, DT_SONAME libmysync.so.1, MYSYNC_1 symbols and no GPL SDK NEEDED. Validate clean staging installation with pkg-config and real packaged consumer, incompatible package/daemon protocol rejected, and socket/account-generation replacement aborts without effect. A future incompatible change needs a new symbol/SONAME major or explicitly versioned specialized wire mode; do not claim compatibility from a matching library filename alone.
+Package the runtime as libmysync.so.1.0.0 plus .so.1 symlink with matching exact protocol-generation compatibility metadata; development package contains .so linker symlink, header and mysync.pc. Require a daemon release known to provide the relevant ORE1 mode and verified application ownership. The ORE1 greeting is a runtime gate; no existing deployed provider is assumed to support this candidate. Existing apps must be rebuilt against the header and depend on the qualified libmysync package major. Verify actual DT_NEEDED libmysync.so.1 on each linked consumer, DT_SONAME libmysync.so.1, MYSYNC_1 symbols and no separate SDK/Qt runtime library NEEDED. Validate clean staging installation with pkg-config and real packaged consumer, incompatible package/daemon protocol rejected, and socket/account-generation replacement aborts without effect. A future incompatible change needs a new symbol/SONAME major or explicitly versioned specialized wire mode; do not claim compatibility from a matching library filename alone.
 
 No installation, daemon restart, upstream push or real-account testing is implied by this source candidate.

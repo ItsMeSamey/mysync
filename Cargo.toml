@@ -84,6 +84,7 @@ members = [
     "crates/centeral-android-bridge",
     "crates/centeral-core",
     "crates/centeral-sdk",
+    "crates/mysync-client",
     "crates/centeral-streaming",
     "crates/centeral-vpn",
     "crates/centeral-vpn-windows-adapter",

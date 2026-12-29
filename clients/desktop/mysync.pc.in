@@ -1,0 +1,8 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=${prefix}/include
+Name: mysync
+Description: MySync local resource client library
+Version: 1.0.0
+Libs: -L${libdir} -lmysync
+Cflags: -I${includedir}

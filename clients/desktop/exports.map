@@ -1,0 +1,1 @@
+MYSYNC_1 { global: mysync_v1_*; local: *; };

@@ -165,6 +165,10 @@ fn inspect_executable(pid: i32, uid: u32) -> io::Result<(File, PathBuf, FileStam
     }
     Ok((file, canonical, stamp))
 }
+fn historical_wikidict_path(path: &Path, uid: u32) -> bool {
+    uid == 0 && path == Path::new("/usr/bin/wikidict")
+}
+
 fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwnIdentity> {
     let path_bytes = path.as_os_str().as_bytes();
     if path_bytes.len() > 4096 {
@@ -240,7 +244,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         namespace: format!("owned-app-v1:{namespace}"),
         binding: hex::encode(binding.finalize()),
         label: label.to_owned(),
-        known_wikidict: stamp.uid == 0 && path == Path::new("/usr/bin/wikidict-gui"),
+        known_wikidict: historical_wikidict_path(path, stamp.uid),
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
         known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
         known_control:stamp.uid==0&&path==Path::new("/usr/bin/control"),
@@ -501,6 +505,13 @@ pub(super) fn serve_connection(
 mod tests {
     use super::*;
     use std::{process::Command, time::Duration};
+    #[test]
+    fn canonical_wikidict_privileged_install_only() {
+        assert!(historical_wikidict_path(Path::new("/usr/bin/wikidict"), 0));
+        assert!(!historical_wikidict_path(Path::new("/usr/bin/wikidict"), 1000));
+        assert!(!historical_wikidict_path(Path::new("/usr/bin/wikidict-gui"), 0));
+        assert!(!historical_wikidict_path(Path::new("/opt/wikidict"), 0));
+    }
     #[test]
     fn real_connected_pidfd_owns_exact_executable_not_claimed_text() {
         let (client, server) = UnixStream::pair().unwrap();

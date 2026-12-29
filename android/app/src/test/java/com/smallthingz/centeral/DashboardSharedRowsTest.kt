@@ -3,6 +3,7 @@ package com.smallthingz.centeral
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -130,7 +131,16 @@ class DashboardSharedRowsTest {
                             assertEquals(listOf("device:remote","pair:pair:true","app:example.keyboard"),calls)
                             fun render(name: String) {
                                 val bitmap = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
-                                chrome.draw(Canvas(bitmap))
+                                // Rendering the chrome alone omits the real themed window backdrop.
+                                // Match MainActivity: CenteralNativeUi owns the Window background.
+                                val decor = ctl.get().window.decorView
+                                decor.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                                decor.layout(0, 0, w, h)
+                                decor.draw(Canvas(bitmap))
+                                val margin = bitmap.getPixel(2, h / 2)
+                                val marginBrightness = (Color.red(margin) + Color.green(margin) + Color.blue(margin)) / 3
+                                assertTrue("Window backdrop contrast: $marginBrightness", if (dark) marginBrightness < 128 else marginBrightness >= 128)
                                 val distinct = (0 until h step 20).flatMap { y ->
                                     (0 until w step 20).map { x -> bitmap.getPixel(x,y) }
                                 }.toSet()

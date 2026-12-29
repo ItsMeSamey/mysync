@@ -1,3 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- User artwork SHA-256: ddd9dcad95d800a6882502de78468da0cac27cc5a0bcbc20b8b3731e759d5928; 108-unit adaptive foreground. Shared brand plate supplies the exact grain and #0E0E0E base; Android supplies the final mask. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF" android:pathData="M35 30H46Q51 30 51 35V45L63 57H73Q78 57 78 62V73Q78 78 73 78H62Q57 78 57 73V63L45 51H35Q30 51 30 46V35Q30 30 35 30Z" />
+    <group android:scaleX="1.208333333" android:scaleY="1.208333333" android:translateX="-11.249999982" android:translateY="-11.249999982">
+        <path android:pathData="M35 30H46Q51 30 51 35V45L63 57H73Q78 57 78 62V73Q78 78 73 78H62Q57 78 57 73V63L45 51H35Q30 51 30 46V35Q30 30 35 30Z" android:fillColor="#FFFFFFFF" />
+    </group>
 </vector>

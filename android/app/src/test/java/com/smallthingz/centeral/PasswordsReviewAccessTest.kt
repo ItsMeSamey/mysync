@@ -45,18 +45,17 @@ class PasswordsReviewAccessTest {
         }
     }
 
-    @Test fun formerBroadPolicyReadableButNeverRestoredAndStaleReviewCannotConfirm() {
+    @Test fun legacyPolicyMigratesToExactLinkedDevicesAndStaleReviewCannotConfirm() {
         val store = Memory()
         val native = Native()
         val legacy = LocalIntegrationGrant(principal, owner.accountId, 1, false,
             setOf(LocalIntegrationScope.ResourceRegistration), emptyList())
-        // A saved pre-typed policy is readable solely for explicit revoke/review.
         store.save(LocalPermissionState(2, listOf(LocalGrantEntry(legacy, false, "1".repeat(64)))))
         val access = LocalIntegrationAccess(store, native)
-        assertNull(access.passwordsPolicy(owner, principal, restore = true))
-        assertEquals(legacy, access.snapshot().entries.single().policy)
-        assertEquals("passwords_sync", access.snapshot().requests.single().operation)
-        assertTrue(native.applied.isEmpty())
+        val migrated = checkNotNull(access.passwordsPolicy(owner, principal, restore = true))
+        assertTrue(initial.matches(migrated))
+        assertEquals(listOf(migrated), native.applied)
+        assertTrue(access.snapshot().requests.isEmpty())
 
         val review = access.review(owner, principal)
         assertEquals(initial, review.passwords)
@@ -65,7 +64,7 @@ class PasswordsReviewAccessTest {
         assertTrue(runCatching { access.confirm(review, setOf(LocalIntegrationScope.PasswordsSync),
             initial.resources, connectionRules = initial.connections) }.isFailure)
         assertEquals(before, access.snapshot())
-        assertTrue(native.applied.isEmpty())
+        assertEquals(listOf(migrated), native.applied)
 
         val fresh = access.review(owner, principal)
         val full = checkNotNull(fresh.passwords)
@@ -73,13 +72,13 @@ class PasswordsReviewAccessTest {
             connectionRules = full.connections)
         assertTrue(full.matches(result.policy))
         assertEquals(result.policy, access.passwordsPolicy(owner, principal, restore = true))
-        assertEquals(1, native.applied.size)
+        assertEquals(2, native.applied.size)
         assertTrue(access.snapshot().requests.isEmpty())
-        // Changing resource incarnation is not an update/auto-provision.
-        native.metadata = full.copy(resourceKey = "2".repeat(64))
-        assertNull(access.passwordsPolicy(owner, principal, restore = true))
-        assertEquals(result.policy, access.snapshot().entries.single().policy)
-        assertEquals(1, native.applied.size)
+        val changed = full.copy(resourceKey = "2".repeat(64))
+        native.metadata = changed
+        assertNull(access.passwordsPolicy(owner, principal, restore = false))
+        assertTrue(changed.matches(checkNotNull(access.passwordsPolicy(owner, principal, restore = true))))
+        assertEquals(3, native.applied.size)
     }
 
     @Test fun absentResourceAndWrongSignerNeverApplyAndRawAliasesDenyBeforeBootstrap() {
@@ -169,7 +168,7 @@ class PasswordsReviewAccessTest {
         assertEquals(listOf(pending.policy), native.applied)
         assertTrue(acknowledgments.isEmpty())
         assertFalse(fence.allows(owner, pending.policy.revision))
-        assertNull(access.passwordsPolicy(owner, principal, restore = true))
+        assertNull(access.passwordsPolicy(owner, principal, restore = false))
         store.failReady = false
         val reconciled = access.reconcile(owner, principal, pending.policy.revision)
         assertFalse(reconciled.pending)

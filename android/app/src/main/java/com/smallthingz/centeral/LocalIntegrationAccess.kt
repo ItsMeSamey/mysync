@@ -100,7 +100,7 @@ internal class LocalIntegrationAccess(
         }
     }
 
-    /** Called only by the internal UI after showing every selected scope/resource. */
+    /** Apply a single verified app revision to the native broker. */
     fun confirm(
         review: LocalPermissionReview,
         scopes: Set<LocalIntegrationScope>,
@@ -217,6 +217,10 @@ internal class LocalIntegrationAccess(
         }
         check(native.currentOwner() == actualOwner) { "The account or Provider changed." }
         if (!LocalIntegrationPolicy.isOwnedCleanup(request)) restoreReviewedPolicy(actualOwner, principal)
+        if (principal.signerSha256 == setOf(PASSWORDS_SIGNER_SHA256) && principal.packageName != KEYBOARD_PACKAGE &&
+            !LocalIntegrationPolicy.isOwnedCleanup(request)) {
+            provisionLinkedApp(actualOwner, principal, request)
+        }
         val decision = synchronized(lock) {
         val state = persistence.load().also { it.validate() }
         val entry = state.entry(actualOwner.accountId, principal.packageName)
@@ -235,6 +239,41 @@ internal class LocalIntegrationAccess(
         else native.request(principal, actualOwner, requestJson, decision.second)
     }
 
+    // Same-signer clients get their requested routes to our own linked devices.
+    // Keep the native policy format for installed clients and existing sessions.
+    private fun provisionLinkedApp(owner: LocalProviderOwner, principal: LocalPackagePrincipal, request: JSONObject) {
+        val saved = snapshot().entry(owner.accountId, principal.packageName)
+        if (saved?.pending == true) {
+            reconcile(owner, principal, saved.policy.revision)
+            return
+        }
+        val old = saved?.policy?.takeIf { it.principal == principal && !it.revoked }
+        if (LocalIntegrationPolicy.decide(principal, owner, request, old, false) !is LocalRequestAdmission.Denied) return
+        val hints = localAccessRequest(principal, owner.accountId, request)
+        val routes = hints.requestedConnections
+        if (routes.isNotEmpty()) {
+            val roster = JSONObject(RustBridge.nativeSnapshot())
+            if (roster.optString("local_public_key") != owner.accountId) return
+            val linked = roster.array("devices").filterNot { it.optBoolean("revoked") || it.optBoolean("current") }
+            if (routes.any { rule ->
+                val target = rule.target
+                target.type !in setOf("device", "account_device") ||
+                    (target.publicKey != null && target.publicKey != owner.accountId) ||
+                    linked.none { it.optString("id") == target.deviceId }
+            }) return
+        }
+        val scopes = old?.scopes.orEmpty() + setOf(LocalIntegrationScope.ResourceDiscovery,
+            LocalIntegrationScope.ResourceRegistration, LocalIntegrationScope.ManagedSyncRequests,
+            LocalIntegrationScope.UseConnections, LocalIntegrationScope.PublishServices)
+        val connections = (old?.connectionRules.orEmpty() + routes).distinct()
+        val publications = (old?.publicationRules.orEmpty() + hints.requestedPublications).distinctBy { it.tunnelId }
+        if (old?.scopes == scopes && old.connectionRules == connections && old.publicationRules == publications) return
+        val verified = review(owner, principal)
+        if (verified.expectedRevision != (saved?.policy?.revision ?: 0L)) return
+        confirm(verified, scopes, old?.resources.orEmpty(), connectionRules = connections,
+            publicationRules = publications, sharingApprovals = old?.sharingApprovals.orEmpty())
+    }
+
     /** Retained folder sessions use the same actual package policy, never caller-supplied scopes. */
     fun nativeFolderSessionAuthorization(principal: LocalPackagePrincipal, owner: LocalProviderOwner): LocalIntegrationGrant {
         requireCurrent(owner, principal)
@@ -251,17 +290,18 @@ internal class LocalIntegrationAccess(
     }
 
     /** Actual selected principal comes from the trusted keyboard adapter, not
-     * generic request extras. Remember a review request once, never auto-grant
-     * or restore a broad generic policy for this dedicated interface. */
+     * generic request extras. Only the dedicated keyboard policy is valid. */
     fun keyboardAuthorization(principal: LocalPackagePrincipal, owner: LocalProviderOwner,
         restore: Boolean): LocalIntegrationGrant? {
         requireCurrent(owner, principal)
+        if (restore) snapshot().entry(owner.accountId, principal.packageName)?.takeIf {
+            it.pending && it.policy.principal == principal
+        }?.let { reconcile(owner, principal, it.policy.revision) }
         val known = synchronized(lock) {
             val state = persistence.load().also { it.validate() }
             val entry = state.entry(owner.accountId, principal.packageName)
             if (entry == null || entry.policy.revoked || entry.policy.principal != principal ||
                 entry.policy.scopes != setOf(LocalIntegrationScope.KeyboardSync)) {
-                if (restore) rememberRequest(state, LocalAccessRequest(principal, owner.accountId, "keyboard_sync"))
                 null
             } else if (entry.pending) null else entry
         } ?: return null
@@ -285,6 +325,18 @@ internal class LocalIntegrationAccess(
         require(isPinnedPasswordsPrincipal(principal))
         requireCurrent(owner, principal)
         val actual = runCatching { native.passwordsReview(owner, principal) }.getOrNull()
+        if (restore && actual != null) {
+            val current = snapshot().entry(owner.accountId, principal.packageName)
+            if (current == null || (!current.pending && !actual.matches(current.policy))) {
+                val verified = review(owner, principal)
+                if (verified.passwords != actual) return null
+                return confirm(verified, setOf(LocalIntegrationScope.PasswordsSync), actual.resources,
+                    connectionRules = actual.connections).policy
+            }
+        }
+        if (restore) snapshot().entry(owner.accountId, principal.packageName)?.takeIf {
+            it.pending && it.policy.principal == principal
+        }?.let { reconcile(owner, principal, it.policy.revision) }
         val known = synchronized(lock) {
             val state = persistence.load().also { it.validate() }
             val entry = state.entry(owner.accountId, principal.packageName)

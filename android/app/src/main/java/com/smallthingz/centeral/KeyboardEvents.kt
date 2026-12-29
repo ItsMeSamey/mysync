@@ -193,8 +193,26 @@ internal class KeyboardBrokerSession(
                 if (owner == null || owner.accountId != work.account.first) {
                     retry(work, delay); delay = minOf(delay * 2, 30_000L); continue
                 }
-                val policy = LocalIntegrationRuntime.access(app).keyboardAuthorization(selected.principal, owner, restore = true)
-                    ?: continue // missing grant: wait for explicit review callback; no polling/auto-consent
+                val access = LocalIntegrationRuntime.access(app)
+                val roster = JSONObject(RustBridge.nativeSnapshot())
+                check(roster.getString("local_public_key") == owner.accountId)
+                val devices = roster.getJSONArray("devices")
+                val peer = (0 until devices.length()).map(devices::getJSONObject).filter {
+                    !it.getBoolean("current") && !it.getBoolean("revoked") &&
+                        !it.getString("platform").contains("android", ignoreCase = true)
+                }.singleOrNull()?.getString("id")
+                val policy = access.keyboardAuthorization(selected.principal, owner, restore = true)
+                if (peer != null && policy?.connectionRules != listOf(keyboardRule(peer))) {
+                    val review = access.review(owner, selected.principal)
+                    if (owns(work) && verifiedSelectedKeyboard(app) == selected) {
+                        access.confirm(review, setOf(LocalIntegrationScope.KeyboardSync), emptyList(),
+                            connectionRules = listOf(keyboardRule(peer)))
+                    }
+                    continue // Policy change restarts selection under the new revision.
+                }
+                if (policy == null) {
+                    retry(work, delay); delay = minOf(delay * 2, 30_000L); continue
+                }
                 if (!owns(work) || verifiedSelectedKeyboard(app) != selected || LocalIntegrationRuntime.owner() != owner) continue
                 val authorization = JSONObject().put("principal", principalJson(selected.principal))
                     .put("policy", LocalPermissionCodec.policy(policy))

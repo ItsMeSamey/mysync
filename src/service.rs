@@ -14434,6 +14434,92 @@ impl CenteralService {
         Ok(id)
     }
 
+    async fn register_app_bound(
+        &self,app_id:&str,registration:AppRegistration,
+        registration_guard:Option<tokio::sync::MutexGuard<'_,()>>,
+        mut live:impl FnMut()->bool,
+    )->Response{
+        let display_name = registration.display_name.trim();
+        if display_name.is_empty()
+            || display_name.len() > MAX_DISPLAY_NAME_BYTES
+            || registration.protocols.len() > MAX_APP_PROTOCOLS
+            || registration
+                .protocols
+                .iter()
+                .any(|id| !validate_protocol(id))
+        {
+            return rejected("app_registration", "invalid app name or protocol list");
+        }
+        let raw_protocol_count = registration.protocols.len();
+        let mut protocols = registration.protocols;
+        protocols.sort();
+        protocols.dedup();
+        let mut state = self.state.lock().await;
+        let own_data_guard=match local_integration::own_data::admit(self,&state,app_id){
+            Ok(guard)=>guard,
+            Err(error)=>return rejected("own_data",error),
+        };
+        if !live(){return rejected("own_data","Original application registration changed");}
+        let app = AppRecord {
+            id: app_id.into(),
+            display_name: display_name.into(),
+            protocols,
+        };
+        match self.bettermail_registration.legacy_disposition(self,&state,&app,raw_protocol_count) {
+            bettermail_registration::LegacyDisposition::Ordinary => (),
+            bettermail_registration::LegacyDisposition::Preserve(original) => return Response::App(original),
+            bettermail_registration::LegacyDisposition::Deny => return rejected("bettermail_registration","Original BetterMail registration review required"),
+        }
+        if state.apps.iter().any(|existing| existing == &app) {
+            self.tcp_v2.allow_app(app_id);
+            self.persistent_udp.allow_app(app_id);
+            return Response::App(app);
+        }
+        if !state.apps.iter().any(|existing| existing.id == app_id)
+            && state.apps.len() >= MAX_ACCOUNT_APPS
+        {
+            return rejected("app_limit", "application registration limit reached");
+        }
+        let existing_index = state.apps.iter().position(|item| item.id == app_id);
+        let previous_app = existing_index.map(|index| state.apps[index].clone());
+        let previous_app_len = state.apps.len();
+        let revision_mask = AccountStateSyncChangeMask {
+            apps: true,
+            ..Default::default()
+        };
+        let mut previous_revisions =
+            AccountRevisionRollback::snapshot(&state, revision_mask);
+        if let Some(index) = existing_index {
+            state.apps[index] = app.clone();
+        } else {
+            state.apps.push(app.clone());
+        }
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &mut previous_revisions,
+            revision_mask,
+        )
+        .and_then(|_| if live(){self.persist(&state)}else{Err("Original application registration changed".into())})
+        {
+            if let (Some(index), Some(previous)) = (existing_index, previous_app) {
+                state.apps[index] = previous;
+            } else if existing_index.is_none() {
+                state.apps.truncate(previous_app_len);
+            }
+            previous_revisions.restore(&mut state);
+            return rejected("storage", &error);
+        }
+        drop(previous_revisions);
+        drop(previous_app);
+        self.tcp_v2.allow_app(app_id);
+        self.persistent_udp.allow_app(app_id);
+        drop(own_data_guard);
+        drop(state);
+        drop(registration_guard);
+        self.broadcast_current_account_state().await;
+        Response::App(app)
+    }
+
     async fn register_resource(
         &self,
         app_id: &str,
@@ -17697,6 +17783,7 @@ impl Handler for CenteralService {
         (!cfg!(all(target_os="linux", feature="desktop-owned-data")) || app != "dev.mykb")
             && (!cfg!(all(target_os="linux",feature="desktop-native-folder")) || !matches!(app,"dev.itsmesamey.mysync"|"centeral.shared-folders"))
             && (!cfg!(all(target_os="linux",feature="desktop-native-control")) || app!="app.smallthingz.control")
+            && (!cfg!(all(target_os="linux",feature="desktop-native-mail")) || app!="app.smallthingz.bettermail")
     }
     fn owned_resource_supported(&self)->bool{
         cfg!(all(target_os="linux",feature="desktop-owned-data"))
@@ -18280,81 +18367,7 @@ impl Handler for CenteralService {
                     connection_policy: state.connection_policy,
                 }
             }
-            Request::RegisterApp(registration) => {
-                let display_name = registration.display_name.trim();
-                if display_name.is_empty()
-                    || display_name.len() > MAX_DISPLAY_NAME_BYTES
-                    || registration.protocols.len() > MAX_APP_PROTOCOLS
-                    || registration
-                        .protocols
-                        .iter()
-                        .any(|id| !validate_protocol(id))
-                {
-                    return rejected("app_registration", "invalid app name or protocol list");
-                }
-                let raw_protocol_count = registration.protocols.len();
-                let mut protocols = registration.protocols;
-                protocols.sort();
-                protocols.dedup();
-                let mut state = self.state.lock().await;
-                let app = AppRecord {
-                    id: app_id.into(),
-                    display_name: display_name.into(),
-                    protocols,
-                };
-                match self.bettermail_registration.legacy_disposition(self,&state,&app,raw_protocol_count) {
-                    bettermail_registration::LegacyDisposition::Ordinary => (),
-                    bettermail_registration::LegacyDisposition::Preserve(original) => return Response::App(original),
-                    bettermail_registration::LegacyDisposition::Deny => return rejected("bettermail_registration","Original BetterMail registration review required"),
-                }
-                if state.apps.iter().any(|existing| existing == &app) {
-                    self.tcp_v2.allow_app(app_id);
-                    self.persistent_udp.allow_app(app_id);
-                    return Response::App(app);
-                }
-                if !state.apps.iter().any(|existing| existing.id == app_id)
-                    && state.apps.len() >= MAX_ACCOUNT_APPS
-                {
-                    return rejected("app_limit", "application registration limit reached");
-                }
-                let existing_index = state.apps.iter().position(|item| item.id == app_id);
-                let previous_app = existing_index.map(|index| state.apps[index].clone());
-                let previous_app_len = state.apps.len();
-                let revision_mask = AccountStateSyncChangeMask {
-                    apps: true,
-                    ..Default::default()
-                };
-                let mut previous_revisions =
-                    AccountRevisionRollback::snapshot(&state, revision_mask);
-                if let Some(index) = existing_index {
-                    state.apps[index] = app.clone();
-                } else {
-                    state.apps.push(app.clone());
-                }
-                if let Err(error) = prepare_account_state_revision_scoped(
-                    &mut state,
-                    &mut previous_revisions,
-                    revision_mask,
-                )
-                .and_then(|_| self.persist(&state))
-                {
-                    if let (Some(index), Some(previous)) = (existing_index, previous_app) {
-                        state.apps[index] = previous;
-                    } else if existing_index.is_none() {
-                        state.apps.truncate(previous_app_len);
-                    }
-                    previous_revisions.restore(&mut state);
-                    return rejected("storage", &error);
-                }
-                drop(previous_revisions);
-                drop(previous_app);
-                self.tcp_v2.allow_app(app_id);
-                self.persistent_udp.allow_app(app_id);
-                drop(state);
-                drop(registration_guard);
-                self.broadcast_current_account_state().await;
-                Response::App(app)
-            }
+            Request::RegisterApp(registration) => self.register_app_bound(app_id,registration,registration_guard,||true).await,
             #[cfg(not(test))]
             Request::GetAppRegistrationBinding => {
                 let state = self.state.lock().await;

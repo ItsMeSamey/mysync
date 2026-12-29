@@ -30,6 +30,7 @@ pub mod native_folder_session;
 pub mod protocol;
 pub mod publication_lease;
 pub mod resource_exchange;
+pub mod mail_owner_exchange;
 pub mod subnet;
 pub mod sync_point;
 pub mod terminal_stream;

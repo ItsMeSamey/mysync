@@ -37,7 +37,7 @@ class NativePackageTests(unittest.TestCase):
         self.assertIn("pkgname=smallthingz.centeral", recipe)
         self.assertNotIn("pkgname=(", recipe)
         self.assertIn('cp -a --no-preserve=ownership "$srcdir/payload/usr/."', recipe)
-        self.assertIn("provides=('mysync-ore1-resource=1')", recipe)
+        self.assertIn("provides=(@PROVIDER_CAPABILITIES@)", recipe)
         self.assertIn("conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
         self.assertIn("replaces=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
         self.assertNotIn("smallthingz.central-runtime=$pkgver-$pkgrel", recipe)
@@ -84,6 +84,40 @@ class NativePackageTests(unittest.TestCase):
                 native.verify_provider_api_proof(
                     {**proof, "checks": {k: v for k,v in proof["checks"].items() if k != check}}, receipt)
 
+    def test_specialized_capability_requires_exact_feature_export_and_real_checks(self):
+        receipt = {"source_commit": "1"*40, "source_tree": "2"*40,
+                   "binaries": {"mysync":{"sha256":"3"*64}},
+                   "selected_features":sorted(native.UNIFIED_FEATURES|native.SPECIALIZED_SOURCE_FEATURES)}
+        modes={m:dict.fromkeys(policy["checks"],True) for m,policy in native.MODE_POLICY.items()}
+        exports=set(native.CLIENT_ABI_EXPORTS)
+        for policy in native.MODE_POLICY.values(): exports.update(policy["exports"])
+        proof={"format":"mysync.native-provider-api-proof.v2",
+               "source_commit":receipt["source_commit"],"source_tree":receipt["source_tree"],
+               "dispatcher_sha256":"3"*64,"client_sha256":"4"*64,
+               "client_header_sha256":"5"*64,"client_soname":"libmysync.so.1",
+               "client_exports":sorted(exports),"selected_features":receipt["selected_features"],
+               "checks":dict.fromkeys(native.COMMON_RUNTIME_CHECKS|{"actual_owned_listener_startup","single_runtime_executable"},True),
+               "modes":modes}
+        native.verify_provider_api_proof(proof,receipt)
+        self.assertEqual(set(native.provider_capabilities(proof)), {
+            native.PROVIDER_CAPABILITY, *(p["provider"] for p in native.MODE_POLICY.values())})
+        self.assertEqual(set(native.client_capabilities(proof)), {
+            "libmysync.so=1-64","mysync-client-abi=1",*(p["client"] for p in native.MODE_POLICY.values())})
+        self.assertEqual(native.provider_capabilities(),[native.PROVIDER_CAPABILITY])
+        for mode in modes:
+            altered=copy.deepcopy(proof);del altered["modes"][mode]
+            native.verify_provider_api_proof(altered,receipt)
+            self.assertNotIn(native.MODE_POLICY[mode]["provider"],native.provider_capabilities(altered))
+        invalids=[]
+        altered=copy.deepcopy(proof);altered["selected_features"].remove("desktop-native-control");invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["client_exports"].remove("control_portable_write");invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["modes"]["control-file"]={};invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["modes"]["folder"]["actual_folder_mode10"]=False;invalids.append(altered)
+        altered=copy.deepcopy(proof);del altered["checks"]["actual_owned_listener_startup"];invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["client_header_sha256"]="invalid";invalids.append(altered)
+        for bad in invalids:
+            with self.assertRaises(ValueError): native.verify_provider_api_proof(bad,receipt)
+
     def test_client_library_requires_actual_bytes_soname_and_exports(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +161,12 @@ class NativePackageTests(unittest.TestCase):
                     native.verify_consumer_readiness({**readiness, field:"f"*len(proof[field])}, proof, root)
             changed = copy.deepcopy(readiness); del changed["consumers"]["mypass"]
             with self.assertRaises(ValueError): native.verify_consumer_readiness(changed, proof, root)
+            partial=copy.deepcopy(readiness);partial["format"]="mysync.native-consumer-readiness.v2"
+            partial["deferred"]={"mypass":"Separate owner is migrating the vault interface"}
+            del partial["consumers"]["mypass"]
+            self.assertEqual(native.verify_consumer_readiness(partial,proof,root),(set(native.KNOWN_CONSUMERS)-{"mypass"},{"mypass"}))
+            double=copy.deepcopy(partial);double["deferred"]["myfm"]="Not qualified"
+            with self.assertRaises(ValueError):native.verify_consumer_readiness(double,proof,root)
             changed = copy.deepcopy(readiness); changed["consumers"]["myfm"]["checks"]["coherent_transaction"] = False
             with self.assertRaises(ValueError): native.verify_consumer_readiness(changed, proof, root)
             changed = copy.deepcopy(readiness); changed["consumers"]["mykb"]["test_path"] = "../outside"

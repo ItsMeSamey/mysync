@@ -1,0 +1,19 @@
+# Upgrade the actual installed library package, not an additional alias.
+pkgname=libmysync
+pkgver=1.0.0
+pkgrel=@PKGREL@
+arch=('x86_64')
+url='https://github.com/ItsMeSamey/mysync'
+pkgdesc='MySync native shared client library and ABI headers'
+license=(@LICENSES@)
+depends=('glibc' 'libgcc' @PROVIDER_DEPENDS@)
+provides=(@CLIENT_CAPABILITIES@)
+options=('!strip' '!debug' '!lto' '!buildflags' '!makeflags' '!zipman')
+source=('mysync-client-prebuilt.tar.gz')
+sha256sums=('@PAYLOAD_SHA256@')
+package() {
+    install -d "$pkgdir/usr"
+    cp -a --no-preserve=ownership "$srcdir/payload/usr/." "$pkgdir/usr/"
+    ln -s libmysync.so.1.0.0 "$pkgdir/usr/lib/libmysync.so.1"
+    ln -s libmysync.so.1 "$pkgdir/usr/lib/libmysync.so"
+}

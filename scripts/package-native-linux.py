@@ -37,6 +37,39 @@ PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 UNIFIED_FEATURES = FEATURES | {"desktop-owned-data"}
+# Selected desktop-only specialized source features. Keyboard mode4 is part
+# of desktop-owned-data; typed-keyboard-broker is Android-only and forbidden.
+SPECIALIZED_SOURCE_FEATURES = {"desktop-native-control", "desktop-native-folder"}
+MODE_POLICY = {
+    "keyboard": {"feature": "desktop-owned-data", "provider": "mysync-ore1-keyboard=1", "client": "mysync-client-keyboard=1",
+                 "exports": {"keyboard_offer"}, "checks": {"actual_keyboard_principal", "actual_typed_offer", "original_owner_refusal"}},
+    "control-portable": {"feature": "desktop-native-control", "provider": "mysync-ore1-control-portable=1", "client": "mysync-client-control-portable=1",
+                         "exports": {"control_portable_open", "control_portable_read", "control_portable_write", "control_portable_close", "control_portable_free"},
+                         "checks": {"actual_control_principal", "actual_retained_roster_chunk", "absent_empty_distinct", "foreign_writer_refusal", "cancel_without_replay", "provider_generation_refusal", "actual_peer_replication"}},
+    "folder": {"feature": "desktop-native-folder", "provider": "mysync-ore1-folder=1", "client": "mysync-client-folder=1",
+               "exports": {"folder_browse_ack", "folder_browse_catalog_next", "folder_browse_close", "folder_browse_free", "folder_browse_open", "folder_browse_refresh", "folder_browse_request", "folder_browse_select", "folder_frame_free", "folder_frame_header", "folder_frame_raw", "folder_host_free", "folder_host_next", "folder_host_open", "folder_host_reply", "folder_request"},
+               "checks": {"actual_folder_mode8", "actual_folder_mode9", "actual_folder_mode10", "original_owner_refusal", "cancel_without_replay", "actual_folder_roundtrip"}},
+}
+COMMON_RUNTIME_CHECKS = {"actual_kernel_peer_identity", "actual_ordinary_resource", "actual_roster", "cancel_without_replay", "provider_generation_refusal"}
+
+def unified_features(value=None):
+    if value is None:
+        return set(UNIFIED_FEATURES)
+    require(isinstance(value,list) and all(isinstance(f,str) for f in value)
+            and value==sorted(set(value)), "Invalid selected desktop feature list")
+    features=set(value)
+    require(UNIFIED_FEATURES <= features <= UNIFIED_FEATURES | SPECIALIZED_SOURCE_FEATURES,
+            "Unknown or incomplete selected desktop provider features")
+    return features
+
+def qualified_modes(proof):
+    return set(proof.get("modes", {})) if proof is not None else set()
+
+def provider_capabilities(proof=None):
+    return [PROVIDER_CAPABILITY,*[MODE_POLICY[m]["provider"] for m in sorted(qualified_modes(proof))]]
+
+def client_capabilities(proof):
+    return ["libmysync.so=1-64", "mysync-client-abi=1", *[MODE_POLICY[m]["client"] for m in sorted(qualified_modes(proof))]]
 # Provider and ui-host are owned by smallthingz.central-runtime. The
 # account package owns the folder helper used by system file managers.
 BINARIES = ("centeral-folders", "mysync", "centeral-account", "centeral-passwords")
@@ -257,7 +290,7 @@ def manifest_features(document: dict) -> set[str]:
     return features
 
 
-def selected_product_graph(metadata: dict, vendor: Path, tree: str, artifacts: str):
+def selected_product_graph(metadata: dict, vendor: Path, tree: str, artifacts: str, root_features=None):
     """Normal MySync graph directly from actual artifacts, lock and manifests.
 
     Cargo metadata without dependencies identifies this workspace/target; full
@@ -304,7 +337,7 @@ def selected_product_graph(metadata: dict, vendor: Path, tree: str, artifacts: s
             "repository": manifest_value(package, manifest, "repository"),
             "authors": manifest_value(package, manifest, "authors", [])}
     require(root in packages, "Actual artifact stream lacks product root")
-    return verify_artifact_tree(packages, root, vendor, tree, artifacts, frozenset({"mysync"}), UNIFIED_FEATURES)
+    return verify_artifact_tree(packages, root, vendor, tree, artifacts, frozenset({"mysync"}), UNIFIED_FEATURES if root_features is None else root_features)
 
 
 def verify_artifact_tree(packages: dict, root: str, vendor: Path, tree: str, artifacts: str,
@@ -484,17 +517,19 @@ def relocate_notices(notices: Path, licenses: Path, *, content_addressed: bool =
         check(relative_pin(licenses, rel), digest)
 
 
-def make_payload_archive(payload: Path, archive: Path) -> None:
+def make_payload_archive(payload: Path, archive: Path, *, skip_paths=frozenset(), canonical_modes=False) -> None:
     # Exact regular files/directories only; canonical owner/mode/mtime, no path
     # disclosure, hardlinks, absolute entries or execution of input programs.
     with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped:
         with tarfile.open(mode="w|", fileobj=zipped, format=tarfile.USTAR_FORMAT) as packed:
             for path in [payload, *sorted(payload.rglob("*"))]:
+                if path != payload and path.relative_to(payload).as_posix() in skip_paths:
+                    continue
                 mode = path.lstat().st_mode
                 require(stat.S_ISDIR(mode) or stat.S_ISREG(mode), "Non-file payload member")
                 name = "payload" if path == payload else "payload/" + path.relative_to(payload).as_posix()
                 item = tarfile.TarInfo(name)
-                item.mode = stat.S_IMODE(mode)
+                item.mode = (0o755 if stat.S_ISDIR(mode) else 0o644) if canonical_modes else stat.S_IMODE(mode)
                 item.uid = item.gid = item.mtime = 0
                 if stat.S_ISDIR(mode):
                     item.type = tarfile.DIRTYPE
@@ -820,26 +855,43 @@ def runtime_recipe_licenses(selected: list[dict]) -> str:
 
 
 def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
-    # This proof is produced by a separate owned runtime fixture; assembly
-    # itself never starts a provider or touches real account state.
-    exact_keys(proof, {"format", "source_commit", "source_tree", "dispatcher_sha256",
-                       "client_sha256", "client_soname", "capability", "checks"},
-               "provider API qualification")
-    require(proof["format"] == "mysync.native-provider-api-proof.v1"
-            and proof["source_commit"] == receipt["source_commit"]
-            and proof["source_tree"] == receipt["source_tree"]
-            and proof["dispatcher_sha256"] == receipt["binaries"]["mysync"]["sha256"],
+    # Separate owned actual runtime evidence; no daemon/app execution during packaging.
+    common={"format", "source_commit", "source_tree", "dispatcher_sha256",
+            "client_sha256", "client_soname", "checks"}
+    is_specialized=proof.get("format")=="mysync.native-provider-api-proof.v2"
+    if is_specialized:
+        exact_keys(proof, common|{"selected_features","client_header_sha256","client_exports","modes"},"provider API qualification")
+    else:
+        exact_keys(proof,common|{"capability"},"provider API qualification")
+    require(proof["format"] in {"mysync.native-provider-api-proof.v1","mysync.native-provider-api-proof.v2"}
+            and proof["source_commit"]==receipt["source_commit"] and proof["source_tree"]==receipt["source_tree"]
+            and proof["dispatcher_sha256"]==receipt["binaries"]["mysync"]["sha256"],
             "Provider API proof is not bound to this exact source and executable")
-    require(isinstance(proof["client_sha256"], str)
-            and HEX.fullmatch(proof["client_sha256"]) is not None
-            and proof["client_soname"] == "libmysync.so.1"
-            and proof["capability"] == PROVIDER_CAPABILITY,
-            "Provider API proof has incompatible client or capability")
-    checks = {"actual_kernel_peer_identity", "actual_ordinary_resource",
-              "actual_roster", "cancel_without_replay", "provider_generation_refusal"}
-    exact_keys(proof["checks"], checks, "provider API runtime checks")
-    require(all(value is True for value in proof["checks"].values()),
-            "Provider API runtime proof incomplete")
+    require(isinstance(proof["client_sha256"],str) and HEX.fullmatch(proof["client_sha256"]) is not None
+            and proof["client_soname"]=="libmysync.so.1", "Provider API proof has incompatible client or SONAME")
+    features=unified_features(receipt.get("selected_features"))
+    checks=set(COMMON_RUNTIME_CHECKS)
+    if is_specialized:
+        require(proof["selected_features"]==sorted(features),"Provider API proof belongs to a different compiled feature graph")
+        require(isinstance(proof["client_header_sha256"],str) and HEX.fullmatch(proof["client_header_sha256"]) is not None,
+                "Invalid qualified client header identity")
+        exports=proof["client_exports"]
+        require(isinstance(exports,list) and all(isinstance(e,str) and re.fullmatch(r"[a-z0-9_]+",e) is not None for e in exports)
+                and exports==sorted(set(exports)),"Invalid actual ABI export list")
+        require(CLIENT_ABI_EXPORTS <= set(exports),"Actual ABI base export missing")
+        modes=proof["modes"]
+        require(isinstance(modes,dict) and modes.keys()<=MODE_POLICY.keys(),"Unknown specialized capability proof")
+        for mode,evidence in modes.items():
+            policy=MODE_POLICY[mode]
+            require(policy["feature"] in features and policy["exports"]<=set(exports),"Uncompiled specialized feature or missing actual ABI export")
+            exact_keys(evidence,policy["checks"],"specialized actual runtime checks")
+            require(all(value is True for value in evidence.values()),"Specialized actual provider/client proof incomplete")
+        checks|={"actual_owned_listener_startup","single_runtime_executable"}
+    else:
+        require(proof["capability"]==PROVIDER_CAPABILITY and features==UNIFIED_FEATURES,
+                "Ordinary proof cannot qualify a specialized graph")
+    exact_keys(proof["checks"],checks,"provider API runtime checks")
+    require(all(value is True for value in proof["checks"].values()),"Provider API runtime proof incomplete")
 
 
 
@@ -866,7 +918,11 @@ def verify_provider_client_library(path: Path, proof: dict) -> None:
                for row in symbols.splitlines() if " GLOBAL " in row and " DEFAULT " in row
                and " UND " not in row and row.split()[-1].startswith("mysync_v1_")
                and row.split()[-1].endswith("@@MYSYNC_1")}
-    require(exports == CLIENT_ABI_EXPORTS, "Actual client library has incomplete ABI 1 exports")
+    expected = set(proof.get("client_exports", CLIENT_ABI_EXPORTS))
+    require(exports == expected and CLIENT_ABI_EXPORTS <= exports,
+            "Actual client library export set differs from exact qualified ABI")
+    for mode in qualified_modes(proof):
+        require(MODE_POLICY[mode]["exports"]<=exports,"Actual specialized client ABI export missing")
 
 
 # At least the known affected consumers must participate. The coordinator can
@@ -874,16 +930,21 @@ def verify_provider_client_library(path: Path, proof: dict) -> None:
 KNOWN_CONSUMERS = frozenset({"myfm", "mykb", "mypass", "control", "wikidict", "mymail"})
 
 
-def verify_consumer_readiness(readiness: dict, proof: dict, artifact_root: Path) -> None:
-    exact_keys(readiness, {"format", "source_commit", "source_tree", "dispatcher_sha256",
-                           "client_sha256", "consumers"}, "consumer readiness")
-    require(readiness["format"] == "mysync.native-consumer-readiness.v1"
-            and all(readiness[name] == proof[name] for name in
-                    ("source_commit", "source_tree", "dispatcher_sha256", "client_sha256")),
+def verify_consumer_readiness(readiness: dict, proof: dict, artifact_root: Path) -> tuple[set[str], set[str]]:
+    common={"format", "source_commit", "source_tree", "dispatcher_sha256", "client_sha256", "consumers"}
+    partial=readiness.get("format")=="mysync.native-consumer-readiness.v2"
+    exact_keys(readiness,common|({"deferred"} if partial else set()),"consumer readiness")
+    require(readiness["format"] in {"mysync.native-consumer-readiness.v1","mysync.native-consumer-readiness.v2"}
+            and all(readiness[name]==proof[name] for name in ("source_commit","source_tree","dispatcher_sha256","client_sha256")),
             "Consumer readiness belongs to a different provider/client generation")
-    consumers = readiness["consumers"]
-    require(isinstance(consumers, dict) and KNOWN_CONSUMERS <= consumers.keys(),
-            "Consumer readiness omits an affected deployed application")
+    consumers=readiness["consumers"]
+    deferred=readiness.get("deferred",{})
+    require(isinstance(consumers,dict) and bool(consumers) and isinstance(deferred,dict)
+            and not consumers.keys()&deferred.keys() and KNOWN_CONSUMERS<=consumers.keys()|deferred.keys(),
+            "Consumer readiness silently omits or double-counts an affected application")
+    require(all(name in KNOWN_CONSUMERS and isinstance(reason,str) and 1<=len(reason)<=240
+                and all(ord(c)>=32 for c in reason) for name,reason in deferred.items()),
+            "Invalid explicitly deferred consumer reason")
     root = directory(artifact_root)
     used_paths = set()
     for name, record in consumers.items():
@@ -904,6 +965,7 @@ def verify_consumer_readiness(readiness: dict, proof: dict, artifact_root: Path)
         exact_keys(record["checks"], checks, "consumer readiness checks")
         require(all(value is True for value in record["checks"].values()),
                 "Consumer transport or coordinated transaction is not qualified")
+    return set(consumers),set(deferred)
 
 
 def qualification_flags(receipt: dict, args) -> tuple[bool, bool]:
@@ -933,7 +995,7 @@ def assemble_unified(args, receipt: dict) -> None:
         "production_tree_sha256", "release_artifacts_sha256", "binaries",
         "unit_sha256", "wake_unit_sha256", "ui"}
     optional = {"provider_api_proof_sha256", "consumer_readiness_sha256",
-                "packaging_source_commit", "packaging_source_tree"}
+                "packaging_source_commit", "packaging_source_tree", "selected_features"}
     require(required <= receipt.keys() <= required | optional, "Unexpected unified input fields")
     require(receipt["format"] == UNIFIED_FORMAT and receipt["target"] == TARGET,
             "Expected unified native product")
@@ -953,7 +1015,8 @@ def assemble_unified(args, receipt: dict) -> None:
     metadata = json.loads(check(args.metadata, receipt["metadata_sha256"]).read_text())
     selected, graph, binaries = selected_product_graph(metadata, directory(args.vendor),
         check(args.production_tree, receipt["production_tree_sha256"]).read_text(),
-        check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text())
+        check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text(),
+        unified_features(receipt.get("selected_features")))
     require(graph == receipt["selected_graph_sha256"], "Selected graph differs from qualified receipt")
     exact_keys(receipt["binaries"], {"mysync", "libmysync-ui.so"}, "unified binary set")
     artifact_root = directory(args.artifacts)
@@ -974,13 +1037,16 @@ def assemble_unified(args, receipt: dict) -> None:
             and executable.parent.parent.name == TARGET and str(executable) in row["filenames"]
             and sha(executable) == receipt["binaries"]["mysync"]["sha256"],
             "Dispatcher identity differs from Cargo production artifact")
+    proof = None
+    qualified_consumers=set()
+    deferred_consumers=set(KNOWN_CONSUMERS)
     if provider_proof:
         proof = json.loads(check(args.provider_api_proof, receipt["provider_api_proof_sha256"]).read_text())
         verify_provider_api_proof(proof, receipt)
         verify_provider_client_library(args.provider_client_library, proof)
         if consumer_proof:
             readiness = json.loads(check(args.consumer_readiness, receipt["consumer_readiness_sha256"]).read_text())
-            verify_consumer_readiness(readiness, proof, args.consumer_artifacts)
+            qualified_consumers,deferred_consumers=verify_consumer_readiness(readiness, proof, args.consumer_artifacts)
     ui = receipt["ui"]
     exact_keys(ui, {"commit", "tree", "notice_files"}, "shared UI identity")
     require(ui["notice_files"] == UI_GRANTS, "Exact selected shared UI grants required")
@@ -1025,8 +1091,9 @@ def assemble_unified(args, receipt: dict) -> None:
             for path in sorted(payload.rglob("*")) if path.is_file()}
     manifest = {**receipt, "format": receipt["format"].replace("-prebuilt.", "-payload."),
                 "package": "smallthingz.centeral", "files": files,
-                "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof},
-                "local_package": local_package}
+                "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof and not deferred_consumers,
+                                  "qualified_consumers":sorted(qualified_consumers),"deferred_consumers":sorted(deferred_consumers)},
+                "provider_capabilities": provider_capabilities(proof), "local_package": local_package}
     if external_notice_record is not None:
         manifest["external_notice_record"] = external_notice_record
     manifest_path = runtime_licenses / "payload-manifest.json"
@@ -1037,15 +1104,16 @@ def assemble_unified(args, receipt: dict) -> None:
     make_payload_archive(payload, archive)
     recipe = physical(SOURCE / "native-unified.PKGBUILD.in").read_text()
     require(recipe.count("@PAYLOAD_SHA256@") == recipe.count("@PKGREL@")
-            == recipe.count("@RUNTIME_LICENSES@") == 1, "Invalid unified app recipe")
+            == recipe.count("@RUNTIME_LICENSES@") == recipe.count("@PROVIDER_CAPABILITIES@") == 1, "Invalid unified app recipe")
     (args.output / "PKGBUILD").write_text(recipe.replace("@PAYLOAD_SHA256@", sha(archive))
                                           .replace("@PKGREL@", str(receipt["pkgrel"]))
-                                          .replace("@RUNTIME_LICENSES@", runtime_recipe_licenses(selected)))
+                                          .replace("@RUNTIME_LICENSES@", runtime_recipe_licenses(selected))
+                                          .replace("@PROVIDER_CAPABILITIES@", " ".join("'"+cap+"'" for cap in provider_capabilities(proof))))
     (args.output / "qualification-input.sha256").write_text(args.input_sha256 + "\n")
     marker.unlink()
     print("UNIFIED_NATIVE_PREBUILT_PACKAGING_READY (coherent app/client/consumers transaction required)")
-    if not consumer_proof:
-        print("DEPLOYMENT_NOT_QUALIFIED (ordinary build only; coordinate affected clients)")
+    if deferred_consumers:
+        print("DEFERRED_CONSUMERS="+",".join(sorted(deferred_consumers))+" (not claimed by this qualification)")
 
 
 def main() -> None:

@@ -63,7 +63,7 @@ def finish_local_notice_profile(output: Path, local_package: bool, stage_root: s
         raise ValueError("External notices require an explicit package DESTDIR")
     from scripts.local_notice_store import local_notice_export
     record = local_notice_export(Path(stage_root).absolute(), output.absolute(), Path(external_notice_dir),
-                                 "smallthingz.mysync-client")
+                                 "libmysync")
     output.mkdir(parents=True, exist_ok=True)
     reference = output / "LOCAL-NOTICES.json"
     reference.write_text(json.dumps({"format":"my-local-notice-reference.v1", "record":record},

@@ -4,7 +4,7 @@
 Usage: python3 test-mysync-package-transition.py /absolute/private-project-directory
 The fixture's package names and files match the production split recipe;
 all payload contents are inert synthetic bytes, never executable real apps.
-Initial state matches actual DC v10 unified app, no separate runtime.
+Initial state matches actual DC v10 unified app and libmysync 1.0.0-2, no separate runtime.
 """
 import io
 import os
@@ -16,7 +16,7 @@ import tempfile
 
 RUNTIME = "smallthingz.central-runtime"
 GUI = "smallthingz.centeral"
-LIB = "smallthingz.mysync-client"
+LIB = "libmysync"
 CLIENT_ABI = "mysync-client-abi"
 RESOURCE_WIRE = "mysync-ore1-resource"
 UNITS = ["usr/lib/systemd/user/centeral-provider.service", "usr/lib/systemd/user/centeral-wake.service"]
@@ -55,21 +55,24 @@ def main(parent):
         for d in ["installed", "db", "cache", "hooks"]:
             (root/d).mkdir(mode=0o700)
         (root/"pacman.conf").write_text("[options]\nArchitecture = x86_64\nSigLevel = Never\nLocalFileSigLevel = Never\n")
-        old=[package(root,GUI,"0.1.0-10",OLD_GUI)]
+        old=[package(root,GUI,"0.1.0-10",OLD_GUI),package(root,LIB,"1.0.0-2",LIB_FILES)]
         def generation(number, release, library_version):
             soname = f"libmysync.so={number}-64"
             wire = f"{RESOURCE_WIRE}={number}"
             abi = f"{CLIENT_ABI}={number}"
             files = [f"usr/lib/libmysync.so.{number}", *LIB_FILES[1:]]
+            modes=("keyboard","control-portable","folder")
+            provider_caps=[f"mysync-ore{number}-{mode}=1" for mode in modes]
+            client_caps=[f"mysync-client-{mode}={number}" for mode in modes]
             return [
-                package(root,GUI,release,NEW_RUNTIME+NEW_GUI,provides=[wire]),
-                package(root,LIB,library_version,files,depends=[wire],provides=[abi,soname]),
-                *[package(root,name,library_version,[path],depends=[wire,abi,soname])
+                package(root,GUI,release,NEW_RUNTIME+NEW_GUI,provides=[wire,*provider_caps]),
+                package(root,LIB,library_version,files,depends=[wire,*provider_caps],provides=[abi,soname,*client_caps]),
+                *[package(root,name,library_version,[path],depends=[wire,abi,soname,*provider_caps,*client_caps])
                   for (name,path) in CLIENTS],
             ]
         for client,path in CLIENTS:
             old.append(package(root,client,"0.1.0-1",[path],optdepends=[GUI]))
-        new=generation(1,"0.1.0-11","1.0.0-1")
+        new=generation(1,"0.1.0-11","1.0.0-3")
         next_generation=generation(2,"0.1.0-12","2.0.0-1")
         namespace=["bwrap","--unshare-all","--uid","0","--gid","0","--die-with-parent","--new-session",
                    "--ro-bind","/usr","/usr","--symlink","usr/bin","/bin","--symlink","usr/lib","/lib",
@@ -86,13 +89,15 @@ def main(parent):
         def versions(expected):
             actual = dict(row.split() for row in pacman("-Q").splitlines())
             assert actual==expected,(actual,expected)
-        old_versions={GUI:"0.1.0-10",CLIENTS[0][0]:"0.1.0-1"}
-        current_versions={GUI:"0.1.0-11",LIB:"1.0.0-1",CLIENTS[0][0]:"1.0.0-1"}
+        old_versions={GUI:"0.1.0-10",LIB:"1.0.0-2",CLIENTS[0][0]:"0.1.0-1"}
+        current_versions={GUI:"0.1.0-11",LIB:"1.0.0-3",CLIENTS[0][0]:"1.0.0-3"}
         pacman("-U","--noscriptlet",*old)
         versions(old_versions)
         assert "owned by "+GUI in pacman("-Qo","/fixture/installed/usr/bin/mysync")
         # Installing the library alone cannot make a stale provider capable.
         pacman("-U","--noscriptlet",new[1],accepted=False)
+        versions(old_versions)
+        pacman("-U","--noscriptlet",new[2],accepted=False)
         versions(old_versions)
         pacman("-U","--noscriptlet",*new)
         versions(current_versions)

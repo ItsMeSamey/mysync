@@ -17,7 +17,7 @@ qualification is required before installing this candidate.
 The stable installed app package `smallthingz.centeral` owns `/usr/bin/mysync`,
 the two unchanged user unit filenames, mode-0644 `/usr/lib/mysync/libmysync-ui.so`,
 launcher/icon and all actual native/shared UI notices. The separate
-`smallthingz.mysync-client` package owns only the public versioned DSO, header,
+`libmysync` package owns only the public versioned DSO, header,
 pkg-config and its notices. The app retains its current package name rather
 than introducing an additional runtime package; historic separate runtime/status
 packages conflict and are replaced. No helper executable, symlink alias, wake
@@ -32,11 +32,11 @@ itself never starts, reloads or enables a service.
 Use the isolated, reviewed native source/projection/lock, actual public
 vendor, pinned shared UI and matching target toolchain. Build exactly one
 normal optimized product executable using defaults off and the tested opt-in
-`desktop-owned-data` (which includes `desktop-provider-owner`):
+`desktop-native-folder,desktop-native-control` (which include `desktop-owned-data` and `desktop-provider-owner`):
 
 ```sh
 cargo build --release --locked --offline --target x86_64-unknown-linux-gnu \
-  -p centeral --no-default-features --features desktop-owned-data \
+  -p centeral --no-default-features --features desktop-native-folder,desktop-native-control \
   --bin mysync --message-format json
 ```
 
@@ -45,7 +45,7 @@ locked workspace metadata without unused dependency resolution (`cargo metadata 
 
 ```sh
 cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p centeral \
-  --no-default-features --features desktop-owned-data --edges normal,build \
+  --no-default-features --features desktop-native-folder,desktop-native-control --edges normal,build \
   --prefix none --format "{p}|{f}"
 ```
 
@@ -56,7 +56,8 @@ previous installed package. The qualified receipt format is
 `centeral.native-desktop-prebuilt.v9`; its exact JSON fields are:
 
 - `format`, `source_commit`, `source_tree`, `target` (x86_64-unknown-linux-gnu),
-  `pkgrel` (at least 11, advancing the installed v10 app).
+  `pkgrel` (at least 11, advancing the installed v10 app), and optional sorted
+  `selected_features` containing the exact actual resolved root features.
 - `cargo_lock_sha256`, `metadata_sha256`, `selected_graph_sha256`,
   `production_tree_sha256`, `release_artifacts_sha256`. The graph fingerprint
   is the compact JSON plus LF of the actual selected package IDs, names,
@@ -70,7 +71,10 @@ previous installed package. The qualified receipt format is
   hash, client hash, SONAME and ORE1 capability. It must record actual kernel
   peer identity, own resource, roster, cancellation without replay and
   refusal of stale provider generation. Synthetic packager fixtures alone
-  do not establish these checks; do not fabricate this receipt. Ordinary builds need no external provider proof; production deployment requires actual qualification.
+  do not establish these checks; do not fabricate this receipt. For specialized
+  modes use `mysync.native-provider-api-proof.v2`, with exact selected feature
+  list, client header SHA-256, sorted versioned export list, real listener startup
+  and single executable check, and per-mode actual checks matching MODE_POLICY. Ordinary builds need no external provider proof; production deployment requires actual qualification.
 - `ui`: exact pinned `commit`, `tree` and `notice_files` mapping the reviewed
   source-relative license/grant paths to their SHA-256. Never guess notices
   from dependency/package names.
@@ -93,16 +97,23 @@ it is owned solely by the separate client package, never copied here. The
 `consumer_readiness_sha256` receipt binds provider source/tree, actual dispatcher
 and client SHA-256 to each affected deployed consumer’s source commit, exact
 package/test artifact hashes, direct API, retired CLI absence, actual native
-qualification and coherent transaction. It must contain MyFM, MyKB, MyPass,
-Control, WikiDict and MyMail at minimum plus any newly discovered consumer.
+qualification and coherent transaction. It must account for MyFM, MyKB, MyPass, Control, WikiDict and MyMail at minimum.
+The v2 readiness receipt explicitly records deferred owners/reasons; it cannot
+claim complete deployment qualification while any owner is deferred.
 A private product build/ABI test alone never qualifies deployment; ordinary package output without coordinated consumer proof is explicitly labeled DEPLOYMENT_NOT_QUALIFIED. It never compiles, runs product code,
 modifies an account, installs anything or accesses a network. Its one immutable
 prebuilt archive and PKGBUILD generate one regular `smallthingz.centeral` app
-package. The separate `smallthingz.mysync-client` ABI package contains only its
+package. The separate `libmysync` ABI package contains only its
 versioned DSO, headers, pkg-config and license notices. The historic split
 runtime package is explicitly replaced/conflicted, not advertised as another
 provider. A remaining
 `INCOMPLETE` marker means failure; do not install.
+
+Assemble the verified separate library with `scripts/package-native-client.py`
+passing the actual v2 provider input/proof and hashes, physical client stage,
+new output and pkgrel at least 3. The package owns only its versioned DSO,
+symlinks, header, pkg-config and required notice record; no helper or second
+application package.
 
 Check actual target loader dependencies and the Qt Wayland platform plugin
 ownership. Qt 6.12.1 owns the plugin; do not add the absent historical
@@ -114,18 +125,26 @@ against their qualified archives and exact sources.
 The old account/folders/password/control/provider/UI-host executable paths
 will disappear as part of a successful upgrade. Desktop consumers must use
 the separately packaged shared typed client library, not spawn dispatcher
-subcommands. The client package `smallthingz.mysync-client` requires the
+subcommands. The client package `libmysync` requires the
 provider capability `mysync-ore1-resource=1` and provides
-`libmysync.so=1-64` / `mysync-client-abi=1`. Consumers declare their exact ABI
+`libmysync.so=1-64` / `mysync-client-abi=1`. A v2 actual qualification adds
+only the proven paired capabilities: provider `mysync-ore1-keyboard=1`,
+`mysync-ore1-control-portable=1`, `mysync-ore1-folder=1`; client
+`mysync-client-keyboard=1`, `mysync-client-control-portable=1`,
+`mysync-client-folder=1`. These are modes 4, 5 and 8/9/10 respectively, not
+Control file exchange modes 6/7 or cold wake v2. Missing proof means no such
+specialized capability. Consumers declare their exact ABI
 and provider capability dependencies; they must also reject a stale live
 daemon/connection before any operation. The same library name on disk does
 not prove the running service speaks the matching protocol.
 
-All dependents must be ready before a coordinated upgrade. Install the
-runtime, GUI, shared library and corresponding migrated consumers in one
-transaction. Historical consumers' optional helper dependencies may not
+Install the one app, shared library and corresponding qualified migrated
+consumers in one transaction. Explicitly deferred owners remain separate
+readiness blockers; a partial transaction must not be represented as suite-wide
+qualification. Historical consumers' optional helper dependencies may not
 express this requirement, so an old package-manager graph alone is not an
-activation gate. Do not install this candidate while such consumers remain.
+activation gate. Do not silently install over an unaccounted consumer. A separately coordinated
+partial deployment needs an explicit owner decision and rollback artifact.
 Gracefully retire original users of the replaced helper paths only while
 their actual operations are idle. Do not interrupt a vault, active transfer
 or running provider and never force a lock or cleanup. Retire the original

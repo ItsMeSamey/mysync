@@ -163,21 +163,22 @@ class SharedFoldersRequesterMapperTest {
         val recordIssue = distinct.issues.single { it.diagnostic?.scope == SafCopyColdScope.Record }
         assertEquals(1, aggregateIssue.count)
         assertEquals(2, recordIssue.count)
-        assertEquals("Access to saved records was denied", aggregateIssue.description())
+        assertEquals(SafCopyColdDiagnostic(SafCopyColdScope.Inventory, SafCopyColdStage.Startup, SafCopyColdFailure.SecurityRefused), aggregateIssue.diagnostic)
+        assertEquals(SafCopyColdDiagnostic(SafCopyColdScope.Record, SafCopyColdStage.RecordOpen, SafCopyColdFailure.SecurityRefused), recordIssue.diagnostic)
         assertFalse(distinct.toString().contains(privateMessage))
         assertFalse(distinct.toString().contains("f".repeat(32)))
         val unsupported = recordIssue.copy(diagnostic = SafCopyColdDiagnostic(SafCopyColdScope.Record,
             SafCopyColdStage.Schema, SafCopyColdFailure.UnsupportedSchema))
-        assertEquals("Saved record format is not supported", unsupported.description())
-        assertFalse(unsupported.description().contains("legacy", ignoreCase = true))
+        assertEquals(SafCopyColdFailure.UnsupportedSchema, unsupported.diagnostic?.failure)
+        assertFalse(unsupported.toString().contains("legacy", ignoreCase = true))
         val unavailable = aggregateIssue.copy(diagnostic = SafCopyColdDiagnostic(SafCopyColdScope.Inventory,
             SafCopyColdStage.Startup, SafCopyColdFailure.Missing))
-        assertEquals("Saved records were unavailable during the check", unavailable.description())
+        assertEquals(SafCopyColdDiagnostic(SafCopyColdScope.Inventory, SafCopyColdStage.Startup, SafCopyColdFailure.Missing), unavailable.diagnostic)
         for (category in SafCopyColdFailure.entries) {
             val issue = recordIssue.copy(diagnostic = SafCopyColdDiagnostic(SafCopyColdScope.Record, SafCopyColdStage.RecordRead, category))
-            assertTrue(issue.description().isNotBlank())
-            assertFalse(issue.description().contains(privateMessage))
-            assertFalse(issue.description().contains("f".repeat(32)))
+            assertEquals(SafCopyColdDiagnostic(SafCopyColdScope.Record, SafCopyColdStage.RecordRead, category), issue.diagnostic)
+            assertFalse(issue.toString().contains(privateMessage))
+            assertFalse(issue.toString().contains("f".repeat(32)))
         }
     }
 }

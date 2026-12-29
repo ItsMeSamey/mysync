@@ -54,6 +54,7 @@ internal class FileTransferController(
         }
     },
     private val diagnosticFactory: () -> SenderAggregate? = SenderAggregate::createQa,
+    private val automaticReceives: Boolean = false,
     private val providerFactory: (Context, String, Long) -> TransferTransport = FileTransferProvider::capture,
 ) {
     private val app = context.applicationContext
@@ -179,6 +180,32 @@ internal class FileTransferController(
             selection.put("offer", row.offer!!.toJson()).put("state", "prepared")
             persistSelections()
             openOutgoing(row, measureFreshAttempt = false)
+        } catch (failure: Exception) { fail(row, failure); throw failure }
+    }
+
+    fun acceptAutomatic(selected: TransferOwner, sessionId: String, expected: TransferOffer,
+        sender: TransferRecipient): CompletableFuture<Boolean> = submit {
+        check(automaticReceives && wire().owner == selected && sender.accountId == accountId)
+        val row = rows.getValue(sessionId)
+        check(row.incoming && !row.sessionClosed && row.session == sessionId && row.phase == TransferPhase.AwaitingDestination &&
+            row.offer == expected && row.recipient == sender && row.pickerToken == null)
+        // Another serialized transfer may win admission before this queued action.
+        // Leave this untouched original offer pending; no network or storage effect.
+        if (!current.canStartTransfer) return@submit false
+        try {
+            ensureIdle()
+            revalidateIncoming(row)
+            val binding = TransferBinding(wire().appId, accountId, sender.accountId, sender.deviceId, expected)
+            val local = wire().automaticPeer(sessionId, binding)
+            val stage = receiveStage(row)
+            stage.prepareAutomatic(selected, sessionId, local) { previous -> wire().automaticSessionTerminal(previous, binding) }
+            // The original durable reservation is already recorded; a changed
+            // roster/session must fail rather than accept or recreate it.
+            check(wire().owner == selected && wire().automaticPeer(sessionId, binding) == local && !cancelled(row))
+            wire().accept(sessionId)
+            row.phase = TransferPhase.Receiving
+            wire().write(sessionId, TransferFrame.Checkpoint(stage.nextOffset))
+            true
         } catch (failure: Exception) { fail(row, failure); throw failure }
     }
 
@@ -562,6 +589,9 @@ internal class FileTransferController(
                     val offer = TransferOffer.fromMetadata(event.getJSONObject("metadata"))
                     val peer = wire().peer(session)
                     check(!peer.initiatedLocally && peer.sessionId == session)
+                    if (automaticReceives && peer.accountId != accountId) {
+                        rejectionAttempted = true; wire().reject(session); incomingCleanup.remove(session); return
+                    }
                     val binding = TransferBinding(wire().appId, accountId, peer.accountId, peer.deviceId, offer)
                     val decision = incomingHistory.reserve(binding)
                     if (decision != null) {

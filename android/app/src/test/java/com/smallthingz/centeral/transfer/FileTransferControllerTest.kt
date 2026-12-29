@@ -235,6 +235,121 @@ class FileTransferControllerTest {
         }
     }
 
+    @Test fun automaticForegroundFailureCoalescesThenAcceptsOnlyOriginal() = exerciseAutomaticForeground(false)
+
+    @Test fun automaticForegroundRetryNeverAdvancesRetiredOwner() = exerciseAutomaticForeground(true)
+
+    private fun exerciseAutomaticForeground(retireBeforeRetry: Boolean) {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        Fixture(automatic = true).use { f ->
+            val offer = TransferOffer("44".repeat(16), "report.txt", 0, transferSha256(ByteArray(0)))
+            f.wire.incoming("original", peerOverride = TransferPeer("original", ACCOUNT, DEVICE, false), offer = offer)
+            await("original pending") { f.controller.snapshot().entries.singleOrNull()?.phase == TransferPhase.AwaitingDestination }
+            // Use the real private coordinator/slot/foreground lease. Only the native
+            // transport is fake; no production test hook or singleton replacement.
+            val type = FileTransferRuntime::class.java
+            val runtime = type.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
+                .newInstance(RuntimeEnvironment.getApplication())
+            val worker = type.getDeclaredField("coordinator").apply { isAccessible = true }
+                .get(runtime) as java.util.concurrent.ExecutorService
+            val promotions = AtomicInteger()
+            val foreground = TransferForegroundSession({
+                if (promotions.incrementAndGet() == 1) error("First foreground promotion failed before admission")
+            }, {}, { original, _ -> runtime.foregroundLost(original) })
+            val slotType = type.declaredClasses.single { it.simpleName == "Slot" }
+            val slot = slotType.getDeclaredConstructor(FileTransferController::class.java, TransferOwner::class.java,
+                TransferForegroundSession::class.java).apply { isAccessible = true }.newInstance(f.controller, f.wire.owner, foreground)
+            val slotField = type.getDeclaredField("slot").apply { isAccessible = true }
+            val maybe = type.getDeclaredMethod("maybeAutomaticReceive", slotType).apply { isAccessible = true }
+            val retry = slotType.getDeclaredField("automaticRetryScheduled").apply { isAccessible = true }
+            fun barrier() { worker.submit {}.get(10, TimeUnit.SECONDS) }
+            fun observe(times: Int = 1) { worker.submit { repeat(times) { maybe.invoke(runtime, slot) } }.get(10, TimeUnit.SECONDS) }
+            fun pumpUntil(label: String, condition: () -> Boolean) {
+                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (true) { barrier(); main.idle(); barrier(); if (condition()) return
+                    check(System.nanoTime() < end) { "Timed out at $label" }; Thread.sleep(1) }
+            }
+            runtime.foregroundStarted(foreground)
+            worker.submit { slotField.set(runtime, slot) }.get(10, TimeUnit.SECONDS)
+            try {
+                observe(20)
+                pumpUntil("known preadmission failure") { worker.submit<Boolean> { retry.getBoolean(slot) }.get(10, TimeUnit.SECONDS) }
+                assertEquals(1, promotions.get()); assertTrue(f.wire.accepted.isEmpty()); assertTrue(f.wire.rejected.isEmpty())
+                observe(20); main.idle(); barrier()
+                assertEquals("Repeated observations must coalesce", 1, promotions.get())
+                if (retireBeforeRetry) {
+                    val stopping = runtime.retire()
+                    pumpUntil("original retire") { stopping.isDone }
+                    assertTrue(stopping.get().safeForAccountShutdown)
+                    main.idleFor(1, TimeUnit.SECONDS); barrier()
+                    assertEquals(1, promotions.get()); assertTrue(f.wire.accepted.isEmpty())
+                    assertEquals(listOf("original"), f.wire.closed)
+                } else {
+                    main.idleFor(250, TimeUnit.MILLISECONDS)
+                    pumpUntil("one exact accepted original") { f.wire.accepted.size == 1 }
+                    f.awaitActorIdle()
+                    observe(20); main.idle(); barrier()
+                    assertEquals(2, promotions.get()); assertEquals(listOf("original"), f.wire.accepted)
+                    assertEquals(listOf("original" to TransferFrame.Checkpoint(0)), f.wire.written)
+                }
+            } finally {
+                val stopping = runtime.retire()
+                pumpUntil("real actor and foreground lease join") { stopping.isDone }
+                assertTrue(stopping.get().safeForAccountShutdown)
+                // Drain the original delayed callback, if any, while its executor is live.
+                main.idleFor(1, TimeUnit.SECONDS); barrier()
+                worker.shutdown(); assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS))
+            }
+        }
+    }
+
+    @Test fun automaticSameAccountAdmissionNeedsNoActivityOrDestinationAndNeverAcceptsTwice() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        Fixture(automatic = true).use { f ->
+            val offer = TransferOffer("44".repeat(16), "report.txt", 0, transferSha256(ByteArray(0)))
+            val sender = TransferRecipient(ACCOUNT, DEVICE)
+            f.wire.incoming("auto-original", peerOverride = TransferPeer("auto-original", ACCOUNT, DEVICE, false), offer = offer)
+            await("automatic pending") { f.controller.snapshot().entries.singleOrNull()?.phase == TransferPhase.AwaitingDestination }
+            assertTrue(f.controller.acceptAutomatic(f.wire.owner, "auto-original", offer, sender).get(10, TimeUnit.SECONDS))
+            assertEquals(listOf("auto-original"), f.wire.accepted)
+            assertEquals(listOf("auto-original" to TransferFrame.Checkpoint(0)), f.wire.written)
+            assertNull(f.controller.snapshot().entries.single().destinationUri)
+            assertThrows(ExecutionException::class.java) {
+                f.controller.acceptAutomatic(f.wire.owner, "auto-original", offer, sender).get(10, TimeUnit.SECONDS)
+            }
+            assertEquals(listOf("auto-original"), f.wire.accepted)
+        }
+    }
+
+    @Test fun automaticForeignAccountNeverAccepts() {
+        Fixture(automatic = true).use { f ->
+            f.wire.incoming("foreign")
+            await("foreign refusal") { "foreign" in f.wire.rejected || "foreign" in f.wire.closed }
+            assertTrue(f.wire.accepted.isEmpty())
+            assertTrue(f.wire.written.isEmpty())
+        }
+    }
+
+    @Test fun automaticRevokedOrChangedOwnerNeverAccepts() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        Fixture(automatic = true).use { f ->
+            val offer = TransferOffer("44".repeat(16), "report.txt", 0, transferSha256(ByteArray(0)))
+            val sender = TransferRecipient(ACCOUNT, DEVICE)
+            f.wire.incoming("revoked", peerOverride = TransferPeer("revoked", ACCOUNT, DEVICE, false), offer = offer)
+            await("pending exact owner") { f.controller.snapshot().entries.singleOrNull()?.phase == TransferPhase.AwaitingDestination }
+            assertThrows(ExecutionException::class.java) {
+                f.controller.acceptAutomatic(f.wire.owner.copy(accountGeneration = 99), "revoked", offer, sender).get(10, TimeUnit.SECONDS)
+            }
+            f.wire.automaticAllowed = false
+            assertThrows(ExecutionException::class.java) {
+                f.controller.acceptAutomatic(f.wire.owner, "revoked", offer, sender).get(10, TimeUnit.SECONDS)
+            }
+            assertTrue(f.wire.accepted.isEmpty())
+            assertTrue(f.wire.written.isEmpty())
+        }
+    }
+
     @Test fun incomingOfferRequiresUserDestinationAndRetirementClosesItsOwnedSessionOnce() {
         for (failClose in listOf(false, true)) {
             Fixture().use { fixture ->
@@ -792,6 +907,7 @@ class FileTransferControllerTest {
         prepareContext: (Context) -> Unit = {},
         scheduler: RecordingScheduler = RecordingScheduler(),
         generation: Long = 7,
+        automatic: Boolean = false,
     ) : Closeable {
         private val directory = Files.createTempDirectory("centeral-transfer-actor-test-").toFile()
         private val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
@@ -799,13 +915,13 @@ class FileTransferControllerTest {
             override fun getNoBackupFilesDir(): File = directory
         }
         private val actorScheduler = scheduler
-        val wire = FakeTransport(blockPoll, generation)
+        val wire = FakeTransport(blockPoll, generation, automatic)
         val factoryCalls = AtomicInteger()
         init {
             if (initialSelections.isNotEmpty()) TransferQueueStore(context).write(initialSelections)
             prepareContext(context)
         }
-        val controller = FileTransferController(context, ACCOUNT, generation, cancelDocumentIo, workerFactory = { scheduler }) { _, account, capturedGeneration ->
+        val controller = FileTransferController(context, ACCOUNT, generation, cancelDocumentIo, workerFactory = { scheduler }, automaticReceives = automatic) { _, account, capturedGeneration ->
             assertEquals(ACCOUNT, account)
             assertEquals(generation, capturedGeneration)
             factoryCalls.incrementAndGet()
@@ -826,8 +942,8 @@ class FileTransferControllerTest {
         }
     }
 
-    private class FakeTransport(private val blockPoll: Boolean, generation: Long) : TransferTransport {
-        override val owner = TransferOwner(ACCOUNT, generation, if (generation == 7L) "fixed-provider-generation" else "replacement-provider-generation-$generation")
+    private class FakeTransport(private val blockPoll: Boolean, generation: Long, automatic: Boolean = false) : TransferTransport {
+        override val owner = TransferOwner(ACCOUNT, generation, if (automatic) "55".repeat(32) else if (generation == 7L) "fixed-provider-generation" else "replacement-provider-generation-$generation")
         override val appId = "com.smallthingz.centeral.files.qa"
         val openCalls = AtomicInteger()
         val pollCalls = AtomicInteger()
@@ -865,6 +981,12 @@ class FileTransferControllerTest {
             beforePeer?.invoke(sessionId)
             return requireNotNull(peers[sessionId])
         }
+        @Volatile var automaticAllowed = true
+        override fun automaticPeer(sessionId: String, binding: TransferBinding): String {
+            check(automaticAllowed && peer(sessionId).accountId == ACCOUNT && binding.peerDevice == DEVICE)
+            return localDeviceId()
+        }
+        override fun automaticSessionTerminal(sessionId: String, binding: TransferBinding) = sessionId in closed
         override fun accept(sessionId: String) { accepted += sessionId }
         override fun reject(sessionId: String) { rejected += sessionId }
         override fun close(sessionId: String) {

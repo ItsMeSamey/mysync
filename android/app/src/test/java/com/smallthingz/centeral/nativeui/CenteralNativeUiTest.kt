@@ -89,7 +89,7 @@ class CenteralNativeUiTest {
             if (foreignChild) addView(foreign, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 13 })
         })
         val root get() = outer.column
-        lateinit var column: LinearLayout
+        lateinit var column: ViewGroup
         lateinit var editor: EditText
         lateinit var moves: PageRowMoveShadow
         val hierarchyChanges = mutableListOf<View>()
@@ -107,7 +107,7 @@ class CenteralNativeUiTest {
                     }
                 }
             }
-            if (grouped) outer.render { group("group", content) } else outer.render(content)
+            if (grouped) outer.render { group("group", content = content) } else outer.render(content)
         }
 
         fun children() = (0 until column.childCount).map(column::getChildAt)

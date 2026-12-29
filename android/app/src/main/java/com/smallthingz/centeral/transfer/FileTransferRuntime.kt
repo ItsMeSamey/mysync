@@ -93,6 +93,10 @@ internal class FileTransferRuntime private constructor(context: Context) {
         var observer: AutoCloseable? = null
         var dataSync: TransferDataSyncLease? = null
         var pendingActions = 0
+        var automaticInFlight = false
+        var automaticRetryScheduled = false
+        var automaticRetryDelayMs = 250L
+        val automaticAttempted = mutableSetOf<String>()
         var pendingReleases = 0
         val lifecycleErrors = mutableListOf<String>()
         var retirementOutcome: TransferRetirement? = null
@@ -155,7 +159,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
             // Both capture and construction can touch disk/Binder; neither runs on main/account worker.
             val captured = FileTransferProvider.capture(app, accountId, accountGeneration)
             check(!admissionClosed.get() && foreground === service && service.isActive()) { "Transfer owner changed" }
-            val controller = FileTransferController(app, accountId, accountGeneration, providerFactory = { _, _, _ -> captured })
+            val controller = FileTransferController(app, accountId, accountGeneration, providerFactory = { _, _, _ -> captured }, automaticReceives = true)
             val installed = Slot(controller, captured.owner, service)
             slot = installed
             installed.observer = controller.subscribe {
@@ -163,6 +167,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
                     if (slot === installed) {
                         releaseIdleForeground(installed)
                         publish(null)
+                        maybeAutomaticReceive(installed)
                     }
                 }
             }
@@ -171,6 +176,47 @@ internal class FileTransferRuntime private constructor(context: Context) {
             attaching = false
             publish(null)
         }
+    }
+
+    private fun maybeAutomaticReceive(selected: Slot) {
+        if (slot !== selected || selected.automaticInFlight || selected.automaticRetryScheduled || selected.pendingActions != 0 || admissionClosed.get() ||
+            foreground !== selected.foreground || !selected.foreground.isActive()) return
+        val snapshot = selected.controller.snapshot()
+        if (snapshot.owner != selected.owner || snapshot.retiring || !snapshot.canStartTransfer) return
+        selected.automaticAttempted.retainAll(snapshot.entries.map { it.id }.toSet())
+        val row = snapshot.entries.firstOrNull { it.incoming && it.incomingSessionOpen &&
+            it.phase == TransferPhase.AwaitingDestination && it.offer != null && it.recipient.accountId == selected.owner.accountId &&
+            !it.canResolve && it.id !in selected.automaticAttempted } ?: return
+        val offer = checkNotNull(row.offer)
+        selected.automaticAttempted += row.id
+        selected.automaticInFlight = true
+        var actorInvoked = false // confined to coordinator, never an admission receipt
+        action(selected.owner, true) {
+            actorInvoked = true
+            it.acceptAutomatic(selected.owner, row.id, offer, row.recipient)
+        }.whenComplete { accepted, failure -> coordinator.execute {
+            if (slot !== selected) return@execute
+            selected.automaticInFlight = false
+            if (failure == null && accepted == false) selected.automaticAttempted.remove(row.id)
+            if (failure != null && !actorInvoked && !admissionClosed.get()) {
+                // Foreground promotion failed before the actor could reserve or
+                // Accept. Retain the same pending offer; there was no effect to replay.
+                selected.automaticAttempted.remove(row.id)
+                selected.automaticRetryScheduled = true
+                val delay = selected.automaticRetryDelayMs
+                selected.automaticRetryDelayMs = (delay * 2).coerceAtMost(30_000L)
+                main.postDelayed({ coordinator.execute {
+                    if (slot === selected) {
+                        selected.automaticRetryScheduled = false
+                        maybeAutomaticReceive(selected)
+                    }
+                } }, delay)
+                publish(failure.message)
+            } else {
+                selected.automaticRetryDelayMs = 250L
+                publish(failure?.message); maybeAutomaticReceive(selected)
+            }
+        } }
     }
 
     fun connectedRecipients(owner: TransferOwner, observed: () -> Boolean = { true }) =
@@ -182,7 +228,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
     fun retrySessionClose(owner: TransferOwner, id: String) = action(owner) { it.retrySessionClose(id) }
     fun reconcile(owner: TransferOwner, id: String) = action(owner) { it.reconcile(id) }
 
-    // Only explicit user Send/Accept/retry actions request the additional dataSync foreground type.
+    // Explicit Send/retry and authenticated automatic receives request the dataSync foreground type.
     fun send(owner: TransferOwner, uri: Uri, flags: Int, recipient: TransferRecipient) =
         action(owner, true) { it.send(uri, flags, recipient) }
     fun resume(owner: TransferOwner, id: String) = action(owner, true) { it.resume(id) }

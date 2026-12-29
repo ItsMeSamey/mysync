@@ -1,10 +1,15 @@
 package com.smallthingz.centeral.transfer
 
+import android.content.ContentValues
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.CancellationSignal
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
@@ -25,8 +30,35 @@ import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
+import org.json.JSONArray
+import java.util.UUID
 
 internal const val MAX_RECEIVE_BATCH_CHUNKS = 16
+private const val DOWNLOAD_PATH = "Download/MySync/"
+
+internal fun collisionName(original: String, index: Int): String {
+    require(validTransferFileName(original) && index >= 0)
+    if (index == 0) return original
+    val dot = original.lastIndexOf('.').takeIf { it > 0 } ?: original.length
+    val suffix = " ($index)" + original.substring(dot)
+    var base = original.substring(0, dot)
+    while ((base + suffix).toByteArray(Charsets.UTF_8).size > 255) {
+        require(base.isNotEmpty())
+        base = base.dropLast(if (base.last().isLowSurrogate() && base.length > 1) 2 else 1)
+    }
+    return (base + suffix).also { require(validTransferFileName(it)) }
+}
+private fun copyStage(stage: File, output: java.io.OutputStream, stop: () -> Boolean) {
+    FileInputStream(stage).use { input ->
+        val buffer = ByteArray(MAX_TRANSFER_CHUNK)
+        while (true) {
+            checkCancellation(stop)
+            val count = input.read(buffer)
+            if (count < 0) break
+            check(count > 0); output.write(buffer, 0, count)
+        }
+    }
+}
 
 internal data class PreparedOutgoing(val offer: TransferOffer, val stage: File)
 internal data class SavedDocument(val uri: String, val displayName: String)
@@ -121,9 +153,7 @@ internal class SafTransferStorage(context: Context,
         val file = File(directory, "journal.json")
         if (!Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
         val saved = readJournal(file)
-        check(saved.keys().asSequence().toSet() == setOf("schema", "binding", "next_offset",
-            "prefix_sha256", "state", "destination_uri", "destination_name")) { "Invalid private transfer journal fields" }
-        check(saved.get("schema") == 1)
+        val automatic = checkedAutomatic(saved)
         check(TransferBinding.fromJson(saved.getJSONObject("binding")) == binding) { "Received transfer binding changed" }
         val offset = saved.transferLong("next_offset")
         check(offset in 0..binding.offer.size)
@@ -133,7 +163,7 @@ internal class SafTransferStorage(context: Context,
         check(state in setOf("receiving", "destination_selected", "commit_pending", "saved"))
         val uri = saved.optionalString("destination_uri")
         check((state == "receiving") == (uri == null))
-        if (uri != null) requireDocumentUri(Uri.parse(uri))
+        if (uri != null) requireReceiveDestination(Uri.parse(uri), automatic, saved.optionalString("destination_name"))
         if (state == "commit_pending" || state == "saved") {
             check(offset == binding.offer.size && prefixHash == binding.offer.sha256)
         }
@@ -169,15 +199,13 @@ internal class SafTransferStorage(context: Context,
                         .put("state", "receiving").put("destination_uri", JSONObject.NULL)
                         .put("destination_name", JSONObject.NULL).also { writeJournal(directory, it) }
                 }
-                check(journal.keys().asSequence().toSet() == setOf("schema", "binding", "next_offset",
-                    "prefix_sha256", "state", "destination_uri", "destination_name")) { "Invalid private transfer journal fields" }
-                check(journal.get("schema") == 1)
+                val automatic = checkedAutomatic(journal)
                 check(TransferBinding.fromJson(journal.getJSONObject("binding")) == binding) { "Received transfer binding changed" }
                 check(nextOffset in 0..binding.offer.size)
                 val state = journal.getString("state")
                 check(state in setOf("receiving", "destination_selected", "commit_pending", "saved"))
                 check((state == "receiving") == (destinationUri == null))
-                if (destinationUri != null) requireDocumentUri(Uri.parse(destinationUri))
+                if (destinationUri != null) requireReceiveDestination(Uri.parse(destinationUri), automatic, journal.optionalString("destination_name"))
                 requirePrivateFile(stage)
                 check(stage.length() >= nextOffset) { "Checkpoint exceeds retained private bytes" }
                 prefix = hashPrefix(stage, nextOffset, { false })
@@ -199,6 +227,7 @@ internal class SafTransferStorage(context: Context,
         /** Caller must first match this result to its outstanding ACTION_CREATE_DOCUMENT token. */
         fun chooseNewDestination(uri: Uri, flags: Int): Unit = ioOperation { io ->
             checkOpen()
+            check(!journal.has("automatic")) { "An automatic receive already owns this binding" }
             check(destinationUri == null && journal.getString("state") == "receiving") {
                 "A destination is already recorded; do not replace or retry an uncertain selection"
             }
@@ -210,6 +239,38 @@ internal class SafTransferStorage(context: Context,
             val changed = copyJournal().put("destination_uri", uri.toString())
                 .put("destination_name", name).put("state", "destination_selected")
             checkpoint(changed)
+        }
+
+        /** Persist original admission before accepting any network bytes; no public destination yet. */
+        fun prepareAutomatic(owner: TransferOwner, session: String, localDevice: String,
+            terminal: (String) -> Boolean) {
+            checkOpen()
+            check(owner.accountId == binding.localAccount && binding.peerAccount == binding.localAccount &&
+                localDevice != binding.peerDevice && localDevice.matches(Regex("[0-9a-f]{64}")))
+            require(session.isNotBlank() && session.length <= 256)
+            val existing = checkedAutomatic(journal)
+            val auto = existing ?: JSONObject().put("kind", if (destinationUri != null) "existing" else
+                if (Build.VERSION.SDK_INT >= 29) "media" else "legacy")
+                .put("marker", UUID.randomUUID().toString().replace("-", ""))
+                .put("local_device", localDevice).put("phase", if (destinationUri != null) "existing" else "receiving")
+                .put("attempts", JSONArray()).put("publish_name", JSONObject.NULL)
+                .put("temp_dev", JSONObject.NULL).put("temp_ino", JSONObject.NULL)
+            check(auto.transferString("local_device") == localDevice)
+            val attempts = auto.getJSONArray("attempts")
+            for (index in 0 until attempts.length()) {
+                val previous = attempts.getJSONObject(index).transferString("session")
+                check(previous != session) { "The original automatic Accept was already reserved; do not replay" }
+                check(terminal(previous)) { "The previous original receive session has not retired" }
+            }
+            // Validate destination availability before admission, but allocate only after the complete hash.
+            when (auto.transferString("kind")) {
+                "media" -> check(Build.VERSION.SDK_INT >= 29 && Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED)
+                "legacy" -> legacyDownloads()
+            }
+            val next = JSONObject(auto.toString())
+            next.getJSONArray("attempts").put(JSONObject().put("session", session).put("provider", owner.providerGeneration)
+                .put("generation", owner.accountGeneration))
+            checkpoint(copyJournal().put("schema", 2).put("automatic", next))
         }
 
         fun append(offset: Long, bytes: ByteArray) {
@@ -258,6 +319,14 @@ internal class SafTransferStorage(context: Context,
         fun finish(cancelled: () -> Boolean = { false }): SavedDocument = ioOperation { io ->
             val stop = { io.cancelled.get() || cancelled() }
             checkOpen()
+            val automatic = checkedAutomatic(journal)
+            if (automatic != null && automatic.transferString("kind") != "existing") {
+                if (committed) return@ioOperation SavedDocument(checkNotNull(destinationUri), journal.getString("destination_name"))
+                check(nextOffset == binding.offer.size && hashFile(stage, binding.offer.size, stop).second == binding.offer.sha256) {
+                    "Received automatic file checksum differs or is incomplete"
+                }
+                return@ioOperation finishAutomatic(io, stop)
+            }
             val uri = Uri.parse(destinationUri ?: error("Choose a new destination document first"))
             if (committed) return@ioOperation SavedDocument(uri.toString(), journal.getString("destination_name"))
             check(nextOffset == binding.offer.size) { "Transfer is incomplete" }
@@ -313,6 +382,169 @@ internal class SafTransferStorage(context: Context,
             }
         }
 
+        private fun automaticRecord() = checkNotNull(checkedAutomatic(journal))
+        private fun autoCheckpoint(phase: String, edit: JSONObject.() -> Unit = {}, destination: Uri? = null,
+            saved: Boolean = false, name: String? = null) {
+            val auto = JSONObject(automaticRecord().toString()).put("phase", phase).apply(edit)
+            val next = copyJournal().put("automatic", auto)
+            if (destination != null) next.put("destination_uri", destination.toString())
+                .put("destination_name", checkNotNull(name)).put("state", if (saved) "saved" else "commit_pending")
+            checkpoint(next)
+        }
+
+        private fun finishAutomatic(io: OwnedIo, stop: () -> Boolean): SavedDocument {
+            return if (automaticRecord().transferString("kind") == "media") {
+                if (Build.VERSION.SDK_INT >= 29) finishMedia(io, stop)
+                else error("The original scoped Downloads destination requires Android 10 or newer")
+            } else finishLegacy(io, stop)
+        }
+
+        @androidx.annotation.RequiresApi(29)
+        private fun finishMedia(io: OwnedIo, stop: () -> Boolean): SavedDocument {
+            val pendingName = "mysync-${automaticRecord().transferString("marker")}.part"
+            val fresh = automaticRecord().transferString("phase") == "receiving"
+            if (fresh) autoCheckpoint("allocating")
+            if (automaticRecord().transferString("phase") == "allocating") {
+                checkCancellation(stop)
+                // On recovery adopt only the one exact app-owned marker; absence
+                // after an uncertain insert is not authorization to insert again.
+                val pending = findMediaMarker(pendingName, io)
+                val uri = if (pending != null) pending else {
+                    check(fresh) { "The original Downloads reservation is not confirmed" }
+                    resolver.insert(mediaCollection(), ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, pendingName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, DOWNLOAD_PATH)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }) ?: error("Downloads reservation unavailable")
+                }
+                val selected = mediaRow(uri, io)
+                check(selected.pending && selected.name == pendingName)
+                requireEmptyDocument(uri, io)
+                autoCheckpoint("allocated", destination = uri, name = selected.name)
+            }
+            val uri = Uri.parse(checkNotNull(destinationUri))
+            var row = mediaRow(uri, io)
+            var phase = automaticRecord().transferString("phase")
+            var verifiedInThisCall = false
+            if (phase == "allocated") {
+                check(row.pending && row.name == pendingName)
+                requireEmptyDocument(uri, io); checkCancellation(stop)
+                autoCheckpoint("writing")
+                val descriptor = io.track(resolver.openFileDescriptor(uri, "wa", io.signal) ?: error("Downloads stream unavailable"))
+                io.track(ParcelFileDescriptor.AutoCloseOutputStream(descriptor)).use { output ->
+                    val st = Os.fstat(descriptor.fileDescriptor)
+                    check(OsConstants.S_ISREG(st.st_mode) && st.st_size == 0L)
+                    copyStage(stage, output, stop); output.flush(); syncProviderDescriptor(descriptor.fileDescriptor)
+                }
+                phase = "writing"
+            }
+            if (phase == "writing") {
+                // Recovery from an uncertain write reads only; never append again.
+                check(row.pending && row.name == pendingName)
+                checkReadback(openInput(uri, io), stop)
+                autoCheckpoint("verified"); phase = "verified"; verifiedInThisCall = true
+            }
+            if (phase == "verified") {
+                check(row.pending && row.name == pendingName)
+                if (!verifiedInThisCall) checkReadback(openInput(uri, io), stop)
+                checkCancellation(stop)
+                // The native MediaStore renames this exact owned item, choosing a
+                // unique display path if necessary. Never open any name-based target.
+                autoCheckpoint("publishing")
+                check(resolver.update(uri, ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, binding.offer.fileName)
+                    val extension = binding.offer.fileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+                    put(MediaStore.MediaColumns.MIME_TYPE, android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(extension) ?: "application/octet-stream")
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }, null, null) == 1)
+                phase = "publishing"
+            }
+            check(phase == "publishing")
+            // Publication recovery is read-only and original URI-bound. The provider
+            // may move the backing object on rename: verify the final published bytes.
+            row = mediaRow(uri, io)
+            check(!row.pending && row.name != pendingName && validTransferFileName(row.name)) { "Downloads publication is unconfirmed" }
+            checkReadback(openInput(uri, io), stop)
+            autoCheckpoint("published", destination = uri, saved = true, name = row.name)
+            return SavedDocument(uri.toString(), row.name)
+        }
+
+        private fun finishLegacy(io: OwnedIo, stop: () -> Boolean): SavedDocument {
+            check(Build.VERSION.SDK_INT < 29)
+            val root = legacyDownloads()
+            val temp = File(root, ".mysync-${automaticRecord().transferString("marker")}.part")
+            val fresh = automaticRecord().transferString("phase") == "receiving"
+            if (fresh) autoCheckpoint("allocating")
+            if (automaticRecord().transferString("phase") == "allocating") {
+                checkCancellation(stop)
+                if (fresh) {
+                    val fd = Os.open(temp.path, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or OsConstants.O_NOFOLLOW, 384)
+                    FileOutputStream(fd).use { it.fd.sync() }; syncPrivateDirectory(root)
+                }
+                val st = legacyStat(temp)
+                check(st.st_size == 0L)
+                autoCheckpoint("allocated", edit = { put("temp_dev", st.st_dev); put("temp_ino", st.st_ino) },
+                    destination = Uri.fromFile(temp), name = temp.name)
+            }
+            val identity = automaticRecord()
+            fun same(file: File): Boolean {
+                val st = legacyStat(file)
+                return st.st_dev == identity.transferLong("temp_dev") && st.st_ino == identity.transferLong("temp_ino")
+            }
+            check(same(temp))
+            var phase = automaticRecord().transferString("phase")
+            var verifiedInThisCall = false
+            if (phase == "allocated") {
+                check(legacyStat(temp).st_size == 0L); checkCancellation(stop); autoCheckpoint("writing")
+                val fd = Os.open(temp.path, OsConstants.O_WRONLY or OsConstants.O_APPEND or OsConstants.O_NOFOLLOW, 0)
+                FileOutputStream(fd).use { output ->
+                    val st = Os.fstat(fd); check(st.st_dev == identity.transferLong("temp_dev") && st.st_ino == identity.transferLong("temp_ino") && st.st_size == 0L)
+                    copyStage(stage, output, stop); output.fd.sync()
+                }
+                phase = "writing"
+            }
+            if (phase == "writing") {
+                check(same(temp)); checkReadback(io.track(FileInputStream(temp)), stop)
+                autoCheckpoint("verified"); phase = "verified"; verifiedInThisCall = true
+            }
+            if (phase == "verified") {
+                if (!verifiedInThisCall) checkReadback(io.track(FileInputStream(temp)), stop)
+                var index = 0
+                while (true) {
+                    checkCancellation(stop)
+                    val target = File(root, collisionName(binding.offer.fileName, index++))
+                    autoCheckpoint("publishing", edit = { put("publish_name", target.name) })
+                    try {
+                        // Hard-link publication is atomic and cannot replace an existing path.
+                        // Unsupported emulated filesystems fail closed; no unsafe rename fallback.
+                        Os.link(temp.path, target.path); syncPrivateDirectory(root)
+                        break
+                    } catch (failure: ErrnoException) {
+                        if (failure.errno != OsConstants.EEXIST) throw failure
+                        autoCheckpoint("verified", edit = { put("publish_name", JSONObject.NULL) })
+                    }
+                }
+                phase = "publishing"
+            }
+            check(phase == "publishing")
+            val name = automaticRecord().transferString("publish_name")
+            check(validTransferFileName(name))
+            val target = File(root, name)
+            check(same(target)); checkReadback(io.track(FileInputStream(target)), stop)
+            val uri = Uri.fromFile(target)
+            autoCheckpoint("published", destination = uri, saved = true, name = name)
+            // After durable publication retire only our exact temp hardlink; no user file is removed.
+            if (same(temp)) { Os.remove(temp.path); syncPrivateDirectory(root) }
+            return SavedDocument(uri.toString(), name)
+        }
+
+        private fun checkReadback(input: java.io.InputStream, stop: () -> Boolean) {
+            val actual = input.use { hashStream(it, binding.offer.size, stop) }
+            check(actual.first == binding.offer.size && actual.second == binding.offer.sha256) { "Automatic destination readback differs" }
+        }
+
         private fun checkOpen() { check(!closed && !poisoned) { "Close and reopen this transfer before continuing" } }
         private fun copyJournal(): JSONObject = JSONObject(journal.toString())
         private fun checkpoint(changed: JSONObject) {
@@ -320,6 +552,85 @@ internal class SafTransferStorage(context: Context,
             catch (failure: Throwable) { poisoned = true; throw failure }
         }
         override fun close() { if (!closed) { closed = true; lock.close() } }
+    }
+
+    private data class MediaRow(val name: String, val pending: Boolean)
+    @androidx.annotation.RequiresApi(29)
+    private fun mediaCollection(): Uri = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    @androidx.annotation.RequiresApi(29)
+    @Suppress("DEPRECATION")
+    private fun mediaRow(uri: Uri, io: OwnedIo): MediaRow {
+        val id = ContentUris.parseId(uri)
+        check(id >= 0 && uri == ContentUris.withAppendedId(mediaCollection(), id))
+        return resolver.query(MediaStore.setIncludePending(uri), arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.IS_PENDING,
+            MediaStore.MediaColumns.OWNER_PACKAGE_NAME, MediaStore.MediaColumns.RELATIVE_PATH), null, null, null, io.signal)
+            ?.let(io::track)?.use { cursor ->
+                check(cursor.moveToFirst() && cursor.getString(2) == context.packageName && cursor.getString(3) == DOWNLOAD_PATH)
+                val row = MediaRow(cursor.getString(0), cursor.getInt(1) == 1)
+                check(!cursor.moveToNext()); row
+            } ?: error("The original owned Downloads row is unavailable")
+    }
+    @androidx.annotation.RequiresApi(29)
+    @Suppress("DEPRECATION")
+    private fun findMediaMarker(name: String, io: OwnedIo): Uri? {
+        val collection = mediaCollection()
+        val cursor = resolver.query(MediaStore.setIncludePending(collection), arrayOf(android.provider.BaseColumns._ID),
+            "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.IS_PENDING}=1 AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?",
+            arrayOf(name, DOWNLOAD_PATH, context.packageName), null, io.signal) ?: error("Downloads reservation lookup unavailable")
+        return io.track(cursor).use {
+            if (!it.moveToFirst()) null else ContentUris.withAppendedId(collection, it.getLong(0)).also { _ -> check(!it.moveToNext()) }
+        }
+    }
+    // Android 9 has no scoped Downloads collection. Retain the file in the app-owned
+    // external Download/MySync folder; never request broad legacy storage permission.
+    private fun legacyDownloads(): File {
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: error("App Downloads storage is unavailable")
+        val path = File(base, "MySync")
+        check(path.isDirectory || path.mkdir()); check(path.canonicalFile == path.absoluteFile)
+        return path
+    }
+    private fun legacyStat(file: File): android.system.StructStat {
+        check(file.absoluteFile == file.canonicalFile && file.parentFile == legacyDownloads())
+        return Os.lstat(file.path).also { check(OsConstants.S_ISREG(it.st_mode)) }
+    }
+    private fun requireReceiveDestination(uri: Uri, auto: JSONObject?, name: String?) {
+        if (auto?.transferString("kind") == "legacy") {
+            check(name != null && validTransferFileName(name))
+            check(uri == Uri.fromFile(File(legacyDownloads(), name)))
+        } else requireDocumentUri(uri)
+    }
+    private fun checkedAutomatic(saved: JSONObject): JSONObject? {
+        val keys = setOf("schema", "binding", "next_offset", "prefix_sha256", "state", "destination_uri", "destination_name")
+        val schema = saved.get("schema")
+        check(schema == 1 || schema == 2)
+        check(saved.keys().asSequence().toSet() == if (schema == 1) keys else keys + "automatic")
+        if (schema == 1) return null
+        val auto = saved.getJSONObject("automatic")
+        check(auto.keys().asSequence().toSet() == setOf("kind", "marker", "local_device", "phase", "attempts", "publish_name", "temp_dev", "temp_ino"))
+        check(auto.transferString("kind") in setOf("media", "legacy", "existing") && auto.transferString("marker").matches(Regex("[0-9a-f]{32}")) &&
+            auto.transferString("local_device").matches(Regex("[0-9a-f]{64}")))
+        check(auto.transferString("phase") in setOf("existing", "receiving", "allocating", "allocated", "writing", "verified", "publishing", "published"))
+        val kind = auto.transferString("kind")
+        val phase = auto.transferString("phase")
+        val state = saved.transferString("state")
+        val destination = saved.optionalString("destination_uri")
+        if (kind == "existing") check(phase == "existing" && destination != null)
+        else when (phase) {
+            "receiving", "allocating" -> check(state == "receiving" && destination == null)
+            "allocated", "writing", "verified", "publishing" -> check(state == "commit_pending" && destination != null)
+            "published" -> check(state == "saved" && destination != null)
+            else -> error("Invalid automatic publication phase")
+        }
+        val attempts = auto.getJSONArray("attempts"); val ids = hashSetOf<String>()
+        check(attempts.length() > 0)
+        for (i in 0 until attempts.length()) {
+            val row = attempts.getJSONObject(i)
+            check(row.keys().asSequence().toSet() == setOf("session", "provider", "generation"))
+            val id = row.transferString("session")
+            check(id.isNotBlank() && id.length <= 256 && ids.add(id) && row.transferString("provider").matches(Regex("[0-9a-f]{64}")))
+            row.transferLong("generation")
+        }
+        return auto
     }
 
     private fun documentName(uri: Uri, io: OwnedIo): String = resolver.query(uri,

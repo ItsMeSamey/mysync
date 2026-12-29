@@ -13,6 +13,7 @@ struct ApprovedPairing {
 
 pub(crate) struct OwnedMeshPair {
     private_enrollment_fixture: bool,
+    control_file_fixture: bool,
     pair: OwnedGoodputPair,
     temporary_started: bool,
     temporary_index: usize,
@@ -38,6 +39,7 @@ impl OwnedMeshPair {
         Ok(Self {
             pair: OwnedGoodputPair::new()?,
             private_enrollment_fixture: false,
+            control_file_fixture: false,
             temporary_started: false,
             temporary_index: 2,
             runtime_backed: false,
@@ -65,6 +67,15 @@ impl OwnedMeshPair {
             return Err("enrollment fixture must be selected before setup".into());
         }
         self.private_enrollment_fixture = true;
+        Ok(())
+    }
+    /// Test-only actual provider directory layout for the native Control
+    /// actor. The original enrolled inviter still owns the real account.
+    pub(crate) fn enable_control_file_fixture(&mut self) -> Result<(), String> {
+        if !self.pair.startups.is_empty() || self.pair.shutdown_started || self.control_file_fixture {
+            return Err("Control file fixture must be selected before setup".into());
+        }
+        self.control_file_fixture = true;
         Ok(())
     }
     pub(crate) fn pair(&self) -> &OwnedGoodputPair {
@@ -126,8 +137,12 @@ impl OwnedMeshPair {
             .clone();
         let device_id = hex::encode(network.local_public_key());
         let account_id = hex::encode(peeroxide::KeyPair::from_seed(seed).public_key);
+        let mut provider_root = self.pair.root.join(format!("provider-{index}"));
+        if self.control_file_fixture && index == 0 {
+            provider_root = provider_root.join("accounts").join(&account_id);
+        }
         let service = CenteralService::open_with_state_key(
-            self.pair.root.join(format!("provider-{index}")),
+            provider_root,
             Some(derive_state_key(&seed)),
         )?
         .with_network(network)

@@ -377,6 +377,8 @@ impl RetainedSession {
 }
 mod control;
 pub use control::*;
+mod control_file;
+pub use control_file::*;
 mod folders;
 pub use folders::*;
 

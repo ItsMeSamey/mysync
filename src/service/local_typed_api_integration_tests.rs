@@ -421,3 +421,366 @@ async fn actual_control_mode5_public_abi_paired_and_owner_generation() {
         Err(_) => panic!("Control paired fixture deadline"),
     }
 }
+
+// Append to src/service/local_typed_api_integration_tests.rs after the
+// existing mode5 fixture. Exact real provider/receiver; no mock transport.
+#[cfg(feature = "desktop-native-control-file")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires exact verified /usr/bin/control C probe and isolated actual encrypted pair"]
+async fn actual_control_file_mode6_7_public_abi_paired() {
+    use crate::service::loopback_goodput::paired_fixture::OwnedMeshPair;
+    use centeral_sdk::{
+        file_transfer::{PROTOCOL, TransferOffer},
+        protocol::Event,
+    };
+    use std::os::unix::fs::MetadataExt;
+    const APP: &str = crate::direct_file_sender::APP_ID;
+    struct Provider {
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        join: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    }
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+    }
+    impl Provider {
+        async fn start(path: &Path, service: CenteralService) -> Result<Self, String> {
+            let server = centeral_sdk::Server::bind(path, service)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let join = tokio::spawn(async move {
+                server
+                    .run_until(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            Ok(Self {
+                stop: Some(stop),
+                join: Some(join),
+            })
+        }
+        async fn close(&mut self) -> Result<(), String> {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(join) = self.join.as_mut() {
+                tokio::time::timeout(Duration::from_secs(15), join)
+                    .await
+                    .map_err(|_| "provider stop deadline".to_string())?
+                    .map_err(|e| e.to_string())??;
+                self.join.take();
+            }
+            Ok(())
+        }
+    }
+    #[derive(Clone)]
+    struct Probe {
+        path: PathBuf,
+        library: PathBuf,
+        loaded: PathBuf,
+        runtime: PathBuf,
+        account: String,
+        local: String,
+        peer: String,
+        digest: String,
+    }
+    impl Probe {
+        fn command(&self) -> Command {
+            let mut c = Command::new(&self.path);
+            c.env_clear()
+                .env("XDG_RUNTIME_DIR", &self.runtime)
+                .env("LD_LIBRARY_PATH", &self.library)
+                .env("MYSYNC_EXPECTED_LIBRARY", &self.loaded)
+                .env("MYSYNC_EXPECTED_ACCOUNT", &self.account)
+                .env("MYSYNC_EXPECTED_LOCAL", &self.local)
+                .env("MYSYNC_EXPECTED_OTHER", &self.peer)
+                .env("MYSYNC_EXPECTED_SHA", &self.digest);
+            c
+        }
+        fn verify_child(&self, c: &Child) -> Result<(), String> {
+            if std::fs::read_link(format!("/proc/{}/exe", c.id())).map_err(|e| e.to_string())?
+                != self.path
+            {
+                return Err("actual Control principal changed".into());
+            }
+            Ok(())
+        }
+    }
+    async fn marker(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        expected: &str,
+    ) -> Result<(), String> {
+        let actual = tokio::time::timeout(Duration::from_secs(100), rx.recv())
+            .await
+            .map_err(|_| "Control file marker deadline".to_string())?
+            .ok_or("Control file probe ended before marker")?;
+        if actual.trim() != expected {
+            return Err(format!("Unexpected Control file marker: {actual:?}"));
+        }
+        Ok(())
+    }
+    async fn exercise(pair: &mut OwnedMeshPair) -> Result<(), String> {
+        pair.enable_control_file_fixture()?;
+        pair.setup().await?;
+        let sender = pair.service(0)?;
+        let peer = pair.service(1)?;
+        let (account, local) = {
+            let s = sender.state.lock().await;
+            (s.local_public_key.clone(), s.current_device_id.clone())
+        };
+        let remote = {
+            let s = peer.state.lock().await;
+            assert_eq!(s.local_public_key, account);
+            s.current_device_id.clone()
+        };
+        assert_ne!(local, remote);
+        // Both original peer registrations are actual and independently local.
+        let source_client = pair.pair().client(0, APP).await?;
+        let receiver = pair.pair().client(1, APP).await?;
+        for client in [&source_client, &receiver] {
+            client
+                .register_app("Centeral file transfers", vec![PROTOCOL.into()])
+                .await
+                .map_err(|e| e.to_string())?;
+            let registration = client
+                .app_registration_binding()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("actual file registration absent")?;
+            assert_eq!(registration.app.id, APP);
+            assert_eq!(registration.app.protocols, vec![PROTOCOL.to_owned()]);
+        }
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+        let destination = root.path().join("received");
+        std::fs::create_dir(&destination).map_err(|e| e.to_string())?;
+        let path = PathBuf::from("/usr/bin/control");
+        for item in ["/", "/usr", "/usr/bin", "/usr/bin/control"] {
+            let m = std::fs::symlink_metadata(item).map_err(|e| e.to_string())?;
+            assert_eq!(m.uid(), 0);
+            assert_eq!(m.mode() & 0o022, 0);
+            assert!(!m.file_type().is_symlink());
+        }
+        assert_eq!(std::fs::canonicalize(&path).unwrap(), path);
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&path).unwrap())),
+            std::env::var("MYSYNC_CONTROL_FILE_PROBE_SHA").unwrap()
+        );
+        let library = PathBuf::from(std::env::var_os("MYSYNC_ABI_LIBRARY_DIR").unwrap());
+        let loaded = std::fs::canonicalize(library.join("libmysync.so.1")).unwrap();
+        assert!(loaded.starts_with(std::fs::canonicalize(&library).unwrap()));
+        assert_eq!(
+            hex::encode(Sha256::digest(std::fs::read(&loaded).unwrap())),
+            std::env::var("MYSYNC_ABI_LIBRARY_SHA").unwrap()
+        );
+        let bytes: Vec<u8> = (0..70_001).map(|n| (n % 251) as u8).collect();
+        let probe = Probe {
+            path,
+            library,
+            loaded,
+            runtime: runtime.clone(),
+            account: account.clone(),
+            local: local.clone(),
+            peer: remote.clone(),
+            digest: hex::encode(Sha256::digest(&bytes)),
+        };
+        let endpoint = runtime.join("centeral/endpoint.json");
+        let mut original = Provider::start(&endpoint, sender.clone()).await?;
+        let (mut peer_result, mut child_result) = (None, None);
+        let result = AssertUnwindSafe(async {
+            let receiver_task = {
+                let receiver = receiver.clone();
+                let destination = destination.clone();
+                let account = account.clone();
+                let local = local.clone();
+                let bytes = bytes.clone();
+                tokio::spawn(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(100),
+                        crate::direct_file_sender::tests::receive_one(
+                            &receiver,
+                            destination,
+                            account,
+                            local,
+                            bytes,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| "actual receiver deadline".to_string())?
+                })
+            };
+            peer_result = Some(receiver_task);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (advance, next) = std::sync::mpsc::channel::<()>();
+            let worker_probe = probe.clone();
+            let child = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut child = OwnedChild(
+                    worker_probe
+                        .command()
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .map_err(|e| e.to_string())?,
+                );
+                worker_probe.verify_child(&child.0)?;
+                let mut stdout =
+                    BufReader::new(child.0.stdout.take().ok_or("probe stdout absent")?);
+                let mut stdin = child.0.stdin.take().ok_or("probe stdin absent")?;
+                loop {
+                    let mut line = String::new();
+                    if stdout.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                        break;
+                    }
+                    let pause =
+                        matches!(line.trim(), "second_retained" | "original_cancel_durable");
+                    tx.send(line).map_err(|_| "original probe parent retired")?;
+                    if pause {
+                        next.recv_timeout(Duration::from_secs(100))
+                            .map_err(|_| "original probe wait deadline")?;
+                        stdin
+                            .write_all(b"x")
+                            .and_then(|_| stdin.flush())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                if !child.0.wait().map_err(|e| e.to_string())?.success() {
+                    return Err("actual Control file probe failed".into());
+                }
+                Ok(())
+            });
+            child_result = Some(child);
+            marker(&mut rx, "first_admitted").await?;
+            marker(&mut rx, "first_durable_completed").await?;
+            peer_result
+                .as_mut()
+                .unwrap()
+                .await
+                .map_err(|e| e.to_string())??;
+            peer_result.take();
+            assert_eq!(
+                std::fs::read(destination.join("received.bin")).map_err(|e| e.to_string())?,
+                bytes
+            );
+            marker(&mut rx, "second_retained").await?;
+            // A different real kernel-authenticated Control process may
+            // inspect exact status, but cannot cancel the original actor.
+            let other = probe.clone();
+            let other_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut child = OwnedChild(
+                    other
+                        .command()
+                        .arg("other")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit())
+                        .spawn()
+                        .map_err(|e| e.to_string())?,
+                );
+                other.verify_child(&child.0)?;
+                let mut stdout =
+                    BufReader::new(child.0.stdout.take().ok_or("other stdout absent")?);
+                let mut line = String::new();
+                stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+                if line.trim() != "other_ready" {
+                    return Err("other process readiness missing".into());
+                }
+                let mut stdin = child.0.stdin.take().ok_or("other stdin absent")?;
+                stdin
+                    .write_all(b"x")
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| e.to_string())?;
+                line.clear();
+                stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+                if line.trim() != "other_status_allowed_cancel_refused"
+                    || !child.0.wait().map_err(|e| e.to_string())?.success()
+                {
+                    return Err("other process original cancel admission invalid".into());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            other_result?;
+            advance.send(()).map_err(|_| "original command retired")?;
+            marker(&mut rx, "original_cancel_durable").await?;
+            // The real peer's event ledger must contain exactly one first
+            // offer despite the duplicate Start; no fabricated receipt.
+            let events = receiver
+                .poll_events(0, 64)
+                .await
+                .map_err(|e| e.to_string())?;
+            let first = events
+                .iter()
+                .filter(|row| match &row.event {
+                    Event::SessionRequested(session)
+                        if session.protocol == PROTOCOL && session.owner_app == APP =>
+                    {
+                        TransferOffer::from_metadata(&session.metadata)
+                            .is_ok_and(|offer| offer.id == "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(first, 1);
+            original.close().await?;
+            let mut successor = Provider::start(&endpoint, sender.clone()).await?;
+            let successor_result = async {
+                advance.send(()).map_err(|_| "original command retired")?;
+                marker(&mut rx, "old_provider_generation_refused").await?;
+                marker(&mut rx, "successor_exact_durable_status_only").await?;
+                child_result
+                    .as_mut()
+                    .unwrap()
+                    .await
+                    .map_err(|e| e.to_string())??;
+                child_result.take();
+                Ok::<(), String>(())
+            }
+            .await;
+            successor.close().await?;
+            successor_result?;
+            println!(
+                "ACTUAL_CONTROL_FILE_MODE6_7_ORIGINAL_FD_ENCRYPTED_PAIR_CANCEL_AND_SUCCESSOR_PASS"
+            );
+            Ok::<(), String>(())
+        })
+        .catch_unwind()
+        .await;
+        if let Some(mut task) = peer_result {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+        // Dropping the parent signal sender above releases the original
+        // blocking child's bounded wait; join before cleaning the pair.
+        if let Some(mut task) = child_result {
+            let _ = tokio::time::timeout(Duration::from_secs(110), &mut task).await;
+        }
+        original.close().await?;
+        match result {
+            Ok(r) => r,
+            Err(_) => Err("actual Control file paired fixture panicked".into()),
+        }
+    }
+    let mut pair = OwnedMeshPair::new().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(350),
+        AssertUnwindSafe(exercise(&mut pair)).catch_unwind(),
+    )
+    .await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(60), pair.cleanup()).await;
+    assert!(matches!(cleanup, Ok(Ok(()))) && pair.owned_remaining().is_empty());
+    match result {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => panic!("actual Control file fixture: {error}"),
+        Ok(Err(_)) => panic!("actual Control file fixture panicked"),
+        Err(_) => panic!("actual Control file fixture deadline"),
+    }
+}

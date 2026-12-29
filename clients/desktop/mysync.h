@@ -157,6 +157,31 @@ mysync_status mysync_v1_folder_browse_request(const mysync_folder_browse *, mysy
 mysync_status mysync_v1_folder_browse_ack(const mysync_folder_browse *, mysync_cancel *, uint64_t request_id,mysync_folder_frame **);
 mysync_status mysync_v1_folder_browse_close(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **);
 void mysync_v1_folder_browse_free(mysync_folder_browse *);
+/* Control linked-file actor (modes 6/7; separate from portable sync).
+ * Every call uses the original verified client generation and a distinct
+ * one-use cancellation token. Start borrows the exact original regular
+ * readable source fd until return; it never closes or reopens caller data.
+ * OK from Start/Cancel means original actor admission/cancel request only,
+ * not receiver completion. Unknown or cancellation after admission requires
+ * status of the original offer; never replay or allocate another offer.
+ * Roster device name/platform slices are borrowed until roster_free.
+ * A durable receipt only establishes its exact explicit phase. */
+typedef struct mysync_control_file_roster mysync_control_file_roster;
+typedef struct { uint8_t id[64]; mysync_slice name,platform; uint8_t local; } mysync_control_file_device;
+typedef struct { uint8_t offer_id[32],account[64],device[64]; uint64_t size; uint8_t sha256[64]; uint64_t acknowledged; uint32_t phase; } mysync_control_file_receipt;
+typedef struct { uint32_t kind; uint8_t offer_id[32],cancellation_requested,cancellation_dispatched,has_receipt; mysync_control_file_receipt receipt; } mysync_control_file_observation;
+typedef struct { mysync_slice id,name; uint64_t size; mysync_slice sha256; } mysync_control_file_offer;
+enum { MYSYNC_CONTROL_FILE_RETAINED=1,MYSYNC_CONTROL_FILE_DURABLE=2 };
+enum { MYSYNC_CONTROL_FILE_PREPARED=0,MYSYNC_CONTROL_FILE_AWAITING_ACCEPTANCE=1,MYSYNC_CONTROL_FILE_SENDING=2,MYSYNC_CONTROL_FILE_FINISH_DISPATCHED=3,MYSYNC_CONTROL_FILE_RECEIVER_SAVED_CLEANUP_PENDING=4,MYSYNC_CONTROL_FILE_COMPLETED=5,MYSYNC_CONTROL_FILE_LOCAL_STOPPED_REMOTE_UNCONFIRMED=6,MYSYNC_CONTROL_FILE_UNRESOLVED=7 };
+mysync_status mysync_v1_control_file_roster(const mysync_client *,mysync_cancel *,mysync_control_file_roster **);
+size_t mysync_v1_control_file_roster_len(const mysync_control_file_roster *);
+mysync_status mysync_v1_control_file_roster_owner(const mysync_control_file_roster *,uint8_t (*out)[64]);
+mysync_status mysync_v1_control_file_roster_device(const mysync_control_file_roster *,size_t,mysync_control_file_device *);
+void mysync_v1_control_file_roster_free(mysync_control_file_roster *);
+mysync_status mysync_v1_control_file_review(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,uint8_t (*review)[64]);
+mysync_status mysync_v1_control_file_status(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice offer,mysync_control_file_observation *);
+mysync_status mysync_v1_control_file_start(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice review,const mysync_control_file_offer *,int source_fd);
+mysync_status mysync_v1_control_file_cancel(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice offer);
 #ifdef __cplusplus
 }
 #endif

@@ -52,3 +52,5 @@ An unset external directory retains required compressed notices in the package.
 This option does not remove installed-system files and is not for redistribution.
 
 The Linux package uses the existing `libmysync` identity (no second alias), and the provider remains `smallthingz.centeral`. For qualified specialized provider/client pairs, require exact matching capabilities: `mysync-ore1-keyboard=1` + `mysync-client-keyboard=1` (mode 4), `mysync-ore1-control-portable=1` + `mysync-client-control-portable=1` (mode 5), or `mysync-ore1-folder=1` + `mysync-client-folder=1` (modes 8/9/10). None of these declares modes 6/7 or wake v2. Generic ABI1 alone does not guarantee specialized symbols or a matching provider.
+
+Additional qualified pairs use `mysync-ore1-control-file=1` / `mysync-client-control-file=1`, `mysync-ore1-folder-wake=1` / `mysync-client-folder-wake=1` (plus folder v1), or `mysync-ore1-mail-owned=1` / `mysync-client-mail-owned=1` for ordinary mode11 including atomic seed. Symbols alone do not activate these capabilities; real provider proof is required. Dormant enrollment exports are not an ordinary mode11 capability.

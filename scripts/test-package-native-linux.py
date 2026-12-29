@@ -106,15 +106,21 @@ class NativePackageTests(unittest.TestCase):
         self.assertEqual(native.provider_capabilities(),[native.PROVIDER_CAPABILITY])
         for mode in modes:
             altered=copy.deepcopy(proof);del altered["modes"][mode]
+            for other,policy in native.MODE_POLICY.items():
+                if mode in policy.get("requires_modes",set()):altered["modes"].pop(other,None)
             native.verify_provider_api_proof(altered,receipt)
             self.assertNotIn(native.MODE_POLICY[mode]["provider"],native.provider_capabilities(altered))
         invalids=[]
         altered=copy.deepcopy(proof);altered["selected_features"].remove("desktop-native-control");invalids.append(altered)
         altered=copy.deepcopy(proof);altered["client_exports"].remove("control_portable_write");invalids.append(altered)
-        altered=copy.deepcopy(proof);altered["modes"]["control-file"]={};invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["modes"]["unsupported-mode"]={};invalids.append(altered)
         altered=copy.deepcopy(proof);altered["modes"]["folder"]["actual_folder_mode10"]=False;invalids.append(altered)
         altered=copy.deepcopy(proof);del altered["checks"]["actual_owned_listener_startup"];invalids.append(altered)
         altered=copy.deepcopy(proof);altered["client_header_sha256"]="invalid";invalids.append(altered)
+        altered=copy.deepcopy(proof);del altered["modes"]["folder"];invalids.append(altered)
+        altered=copy.deepcopy(proof);altered["canonical_routes"]={"wikidict":dict.fromkeys(native.CANONICAL_ROUTE_CHECKS["wikidict"],True)}
+        native.verify_provider_api_proof(altered,receipt)
+        altered["canonical_routes"]["wikidict"]["foreign_scope_refusal"]=False;invalids.append(altered)
         for bad in invalids:
             with self.assertRaises(ValueError): native.verify_provider_api_proof(bad,receipt)
 

@@ -39,7 +39,8 @@ FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 UNIFIED_FEATURES = FEATURES | {"desktop-owned-data"}
 # Selected desktop-only specialized source features. Keyboard mode4 is part
 # of desktop-owned-data; typed-keyboard-broker is Android-only and forbidden.
-SPECIALIZED_SOURCE_FEATURES = {"desktop-native-control", "desktop-native-folder"}
+SPECIALIZED_SOURCE_FEATURES = {"desktop-native-control", "desktop-native-folder",
+                               "desktop-native-control-file", "desktop-native-mail", "reviewed-read-wake"}
 MODE_POLICY = {
     "keyboard": {"feature": "desktop-owned-data", "provider": "mysync-ore1-keyboard=1", "client": "mysync-client-keyboard=1",
                  "exports": {"keyboard_offer"}, "checks": {"actual_keyboard_principal", "actual_typed_offer", "original_owner_refusal"}},
@@ -49,7 +50,17 @@ MODE_POLICY = {
     "folder": {"feature": "desktop-native-folder", "provider": "mysync-ore1-folder=1", "client": "mysync-client-folder=1",
                "exports": {"folder_browse_ack", "folder_browse_catalog_next", "folder_browse_close", "folder_browse_free", "folder_browse_open", "folder_browse_refresh", "folder_browse_request", "folder_browse_select", "folder_frame_free", "folder_frame_header", "folder_frame_raw", "folder_host_free", "folder_host_next", "folder_host_open", "folder_host_reply", "folder_request"},
                "checks": {"actual_folder_mode8", "actual_folder_mode9", "actual_folder_mode10", "original_owner_refusal", "cancel_without_replay", "actual_folder_roundtrip"}},
+    "control-file": {"feature": "desktop-native-control-file", "provider": "mysync-ore1-control-file=1", "client": "mysync-client-control-file=1",
+                     "exports": {"control_file_roster", "control_file_roster_len", "control_file_roster_owner", "control_file_roster_device", "control_file_roster_free", "control_file_review", "control_file_status", "control_file_start", "control_file_cancel"},
+                     "checks": {"actual_control_file_principal", "original_unlinked_fd", "actual_encrypted_peer_save", "duplicate_offer_before_after_durable_refused", "other_process_status_allowed_cancel_refused", "actual_original_cancel_durable", "provider_generation_refusal", "same_original_durable_successor"}},
+    "folder-wake": {"feature": "reviewed-read-wake", "provider": "mysync-ore1-folder-wake=1", "client": "mysync-client-folder-wake=1",
+                    "exports": {"folder_browse_open_v2", "folder_browse_wake"}, "requires_modes": {"folder"},
+                    "checks": {"actual_folder_v2_principal", "actual_previous_provider_retired", "actual_reviewed_wake_route", "actual_original_same_owner_read", "cancel_without_replay", "provider_generation_refusal"}},
+    "mail-owned": {"feature": "desktop-native-mail", "provider": "mysync-ore1-mail-owned=1", "client": "mysync-client-mail-owned=1",
+                   "exports": {"mail_register_app", "mail_register_resource", "mail_get", "mail_put", "mail_seed_credentials", "mail_seal", "mail_open", "mail_devices", "mail_session", "mail_session_peer"},
+                   "checks": {"actual_mail_principal", "ordinary_fixed_resource_roundtrip", "only_current_writer", "foreign_writer_refusal", "atomic_seed_all_historical_absent", "conditional_seed_existing_no_overwrite", "actual_consumer_mode11"}},
 }
+CANONICAL_ROUTE_CHECKS = {"wikidict": {"actual_canonical_principal", "actual_own_resource_roundtrip", "foreign_scope_refusal"}}
 COMMON_RUNTIME_CHECKS = {"actual_kernel_peer_identity", "actual_ordinary_resource", "actual_roster", "cancel_without_replay", "provider_generation_refusal"}
 
 def unified_features(value=None):
@@ -860,7 +871,8 @@ def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
             "client_sha256", "client_soname", "checks"}
     is_specialized=proof.get("format")=="mysync.native-provider-api-proof.v2"
     if is_specialized:
-        exact_keys(proof, common|{"selected_features","client_header_sha256","client_exports","modes"},"provider API qualification")
+        exact_keys(proof, common|{"selected_features","client_header_sha256","client_exports","modes"}|
+                   ({"canonical_routes"} if "canonical_routes" in proof else set()),"provider API qualification")
     else:
         exact_keys(proof,common|{"capability"},"provider API qualification")
     require(proof["format"] in {"mysync.native-provider-api-proof.v1","mysync.native-provider-api-proof.v2"}
@@ -884,8 +896,14 @@ def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
         for mode,evidence in modes.items():
             policy=MODE_POLICY[mode]
             require(policy["feature"] in features and policy["exports"]<=set(exports),"Uncompiled specialized feature or missing actual ABI export")
+            require(policy.get("requires_modes",set()) <= modes.keys(),"Specialized mode lacks its qualified base capability")
             exact_keys(evidence,policy["checks"],"specialized actual runtime checks")
             require(all(value is True for value in evidence.values()),"Specialized actual provider/client proof incomplete")
+        routes=proof.get("canonical_routes",{})
+        require(isinstance(routes,dict) and routes.keys()<=CANONICAL_ROUTE_CHECKS.keys(),"Unknown canonical route proof")
+        for route,evidence in routes.items():
+            exact_keys(evidence,CANONICAL_ROUTE_CHECKS[route],"canonical actual runtime checks")
+            require(all(value is True for value in evidence.values()),"Canonical route qualification incomplete")
         checks|={"actual_owned_listener_startup","single_runtime_executable"}
     else:
         require(proof["capability"]==PROVIDER_CAPABILITY and features==UNIFIED_FEATURES,
@@ -1093,7 +1111,8 @@ def assemble_unified(args, receipt: dict) -> None:
                 "package": "smallthingz.centeral", "files": files,
                 "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof and not deferred_consumers,
                                   "qualified_consumers":sorted(qualified_consumers),"deferred_consumers":sorted(deferred_consumers)},
-                "provider_capabilities": provider_capabilities(proof), "local_package": local_package}
+                "provider_capabilities": provider_capabilities(proof),
+                "qualified_canonical_routes":sorted(proof.get("canonical_routes",{})) if proof else [], "local_package": local_package}
     if external_notice_record is not None:
         manifest["external_notice_record"] = external_notice_record
     manifest_path = runtime_licenses / "payload-manifest.json"

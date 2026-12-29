@@ -32,11 +32,11 @@ itself never starts, reloads or enables a service.
 Use the isolated, reviewed native source/projection/lock, actual public
 vendor, pinned shared UI and matching target toolchain. Build exactly one
 normal optimized product executable using defaults off and the tested opt-in
-`desktop-native-folder,desktop-native-control` (which include `desktop-owned-data` and `desktop-provider-owner`):
+`desktop-native-folder,desktop-native-control-file,desktop-native-mail,reviewed-read-wake` (which include `desktop-native-control`, `desktop-owned-data` and `desktop-provider-owner`):
 
 ```sh
 cargo build --release --locked --offline --target x86_64-unknown-linux-gnu \
-  -p centeral --no-default-features --features desktop-native-folder,desktop-native-control \
+  -p centeral --no-default-features --features desktop-native-folder,desktop-native-control-file,desktop-native-mail,reviewed-read-wake \
   --bin mysync --message-format json
 ```
 
@@ -45,7 +45,7 @@ locked workspace metadata without unused dependency resolution (`cargo metadata 
 
 ```sh
 cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p centeral \
-  --no-default-features --features desktop-native-folder,desktop-native-control --edges normal,build \
+  --no-default-features --features desktop-native-folder,desktop-native-control-file,desktop-native-mail,reviewed-read-wake --edges normal,build \
   --prefix none --format "{p}|{f}"
 ```
 

@@ -44,10 +44,7 @@ mod resource_wake;
 mod provider_continuity;
 mod runtime_slot;
 mod session_write;
-#[cfg_attr(
-    not(feature = "legacy-client-regressions"),
-    path = "streaming_unavailable.rs"
-)]
+#[cfg(feature = "legacy-client-regressions")]
 mod streaming;
 #[cfg(all(target_os = "android", feature = "android-exit-host"))]
 mod vpn_host;

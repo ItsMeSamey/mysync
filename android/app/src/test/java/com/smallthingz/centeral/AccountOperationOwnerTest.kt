@@ -52,7 +52,7 @@ class AccountOperationOwnerTest {
             }
             fun edit(value: String) {
                 if (operation == AccountOperation.Restore) drafts.editRecoveryKey(value)
-                else drafts.editInvite(value, fromScanner = true)
+                else drafts.editInvite(value)
             }
             fun value() = if (operation == AccountOperation.Restore) drafts.recoveryKey else drafts.invite
             fun dismiss() {
@@ -178,7 +178,6 @@ class AccountOperationOwnerTest {
                 assertFalse(drafts.restoreOpen)
                 assertEquals("", drafts.recoveryKey)
                 assertEquals("", drafts.invite)
-                assertFalse(drafts.scanned)
                 assertEquals(listOf(original, replacement), inputs.toList())
 
                 // Returning to the same signed-out identity is still a newer generation.
@@ -254,11 +253,10 @@ class AccountOperationOwnerTest {
             assertEquals(1, attempts.get())
 
             recreated.openJoin()
-            recreated.editInvite("fixture pairing payload", fromScanner = true)
+            recreated.editInvite("fixture pairing payload")
             val anotherActivity = onboardingDrafts(activityOwner())
             assertSame(recreated, anotherActivity)
             assertEquals("fixture pairing payload", anotherActivity.invite)
-            assertTrue(anotherActivity.scanned)
             assertFalse(anotherActivity.restoreOpen)
             assertEquals("", anotherActivity.recoveryKey)
 
@@ -271,7 +269,6 @@ class AccountOperationOwnerTest {
                 assertFalse(fresh.restoreOpen)
                 assertEquals("", fresh.recoveryKey)
                 assertEquals("", fresh.invite)
-                assertFalse(fresh.scanned)
             } finally { freshStore.clear() }
         } finally {
             release.countDown()
@@ -301,7 +298,6 @@ class AccountOperationOwnerTest {
             drafts.editInvite("fixture manual code")
             drafts.closeJoin()
             assertEquals("", drafts.invite)
-            assertFalse(drafts.scanned)
 
             drafts.openRestore()
             drafts.editRecoveryKey("3".repeat(64))
@@ -310,12 +306,11 @@ class AccountOperationOwnerTest {
             assertEquals("", drafts.recoveryKey)
             drafts.observeAccount(false, "")
             drafts.openJoin()
-            drafts.editInvite("fixture scanned payload", fromScanner = true)
+            drafts.editInvite("fixture scanned payload")
             drafts.observeAccount(false, "")
             assertEquals("fixture scanned payload", drafts.invite)
             drafts.observeAccount(true, "account-b")
             assertEquals("", drafts.invite)
-            assertFalse(drafts.scanned)
 
             drafts.observeAccount(false, "")
             drafts.openRestore()
@@ -327,16 +322,15 @@ class AccountOperationOwnerTest {
             // A callback holding the disposed owner cannot repopulate secrets.
             drafts.openRestore()
             drafts.editRecoveryKey("5".repeat(64))
-            drafts.editInvite("late fixture result", fromScanner = true)
+            drafts.editInvite("late fixture result")
             assertFalse(drafts.restoreOpen)
             assertEquals("", drafts.recoveryKey)
             assertEquals("", drafts.invite)
-            assertFalse(drafts.scanned)
         } finally { store.clear() }
     }
 
     @Test
-    fun scannedInviteCanSwitchToManualAndSubmitOnlyItsReplacementAfterRecreation() {
+    fun onlyReplacementInviteIsSubmittedAfterRecreation() {
         val store = androidx.lifecycle.ViewModelStore()
         fun activityOwner() = object : androidx.lifecycle.ViewModelStoreOwner {
             override val viewModelStore = store
@@ -354,14 +348,12 @@ class AccountOperationOwnerTest {
         try {
             awaitState(account) { it.identity == "" && it.operation == null }
             drafts.openJoin()
-            drafts.editInvite("fixture scanned payload", fromScanner = true)
+            drafts.editInvite("fixture scanned payload")
             val recreated = onboardingDrafts(activityOwner())
             assertSame(drafts, recreated)
-            assertTrue(recreated.scanned)
 
             // The explicit manual-entry action clears the scanned payload before editing.
             recreated.editInvite("")
-            assertFalse(recreated.scanned)
             assertEquals("", recreated.invite)
             val manualCode = "CNT-1111-2222-3333-4444-5555"
             recreated.editInvite(manualCode)
@@ -375,64 +367,15 @@ class AccountOperationOwnerTest {
             assertEquals(manualCode, submitted.poll())
             assertNull(submitted.poll())
             assertEquals(manualCode, afterAnotherRecreation.invite)
-            assertFalse(afterAnotherRecreation.scanned)
 
             // A failed attempt preserves only the replacement; Cancel discards it.
             afterAnotherRecreation.closeJoin()
             assertEquals("", afterAnotherRecreation.invite)
-            assertFalse(afterAnotherRecreation.scanned)
         } finally {
             subscription.close()
             account.close()
             store.clear()
         }
-    }
-
-    @Test
-    fun cameraRecoveryUsesSettingsOnlyWhenNeededAndReportsNavigationFailure() {
-        var granted = false
-        var scans = 0
-        var settings = 0
-        var failSettings = false
-        var failScanner = false
-        fun open(required: Boolean): String? = launchCameraRecovery(
-            settingsRequired = required,
-            hasPermission = { granted },
-            launchScanner = {
-                if (failScanner) throw IllegalStateException("scanner unavailable")
-                scans++
-            },
-            launchSettings = {
-                if (failSettings) throw IllegalStateException("settings unavailable")
-                settings++
-            },
-        )
-        // An ordinary first request still goes through the scanner's permission contract.
-        assertNull(open(false))
-        assertEquals(1, scans)
-        assertEquals(0, settings)
-        // A denied request with no rationale takes the explicit settings route, without a scan.
-        assertNull(open(true))
-        assertEquals(1, scans)
-        assertEquals(1, settings)
-        failSettings = true
-        assertEquals(
-            "Camera settings could not be opened. Enter the pairing code or try again.",
-            open(true),
-        )
-        assertEquals(1, scans)
-        assertEquals(1, settings)
-        // Permission may change while Settings is open; a fresh check makes Scan usable.
-        granted = true
-        assertNull(open(true))
-        assertEquals(2, scans)
-        assertEquals(1, settings)
-        failScanner = true
-        assertEquals(
-            "The QR scanner could not be opened. Enter the pairing code or try again.",
-            open(true),
-        )
-        assertEquals(2, scans)
     }
 
     @Test

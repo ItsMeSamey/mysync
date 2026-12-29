@@ -493,8 +493,8 @@ def validate_android_debug_packaged_manifest(
     ):
         fail("debug APK exposes DebugCommandActivity without android.permission.DUMP")
     scanner = activities.get("com.smallthingz.centeral.QrScannerActivity")
-    if scanner is None or scanner.get(android + "exported") != "false":
-        fail("debug APK must keep QrScannerActivity private")
+    if scanner is not None:
+        fail("debug APK must omit QrScannerActivity")
 
 
 def validate_android_apk(artifact: Path, expected_abi: str) -> None:

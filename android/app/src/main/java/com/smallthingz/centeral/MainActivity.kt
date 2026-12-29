@@ -178,21 +178,6 @@ internal class ThemePreference(
     fun save(mode: ThemeMode) = write(mode.name)
 }
 
-internal fun launchCameraRecovery(
-    settingsRequired: Boolean,
-    hasPermission: () -> Boolean,
-    launchScanner: () -> Unit,
-    launchSettings: () -> Unit,
-): String? {
-    val settings = settingsRequired && !hasPermission()
-    return runCatching {
-        if (settings) launchSettings() else launchScanner()
-    }.exceptionOrNull()?.let {
-        if (settings) "Camera settings could not be opened. Enter the pairing code or try again."
-        else "The QR scanner could not be opened. Enter the pairing code or try again."
-    }
-}
-
 // Draft payloads live only in the Activity's retained ViewModel, never saved state.
 internal class OnboardingDrafts : androidx.lifecycle.ViewModel() {
     var restoreOpen = false
@@ -200,8 +185,6 @@ internal class OnboardingDrafts : androidx.lifecycle.ViewModel() {
     var recoveryKey = ""
         private set
     var invite = ""
-        private set
-    var scanned = false
         private set
     private var observedAccount: Pair<Boolean, String>? = null
     private var closed = false
@@ -228,15 +211,13 @@ internal class OnboardingDrafts : androidx.lifecycle.ViewModel() {
         closeJoin()
     }
 
-    fun editInvite(value: String, fromScanner: Boolean = false) {
+    fun editInvite(value: String) {
         if (closed) return
         invite = value
-        scanned = fromScanner
     }
 
     fun closeJoin() {
         invite = ""
-        scanned = false
     }
 
     fun observeAccount(authenticated: Boolean?, publicId: String?) {

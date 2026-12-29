@@ -1,12 +1,7 @@
 package com.smallthingz.centeral
 
-import android.Manifest
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
@@ -16,8 +11,6 @@ import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.core.view.doOnAttach
 import androidx.core.view.isVisible
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
@@ -50,50 +43,9 @@ internal class MainRootOnboarding(
     private var closed = false
     private var waitingForWindow = false
     private var joinOpen = saved?.getBoolean("onboarding.joinOpen") == true
-    private var cameraSettingsRequired = saved?.getBoolean("onboarding.cameraSettings") == true
-    private var scannerGeneration = saved?.takeIf { it.containsKey("onboarding.scannerGeneration") }
-        ?.getLong("onboarding.scannerGeneration")
-    private var settingsGeneration = saved?.takeIf { it.containsKey("onboarding.settingsGeneration") }
-        ?.getLong("onboarding.settingsGeneration")
     private var retryVisible = saved?.getBoolean("onboarding.retry") == true
     private var joinError: String? = null
     private var form: Form? = null
-
-    // Stable keys are present during bootstrap and on every destination after recreation.
-    private val settings = activity.activityResultRegistry.register(
-        "centeral.onboarding.cameraSettings", activity, ActivityResultContracts.StartActivityForResult(),
-    ) {
-        val ticket = settingsGeneration
-        settingsGeneration = null
-        if (acceptResult(ticket)) {
-            cameraSettingsRequired = !cameraGranted()
-            joinError = if (cameraSettingsRequired) {
-                "Camera access is still off. Allow Camera in settings or enter the pairing code."
-            } else null
-        }
-        renderForm()
-    }
-    private val scanner = activity.activityResultRegistry.register(
-        "centeral.onboarding.scanner", activity, ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        val ticket = scannerGeneration
-        scannerGeneration = null
-        if (acceptResult(ticket)) {
-            val data = result.data
-            val contents = data?.getStringExtra(QrScannerActivity.EXTRA_RESULT)
-            if (!contents.isNullOrBlank()) {
-                drafts.editInvite(contents, fromScanner = true)
-                joinError = null
-                cameraSettingsRequired = false
-            } else {
-                data?.getStringExtra(QrScannerActivity.EXTRA_ERROR)?.let {
-                    joinError = it
-                    cameraSettingsRequired = data.getBooleanExtra(QrScannerActivity.EXTRA_CAMERA_SETTINGS_REQUIRED, false)
-                }
-            }
-        }
-        renderForm()
-    }
 
     private val mark = CenteralMark(activity, ui.environment.palette,
         slot = CenteralMark.Slot.Welcome(ui.environment.appearance.typography[NativeTypographyRole.DISPLAY_SMALL].lineHeight))
@@ -240,22 +192,7 @@ internal class MainRootOnboarding(
         coordinator?.submit(kind) { parseIdentity(nativeAction()) }
     }
 
-    private fun cameraGranted() =
-        ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-
-    private fun acceptResult(ticket: Long?): Boolean {
-        if (closed || !joinOpen || !callbacks.acceptsResult(ticket)) return false
-        val current = accountOwner.snapshot()
-        if (current.identity?.authenticated == true || current.dashboard.cleanupPending) return false
-        // The registry can deliver at ON_START before the root's first subscription emission.
-        val transfers = coordinator ?: TransferAccountCoordinator.get(activity)
-        return !transfers.snapshot().cleanupPending
-    }
-
     private fun clearJoinDraft() {
-        scannerGeneration = null
-        settingsGeneration = null
-        cameraSettingsRequired = false
         joinError = null
         drafts.closeJoin()
     }
@@ -309,9 +246,6 @@ internal class MainRootOnboarding(
 
     fun save(out: Bundle) {
         out.putBoolean("onboarding.joinOpen", joinOpen)
-        out.putBoolean("onboarding.cameraSettings", cameraSettingsRequired)
-        scannerGeneration?.let { out.putLong("onboarding.scannerGeneration", it) }
-        settingsGeneration?.let { out.putLong("onboarding.settingsGeneration", it) }
         out.putBoolean("onboarding.retry", retryVisible)
         out.putInt("onboarding.scroll", scroll.saveScrollPosition())
     }
@@ -322,8 +256,6 @@ internal class MainRootOnboarding(
         active = false
         callbacks.close()
         closeForm()
-        scanner.unregister()
-        settings.unregister()
         loading.setPresentationActive(false)
         paletteObserver.close()
         ui.release(view)
@@ -448,10 +380,6 @@ internal class MainRootOnboarding(
     }
 
     private inner class JoinForm : Form("Connect device", ui.field("Pairing code", "", {})) {
-        private val scan = ui.button("Scan QR code") {}
-        private val ready = ui.text("Pairing details ready")
-        private val scannedError = ui.text("", tone = CenteralTextTone.ERROR)
-        private val manual = ui.button("Enter a code instead", tier = CenteralButtonTier.TEXT) {}
         private val progressHost = FrameLayout(activity)
         private val progress = ui.environment.let { env ->
             val scope = ui.scope
@@ -474,7 +402,6 @@ internal class MainRootOnboarding(
             field.editor.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             field.editor.setSingleLine(true)
             field.setPlaceholder("CNT-XXXX-XXXX-XXXX-XXXX-XXXX")
-            scannedError.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             val size = (20 * ui.environment.textDensity.density).roundToInt()
             progressHost.layoutParams = LinearLayout.LayoutParams(size, size)
             waiting.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -482,43 +409,21 @@ internal class MainRootOnboarding(
         }
 
         override fun populate(body: LinearLayout) {
-            for (child in listOf(scan, ready, scannedError, manual, field, waiting)) body.addView(child)
+            for (child in listOf(field, waiting)) body.addView(child)
         }
 
         override fun bind() {
             bindAdmission()
             val gate = callbacks
-            val scanned = drafts.scanned
             val message = joinError ?: externalError
-            val label = when {
-                cameraSettingsRequired -> "Camera settings"
-                scanned -> "Scan another QR code"
-                else -> "Scan QR code"
-            }
-            ui.bindButton(scan, label, canSubmit(gate) && scannerGeneration == null && settingsGeneration == null) {
-                if (form === this && canSubmit(gate) && scannerGeneration == null && settingsGeneration == null) launchCamera()
-            }
-            ready.isVisible = scanned
-            scannedError.isVisible = scanned && message != null
-            scannedError.setText(if (scanned) message.orEmpty() else "")
-            manual.isVisible = scanned
-            ui.bindButton(manual, "Enter a code instead", draftEnabled()) {
+            ui.bindField(field, drafts.invite) {
                 if (form === this && gate.controls().draftEnabled) {
-                    drafts.editInvite("")
-                    joinError = null
-                    bind()
-                    field.editor.requestFocus()
-                }
-            }
-            field.isVisible = !scanned
-            ui.bindField(field, if (scanned) "" else drafts.invite) {
-                if (form === this && !drafts.scanned && gate.controls().draftEnabled) {
                     drafts.editInvite(it)
                     joinError = null
                     field.setError(externalError)
                 }
             }
-            field.setError(if (scanned) null else message)
+            field.setError(message)
             waiting.isVisible = operation == AccountOperation.Join
             // The linear indicator runs while attached. Mount it only for a pending approval.
             if (waiting.isVisible && progress.parent == null) {
@@ -535,7 +440,7 @@ internal class MainRootOnboarding(
                 if (form === this && canSubmit(gate)) {
                     val invite = drafts.invite
                     if (invite.isBlank()) {
-                        joinError = "Scan or enter an invite"
+                        joinError = "Enter a pairing code"
                         bind()
                     } else {
                         submit(AccountOperation.Join) {
@@ -550,23 +455,6 @@ internal class MainRootOnboarding(
             progressHost.removeAllViews()
             progressPalette.close()
             super.close()
-        }
-
-        private fun launchCamera() {
-            val failure = launchCameraRecovery(cameraSettingsRequired, ::cameraGranted, launchScanner = {
-                scannerGeneration = state.accountGeneration
-                scanner.launch(Intent(activity, QrScannerActivity::class.java))
-            }, launchSettings = {
-                settingsGeneration = state.accountGeneration
-                settings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", activity.packageName, null)))
-            })
-            if (failure != null) {
-                scannerGeneration = null
-                settingsGeneration = null
-                joinError = failure
-            }
-            bind()
         }
     }
 }

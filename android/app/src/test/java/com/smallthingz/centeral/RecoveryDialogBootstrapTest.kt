@@ -1,6 +1,5 @@
 package com.smallthingz.centeral
 
-import android.app.Activity
 import android.app.Dialog
 import android.content.ComponentName
 import android.content.Intent
@@ -38,7 +37,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -296,39 +294,17 @@ class RecoveryDialogBootstrapTest {
     fun unsentJoinDraftKeepsDraftControlsDuringBootstrap() = withActivity { controller, owner ->
         val activity = controller.get()
         val drafts = onboardingDrafts(activity)
-        for ((scanned, useBack) in listOf(false to false, false to true, true to false)) {
+        for (useBack in listOf(false, true)) {
             val shown = openSheet(controller, owner, "Connect to a device", "Connect device")
             val initial = "fixture unsent pairing draft"
-            if (scanned) {
-                // Robolectric records the intent. Deliver its result to the real activity registration.
-                click(shown.button("Scan QR code"))
-                val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
-                assertEquals(QrScannerActivity::class.java.name, request.intent.component?.className)
-                assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK,
-                    Intent().putExtra(QrScannerActivity.EXTRA_RESULT, initial)))
-                awaitFrame(controller, "retained scanned details") {
-                    drafts.scanned && drafts.invite == initial && shown.hasLabel("Pairing details ready")
-                }
-            } else {
-                edit(shown.field(), initial)
-                awaitFrame(controller, "unsent pairing draft") { drafts.invite == initial }
-            }
+            edit(shown.field(), initial)
+            awaitFrame(controller, "unsent pairing draft") { drafts.invite == initial }
 
             duringBootstrap(controller, owner, shown, "Checking…") {
                 assertEquals(initial, drafts.invite)
                 assertFalse(shown.hasLabel("Waiting for approval on an existing device"))
                 assertFalse("Bootstrap must block Join", shown.button("Checking…").isEnabled)
-                val scan = shown.button(if (scanned) "Scan another QR code" else "Scan QR code")
-                assertFalse("Bootstrap must block scanner launch", scan.isEnabled)
                 assertTrue("Visible Cancel must agree with Back", shown.button("Cancel").isEnabled)
-                if (scanned) {
-                    val manual = shown.button("Enter a code instead")
-                    assertTrue("Bootstrap does not own draft mode", manual.isEnabled)
-                    click(manual)
-                    awaitFrame(controller, "focused manual pairing editor") {
-                        shown.field().isFocused && drafts.invite.isEmpty() && !drafts.scanned
-                    }
-                }
                 assertTrue("Bootstrap does not own the pairing draft", shown.field().isEnabled)
                 val edited = "fixture edited pairing draft"
                 edit(shown.field(), edited)

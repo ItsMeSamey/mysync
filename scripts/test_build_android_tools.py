@@ -28,7 +28,6 @@ MANIFESTS = {
     "validate_android_debug_packaged_manifest": """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 <application>
 <activity android:name="com.smallthingz.centeral.DebugCommandActivity" android:exported="true" android:permission="android.permission.DUMP"/>
-<activity android:name="com.smallthingz.centeral.QrScannerActivity" android:exported="false"/>
 </application></manifest>""",
 }
 

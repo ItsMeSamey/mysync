@@ -79,8 +79,8 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - Centralized KV, append-log, Hyperdrive, blob, reliable-message,
   stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
 - A Qt account manager with light and dark themes.
-- An Android 9+ Kotlin-UI client with System, Light and Dark appearance, which scans and
-  renders device-invite QR codes, and uses the same provider protocol as desktop.
+- An Android 9+ Kotlin-UI client with System, Light and Dark appearance, which displays
+  device-invite QR codes, and uses the same provider protocol as desktop.
 
 ## App integration
 

@@ -91,8 +91,7 @@ clipboard content as sensitive, and attempts to clear it after one minute withou
 overwriting a newer clipboard entry. Older Android releases keep the key out of the system
 clipboard because background applications can read it.
 
-Pairing capabilities receive the same screen-capture protection: manual/QR join,
-the camera scanner preview, and generated invite QR/code display all use
+Manual pairing and generated invite QR/code displays use
 `FLAG_SECURE` while the capability can be observed.
 
 ## SDK interoperability

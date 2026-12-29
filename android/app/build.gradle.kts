@@ -36,11 +36,9 @@ android {
         val keyboardSigner = Regex("""(?m)^internal const val KEYBOARD_SIGNER_SHA256 = "([0-9a-f]{64})"$""")
             .findAll(keyboardAdmissionSource).single().groupValues[1]
         manifestPlaceholders["keyboardSigner"] = keyboardSigner.uppercase(Locale.ROOT)
-        buildConfigField("String", "BUILTIN_SSH_APP_ID", "\"com.smallthingz.centeralssh\"")
         buildConfigField("String", "BUILTIN_SYNC_APP_ID", "\"com.smallthingz.centeralsync\"")
         manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync"
         buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels\"")
-        buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop\"")
         minSdk = 28
         targetSdk = 37
         versionCode = 16
@@ -76,11 +74,9 @@ android {
             initWith(getByName("debug"))
             applicationIdSuffix = ".qa"
             versionNameSuffix = "-qa"
-            buildConfigField("String", "BUILTIN_SSH_APP_ID", "\"com.smallthingz.centeralssh.qa\"")
             buildConfigField("String", "BUILTIN_SYNC_APP_ID", "\"com.smallthingz.centeralsync.qa\"")
             manifestPlaceholders["centeralSyncPackage"] = "com.smallthingz.centeralsync.qa"
             buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels.qa\"")
-            buildConfigField("String", "BUILTIN_DESKTOP_APP_ID", "\"com.smallthingz.centeral.desktop.qa\"")
         }
         release {
             isMinifyEnabled = true
@@ -98,6 +94,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging {
+        // Map the ARM64 library directly from the aligned APK.
+        jniLibs.useLegacyPackaging = false
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
         // The sole ICU4J 78.3 consumer is PortableFilenameUnicode17 in folder-sync:
         // NFC + Unicode version + scalar lowercase. Keep nfc.nrm, uprops.icu and
@@ -137,15 +135,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.13.0")
     implementation("androidx.core:core-ktx:1.19.0")
     implementation("androidx.graphics:graphics-path:1.1.0")
-    val cameraXVersion = "1.6.2"
-    implementation("androidx.camera:camera-core:$cameraXVersion")
-    implementation("androidx.camera:camera-camera2:$cameraXVersion")
-    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
-    implementation("androidx.camera:camera-view:$cameraXVersion")
     implementation("com.google.zxing:core:3.5.4")
-    // Keep the scanner stack aligned with Binary Eye: CameraX frames decoded by
-    // the current FOSS ZXing-C++ wrapper, including flexible page-size support.
-    implementation("com.github.markusfisch:zxing-cpp:v3.1.1.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.15.1")
 }

@@ -14,15 +14,6 @@ internal class BuiltinProviderRequests(context: Context) {
         true
     }
 
-    fun shell(
-        requestJson: String,
-        expectedAccount: String?,
-        accountGeneration: Long,
-        expectedProviderGeneration: String? = null,
-    ): String = request(
-        BuildConfig.BUILTIN_SSH_APP_ID, requestJson, expectedAccount, accountGeneration,
-        expectedProviderGeneration,
-    )
 
     fun tunnels(
         requestJson: String,

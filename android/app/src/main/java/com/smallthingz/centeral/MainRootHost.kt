@@ -10,16 +10,10 @@ import com.smallthingz.centeral.nativeui.CenteralTextTone
 import com.smallthingz.centeral.transfer.*
 import smallthingz.ui.text.NativeTypographyRole
 
-/** One window and one result registration per feature, including while the account is opening. */
+/** The window retains the active dashboard across account refreshes. */
 internal class MainRootHost(
     private val activity: ComponentActivity,
     private val ui: CenteralNativeUi,
-    private val files: FileTransfersWorkspace,
-    private val sharedReview: NativeSharedFileReviewHost,
-    private val shares: SharedFileActivity,
-    private val tunnels: BuiltInTunnelModel,
-    private val internet: InternetRoutingModel,
-    private val mesh: DeviceMeshModel,
     private val account: AccountOperationOwner<Identity>,
     private val transfers: TransferAccountCoordinator,
     saved: Bundle?,
@@ -55,16 +49,12 @@ internal class MainRootHost(
 
     init {
         view.isFocusableInTouchMode = true
-        view.addView(sharedReview.view, LinearLayout.LayoutParams(-1, -2))
         view.addView(transitionNotice, LinearLayout.LayoutParams(-1, -2))
         view.addView(cleanup, LinearLayout.LayoutParams(-1, -2))
         view.addView(pages, LinearLayout.LayoutParams(-1, 0, 1f))
         pages.addView(onboarding.view, FrameLayout.LayoutParams(-1, -1))
         pages.addView(chrome, FrameLayout.LayoutParams(-1, -1))
-        // The Files controller and its embedded Sync editor keep their view and launcher throughout the activity.
-        chrome.pages.addView(files.view, FrameLayout.LayoutParams(-1, -1))
         chrome.visibility = View.GONE
-        files.view.visibility = View.GONE
         onboarding.view.visibility = View.VISIBLE
         cleanup.visibility = View.GONE
         chrome.restoreChooser(saved?.getBundle("main.navigationChooser"))
@@ -94,14 +84,8 @@ internal class MainRootHost(
             appearance.discard()
         }
         if (route == MobileTab.Account) previousSection = tab
-        if (tab == MobileTab.Files) session?.exitFiles()
         tab = route
         invalidate()
-    }
-
-    fun openInternet() {
-        internet.selectInternet(true)
-        navigate(MobileTab.Tunnels)
     }
 
     fun bind(state: AccountOperationState<Identity>, transition: TransferAccountTransition,
@@ -109,11 +93,6 @@ internal class MainRootHost(
         if (closed) return
         val identity = state.identity
         val current = identity?.takeIf { it.authenticated }
-        val busy = state.operation != null || transition.operation != null || transition.cleanupPending || state.dashboard.cleanupPending
-        val binding = current?.takeUnless { busy }?.let { BuiltInTunnelBinding(it.publicId, state.accountGeneration) }
-        tunnels.bind(binding)
-        internet.bind(binding)
-        mesh.bind(binding)
         application.managedRemovalRecovery.bind(current, state.accountGeneration)
         transitionNotice.bind(transition)
         cleanup.visibility = if (state.dashboard.cleanupPending) View.VISIBLE else View.GONE
@@ -135,7 +114,7 @@ internal class MainRootHost(
         }
         if (session?.matches(current, state.accountGeneration, state.sessionGeneration) == false) {
             val retired = checkNotNull(session)
-            // Search and scroll follow the signed-in session even if an account operation failed.
+            // Scroll positions follow the signed-in session even if an account operation failed.
             restored = retired.carryPresentationTo(current, state.accountGeneration, state.sessionGeneration)
             if (restored == null) {
                 applyFromRevision = null
@@ -147,8 +126,6 @@ internal class MainRootHost(
         drafts.observeAccount(identity?.authenticated, identity?.publicId)
         if (current == null) {
             chrome.endSettingsBackPreview(animate = false)
-            files.bind(FilesWorkspaceBinding(false, null, state.accountGeneration, !busy))
-            sharedReview.bind(true, null, state.accountGeneration, !busy, { it }, { it.deviceId }, {})
             chrome.visibility = View.GONE
             onboarding.view.visibility = View.VISIBLE
             onboarding.bind(state, transition, transfers)
@@ -156,10 +133,10 @@ internal class MainRootHost(
             if (!authenticated) onboarding.deactivate()
             onboarding.view.visibility = View.GONE
             chrome.visibility = View.VISIBLE
-            val dashboard = session ?: MainRootDashboard(activity, ui, chrome, files, shares, account, transfers,
-                current, state.accountGeneration, state.sessionGeneration, tunnels, internet, mesh,
+            val dashboard = session ?: MainRootDashboard(activity, ui, chrome, account, transfers,
+                current, state.accountGeneration, state.sessionGeneration,
                 restored?.takeIf { mainRootStateMatches(it, current, state.accountGeneration, state.sessionGeneration) },
-                debugLogout, ::navigate, appearance::edit, { !appearance.saving }, invalidate).also { session = it; restored = null }
+                debugLogout, appearance::edit, { !appearance.saving }, invalidate).also { session = it; restored = null }
             val attempted = applyFromRevision
             if (attempted != null && !appearance.saving) {
                 applyFromRevision = null
@@ -168,8 +145,6 @@ internal class MainRootHost(
             }
             dashboard.bind(state, transition, tab, mode, started, resumed)
             bindSettingsAppearance()
-            sharedReview.bind(true, current.publicId, state.accountGeneration, !busy && state.dashboard.operation == null,
-                dashboard::accountName, dashboard::deviceName, dashboard::openSend)
         }
         authenticated = current != null
     }
@@ -198,13 +173,12 @@ internal class MainRootHost(
 
     fun onBack(): Boolean {
         cancelNavigationFocusRestore()
-        if (sharedReview.onBack()) return true
         if (!authenticated) return false
         if (tab == MobileTab.Account) {
             navigateTo(previousSection, fromBack = true)
             return true
         }
-        return tab == MobileTab.Files && files.onBack()
+        return false
     }
     fun pause() {
         chrome.cancelNavigationFocusRestore()
@@ -234,3 +208,26 @@ internal class MainRootHost(
 internal fun mainRootStateMatches(saved: Bundle, identity: Identity, generation: Long, session: Long): Boolean =
     saved.getString("owner") == identity.publicId && saved.getLong("generation", -1L) == generation &&
         saved.getLong("session", -1L) == session
+
+private class ConnectionCleanupNotice(ui: CenteralNativeUi, onRetry: () -> Unit) : FrameLayout(ui.context) {
+    private val title = ui.text("", NativeTypographyRole.TITLE_SMALL).apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    private val retry = ui.button("Retry cleanup", onClick = onRetry)
+
+    init {
+        addView(ui.column(title, retry))
+        visibility = GONE
+    }
+
+    fun bind(state: TransferAccountTransition) {
+        visibility = if (state.cleanupPending) VISIBLE else GONE
+        if (!state.cleanupPending) return
+        title.setText(when {
+            state.cleanupRunning -> "Finishing connection cleanup"
+            state.operation != null -> "Applying account change"
+            else -> "Connection cleanup needs attention"
+        })
+        retry.visibility = if (state.canRetryCleanup) VISIBLE else GONE
+    }
+}

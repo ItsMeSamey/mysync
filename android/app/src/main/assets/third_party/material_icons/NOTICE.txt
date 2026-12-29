@@ -9,8 +9,6 @@ alternative MIT license.
 The following filled icons come from AndroidX Compose Material version 1.7.8:
 - Dashboard -> res/drawable/ic_nav_overview.xml
 - Apps -> res/drawable/ic_nav_apps.xml
-- People -> res/drawable/ic_nav_people.xml
-- SwapHoriz -> res/drawable/ic_nav_tunnels.xml
 - AccountCircle -> res/drawable/ic_nav_account.xml
 
 Modification: the ImageVector PathBuilder commands were converted to Android

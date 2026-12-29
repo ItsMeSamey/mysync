@@ -1071,7 +1071,7 @@ class AccountOperationOwnerTest {
             awaitState(owner) { it.identity == "account" && it.operation == null }
             val generation = owner.snapshot().accountGeneration
             owner.attachDashboardUi(oldUi, "account", generation)
-            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) {
+            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) {
                 calls.incrementAndGet()
                 entered.countDown()
                 check(unblock.await(3, TimeUnit.SECONDS))
@@ -1083,20 +1083,18 @@ class AccountOperationOwnerTest {
             val oldCount = first.size
             owner.attachDashboardUi(newUi, "account", generation)
             val secondBinding = owner.subscribe { second.add(it) }
-            assertEquals(DashboardRequest.Connect, second.last().dashboard.operation)
+            assertEquals(DashboardRequest.Mutation, second.last().dashboard.operation)
             assertFalse(owner.submitDashboard("account", newUi, DashboardRequest.Mutation) { error("Duplicate request") })
             assertFalse(owner.submit(AccountOperation.Logout) { error("Account overlap") })
             assertFalse(owner.reconcile())
             assertNull(owner.readIfCurrent("account", requireDashboardIdle = true) { error("Read must wait for Dashboard") })
             unblock.countDown()
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
-            assertTrue(second.last().dashboard.connectionSent)
+            awaitState(owner) { it.dashboard.operation == null }
             assertEquals(oldCount, first.size)
             assertEquals(1, calls.get())
             assertTrue(owner.reconcile())
             awaitState(owner) { it.operation == null }
             assertEquals(generation, owner.snapshot().accountGeneration)
-            assertTrue(owner.snapshot().dashboard.connectionSent)
             assertFalse(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) { error("Disposed UI request") })
             secondBinding.close()
         } finally {
@@ -1117,18 +1115,16 @@ class AccountOperationOwnerTest {
             awaitState(owner) { it.identity == "account" && it.operation == null }
             val generation = owner.snapshot().accountGeneration
             owner.attachDashboardUi(oldUi, "account", generation)
-            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) { null })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
+            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) { null })
+            awaitState(owner) { it.dashboard.operation == null }
             assertFalse(owner.submitDashboard("account", Any(), DashboardRequest.Mutation) { error("Unattached UI request") })
-            assertTrue(owner.snapshot().dashboard.connectionSent)
             assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) {
                 entered.countDown()
                 check(unblock.await(3, TimeUnit.SECONDS))
                 error("Policy change was rejected")
             })
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-            assertFalse(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) { error("Duplicate request") })
+            assertFalse(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) { error("Duplicate request") })
             owner.detachDashboardUi(oldUi)
             binding.close()
             unblock.countDown()
@@ -1138,20 +1134,17 @@ class AccountOperationOwnerTest {
             val replacement = owner.subscribe { rebound.add(it) }
             awaitState(owner) { it.operation == null }
             assertEquals("Policy change was rejected", owner.snapshot().dashboard.error)
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-            assertFalse(rebound.any { it.dashboard.error != null && it.dashboard.connectionSent })
+            assertFalse(rebound.any { it.dashboard.error != null })
             assertEquals(generation, owner.snapshot().accountGeneration)
             assertTrue(rebound.any { it.dashboard.error == "Policy change was rejected" })
             assertNull(owner.snapshot().error)
             owner.clearDashboardError()
             assertNull(owner.snapshot().dashboard.error)
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-            assertTrue(owner.submitDashboard("account", newUi, DashboardRequest.Connect) { null })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
+            assertTrue(owner.submitDashboard("account", newUi, DashboardRequest.Mutation) { null })
+            awaitState(owner) { it.dashboard.operation == null }
             assertTrue(owner.submitDashboard("account", newUi, DashboardRequest.Mutation) { null })
             awaitState(owner) { it.dashboard.operation == null }
             assertNull(owner.snapshot().dashboard.error)
-            assertFalse(owner.snapshot().dashboard.connectionSent)
             replacement.close()
         } finally {
             unblock.countDown()
@@ -1175,9 +1168,9 @@ class AccountOperationOwnerTest {
             val generation = owner.snapshot().accountGeneration
             val sessionGeneration = owner.snapshot().sessionGeneration
             owner.attachDashboardUi(oldUi, "account", generation)
-            assertFalse(owner.submitDashboard("different-account", oldUi, DashboardRequest.Connect) { error("Wrong account") })
-            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) { calls.incrementAndGet(); null })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
+            assertFalse(owner.submitDashboard("different-account", oldUi, DashboardRequest.Mutation) { error("Wrong account") })
+            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Mutation) { calls.incrementAndGet(); null })
+            awaitState(owner) { it.dashboard.operation == null }
             assertEquals(sessionGeneration, owner.snapshot().sessionGeneration)
             assertTrue(owner.submit(AccountOperation.Logout) {
                 logoutEntered.countDown()
@@ -1196,7 +1189,6 @@ class AccountOperationOwnerTest {
             assertNull(owner.dashboardInvite(oldUi))
             while (true) (callbacks.poll() ?: break).invoke()
             assertTrue(seen.isNotEmpty())
-            assertFalse(seen.any { it.dashboard.connectionSent })
             assertTrue(owner.reconcile())
             awaitState(owner) { it.operation == null }
             assertEquals(sessionGeneration, owner.snapshot().sessionGeneration)
@@ -1216,7 +1208,6 @@ class AccountOperationOwnerTest {
             assertFalse(owner.submitDashboard("account", newUi, DashboardRequest.Mutation) { error("Logged-out session regained admission") })
             while (true) (callbacks.poll() ?: break).invoke()
             assertEquals(owner.snapshot().sessionGeneration, seen.last().sessionGeneration)
-            assertFalse(seen.any { it.dashboard.connectionSent })
             assertEquals(2, calls.get())
         } finally {
             finishLogout.countDown()
@@ -1346,821 +1337,6 @@ class AccountOperationOwnerTest {
             assertNull(owner.dashboardInvite(ui))
             assertFalse(owner.submitDashboard("account", ui, DashboardRequest.Mutation) { error("Old account UI token") })
             assertFalse(owner.snapshot().dashboard.inviteAvailable)
-        } finally {
-            unblock.countDown()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftEditsClearOnlyChangedCurrentErrorAcrossRecreation() {
-        val bootstrapCalls = AtomicInteger()
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        val owner = AccountOperationOwner(
-            bootstrap = {
-                if (bootstrapCalls.incrementAndGet() > 1) {
-                    entered.countDown()
-                    check(unblock.await(5, TimeUnit.SECONDS))
-                }
-                "account"
-            },
-            signedOut = "signed-out",
-            dispatch = { it() },
-        )
-        var replacement: AutoCloseable? = null
-        try {
-            val first = owner.subscribe {}
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val oldUi = Any()
-            owner.attachDashboardUi(oldUi, "account", generation)
-            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) {
-                error("cannot connect the account to itself")
-            })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val failed = owner.snapshot().dashboard
-            val originalDraft = "a1".repeat(32)
-            assertTrue(owner.acceptConnectDraftEdit(
-                "account", oldUi, generation, failed, originalDraft, "  ${originalDraft.uppercase()}  ",
-            ))
-            assertSame(failed, owner.snapshot().dashboard)
-
-            owner.detachDashboardUi(oldUi)
-            first.close()
-            val newUi = Any()
-            owner.attachDashboardUi(newUi, "account", generation)
-            replacement = owner.subscribe {}
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            assertEquals(AccountOperation.Bootstrap, owner.snapshot().operation)
-            assertTrue(owner.acceptConnectDraftEdit(
-                "account", newUi, generation, failed, originalDraft, originalDraft,
-            ))
-            assertSame(failed, owner.snapshot().dashboard)
-            unblock.countDown()
-            awaitState(owner) { it.operation == null }
-            assertSame(failed, owner.snapshot().dashboard)
-
-            assertTrue(owner.acceptConnectDraftEdit(
-                "account", newUi, generation, failed, originalDraft, "b2".repeat(32),
-            ))
-            assertNull(owner.snapshot().dashboard.error)
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-            val cleared = owner.snapshot()
-            // Another character can arrive before the field receives the cleared-error snapshot.
-            assertTrue(owner.acceptConnectDraftEdit(
-                "account", newUi, generation, failed, "b2".repeat(32), "c3".repeat(32),
-            ))
-            assertSame(cleared, owner.snapshot())
-        } finally {
-            unblock.countDown()
-            replacement?.close()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftEditsRejectNewerSameAccountFailureAndOwnedRequest() {
-        val deliveries = LinkedBlockingQueue<() -> Unit>()
-        val owner = AccountOperationOwner(
-            bootstrap = { "account" }, signedOut = "signed-out", dispatch = { deliveries.put(it) },
-        )
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val ui = Any()
-            owner.attachDashboardUi(ui, "account", generation)
-            val draft = "a1".repeat(32)
-            assertTrue(owner.submitDashboard("account", ui, DashboardRequest.Connect) {
-                error("cannot connect the account to itself")
-            })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val olderFailure = owner.snapshot().dashboard
-            val queuedEdit = {
-                owner.acceptConnectDraftEdit("account", ui, generation, olderFailure, draft, "b2".repeat(32))
-            }
-            assertTrue(owner.submitDashboard("account", ui, DashboardRequest.Connect) {
-                entered.countDown()
-                check(unblock.await(5, TimeUnit.SECONDS))
-                error("cannot connect the account to itself")
-            })
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            assertFalse(queuedEdit())
-            unblock.countDown()
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val newerFailure = owner.snapshot()
-            assertEquals(generation, newerFailure.accountGeneration)
-            assertEquals(olderFailure.error, newerFailure.dashboard.error)
-            assertNotSame(olderFailure, newerFailure.dashboard)
-            // Delivery is still withheld; an old same-account callback cannot dismiss this failure.
-            assertFalse(queuedEdit())
-            assertSame(newerFailure, owner.snapshot())
-            assertTrue(owner.acceptConnectDraftEdit(
-                "account", ui, generation, newerFailure.dashboard, draft, "b2".repeat(32),
-            ))
-            assertNull(owner.snapshot().dashboard.error)
-
-            assertTrue(owner.submitDashboard("account", ui, DashboardRequest.Connect) { null })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
-            val sent = owner.snapshot()
-            assertFalse(owner.acceptConnectDraftEdit(
-                "account", ui, generation, sent.dashboard, draft, "b2".repeat(32),
-            ))
-            assertSame(sent, owner.snapshot())
-        } finally {
-            unblock.countDown()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftEditsRejectDetachedUiIdentityGenerationAndClosedOwner() {
-        val owner = AccountOperationOwner(bootstrap = { "account" }, signedOut = "signed-out", dispatch = { it() })
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            val oldGeneration = owner.snapshot().accountGeneration
-            val oldUi = Any()
-            owner.attachDashboardUi(oldUi, "account", oldGeneration)
-            owner.detachDashboardUi(oldUi)
-            val newUi = Any()
-            owner.attachDashboardUi(newUi, "account", oldGeneration)
-            assertTrue(owner.submitDashboard("account", newUi, DashboardRequest.Connect) { error("Rejected request") })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val failed = owner.snapshot()
-            assertFalse(owner.acceptConnectDraftEdit(
-                "account", oldUi, oldGeneration, failed.dashboard, "a", "b",
-            ))
-            assertFalse(owner.acceptConnectDraftEdit(
-                "other-account", newUi, oldGeneration, failed.dashboard, "a", "b",
-            ))
-            assertSame(failed, owner.snapshot())
-
-            // Returning to the same identity still starts a new account generation.
-            assertTrue(owner.submit(AccountOperation.Restore) { "account" })
-            awaitState(owner) { it.operation == null }
-            val currentGeneration = owner.snapshot().accountGeneration
-            assertTrue(currentGeneration > oldGeneration)
-            owner.attachDashboardUi(newUi, "account", currentGeneration)
-            assertTrue(owner.submitDashboard("account", newUi, DashboardRequest.Connect) { error("New account attempt") })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val current = owner.snapshot()
-            // Use an attached token and current notice to isolate the generation guard.
-            assertFalse(owner.acceptConnectDraftEdit(
-                "account", newUi, oldGeneration, current.dashboard, "a", "b",
-            ))
-            assertSame(current, owner.snapshot())
-            owner.close()
-            assertFalse(owner.acceptConnectDraftEdit(
-                "account", newUi, currentGeneration, current.dashboard, "a", "b",
-            ))
-            assertSame(current, owner.snapshot())
-        } finally {
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftRemainsEditableAndDismissibleDuringBootstrapRecreation() {
-        val bootstrapCalls = AtomicInteger()
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        val owner = AccountOperationOwner(
-            bootstrap = {
-                if (bootstrapCalls.incrementAndGet() > 1) {
-                    entered.countDown()
-                    check(unblock.await(5, TimeUnit.SECONDS))
-                }
-                "account"
-            },
-            signedOut = "signed-out",
-            dispatch = { it() },
-        )
-        var replacement: AutoCloseable? = null
-        try {
-            val first = owner.subscribe {}
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val oldUi = Any()
-            owner.attachDashboardUi(oldUi, "account", generation)
-            var draft = "a".repeat(64)
-            var dismissed = false
-            val currentControls = { owner.snapshot().connectDialogControls("account", generation) }
-            val editDraft = { value: String -> if (currentControls().draftEnabled) draft = value }
-            val dismissDraft = { if (currentControls().draftEnabled) dismissed = true }
-
-            owner.detachDashboardUi(oldUi)
-            first.close()
-            val newUi = Any()
-            owner.attachDashboardUi(newUi, "account", generation)
-            replacement = owner.subscribe {} // The replacement Activity starts Bootstrap.
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            assertEquals(AccountOperation.Bootstrap, owner.snapshot().operation)
-            assertEquals(generation, owner.snapshot().accountGeneration)
-            assertFalse(currentControls().sending)
-            assertTrue(currentControls().draftEnabled)
-            assertFalse(currentControls().submitEnabled)
-            editDraft("b".repeat(64))
-            dismissDraft()
-            assertEquals("b".repeat(64), draft)
-            assertTrue(dismissed)
-            assertFalse(owner.submitDashboard("account", newUi, DashboardRequest.Connect) {
-                error("Bootstrap must still prevent submission")
-            })
-
-            unblock.countDown()
-            awaitState(owner) { it.operation == null }
-            assertTrue(currentControls().submitEnabled)
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-        } finally {
-            unblock.countDown()
-            replacement?.close()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftCallbacksSeeAcceptedRequestBeforeObserverDelivery() {
-        val callbacks = LinkedBlockingQueue<() -> Unit>()
-        val owner = AccountOperationOwner(
-            bootstrap = { "account" },
-            signedOut = "signed-out",
-            dispatch = { callbacks.put(it) },
-        )
-        val seen = CopyOnWriteArrayList<AccountOperationState<String>>()
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        val calls = AtomicInteger()
-        var replacement: AutoCloseable? = null
-        try {
-            val first = owner.subscribe { seen.add(it) }
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            while (true) (callbacks.poll() ?: break).invoke()
-            val generation = owner.snapshot().accountGeneration
-            val oldUi = Any()
-            owner.attachDashboardUi(oldUi, "account", generation)
-            val displayedBeforeSubmission = seen.last().connectDialogControls("account", generation)
-            assertTrue(displayedBeforeSubmission.draftEnabled)
-            assertTrue(displayedBeforeSubmission.submitEnabled)
-            var draft = "a".repeat(64)
-            var dismissed = false
-            val currentControls = { owner.snapshot().connectDialogControls("account", generation) }
-            val queuedEdit = { if (currentControls().draftEnabled) draft = "b".repeat(64) }
-            val queuedDismiss = { if (currentControls().draftEnabled) dismissed = true }
-
-            assertTrue(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) {
-                calls.incrementAndGet()
-                entered.countDown()
-                check(unblock.await(5, TimeUnit.SECONDS))
-                null
-            })
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            // UI delivery is deliberately withheld: these are old callback closures.
-            assertNull(seen.last().dashboard.operation)
-            assertTrue(currentControls().sending)
-            assertFalse(currentControls().draftEnabled)
-            assertFalse(currentControls().submitEnabled)
-            queuedEdit()
-            queuedDismiss()
-            assertEquals("a".repeat(64), draft)
-            assertFalse(dismissed)
-            assertFalse(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) {
-                error("A queued Confirm must not duplicate an accepted request")
-            })
-
-            owner.detachDashboardUi(oldUi)
-            first.close()
-            val newUi = Any()
-            owner.attachDashboardUi(newUi, "account", generation)
-            replacement = owner.subscribe {}
-            // Use a currently attached token so rejection cannot be explained by the old Activity token.
-            val queuedConfirm = {
-                if (currentControls().submitEnabled) {
-                    owner.submitDashboard("account", newUi, DashboardRequest.Connect) {
-                        calls.incrementAndGet()
-                        null
-                    }
-                } else false
-            }
-            assertTrue(currentControls().sending)
-            assertFalse(currentControls().draftEnabled)
-            assertFalse(owner.reconcile())
-            assertFalse(queuedConfirm())
-            unblock.countDown()
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
-            // Success is durable in the owner before the queued observer/close effect runs.
-            assertFalse(currentControls().sending)
-            assertTrue(owner.snapshot().dashboard.connectionSent)
-            assertTrue(displayedBeforeSubmission.submitEnabled)
-            assertFalse(currentControls().draftEnabled)
-            assertFalse(currentControls().submitEnabled)
-            queuedEdit()
-            queuedDismiss()
-            assertEquals("a".repeat(64), draft)
-            assertFalse(dismissed)
-            assertFalse(queuedConfirm())
-            assertEquals(1, calls.get())
-
-            // This is the existing explicit "new Connect dialog" reset, not a completion callback.
-            owner.clearDashboardFeedback()
-            assertFalse(owner.snapshot().dashboard.connectionSent)
-            assertTrue(currentControls().draftEnabled)
-            assertTrue(currentControls().submitEnabled)
-            assertTrue(queuedConfirm())
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.connectionSent }
-            assertEquals(2, calls.get())
-            assertFalse(currentControls().sending)
-            assertFalse(currentControls().submitEnabled)
-        } finally {
-            unblock.countDown()
-            replacement?.close()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun connectDraftCallbacksRejectChangedIdentityAndGeneration() {
-        val owner = AccountOperationOwner(
-            bootstrap = { "account" },
-            signedOut = "signed-out",
-            dispatch = { it() },
-        )
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == "account" && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val oldUi = Any()
-            owner.attachDashboardUi(oldUi, "account", generation)
-            val currentControls = { owner.snapshot().connectDialogControls("account", generation) }
-            var draft = "a".repeat(64)
-            var dismissed = false
-            val queuedEdit = { if (currentControls().draftEnabled) draft = "b".repeat(64) }
-            val queuedDismiss = { if (currentControls().draftEnabled) dismissed = true }
-            assertTrue(currentControls().draftEnabled)
-            assertTrue(owner.submit(AccountOperation.Logout) {
-                entered.countDown()
-                check(unblock.await(5, TimeUnit.SECONDS))
-                "signed-out"
-            })
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            // Identity has not changed yet; the new account generation already invalidates the draft.
-            assertEquals("account", owner.snapshot().identity)
-            assertTrue(owner.snapshot().accountGeneration > generation)
-            queuedEdit()
-            queuedDismiss()
-            assertFalse(currentControls().sending)
-            assertFalse(currentControls().draftEnabled)
-            assertFalse(currentControls().submitEnabled)
-            assertEquals("a".repeat(64), draft)
-            assertFalse(dismissed)
-            unblock.countDown()
-            awaitState(owner) { it.operation == null && it.identity == "signed-out" }
-            val wrongIdentity = owner.snapshot().connectDialogControls("account", owner.snapshot().accountGeneration)
-            assertFalse(wrongIdentity.draftEnabled)
-            assertFalse(wrongIdentity.submitEnabled)
-            assertTrue(owner.submit(AccountOperation.Restore) { "account" })
-            awaitState(owner) { it.operation == null && it.identity == "account" }
-            queuedEdit()
-            queuedDismiss()
-            assertEquals("a".repeat(64), draft)
-            assertFalse(dismissed)
-            assertFalse(currentControls().submitEnabled)
-            assertFalse(owner.submitDashboard("account", oldUi, DashboardRequest.Connect) {
-                error("An old account callback must not regain submission")
-            })
-            val replacement = owner.snapshot().connectDialogControls("account", owner.snapshot().accountGeneration)
-            assertTrue(replacement.draftEnabled)
-            assertTrue(replacement.submitEnabled)
-        } finally {
-            unblock.countDown()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun groupDeleteAllowsUniqueCaseEquivalentAdminAndPreservesSpelling() {
-        val localKey = "a1".repeat(32)
-        val legacyKey = "a1A1".repeat(16)
-        val members = listOf("b2".repeat(32) to "admin", legacyKey to "admin")
-        val original = members.toList()
-
-        assertTrue(groupDeleteAllowed(localKey, members))
-        assertTrue(groupDeleteAllowed(localKey.uppercase(), members))
-        assertTrue(groupDeleteAllowed(localKey, listOf(localKey to "admin")))
-        assertEquals(original, members)
-        assertEquals(legacyKey, members[1].first)
-    }
-
-    @Test
-    fun groupDeleteRejectsNonAdminNonmemberAndBlankLocalIdentity() {
-        val localKey = "a1".repeat(32)
-        val otherAdmin = "b2".repeat(32) to "admin"
-
-        for (role in listOf("member", "spectator")) {
-            assertFalse(groupDeleteAllowed(localKey, listOf(otherAdmin, localKey.uppercase() to role)))
-        }
-        assertFalse(groupDeleteAllowed(localKey, listOf(otherAdmin)))
-        assertFalse(groupDeleteAllowed(localKey, emptyList()))
-        assertFalse(groupDeleteAllowed("", listOf("" to "admin")))
-        assertFalse(groupDeleteAllowed("  ", listOf("  " to "admin")))
-    }
-
-    @Test
-    fun groupDeleteRejectsAmbiguousLocalMembershipRegardlessOfRoleOrOrder() {
-        val localKey = "a1".repeat(32)
-        val mixedKey = "a1A1".repeat(16)
-
-        for (otherRole in listOf("admin", "member", "spectator")) {
-            val members = listOf(localKey to "admin", mixedKey to otherRole)
-            assertFalse(groupDeleteAllowed(localKey, members))
-            assertFalse(groupDeleteAllowed(localKey, members.reversed()))
-        }
-        assertFalse(groupDeleteAllowed(localKey, listOf(localKey to "admin", localKey to "admin")))
-    }
-
-    @Test
-    fun groupDeleteConfirmationCancelAndOldDialogCallbacksNeverSubmit() {
-        val key = "a1".repeat(32)
-        val ui = Any()
-        val controller = GroupDeleteConfirmationController(key, 7, ui)
-        val group = GroupDeleteTarget("group-a", "Original name", listOf(key.uppercase() to "admin"))
-        val requests = mutableListOf<String>()
-        val submit: (String) -> Boolean = { requests.add(it); true }
-
-        // Rapid repeated taps keep the first modal and its reference-owned callbacks.
-        assertTrue(controller.open(group.id, group.name))
-        val first = controller.snapshot()!!
-        assertFalse(controller.open(group.id, group.name))
-        assertFalse(controller.open("another-group", "Another group"))
-        assertSame(first, controller.snapshot())
-        assertEquals(group.id, controller.snapshot()!!.groupId)
-        assertEquals(group.name, controller.snapshot()!!.groupName)
-        assertNull(controller.validationError(first, group, key))
-        assertTrue(controller.dismiss(first))
-        assertNull(controller.snapshot())
-        assertTrue(requests.isEmpty())
-
-        // Cancel, Back and outside dismissal all use the same production dismiss gate.
-        repeat(3) {
-            assertTrue(controller.open(group.id, group.name))
-            val cancelled = controller.snapshot()!!
-            assertEquals(group.id, cancelled.groupId)
-            assertEquals(group.name, cancelled.groupName)
-            assertTrue(controller.dismiss(cancelled))
-            assertNull(controller.snapshot())
-            assertFalse(controller.confirm(cancelled, key, 7, ui, group, key, true, submit))
-        }
-        assertTrue(requests.isEmpty())
-
-        assertTrue(controller.open(group.id, group.name))
-        val old = controller.snapshot()!!
-        assertTrue(controller.dismiss(old))
-        val replacement = group.copy(id = "group-b", name = "Other group")
-        assertTrue(controller.open(replacement.id, replacement.name))
-        val current = controller.snapshot()!!
-        assertFalse(controller.dismiss(old))
-        assertFalse(controller.confirm(old, key, 7, ui, replacement, key, true, submit))
-        assertSame(current, controller.snapshot())
-        assertTrue(requests.isEmpty())
-        assertTrue(controller.confirm(current, key, 7, ui, replacement.copy(name = "Renamed"), key, true, submit))
-        assertEquals(listOf("group-b"), requests)
-        assertFalse(controller.confirm(current, key, 7, ui, replacement, key, true, submit))
-        assertFalse(controller.dismiss(controller.snapshot()!!))
-        assertEquals(listOf("group-b"), requests)
-        controller.invalidate()
-        assertNull(controller.snapshot())
-        assertFalse(controller.open(group.id, group.name))
-    }
-
-    @Test
-    fun groupDeleteConfirmationRechecksCurrentGroupAndUniqueAdminBeforeSubmit() {
-        val key = "a1".repeat(32)
-        val ui = Any()
-        val group = GroupDeleteTarget("group-a", "Shared work", listOf(key.uppercase() to "admin"))
-        val invalidGroups = listOf(
-            null,
-            group.copy(id = "different-group"),
-            group.copy(members = listOf(key to "member")),
-            group.copy(members = listOf(key to "spectator")),
-            group.copy(members = listOf("b2".repeat(32) to "admin")),
-            group.copy(members = listOf(key to "admin", key.uppercase() to "admin")),
-        )
-        var requests = 0
-        for (currentGroup in invalidGroups) {
-            val controller = GroupDeleteConfirmationController(key, 3, ui)
-            assertTrue(controller.open(group.id, group.name))
-            val confirmation = controller.snapshot()!!
-            assertFalse(controller.confirm(confirmation, key, 3, ui, currentGroup, key, true) { requests++; true })
-            assertNotNull(controller.snapshot()!!.error)
-            assertFalse(controller.snapshot()!!.submitting)
-            assertEquals(group.id, controller.snapshot()!!.groupId)
-        }
-        val controller = GroupDeleteConfirmationController(key, 3, ui)
-        assertTrue(controller.open(group.id, group.name))
-        val confirmation = controller.snapshot()!!
-        assertFalse(controller.confirm(confirmation, key, 3, ui, group, key, false) { requests++; true })
-        assertSame(confirmation, controller.snapshot())
-        assertFalse(controller.confirm(confirmation, key, 3, ui, group, "", true) { requests++; true })
-        assertNotNull(controller.snapshot()!!.error)
-        assertEquals(0, requests)
-
-        // Equal rejection values must still publish the controller's current object.
-        val rejectionCases = listOf<Pair<GroupDeleteTarget?, String>>(
-            null to "This group is no longer available. Close this dialog and refresh.",
-            group to "Another operation started. Wait for it to finish, then retry.",
-        )
-        for ((currentGroup, expectedError) in rejectionCases) {
-            val retryController = GroupDeleteConfirmationController(key, 3, ui)
-            assertTrue(retryController.open(group.id, group.name))
-            var admissionCalls = 0
-            repeat(2) { attempt ->
-                val previous = retryController.snapshot()!!
-                assertFalse(retryController.confirm(previous, key, 3, ui, currentGroup, key, true) {
-                    admissionCalls++
-                    false
-                })
-                val next = retryController.snapshot()!!
-                if (attempt == 1) assertEquals(previous, next)
-                assertNotSame(previous, next)
-                assertEquals(expectedError, next.error)
-                assertFalse(next.submitting)
-                assertFalse(retryController.dismiss(previous))
-                assertFalse(retryController.confirm(previous, key, 3, ui, group, key, true) {
-                    fail("A callback from the previous rejection cannot authorize deletion")
-                    true
-                })
-                assertSame(next, retryController.snapshot())
-            }
-            assertEquals(if (currentGroup == null) 0 else 2, admissionCalls)
-            assertTrue(retryController.dismiss(retryController.snapshot()!!))
-            assertNull(retryController.snapshot())
-        }
-    }
-
-    @Test
-    fun groupDeleteConfirmationKeepsOwnerFailureVisibleAndRetriesTheSameId() {
-        val key = "a1".repeat(32)
-        val owner = AccountOperationOwner(bootstrap = { key }, signedOut = "signed-out", dispatch = { it() })
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        val requests = CopyOnWriteArrayList<String>()
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == key && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val ui = Any()
-            owner.attachDashboardUi(ui, key, generation)
-            val controller = GroupDeleteConfirmationController(key, generation, ui)
-            val group = GroupDeleteTarget("immutable-group-id", "Work", listOf(key.uppercase() to "admin"))
-            assertTrue(controller.open(group.id, group.name))
-            val confirmation = controller.snapshot()!!
-            assertTrue(controller.confirm(confirmation, key, generation, ui, group, key, true) { id ->
-                owner.submitDashboard(key, ui, DashboardRequest.Mutation) {
-                    requests.add(id)
-                    entered.countDown()
-                    check(unblock.await(3, TimeUnit.SECONDS))
-                    error("Could not save group deletion")
-                }
-            })
-            assertTrue(entered.await(3, TimeUnit.SECONDS))
-            assertTrue(controller.snapshot()!!.submitting)
-            assertFalse(controller.dismiss(controller.snapshot()!!))
-            assertFalse(controller.confirm(confirmation, key, generation, ui, group, key, true) {
-                fail("A queued Confirm must not duplicate deletion")
-                true
-            })
-            assertFalse(owner.submit(AccountOperation.Logout) { fail("Deletion owns the account"); "signed-out" })
-            unblock.countDown()
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error == "Could not save group deletion" }
-            val failed = owner.snapshot()
-            controller.observe(failed.identity, failed.accountGeneration, ui, false, failed.dashboard.error)
-            val retry = controller.snapshot()!!
-            assertEquals("Could not save group deletion", retry.error)
-            assertFalse(retry.submitting)
-            assertEquals(group.id, retry.groupId)
-            assertTrue(controller.confirm(retry, failed.identity, failed.accountGeneration, ui, group, key, true) { id ->
-                owner.submitDashboard(key, ui, DashboardRequest.Mutation) { requests.add(id); null }
-            })
-            // Even if completion arrives before the UI sees a running state, observe the owner revision.
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error == null }
-            val succeeded = owner.snapshot()
-            controller.observe(succeeded.identity, succeeded.accountGeneration, ui, false, succeeded.dashboard.error)
-            assertNull(controller.snapshot())
-            assertEquals(listOf(group.id, group.id), requests.toList())
-        } finally {
-            unblock.countDown()
-            owner.close()
-        }
-    }
-
-    @Test
-    fun groupDeleteConfirmationRejectsChangedAccountGenerationAndDetachedUi() {
-        val key = "a1".repeat(32)
-        val group = GroupDeleteTarget("group-a", "Work", listOf(key to "admin"))
-        val ui = Any()
-        var requests = 0
-        for ((identity, generation, token) in listOf(
-            Triple("b2".repeat(32), 4L, ui),
-            Triple(key, 5L, ui),
-            Triple(key, 4L, Any()),
-        )) {
-            val controller = GroupDeleteConfirmationController(key, 4, ui)
-            assertTrue(controller.open(group.id, group.name))
-            val confirmation = controller.snapshot()!!
-            assertFalse(controller.confirm(confirmation, identity, generation, token, group, key, true) { requests++; true })
-            assertNull(controller.snapshot())
-        }
-        val disposed = GroupDeleteConfirmationController(key, 4, ui)
-        assertTrue(disposed.open(group.id, group.name))
-        val obsolete = disposed.snapshot()!!
-        disposed.invalidate()
-        assertFalse(disposed.confirm(obsolete, key, 4, ui, group, key, true) { requests++; true })
-        assertEquals(0, requests)
-
-        val owner = AccountOperationOwner(bootstrap = { key }, signedOut = "signed-out", dispatch = { it() })
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == key && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            owner.attachDashboardUi(ui, key, generation)
-            val controller = GroupDeleteConfirmationController(key, generation, ui)
-            assertTrue(controller.open(group.id, group.name))
-            val confirmation = controller.snapshot()!!
-            owner.detachDashboardUi(ui)
-            assertFalse(controller.confirm(confirmation, key, generation, ui, group, key, true) { id ->
-                owner.submitDashboard(key, ui, DashboardRequest.Mutation) { requests++; assertEquals(group.id, id); null }
-            })
-            assertEquals(0, requests)
-            assertFalse(controller.snapshot()!!.submitting)
-            assertNotNull(controller.snapshot()!!.error)
-        } finally { owner.close() }
-    }
-
-
-
-    @Test
-    fun outgoingCancellationConsentRejectsReplacementAndConnectionTransition() {
-        val account = "a1".repeat(32)
-        val ui = Any()
-        val pending = ConnectionRemoveTarget("b2".repeat(32), "Peer", "pending-1")
-        val requests = mutableListOf<String>()
-        val submit: (String) -> Boolean = { requests.add(it); true }
-        for (changedTarget in listOf(
-            null, pending.copy(outgoingRequestId = "replacement"),
-            pending.copy(outgoingRequestId = null), pending.copy(publicKey = "c3".repeat(32)),
-        )) {
-            val controller = ConnectionRemoveConfirmationController(account, 7, ui)
-            assertTrue(controller.open(pending))
-            assertFalse(controller.confirm(controller.snapshot()!!, account, 7, ui, changedTarget, true, submit))
-            assertNotNull(controller.snapshot()!!.error)
-        }
-        for ((identity, generation, token) in listOf(
-            Triple("other-account", 7L, ui), Triple(account, 8L, ui), Triple(account, 7L, Any()),
-        )) {
-            val stale = ConnectionRemoveConfirmationController(account, 7, ui)
-            assertTrue(stale.open(pending))
-            assertFalse(stale.confirm(stale.snapshot()!!, identity, generation, token, pending, true, submit))
-            assertNull(stale.snapshot())
-        }
-        assertTrue(requests.isEmpty())
-        val controller = ConnectionRemoveConfirmationController(account, 7, ui)
-        assertTrue(controller.open(pending))
-        val dismissed = controller.snapshot()!!
-        assertTrue(controller.dismiss(dismissed))
-        assertFalse(controller.confirm(dismissed, account, 7, ui, pending, true, submit))
-        assertTrue(controller.open(pending))
-        val current = controller.snapshot()!!
-        assertFalse(controller.confirm(current, account, 7, ui, pending, false, submit))
-        assertTrue(controller.confirm(current, account, 7, ui, pending.copy(displayName = "Renamed"), true, submit))
-        assertFalse(controller.confirm(current, account, 7, ui, pending, true, submit))
-        assertFalse(controller.dismiss(controller.snapshot()!!))
-        assertEquals(listOf(pending.publicKey), requests)
-    }
-
-    @Test
-    fun connectionRemovalRequiresFreshConsentForTheCurrentAccountAndTarget() {
-        val account = "a1".repeat(32)
-        val ui = Any()
-        val target = ConnectionRemoveTarget("b2".repeat(32), "Shared name")
-        val other = ConnectionRemoveTarget("c3".repeat(32), "Shared name")
-        val requests = mutableListOf<String>()
-        val submit: (String) -> Boolean = { requests.add(it); true }
-        val controller = ConnectionRemoveConfirmationController(account, 7, ui)
-
-        assertTrue(controller.open(target))
-        val cancelled = controller.snapshot()!!
-        assertFalse(controller.open(other))
-        assertTrue(controller.dismiss(cancelled))
-        assertFalse(controller.confirm(cancelled, account, 7, ui, target, true, submit))
-        assertTrue(requests.isEmpty())
-
-        assertTrue(controller.open(other))
-        val current = controller.snapshot()!!
-        assertFalse(controller.dismiss(cancelled))
-        assertFalse(controller.confirm(cancelled, account, 7, ui, other, true, submit))
-        assertSame(current, controller.snapshot())
-        assertFalse(controller.confirm(current, account, 7, ui, other, false, submit))
-        assertTrue(controller.confirm(current, account, 7, ui, other.copy(displayName = "Renamed"), true, submit))
-        assertEquals(listOf(other.publicKey), requests)
-        assertFalse(controller.confirm(current, account, 7, ui, other, true, submit))
-        assertFalse(controller.dismiss(controller.snapshot()!!))
-        assertEquals(listOf(other.publicKey), requests)
-
-        for (missingOrDifferent in listOf(null, other)) {
-            val changed = ConnectionRemoveConfirmationController(account, 7, ui)
-            assertTrue(changed.open(target))
-            assertFalse(changed.confirm(changed.snapshot()!!, account, 7, ui, missingOrDifferent, true) {
-                fail("A missing or different target must not be removed")
-                true
-            })
-            assertNotNull(changed.snapshot()!!.error)
-        }
-        for ((identity, generation, token) in listOf(
-            Triple("d4".repeat(32), 7L, ui),
-            Triple(account, 8L, ui),
-            Triple(account, 7L, Any()),
-        )) {
-            val stale = ConnectionRemoveConfirmationController(account, 7, ui)
-            assertTrue(stale.open(target))
-            assertFalse(stale.confirm(stale.snapshot()!!, identity, generation, token, target, true) {
-                fail("Account replacement or a detached UI invalidates consent")
-                true
-            })
-            assertNull(stale.snapshot())
-        }
-        val disposed = ConnectionRemoveConfirmationController(account, 7, ui)
-        assertTrue(disposed.open(target))
-        val obsolete = disposed.snapshot()!!
-        disposed.invalidate()
-        assertFalse(disposed.confirm(obsolete, account, 7, ui, target, true, submit))
-        assertEquals(listOf(other.publicKey), requests)
-    }
-
-    @Test
-    fun connectionRemovalOwnerFailureRequiresAnExplicitRetryWithoutDuplicateDispatch() {
-        val account = "a1".repeat(32)
-        val target = ConnectionRemoveTarget("b2".repeat(32), "Peer")
-        val owner = AccountOperationOwner(bootstrap = { account }, signedOut = "signed-out", dispatch = { it() })
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
-        val requests = CopyOnWriteArrayList<String>()
-        try {
-            owner.subscribe {}
-            awaitState(owner) { it.identity == account && it.operation == null }
-            val generation = owner.snapshot().accountGeneration
-            val ui = Any()
-            owner.attachDashboardUi(ui, account, generation)
-            val controller = ConnectionRemoveConfirmationController(account, generation, ui)
-            assertTrue(controller.open(target))
-            val first = controller.snapshot()!!
-            assertTrue(controller.confirm(first, account, generation, ui, target, true) { key ->
-                owner.submitDashboard(account, ui, DashboardRequest.Mutation) {
-                    requests.add(key)
-                    entered.countDown()
-                    check(unblock.await(3, TimeUnit.SECONDS))
-                    error("Connection removal could not be saved")
-                }
-            })
-            assertTrue(entered.await(3, TimeUnit.SECONDS))
-            assertFalse(controller.confirm(first, account, generation, ui, target, true) {
-                fail("A repeated Confirm must not dispatch again")
-                true
-            })
-            assertFalse(controller.dismiss(controller.snapshot()!!))
-            unblock.countDown()
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error != null }
-            val failed = owner.snapshot()
-            controller.observe(failed.identity, failed.accountGeneration, ui, false, failed.dashboard.error)
-            val retry = controller.snapshot()!!
-            assertEquals(failed.dashboard.error, retry.error)
-            assertFalse(retry.submitting)
-            assertEquals(target.publicKey, retry.target.publicKey)
-            assertFalse(controller.confirm(first, account, generation, ui, target, true) {
-                fail("The original callback is not renewed consent")
-                true
-            })
-
-            owner.detachDashboardUi(ui)
-            assertFalse(controller.confirm(retry, account, generation, ui, target, true) { key ->
-                owner.submitDashboard(account, ui, DashboardRequest.Mutation) { requests.add(key); null }
-            })
-            assertEquals(listOf(target.publicKey), requests.toList())
-            assertFalse(controller.snapshot()!!.submitting)
-            owner.attachDashboardUi(ui, account, generation)
-            val current = controller.snapshot()!!
-            assertTrue(controller.confirm(current, account, generation, ui, target, true) { key ->
-                owner.submitDashboard(account, ui, DashboardRequest.Mutation) { requests.add(key); null }
-            })
-            awaitState(owner) { it.dashboard.operation == null && it.dashboard.error == null }
-            val succeeded = owner.snapshot()
-            controller.observe(succeeded.identity, succeeded.accountGeneration, ui, false, succeeded.dashboard.error)
-            assertNull(controller.snapshot())
-            assertEquals(listOf(target.publicKey, target.publicKey), requests.toList())
         } finally {
             unblock.countDown()
             owner.close()

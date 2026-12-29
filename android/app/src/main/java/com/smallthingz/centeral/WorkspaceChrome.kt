@@ -39,14 +39,8 @@ internal enum class MobileTab(
     val available: Boolean = true,
 ) {
     Overview("Devices", R.drawable.ic_nav_overview),
-    Files("Files", R.drawable.ic_nav_files),
-    Tunnels("Network", R.drawable.ic_nav_tunnels),
-    People("People", R.drawable.ic_nav_people),
     Apps("Apps", R.drawable.ic_nav_apps),
     Account("Settings", R.drawable.ic_nav_account, false),
-    // Retain serialized names so an Activity saved by an older version can restore safely.
-    Ssh("SSH", R.drawable.ic_nav_ssh, false, false),
-    Desktops("Desktops", R.drawable.ic_nav_desktops, false, false),
 }
 
 internal val mobileDestinations: List<MobileTab> = MobileTab.entries.filter { it.available }
@@ -73,7 +67,7 @@ internal inline fun mainRootNavigationLayout(
 internal inline fun mainRootInlineAccount(
     hasAccount: Boolean, destination: MobileTab, layout: MainRootNavigationLayout,
     heightPx: Int, density: Float, fontScale: () -> Float, textFits: () -> Boolean,
-): Boolean = hasAccount && destination == MobileTab.Files && layout == MainRootNavigationLayout.Rail &&
+): Boolean = hasAccount && destination == MobileTab.Overview && layout == MainRootNavigationLayout.Rail &&
     heightPx < (480f * density).roundToInt() && fontScale() <= 1f && textFits()
 
 internal class WorkspaceChrome(
@@ -226,11 +220,7 @@ internal class WorkspaceChrome(
         }
         destination = next
         if (changed) bindSettingsBar()
-        title.setText(when (next) {
-            MobileTab.Overview -> context.getString(R.string.app_name)
-            MobileTab.Apps -> "App integrations"
-            else -> next.label
-        })
+        title.setText(next.label)
         val short = if (accountId.length > 12) accountId.take(6) + "…" + accountId.takeLast(4) else accountId
         val account = if (accountId.isBlank()) "" else "Account · $short"
         caption.setText(account)

@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
-import android.net.Uri
 import android.os.Looper
 import android.view.DisplayCutout
 import android.view.KeyEvent
@@ -26,11 +25,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
-import com.smallthingz.centeral.transfer.NativeSharedFileReviewHost
-import com.smallthingz.centeral.transfer.SharedFileActivity
-import com.smallthingz.centeral.transfer.SharedFileInbox
-import com.smallthingz.centeral.transfer.SharedFileSource
-import com.smallthingz.centeral.transfer.TransferAccountTransition
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -247,69 +241,47 @@ class WorkspaceChromeRailInsetsTest {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h640dp-port-mdpi")
-    fun accountWorkspaceConsumesTopInsetOnceAcrossNoticesAndHeader() = withScene {
-        resize(360, 640)
-        val inbox = SharedFileInbox()
-        val owner = inbox.createOwner(activity.taskId)
-        val share = SharedFileActivity(activity, owner, null, inbox = inbox)
-        val draft = inbox.receive(owner, SharedFileSource(Uri.parse("content://owned.test/file")), null)
-        val review = NativeSharedFileReviewHost(ui, share)
-        val cleanup = ConnectionCleanupNotice(ui) {}
-        root.addView(review.view, 0, LinearLayout.LayoutParams(-1, -2))
-        root.addView(cleanup, 1, LinearLayout.LayoutParams(-1, -2))
-        fun notices(id: String?, pending: Boolean) {
-            review.bind(true, id, 1, true, { "Account" }, { "Device" }) {}
-            cleanup.bind(TransferAccountTransition(null, null, cleanupPending = pending))
-            chrome.visibility = if (id == null) View.GONE else View.VISIBLE
-            frame()
-        }
-        fun checkPositions(vararg labels: String) {
-            insets(top = 0)
-            val before = labels.map { bounds(root.text(it)).top }
-            insets(top = 32)
-            for ((i, label) in labels.withIndex()) assertEquals(label, before[i] + 32, bounds(root.text(label)).top)
-        }
-        try {
-            bind(MobileTab.Apps)
-            val pending = "A shared file is ready to review."
-            val header = "App integrations"
-            val warning = "Connection cleanup needs attention"
-            notices(account, false)
-            checkPositions(pending, header)
-            notices(account, true)
-            checkPositions(warning, pending, header)
-            notices(null, true)
-            checkPositions("A file is waiting. Sign in to review it and choose a recipient.", warning)
-            assertEquals(draft, inbox.snapshot(owner).slot?.id)
-            assertTrue(inbox.cancel(owner, draft))
-            notices(account, false)
-            checkPositions(header)
-            insets(ime = 180)
-            assertEquals(bounds(root).bottom - 180, bounds(chrome).bottom)
-        } finally {
-            review.close()
-            share.finish()
-            share.destroy()
+    fun onlyDevicesAndAppsArePrimaryDestinations() {
+        assertEquals(listOf("Devices", "Apps"), mobileDestinations.filter { it.primary }.map { it.label })
+        assertEquals(MobileTab.Apps, mobileDestination("Integrations"))
+        for (legacy in listOf("Files", "Tunnels", "People", "Ssh", "Desktops")) {
+            assertEquals(MobileTab.Overview, mobileDestination(legacy))
         }
     }
 
     @Test
-    fun previousClientDestinationsRestoreToDevicesWithoutReactivatingClients() = withScene {
-        resize(900, 412)
-        for (retired in listOf(MobileTab.Ssh, MobileTab.Desktops)) {
-            assertEquals(MobileTab.Overview, retired.visibleDestination())
-            assertEquals(MobileTab.Overview, mobileDestination(retired.name))
-            bind(retired)
-            frame()
-            assertTab(root.button("Devices"), MobileTab.Overview, MobileTab.Overview)
-            assertFalse(root.tree().filterIsInstance<NativeMaterialButtonView>().any { it.label.getText() == retired.label })
+    fun rowsRetainWidgetsAcrossPollsAndOnlyRemoveActiveNoncurrentDevices() = withScene {
+        val snapshot = JSONObject("""{"devices":[
+            {"id":"a","name":"Phone","current":true},
+            {"id":"b","name":"Desktop"},
+            {"id":"c","name":"Old","revoked":true}]}""")
+        val removed = mutableListOf<String>()
+        MainRootDevices(ui).use { devices ->
+            fun bindDevices() = devices.bind(snapshot, DeviceLiveStatusState(), true, {}, { removed.add(it) }, { _, _ -> })
+            fun removeButton() = devices.view.tree().filterIsInstance<NativeMaterialButtonView>()
+                .single { it.label.getText() == "Remove" }
+            bindDevices()
+            val original = removeButton()
+            bindDevices()
+            assertSame(original, removeButton())
+            assertEquals("Remove Desktop", original.contentDescription)
+            original.performClick()
+            assertEquals(listOf("b"), removed)
         }
-        assertTrue(selections.isEmpty())
-        assertNull(shadowOf(activity).peekNextStartedActivity())
-        for ((route, tab) in mapOf("Home" to MobileTab.Overview, "Account" to MobileTab.Account,
-            "Tunnels" to MobileTab.Tunnels, "Files" to MobileTab.Files, "Integrations" to MobileTab.Apps)) {
-            assertEquals(tab, mobileDestination(route))
+    }
+
+    @Test
+    fun appsHideInternalRegistrationsAndRemoveById() = withScene {
+        val snapshot = JSONObject("""{"apps":[
+            {"id":"${BuildConfig.BUILTIN_SYNC_APP_ID}","display_name":"Sync"},
+            {"id":"example.keyboard","display_name":"Keyboard"}]}""")
+        var removed: String? = null
+        MainRootSavedApps(ui).use { apps ->
+            apps.bind(snapshot, true) { removed = it }
+            val button = apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single()
+            assertEquals("Remove Keyboard", button.contentDescription)
+            button.performClick()
+            assertEquals("example.keyboard", removed)
         }
     }
 
@@ -420,23 +392,23 @@ class WorkspaceChromeRailInsetsTest {
         resize(412, 800)
         insets()
         for (tab in primary) assertTab(root.button(tab.label), tab, MobileTab.Overview)
-        assertTrue(root.button("People").performClick())
+        assertTrue(root.button("Apps").performClick())
         frame()
-        assertTab(root.button("People"), MobileTab.People, MobileTab.People)
-        assertEquals(listOf(MobileTab.People), selections)
-        assertSame(content, chrome.page.text("Chosen: People"))
-        val people = root.button("People")
+        assertTab(root.button("Apps"), MobileTab.Apps, MobileTab.Apps)
+        assertEquals(listOf(MobileTab.Apps), selections)
+        assertSame(content, chrome.page.text("Chosen: Apps"))
+        val apps = root.button("Apps")
         resize(300, 800)
-        val opener = root.button("People · Choose section")
+        val opener = root.button("Apps · Choose section")
         assertTarget(opener)
         assertTrue(opener.performClick())
         await("Chooser opens after the bar becomes too narrow") { dialogs().size == 1 }
         resize(412, 800)
         assertTrue(dialogs().isEmpty())
-        assertSame(people, root.button("People"))
-        assertTab(people, MobileTab.People, MobileTab.People)
-        assertEquals(listOf(MobileTab.People), selections)
-        assertSame(content, chrome.page.text("Chosen: People"))
+        assertSame(apps, root.button("Apps"))
+        assertTab(apps, MobileTab.Apps, MobileTab.Apps)
+        assertEquals(listOf(MobileTab.Apps), selections)
+        assertSame(content, chrome.page.text("Chosen: Apps"))
     }
 
     @Test
@@ -445,15 +417,15 @@ class WorkspaceChromeRailInsetsTest {
         val editor = android.widget.EditText(activity).apply { setText("Family documents") }
         chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
         frame()
-        assertTrue(root.button("Files").requestFocusFromTouch())
-        assertEquals(MobileTab.Files, chrome.keyboardNavigationDestination())
+        assertTrue(root.button("Devices").requestFocusFromTouch())
+        assertEquals(MobileTab.Overview, chrome.keyboardNavigationDestination())
         assertEquals(MobileTab.Overview, selected)
         assertTrue(editor.requestFocusFromTouch())
         editor.setSelection(7, 16)
         assertSame(editor, root.findFocus())
         assertNull("Page-editor focus must not be saved as navigation focus", chrome.keyboardNavigationDestination())
 
-        chrome.restoreNavigationFocus(MobileTab.Files, selected, root)
+        chrome.restoreNavigationFocus(MobileTab.Overview, selected, root)
         repeat(3) { frame() }
         assertSame("An existing page-editor owner wins over saved navigation focus", editor, root.findFocus())
         assertEquals("Family documents", editor.text.toString())
@@ -471,7 +443,7 @@ class WorkspaceChromeRailInsetsTest {
         frame()
         assertTrue(root.requestFocusFromTouch())
         assertSame(root, root.findFocus())
-        chrome.restoreNavigationFocus(MobileTab.Files, selected, root)
+        chrome.restoreNavigationFocus(MobileTab.Overview, selected, root)
         assertNotSame("The accessibility request must actually change the focus owner", editor, root.findFocus())
         assertTrue(editor.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS, null))
         assertSame(editor, root.findFocus())
@@ -495,42 +467,42 @@ class WorkspaceChromeRailInsetsTest {
     @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
     fun resizingNavigationKeepsKeyboardFocusOnTheSameDestination() = withScene {
         resize(412, 800)
-        val peopleBar = root.button("People")
-        assertTrue(peopleBar.requestFocusFromTouch())
-        assertSame(peopleBar, root.findFocus())
+        val appsBar = root.button("Apps")
+        assertTrue(appsBar.requestFocusFromTouch())
+        assertSame(appsBar, root.findFocus())
         assertEquals(MobileTab.Overview, selected)
 
         resize(900, 412)
-        val peopleRail = root.button("People")
-        assertNotSame(peopleBar, peopleRail)
-        assertFalse(peopleBar.isShown)
+        val appsRail = root.button("Apps")
+        assertNotSame(appsBar, appsRail)
+        assertFalse(appsBar.isShown)
         await("Resizing from bar to rail must preserve the focused destination") {
-            root.findFocus() === peopleRail
+            root.findFocus() === appsRail
         }
-        assertTarget(peopleRail)
+        assertTarget(appsRail)
         assertEquals("Resizing must not activate a destination", emptyList<MobileTab>(), selections)
 
         resize(412, 800)
         await("Returning to the bar must retain the same keyboard destination") {
-            root.findFocus() === peopleBar
+            root.findFocus() === appsBar
         }
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
             assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
         }
         frame()
-        assertEquals(listOf(MobileTab.People), selections)
-        assertSame(content, chrome.page.text("Chosen: People"))
+        assertEquals(listOf(MobileTab.Apps), selections)
+        assertSame(content, chrome.page.text("Chosen: Apps"))
 
         resize(300, 800)
-        val chooser = root.button("People · Choose section")
+        val chooser = root.button("Apps · Choose section")
         await("The compact chooser replaces the focused navigation item") {
             root.findFocus() === chooser
         }
         resize(900, 412)
         await("Expanding the focused chooser returns to the current destination") {
-            root.findFocus() === peopleRail
+            root.findFocus() === appsRail
         }
-        assertEquals(listOf(MobileTab.People), selections)
+        assertEquals(listOf(MobileTab.Apps), selections)
         assertTrue(dialogs().isEmpty())
     }
 
@@ -541,9 +513,9 @@ class WorkspaceChromeRailInsetsTest {
             val editor = android.widget.EditText(activity).apply { setText("Newer input") }
             chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
             resize(360, 800)
-            bind(MobileTab.People)
+            bind(MobileTab.Overview)
             frame()
-            val opener = root.button("People · Choose section")
+            val opener = root.button("Devices · Choose section")
             assertTrue(opener.requestFocusFromTouch())
             for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
                 assertTrue(root.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
@@ -585,8 +557,8 @@ class WorkspaceChromeRailInsetsTest {
             assertFalse("Layout must run before host window focus returns", root.hasWindowFocus())
             root.layout(0, 0, width, height)
             assertFalse(root.hasWindowFocus())
-            val people = root.button("People")
-            val expectedFocus = if (focusEditor) editor else people
+            val devices = root.button("Devices")
+            val expectedFocus = if (focusEditor) editor else devices
             assertSame("Layout must honor the latest keyboard focus choice", expectedFocus, root.findFocus())
             if (focusEditor) {
                 assertEquals(2, editor.selectionStart)
@@ -600,8 +572,8 @@ class WorkspaceChromeRailInsetsTest {
                 assertEquals(2, editor.selectionStart)
                 assertEquals(5, editor.selectionEnd)
             }
-            assertEquals(MobileTab.People, selected)
-            assertTrue(people.isSelected)
+            assertEquals(MobileTab.Overview, selected)
+            assertTrue(devices.isSelected)
             assertTrue(selections.isEmpty())
             assertTrue(dialogs().isEmpty())
         }
@@ -726,7 +698,7 @@ class WorkspaceChromeRailInsetsTest {
     @Config(sdk = [28, 35], qualifiers = "w412dp-h800dp-port-mdpi")
     fun repeatedMeasureKeepsThePendingNavigationDestination() = withScene {
         resize(412, 800)
-        assertTrue(root.button("People").requestFocusFromTouch())
+        assertTrue(root.button("Apps").requestFocusFromTouch())
         // Parents can measure multiple candidate widths before committing the layout.
         for ((w, h) in listOf(300 to 800, 900 to 412)) {
             width = w
@@ -738,7 +710,7 @@ class WorkspaceChromeRailInsetsTest {
         root.layout(0, 0, width, height)
         repeat(3) { frame() }
         assertSame("Coalesced navigation presentations retain the original unselected target",
-            root.button("People"), root.findFocus())
+            root.button("Apps"), root.findFocus())
         assertEquals(MobileTab.Overview, selected)
         assertTrue(selections.isEmpty())
     }
@@ -749,7 +721,7 @@ class WorkspaceChromeRailInsetsTest {
         val editor = android.widget.EditText(activity).apply { setText("Newer input") }
         chrome.page.addView(editor, ViewGroup.LayoutParams(-1, -2))
         resize(412, 800)
-        assertTrue(root.button("People").requestFocusFromTouch())
+        assertTrue(root.button("Apps").requestFocusFromTouch())
         // Split the ordinary measure/layout traversal at the pending focus handoff.
         width = 900
         height = 412
@@ -772,9 +744,9 @@ class WorkspaceChromeRailInsetsTest {
     fun compactNavigationKeepsFullLabelsSelectionAndDismissalAtLargeText() = withScene(2f) {
         resize(360, 800)
         insets()
-        bind(MobileTab.People)
+        bind(MobileTab.Apps)
         frame()
-        val nextSection = root.button("People · Choose section")
+        val nextSection = root.button("Apps · Choose section")
         fun open(): Dialog {
             assertTarget(nextSection)
             assertLabel(nextSection.label, "${selected.label} · Choose section", singleLine = false)
@@ -850,12 +822,12 @@ class WorkspaceChromeRailInsetsTest {
     @Test
     @Config(sdk = [28, 35], qualifiers = "w360dp-h320dp-land-notnight-mdpi")
     fun openCompactSectionChooserKeepsFocusAndScrollAcrossLightAndDark() = withScene(2f, automaticVsync = true) {
-        bind(MobileTab.People)
+        bind(MobileTab.Apps)
         val hostDecor = activity.window.decorView
         await("The short landscape window and workspace must share the display bounds") {
             hostDecor.width == 360 && hostDecor.height == 320 && root.width == hostDecor.width && root.height == hostDecor.height
         }
-        val opener = root.button("People · Choose section")
+        val opener = root.button("Apps · Choose section")
         assertTarget(opener)
         assertTrue(opener.requestFocusFromTouch())
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
@@ -900,15 +872,15 @@ class WorkspaceChromeRailInsetsTest {
             assertSame(apps, decor.findFocus())
             assertEquals(offset, viewport.saveScrollPosition())
             assertTarget(apps)
-            assertEquals(listOf(MobileTab.People), primary.filter { decor.button(it.label).isSelected })
-            assertSame(content, chrome.page.text("Chosen: People"))
+            assertEquals(listOf(MobileTab.Apps), primary.filter { decor.button(it.label).isSelected })
+            assertSame(content, chrome.page.text("Chosen: Apps"))
         }
 
         assertTarget(cancel)
         assertTrue(cancel.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         await("Cancel dismisses the chooser and returns focus to its opener") { dialogs().isEmpty() && opener.isFocused }
-        assertEquals(MobileTab.People, selected)
-        assertSame(content, chrome.page.text("Chosen: People"))
+        assertEquals(MobileTab.Apps, selected)
+        assertSame(content, chrome.page.text("Chosen: Apps"))
         assertTrue(selections.isEmpty())
     }
 
@@ -919,9 +891,8 @@ class WorkspaceChromeRailInsetsTest {
         for (scale in listOf(1f, 2f)) withScene(scale = scale) {
             MainRootSettings(ui, saved = null, debugConfirmLogout = false).use { settings ->
                 settings.bind(
-                    identity = Identity(authenticated = true, publicId = id), snapshot = JSONObject(),
-                    search = "", onSearchChange = {}, mutationsEnabled = false, responsesEnabled = false,
-                    themeMode = ThemeMode.Light, onThemeMode = {}, onPolicy = { false }, onRespond = { _, _ -> },
+                    identity = Identity(authenticated = true, publicId = id),
+                    themeMode = ThemeMode.Light, onThemeMode = {},
                     canExport = false, onExport = {}, canLogout = false, onLogout = { false }, onCopy = {},
                 )
                 settings.view.setPaddingRelative(16, 8, 16, 24)
@@ -1042,11 +1013,11 @@ class WorkspaceChromeRailInsetsTest {
         frame()
         assertSame(notice, root.text("Changes saved."))
         assertSame(navigation, action("Back"))
-        bind(MobileTab.People)
+        bind(MobileTab.Apps)
         frame()
         assertFalse(bar.isShown)
         assertFalse(notice.isShown)
-        assertSame(content, chrome.page.text("Chosen: People"))
+        assertSame(content, chrome.page.text("Chosen: Apps"))
     }
 
     @Test
@@ -1136,12 +1107,12 @@ class WorkspaceChromeRailInsetsTest {
         draft()
         chrome.startSettingsBackPreview(fromRight = false, progress = 0.8f)
         assertTrue(chrome.page.translationX > 0f)
-        bind(MobileTab.People)
+        bind(MobileTab.Apps)
         chrome.updateSettingsBackPreview(1f)
         frame()
         assertEquals(0f, chrome.page.translationX, 0f)
         assertEquals(0f, bar.translationX, 0f)
-        assertSame(content, chrome.page.text("Chosen: People"))
+        assertSame(content, chrome.page.text("Chosen: Apps"))
     }
 
     @Test
@@ -1199,7 +1170,7 @@ class WorkspaceChromeRailInsetsTest {
     fun inlineAccountSkipsTextProbeUnlessAllCheapPredicatesPass() {
         var scaleReads = 0
         var fitCalls = 0
-        fun decide(account: Boolean = true, tab: MobileTab = MobileTab.Files,
+        fun decide(account: Boolean = true, tab: MobileTab = MobileTab.Overview,
                    layout: MainRootNavigationLayout = MainRootNavigationLayout.Rail,
                    height: Int = 600, scale: Float = 1f, fits: Boolean = true) =
             mainRootInlineAccount(account, tab, layout, height, 1.2515f, { scaleReads++; scale }) {
@@ -1208,7 +1179,7 @@ class WorkspaceChromeRailInsetsTest {
             }
 
         assertFalse(decide(account = false))
-        assertFalse(decide(tab = MobileTab.Overview))
+        assertFalse(decide(tab = MobileTab.Apps))
         assertFalse(decide(layout = MainRootNavigationLayout.Bar))
         assertFalse(decide(layout = MainRootNavigationLayout.Chooser))
         assertFalse(decide(height = 601)) // the rounded 480dp boundary itself is ineligible
@@ -1223,16 +1194,16 @@ class WorkspaceChromeRailInsetsTest {
 
     @Test
     @Config(qualifiers = "w900dp-h412dp-land-180dpi")
-    fun shortFilesHeaderSwitchesAtExactRetainedParagraphWidth() = withScene {
+    fun shortDevicesHeaderSwitchesAtExactRetainedParagraphWidth() = withScene {
         val density = activity.resources.displayMetrics.density
         fun px(dp: Float) = (dp * density).roundToInt()
         resize(px(900f), px(412f))
         insets(top = 0, bottom = 0)
-        bind(MobileTab.Files)
+        bind(MobileTab.Overview)
         frame()
-        val files = root.button("Files")
+        val devices = root.button("Devices")
         val heading = chrome.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it !== files.label && it.getText() == "Files"
+            it.isShown && it !== devices.label && it.getText() == "Devices"
         }
         val label = "Account · aaaaaa…aaaa"
         val inline = root.text(label)
@@ -1244,37 +1215,37 @@ class WorkspaceChromeRailInsetsTest {
         val needed = 2 * edge + heading.maxIntrinsicTextWidth() + px(16f) + inline.maxIntrinsicTextWidth()
 
         // Control only the offered pane width; the retained chrome measures its own real paragraphs.
-        val rail = generateSequence(files as View) { it.parent as? View }.first { it.parent === chrome }
+        val rail = generateSequence(devices as View) { it.parent as? View }.first { it.parent === chrome }
         val railWidth = chrome.width - chrome.paddingLeft - chrome.paddingRight - needed
         assertTrue(railWidth > 0)
         rail.layoutParams = rail.layoutParams.apply { width = railWidth }
         frame()
         assertSame(inline, root.text(label))
-        assertTrue(files.requestFocusFromTouch())
+        assertTrue(devices.requestFocusFromTouch())
         val fitWidth = width
         resize(fitWidth - 1, height)
         assertSame(stacked, root.text(label))
         resize(fitWidth, height)
         assertSame(inline, root.text(label))
-        assertSame(files, root.button("Files"))
-        assertTrue(files.isFocused && selections.isEmpty())
+        assertSame(devices, root.button("Devices"))
+        assertTrue(devices.isFocused && selections.isEmpty())
     }
 
     @Test
-    fun shortFilesHeaderPreservesAccountAndFocusWhileRecoveringContentSpace() = withScene {
+    fun shortDevicesHeaderPreservesAccountAndFocusWhileRecoveringContentSpace() = withScene {
         resize(900, 412)
         insets(start = 35)
-        bind(MobileTab.Files)
+        bind(MobileTab.Overview)
         frame()
-        val files = root.button("Files")
-        assertTrue(files.requestFocusFromTouch())
+        val devices = root.button("Devices")
+        assertTrue(devices.requestFocusFromTouch())
         val title = root.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it.getText() == "Files" && it !== files.label
+            it.isShown && it.getText() == "Devices" && it !== devices.label
         }
         fun caption() = root.text("Account · ${account.take(6)}…${account.takeLast(4)}")
         fun assertInline() {
             val accountText = caption()
-            assertLabel(title, "Files")
+            assertLabel(title, "Devices")
             assertLabel(accountText, accountText.getText())
             val t = bounds(title)
             val c = bounds(accountText)
@@ -1295,28 +1266,28 @@ class WorkspaceChromeRailInsetsTest {
         assertLabel(stacked, stacked.getText())
         assertTrue(bounds(stacked).top >= bounds(title).bottom)
         assertEquals(bounds(title).left, bounds(stacked).left + stacked.paddingLeft)
-        assertEquals("Inline Files recovers the entire caption line and its bottom padding",
+        assertEquals("Inline Devices recovers the entire caption line and its bottom padding",
             stacked.height, bounds(content).top - inlineTop)
-        assertSame(files, root.button("Files"))
-        assertTrue(files.isFocused && files.isSelected)
+        assertSame(devices, root.button("Devices"))
+        assertTrue(devices.isFocused && devices.isSelected)
         resize(412, 800)
         assertTrue(bounds(caption()).top >= bounds(title).bottom)
-        assertSame(content, chrome.page.text("Chosen: Files"))
+        assertSame(content, chrome.page.text("Chosen: Devices"))
         assertTrue(selections.isEmpty())
     }
 
     @Test
-    fun shortFilesHeaderStacksAtLargeText() = withScene(2f) {
+    fun shortDevicesHeaderStacksAtLargeText() = withScene(2f) {
         resize(900, 412)
         insets(start = 35)
-        bind(MobileTab.Files)
+        bind(MobileTab.Overview)
         frame()
         val caption = root.text("Account · aaaaaa…aaaa")
         val heading = root.tree().filterIsInstance<ParagraphView>().single {
-            it.isShown && it.getText() == "Files" && it !== root.button("Files").label
+            it.isShown && it.getText() == "Devices" && it !== root.button("Devices").label
         }
         assertLabel(caption, caption.getText(), singleLine = false)
-        assertLabel(heading, "Files")
+        assertLabel(heading, "Devices")
         assertTrue(bounds(caption).top >= bounds(heading).bottom)
         assertTrue(bounds(content).top >= bounds(caption).bottom)
     }

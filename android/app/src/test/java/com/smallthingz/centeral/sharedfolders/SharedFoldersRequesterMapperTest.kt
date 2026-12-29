@@ -163,8 +163,6 @@ class SharedFoldersRequesterMapperTest {
         val recordIssue = distinct.issues.single { it.diagnostic?.scope == SafCopyColdScope.Record }
         assertEquals(1, aggregateIssue.count)
         assertEquals(2, recordIssue.count)
-        assertEquals("Saved-record check", aggregateIssue.scopeLabel())
-        assertEquals("Browsing", recordIssue.scopeLabel())
         assertEquals("Access to saved records was denied", aggregateIssue.description())
         assertFalse(distinct.toString().contains(privateMessage))
         assertFalse(distinct.toString().contains("f".repeat(32)))

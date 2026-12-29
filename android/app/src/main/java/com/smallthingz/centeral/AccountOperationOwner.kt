@@ -13,16 +13,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal enum class AccountOperation { Bootstrap, Create, Restore, Join, Logout }
-internal enum class DashboardRequest { Mutation, Connect, DeviceInvite }
+internal enum class DashboardRequest { Mutation, DeviceInvite }
 
-internal enum class IncomingRequestKind { Connection, DevicePairing }
+internal enum class IncomingRequestKind { DevicePairing }
 
 internal data class IncomingRequestRows(
-    val connections: Set<String> = emptySet(),
     val devices: Set<String> = emptySet(),
 ) {
     fun contains(kind: IncomingRequestKind, id: String): Boolean = id.isNotBlank() && when (kind) {
-        IncomingRequestKind.Connection -> id in connections
         IncomingRequestKind.DevicePairing -> id in devices
     }
 }
@@ -36,7 +34,6 @@ internal class DashboardSnapshot<out T> internal constructor(
 internal data class DashboardRequestState(
     val operation: DashboardRequest? = null,
     val error: String? = null,
-    val connectionSent: Boolean = false,
     val inviteAvailable: Boolean = false,
     val inviteDiscarded: Boolean = false,
     val cleanupPending: Boolean = false,
@@ -76,28 +73,6 @@ internal data class AccountOperationState<T>(
     val bootstrapError: String? = null,
 )
 
-internal data class ConnectDialogControls(
-    val sending: Boolean,
-    val draftEnabled: Boolean,
-    val submitEnabled: Boolean,
-)
-
-// Bootstrap may block a new request without owning the user's local draft.
-internal fun <T> AccountOperationState<T>.connectDialogControls(
-    expectedIdentity: T,
-    expectedAccountGeneration: Long,
-): ConnectDialogControls {
-    val currentAccount = identity == expectedIdentity && accountGeneration == expectedAccountGeneration
-    val sending = currentAccount && dashboard.operation == DashboardRequest.Connect
-    // Keep a completed request owned until the explicit new-dialog feedback reset.
-    val requestOwned = sending || (currentAccount && dashboard.connectionSent)
-    return ConnectDialogControls(
-        sending = sending,
-        draftEnabled = currentAccount && !requestOwned,
-        submitEnabled = currentAccount && !requestOwned && operation == null && dashboard.operation == null,
-    )
-}
-
 internal data class OnboardingDialogControls(
     val draftEnabled: Boolean,
     val submitEnabled: Boolean,
@@ -129,213 +104,6 @@ internal class OnboardingCallbacks<T>(
 
     override fun close() {
         closed = true
-    }
-}
-
-// Group permissions follow the backend's unique case-equivalent membership lookup.
-internal fun groupDeleteAllowed(
-    localPublicKey: String,
-    members: List<Pair<String, String>>,
-): Boolean {
-    if (localPublicKey.isBlank()) return false
-    return members.singleOrNull { (publicKey, _) ->
-        publicKey.equals(localPublicKey, ignoreCase = true)
-    }?.second == "admin"
-}
-
-internal data class GroupDeleteTarget(
-    val id: String,
-    val name: String,
-    val members: List<Pair<String, String>>,
-)
-
-internal data class GroupDeleteConfirmationState(
-    val groupId: String,
-    val groupName: String,
-    val submitting: Boolean = false,
-    val error: String? = null,
-)
-
-/** UI-owned confirmation; accepted work remains owned by AccountOperationOwner. */
-internal class GroupDeleteConfirmationController(
-    private val accountId: String,
-    private val accountGeneration: Long,
-    private val uiOwner: Any,
-) {
-    private var closed = false
-    private var pending: GroupDeleteConfirmationState? = null
-
-    fun snapshot(): GroupDeleteConfirmationState? = pending
-
-    fun open(groupId: String, groupName: String): Boolean {
-        if (closed || groupId.isBlank() || pending != null) return false
-        pending = GroupDeleteConfirmationState(groupId, groupName)
-        return true
-    }
-
-    fun dismiss(expected: GroupDeleteConfirmationState): Boolean {
-        if (pending !== expected || expected.submitting) return false
-        pending = null
-        return true
-    }
-
-    fun invalidate() {
-        closed = true
-        pending = null
-    }
-
-    private fun owns(currentAccountId: String?, currentGeneration: Long, currentUiOwner: Any): Boolean =
-        !closed && currentAccountId == accountId && currentGeneration == accountGeneration && currentUiOwner === uiOwner
-
-    fun validationError(
-        expected: GroupDeleteConfirmationState,
-        currentGroup: GroupDeleteTarget?,
-        localPublicKey: String,
-    ): String? = when {
-        closed || pending !== expected -> "This confirmation is no longer current."
-        currentGroup == null || currentGroup.id != expected.groupId -> "This group is no longer available. Close this dialog and refresh."
-        !groupDeleteAllowed(localPublicKey, currentGroup.members) -> "Group admin access could not be verified. Refresh and check your membership."
-        else -> null
-    }
-
-    fun confirm(
-        expected: GroupDeleteConfirmationState,
-        currentAccountId: String?,
-        currentGeneration: Long,
-        currentUiOwner: Any,
-        currentGroup: GroupDeleteTarget?,
-        localPublicKey: String,
-        operationsIdle: Boolean,
-        submit: (String) -> Boolean,
-    ): Boolean {
-        if (!owns(currentAccountId, currentGeneration, currentUiOwner)) {
-            invalidate()
-            return false
-        }
-        if (pending !== expected || expected.submitting || !operationsIdle) return false
-        validationError(expected, currentGroup, localPublicKey)?.let {
-            pending = expected.copy(error = it)
-            return false
-        }
-        val accepted = submit(expected.groupId)
-        pending = if (accepted) expected.copy(submitting = true, error = null)
-        else expected.copy(error = "Another operation started. Wait for it to finish, then retry.")
-        return accepted
-    }
-
-    fun observe(
-        currentAccountId: String?,
-        currentGeneration: Long,
-        currentUiOwner: Any,
-        dashboardRunning: Boolean,
-        error: String?,
-    ) {
-        if (!owns(currentAccountId, currentGeneration, currentUiOwner)) {
-            invalidate()
-            return
-        }
-        val current = pending ?: return
-        if (current.submitting && !dashboardRunning) {
-            pending = if (error == null) null else current.copy(submitting = false, error = error)
-        }
-    }
-}
-
-internal data class ConnectionRemoveTarget(
-    val publicKey: String,
-    val displayName: String,
-    val outgoingRequestId: String? = null,
-)
-
-internal data class ConnectionRemoveConfirmationState(
-    val target: ConnectionRemoveTarget,
-    val submitting: Boolean = false,
-    val error: String? = null,
-)
-
-/** Consent belongs to this account and UI; accepted work belongs to AccountOperationOwner. */
-internal class ConnectionRemoveConfirmationController(
-    private val accountId: String,
-    private val accountGeneration: Long,
-    private val uiOwner: Any,
-) {
-    private var closed = false
-    private var pending: ConnectionRemoveConfirmationState? = null
-
-    fun snapshot(): ConnectionRemoveConfirmationState? = pending
-
-    fun open(target: ConnectionRemoveTarget): Boolean {
-        if (closed || target.publicKey.isBlank() || target.outgoingRequestId?.isBlank() == true || pending != null) return false
-        pending = ConnectionRemoveConfirmationState(target)
-        return true
-    }
-
-    fun dismiss(expected: ConnectionRemoveConfirmationState): Boolean {
-        if (pending !== expected || expected.submitting) return false
-        pending = null
-        return true
-    }
-
-    fun invalidate() {
-        closed = true
-        pending = null
-    }
-
-    private fun owns(currentAccountId: String?, currentGeneration: Long, currentUiOwner: Any): Boolean =
-        !closed && currentAccountId == accountId && currentGeneration == accountGeneration && currentUiOwner === uiOwner
-
-    fun validationError(
-        expected: ConnectionRemoveConfirmationState,
-        currentTarget: ConnectionRemoveTarget?,
-    ): String? = when {
-        closed || pending !== expected -> "This confirmation is no longer current."
-        currentTarget?.publicKey != expected.target.publicKey ||
-            currentTarget.outgoingRequestId != expected.target.outgoingRequestId ->
-            if (expected.target.outgoingRequestId != null)
-                "This request is no longer pending. Close this dialog and refresh."
-            else "This connection is no longer available. Close this dialog and refresh."
-        else -> null
-    }
-
-    fun confirm(
-        expected: ConnectionRemoveConfirmationState,
-        currentAccountId: String?,
-        currentGeneration: Long,
-        currentUiOwner: Any,
-        currentTarget: ConnectionRemoveTarget?,
-        operationsIdle: Boolean,
-        submit: (String) -> Boolean,
-    ): Boolean {
-        if (!owns(currentAccountId, currentGeneration, currentUiOwner)) {
-            invalidate()
-            return false
-        }
-        if (pending !== expected || expected.submitting || !operationsIdle) return false
-        validationError(expected, currentTarget)?.let {
-            pending = expected.copy(error = it)
-            return false
-        }
-        val accepted = submit(expected.target.publicKey)
-        pending = if (accepted) expected.copy(submitting = true, error = null)
-        else expected.copy(error = "Another operation started. Wait for it to finish, then retry.")
-        return accepted
-    }
-
-    fun observe(
-        currentAccountId: String?,
-        currentGeneration: Long,
-        currentUiOwner: Any,
-        dashboardRunning: Boolean,
-        error: String?,
-    ) {
-        if (!owns(currentAccountId, currentGeneration, currentUiOwner)) {
-            invalidate()
-            return
-        }
-        val current = pending ?: return
-        if (current.submitting && !dashboardRunning) {
-            pending = if (error == null) null else current.copy(submitting = false, error = error)
-        }
     }
 }
 
@@ -733,7 +501,7 @@ internal class AccountOperationOwner<T>(
         clearInvite()
         // Mutations may consume request rows even when their reply fails.
         dashboardSnapshots.clear()
-        updateDashboard(state.dashboard.copy(operation = operation, error = null, connectionSent = false, inviteAvailable = false, inviteDiscarded = false))
+        updateDashboard(state.dashboard.copy(operation = operation, error = null, inviteAvailable = false, inviteDiscarded = false))
         worker.execute {
             val result = runCatching {
                 action().also { if (operation == DashboardRequest.DeviceInvite) check(!it.isNullOrBlank()) { "MySync returned an empty device invitation" } }
@@ -744,7 +512,6 @@ internal class AccountOperationOwner<T>(
                     if (operation == DashboardRequest.DeviceInvite) "Could not create invite" else "Request failed"
                 } else null
                 var next = state.dashboard.copy(operation = null, error = error)
-                if (result.isSuccess && operation == DashboardRequest.Connect) next = next.copy(connectionSent = true)
                 if (result.isSuccess && operation == DashboardRequest.DeviceInvite) {
                     if (dashboardViews[token] == capabilityGeneration) {
                         inviteOwner = token to capabilityGeneration
@@ -943,31 +710,7 @@ internal class AccountOperationOwner<T>(
     ) {
         val value = action()
         val rows = requestRows(value)
-        DashboardSnapshot(value, IncomingRequestRows(rows.connections.toSet(), rows.devices.toSet()))
-    }
-
-    /** Admit the field edit and retire only the failure that its rendered draft owns. */
-    fun acceptConnectDraftEdit(
-        expectedIdentity: T,
-        token: Any,
-        expectedAccountGeneration: Long,
-        expectedFeedback: DashboardRequestState,
-        previousDraft: String,
-        proposedDraft: String,
-    ): Boolean = synchronized(lock) {
-        if (closed || token !in dashboardViews ||
-            !state.connectDialogControls(expectedIdentity, expectedAccountGeneration).draftEnabled) {
-            return@synchronized false
-        }
-        val changed = !previousDraft.trim().equals(proposedDraft.trim(), ignoreCase = true)
-        if (changed && state.dashboard.error != null) {
-            // Account generations do not change for successive Connect requests.
-            // A queued edit must not clear a newer request's failure, even with identical text.
-            if (state.dashboard !== expectedFeedback) return@synchronized false
-            updateDashboard(state.dashboard.copy(error = null))
-        }
-        // Further queued edits remain valid after the owned error has been cleared.
-        true
+        DashboardSnapshot(value, IncomingRequestRows(rows.devices.toSet()))
     }
 
     fun clearDashboardError() = synchronized(lock) {
@@ -975,7 +718,7 @@ internal class AccountOperationOwner<T>(
     }
 
     fun clearDashboardFeedback() = synchronized(lock) {
-        updateDashboard(state.dashboard.copy(error = null, connectionSent = false, inviteDiscarded = false))
+        updateDashboard(state.dashboard.copy(error = null, inviteDiscarded = false))
     }
 
     private fun clearInvite() {

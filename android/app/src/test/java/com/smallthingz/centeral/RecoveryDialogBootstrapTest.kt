@@ -24,7 +24,6 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.lifecycle.Lifecycle
 import com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel
-import com.smallthingz.centeral.transfer.SharedFileActivity
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.text.view.ParagraphView
@@ -667,13 +666,8 @@ class RecoveryDialogBootstrapTest {
             check(activity.lifecycle.currentState == Lifecycle.State.DESTROYED) { "Fixture activity still active" }
         } else {
             // Robolectric cannot dispatch onDestroy when the first create() never returned.
-            // The two observed failures occurred while attaching the shared-file and folder owners.
-            check(host == null && ReflectionHelpers.getField<Any?>(activity, "folders") == null) {
+            check(host == null) {
                 "Unexpected partial activity setup still owns features"
-            }
-            ReflectionHelpers.getField<SharedFileActivity?>(activity, "shared")?.let {
-                it.finish()
-                it.destroy()
             }
             ui?.close()
         }

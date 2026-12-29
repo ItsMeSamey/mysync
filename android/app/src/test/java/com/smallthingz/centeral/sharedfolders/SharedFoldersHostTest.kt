@@ -1,6 +1,5 @@
 package com.smallthingz.centeral.sharedfolders
 
-import com.smallthingz.centeral.transfer.FilesPane
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -60,13 +59,4 @@ class SharedFoldersHostTest {
         assertTrue(replacement.sent.isEmpty())
     }
 
-    @Test fun existingWiresAndDefaultRemainStableWhenFourthPaneIsAbsent() {
-        assertEquals(listOf("sync", "send", "apps", "shared"), FilesPane.entries.map { it.wire })
-        for (wire in listOf("sync", "send", "apps")) {
-            assertEquals(wire, sharedFoldersFilesMode(wire, false))
-            assertEquals(wire, sharedFoldersFilesMode(wire, true))
-        }
-        assertEquals("sync", sharedFoldersFilesMode("shared", false))
-        assertEquals("shared", sharedFoldersFilesMode("shared", true))
-    }
 }

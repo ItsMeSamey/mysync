@@ -44,7 +44,7 @@ internal class MainRootDashboardDialogs(
     saved: Bundle?,
     private val invalidate: () -> Unit,
 ) : AutoCloseable {
-    private enum class Kind { CONNECT, RENAME, CONNECTION, DEVICE, GROUP, APP_LOAD, APP, CLEANUP }
+    private enum class Kind { RENAME, DEVICE, APP_LOAD, APP, CLEANUP }
 
     private data class Rename(
         val target: DeviceRenameTarget,
@@ -60,9 +60,7 @@ internal class MainRootDashboardDialogs(
     private val removal = ManagedAppRemoval.create(application)
     private val recoveryOwner = ManagedRemovalRecoveryOwner(identity.publicId, accountGeneration)
     private val reviewGate = AppRemovalReviewGate()
-    private val connections = ConnectionRemoveConfirmationController(identity.publicId, accountGeneration, dashboardUi)
     private val devices = DeviceRevokeConfirmationController(identity.publicId, accountGeneration, dashboardUi)
-    private val groups = GroupDeleteConfirmationController(identity.publicId, accountGeneration, dashboardUi)
     private val apps = AppRemoveConfirmationController(identity.publicId, accountGeneration, dashboardUi)
 
     private var snapshot: DashboardSnapshot<JSONObject>? = null
@@ -72,8 +70,6 @@ internal class MainRootDashboardDialogs(
     private var sheet: Sheet? = null
     private var closed = false
     private var bound = false
-    private var connectDraft = ""
-    private var connectError: String? = null
     private var renameEditor: Rename? = null
     private var pendingRenameWindow: Bundle? = null
     private var load: Pair<Any, AppRemoveTarget>? = null
@@ -85,7 +81,6 @@ internal class MainRootDashboardDialogs(
     private val decor get() = activity.window.decorView
 
     val renamingId: String? get() = renameEditor?.target?.deviceId
-    val reviewingConnection: Boolean get() = connections.snapshot() != null
     val removalReady: Boolean get() = recovery.canStartRemoval(identity.publicId, accountGeneration)
     val showRemovalRecovery: Boolean get() = recovery.state.value.let {
         it.owner == recoveryOwner && (it.scanning || it.rows.isNotEmpty() || it.active != null || it.error != null)
@@ -97,10 +92,7 @@ internal class MainRootDashboardDialogs(
         saved?.getBundle(SAVED)?.takeIf {
             it.getString("account") == identity.publicId && it.getLong("generation", -1L) == accountGeneration
         }?.let { state ->
-            if (state.containsKey("connectionDraft")) {
-                connectDraft = state.getString("connectionDraft").orEmpty()
-                kind = Kind.CONNECT
-            } else if (state.getLong("session", -1L) == sessionGeneration) {
+            if (state.getLong("session", -1L) == sessionGeneration) {
                 state.getString("renameId")?.let { id ->
                     val target = DeviceRenameTarget(identity.publicId, id, state.getString("original").orEmpty())
                     val unknown = state.getBoolean("unknown")
@@ -128,10 +120,6 @@ internal class MainRootDashboardDialogs(
             putString("account", identity.publicId)
             putLong("generation", accountGeneration)
             putLong("session", sessionGeneration)
-            // Cancel retires restoration immediately; the live window may still finish its exit.
-            if (kind == Kind.CONNECT &&
-                sheet?.let { it.type == Kind.CONNECT && it.handle.isDismissalPending } != true
-            ) putString("connectionDraft", connectDraft)
             renameEditor?.takeUnless {
                 sheet?.let { it.type == Kind.RENAME && it.handle.isDismissalPending } == true
             }?.let {
@@ -163,9 +151,7 @@ internal class MainRootDashboardDialogs(
         // Notifications can arrive after another operation completed.
         val running = owned.dashboard.operation != null
         val error = owned.dashboard.error
-        connections.observe(identity.publicId, accountGeneration, dashboardUi, running, error)
         devices.observe(identity.publicId, accountGeneration, dashboardUi, running, error)
-        groups.observe(identity.publicId, accountGeneration, dashboardUi, running, error)
         apps.observe(identity.publicId, accountGeneration, dashboardUi, running, error)
         render()
     }
@@ -195,14 +181,6 @@ internal class MainRootDashboardDialogs(
         decor.post(pendingRender)
     }
 
-    fun openConnect() {
-        if (!mayOpen()) return
-        accountOwner.clearDashboardFeedback()
-        connectDraft = ""
-        connectError = null
-        open(Kind.CONNECT)
-    }
-
     fun rename(id: String) {
         if (!mayOpen() || refreshError != null || !accountOwner.requestResponsesReady(identity, dashboardUi, snapshot)) return
         val target = snapshot?.value?.activeDeviceRenameTarget(identity.publicId, id) ?: return
@@ -216,24 +194,6 @@ internal class MainRootDashboardDialogs(
         if (devices.open(target)) {
             accountOwner.clearDashboardFeedback()
             open(Kind.DEVICE)
-        }
-    }
-
-    fun removeConnection(publicKey: String, outgoingRequestId: String? = null) {
-        if (!mayOpen()) return
-        val target = snapshot?.value?.connectionRemoveTarget(publicKey, outgoingRequestId) ?: return
-        if (connections.open(target)) {
-            accountOwner.clearDashboardFeedback()
-            open(Kind.CONNECTION)
-        }
-    }
-
-    fun deleteGroup(id: String) {
-        if (!mayOpen()) return
-        val target = snapshot?.value?.groupDeleteTarget(id) ?: return
-        if (groups.open(id, target.name)) {
-            accountOwner.clearDashboardFeedback()
-            open(Kind.GROUP)
         }
     }
 
@@ -290,8 +250,7 @@ internal class MainRootDashboardDialogs(
 
     private fun mutate(operation: String, key: String, value: String): Boolean {
         val request = JSONObject().put("operation", operation).put(key, value)
-        val type = if (operation == "connect") DashboardRequest.Connect else DashboardRequest.Mutation
-        return accountOwner.submitDashboard(identity, dashboardUi, type) {
+        return accountOwner.submitDashboard(identity, dashboardUi, DashboardRequest.Mutation) {
             checkedProviderRequest(PROVIDER_APP_ID, request)
             null
         }
@@ -375,7 +334,7 @@ internal class MainRootDashboardDialogs(
         }
 
         init {
-            if (type in listOf(Kind.CONNECTION, Kind.DEVICE, Kind.APP)) {
+            if (type in listOf(Kind.DEVICE, Kind.APP)) {
                 cancel.post { if (sheet === this && !cancel.isInTouchMode) cancel.requestFocus() }
             }
             field?.supportingView?.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -542,9 +501,7 @@ internal class MainRootDashboardDialogs(
     }
 
     private fun consent(type: Kind): Any? = when (type) {
-        Kind.CONNECTION -> connections.snapshot()
         Kind.DEVICE -> devices.snapshot()
-        Kind.GROUP -> groups.snapshot()
         Kind.APP -> apps.snapshot()
         else -> null
     }
@@ -552,11 +509,8 @@ internal class MainRootDashboardDialogs(
     private fun dismiss(type: Kind) {
         if (kind != type || !current()) return
         val allowed = when (type) {
-            Kind.CONNECT -> accountOwner.snapshot().connectDialogControls(identity, accountGeneration).draftEnabled
             Kind.RENAME -> renameEditor?.submitting != true
-            Kind.CONNECTION -> connections.snapshot()?.let(connections::dismiss) == true
             Kind.DEVICE -> devices.snapshot()?.let(devices::dismiss) == true
-            Kind.GROUP -> groups.snapshot()?.let(groups::dismiss) == true
             Kind.APP -> apps.snapshot()?.let {
                 if (it.submitting && accountOwner.snapshot().dashboard.cleanupPending) apps.dismissOwnedFeedback(it)
                 else apps.dismiss(it)
@@ -574,7 +528,6 @@ internal class MainRootDashboardDialogs(
             loadError = null
         }
         renameEditor = null
-        connectDraft = ""
         finish()
     }
 
@@ -586,50 +539,12 @@ internal class MainRootDashboardDialogs(
     private fun renderNow() {
         if (!current()) return
         when (kind) {
-            Kind.CONNECT -> bindConnect()
             Kind.RENAME -> renameEditor?.let(::bindRename) ?: finish()
-            Kind.CONNECTION -> connections.snapshot()?.let(::bindConnection) ?: finish()
             Kind.DEVICE -> devices.snapshot()?.let(::bindDevice) ?: finish()
-            Kind.GROUP -> groups.snapshot()?.let(::bindGroup) ?: finish()
             Kind.APP_LOAD -> load?.let { bindReviewLoad(it.second) } ?: finish()
             Kind.APP -> apps.snapshot()?.let(::bindApp) ?: finish()
             Kind.CLEANUP -> if (showRemovalRecovery && recoveryCurrent()) bindCleanup() else finish()
             null -> Unit
-        }
-    }
-
-    private fun bindConnect() {
-        val owned = accountOwner.snapshot()
-        if (owned.dashboard.connectionSent) {
-            connectDraft = ""
-            finish()
-            return
-        }
-        val controls = owned.connectDialogControls(identity, accountGeneration)
-        val view = sheet(Kind.CONNECT, "Connect to an account", fieldLabel = "Public connection ID")
-        val field = checkNotNull(view.field)
-        field.isEnabled = controls.draftEnabled
-        ui.bindField(field, connectDraft) { proposed ->
-            if (sheet === view && current()) {
-                if (accountOwner.acceptConnectDraftEdit(identity, dashboardUi, accountGeneration,
-                        owned.dashboard, connectDraft, proposed)) {
-                    connectDraft = proposed.trim()
-                    connectError = null
-                }
-                render()
-            }
-        }
-        field.setError(connectError ?: owned.dashboard.error)
-        view.labels(null)
-        view.actions("Cancel", controls.draftEnabled, if (controls.sending) "Sending…" else "Send request",
-            controls.submitEnabled) {
-            if (accountOwner.snapshot().connectDialogControls(identity, accountGeneration).submitEnabled) {
-                if (connectDraft.length != 64 || connectDraft.any { it !in "0123456789abcdefABCDEF" }) {
-                    connectError = "Enter the 64-character public connection ID"
-                } else {
-                    mutate("connect", "public_key", connectDraft.lowercase())
-                }
-            }
         }
     }
 
@@ -692,34 +607,6 @@ internal class MainRootDashboardDialogs(
         }
     }
 
-    private fun bindConnection(confirmation: ConnectionRemoveConfirmationState) {
-        val target = confirmation.target
-        val cancelling = target.outgoingRequestId != null
-        val latest = snapshot?.value?.connectionRemoveTarget(target.publicKey, target.outgoingRequestId)
-        val validation = connections.validationError(confirmation, latest)
-        val view = sheet(Kind.CONNECTION, if (cancelling) "Cancel connection request?" else "Remove connection?",
-            "Account ID\n" + target.publicKey, if (cancelling)
-                "Cancelling removes this pending request. Reconnecting may require the other account to be online."
-            else "This removes the connection and closes its active sessions. Reconnecting may require the other account to be online.")
-        view.labels((latest?.displayName ?: target.displayName).takeUnless {
-            it == target.publicKey || it == softKey(target.publicKey)
-        }, confirmation.error, validation)
-        val label = when {
-            cancelling && confirmation.submitting -> "Cancelling…"
-            cancelling -> "Cancel request"
-            confirmation.submitting -> "Removing…"
-            else -> "Remove connection"
-        }
-        view.actions(if (cancelling) "Keep request" else "Cancel", !confirmation.submitting, label,
-            idle() && !confirmation.submitting && validation == null, destructive = true) {
-            val owned = accountOwner.snapshot()
-            connections.confirm(confirmation, owned.identity?.publicId, owned.accountGeneration, dashboardUi,
-                snapshot?.value?.connectionRemoveTarget(target.publicKey, target.outgoingRequestId), idle(owned)) { key ->
-                mutate("disconnect", "public_key", key)
-            }
-        }
-    }
-
     private fun bindDevice(confirmation: DeviceRevokeConfirmationState) {
         val target = confirmation.target
         val latest = snapshot?.value?.deviceRevokeTarget(target.id)
@@ -733,25 +620,6 @@ internal class MainRootDashboardDialogs(
             devices.confirm(confirmation, owned.identity?.publicId, owned.accountGeneration, dashboardUi,
                 snapshot?.value?.deviceRevokeTarget(target.id), idle(owned)) { id ->
                 mutate("revoke_device", "device_id", id)
-            }
-        }
-    }
-
-    private fun bindGroup(confirmation: GroupDeleteConfirmationState) {
-        val id = confirmation.groupId
-        val latest = snapshot?.value
-        val group = latest?.groupDeleteTarget(id)
-        val validation = groups.validationError(confirmation, group, latest?.optString("local_public_key").orEmpty())
-        val view = sheet(Kind.GROUP, "Delete group?", "Group ID\n$id",
-            "Group membership and group-based access grants will be removed. Active group sessions will close.")
-        view.labels(group?.name ?: confirmation.groupName, confirmation.error, validation)
-        view.actions("Cancel", !confirmation.submitting, if (confirmation.submitting) "Deleting…" else "Delete group",
-            idle() && !confirmation.submitting && validation == null) {
-            val owned = accountOwner.snapshot()
-            val data = snapshot?.value
-            groups.confirm(confirmation, owned.identity?.publicId, owned.accountGeneration, dashboardUi,
-                data?.groupDeleteTarget(id), data?.optString("local_public_key").orEmpty(), idle(owned)) { groupId ->
-                mutate("delete_group", "group_id", groupId)
             }
         }
     }
@@ -773,13 +641,13 @@ internal class MainRootDashboardDialogs(
         val request = accountOwner.snapshot().dashboard
         val review = reviewed
         val validation = apps.validationError(confirmation, snapshot?.value?.appRemoveTarget(target.id))
-            ?: builtInIntegration(target.id)?.let { "Manage this built-in service from Files or Network." }
+            ?: builtInIntegration(target.id)?.let { "Built-in services cannot be removed." }
             ?: if (!confirmation.submitting && !request.cleanupPending &&
                 (review?.appId != target.id || review.accountId != identity.publicId || review.accountGeneration != accountGeneration)) {
                 "This review is no longer current. Close this dialog and review the integration again."
             } else null
-        val view = sheet(Kind.APP, "Remove saved integration data?", "App ID\n" + target.id,
-            "MySync will first stop this app's managed folder jobs. Its saved folder configuration, registration, shared data stored by MySync, access grants, and provider-owned tunnels will then be removed. Active sessions will close. Files in your chosen folders and Android folder permissions are kept. This does not revoke the app's Android permission to use MySync. An app with the required local access can register again.")
+        val view = sheet(Kind.APP, "Remove app?", "App ID\n" + target.id,
+            "This removes the app’s registration and synced data from MySync. Active sessions will close. Files in your folders are kept. The app can register again.")
         view.labels(target.displayName, confirmation.error, request.error, validation)
         if (confirmation.submitting && request.cleanupPending) {
             view.actions("Close dialog", true, if (request.cleanupRunning) "Finishing cleanup..." else "Retry cleanup",
@@ -868,16 +736,13 @@ internal class MainRootDashboardDialogs(
         reviewGate.invalidate()
         jobs.cancel()
         palette.close()
-        connections.invalidate()
         devices.invalidate()
-        groups.invalidate()
         apps.invalidate()
         retireSheet()
         pendingRenameWindow = null
         renameEditor = null
         reviewed = null
         load = null
-        connectDraft = ""
         kind = null
     }
 

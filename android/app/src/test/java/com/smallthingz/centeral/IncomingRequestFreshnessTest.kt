@@ -13,8 +13,8 @@ import org.junit.Test
 
 class IncomingRequestFreshnessTest {
     private val identity = "account"
-    private val rows = IncomingRequestRows(setOf("connection"), setOf("device"))
-    private fun id(kind: IncomingRequestKind) = if (kind == IncomingRequestKind.Connection) "connection" else "device"
+    private val rows = IncomingRequestRows(setOf("device"))
+    private fun id(kind: IncomingRequestKind) = when (kind) { IncomingRequestKind.DevicePairing -> "device" }
 
     private fun awaitState(owner: AccountOperationOwner<String>, predicate: (AccountOperationState<String>) -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -84,7 +84,6 @@ class IncomingRequestFreshnessTest {
                 assertEquals(outcome, owner.snapshot().dashboard)
 
                 val currentRows = if (remains) rows else when (kind) {
-                    IncomingRequestKind.Connection -> rows.copy(connections = emptySet())
                     IncomingRequestKind.DevicePairing -> rows.copy(devices = emptySet())
                 }
                 val fresh = read(owner, ui, currentRows)
@@ -125,12 +124,12 @@ class IncomingRequestFreshnessTest {
                 }
             }
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            assertTrue(owner.submitRequestResponse(identity, ui, rendered, IncomingRequestKind.Connection, "connection") { null })
+            assertTrue(owner.submitRequestResponse(identity, ui, rendered, IncomingRequestKind.DevicePairing, "device") { null })
             awaitState(owner) { it.dashboard.operation == null }
             release.countDown()
             assertNull(withTimeout(3_000) { oldRead.await() })
             assertFalse(owner.requestResponsesReady(identity, ui, rendered))
-            assertFalse(owner.submitRequestResponse(identity, ui, rendered, IncomingRequestKind.Connection, "connection") {
+            assertFalse(owner.submitRequestResponse(identity, ui, rendered, IncomingRequestKind.DevicePairing, "device") {
                 error("The pre-response read must not restore the retired ticket")
             })
             assertTrue(owner.requestResponsesReady(identity, ui, read(owner, ui)))
@@ -198,7 +197,7 @@ class IncomingRequestFreshnessTest {
             val fresh = read(owner, newUi)
             assertTrue(owner.requestResponsesReady(identity, newUi, fresh))
             assertEquals("Logout failed", owner.snapshot().error)
-            assertTrue(owner.submitRequestResponse(identity, newUi, fresh, IncomingRequestKind.Connection, "connection") { null })
+            assertTrue(owner.submitRequestResponse(identity, newUi, fresh, IncomingRequestKind.DevicePairing, "device") { null })
             awaitState(owner) { it.dashboard.operation == null }
         } finally {
             owner.close()
@@ -227,7 +226,7 @@ class IncomingRequestFreshnessTest {
             val newUi = attach(owner)
             release.countDown()
             assertNull(withTimeout(3_000) { oldRead.await() })
-            assertFalse(owner.submitRequestResponse(identity, newUi, rendered, IncomingRequestKind.Connection, "connection") {
+            assertFalse(owner.submitRequestResponse(identity, newUi, rendered, IncomingRequestKind.DevicePairing, "device") {
                 error("Returning to the same identity must not revive old callbacks")
             })
             assertTrue(owner.requestResponsesReady(identity, newUi, read(owner, newUi)))
@@ -273,16 +272,15 @@ class IncomingRequestFreshnessTest {
             assertTrue(owner.requestResponsesReady(identity, secondUi, second))
             assertFalse(owner.requestResponsesReady(identity, firstUi, second))
             for ((kind, requestId) in listOf(
-                IncomingRequestKind.Connection to "device",
                 IncomingRequestKind.DevicePairing to "connection",
-                IncomingRequestKind.Connection to "missing",
-                IncomingRequestKind.Connection to "",
+                IncomingRequestKind.DevicePairing to "missing",
+                IncomingRequestKind.DevicePairing to "",
             )) {
                 assertFalse(owner.submitRequestResponse(identity, firstUi, first, kind, requestId) {
                     error("An absent or wrong-kind row must not dispatch")
                 })
             }
-            assertTrue(owner.submitRequestResponse(identity, secondUi, second, IncomingRequestKind.Connection, "connection") { null })
+            assertTrue(owner.submitRequestResponse(identity, secondUi, second, IncomingRequestKind.DevicePairing, "device") { null })
             awaitState(owner) { it.dashboard.operation == null }
             assertFalse(owner.requestResponsesReady(identity, firstUi, first))
             assertFalse(owner.requestResponsesReady(identity, secondUi, second))

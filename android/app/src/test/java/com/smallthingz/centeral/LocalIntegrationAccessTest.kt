@@ -210,69 +210,6 @@ class LocalIntegrationAccessTest {
         assertTrue(native.applies.isEmpty()); assertTrue(store.state.entries.isEmpty())
     }
 
-    @Test fun reviewOpenReportsPreparationFailureWithoutDiscardingDetail() {
-        val store = Memory()
-        val access = LocalIntegrationAccess(store, Native())
-        fun openError() = localPermissionReviewOpenError(localPackageReviewResult { access.snapshot() }.exceptionOrNull())
-
-        val fallback = "Could not open the permission review."
-        val detail = "  Journal unreadable.\r\nCheck storage.  "
-        for ((reason, expected) in listOf(null to fallback, "" to fallback, " \t\r\n\u2003" to fallback, detail to detail)) {
-            store.loadFailure = java.io.IOException(reason)
-            assertEquals(expected, openError())
-        }
-        store.loadFailure = null
-        assertNull(openError())
-        val cancelled = java.util.concurrent.CancellationException()
-        store.loadFailure = cancelled
-        assertSame(cancelled, assertThrows(java.util.concurrent.CancellationException::class.java) { openError() })
-    }
-
-    @Test fun reviewOpenKeepsPackageDiagnostics() {
-        assertEquals(LocalPackageVerificationIssue.AppUnavailable.message,
-            localPermissionReviewOpenError(android.content.pm.PackageManager.NameNotFoundException("raw package detail")))
-        for (issue in LocalPackageVerificationIssue.entries) {
-            assertEquals(issue.message, localPermissionReviewOpenError(LocalPackageVerificationException(issue)))
-        }
-    }
-
-    @Test fun unconfirmedSharingSubmissionIsNotHiddenByItsStatusRead() {
-        val approval = LocalSharingApproval("group-1", "reviewed", LocalSharingAction.Unshare,
-            listOf(LocalSharingResource("settings", "d".repeat(64))))
-        val unknown = "Permission submission was not confirmed. Refresh its status before another action."
-        val detail = "  Provider changed.\r\nReview again.  "
-        for ((reason, expected) in listOf(null to unknown, "" to unknown, " \t\r\n" to unknown, detail to detail)) {
-            val store = Memory()
-            val native = Native().apply { afterApply = { throw IllegalStateException(reason) } }
-            val access = LocalIntegrationAccess(store, native)
-            val review = access.review(owner, principal)
-            val result = runCatching { access.confirm(review, emptySet(), emptyList(), sharingApprovals = listOf(approval)) }
-            val status = runCatching { access.snapshot() }
-            assertTrue(result.isFailure)
-            assertTrue(status.getOrThrow().entries.single().pending)
-            assertEquals(expected, localPermissionWorkError(result, status))
-            store.loadFailure = IllegalStateException("Cannot read journal")
-            assertEquals(expected, localPermissionWorkError(result, runCatching { access.snapshot() }))
-            assertEquals(listOf(approval), native.applies.single().sharingApprovals)
-        }
-    }
-
-    @Test fun acknowledgedPermissionActionAndUnreadableStatusAreDistinct() {
-        val store = Memory()
-        val native = Native()
-        val access = LocalIntegrationAccess(store, native)
-        val result = runCatching { access.confirm(access.review(owner, principal), emptySet(), listOf(read())) }
-        assertFalse(result.getOrThrow().pending)
-        assertNull(localPermissionWorkError(result, runCatching { access.snapshot() }))
-        val unreadable = "Could not read the permission status after submission."
-        val detail = "  Cannot read journal.\nCheck storage.  "
-        for ((reason, expected) in listOf(null to unreadable, "" to unreadable, " \r\n" to unreadable, detail to detail)) {
-            store.loadFailure = IllegalStateException(reason)
-            assertEquals(expected, localPermissionWorkError(result, runCatching { access.snapshot() }))
-        }
-        assertEquals(1, native.applies.size)
-    }
-
     @Test fun lostApplyReplyBlocksWorkAndReconcilesOnlyTheSameRevision() {
         val store = Memory(); val native = Native(); val access = LocalIntegrationAccess(store, native)
         native.loseApplyReply = true

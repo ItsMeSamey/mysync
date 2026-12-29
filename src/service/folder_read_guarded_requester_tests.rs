@@ -31,10 +31,11 @@ struct Host {
     root:File, source:Option<File>, original_stamp:Option<(u64,u64,u64,i64,i64,i64,i64)>,
     descriptor:Option<CopyDescriptor>, digest:Sha256, offset:u64, complete:bool,
     cursor:u64, decoder:RequestDecoder, observed:u64,
+    paged_entries:Option<Vec<FolderEntry>>,next_page:Option<usize>,
 }
 impl Host {
     fn new(root:File)->Self{Self{root,source:None,original_stamp:None,descriptor:None,
-        digest:Sha256::new(),offset:0,complete:false,cursor:0,decoder:RequestDecoder::default(),observed:0}}
+        digest:Sha256::new(),offset:0,complete:false,cursor:0,decoder:RequestDecoder::default(),observed:0,paged_entries:None,next_page:None}}
     fn file(&self)->Result<File>{
         Ok(File::from(openat(&self.root,"owned-source.bin",OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(fail)?))
     }
@@ -72,10 +73,29 @@ impl Host {
         let mut output=Vec::new();
         // Every actual descriptor operation below is outside native state locks.
         match operation {
-            FolderReadOperation::List{directory,cursor} if directory==ROOT_HANDLE&&cursor.is_none()=>{
-                let file=self.file()?;let size=stamp(&file)?.2;
-                output.push(FolderReadResult::Entries {entries:vec![FolderEntry{
-                    handle:"owned-item".into(),name:"owned-source.bin".into(),directory:false,size:Some(size)}],next_cursor:None});
+            FolderReadOperation::List{directory,cursor} if directory==ROOT_HANDLE=>{
+                if let Some(entries)=&self.paged_entries{
+                    // Synthetic source fixture uses actual owned descriptor
+                    // entries gathered once, with exact retained opaque page
+                    // continuation. No production Android paging claim.
+                    let start=match cursor{
+                        None=>0,
+                        Some(cursor)=>{
+                            let at=self.next_page.ok_or("Owned page cursor not current")?;
+                            check(cursor==format!("owned-page-{at}"),"Owned page cursor changed")?;at
+                        }
+                    };
+                    check(start<entries.len(),"Owned page range outside root")?;
+                    let end=(start+wire::MAX_ENTRIES).min(entries.len());
+                    self.next_page=(end<entries.len()).then_some(end);
+                    output.push(FolderReadResult::Entries{entries:entries[start..end].to_vec(),
+                        next_cursor:self.next_page.map(|at|format!("owned-page-{at}"))});
+                }else{
+                    check(cursor.is_none(),"Owned unexpected unpaged cursor")?;
+                    let file=self.file()?;let size=stamp(&file)?.2;
+                    output.push(FolderReadResult::Entries {entries:vec![FolderEntry{
+                        handle:"owned-item".into(),name:"owned-source.bin".into(),directory:false,size:Some(size)}],next_cursor:None});
+                }
             }
             FolderReadOperation::Stat{item} if item=="owned-item"=>{
                 let file=self.file()?;let size=stamp(&file)?.2;
@@ -405,4 +425,276 @@ async fn actual_minimized_roster_omits_revoked_and_current_without_registration(
     let cleanup=tokio::time::timeout(Duration::from_secs(75),pair.cleanup()).await;
     assert!(matches!(cleanup,Ok(Ok(()))),"Owned exact roster cleanup failed: {cleanup:?}");
     assert!(matches!(exercise,Ok(Ok(()))),"Owned actual roster failed: {exercise:?}");
+}
+
+/// Actual retained production browse helper subprocess. Private isolated
+/// pair, synthetic descriptor only. No actual user account or files.
+struct BrowseProcess{
+    child:std::process::Child,
+    input:Option<std::process::ChildStdin>,
+    output:Option<std::process::ChildStdout>,
+    joined:bool,
+}
+impl Drop for BrowseProcess{
+    fn drop(&mut self){
+        if !self.joined{
+            let _=self.child.kill();let _=self.child.wait();
+        }
+    }
+}
+impl BrowseProcess{
+    fn spawn(binary:&Path,runtime:&Path)->Result<Self>{
+        let mut child=std::process::Command::new(binary).arg("--linked-browse-v1")
+            .env_clear().env("PATH","/usr/bin").env("HOME",runtime).env("XDG_RUNTIME_DIR",runtime)
+            .env("XDG_CONFIG_HOME",runtime).env("XDG_DATA_HOME",runtime)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+            .spawn().map_err(fail)?;
+        let input=child.stdin.take().ok_or("Owned browse input absent")?;
+        let output=child.stdout.take().ok_or("Owned browse output absent")?;
+        Ok(Self{child,input:Some(input),output:Some(output),joined:false})
+    }
+    async fn send(&mut self,body:serde_json::Value)->Result<()>{
+        let bytes=serde_json::to_vec(&body).map_err(fail)?;
+        check(!bytes.is_empty()&&bytes.len()<=65536,"Owned browse input bound")?;
+        let mut input=self.input.take().ok_or("Owned browse input retired")?;
+        let (input,result)=tokio::task::spawn_blocking(move||{
+            let result=input.write_all(&(bytes.len()as u32).to_be_bytes()).and_then(|_|input.write_all(&bytes))
+                .and_then(|_|input.write_all(&0u32.to_be_bytes())).and_then(|_|input.flush()).map_err(fail);
+            (input,result)
+        }).await.map_err(fail)?;
+        self.input=Some(input);result
+    }
+    async fn receive(&mut self)->Result<(serde_json::Value,Vec<u8>)>{
+        let mut output=self.output.take().ok_or("Owned browse output retired")?;
+        let (output,result)=tokio::task::spawn_blocking(move||{
+            let result=(||->Result<_>{
+                let mut prefix=[0u8;4];output.read_exact(&mut prefix).map_err(fail)?;
+                let len=u32::from_be_bytes(prefix)as usize;check(len>0&&len<=65536,"Owned browse output bound")?;
+                let mut bytes=vec![0;len];output.read_exact(&mut bytes).map_err(fail)?;
+                output.read_exact(&mut prefix).map_err(fail)?;
+                let len=u32::from_be_bytes(prefix)as usize;check(len<=wire::MAX_READ_BYTES as usize,"Owned browse raw bound")?;
+                let mut raw=vec![0;len];output.read_exact(&mut raw).map_err(fail)?;
+                Ok((serde_json::from_slice(&bytes).map_err(fail)?,raw))
+            })();
+            (output,result)
+        }).await.map_err(fail)?;
+        self.output=Some(output);result
+    }
+    async fn catalog(&mut self)->Result<(serde_json::Value,Vec<serde_json::Value>,Vec<serde_json::Value>)>{
+        self.send(serde_json::json!({"kind":"catalog","version":1})).await?;
+        let (begin,raw)=self.receive().await?;
+        check(raw.is_empty()&&begin["kind"]=="catalog_begin","Owned browse catalog begin differs")?;
+        let mut roots=Vec::new();let mut peers=Vec::new();
+        loop{
+            let (page,raw)=self.receive().await?;check(raw.is_empty(),"Owned browse catalog raw data")?;
+            match page["kind"].as_str(){
+                Some("catalog_connections")=>peers.extend(page["peers"].as_array().ok_or("Owned browse peers absent")?.iter().cloned()),
+                Some("catalog_page")=>roots.extend(page["roots"].as_array().ok_or("Owned browse roots absent")?.iter().cloned()),
+                Some("catalog_end")=>return Ok((begin,roots,peers)),
+                _=>return Err("Owned browse unexpected catalog response".into()),
+            }
+        }
+    }
+    async fn finish(mut self)->Result<()>{
+        drop(self.input.take());drop(self.output.take());
+        let status=loop{
+            if let Some(status)=self.child.try_wait().map_err(fail)?{break status;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        self.joined=true;check(status.success(),"Owned actual browse helper exit failed")
+    }
+    async fn abort(self){drop(self);}
+
+}
+async fn retained_browse_request(process:&mut BrowseProcess,host:&mut Host,lease:&FolderReadLease,session:&str,
+    id:u64,operation:RequestOperation)->Result<(Vec<serde_json::Value>,Vec<u8>)>{
+    let started=std::time::Instant::now();
+    process.send(serde_json::json!({"kind":"request","request_id":id,"operation":operation})).await?;
+    host.serve(lease,session).await?;
+    let (reply,raw)=process.receive().await?;
+    check(reply["kind"]=="reply"&&reply["request_id"]==id,"Owned retained browse response identity differs")?;
+    eprintln!("owned_retained_request_id={id} elapsed_us={}",started.elapsed().as_micros());
+    Ok((reply["results"].as_array().ok_or("Owned retained browse results absent")?.clone(),raw))
+}
+async fn retained_browse_ack(process:&mut BrowseProcess,id:u64)->Result<()>{
+    process.send(serde_json::json!({"kind":"ack","request_id":id})).await?;
+    let (ack,raw)=process.receive().await?;
+    check(raw.is_empty()&&ack["kind"]=="acknowledged"&&ack["request_id"]==id,"Owned retained browse consumption ACK differs")
+}
+async fn actual_browse_helper_exercise(pair:&mut OwnedMeshPair)->Result<()>{
+    use serde_json::json;
+    pair.setup_runtime_pair().await?;
+    let host_side=pair.pair().side(0)?;let pc_side=pair.pair().side(1)?;
+    let host_client=pair.pair().client(0,APP).await?;
+    let visitor=pair.pair().client(1,APP).await?;
+    check(sdk(visitor.app_registration_binding().await)?.is_none(),"Owned browse requester already registered")?;
+    let runtime=pair.pair().root().join("owned-browse-helper-runtime");
+    let directory=owned_dir(&runtime)?;let centeral=owned_dir(&runtime.join("centeral"))?;
+    let mut endpoint=OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(runtime.join("centeral/endpoint.json")).map_err(fail)?;
+    endpoint.write_all(&serde_json::to_vec(&pc_side.endpoint).map_err(fail)?).and_then(|_|endpoint.sync_all()).map_err(fail)?;
+    centeral.sync_all().and_then(|_|directory.sync_all()).map_err(fail)?;
+    let binary=std::path::PathBuf::from(std::env::var_os("CENTERAL_OWNED_BROWSE_HELPER").ok_or("Owned actual browse helper absent")?);
+    let sha=std::env::var("CENTERAL_OWNED_BROWSE_HELPER_SHA").map_err(fail)?;
+    check(sha.len()==64&&hex::encode(Sha256::digest(std::fs::read(&binary).map_err(fail)?))==sha,"Owned browse helper SHA changed")?;
+    let mut process=BrowseProcess::spawn(&binary,&runtime)?;
+    let result=async{
+        let catalog_start=std::time::Instant::now();let (begin,roots,peers)=process.catalog().await?;
+        eprintln!("owned_initial_catalog_register_elapsed_us={}",catalog_start.elapsed().as_micros());
+        check(begin["account"]==pc_side.account_id&&begin["local_device"]==pc_side.device_id&&roots.is_empty(),
+            "Owned initial browse catalog must not invent shared root")?;
+        check(peers.iter().any(|d|d["device_id"]==host_side.device_id&&d["has_reviewed_roots"]==false),
+            "Owned actual live peer absent setup metadata")?;
+        let registration=sdk(visitor.app_registration_binding().await)?.ok_or("Owned normal browse registration absent")?;
+        check(registration.app.protocols.iter().any(|p|p==wire::PROTOCOL),"Owned actual read protocol registration absent")?;
+        loop{
+            if sdk(host_client.app_registration_binding().await)?.as_ref().is_some_and(|actual|
+                actual.app==registration.app&&actual.account_public_key==registration.account_public_key&&actual.registration_revision==registration.registration_revision){break;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let resource=sdk(host_client.register_resource("owned-browse-root","Owned synthetic browse root",ResourceKind::BlobStore,BTreeMap::new()).await)?;
+        let source_dir=pair.pair().root().join("owned-browse-helper-source");let root=owned_dir(&source_dir)?;
+        let expected:Vec<u8>=(0..70001).map(|i|(i%251)as u8).collect();
+        let mut source=OpenOptions::new().create_new(true).write(true).mode(0o600).open(source_dir.join("owned-source.bin")).map_err(fail)?;
+        source.write_all(&expected).and_then(|_|source.sync_all()).map_err(fail)?;drop(source);root.sync_all().map_err(fail)?;
+        // Actual owned 70 distinct children in the reviewed synthetic root.
+        let mut paged=vec![FolderEntry{handle:"owned-item".into(),name:"owned-source.bin".into(),directory:false,size:Some(expected.len()as u64)}];
+        for index in 1..70{
+            let name=format!("owned-child-{index:02}.bin");
+            let mut file=OpenOptions::new().create_new(true).write(true).mode(0o600).open(source_dir.join(&name)).map_err(fail)?;
+            file.write_all(&[index as u8]).and_then(|_|file.sync_all()).map_err(fail)?;drop(file);
+            let actual=File::from(openat(&root,name.as_str(),OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(fail)?);
+            paged.push(FolderEntry{handle:format!("owned-item-{index:02}"),name,directory:false,size:Some(stamp(&actual)?.2)});
+        }
+        root.sync_all().map_err(fail)?;
+        let metadata=root.metadata().map_err(fail)?;
+        let proof=FolderPolicyRootProof{digest:hex::encode(Sha256::digest(serde_json::to_vec(&("owned-browse-helper-root",metadata.dev(),metadata.ino())).map_err(fail)?))};
+        let controller=pair.android_upload_test_runtime(0)?.folder_read_controller()?;
+        let identity=FolderExportIdentity{id:hex::encode(rand::random::<[u8;16]>()),revision:1,account:host_side.account_id.clone(),device:host_side.device_id.clone(),
+            app:APP.into(),resource:resource.key.clone(),public_key:resource.public_key.clone(),root_identity:hex::encode(rand::random::<[u8;16]>())};
+        let mut review=controller.prepare_with_policy_root(identity.clone(),proof).await?;
+        review.preview_policy(FolderPolicy{version:1,ceiling:FolderRights{read:true,write:false},
+            grants:vec![FolderGrant{principal:FolderPrincipal::Account{account:pc_side.account_id.clone()},rights:FolderRights{read:true,write:false}}]}).await?;
+        let lease=controller.approve(review).await?;
+        let browse=async{
+            lease.publish().await?;
+            // Owned fixture waits for actual account propagation, not a
+            // production repeated registration or per-row remote probe.
+            let selected=loop{
+                let rows=sdk(visitor.folder_exports().await)?;
+                if let Some(row)=rows.into_iter().find(|r|r.resource.key==resource.key&&r.descriptor.export_id==identity.id&&r.descriptor.host_device==host_side.device_id){break sdk(centeral_sdk::live_folder_catalog::ReadSelection::from_entry(&row))?;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let catalog_start=std::time::Instant::now();let (_,roots,peers)=process.catalog().await?;
+            eprintln!("owned_retained_catalog_refresh_elapsed_us={}",catalog_start.elapsed().as_micros());
+            check(roots.len()==1&&roots[0]["selection"]==serde_json::to_value(&selected).map_err(fail)?
+                &&roots[0]["device_id"]==host_side.device_id&&roots[0]["read"]==true&&roots[0]["new_file_upload_hint"]==false,
+                "Owned actual reviewed active browse root differs")?;
+            check(peers.iter().any(|d|d["device_id"]==host_side.device_id&&d["has_reviewed_roots"]==true),"Owned actual reviewed connection metadata differs")?;
+            check(sdk(visitor.app_registration_binding().await)?==Some(registration),"Owned browse refresh churned app registration")?;
+            let operation=SessionOperationId{namespace:hex::encode(rand::random::<[u8;16]>()),sequence:1};
+            let mut intent=OpenOptions::new().create_new(true).write(true).mode(0o600).open(runtime.join("owned-original-browse-intent")).map_err(fail)?;
+            serde_json::to_writer(&mut intent,&(&operation,&selected)).map_err(fail)?;intent.sync_all().map_err(fail)?;directory.sync_all().map_err(fail)?;
+            let open_start=std::time::Instant::now();
+            process.send(json!({"kind":"open","selection":selected,"operation":operation})).await?;
+            let mut host=Host::new(root);host.paged_entries=Some(paged.clone());
+            let session='accept:loop{
+                let batch=lease.wait_host_events(host.cursor,128,250).await?;host.cursor=batch.after_sequence;
+                for event in batch.events{
+                    if let Event::SessionRequested(row)=event.event{
+                        let current=sdk(visitor.session_operation(operation.clone()).await)?.ok_or("Owned actual browse operation absent")?;
+                        check(row.id==current.id,"Owned actual browse requested route changed")?;
+                        lease.accept_session(&row).await?;break 'accept row.id;
+                    }
+                }
+            };
+            let (opened,raw)=process.receive().await?;
+            check(raw.is_empty()&&opened["kind"]=="opened"&&opened["session"]==session,"Owned actual browse Open response changed")?;
+            eprintln!("owned_original_open_elapsed_us={}",open_start.elapsed().as_micros());
+            let guard:OwnAccountFolderContext=serde_json::from_value(opened["guard"].clone()).map_err(fail)?;
+            check(guard.operation==operation&&guard.write.session_id==session&&guard.write.expected_peer_device==host_side.device_id
+                &&guard.write==sdk(visitor.session_write_context(&session).await)?,"Owned actual retained opened guard differs")?;
+            let mut all=Vec::<FolderEntry>::new();let mut cursor=None;let mut id=1u64;let mut page_lengths=Vec::new();
+            loop{
+                let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,
+                    RequestOperation::Browse{operation:FolderReadOperation::List{directory:ROOT_HANDLE.into(),cursor}})).await?;
+                check(raw.is_empty()&&reply.len()==1&&reply[0]["kind"]=="entries","Owned actual page response differs")?;
+                let entries:Vec<FolderEntry>=serde_json::from_value(reply[0]["entries"].clone()).map_err(fail)?;
+                page_lengths.push(entries.len());all.extend(entries);
+                cursor=serde_json::from_value(reply[0]["next_cursor"].clone()).map_err(fail)?;
+                Box::pin(retained_browse_ack(&mut process,id)).await?;id+=1;
+                if cursor.is_none(){break;}
+            }
+            check(all==paged&&page_lengths==vec![32,32,6],"Owned actual multi-page 70-child listing differs")?;
+            let item=all[0].handle.clone();
+            eprintln!("owned_actual_retained_browse_pages=3 exact_children=70");
+            let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,
+                RequestOperation::Browse{operation:FolderReadOperation::Stat{item:item.clone()}})).await?;
+            check(raw.is_empty()&&reply.len()==1&&reply[0]["kind"]=="stat"&&reply[0]["entry"]["handle"]==item
+                &&reply[0]["entry"]["size"]==expected.len(),"Owned actual exact browse stat differs")?;
+            Box::pin(retained_browse_ack(&mut process,id)).await?;id+=1;
+            let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,RequestOperation::OpenCopy{item:item.clone()})).await?;
+            check(raw.is_empty()&&reply.len()==1&&reply[0]["kind"]=="copy_opened","Owned actual browse copy descriptor absent")?;
+            let descriptor:CopyDescriptor=serde_json::from_value(reply[0]["descriptor"].clone()).map_err(fail)?;
+            check(descriptor.item==item&&descriptor.size==expected.len()as u64,"Owned actual browse copy descriptor differs")?;
+            Box::pin(retained_browse_ack(&mut process,id)).await?;id+=1;
+            let destination=pair.pair().root().join("owned-browse-helper-destination");let dir=owned_dir(&destination)?;
+            let mut stage=OpenOptions::new().create_new(true).write(true).mode(0o600).open(destination.join("copy.stage")).map_err(fail)?;
+            let mut offset=0u64;let mut digest=Sha256::new();
+            while offset<descriptor.size{
+                let length=(descriptor.size-offset).min(32768)as u32;
+                let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,
+                    RequestOperation::ReadCopy{token:descriptor.token.clone(),offset,length})).await?;
+                let mut consumed=0usize;
+                for chunk in reply{
+                    let len=chunk["length"].as_u64().ok_or("Owned actual browse chunk length absent")?as usize;
+                    check(chunk["kind"]=="chunk"&&chunk["offset"]==offset&&chunk["raw_offset"]==consumed&&chunk["eof"]==false
+                        &&consumed.checked_add(len).is_some_and(|end|end<=raw.len()),"Owned exact raw copy chunk receipt differs")?;
+                    let bytes=&raw[consumed..consumed+len];stage.write_all(bytes).map_err(fail)?;digest.update(bytes);
+                    consumed+=len;offset+=len as u64;
+                }
+                check(consumed==raw.len()&&consumed==length as usize,"Owned actual raw copy extent differs")?;
+                Box::pin(retained_browse_ack(&mut process,id)).await?;id+=1;
+            }
+            let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,RequestOperation::FinishCopy{token:descriptor.token.clone()})).await?;
+            check(raw.is_empty()&&reply.len()==1&&reply[0]["kind"]=="copy_complete","Owned actual copy completion absent")?;
+            let completion:CopyComplete=serde_json::from_value(reply[0]["completion"].clone()).map_err(fail)?;
+            check(completion.matches(&descriptor)&&completion.sha256==hex::encode(digest.finalize()),"Owned actual copy digest differs")?;
+            stage.sync_all().map_err(fail)?;Box::pin(retained_browse_ack(&mut process,id)).await?;id+=1;
+            let (reply,raw)=Box::pin(retained_browse_request(&mut process,&mut host,&lease,&session,id,RequestOperation::CloseCopy{token:descriptor.token.clone()})).await?;
+            check(raw.is_empty()&&reply.len()==1&&reply[0]["kind"]=="copy_closed"&&reply[0]["token"]==descriptor.token,
+                "Owned actual copy token not closed")?;
+            Box::pin(retained_browse_ack(&mut process,id)).await?;
+            process.send(json!({"kind":"close"})).await?;
+            let message=host.message(&lease,&session).await?;
+            check(matches!(message,FolderMessage::Close{close} if close.acknowledged_through==id),"Owned actual browse close prefix differs")?;
+            host.settle_prefix(&lease,&session,id).await?;
+            check(host.source.is_none()&&host.descriptor.is_none(),"Owned actual descriptor owner not retired")?;
+            drop(stage);std::fs::hard_link(destination.join("copy.stage"),destination.join("copy.bin")).map_err(fail)?;
+            dir.sync_all().map_err(fail)?;std::fs::remove_file(destination.join("copy.stage")).map_err(fail)?;dir.sync_all().map_err(fail)?;
+            check(std::fs::read(destination.join("copy.bin")).map_err(fail)?==expected,"Owned actual retained copy destination differs")?;
+            let (closed,raw)=process.receive().await?;
+            check(raw.is_empty()&&closed["kind"]=="closed"&&closed["local_closed"]==true&&closed["remote_settlement"]=="unobserved",
+                "Owned actual browse local closure differs")?;
+            eprintln!("owned_actual_registered_reviewed_browse_list_stat_copy_ack_close");
+            Ok::<(),String>(())
+        }.await;
+        let joined=lease.stop_and_join().await;
+        match (browse,joined){
+            (Ok(()),Ok(receipt))=>check(receipt.identity()==&identity,"Owned actual browse original host closure changed"),
+            (Err(error),Ok(_))=>Err(error),(Ok(()),Err(error))=>Err(error),(Err(error),Err(join))=>Err(format!("{error}; original browse cleanup:{join}")),
+        }
+    }.await;
+    match result{Ok(())=>process.finish().await,Err(error)=>{process.abort().await;Err(error)}}
+}
+#[tokio::test]
+#[ignore="actual production retained browse helper, isolated synthetic live root and encrypted native read"]
+async fn actual_registered_retained_browse_helper_reviewed_root_child(){
+    let mut pair=OwnedMeshPair::new().expect("owned actual browse pair");
+    let future=Box::pin(actual_browse_helper_exercise(&mut pair));
+    eprintln!("owned_actual_browse_future_bytes={}",std::mem::size_of_val(future.as_ref().get_ref()));
+    let result=tokio::time::timeout(Duration::from_secs(150),future).await;
+    let cleanup=tokio::time::timeout(Duration::from_secs(75),pair.cleanup()).await;
+    assert!(matches!(cleanup,Ok(Ok(()))),"Owned actual browse cleanup failed: {cleanup:?}");
+    assert!(matches!(result,Ok(Ok(()))),"Owned actual browse helper failed: {result:?}");
 }

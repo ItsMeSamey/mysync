@@ -97,7 +97,26 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // The sole ICU4J 78.3 consumer is PortableFilenameUnicode17 in folder-sync:
+        // NFC + Unicode version + scalar lowercase. Keep nfc.nrm, uprops.icu and
+        // ucase.icu (verified against every Unicode scalar and contextual paths).
+        // R8 already removes unused ICU classes, but not these unrelated data files.
+        // Do not replace the Unicode 17 tables with device-dependent Android ICU.
+        val icuData = "com/ibm/icu/impl/data/icudata"
+        resources.excludes += buildSet {
+            for (suffix in listOf("res", "brk", "spp", "dict", "cfu")) {
+                add("$icuData/*.$suffix")
+                add("$icuData/**/*.$suffix")
+            }
+            for (unused in listOf(
+                "coll/ucadata.icu", "nfkc.nrm", "nfkc_cf.nrm", "nfkc_scf.nrm",
+                "pnames.icu", "ubidi.icu", "uemoji.icu", "ulayout.icu", "unames.icu",
+                "uts46.nrm",
+            )) add("$icuData/$unused")
+        }
+    }
     lint { disable += "GradleDependency" }
 }
 

@@ -828,6 +828,67 @@ mod tests {
         assert!(!descriptor.registration_allowed(&descriptor.registration("account-only-v1:other".into(), "Learning".into())));
         assert!(!descriptor.registration_allowed(&descriptor.registration(WIKIDICT_RESOURCE.into(), "Other".into())));
     }
+    #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    #[ignore="actual canonical WikiDict executable and exact DSO in owned private namespace"]
+    async fn actual_canonical_wikidict_historical_resource_continuity(){
+        use futures::FutureExt;
+        use std::{panic::AssertUnwindSafe,process::Command};
+        struct Live;
+        impl Read for Live{fn read(&mut self,_:&mut[u8])->std::io::Result<usize>{unreachable!()}}
+        impl Write for Live{
+            fn write(&mut self,_:&[u8])->std::io::Result<usize>{unreachable!()}
+            fn flush(&mut self)->std::io::Result<()>{unreachable!()}
+        }
+        impl PasswordsTransport for Live{fn check_live(&mut self)->std::io::Result<()>{Ok(())}}
+        let directory=tempfile::tempdir().unwrap();
+        let service=CenteralService::open_with_state_key(directory.path().join("state"),Some([7;32])).unwrap();
+        let checked=AssertUnwindSafe(async{
+            let account="a".repeat(64);let local="b".repeat(64);
+            service.set_local_public_key(account.clone()).await.unwrap();
+            {
+                let mut state=service.state.lock().await;
+                state.current_device_id=local.clone();
+                state.devices=vec![DeviceRecord{id:local,name:"Owned fixture".into(),platform:"test".into(),added_at:1,last_seen_at:1,current:true,revoked:false}];
+                service.persist(&state).unwrap();
+            }
+            let original=open_descriptor(service.clone(),account.clone(),OwnDataDescriptor::wikidict(),None).await.unwrap();
+            assert!(matches!(original.execute(OwnDataOperation::Register{id:WIKIDICT_RESOURCE.into(),label:"Learning".into()},&mut Live).await.unwrap(),OwnDataReply::Applied));
+            assert!(matches!(original.mutate(WIKIDICT_RESOURCE,KvMutation::Put{key:"owned-fixture-head".into(),value:b"historic learning data".to_vec()},&mut Live).await.unwrap(),OwnDataReply::Applied));
+            let before={let state=service.state.lock().await;(state.apps.clone(),state.resources.clone())};
+            drop(original);
+            let runtime=directory.path().join("runtime");
+            std::fs::create_dir(&runtime).unwrap();
+            let endpoint=runtime.join("centeral/endpoint.json");
+            let executable=PathBuf::from("/usr/bin/wikidict");
+            let metadata=std::fs::symlink_metadata(&executable).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            assert!(metadata.is_file()&&metadata.uid()==0&&std::fs::canonicalize(&executable).unwrap()==executable);
+            assert_eq!(hex::encode(Sha256::digest(std::fs::read(&executable).unwrap())),std::env::var("MYSYNC_WIKIDICT_PROBE_SHA").unwrap());
+            let library=PathBuf::from(std::env::var_os("MYSYNC_ABI_LIBRARY_DIR").unwrap());
+            let loaded=std::fs::canonicalize(library.join("libmysync.so.1")).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(std::fs::read(&loaded).unwrap())),std::env::var("MYSYNC_ABI_LIBRARY_SHA").unwrap());
+            let server=centeral_sdk::Server::bind(&endpoint,service.clone()).await.unwrap();
+            let (stop,stopped)=tokio::sync::oneshot::channel::<()>();
+            let running=tokio::spawn(server.run_until(async{let _=stopped.await;}));
+            let child=tokio::task::spawn_blocking(move||Command::new(executable).env_clear().env("XDG_RUNTIME_DIR",runtime)
+                .env("LD_LIBRARY_PATH",library).env("MYSYNC_EXPECTED_LIBRARY",loaded).status());
+            let outcome=child.await.unwrap();
+            let _=stop.send(());running.await.unwrap().unwrap();
+            assert!(outcome.unwrap().success());
+            let actor=open_descriptor(service.clone(),account,OwnDataDescriptor::wikidict(),None).await.unwrap();
+            let OwnDataReply::Value(bytes)=actor.execute(OwnDataOperation::Get{id:WIKIDICT_RESOURCE.into(),key:"owned-fixture-head".into()},&mut Live).await.unwrap()else{panic!("Historic value unavailable")};
+            assert_eq!(bytes,b"retained learning data");
+            let state=service.state.lock().await;
+            assert_eq!(state.apps,before.0);assert_eq!(state.resources,before.1);
+            assert_eq!(state.apps[0].id,WIKIDICT_NAMESPACE);assert_eq!(state.resources[0].key.resource_id,WIKIDICT_RESOURCE);
+        }).catch_unwind().await;
+        service.local_integrations.shutdown().await.unwrap();
+        service.controlled.stop();service.relay_tasks.close();service.pairing_invite_tasks.close();
+        service.controlled.join().await;service.relay_tasks.shutdown().await;service.pairing_invite_tasks.shutdown().await;
+        service.backends.shutdown().await.unwrap();
+        if let Err(error)=checked{std::panic::resume_unwind(error);}
+    }
     #[test]
     fn stable_signer_namespace_no_uid_or_claimed_app_alias() {
         let first =

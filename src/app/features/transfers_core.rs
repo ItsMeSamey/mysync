@@ -17,6 +17,15 @@ use super::Context;
 mod history_storage;
 #[path = "transfers_operation_driver.rs"]
 mod operation_driver;
+// The legacy Engine owns these existing parent-dependent tests. The native
+// sender uses the same journal implementation without duplicating the suite.
+#[cfg(test)]
+macro_rules! transfer_operation_journal_tests {
+    () => {
+        #[path = "transfers_operation_journal_tests.rs"]
+        mod tests;
+    };
+}
 #[path = "transfers_operation_journal.rs"]
 mod operation_journal;
 use centeral_sdk::{

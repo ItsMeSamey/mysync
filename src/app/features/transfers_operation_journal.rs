@@ -950,5 +950,4 @@ fn create_directory(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "transfers_operation_journal_tests.rs"]
-mod tests;
+transfer_operation_journal_tests!();

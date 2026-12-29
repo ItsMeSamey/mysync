@@ -31,6 +31,11 @@ path = "src/bin/centeral-account.rs"
 required-features = ["desktop-provider-owner"]
 
 [[bin]]
+name = "centeral-control-sync"
+path = "src/bin/centeral-control-sync.rs"
+required-features = ["desktop-provider-owner"]
+
+[[bin]]
 name = "centeral-passwords"
 path = "src/bin/centeral-passwords.rs"
 required-features = ["desktop-provider-owner"]

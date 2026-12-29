@@ -355,11 +355,33 @@ class ProductionGraphTests(unittest.TestCase):
                 wrong=copy.deepcopy(pins);wrong["binaries"]["centeral-account"]["sha256"]="0"*64
                 with self.assertRaises(ValueError):native.verify_release_binaries(bins,wrong)
 
+    def test_v6_exact_two_client_release_graph_no_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root,vendor,metadata,tree,artifacts,_=self.fixture(Path(tmp))
+            clients=[];pins={"format":native.CLIENT_HELPERS_FORMAT,"binaries":{}}
+            for name in ("centeral-account","centeral-control-sync"):
+                binary=copy.deepcopy(artifacts[1]);binary["target"]["name"]=name
+                exe=Path(binary["executable"]).with_name(name);exe.write_bytes(name.encode()*12)
+                binary["executable"]=str(exe);binary["filenames"]=[str(exe)]
+                pins["binaries"][name]={"sha256":native.sha(exe),"bytes":exe.stat().st_size}
+                clients.append(binary)
+            current=[artifacts[0],*clients,artifacts[-1]]
+            expected=native.product_release_binaries(pins)
+            self.assertEqual(expected,frozenset({"centeral-account","centeral-control-sync"}))
+            with patch.object(native,"ROOT",root):
+                _,_,bins=native.production_graph(metadata,vendor,tree,self.stream(current),expected)
+                native.verify_release_binaries(bins,pins)
+                for invalid in (current[:2]+current[-1:],current[:-1]+[artifacts[1],current[-1]]):
+                    with self.assertRaises(ValueError):native.production_graph(metadata,vendor,tree,self.stream(invalid),expected)
+                wrong=copy.deepcopy(pins);wrong["binaries"]["centeral-control-sync"]["sha256"]="0"*64
+                with self.assertRaises(ValueError):native.verify_release_binaries(bins,wrong)
+
 
 class AccountUiRetainedTests(unittest.TestCase):
-    def fixture(self,root):
+    def fixture(self,root,pkgrel=6,payload_format="centeral.native-desktop-payload.v4"):
         prefix=f"usr/share/licenses/{native.PACKAGE}/"
-        (root/"desc").write_text("%NAME%\nsmallthingz.centeral\n\n%VERSION%\n0.1.0-6\n")
+        version=f"0.1.0-{pkgrel}"
+        (root/"desc").write_text(f"%NAME%\nsmallthingz.centeral\n\n%VERSION%\n{version}\n")
         notice=root/"dependency-notices.json"
         rows=[{"name":"fixture","version":"1.0.0","source":None,"license_expression":"MIT",
                "files":[{"path":"share/dependency-notices/old-id/00-LICENSE","sha256":"c"*64}]}]
@@ -369,13 +391,13 @@ class AccountUiRetainedTests(unittest.TestCase):
         files[prefix+"share/dependency-notices.json"]={"sha256":native.sha(notice),"bytes":notice.stat().st_size,"mode":420}
         files[prefix+rows[0]["files"][0]["path"]]={"sha256":"c"*64,"bytes":200,"mode":420}
         manifest=root/"payload-manifest.json"
-        old={"format":"centeral.native-desktop-payload.v4","package":native.PACKAGE,"target":native.TARGET,
-             "pkgrel":6,"cargo_lock_sha256":"e"*64,"files":files}
+        old={"format":payload_format,"package":native.PACKAGE,"target":native.TARGET,
+             "pkgrel":pkgrel,"cargo_lock_sha256":"e"*64,"files":files}
         manifest.write_text(json.dumps(old))
         old_rows={**files,prefix+"payload-manifest.json":{"sha256":native.sha(manifest),"bytes":manifest.stat().st_size}}
         for name in native.BINARIES:old_rows["usr/bin/"+name]={"sha256":"a"*64,"bytes":128}
         (root/"mtree").write_bytes(gzip.compress("".join(f"./{p} size={v['bytes']} sha256digest={v['sha256']}\n" for p,v in old_rows.items()).encode()))
-        retained={"name":native.PACKAGE,"version":"0.1.0-6","desc_sha256":native.sha(root/"desc"),
+        retained={"name":native.PACKAGE,"version":version,"desc_sha256":native.sha(root/"desc"),
                   "mtree_sha256":native.sha(root/"mtree"),"manifest_sha256":native.sha(manifest)}
         receipt={"format":native.ACCOUNT_UI_FORMAT,"source_commit":"1"*40,"source_tree":"2"*40,
                  "cargo_lock_sha256":"e"*64,"retained_package":retained,"binaries":{}}
@@ -383,7 +405,7 @@ class AccountUiRetainedTests(unittest.TestCase):
             compiled=name in {"centeral-account","centeral-qt"}
             receipt["binaries"][name]={"sha256":("b" if compiled else "a")*64,"bytes":256 if compiled else 128,
                 "provenance":{"kind":"compiled","source_commit":"1"*40,"source_tree":"2"*40} if compiled else
-                    {"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,"version":"0.1.0-6"}}
+                    {"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,"version":version}}
         return receipt,rows
 
     def test_exact_v5_compiled_and_retained_provenance(self):
@@ -397,6 +419,29 @@ class AccountUiRetainedTests(unittest.TestCase):
                 wrong=copy.deepcopy(receipt);wrong["binaries"][name]["provenance"]["source_tree"]="3"*40
                 with self.assertRaisesRegex(ValueError,"source mismatch"):native.binary_identities(wrong,root)
             wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-folders"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
+            with self.assertRaises(ValueError):native.binary_identities(wrong,root)
+
+    def test_v6_new_clients_and_retained_desktop7_exact_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();receipt,_=self.fixture(root,7,"centeral.native-desktop-payload.v5")
+            receipt["format"]=native.CLIENT_HELPERS_FORMAT
+            receipt["binaries"]["centeral-qt"]={"sha256":"a"*64,"bytes":128,
+                "provenance":{"kind":"retained_installed","source_commit":None,"package":native.PACKAGE,
+                              "version":receipt["retained_package"]["version"]}}
+            receipt["binaries"]["centeral-control-sync"]={"sha256":"b"*64,"bytes":256,
+                "provenance":{"kind":"compiled","source_commit":"1"*40,"source_tree":"2"*40}}
+            native.binary_identities(receipt,root)
+            self.assertEqual(set(native.package_binaries(receipt)),set(native.BINARIES)|{"centeral-control-sync"})
+            self.assertEqual(native.compiled_package_binaries(receipt),{"centeral-account","centeral-control-sync"})
+            native.retained_notice_proof(root,receipt)
+            for name in ("centeral-qt","centeral-folders","centeral-passwords"):
+                wrong=copy.deepcopy(receipt);wrong["binaries"][name]["sha256"]="f"*64
+                with self.assertRaisesRegex(ValueError,"MTREE"):native.binary_identities(wrong,root)
+            wrong=copy.deepcopy(receipt);wrong["binaries"].pop("centeral-control-sync")
+            with self.assertRaises(ValueError):native.binary_identities(wrong,root)
+            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-control-sync"]["provenance"]=wrong["binaries"]["centeral-qt"]["provenance"]
+            with self.assertRaises(ValueError):native.binary_identities(wrong,root)
+            wrong=copy.deepcopy(receipt);wrong["binaries"]["centeral-qt"]["provenance"]=wrong["binaries"]["centeral-account"]["provenance"]
             with self.assertRaises(ValueError):native.binary_identities(wrong,root)
 
     def test_retained_notice_index_exact_mtree_and_lock(self):

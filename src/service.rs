@@ -29047,6 +29047,8 @@ mod tests {
     include!("service/vpn_packet_dispatch_tests.rs");
     include!("service/managed_peer_reports_integration_tests.rs");
     include!("service/bettermail_framed_context_tests.rs");
+    #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+    include!("service/direct_sender_pair_tests.rs");
     include!("service/enrollment_control_v1_tests.rs");
 
     #[test]

@@ -18,3 +18,7 @@ extern crate self as centeral;
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "app/features/shared_folders_fixture.rs"]
 mod shared_folders_fixture;
+
+// Native one-off own-account sender, independent of the retired desktop UI.
+#[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
+pub mod direct_file_sender;

@@ -22,7 +22,8 @@ FORMAT = "centeral.native-desktop-prebuilt.v2"
 RETAINED_FORMAT = "centeral.native-desktop-prebuilt.v3"
 PRODUCTION_FORMAT = "centeral.native-desktop-prebuilt.v4"
 ACCOUNT_UI_FORMAT = "centeral.native-desktop-prebuilt.v5"
-PRODUCTION_FORMATS = (PRODUCTION_FORMAT, ACCOUNT_UI_FORMAT)
+CLIENT_HELPERS_FORMAT = "centeral.native-desktop-prebuilt.v6"
+PRODUCTION_FORMATS = (PRODUCTION_FORMAT, ACCOUNT_UI_FORMAT, CLIENT_HELPERS_FORMAT)
 RETAINED_FORMATS = (RETAINED_FORMAT, *PRODUCTION_FORMATS)
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -30,6 +31,7 @@ FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 # Provider and ui-host are owned by smallthingz.central-runtime. The
 # account package owns the folder helper used by system file managers.
 BINARIES = ("centeral-folders", "centeral-qt", "centeral-account", "centeral-passwords")
+CLIENT_HELPER_BINARIES = (*BINARIES, "centeral-control-sync")
 RUNTIME_DEPS = ["glibc", "libgcc", "libstdc++", "qt6-base>=6.12.1", "qt6-svg>=6.12.1",
                 "bash", "coreutils", "systemd", "smallthingz.central-runtime>=0.1.0-2"]
 PRODUCTION_RUNTIME_DEPS = [*RUNTIME_DEPS[:-1], "smallthingz.central-runtime>=0.1.0-5"]
@@ -284,9 +286,33 @@ def production_graph(metadata: dict, vendor: Path, tree: str, artifacts: str,
     return [packages[key] for key in sorted({key for key, _ in selected})], fingerprint, binaries
 
 
+def client_package_format(receipt: dict) -> bool:
+    return receipt.get("format") in (ACCOUNT_UI_FORMAT, CLIENT_HELPERS_FORMAT)
+
+
+def package_binaries(receipt: dict) -> tuple[str, ...]:
+    return CLIENT_HELPER_BINARIES if receipt.get("format") == CLIENT_HELPERS_FORMAT else BINARIES
+
+
+def product_release_binaries(receipt: dict) -> frozenset[str]:
+    if receipt.get("format") == CLIENT_HELPERS_FORMAT:
+        return frozenset({"centeral-account", "centeral-control-sync"})
+    if receipt.get("format") == ACCOUNT_UI_FORMAT:
+        return frozenset({"centeral-account"})
+    return frozenset({"centeral-provider", "centeral-folders"})
+
+
+def compiled_package_binaries(receipt: dict) -> set[str]:
+    if receipt.get("format") == CLIENT_HELPERS_FORMAT:
+        return {"centeral-account", "centeral-control-sync"}
+    if receipt.get("format") == ACCOUNT_UI_FORMAT:
+        return {"centeral-account", "centeral-qt"}
+    return {"centeral-folders"}
+
+
 def verify_release_binaries(binaries: dict, receipt: dict) -> None:
-    account_ui = receipt.get("format") == ACCOUNT_UI_FORMAT
-    expected = {"centeral-account"} if account_ui else {"centeral-provider", "centeral-folders"}
+    account_ui = client_package_format(receipt)
+    expected = product_release_binaries(receipt)
     exact_keys(binaries, expected, "actual product executable set")
     if not account_ui:
         exact_keys(receipt["release_provider"], {"sha256", "bytes"}, "release provider identity")
@@ -390,7 +416,7 @@ def retained_package_rows(metadata: Path, pin: dict, account_ui: bool = False) -
             if not parts or not parts[0].startswith("./usr/bin/"):
                 continue
             name = parts[0].removeprefix("./usr/bin/")
-            if name not in BINARIES:
+            if name not in CLIENT_HELPER_BINARIES:
                 continue
             fields = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
             require(name not in rows and HEX.fullmatch(fields.get("sha256digest", "")) is not None
@@ -400,12 +426,12 @@ def retained_package_rows(metadata: Path, pin: dict, account_ui: bool = False) -
 
 
 def binary_identities(receipt: dict, metadata: Path | None) -> None:
-    exact_keys(receipt["binaries"], set(BINARIES), "binary set")
+    exact_keys(receipt["binaries"], set(package_binaries(receipt)), "binary set")
     retained = receipt["format"] in RETAINED_FORMATS
     require(retained == (metadata is not None), "Retained installed metadata must match receipt format")
-    account_ui = receipt["format"] == ACCOUNT_UI_FORMAT
+    account_ui = client_package_format(receipt)
     old = retained_package_rows(metadata, receipt["retained_package"], account_ui) if retained else {}
-    compiled = {"centeral-account", "centeral-qt"} if account_ui else {"centeral-folders"}
+    compiled = compiled_package_binaries(receipt)
     for name, row in receipt["binaries"].items():
         exact_keys(row, {"sha256", "bytes", "provenance"} if retained else {"sha256", "bytes"},
                    "binary identity")
@@ -440,7 +466,8 @@ def retained_notice_proof(metadata: Path, receipt: dict) -> tuple[list[dict], di
     root = directory(metadata)
     manifest_file = check(root / "payload-manifest.json", pin["manifest_sha256"])
     old = json.loads(manifest_file.read_text())
-    require(old.get("format") in ("centeral.native-desktop-payload.v4", "centeral.native-desktop-payload.v5")
+    require(old.get("format") in ("centeral.native-desktop-payload.v4", "centeral.native-desktop-payload.v5",
+                                   "centeral.native-desktop-payload.v6")
             and old.get("package") == PACKAGE and old.get("target") == TARGET
             and "0.1.0-" + str(old.get("pkgrel")) == pin["version"]
             and old.get("cargo_lock_sha256") == receipt["cargo_lock_sha256"],
@@ -528,7 +555,7 @@ def assemble(args) -> None:
                 "unit_sha256", "wake_unit_sha256", "wake_script_sha256", "ui"}
     if receipt["format"] in RETAINED_FORMATS:
         expected.add("retained_package")
-    account_ui = receipt["format"] == ACCOUNT_UI_FORMAT
+    account_ui = client_package_format(receipt)
     production = receipt["format"] in PRODUCTION_FORMATS
     if production:
         expected.update({"production_tree_sha256", "release_artifacts_sha256"})
@@ -547,7 +574,7 @@ def assemble(args) -> None:
         selected, graph, binaries = production_graph(metadata, directory(args.vendor),
             check(args.production_tree, receipt["production_tree_sha256"]).read_text(),
             check(args.release_artifacts, receipt["release_artifacts_sha256"]).read_text(),
-            frozenset({"centeral-account"}) if account_ui else frozenset({"centeral-provider", "centeral-folders"}))
+            product_release_binaries(receipt))
         verify_release_binaries(binaries, receipt)
     else:
         require(args.production_tree is None and args.release_artifacts is None, "Unexpected production evidence for legacy receipt")
@@ -571,7 +598,7 @@ def assemble(args) -> None:
     marker.write_text("Native desktop packaging not completed; do not install.\n")
     payload = args.output / "payload"
     payload.mkdir(mode=0o755)
-    for name in BINARIES:
+    for name in package_binaries(receipt):
         row = receipt["binaries"][name]
         path = physical(artifacts / name)
         require(type(row["bytes"]) is int and row["bytes"] > 64 and path.stat().st_size == row["bytes"],

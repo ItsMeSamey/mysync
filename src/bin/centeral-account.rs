@@ -245,8 +245,165 @@ async fn run(cmd: Command) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// One-off reviewed source. The caller launches this existing native owner
+/// helper with stdin bound to the already selected regular file descriptor.
+/// No filename/path or provider token can be supplied as an authority.
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendFileCommand {
+    owner: String,
+    review: String,
+    offer_id: String,
+    account: String,
+    device: String,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+#[cfg(target_os = "linux")]
+async fn send_file(cmd: SendFileCommand) -> Result<()> {
+    let source = Client::connect("com.centeral.desktop.qt").await.map_err(|_| OFFLINE)?;
+    let pinned = source.pin_provider_generation().await.map_err(|_| OFFLINE)?;
+    let before = revision(&pinned).await?;
+    let (account, devices) = roster(&pinned).await?;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    let peer = devices.iter().find(|d| !d.current && !d.revoked && d.id == cmd.device)
+        .ok_or(CHANGED)?;
+    if cmd.owner != owner || cmd.account != account ||
+        roster(&pinned).await? != (account.clone(), devices.clone()) ||
+        before != revision(&pinned).await? ||
+        !pinned.shares_pinned_provider_generation(&source.pin_provider_generation().await.map_err(|_| CHANGED)?) {
+        return Err(CHANGED);
+    }
+    let fd = rustix::io::dup(std::io::stdin()).map_err(|_| "No original source descriptor")?;
+    let file = std::fs::File::from(fd);
+    centeral::direct_file_sender::send_reviewed_descriptor(
+        &pinned, &owner, &cmd.review, account, peer.id.clone(), peer.added_at, cmd.offer_id,
+        cmd.name, cmd.size, cmd.sha256, file,
+        |receipt| println!("{}", json!({"transfer": receipt})),
+    ).await.map_err(|_| "The original transfer did not settle. Check its retained receipt before another send.")
+}
+
+/// Metadata-only file target inventory. It intentionally does not query
+/// pairing requests or expose any resources, filenames, or peer grants.
+#[cfg(target_os = "linux")]
+async fn file_roster() -> Result<()> {
+    let source = Client::connect("com.centeral.desktop.qt").await.map_err(|_| OFFLINE)?;
+    let client = source.pin_provider_generation().await.map_err(|_| OFFLINE)?;
+    let before = revision(&client).await?;
+    let (account, devices) = roster(&client).await?;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    if roster(&client).await? != (account.clone(), devices.clone()) ||
+        before != revision(&client).await? ||
+        !client.shares_pinned_provider_generation(&source.pin_provider_generation().await.map_err(|_| CHANGED)?) {
+        return Err(CHANGED);
+    }
+    let rows = devices.iter().map(|d| json!({
+        "id":d.id, "name":d.name, "platform":d.platform, "local":d.current,
+    })).collect::<Vec<_>>();
+    println!("{}",json!({"file_roster":{"owner":owner,"account":account,"devices":rows}}));
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileReviewCommand {
+    owner: String,
+    account: String,
+    device: String,
+}
+#[cfg(target_os = "linux")]
+async fn file_review(cmd: FileReviewCommand) -> Result<()> {
+    let source = Client::connect("com.centeral.desktop.qt").await.map_err(|_| OFFLINE)?;
+    let client = source.pin_provider_generation().await.map_err(|_| OFFLINE)?;
+    let before = revision(&client).await?;
+    let (account, devices) = roster(&client).await?;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    let peer = devices.iter().find(|d| !d.current && !d.revoked && d.id == cmd.device)
+        .ok_or(CHANGED)?;
+    if cmd.owner != owner || cmd.account != account ||
+        roster(&client).await? != (account.clone(), devices.clone()) ||
+        before != revision(&client).await? ||
+        !client.shares_pinned_provider_generation(&source.pin_provider_generation().await.map_err(|_| CHANGED)?) {
+        return Err(CHANGED);
+    }
+    let review = centeral::direct_file_sender::file_sender_review(&client, &owner, &account, &peer.id, peer.added_at)
+        .await.map_err(|_| "Centeral file-transfer review unavailable. Check the original linked device.")?;
+    if roster(&client).await? != (account.clone(), devices.clone()) || before != revision(&client).await? {
+        return Err(CHANGED);
+    }
+    println!("{}", json!({"file_review":{"owner":owner,"account":account,"device":peer.id,"review":review}}));
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileStatusCommand {
+    owner: String,
+    account: String,
+    device: String,
+    offer_id: String,
+}
+#[cfg(target_os = "linux")]
+async fn file_status(cmd: FileStatusCommand) -> Result<()> {
+    let client = Client::connect("com.centeral.desktop.qt").await.map_err(|_| OFFLINE)?
+        .pin_provider_generation().await.map_err(|_| OFFLINE)?;
+    let before = revision(&client).await?;
+    let (account, devices) = roster(&client).await?;
+    let owner = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&account, &devices, before)).map_err(|_| CHANGED)?,
+    ));
+    let peer_added_at = devices.iter().find(|d| !d.current && !d.revoked && d.id == cmd.device)
+        .ok_or(CHANGED)?.added_at;
+    if cmd.owner != owner || cmd.account != account ||
+        roster(&client).await? != (account.clone(), devices) ||
+        before != revision(&client).await? { return Err(CHANGED); }
+    let receipt = centeral::direct_file_sender::original_status(&client, &account, &cmd.device, peer_added_at, &cmd.offer_id)
+        .await.map_err(|_| "The original transfer receipt is unavailable or unresolved.")?;
+    println!("{}", json!({"transfer":receipt}));
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if !args.is_empty() {
+            let result = if let [op, raw] = args.as_slice() {
+                if op == "send-file" && raw.len() <= 4096 {
+                    match serde_json::from_str::<SendFileCommand>(raw) {
+                        Ok(cmd) => send_file(cmd).await,
+                        Err(_) => Err("Invalid reviewed file command"),
+                    }
+                } else if op == "file-roster" && raw == "{}" {
+                    file_roster().await
+                } else if op == "file-review" && raw.len() <= 4096 {
+                    match serde_json::from_str::<FileReviewCommand>(raw) {
+                        Ok(cmd) => file_review(cmd).await,
+                        Err(_) => Err("Invalid file review command"),
+                    }
+                } else if op == "file-status" && raw.len() <= 4096 {
+                    match serde_json::from_str::<FileStatusCommand>(raw) {
+                        Ok(cmd) => file_status(cmd).await,
+                        Err(_) => Err("Invalid original receipt command"),
+                    }
+                } else { Err("Invalid account command") }
+            } else { Err("Invalid account command") };
+            if let Err(error) = result {
+                println!("{}", json!({"error": error}));
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     const LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
     let cmd = io::stdin()

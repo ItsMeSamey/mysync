@@ -698,3 +698,115 @@ async fn actual_registered_retained_browse_helper_reviewed_root_child(){
     assert!(matches!(cleanup,Ok(Ok(()))),"Owned actual browse cleanup failed: {cleanup:?}");
     assert!(matches!(result,Ok(Ok(()))),"Owned actual browse helper failed: {result:?}");
 }
+
+// Owned Control browser registry -> actual retained helper -> encrypted pair.
+// Only test fixture identities, endpoint files and package data.
+use centeral_sdk::protocol::Request;
+const CONTROL_SYNC_APP:&str="app.smallthingz.control";
+const CONTROL_SYNC_RESOURCE:&str="account-only-v1:control.browser-sync.v1";
+fn control_sync_frame(value:serde_json::Value)->Result<Vec<u8>>{
+    let h=serde_json::to_vec(&value).map_err(fail)?;
+    let mut result=(h.len() as u32).to_be_bytes().to_vec();
+    result.extend(h);result.extend([0;4]);Ok(result)
+}
+async fn control_sync_pair(pair:&mut OwnedMeshPair)->Result<()>{
+    pair.setup_runtime_pair().await?;
+    let a=pair.pair().side(0)?;let b=pair.pair().side(1)?;
+    check(a.account_id==b.account_id&&a.device_id!=b.device_id,"Owned exact Control pair identity mismatch")?;
+    let root=pair.pair().root().join("owned-control-sync-runtime");
+    let _=owned_dir(&root)?;
+    let dirs=[root.join("desktop"),root.join("android")];
+    for (at,side) in [&a,&b].into_iter().enumerate(){
+        let d=owned_dir(&dirs[at])?;
+        let provider=owned_dir(&dirs[at].join("centeral"))?;
+        let mut endpoint=OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(dirs[at].join("centeral/endpoint.json")).map_err(fail)?;
+        endpoint.write_all(&serde_json::to_vec(&side.endpoint).map_err(fail)?)
+            .and_then(|_|endpoint.sync_all()).map_err(fail)?;
+        provider.sync_all().and_then(|_|d.sync_all()).map_err(fail)?;
+    }
+    let file=|name:&str,hash:&str|->Result<std::path::PathBuf>{
+        let path=std::path::PathBuf::from(std::env::var_os(name).ok_or("Owned Control executable/driver absent")?);
+        let expected=std::env::var(hash).map_err(fail)?;
+        check(expected.len()==64&&hex::encode(Sha256::digest(std::fs::read(&path).map_err(fail)?))==expected,"Owned Control executable/driver changed")?;
+        Ok(path)
+    };
+    let helper=file("CENTERAL_OWNED_CONTROL_HELPER","CENTERAL_OWNED_CONTROL_HELPER_SHA")?;
+    let planner=file("CENTERAL_OWNED_CONTROL_PLANNER","CENTERAL_OWNED_CONTROL_PLANNER_SHA")?;
+    let controller=file("CENTERAL_OWNED_CONTROL_CONTROLLER","CENTERAL_OWNED_CONTROL_CONTROLLER_SHA")?;
+    let driver=file("CENTERAL_OWNED_CONTROL_DRIVER","CENTERAL_OWNED_CONTROL_DRIVER_SHA")?;
+    let bun=file("CENTERAL_OWNED_CONTROL_BUN","CENTERAL_OWNED_CONTROL_BUN_SHA")?;
+    // Create/adopt the original app and resource only on desktop before
+    // the peer client is allowed to bind; do not let its bind seed anything.
+    let seed=control_sync_frame(serde_json::json!({"kind":"bind","expected_account":a.account_id}))?;
+    let close=control_sync_frame(serde_json::json!({"kind":"close"}))?;
+    let helper_copy=helper.clone();let desktop_dir=dirs[0].clone();
+    let preflight=tokio::task::spawn_blocking(move||->Result<std::process::Output>{
+        use std::process::{Command,Stdio};
+        let mut child=Command::new("/usr/bin/timeout").args(["--kill-after=5s","30s"]).arg(helper_copy).env_clear().env("HOME",&desktop_dir)
+            .env("XDG_RUNTIME_DIR",&desktop_dir).env("XDG_CONFIG_HOME",&desktop_dir)
+            .env("XDG_DATA_HOME",&desktop_dir).env("PATH","/usr/bin").stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(fail)?;
+        let mut input=child.stdin.take().ok_or("Owned Control preflight stdin missing")?;
+        input.write_all(&seed).and_then(|_|input.write_all(&close)).map_err(fail)?;drop(input);
+        child.wait_with_output().map_err(fail)
+    }).await.map_err(fail)??;
+    check(preflight.status.success(),"Owned Control desktop resource bootstrap failed")?;
+    let left=pair.pair().client(0,CONTROL_SYNC_APP).await?;
+    let right=pair.pair().client(1,CONTROL_SYNC_APP).await?;
+    let original_registration=sdk(left.app_registration_binding().await)?.ok_or("Owned Control registration missing")?;
+    let original_resource=sdk(left.list_resources().await)?.into_iter().find(|r|r.key.resource_id==CONTROL_SYNC_RESOURCE)
+        .ok_or("Owned Control resource missing")?;
+    let settled=tokio::time::timeout(Duration::from_secs(45),async{
+        loop{
+            if let (Ok(Some(reg)),Ok(resources))=(right.app_registration_binding().await,right.list_resources().await){
+                if reg.app.id==CONTROL_SYNC_APP&&resources.iter().any(|r|r==&original_resource){break Ok::<(),String>(());}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await.map_err(fail)?;
+    settled?;
+    // Generic owner app-data commands used by Android, without any second
+    // registration, prove this current account-private route before the
+    // external real registry uses the retained helpers in both directions.
+    let mobile_key=format!("writer/{}/blob/{}/0",b.device_id,"f".repeat(64));
+    let mut plain=b"CCS1".to_vec();plain.extend((mobile_key.len() as u16).to_be_bytes());
+    plain.extend(mobile_key.as_bytes());plain.extend(b"owned-android-generic-kv");
+    let Response::Value(Some(sealed))=sdk(right.request(Request::SealAppData{resource_id:CONTROL_SYNC_RESOURCE.into(),value:plain.clone()}).await)? else {
+        return Err("Owned Android generic SealAppData failed".into());
+    };
+    check(sdk(right.request(Request::KvPut{resource_id:CONTROL_SYNC_RESOURCE.into(),key:mobile_key.clone(),value:sealed}).await)?==Response::Applied,
+        "Owned Android generic KvPut failed")?;
+    tokio::time::timeout(Duration::from_secs(45),async{
+        loop{
+            if let Response::Value(Some(value))=sdk(left.request(Request::KvGet{resource_id:CONTROL_SYNC_RESOURCE.into(),key:mobile_key.clone()}).await)? {
+                let opened=sdk(left.request(Request::OpenAppData{resource_id:CONTROL_SYNC_RESOURCE.into(),value}).await)?;
+                check(opened==Response::Value(Some(plain.clone())),"Owned Android generic CCS1 bytes changed")?;
+                break Ok::<(),String>(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await.map_err(fail)??;
+    let account=a.account_id.clone();let left_device=a.device_id.clone();let right_device=b.device_id.clone();
+    let output=tokio::task::spawn_blocking(move||std::process::Command::new("/usr/bin/timeout").args(["--kill-after=5s","125s"]).arg(bun).arg(driver)
+        .args([helper,planner,controller,dirs[0].clone(),dirs[1].clone()]).args([account,left_device,right_device])
+        .env_clear().env("HOME","/fixture").env("TMPDIR","/fixture").env("PATH","/usr/bin")
+        .stdin(std::process::Stdio::null()).output()).await.map_err(fail)?.map_err(fail)?;
+    let expected=b"CONTROL_ACTUAL_PAIRED_NATIVE_SYNC_PASS desktop_to_mobile=yes mobile_to_desktop=yes import_disabled=yes local_only_preserved=yes browser_side_effects=0";
+    check(output.stdout.len()<=4096&&output.stderr.len()<=8192,"Owned Control output bound exceeded")?;
+    if !output.status.success(){return Err(format!("Owned Control registry driver failed: {}",String::from_utf8_lossy(&output.stderr)));}
+    check(output.stdout.split(|b|*b==b'\n').any(|line|line==expected),"Owned Control exact pair receipt absent")?;
+    check(sdk(left.app_registration_binding().await)?==Some(original_registration)&&
+        sdk(left.list_resources().await)?.into_iter().any(|r|r==original_resource),"Owned Control original registration/resource changed")?;
+    println!("{}",std::str::from_utf8(expected).map_err(fail)?);
+    Ok(())
+}
+#[tokio::test]
+#[ignore="actual owned encrypted provider pair and real Control registry subprocess"]
+async fn actual_control_script_settings_pair(){
+    let mut pair=OwnedMeshPair::new().expect("owned Control pair");
+    let exercise=tokio::time::timeout(Duration::from_secs(210),control_sync_pair(&mut pair)).await;
+    let cleanup=tokio::time::timeout(Duration::from_secs(75),pair.cleanup()).await;
+    assert!(matches!(cleanup,Ok(Ok(()))),"Owned exact Control pair cleanup failed: {cleanup:?}");
+    assert!(matches!(exercise,Ok(Ok(()))),"Owned actual Control pair failed: {exercise:?}");
+}

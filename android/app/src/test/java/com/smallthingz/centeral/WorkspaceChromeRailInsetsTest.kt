@@ -253,12 +253,19 @@ class WorkspaceChromeRailInsetsTest {
     fun appsHideInternalRegistrationsAndRemoveById() = withScene {
         val snapshot = JSONObject("""{"apps":[
             {"id":"${BuildConfig.BUILTIN_SYNC_APP_ID}","display_name":"Sync"},
-            {"id":"example.keyboard","display_name":"Keyboard"}]}""")
+            {"id":"example.keyboard","display_name":"Keyboard"}],
+            "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
+                "resources":[{"display_name":"Settings","kind":"key_value"}]},
+                {"id":"example.remote","display_name":"Remote app",
+                "resources":[{"display_name":"Notes","kind":"key_value"}]}]}""")
         var removed: String? = null
         MainRootSavedApps(ui).use { apps ->
             apps.bind(snapshot, true) { removed = it }
             val button = apps.view.tree().filterIsInstance<NativeMaterialButtonView>().single()
-            assertEquals("Remove Keyboard", button.contentDescription)
+            assertEquals("Delete saved data for Keyboard", button.contentDescription)
+            val labels = apps.view.tree().filterIsInstance<ParagraphView>().map { it.getText() }.toList()
+            assertTrue("Remote account app data stays visible without local registration", "Remote app" in labels)
+            assertFalse("Raw transport registrations must not appear", "Sync" in labels)
             button.performClick()
             assertEquals("example.keyboard", removed)
         }
@@ -609,6 +616,8 @@ class WorkspaceChromeRailInsetsTest {
                 {"id":"pc","name":"Desktop"},{"id":"old","name":"Revoked","revoked":true}],
             "apps":[{"id":"example.keyboard","display_name":"Keyboard"},
                 {"id":"${BuildConfig.BUILTIN_SYNC_APP_ID}","display_name":"Internal"}],
+            "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
+                "resources":[{"display_name":"Settings","kind":"key_value"}]}],
             "device_pairing_requests":[{"id":"pair","device_name":"Tablet","platform":"android"}]
         }""")
         val calls = mutableListOf<String>()
@@ -633,11 +642,11 @@ class WorkspaceChromeRailInsetsTest {
             fun button(desc: String) = overview.view.tree().filterIsInstance<NativeMaterialButtonView>()
                 .single { it.contentDescription?.toString() == desc }
             val revoke = button("Remove Desktop")
-            val removeApp = button("Remove Keyboard")
+            val removeApp = button("Delete saved data for Keyboard")
             val approval = button("Approve Tablet")
             bind(deviceReady = false)
             assertSame(revoke, button("Remove Desktop"))
-            assertSame(removeApp, button("Remove Keyboard"))
+            assertSame(removeApp, button("Delete saved data for Keyboard"))
             assertSame(approval, button("Approve Tablet"))
             assertFalse(revoke.isEnabled)
             assertFalse(approval.isEnabled)
@@ -689,6 +698,29 @@ class WorkspaceChromeRailInsetsTest {
         } finally {
             actual.recycle()
             expected.recycle()
+        }
+    }
+
+    @Test
+    fun unavailablePersonalInventoryCannotMasqueradeAsEmptyOrApprovalQueue() = withScene {
+        val raw = JSONObject("""{"apps":[{"id":"transport","display_name":"Transport"}]}""")
+        var destructiveInvocations = 0
+        MainRootSavedApps(ui).use { apps ->
+            fun visibleLabels() = apps.view.tree().filterIsInstance<ParagraphView>()
+                .map { it.getText() }.toList()
+            fun bind(snapshot: JSONObject) = apps.bind(snapshot, true) { destructiveInvocations++ }
+            bind(raw)
+            assertTrue("Provider did not supply an app inventory" in visibleLabels())
+            assertFalse("No saved app data" in visibleLabels())
+            bind(JSONObject("""{"personal_apps":[]}"""))
+            assertTrue("No saved app data" in visibleLabels())
+            assertFalse("Provider did not supply an app inventory" in visibleLabels())
+            bind(JSONObject("""{"personal_apps":[{"id":"app","display_name":"Real app",
+                "resources":[null]}]}"""))
+            assertTrue("Invalid resource 1 for Real app" in visibleLabels())
+            assertFalse(apps.view.tree().filterIsInstance<NativeMaterialButtonView>().any())
+            assertEquals(0, destructiveInvocations)
+            assertNull(raw.appRemoveTarget("transport"))
         }
     }
 

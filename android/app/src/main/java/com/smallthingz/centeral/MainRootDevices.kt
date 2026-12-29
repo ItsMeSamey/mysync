@@ -155,13 +155,15 @@ internal class MainPageRows(
             ViewCompat.setAccessibilityHeading(this, true)
         }
 
-    fun item(key: String, name: String, detail: String, enabled: Boolean, remove: (() -> Unit)? = null) {
+    fun item(key: String, name: String, detail: String, enabled: Boolean,
+             removeLabel: String = "Remove", removeDescription: String = "Remove $name",
+             remove: (() -> Unit)? = null) {
         actionRow("item:$key", compactTrailing = true) {
             group("details") {
                 label("name", name, NativeTypographyRole.TITLE_SMALL, CenteralTextTone.DEFAULT)
                 if (detail.isNotBlank()) label("detail", detail)
             }
-            if (remove != null) action("remove", "Remove", enabled, CenteralButtonTier.ERROR_TEXT, "Remove $name", remove)
+            if (remove != null) action("remove", removeLabel, enabled, CenteralButtonTier.ERROR_TEXT, removeDescription, remove)
         }
     }
 }
@@ -194,7 +196,7 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
                 val status = if (current) "This device" else live.connectionStatus(snapshot.optString("local_public_key"), id)
                 val detail = listOfNotNull(devicePlatformLabel(device.optString("platform")),
                     id.takeLast(8).takeIf { counts.getValue(title) > 1 }, status).joinToString(" · ")
-                item("device:$id", title, detail, ready, if (current) null else ({ revoke(id) }))
+                item("device:$id", title, detail, ready, remove = if (current) null else ({ revoke(id) }))
             }
         }
     }

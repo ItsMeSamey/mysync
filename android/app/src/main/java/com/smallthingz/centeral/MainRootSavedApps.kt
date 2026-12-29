@@ -3,20 +3,72 @@ package com.smallthingz.centeral
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONObject
 
+/**
+ * Read the same account-owned data inventory as the desktop app. This is not
+ * an approval queue or a list of Android installations. The service projection
+ * excludes transport/foreign resources and can include apps absent locally.
+ */
+internal data class PersonalAppInventoryRow(val id: String, val name: String, val itemCount: Int)
+
+internal sealed interface PersonalAppInventory {
+    data class Available(val rows: List<PersonalAppInventoryRow>) : PersonalAppInventory
+    data class Unavailable(val detail: String) : PersonalAppInventory
+}
+
+internal fun JSONObject.personalAppInventory(): PersonalAppInventory {
+    fun unavailable(detail: String) = PersonalAppInventory.Unavailable(detail)
+    val source = optJSONArray("personal_apps")
+        ?: return unavailable("Provider did not supply an app inventory")
+    val ids = HashSet<String>(source.length())
+    val result = ArrayList<PersonalAppInventoryRow>(source.length())
+    for (index in 0 until source.length()) {
+        val app = source.optJSONObject(index)
+            ?: return unavailable("Invalid app inventory entry ${index + 1}")
+        val id = (app.opt("id") as? String)?.takeIf(String::isNotBlank)
+            ?: return unavailable("Missing app ID in inventory entry ${index + 1}")
+        if (!ids.add(id)) return unavailable("Duplicate app ID: $id")
+        val name = (app.opt("display_name") as? String)?.takeIf(String::isNotBlank) ?: id
+        val resources = app.optJSONArray("resources")
+            ?: return unavailable("Missing resource list for $name")
+        if (resources.length() == 0) return unavailable("Invalid empty resource list for $name")
+        // A malformed projection must not look like an empty inventory or an app
+        // with fewer saved items. Content stays entirely inside the provider.
+        for (item in 0 until resources.length()) {
+            val resource = resources.optJSONObject(item)
+                ?: return unavailable("Invalid resource ${item + 1} for $name")
+            if (resource.opt("display_name") !is String ||
+                (resource.opt("kind") as? String).isNullOrBlank())
+                return unavailable("Invalid resource ${item + 1} for $name")
+        }
+        result += PersonalAppInventoryRow(id, name, resources.length())
+    }
+    return PersonalAppInventory.Available(result.sortedWith(compareBy({ it.name.lowercase() }, { it.id })))
+}
+
 internal class MainRootSavedApps(private val ui: CenteralNativeUi) : AutoCloseable {
     private val rows = MainPageRows(ui, gapDp = 6)
     val view get() = rows.column
 
     fun bind(snapshot: JSONObject, ready: Boolean, remove: (String) -> Unit) {
-        val apps = snapshot.array("apps").mapNotNull { app ->
-            val id = app.optString("id")
-            if (id.isBlank() || builtInIntegration(id) != null) return@mapNotNull null
-            id to (app.optString("display_name").takeUnless { it.isBlank() || it == "null" } ?: id)
-        }.sortedBy { it.second.lowercase() }
+        val inventory = snapshot.personalAppInventory()
+        val registrations = snapshot.array("apps").groupingBy { it.optString("id") }.eachCount()
         rows.render {
             heading("heading", "Apps")
-            if (apps.isEmpty()) label("empty", "No registered apps")
-            for ((id, name) in apps) item(id, name, id.takeUnless { it == name }.orEmpty(), ready) { remove(id) }
+            when (inventory) {
+                is PersonalAppInventory.Unavailable -> label("unavailable", inventory.detail)
+                is PersonalAppInventory.Available -> {
+                    if (inventory.rows.isEmpty()) label("empty", "No saved app data")
+                    else for ((id, name, count) in inventory.rows) {
+                        val detail = if (count == 1) "1 item" else "$count items"
+                        // Replicated inventory exists even without a registered app row;
+                        // no permission or fake registration is needed to display it.
+                        // Explicit saved-data deletion still uses the existing exact review.
+                        val deletable = registrations[id] == 1
+                        item(id, name, detail, ready, remove = if (deletable) ({ remove(id) }) else null,
+                            removeLabel = "Delete data", removeDescription = "Delete saved data for $name")
+                    }
+                }
+            }
         }
     }
 

@@ -332,10 +332,13 @@ internal fun JSONObject.deviceRevokeTarget(deviceId: String): DeviceRevokeTarget
         )
     }
 
-internal fun JSONObject.appRemoveTarget(appId: String): AppRemoveTarget? =
-    array("apps").singleOrNull { it.optString("id") == appId }?.let {
+internal fun JSONObject.appRemoveTarget(appId: String): AppRemoveTarget? {
+    val inventory = personalAppInventory() as? PersonalAppInventory.Available ?: return null
+    if (inventory.rows.none { it.id == appId }) return null
+    return array("apps").singleOrNull { it.optString("id") == appId }?.let {
         AppRemoveTarget(appId, it.optString("display_name"))
     }
+}
 
 internal fun softKey(value: String): String = value.chunked(8).joinToString("\u200B")
 

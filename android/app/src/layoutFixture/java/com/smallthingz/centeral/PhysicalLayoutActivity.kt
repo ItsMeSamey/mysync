@@ -59,7 +59,9 @@ class PhysicalLayoutActivity : ComponentActivity() {
                 overview.bind(JSONObject("""{"devices":[
                     {"name":"Phone","id":"phone","platform":"android","current":true},
                     {"name":"Desktop","id":"desktop","platform":"linux"}],
-                    "apps":[{"id":"example.keyboard","display_name":"Keyboard"}]}"""),
+                    "apps":[{"id":"example.keyboard","display_name":"Keyboard"}],
+                    "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
+                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}"""),
                     DeviceLiveStatusState(), true, true, { guard.blocked("invite") },
                     { guard.blocked("remove device") }, { _, _ -> guard.blocked("respond") },
                     { guard.blocked("remove app") })
@@ -81,7 +83,9 @@ class PhysicalLayoutActivity : ComponentActivity() {
             }
             "apps" -> {
                 val apps = MainRootSavedApps(ui)
-                apps.bind(JSONObject("""{"apps":[{"id":"example.keyboard","display_name":"Keyboard"}]}"""),
+                apps.bind(JSONObject("""{"apps":[{"id":"example.keyboard","display_name":"Keyboard"}],
+                    "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
+                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}"""),
                     true) { guard.blocked("remove") }
                 ui.scroll(apps.view)
             }

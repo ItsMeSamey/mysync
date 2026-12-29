@@ -68,13 +68,14 @@ class PhysicalLayoutInstrumentation : Instrumentation() {
                     val nodes = owned.viewport.physicalViews().toList()
                     val labels = when (page) {
                         "devices" -> listOf("Phone", "Desktop", "Invite device")
-                        "apps" -> listOf("Keyboard", "example.keyboard")
-                        else -> listOf("MySync", "Devices", "Apps", "Phone", "Desktop", "Invite device", "Keyboard", "example.keyboard")
+                        "apps" -> listOf("Keyboard", "1 item")
+                        else -> listOf("MySync", "Devices", "Apps", "Phone", "Desktop", "Invite device", "Keyboard", "1 item")
                     }
                     for (label in labels) check(nodes.single { it.physicalText() == label }.physicalTextFits(label))
-                    val remove = nodes.filterIsInstance<NativeMaterialButtonView>().filter { it.label.getText() == "Remove" }
-                    check(remove.size == if (page == "dashboard") 2 else 1)
-                    check(remove.all { it.label.physicalTextFits("Remove") })
+                    val destructive = nodes.filterIsInstance<NativeMaterialButtonView>()
+                        .filter { it.label.getText() in listOf("Remove", "Delete data") }
+                    check(destructive.size == if (page == "dashboard") 2 else 1)
+                    check(destructive.all { it.label.physicalTextFits(it.label.getText()) })
                     if (page == "dashboard") {
                         check(nodes.none { it.physicalText()?.contains("Choose section") == true })
                         check(nodes.count { it is smallthingz.ui.reverb.ReverbTitledTopBarLayout && it.isShown } == 1)

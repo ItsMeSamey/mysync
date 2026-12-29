@@ -1193,7 +1193,7 @@ class DashboardRowIdentityTest {
         peopleStatuses: Map<String, String> = emptyMap(),
     ): String =
         JSONObject().apply {
-            listOf("apps", "resources", "tunnels", "groups", "devices", "device_pairing_requests")
+            listOf("apps", "personal_apps", "resources", "tunnels", "groups", "devices", "device_pairing_requests")
                 .forEach { put(it, JSONArray()) }
             put("local_public_key", "f".repeat(64))
             put("connection_policy", "mutual")

@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -915,6 +916,17 @@ def qualification_flags(receipt: dict, args) -> tuple[bool, bool]:
             and (not consumer_proof or provider_proof), "Incomplete optional release qualification inputs")
     return provider_proof, consumer_proof
 
+
+def externalize_local_notices(local_package: bool, payload: Path, notices: Path,
+                              external: str | None, output: Path) -> str | None:
+    if not local_package or not external:
+        return None
+    spec = importlib.util.spec_from_file_location("mysync_local_notice_store", POLICY_ROOT / "scripts/local_notice_store.py")
+    store = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(store)
+    return store.local_notice_export(payload, notices, Path(external),
+                                     "smallthingz.centeral", disposable_roots=(output,))
+
 def assemble_unified(args, receipt: dict) -> None:
     required = {"format", "source_commit", "source_tree", "target", "pkgrel",
         "cargo_lock_sha256", "metadata_sha256", "selected_graph_sha256",
@@ -993,14 +1005,18 @@ def assemble_unified(args, receipt: dict) -> None:
     collector.copy(ROOT / "desktop-native/centeral-desktop.svg",
                    payload / "usr/share/icons/hicolor/scalable/apps/centeral.svg")
     notices = args.output / "notices"
-    collector.package_project_notices(notices)
-    collector.package_selected_dependency_notices(selected, notices, content_addressed=True)
+    local_package = os.environ.get("MY_LOCAL_PACKAGE") == "1"
+    collector.package_project_notices(notices, local_package=local_package)
+    collector.package_selected_dependency_notices(selected, notices, content_addressed=True,
+                                                  local_package=local_package)
     runtime_licenses = payload / "usr/share/licenses/smallthingz.centeral"
     relocate_notices(notices, runtime_licenses, content_addressed=True)
     desktop_licenses = runtime_licenses / "share/ui"
     for index, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):
         safe_copy(collector, relative_pin(ui_root, relative),
                   desktop_licenses / f"{index:02d}-{Path(relative).name}", digest)
+    external_notice_record = externalize_local_notices(local_package, payload, runtime_licenses,
+                                                        os.environ.get("MY_LOCAL_NOTICE_DIR"), args.output)
     for path in [payload, *payload.rglob("*")]:
         if path.is_dir():
             path.chmod(0o755)
@@ -1009,8 +1025,12 @@ def assemble_unified(args, receipt: dict) -> None:
             for path in sorted(payload.rglob("*")) if path.is_file()}
     manifest = {**receipt, "format": receipt["format"].replace("-prebuilt.", "-payload."),
                 "package": "smallthingz.centeral", "files": files,
-                "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof}}
+                "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof},
+                "local_package": local_package}
+    if external_notice_record is not None:
+        manifest["external_notice_record"] = external_notice_record
     manifest_path = runtime_licenses / "payload-manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     manifest_path.chmod(0o644)
     archive = args.output / "mysync-native-prebuilt.tar.gz"

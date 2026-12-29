@@ -36,3 +36,17 @@ Use `gzip -dc COPYRIGHT-library.html.gz` to recover the original complete text;
 SHA-256 identities. MIT, Apache and LLVM exception texts remain uncompressed.
 The reversible notice-staging regression can run independently of Cargo with
 `python3 clients/desktop/test-package-notices.py` from the repository root.
+
+`MY_LOCAL_PACKAGE=1 make install` is only for the copyright owner's private
+local package. It omits this repository's own MIT license copies and
+content-addresses identical remaining notice texts while retaining each
+original per-package filename/hash/attribution. All third-party licenses and
+Rust standard-library notices remain. The default install keeps the complete
+distributable notice set, and source LICENSE / metadata are unchanged.
+
+For a private package staged under an explicit `DESTDIR`, the owner can also
+set absolute durable `MY_LOCAL_NOTICE_DIR` outside that staging directory.
+The exact notices are exported and reread-verified before retiring the staged
+notice tree; the small `LOCAL-NOTICES.json` refers to its immutable record.
+An unset external directory retains required compressed notices in the package.
+This option does not remove installed-system files and is not for redistribution.

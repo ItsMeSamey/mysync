@@ -143,3 +143,18 @@ Control transfer and opaque MyPass v1 and v2 writer round trips separately;
 v2 readiness must include exact roster and actual positive own-writer receipt.
 No source-only test, installed package or successful mock transaction
 establishes actual cross-device operation or real-vault synchronization.
+
+For the owner's private local build only, `MY_LOCAL_PACKAGE=1` omits the
+project's own MIT license copy from packaged notices. Source LICENSE and
+license metadata remain, as do all attribution, imported/third-party MIT and
+other grants, and exact shared UI notices. The package manifest records
+`local_package: true`; the default remains the complete distributable notice
+set. Do not redistribute the private-profile package.
+
+If the owner also explicitly supplies an absolute durable `MY_LOCAL_NOTICE_DIR`
+outside the package output (`/tmp`, `/run` and `/dev/shm` are not durable),
+the remaining staged notices are written to a shared content-addressed gzip
+store with immutable per-package path/hash records. Every original byte is
+verified before the owned staged license directory is retired. The package
+manifest keeps the relative record reference. If the external directory is
+not supplied, all remaining required notices stay in the package.

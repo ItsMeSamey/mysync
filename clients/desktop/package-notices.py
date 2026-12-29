@@ -37,7 +37,9 @@ def main(output: Path):
         expected.add(match.groups()[:2])
 
     collector = dependency_notice_collector()
-    collector.package_dependency_notices(metadata, output, root_packages=("mysync-client",))
+    local_package = os.environ.get("MY_LOCAL_PACKAGE") == "1"
+    collector.package_dependency_notices(metadata, output, root_packages=("mysync-client",),
+                                         local_package=local_package, content_addressed=local_package)
     index = json.loads((output / "share/dependency-notices.json").read_text())
     actual = {(row["name"], row["version"]) for row in index}
     if actual != expected:
@@ -49,6 +51,25 @@ def main(output: Path):
     sysroot = Path(subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip())
     rustdoc = sysroot / "share/doc/rust"
     stage_rust_standard_library_notices(rustdoc, output / "rust-standard-library")
+    finish_local_notice_profile(output, local_package, os.environ.get("MY_LOCAL_STAGE_ROOT"),
+                                os.environ.get("MY_LOCAL_NOTICE_DIR"))
+
+
+def finish_local_notice_profile(output: Path, local_package: bool, stage_root: str | None,
+                                external_notice_dir: str | None) -> str | None:
+    if not local_package or not external_notice_dir:
+        return None
+    if not stage_root:
+        raise ValueError("External notices require an explicit package DESTDIR")
+    from scripts.local_notice_store import local_notice_export
+    record = local_notice_export(Path(stage_root).absolute(), output.absolute(), Path(external_notice_dir),
+                                 "smallthingz.mysync-client")
+    output.mkdir(parents=True, exist_ok=True)
+    reference = output / "LOCAL-NOTICES.json"
+    reference.write_text(json.dumps({"format":"my-local-notice-reference.v1", "record":record},
+                                    indent=2, sort_keys=True) + "\n")
+    reference.chmod(0o644)
+    return record
 
 
 def stage_rust_standard_library_notices(rustdoc: Path, destination: Path):

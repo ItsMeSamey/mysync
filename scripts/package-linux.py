@@ -346,7 +346,8 @@ def canonical_ui_graph(packages: dict, selected: set, edges: dict, desktop_roots
 
 
 def package_dependency_notices(metadata: dict, output: Path, *,
-                               root_packages: tuple[str, ...] | None = None, require_desktop_ui: bool = False) -> None:
+                               root_packages: tuple[str, ...] | None = None, require_desktop_ui: bool = False,
+                               local_package: bool = False, content_addressed: bool = False) -> None:
     """Copy source notices and narrowly pinned declared-license supplements for the graph."""
     packages = {item["id"]: item for item in metadata["packages"]}
     nodes = {item["id"]: item for item in metadata["resolve"]["nodes"]}
@@ -380,10 +381,12 @@ def package_dependency_notices(metadata: dict, output: Path, *,
                                                 packages[dep["pkg"]]):
                     normal[key].add(dep["pkg"])
         canonical_ui_graph(packages, selected, normal, desktop)
-    package_selected_dependency_notices([packages[key] for key in sorted(selected)], output)
+    package_selected_dependency_notices([packages[key] for key in sorted(selected)], output,
+                                        local_package=local_package, content_addressed=content_addressed)
 
 
-def package_selected_dependency_notices(packages: list[dict], output: Path, *, content_addressed: bool = False) -> None:
+def package_selected_dependency_notices(packages: list[dict], output: Path, *, content_addressed: bool = False,
+                                        local_package: bool = False) -> None:
     """Write notices for an already selected set of Cargo package identities."""
     index = []
     for package in sorted(packages, key=lambda item: item["id"]):
@@ -411,11 +414,21 @@ def package_selected_dependency_notices(packages: list[dict], output: Path, *, c
                 raise ValueError(f"No actual license file found for {package['name']} {package['version']}; supply its upstream license before packaging")
             # Attribution alone does not replace a license, but must travel with it.
             candidates = licenses | shared_notices | notice_files(directory, ("NOTICE", "COPYRIGHT"))
+        # The explicit private-owner profile waives only this project's own
+        # MIT license copy. Never infer ownership from an MIT expression or
+        # shared text hash; imported and companion grants remain untouched.
+        omit_owner_license = False
+        if local_package and package.get("source") is None:
+            relative = Path(os.path.relpath(Path(package["manifest_path"]).resolve(), ROOT.resolve())).as_posix()
+            omit_owner_license = (FIRST_PARTY_MANIFESTS.get(relative) == (package["name"], ".")
+                                  and package.get("license") == "MIT")
         # Package names/versions are metadata, not output paths supplied by an installer.
         label = hashlib.sha256(key.encode()).hexdigest()[:16]
         copied = []
         for number, source in enumerate(sorted(candidates)):
             regular(source)
+            if omit_owner_license and source == ROOT.resolve() / "LICENSE":
+                continue
             original = output / "share" / "dependency-notices" / label / f"{number:02d}-{source.name}"
             if content_addressed:
                 expected = digest(source)
@@ -441,9 +454,10 @@ def package_selected_dependency_notices(packages: list[dict], output: Path, *, c
     destination.chmod(0o644)
 
 
-def package_project_notices(output: Path) -> None:
-    """Ship the current first-party license and attribution, not legacy root texts."""
-    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
+def package_project_notices(output: Path, *, local_package: bool = False) -> None:
+    """Preserve attribution; private owner may waive only the first-party copy."""
+    names = ("NOTICE", "THIRD_PARTY_LICENSES.md") if local_package else ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md")
+    for name in names:
         copy(ROOT / name, output / "share" / name)
 
 

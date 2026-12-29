@@ -34,13 +34,14 @@ test: all
 	readelf -d libmysync.so.1.0.0 | grep -F '[libmysync.so.1]'
 	readelf --version-info libmysync.so.1.0.0 | grep -F 'MYSYNC_1'
 install: libmysync.so
+	if [ "$(MY_LOCAL_PACKAGE)" = 1 ] && [ -n "$(MY_LOCAL_NOTICE_DIR)" ] && [ -z "$(DESTDIR)" ]; then echo "External notices require an explicit package DESTDIR" >&2; exit 1; fi
 	install -Dm644 libmysync.so.1.0.0 "$(DESTDIR)$(LIBDIR)/libmysync.so.1.0.0"
 	ln -sfn libmysync.so.1.0.0 "$(DESTDIR)$(LIBDIR)/libmysync.so.1"
 	ln -sfn libmysync.so.1 "$(DESTDIR)$(LIBDIR)/libmysync.so"
 	install -Dm644 mysync.h "$(DESTDIR)$(PREFIX)/include/mysync.h"
 	install -d "$(DESTDIR)$(LIBDIR)/pkgconfig"
 	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' mysync.pc.in > "$(DESTDIR)$(LIBDIR)/pkgconfig/mysync.pc"
-	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/libmysync/LICENSE"
-	CARGO="$(CARGO)" python3 package-notices.py "$(DESTDIR)$(PREFIX)/share/licenses/libmysync"
+	if [ "$(MY_LOCAL_PACKAGE)" != 1 ]; then install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/licenses/libmysync/LICENSE"; fi
+	MY_LOCAL_PACKAGE="$(MY_LOCAL_PACKAGE)" MY_LOCAL_NOTICE_DIR="$(MY_LOCAL_NOTICE_DIR)" MY_LOCAL_STAGE_ROOT="$(DESTDIR)" CARGO="$(CARGO)" python3 package-notices.py "$(DESTDIR)$(PREFIX)/share/licenses/libmysync"
 FORCE:
 .PHONY: all test install FORCE

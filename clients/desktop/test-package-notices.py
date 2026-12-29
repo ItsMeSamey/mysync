@@ -47,4 +47,19 @@ class RustNoticeTests(unittest.TestCase):
             notices.stage_rust_standard_library_notices(rustdoc,destination)
             self.assertEqual(legacy.read_bytes(),b'different existing attribution')
 
+    def test_client_external_store_requires_explicit_private_stage(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
+            root=Path(tmp);stage=root/'stage';output=stage/'usr/share/licenses/libmysync';output.mkdir(parents=True)
+            grant=output/'MIT';grant.write_bytes(b'Exact imported MIT grant');store=root/'store'
+            self.assertIsNone(notices.finish_local_notice_profile(output,False,str(stage),str(store)))
+            self.assertIsNone(notices.finish_local_notice_profile(output,True,str(stage),None))
+            with self.assertRaises(ValueError):notices.finish_local_notice_profile(output,True,None,str(store))
+            self.assertTrue(grant.is_file());self.assertFalse(store.exists())
+            record=notices.finish_local_notice_profile(output,True,str(stage),str(store))
+            self.assertEqual([p.name for p in output.iterdir()],['LOCAL-NOTICES.json'])
+            self.assertEqual(json.loads((output/'LOCAL-NOTICES.json').read_text())['record'],record)
+            row=json.loads((store/record).read_text())['files'][0]
+            self.assertEqual(row['path'],'usr/share/licenses/libmysync/MIT')
+            self.assertEqual(gzip.decompress((store/row['object']).read_bytes()),b'Exact imported MIT grant')
+
 if __name__=='__main__': unittest.main()

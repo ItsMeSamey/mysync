@@ -313,6 +313,68 @@ class NativePackageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.relocate_notices(out, root/"bad-output", content_addressed=True)
 
+    def test_private_local_profile_waives_only_explicit_owner_license(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp).resolve(); root = fixture/"mysync"; root.mkdir()
+            own = b"Owner's MIT grant exact text"
+            (root/"LICENSE").write_bytes(own)
+            (root/"NOTICE").write_bytes(b"Attribution remains")
+            (root/"THIRD_PARTY_LICENSES.md").write_bytes(b"Imported grants and notices remain")
+            (root/"Cargo.toml").write_text("[package]\nname='centeral'\n")
+            own_sdk=root/"crates/centeral-sdk"; own_sdk.mkdir(parents=True)
+            (own_sdk/"Cargo.toml").write_text("[package]\nname='centeral-sdk'\n")
+            imported=fixture/"registry/other-mit"; imported.mkdir(parents=True)
+            (imported/"Cargo.toml").write_text("[package]\nname='other-mit'\n")
+            # Even identical text bytes from a different owner/path retain attribution and license.
+            (imported/"LICENSE").write_bytes(own)
+            (imported/"NOTICE").write_bytes(b"Third-party attribution")
+            companion=fixture/"centeralsync"; companion.mkdir()
+            (companion/"Cargo.toml").write_text("[package]\nname='centeralsync'\n")
+            (companion/"LICENSE").write_bytes(b"Exact separate GPL grant")
+            (companion/"NOTICE").write_bytes(b"Separate companion notice")
+            def package(name, directory, license_expr, source=None):
+                return {"id":name+" 1.0.0","name":name,"version":"1.0.0","source":source,
+                        "manifest_path":str(directory/"Cargo.toml"),"license":license_expr,"license_file":None}
+            packages=[package("centeral",root,"MIT"),package("centeral-sdk",own_sdk,"MIT"),
+                      package("other-mit",imported,"MIT","registry+https://github.com/rust-lang/crates.io-index"),
+                      package("centeralsync",companion,"GPL-3.0-only")]
+            collector=native.load_collector(); collector.ROOT=root
+            public, local = fixture/"public", fixture/"local"
+            collector.package_project_notices(public)
+            collector.package_project_notices(local,local_package=True)
+            collector.package_selected_dependency_notices(packages,public,content_addressed=True)
+            collector.package_selected_dependency_notices(packages,local,content_addressed=True,local_package=True)
+            self.assertEqual((public/"share/LICENSE").read_bytes(),own)
+            self.assertFalse((local/"share/LICENSE").exists())
+            for name in ("NOTICE","THIRD_PARTY_LICENSES.md"):
+                self.assertEqual((public/"share"/name).read_bytes(),(local/"share"/name).read_bytes())
+            default_rows=json.loads((public/"share/dependency-notices.json").read_text())
+            local_rows=json.loads((local/"share/dependency-notices.json").read_text())
+            for a,b in zip(default_rows,local_rows):
+                self.assertEqual(a["name"],b["name"]);self.assertEqual(a["license_expression"],b["license_expression"])
+                expected=[f for f in a["files"] if not (a["name"] in ("centeral","centeral-sdk") and f["original_filename"]=="LICENSE")]
+                self.assertEqual(b["files"],expected)
+                for f in expected:self.assertEqual((public/f["path"]).read_bytes(),(local/f["path"]).read_bytes())
+            other=next(r for r in local_rows if r["name"]=="other-mit")
+            self.assertEqual((local/next(f["path"] for f in other["files"] if f["original_filename"]=="LICENSE")).read_bytes(),own)
+            # Source/license metadata isn't changed by staging.
+            self.assertEqual((root/"LICENSE").read_bytes(),own)
+
+    def test_local_app_external_store_only_when_explicit(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
+            root=Path(tmp); output=root/"package-output"; payload=output/"payload"
+            notices=payload/"usr/share/licenses/smallthingz.centeral"; notices.mkdir(parents=True)
+            f=notices/"APACHE"; f.write_bytes(b"Exact imported grant")
+            store=root/"durable-store"
+            self.assertIsNone(native.externalize_local_notices(False,payload,notices,str(store),output))
+            self.assertIsNone(native.externalize_local_notices(True,payload,notices,None,output))
+            self.assertTrue(f.is_file());self.assertFalse(store.exists())
+            record=native.externalize_local_notices(True,payload,notices,str(store),output)
+            self.assertFalse(notices.exists())
+            row=json.loads((store/record).read_text())["files"][0]
+            self.assertEqual(row["path"],"usr/share/licenses/smallthingz.centeral/APACHE")
+            self.assertEqual(gzip.decompress((store/row["object"]).read_bytes()),b"Exact imported grant")
+
     def test_shared_ui_receipt_and_exact_source_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

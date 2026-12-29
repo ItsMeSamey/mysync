@@ -27,19 +27,27 @@ fn check_artifacts()->(PathBuf,PathBuf){
 }
 fn exact_loaded(child:&OwnedChild,library:&Path){
     let expected=fs::canonicalize(library.join("libmysync.so.1")).unwrap();
-    let maps=fs::read_to_string(format!("/proc/{}/maps",child.0.id())).unwrap();
-    assert!(maps.lines().any(|line|line.split_whitespace().last()==expected.to_str()));
+    let deadline=std::time::Instant::now()+Duration::from_secs(2);
+    loop{
+        let maps=fs::read_to_string(format!("/proc/{}/maps",child.0.id())).unwrap();
+        if maps.lines().any(|line|line.split_whitespace().last()==expected.to_str()){break;}
+        assert!(std::time::Instant::now()<deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
-fn run_child(executable:&Path,library:&Path,root:&Path,worker:bool)->OwnedChild{
+fn run_child(executable:&Path,library:&Path,root:&Path,kind:&str)->OwnedChild{
     let mut command=Command::new(executable);
-    command.env_clear().env("MYMAIL_OWNED_FIXTURE","1").env("MYMAIL_FIXTURE_ROOT",root)
+    command.env_clear().env("MYMAIL_OWNED_FIXTURE","1").env("MYMAIL_FIXTURE_ROOT",root).env("MYMAIL_FIXTURE_KIND",kind)
         .env("XDG_RUNTIME_DIR",root.join("runtime")).env("XDG_STATE_HOME",root.join("state-home"))
         .env("XDG_CONFIG_HOME",root.join("config")).env("HOME",root.join("home"))
         .env("LD_LIBRARY_PATH",library)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    if worker{
+    if kind!="product"{
         command.stdout(Stdio::inherit());
-        command.args(["--ignored","--exact","mysync_direct_provider_fixture::real_mymail_worker_historical_owner_and_no_replay","--nocapture"]);
+        let test=if kind.starts_with("initial"){
+            "mysync_direct_provider_fixture::real_mymail_reviewed_initial_seed_is_one_use"
+        }else{"mysync_direct_provider_fixture::real_mymail_worker_historical_owner_and_no_replay"};
+        command.args(["--ignored","--exact",test,"--nocapture"]);
     }else{command.arg("--core");}
     OwnedChild(command.spawn().unwrap())
 }
@@ -63,15 +71,18 @@ fn original()->serde_json::Value{
     serde_json::json!({"host":"imap.fixture.invalid","user":"owned-fixture@example.invalid","password":"original-test-only"})
 }
 
-async fn seed(service:&CenteralService,account:&str,local:&str){
+async fn seed(service:&CenteralService,account:&str,local:&str,kind:&str){
     service.set_local_public_key(account.into()).await.unwrap();
     {
         let mut state=service.state.lock().await;
         state.current_device_id=local.into();
         state.devices=vec![DeviceRecord{id:local.into(),name:"Owned fixture".into(),platform:"test".into(),
             added_at:1,last_seen_at:1,current:true,revoked:false}];
+        if kind=="initial-paired"{state.devices.push(DeviceRecord{id:"c".repeat(64),name:"Fixture peer".into(),platform:"test".into(),
+            added_at:1,last_seen_at:1,current:false,revoked:false});}
         service.persist(&state).unwrap();
     }
+    if matches!(kind,"initial"|"initial-paired"){return;}
     // Test-only original installed-app descriptor. The real external
     // consumer still passes the kernel executable principal, never this
     // in-process test constructor.
@@ -101,14 +112,24 @@ async fn actual_mail_public_consumer_real_provider(){
     let service=CenteralService::open_with_state_key(root.join("provider-state"),Some([7;32])).unwrap();
     let checked=AssertUnwindSafe(async{
         let account="a".repeat(64);let local="b".repeat(64);
-        seed(&service,&account,&local).await;
+        let kind=std::env::var("MYMAIL_FIXTURE_KIND").unwrap_or_else(|_|"product".into());
+        assert!(matches!(kind.as_str(),"product"|"worker"|"initial"|"initial-paired"|"initial-existing"));
+        seed(&service,&account,&local,&kind).await;
         let endpoint=root.join("runtime/centeral/endpoint.json");
         let server=centeral_sdk::Server::bind(&endpoint,service.clone()).await.unwrap();
         let (stop,stopped)=tokio::sync::oneshot::channel::<()>();
         let running=tokio::spawn(server.run_until(async{let _=stopped.await;}));
-        let worker=std::env::var("MYMAIL_FIXTURE_KIND").as_deref()==Ok("worker");
-        if worker{
-            let mut child=run_child(&binary,&library,&root,true);
+        if kind.starts_with("initial"){
+            let result=tokio::task::spawn_blocking(move||{
+                let mut child=run_child(&binary,&library,&root,&kind);
+                exact_loaded(&child,&library);
+                child.0.wait().unwrap().success()
+            });
+            assert!(tokio::time::timeout(Duration::from_secs(30),result).await.unwrap().unwrap());
+            stop.send(()).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(10),running).await.unwrap().unwrap().is_ok());
+        }else if kind=="worker"{
+            let mut child=run_child(&binary,&library,&root,&kind);
             let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
             while !root.join("consumer-published").is_file(){
                 assert!(child.0.try_wait().unwrap().is_none());
@@ -159,7 +180,7 @@ async fn actual_mail_public_consumer_real_provider(){
             assert!(tokio::time::timeout(Duration::from_secs(10),running_next).await.unwrap().unwrap().is_ok());
         }else{
             let result=tokio::task::spawn_blocking(move||{
-                let mut child=run_child(&binary,&library,&root,false);
+                let mut child=run_child(&binary,&library,&root,&kind);
                 let mut out=BufReader::new(child.0.stdout.take().unwrap());
                 let discover=req(&mut child,&mut out,serde_json::json!({"action":"centeral-discover"}));
                 exact_loaded(&child,&library);

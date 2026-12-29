@@ -61,7 +61,18 @@ internal fun resolveLocalPackageIdentity(
 }
 
 /** Resolve on the original Binder thread, before any clearCallingIdentity or asynchronous dispatch. */
-internal fun installedLocalPackage(context: Context, packageName: String, expectedUid: Int? = null): LocalPackagePrincipal = try {
+internal data class LocalPackageInstallation(
+    val principal: LocalPackagePrincipal, val firstInstallTime: Long,
+    val lastUpdateTime: Long, val versionCode: Long, val sharedUserId: String?,
+) {
+    fun validEpoch(): Boolean = firstInstallTime > 0 && lastUpdateTime >= firstInstallTime &&
+        versionCode > 0 && sharedUserId == null
+}
+
+internal fun installedLocalPackage(context: Context, packageName: String, expectedUid: Int? = null): LocalPackagePrincipal =
+    installedLocalPackageSnapshot(context, packageName, expectedUid).principal
+
+internal fun installedLocalPackageSnapshot(context: Context, packageName: String, expectedUid: Int? = null): LocalPackageInstallation = try {
     if (packageName.isBlank() || packageName.length > 255 || packageName.any(Char::isISOControl)) {
         throw LocalPackageVerificationException(LocalPackageVerificationIssue.IdentityUnavailable)
     }
@@ -69,7 +80,7 @@ internal fun installedLocalPackage(context: Context, packageName: String, expect
     @Suppress("DEPRECATION")
     val info = manager.getPackageInfo(packageName,
         if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES)
-    resolveLocalPackageIdentity(packageName, expectedUid, info?.applicationInfo?.uid, manager::getPackagesForUid) {
+    val principal = resolveLocalPackageIdentity(packageName, expectedUid, info?.applicationInfo?.uid, manager::getPackagesForUid) {
         @Suppress("DEPRECATION")
         val signatures = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else info.signatures
         signatures?.map { signature ->
@@ -78,6 +89,10 @@ internal fun installedLocalPackage(context: Context, packageName: String, expect
             }
         }?.toSet().orEmpty()
     }
+    @Suppress("DEPRECATION")
+    val version = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+    @Suppress("DEPRECATION")
+    LocalPackageInstallation(principal, info.firstInstallTime, info.lastUpdateTime, version, info.sharedUserId)
 } catch (cancelled: java.util.concurrent.CancellationException) {
     throw cancelled
 } catch (missing: PackageManager.NameNotFoundException) {

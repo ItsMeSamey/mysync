@@ -47,6 +47,9 @@ class PasswordsProviderEntryTest {
     @Suppress("DEPRECATION")
     private fun packageInfo(name: String, packageUid: Int): PackageInfo = PackageInfo().apply {
         packageName = name
+        firstInstallTime = 100
+        lastUpdateTime = 200
+        versionCode = 4
         applicationInfo = ApplicationInfo().apply {
             packageName = name
             uid = packageUid
@@ -135,6 +138,60 @@ class PasswordsProviderEntryTest {
         assertThrows(FileNotFoundException::class.java) { provider.openFile(Uri.parse("$base/sync/$account"), "rw") }
         assertThrows(FileNotFoundException::class.java) { provider.openFile(Uri.parse("$base/sync/$account"), "r") }
         assertThrows(FileNotFoundException::class.java) { provider.openFile(Uri.parse("$base/sync/$account?extra=1"), "rw") }
+    }
+
+    @Test fun neutralEntryRequiresExactPathSignatureAndActiveOwner() {
+        val base = "content://$providerPackage.ipc/resource-exchange/v1"
+        fun open(raw: String, mode: String = "rw") =
+            openResourceExchange(app, PASSWORDS_PACKAGE, Binder.getCallingUid(), Uri.parse(raw), mode)
+        assertTrue(resourceExchangeUri(Uri.parse(base), "rw"))
+        for (bad in listOf("$base?account=$account", "$base#x", "$base/", "$base/resource", base.replace("exchange", "%65xchange"))) {
+            assertFalse(resourceExchangeUri(Uri.parse(bad), "rw"))
+            assertThrows(FileNotFoundException::class.java) { open(bad) }
+        }
+        assertThrows(FileNotFoundException::class.java) { open(base, "r") }
+        assertThrows(FileNotFoundException::class.java) { open(base) } // stopped FGS
+        setCallingGrant(false)
+        assertThrows(SecurityException::class.java) { open(base) }
+        setCallingGrant(true)
+        shadowOf(app.packageManager).setPackagesForUid(uid, PASSWORDS_PACKAGE, "foreign.shared")
+        assertThrows(SecurityException::class.java) { open(base) }
+    }
+
+    @Test fun ordinaryEntryHasNoDangerousOrSignaturePermissionGate() {
+        val name = "dev.owned.unknown"
+        val ordinaryUid = uid + 10
+        val info = packageInfo(name, ordinaryUid).apply {
+            requestedPermissions = arrayOf(OWN_DATA_PERMISSION)
+            requestedPermissionsFlags = intArrayOf(PackageInfo.REQUESTED_PERMISSION_GRANTED)
+        }
+        shadowOf(app.packageManager).installPackage(info)
+        shadowOf(app.packageManager).setPackagesForUid(ordinaryUid, name)
+        ShadowBinder.setCallingUid(ordinaryUid)
+        val shadow = shadowOf(app)
+        shadow.grantPermissions(pid, ordinaryUid, OWN_DATA_PERMISSION)
+        shadow.grantPermissions(Process.myPid(), Process.myUid(), OWN_DATA_PERMISSION)
+        shadow.denyPermissions(pid, ordinaryUid, PASSWORDS_PERMISSION)
+        shadow.denyPermissions(Process.myPid(), Process.myUid(), PASSWORDS_PERMISSION)
+        val framework = Shadow.directlyOn<Int>(app.baseContext, "android.app.ContextImpl",
+            "checkCallingPermission", ClassParameter.from(String::class.java, OWN_DATA_PERMISSION))
+        assertEquals(PackageManager.PERMISSION_GRANTED, framework)
+        assertEquals(PackageManager.PERMISSION_DENIED, app.checkPermission(PASSWORDS_PERMISSION, pid, ordinaryUid))
+        val uri = Uri.parse("content://$providerPackage.ipc/resource-exchange/v1")
+        assertFalse(PasswordsBrokerRuntime.hasActiveAccount())
+        // Real ordinary admission passes only the normal permission then
+        // stops at the unavailable FGS, before JNI/native or data.
+        assertThrows(FileNotFoundException::class.java) {
+            openResourceExchange(app, name, Binder.getCallingUid(), uri, "rw")
+        }
+        shadow.denyPermissions(pid, ordinaryUid, OWN_DATA_PERMISSION)
+        shadow.denyPermissions(Process.myPid(), Process.myUid(), OWN_DATA_PERMISSION)
+        assertThrows(SecurityException::class.java) {
+            openResourceExchange(app, name, Binder.getCallingUid(), uri, "rw")
+        }
+        assertThrows(SecurityException::class.java) {
+            openResourceExchange(app, PASSWORDS_PACKAGE, Binder.getCallingUid(), uri, "rw")
+        }
     }
 
     @Test fun missingOsPermissionAndWrongPackageCannotInvokeEvenResume() {

@@ -16,6 +16,22 @@ class CenteralProvider : ContentProvider() {
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        if (method == OBSERVE_OWN_RESOURCE_METHOD) {
+            require(arg == null && extras != null && extras.keySet() == setOf("resource", "receiver", "enabled", "expectedEpoch"))
+            val app = context?.applicationContext ?: throw SecurityException("Application data access required")
+            app.enforceCallingPermission(OWN_DATA_PERMISSION, "Application data access required")
+            val installation = verifiedOrdinaryInstallation(app, callingPackage, android.os.Binder.getCallingUid())
+                ?: throw SecurityException("Application data access required")
+            val id = extras.get("resource") as? String ?: throw IllegalArgumentException("Invalid resource subscription")
+            val receiver = extras.get("receiver") as? String ?: throw IllegalArgumentException("Invalid resource subscription")
+            val enabled = extras.get("enabled") as? Boolean ?: throw IllegalArgumentException("Invalid resource subscription")
+            val expectedEpoch = extras.get("expectedEpoch") as? String ?: throw IllegalArgumentException("Invalid resource subscription")
+            val identity = android.os.Binder.clearCallingIdentity()
+            try {
+                val queued = ResourceWakeRuntime.observeOrdinary(app, installation, id, receiver, enabled, expectedEpoch)
+                return Bundle().apply { putBoolean("queued", queued) }
+            } finally { android.os.Binder.restoreCallingIdentity(identity) }
+        }
         val folderSession = method == METHOD_NATIVE_FOLDER_SESSION
         val envelope = parseProviderCallEnvelope(if (folderSession) METHOD_REQUEST_FOR_OWNER else method, extras)
         val caller = callingPackage
@@ -72,6 +88,11 @@ class CenteralProvider : ContentProvider() {
                 Bundle().apply { putString(KEY_RESPONSE, response) }
             },
         ).apply { putInt("native_folder_session_version", 1) }
+    }
+
+    override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor {
+        val app = context?.applicationContext ?: throw SecurityException("Resource exchange unavailable")
+        return openResourceExchange(app, callingPackage, android.os.Binder.getCallingUid(), uri, mode)
     }
 
     override fun getType(uri: Uri): String = "application/vnd.smallthingz.centeral.alpha+json"

@@ -13,7 +13,7 @@ use jni::sys::jstring;
 use jni::{Env, EnvUnowned, jni_str};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use tokio::sync::watch;
 
 #[cfg(all(target_os = "android", feature = "android-exit-host"))]
@@ -40,6 +40,7 @@ mod native_folder_session;
 mod package_policy;
 mod keyboard_policy;
 mod passwords_policy;
+mod resource_wake;
 mod provider_continuity;
 mod runtime_slot;
 mod session_write;
@@ -77,6 +78,7 @@ struct MobileRuntime {
     provider_account: Option<String>,
     swarm: Option<Arc<centeral::net::Swarm>>,
     request_shutdown: Option<watch::Sender<bool>>,
+    resource_epoch_live: Option<Arc<AtomicBool>>,
     // One private endpoint association; only the independent random ID leaves Rust.
     provider_generation: Option<(
         centeral_sdk::Endpoint,
@@ -160,6 +162,7 @@ impl MobileRuntime {
             provider_account: None,
             swarm: None,
             request_shutdown: None,
+            resource_epoch_live: None,
             provider_generation: None,
         })
     }
@@ -322,10 +325,17 @@ impl MobileRuntime {
         self.provider = Some(provider);
         self.provider_account = Some(public_key);
         self.request_shutdown = Some(watch::channel(false).0);
+        self.resource_epoch_live = Some(Arc::new(AtomicBool::new(true)));
         Ok(())
     }
 
+    fn retire_resource_epoch(&self) {
+        if let Some(live)=self.resource_epoch_live.as_ref(){live.store(false,Ordering::Release);}
+    }
+
     fn stop_provider(&mut self) -> Result<(), String> {
+        // First stop intent closes typed admission even when cleanup has debt.
+        self.retire_resource_epoch();
         // Close mesh admission before any wait. Attempt the existing independent
         // cleanup owners even if mesh has debt, while retaining their Provider.
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -367,6 +377,7 @@ impl MobileRuntime {
         if !cleanup_errors.is_empty() {
             return Err(cleanup_errors.join("; "));
         }
+        self.resource_epoch_live.take();
         let original_account = self.provider_account.take();
         let original_generation = self
             .provider_generation
@@ -398,7 +409,11 @@ impl MobileRuntime {
             .as_ref()
             .ok_or_else(|| "Centeral provider is not running".to_string())?
             .subscribe();
-        let endpoint = read_mobile_endpoint(&self.endpoint_path)?;
+        let endpoint = match read_mobile_endpoint(&self.endpoint_path){
+            Ok(endpoint)=>endpoint,
+            Err(error)=>{self.retire_resource_epoch();return Err(error);}
+        };
+        if self.provider_generation.as_ref().is_some_and(|(previous,_,_)| previous.port!=endpoint.port||previous.token!=endpoint.token){self.retire_resource_epoch();}
         let (provider_generation, files_clients) = match &self.provider_generation {
             Some((previous, generation, clients))
                 if previous.port == endpoint.port && previous.token == endpoint.token =>
@@ -419,6 +434,7 @@ impl MobileRuntime {
             provider_generation,
             files_clients,
             shutdown,
+            resource_epoch_live:self.resource_epoch_live.clone(),
         })
     }
 
@@ -482,6 +498,7 @@ struct MobileRequest {
     provider_generation: String,
     files_clients: Arc<session_write::FilesClients>,
     shutdown: watch::Receiver<bool>,
+    resource_epoch_live: Option<Arc<AtomicBool>>,
 }
 
 struct MobileResponse {
@@ -497,6 +514,7 @@ impl MobileResponse {
 
 impl Drop for MobileRuntime {
     fn drop(&mut self) {
+        self.retire_resource_epoch();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         self.mesh.request_stop();
         #[cfg(feature = "legacy-client-regressions")]
@@ -515,6 +533,9 @@ impl Drop for MobileRuntime {
 }
 
 impl MobileRequest {
+    fn resource_epoch_is_live(&self)->bool{
+        self.resource_epoch_live.as_ref().is_some_and(|live|live.load(Ordering::Acquire)) && !*self.shutdown.borrow() && self.shutdown.has_changed().is_ok()
+    }
     fn execute_with_generation(
         self,
         app_id: String,
@@ -3212,8 +3233,11 @@ mod tests {
         let stale = {
             let mut guard = holder.lock().unwrap();
             let mobile = guard.as_mut().unwrap();
+            mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
             let stale = mobile.request_context().unwrap();
+            assert!(stale.resource_epoch_is_live());
             mobile.stop_provider().unwrap();
+            assert!(!stale.resource_epoch_is_live());
             mobile.provider = Some(
                 mobile
                     .runtime
@@ -3227,6 +3251,9 @@ mod tests {
             );
             mobile.provider_account = Some(account.clone());
             mobile.request_shutdown = Some(watch::channel(false).0);
+            mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
+            assert!(mobile.request_context().unwrap().resource_epoch_is_live());
+            assert!(!stale.resource_epoch_is_live());
             stale
         };
         assert!(
@@ -3289,7 +3316,9 @@ mod tests {
     fn mobile_generation_response_stays_bound_to_its_captured_authenticated_endpoint() {
         let temp = TestDir::new();
         let mut mobile = local_mobile(temp.path());
+        mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
         let captured = mobile.request_context().unwrap();
+        assert!(captured.resource_epoch_is_live());
         let original_generation = captured.provider_generation.clone();
         let replacement_path = temp.path().join("replacement-generation.json");
         let replacement = mobile
@@ -3303,9 +3332,13 @@ mod tests {
             .unwrap();
         std::fs::copy(&replacement_path, &mobile.endpoint_path).unwrap();
         // Update the current cache to B before the already-admitted A request finishes.
-        let current = mobile
-            .request_context()
-            .unwrap()
+        let replacement_context=mobile.request_context().unwrap();
+        assert!(!captured.resource_epoch_is_live());
+        assert!(!replacement_context.resource_epoch_is_live());
+        assert!(!mobile.request_context().unwrap().resource_epoch_is_live());
+        // Existing generic admitted request behavior is intentionally unchanged;
+        // neither old nor replacement may mint a new typed lease.
+        let current = replacement_context
             .execute_with_generation("generation.test".into(), Request::GetIdentity)
             .unwrap();
         assert!(

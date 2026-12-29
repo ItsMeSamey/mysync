@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val PASSWORDS_PACKAGE = "dev.mypass"
+internal const val OWN_DATA_PERMISSION = "com.smallthingz.centeral.permission.OWN_DATA"
 internal const val PASSWORDS_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
 internal const val PASSWORDS_RESOURCE = "account-only-v1:mypass.logins.v1"
 internal const val PASSWORDS_REVIEW = "mypass.logins.v1"
@@ -36,7 +37,13 @@ internal fun isExactPasswordsGrant(grant: LocalIntegrationGrant): Boolean {
 
 /** Legacy signature permission plus exact installed package, UID, user,
  * single-package membership and current signer identity. Do not trust extras. */
-internal fun verifiedPasswordsPrincipal(app: Context, caller: String?, uid: Int): LocalPackagePrincipal? = try {
+internal fun verifiedPasswordsPrincipal(app: Context, caller: String?, uid: Int): LocalPackagePrincipal? =
+    verifiedPasswordsPackage(app, caller, uid)?.principal
+
+internal fun verifiedPasswordsInstallation(app: Context, caller: String?, uid: Int): LocalPackageInstallation? =
+    verifiedPasswordsPackage(app, caller, uid)?.takeIf(LocalPackageInstallation::validEpoch)
+
+private fun verifiedPasswordsPackage(app: Context, caller: String?, uid: Int): LocalPackageInstallation? = try {
     val pm = app.packageManager
     if (app.packageName != PASSWORDS_PROVIDER || caller != PASSWORDS_PACKAGE ||
         uid < 0 || UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
@@ -44,7 +51,20 @@ internal fun verifiedPasswordsPrincipal(app: Context, caller: String?, uid: Int)
         pm.getPackagesForUid(uid)?.singleOrNull() != caller ||
         pm.checkPermission(PASSWORDS_PERMISSION, caller) != PackageManager.PERMISSION_GRANTED ||
         pm.checkSignatures(app.packageName, caller) != PackageManager.SIGNATURE_MATCH) null
-    else installedLocalPackage(app, caller, uid).takeIf(::isPinnedPasswordsPrincipal)
+    else installedLocalPackageSnapshot(app, caller, uid).takeIf { isPinnedPasswordsPrincipal(it.principal) }
+} catch (_: Exception) { null }
+
+/** No dangerous Provider permission is required for this narrow endpoint.
+ * The normal permission grants no foreign namespace or privileged descriptor. */
+internal fun verifiedOrdinaryInstallation(app: Context, caller: String?, uid: Int): LocalPackageInstallation? = try {
+    val pm = app.packageManager
+    if (app.packageName != PASSWORDS_PROVIDER || caller == null || caller == app.packageName ||
+        requiresTypedPasswords(caller) || caller == KEYBOARD_PACKAGE ||
+        uid < 0 || UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
+        app.getSystemService(UserManager::class.java)?.isUserUnlocked != true ||
+        pm.getPackagesForUid(uid)?.singleOrNull() != caller ||
+        pm.checkPermission(OWN_DATA_PERMISSION, caller) != PackageManager.PERMISSION_GRANTED) null
+    else installedLocalPackageSnapshot(app, caller, uid).takeIf(LocalPackageInstallation::validEpoch)
 } catch (_: Exception) { null }
 
 internal enum class PasswordsCallKind { Identity, ResumeUnavailable, ProbeUnavailable }
@@ -66,6 +86,9 @@ internal fun passwordsSyncAccount(uri: Uri, mode: String): String? {
     if (!localPermissionHex(account, 64)) return null
     return account.takeIf { uri.toString() == "content://$PASSWORDS_PROVIDER.passwords/sync/$it" }
 }
+
+internal fun resourceExchangeUri(uri: Uri, mode: String): Boolean =
+    mode == "rw" && uri.toString() == "content://$PASSWORDS_PROVIDER.ipc/resource-exchange/v1"
 
 internal fun passwordsPrincipalJson(principal: LocalPackagePrincipal) = JSONObject()
     .put("package_name", principal.packageName).put("uid", principal.uid)

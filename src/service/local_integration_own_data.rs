@@ -255,6 +255,8 @@ pub(in crate::service) struct OwnDataOwner {
     descriptor: OwnDataDescriptor,
     account: String,
     local: String,
+    core_generation: Arc<str>,
+    mobile_epoch: Option<String>,
     open: AtomicBool,
     gate: StdMutex<()>,
 }
@@ -272,7 +274,7 @@ impl OwnDataOwner {
         }
     }
     fn current(&self, service: &CenteralService, state: &ServiceState) -> Result<(), &'static str> {
-        if service.local_integrations.closed.load(Ordering::Acquire) {
+        if service.local_integrations.closed.load(Ordering::Acquire) || !Arc::ptr_eq(&self.core_generation,&service.provider_write_generation) {
             return Err("Original Provider is closed");
         }
         self.descriptor.check_current(state, &self.account)?;
@@ -353,12 +355,14 @@ impl LocalIntegrationController {
         &self,
         account: String,
         principal: LocalPackagePrincipal,
+        mobile_epoch: String,
     ) -> Result<OwnDataExchange, String> {
         let service = self
             .service(false)
             .map_err(|_| "Original Provider unavailable")?
             .clone();
-        open(service, account, principal).await
+        let descriptor=OwnDataDescriptor::from_principal(&principal)?;
+        open_descriptor(service,account,descriptor,Some(mobile_epoch)).await
     }
     /// In-process trusted platform registration only. Binder install/UID
     /// epoch must be verified by the retained FGS before capture and take.
@@ -401,7 +405,7 @@ async fn open(
     principal: LocalPackagePrincipal,
 ) -> Result<OwnDataExchange, String> {
     let descriptor = OwnDataDescriptor::from_principal(&principal)?;
-    open_descriptor(service,account,descriptor).await
+    open_descriptor(service,account,descriptor,None).await
 }
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 pub(in crate::service) async fn open_desktop(
@@ -409,9 +413,10 @@ pub(in crate::service) async fn open_desktop(
     identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity,
 )->Result<OwnDataExchange,String>{
     let account=service.state.lock().await.local_public_key.clone();
-    open_descriptor(service,account,OwnDataDescriptor::desktop(identity)).await
+    open_descriptor(service,account,OwnDataDescriptor::desktop(identity),None).await
 }
-async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor)->Result<OwnDataExchange,String>{
+async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor,mobile_epoch:Option<String>)->Result<OwnDataExchange,String>{
+    if mobile_epoch.as_ref().is_some_and(|epoch| !hex(epoch,64)){return Err("Original mobile Provider owner invalid".into());}
     let local = {
         let state = service.state.lock().await;
         descriptor.check_current(&state, &account)?;
@@ -433,6 +438,8 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         descriptor,
         account,
         local: local.clone(),
+        core_generation: service.provider_write_generation.clone(),
+        mobile_epoch,
         open: AtomicBool::new(true),
         gate: StdMutex::new(()),
     });
@@ -493,8 +500,13 @@ impl OwnDataExchange {
         let closed = |_| "Resource exchange closed";
         self.verify().await?;
         io.check_live().map_err(closed)?;
-        resource_exchange::write_identity(io,&self.owner.account,&self.local)?;
-        let confirmed=resource_exchange::read_confirmation_checked(io,resource_exchange::ORDINARY_OWN_DATA,&self.owner.account,|original| original.check_live().map_err(closed))?;
+        let confirmed=if let Some(epoch)=self.owner.mobile_epoch.as_ref(){
+            resource_exchange::write_android_identity(io,&self.owner.account,&self.local,epoch)?;
+            resource_exchange::read_android_confirmation_mode_checked(io,&[resource_exchange::ORDINARY_OWN_DATA],&self.owner.account,epoch,|original|original.check_live().map_err(closed))?!=resource_exchange::IDENTITY_ONLY
+        }else{
+            resource_exchange::write_identity(io,&self.owner.account,&self.local)?;
+            resource_exchange::read_confirmation_checked(io,resource_exchange::ORDINARY_OWN_DATA,&self.owner.account,|original|original.check_live().map_err(closed))?
+        };
         io.check_live().map_err(closed)?;
         if !confirmed{return Ok(());}
         let op=resource_exchange::read_operation(io)?;
@@ -847,7 +859,18 @@ mod tests {
             command: Option<Vec<u8>>,
             retire: bool,
         ) -> (Vec<u8>, Result<(), String>) {
-            let exchange = open(service.clone(), "a".repeat(64), principal)
+            exchange_version(service,principal,command,retire,None).await
+        }
+        async fn exchange_version(
+            service: &CenteralService,
+            principal: LocalPackagePrincipal,
+            command: Option<Vec<u8>>,
+            retire: bool,
+            epoch: Option<u8>,
+        ) -> (Vec<u8>, Result<(), String>) {
+            let descriptor=OwnDataDescriptor::from_principal(&principal).unwrap();
+            let exchange = open_descriptor(service.clone(), "a".repeat(64), descriptor,
+                epoch.map(|_|"c".repeat(64)))
                 .await
                 .unwrap();
             let retirement = exchange.retirement();
@@ -865,15 +888,24 @@ mod tests {
                 runtime.block_on(exchange.serve(&mut Socket(server)))
             });
             let request = tokio::task::spawn_blocking(move || {
-                let mut header = [0; 132];
-                client.read_exact(&mut header).unwrap();
-                assert_eq!(&header[..4], b"ORE1");
+                let mut header = [0; 196];
+                let length=if epoch.is_some(){196}else{132};
+                client.read_exact(&mut header[..length]).unwrap();
+                assert_eq!(&header[..4], if epoch.is_some(){b"ORE2"}else{b"ORE1"});
                 assert_eq!(&header[4..68], &[b'a'; 64]);
-                assert_eq!(&header[68..], &[b'b'; 64]);
+                assert_eq!(&header[68..132], &[b'b'; 64]);
+                if epoch.is_some(){assert_eq!(&header[132..],&[b'c';64]);}
                 if retire {
                     retirement.retire();
                 }
-                if let Some(command) = command {
+                if let (Some(epoch),Some(command))=(epoch,command.as_ref()) {
+                    let mut request=vec![2];
+                    request.extend_from_slice(&[b'a';64]);
+                    request.extend_from_slice(&[epoch;64]);
+                    request.extend_from_slice(&(command.len() as u32).to_be_bytes());
+                    request.extend_from_slice(command);
+                    client.write_all(&request).unwrap();
+                } else if let Some(command) = command {
                     client.write_all(&[2]).unwrap();
                     client.write_all(&[b'a'; 64]).unwrap();
                     client
@@ -917,11 +949,21 @@ mod tests {
             let (out, result) = exchange(&service, app.clone(), None, false).await;
             assert!(out.is_empty() && result.is_ok());
             assert!(service.state.lock().await.apps.is_empty());
+            let (out,result)=exchange_version(&service,app.clone(),None,false,Some(b'c')).await;
+            assert!(out.is_empty()&&result.is_ok());
+            let (out,result)=exchange_version(&service,app.clone(),Some(frame(1,&[b"settings",b"Stale"])),false,Some(b'd')).await;
+            assert!(out.is_empty()&&result.is_err());
+            let (out,result)=exchange_version(&service,app.clone(),Some(frame(1,&[b"settings",b"Retired"])),true,Some(b'c')).await;
+            assert!(out.is_empty()&&result.is_err());
+            assert!(service.state.lock().await.apps.is_empty());
+            let (ore2_roster,result)=exchange_version(&service,app.clone(),Some(vec![7]),false,Some(b'c')).await;
+            assert!(result.is_ok());
             let (roster, result) = exchange(&service, app.clone(), Some(vec![7]), false).await;
             assert!(result.is_ok());
             let mut expected = vec![2, 0, 0, 0, 66, 0, 1];
             expected.extend_from_slice(&[b'b'; 64]);
             assert_eq!(roster, expected);
+            assert_eq!(ore2_roster, expected);
             assert!(service.state.lock().await.apps.is_empty());
             assert!(matches!(
                 service

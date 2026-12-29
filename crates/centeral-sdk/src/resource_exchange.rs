@@ -1,4 +1,4 @@
-//! Shared ORE1 local resource exchange codec. Not a second peer protocol.
+//! Shared local resource exchange codec (desktop ORE1, Android ORE2). Not a second peer protocol.
 //! The platform derives the application descriptor; no client app id,
 //! signer, grant or peer selector is accepted.
 use std::io::{Read, Write};
@@ -27,13 +27,44 @@ pub fn read_identity(input:&mut impl Read)->Result<Identity,&'static str>{
     if !exact_id(account)||!exact_id(local_device){return Err("Resource exchange identity invalid");}
     Ok(Identity{account:account.into(),local_device:local_device.into()})
 }
+/// Android retains the actual mobile Provider epoch across fresh PFDs.
+/// This is not the desktop core's internal 32-hex session-write generation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AndroidIdentity {pub account:String,pub local_device:String,pub provider_epoch:String}
+pub fn write_android_identity(output:&mut impl Write,account:&str,local:&str,epoch:&str)->Result<(), &'static str>{
+    if !exact_id(account)||!exact_id(local)||!exact_id(epoch){return Err("Resource exchange identity invalid");}
+    output.write_all(b"ORE2").and_then(|_|output.write_all(account.as_bytes()))
+        .and_then(|_|output.write_all(local.as_bytes())).and_then(|_|output.write_all(epoch.as_bytes()))
+        .and_then(|_|output.flush()).map_err(|_|"Resource exchange closed")
+}
+pub fn read_android_identity(input:&mut impl Read)->Result<AndroidIdentity,&'static str>{
+    let mut header=[0;196];
+    input.read_exact(&mut header).map_err(|_|"Resource exchange identity incomplete")?;
+    if &header[..4]!=b"ORE2"{return Err("Resource exchange unavailable");}
+    let account=std::str::from_utf8(&header[4..68]).map_err(|_|"Resource exchange identity invalid")?;
+    let local=std::str::from_utf8(&header[68..132]).map_err(|_|"Resource exchange identity invalid")?;
+    let epoch=std::str::from_utf8(&header[132..]).map_err(|_|"Resource exchange identity invalid")?;
+    if !exact_id(account)||!exact_id(local)||!exact_id(epoch){return Err("Resource exchange identity invalid");}
+    Ok(AndroidIdentity{account:account.into(),local_device:local.into(),provider_epoch:epoch.into()})
+}
 /// Confirm the caller's previously captured expected account. Identity-only
 /// close writes mode 0 and does not read any stored value.
 pub fn write_confirmation(output:&mut impl Write,mode:u8,expected:Option<&str>)->Result<(),&'static str>{
-    match (mode,expected){
-        (IDENTITY_ONLY,None)=>output.write_all(&[mode]).map_err(|_|"Resource exchange closed")?,
-        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER,Some(account))if exact_id(account)=>{
+    write_confirmation_fields(output,mode,expected,None)
+}
+pub fn write_android_confirmation(output:&mut impl Write,mode:u8,expected:Option<(&str,&str)>)->Result<(),&'static str>{
+    match expected {
+        None if mode==IDENTITY_ONLY=>write_confirmation_fields(output,mode,None,None),
+        Some((account,epoch))if exact_id(epoch)=>write_confirmation_fields(output,mode,Some(account),Some(epoch)),
+        _=>Err("Resource exchange confirmation invalid"),
+    }
+}
+fn write_confirmation_fields(output:&mut impl Write,mode:u8,expected:Option<&str>,epoch:Option<&str>)->Result<(),&'static str>{
+    match (mode,expected,epoch){
+        (IDENTITY_ONLY,None,None)=>output.write_all(&[mode]).map_err(|_|"Resource exchange closed")?,
+        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER,Some(account),epoch)if exact_id(account)=>{
             output.write_all(&[mode]).and_then(|_|output.write_all(account.as_bytes())).map_err(|_|"Resource exchange closed")?;
+            if let Some(epoch)=epoch{output.write_all(epoch.as_bytes()).map_err(|_|"Resource exchange closed")?;}
         }
         _=>return Err("Resource exchange confirmation invalid"),
     }
@@ -66,7 +97,19 @@ pub fn read_confirmation_mode_checked<R:Read>(input:&mut R,allowed:&[u8],account
     if confirmed.as_slice()!=account.as_bytes(){return Err("Resource exchange account changed");}
     Ok(mode[0])
 }
-/// One operation after the existing ORE1 account/device prelude and exact
+/// Android additionally pins the exact opaque mobile Provider epoch.
+/// Original liveness is sampled before and after each identity boundary.
+pub fn read_android_confirmation_mode_checked<R:Read>(input:&mut R,allowed:&[u8],account:&str,epoch:&str,mut check:impl FnMut(&mut R)->Result<(), &'static str>)->Result<u8,&'static str>{
+    if !exact_id(epoch){return Err("Resource exchange unavailable");}
+    let mode=read_confirmation_mode_checked(input,allowed,account,|original|check(original))?;
+    if mode==IDENTITY_ONLY{return Ok(mode);}
+    let mut confirmed=[0;64];
+    input.read_exact(&mut confirmed).map_err(|_|"Resource exchange closed")?;
+    check(input)?;
+    if confirmed.as_slice()!=epoch.as_bytes(){return Err("Resource exchange owner changed");}
+    Ok(mode)
+}
+/// One operation after the existing local identity prelude and exact
 /// account confirmation. Ordinary mode has no peer selector or app-id field.
 /// A resource short ID is confined to the internally captured namespace.
 /// Payload bytes remain opaque, and lengths are checked before allocation.
@@ -285,6 +328,25 @@ pub fn read_reply(input:&mut impl Read)->Reply{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn android_epoch_prelude_is_distinct_and_checked_before_effect(){
+        let account="a".repeat(64);let local="b".repeat(64);let epoch="c".repeat(64);
+        let mut header=vec![];write_android_identity(&mut header,&account,&local,&epoch).unwrap();
+        assert_eq!(header.len(),196);assert_eq!(&header[..4],b"ORE2");
+        assert_eq!(read_android_identity(&mut header.as_slice()).unwrap(),AndroidIdentity{account:account.clone(),local_device:local,provider_epoch:epoch.clone()});
+        assert!(read_identity(&mut header.as_slice()).is_err());
+        let mut confirm=vec![];write_android_confirmation(&mut confirm,ORDINARY_OWN_DATA,Some((&account,&epoch))).unwrap();
+        assert_eq!(confirm.len(),129);
+        assert_eq!(read_android_confirmation_mode_checked(&mut confirm.as_slice(),&[ORDINARY_OWN_DATA],&account,&epoch,|_|Ok(())),Ok(ORDINARY_OWN_DATA));
+        assert_eq!(read_android_confirmation_mode_checked(&mut confirm.as_slice(),&[ORDINARY_OWN_DATA],&account,&"d".repeat(64),|_|Ok(())),Err("Resource exchange owner changed"));
+        let mut short=&confirm[..65];let mut checks=0;
+        assert_eq!(read_android_confirmation_mode_checked(&mut short,&[ORDINARY_OWN_DATA],&account,&epoch,|_|{checks+=1;if checks==2{Err("Original owner retired")}else{Ok(())}}),Err("Original owner retired"));
+        assert_eq!(checks,2);assert!(short.is_empty());
+        let mut close=vec![];write_android_confirmation(&mut close,IDENTITY_ONLY,None).unwrap();assert_eq!(close,[0]);
+        assert_eq!(read_android_confirmation_mode_checked(&mut close.as_slice(),&[ORDINARY_OWN_DATA],&account,&epoch,|_|Ok(())),Ok(IDENTITY_ONLY));
+        assert!(write_android_confirmation(&mut vec![],ORDINARY_OWN_DATA,None).is_err());
+        assert!(write_android_confirmation(&mut vec![],IDENTITY_ONLY,Some((&account,&epoch))).is_err());
+    }
     #[test]
     fn confirmation_retirement_precedes_expected_account_read(){
         let account="a".repeat(64);

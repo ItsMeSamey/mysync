@@ -15,7 +15,7 @@ android-exit-host = ["centeral/android-exit-host"]
 legacy-client-regressions = ["dep:centeral-streaming"]
 
 [dependencies]
-centeral = { path = "../..", default-features = false, features = ["mesh-core", "typed-keyboard-broker"] }
+centeral = { path = "../..", default-features = false, features = ["mesh-core", "typed-keyboard-broker", "android-owned-data"] }
 centeral-core = { path = "../centeral-core" }
 centeral-sdk = { path = "../centeral-sdk", features = ["endpoint-dns"] }
 centeral-streaming = { path = "../centeral-streaming", optional = true, default-features = false, features = ["controller"] }

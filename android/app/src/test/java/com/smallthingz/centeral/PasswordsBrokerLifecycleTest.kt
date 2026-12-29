@@ -42,9 +42,10 @@ class PasswordsBrokerLifecycleTest {
         val session = PasswordsBrokerRuntime.start()
         try {
             session.accountChanged(account, 1)
-            val old = PasswordsAuthorization(owner, grant, checkNotNull(PasswordsBrokerRuntime.capture(owner)))
+            val installation = LocalPackageInstallation(principal, 100, 200, 4, null)
+            val old = PasswordsAuthorization(owner, grant, checkNotNull(PasswordsBrokerRuntime.capture(owner)), installation)
             val newerOwner = PasswordsAuthorization(successor, grant,
-                checkNotNull(PasswordsBrokerRuntime.capture(successor)))
+                checkNotNull(PasswordsBrokerRuntime.capture(successor)), installation)
             assertTrue(PasswordsBrokerRuntime.matches(old))
             // This callback occurs after journal Pending, before native Apply.
             PasswordsBrokerRuntime.retirePolicy(owner, grant.copy(revision = 2,

@@ -89,7 +89,9 @@ object RustBridge {
     external fun nativeKeyboardWake(account: String, providerGeneration: String, principal: String, revision: Long, lease: Long): String
     external fun nativeKeyboardOpen(account: String, providerGeneration: String, principal: String, revision: Long, lease: Long): String
     external fun nativePasswordsReview(account: String, providerGeneration: String, principal: String): String
-    external fun nativePasswordsDialogue(account: String, providerGeneration: String, authorization: String, socket: PasswordsSocket?): String
+    external fun nativePasswordsDialogue(account: String, providerGeneration: String, authorization: String, socket: PasswordsSocket?, neutral: Boolean = false, ordinaryToken: String? = null): String
+    external fun nativeResourceWakeLoop(account: String, providerGeneration: String, subscriptions: String, callback: ResourceWakeCallback): String
+    external fun nativeRetireOwnedResource(token: String): String
     external fun nativeApplyPackagePolicy(expectedAccount: String, expectedProviderGeneration: String, policyJson: String): String
     external fun nativeRequestForPackage(requestJson: String, expectedAccount: String, expectedProviderGeneration: String, authorizationJson: String): String
     external fun nativePackageBootstrap(packageName: String, requestJson: String, expectedAccount: String?, expectedProviderGeneration: String?): String

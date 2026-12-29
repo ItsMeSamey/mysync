@@ -58,9 +58,13 @@ class PasswordsOsPolicyTest {
 
     @Suppress("DEPRECATION")
     private fun install(granted: Boolean = true, signer: Array<Signature> = arrayOf(sameSignature),
-        actualUid: Int = uid) {
+        actualUid: Int = uid, updated: Long = 200, shared: String? = null) {
         val info = PackageInfo().apply {
             packageName = PASSWORDS_PACKAGE
+            firstInstallTime = 100
+            lastUpdateTime = updated
+            versionCode = 4
+            sharedUserId = shared
             applicationInfo = ApplicationInfo().apply {
                 packageName = PASSWORDS_PACKAGE; this.uid = actualUid; targetSdkVersion = 35
             }
@@ -92,6 +96,65 @@ class PasswordsOsPolicyTest {
         assertNull(verifiedPasswordsPrincipal(app, PASSWORDS_PACKAGE, uid))
         install(actualUid = uid + 100_000)
         assertNull(verifiedPasswordsPrincipal(app, PASSWORDS_PACKAGE, uid + 100_000))
+    }
+
+    @Test fun exactInstallationEpochFencesSameUidAndSignerReplacement() {
+        val original = requireNotNull(verifiedPasswordsInstallation(app, PASSWORDS_PACKAGE, uid))
+        assertEquals(100L, original.firstInstallTime)
+        assertEquals(200L, original.lastUpdateTime)
+        install(updated = 300)
+        val successor = requireNotNull(verifiedPasswordsInstallation(app, PASSWORDS_PACKAGE, uid))
+        assertEquals(original.principal, successor.principal)
+        assertNotEquals(original, successor)
+        assertEquals(300L, successor.lastUpdateTime)
+        install(updated = 0)
+        assertNull(verifiedPasswordsInstallation(app, PASSWORDS_PACKAGE, uid))
+        install(shared = "foreign.shared")
+        assertNull(verifiedPasswordsInstallation(app, PASSWORDS_PACKAGE, uid))
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun ordinaryUnknownAppNeedsOnlyNormalPermissionAndExactInstall() {
+        val name = "dev.owned.unknown"
+        val ordinaryUid = uid + 10
+        fun installOrdinary(updated: Long, granted: Boolean = true, shared: String? = null) {
+            val info = PackageInfo().apply {
+                packageName = name
+                firstInstallTime = 100
+                lastUpdateTime = updated
+                versionCode = 1
+                sharedUserId = shared
+                applicationInfo = ApplicationInfo().apply {
+                    packageName = name; this.uid = ordinaryUid; targetSdkVersion = 35
+                }
+                requestedPermissions = arrayOf(OWN_DATA_PERMISSION)
+                requestedPermissionsFlags = intArrayOf(if (granted) PackageInfo.REQUESTED_PERMISSION_GRANTED else 0)
+                signatures = arrayOf(foreignSignature)
+                signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(foreignSignature)) }
+            }
+            shadowOf(app.packageManager).installPackage(info)
+            shadowOf(app.packageManager).setPackagesForUid(ordinaryUid, name)
+        }
+        installOrdinary(200)
+        assertEquals(PackageManager.PERMISSION_GRANTED, app.packageManager.checkPermission(OWN_DATA_PERMISSION, name))
+        assertEquals(PackageManager.PERMISSION_DENIED, app.packageManager.checkPermission(PASSWORDS_PERMISSION, name))
+        assertEquals(PackageManager.PERMISSION_DENIED, app.packageManager.checkPermission("com.smallthingz.centeral.permission.USE_PROVIDER", name))
+        val original = requireNotNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
+        assertEquals(name, original.principal.packageName)
+        assertEquals(ordinaryUid, original.principal.uid)
+        assertNull(verifiedOrdinaryInstallation(app, name, ordinaryUid + 1))
+        assertNull(verifiedOrdinaryInstallation(app, PASSWORDS_PACKAGE, uid))
+        installOrdinary(300)
+        val successor = requireNotNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
+        assertEquals(original.principal, successor.principal)
+        assertNotEquals(original, successor)
+        installOrdinary(300, shared = "foreign.shared")
+        assertNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
+        installOrdinary(300)
+        shadowOf(app.packageManager).setPackagesForUid(ordinaryUid, name, "foreign.shared")
+        assertNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
+        installOrdinary(300, granted = false)
+        assertNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
     }
 
     @Suppress("DEPRECATION")

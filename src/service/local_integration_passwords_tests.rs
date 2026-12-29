@@ -1739,25 +1739,25 @@ async fn local_resume_and_identity_do_not_require_peer_resource_but_mode_one_sti
             service.persist(&state).unwrap();
         }
         let calls=Arc::new(AtomicUsize::new(0));
-        for (mode,available,valid_account) in [(0,false,true),(3,true,true),(3,false,true),(3,true,false),(1,true,true),(2,true,true)]{
+        for (mode,available,valid_account,valid_epoch) in [(0,false,true,true),(3,true,true,true),(3,false,true,true),(3,true,false,true),(3,true,true,false),(1,true,true,true),(2,true,true,true)]{
             let auth=LocalPackageAuthorization{principal:principal(),policy:None};
-            let exchange=open_local_dialogue(service.clone(),"a".repeat(64),auth).await.unwrap();
+            let exchange=open_local_dialogue(service.clone(),"a".repeat(64),auth,"c".repeat(64)).await.unwrap();
             let (mut client,server)=UnixStream::pair().unwrap();
             for stream in [&client,&server]{stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();}
             let runtime=tokio::runtime::Handle::current();let observed=calls.clone();
             let worker=tokio::task::spawn_blocking(move||runtime.block_on(exchange.serve(&mut Socket(server,observed,available))));
             let request=tokio::task::spawn_blocking(move||{
-                let mut header=[0;132];client.read_exact(&mut header).unwrap();
-                assert_eq!(&header[..4],b"ORE1");assert_eq!(&header[4..68],&[b'a';64]);assert_eq!(&header[68..],&[b'b';64]);
+                let mut header=[0;196];client.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4],b"ORE2");assert_eq!(&header[4..68],&[b'a';64]);assert_eq!(&header[68..132],&[b'b';64]);assert_eq!(&header[132..],&[b'c';64]);
                 let mut confirmation=vec![mode];
-                if mode!=0{confirmation.extend_from_slice(&[if valid_account{b'a'}else{b'f'};64]);}
+                if mode!=0{confirmation.extend_from_slice(&[if valid_account{b'a'}else{b'f'};64]);confirmation.extend_from_slice(&[if valid_epoch{b'c'}else{b'd'};64]);}
                 client.write_all(&confirmation).unwrap();
                 let mut reply=Vec::new();if let Err(error)=client.read_to_end(&mut reply){assert!(reply.is_empty()&&error.kind()==std::io::ErrorKind::ConnectionReset);}
                 reply
             });
             let reply=request.await.unwrap();let result=worker.await.unwrap();
             if mode==0{assert!(result.is_ok()&&reply.is_empty());}
-            else if mode==3&&valid_account{
+            else if mode==3&&valid_account&&valid_epoch{
                 assert!(result.is_ok());
                 if available{assert_eq!(reply.len(),33);assert_eq!(reply[0],1);assert_eq!(&reply[1..],&[0x7a;32]);}
                 else{assert_eq!(reply,[0]);}

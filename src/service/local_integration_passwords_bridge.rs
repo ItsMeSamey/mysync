@@ -94,17 +94,19 @@ pub struct PasswordsLocalDialogue {
     account:String,
     local:String,
     authorization:LocalPackageAuthorization,
+    mobile_epoch:String,
 }
 impl LocalIntegrationController {
-    pub async fn open_passwords_local_dialogue(&self,account:String,authorization:LocalPackageAuthorization)->Result<PasswordsLocalDialogue,String>{
+    pub async fn open_passwords_local_dialogue(&self,account:String,authorization:LocalPackageAuthorization,mobile_epoch:String)->Result<PasswordsLocalDialogue,String>{
         if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
             return Err("Local resource identity unavailable".into());
         }
         let service=self.service(false).map_err(|_|"Original Provider unavailable")?.clone();
-        open_local_dialogue(service,account,authorization).await
+        open_local_dialogue(service,account,authorization,mobile_epoch).await
     }
 }
-pub(super) async fn open_local_dialogue(service:CenteralService,account:String,authorization:LocalPackageAuthorization)->Result<PasswordsLocalDialogue,String>{
+pub(super) async fn open_local_dialogue(service:CenteralService,account:String,authorization:LocalPackageAuthorization,mobile_epoch:String)->Result<PasswordsLocalDialogue,String>{
+    if !hex(&mobile_epoch,64){return Err("Original mobile Provider owner invalid".into());}
     if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
         return Err("Local resource identity unavailable".into());
     }
@@ -112,7 +114,7 @@ pub(super) async fn open_local_dialogue(service:CenteralService,account:String,a
         let state=service.state.lock().await;
         local_dialogue_device(&service,&state,&account)?
     };
-    Ok(PasswordsLocalDialogue{service,account,local,authorization})
+    Ok(PasswordsLocalDialogue{service,account,local,authorization,mobile_epoch})
 }
 fn local_dialogue_device(service:&CenteralService,state:&ServiceState,account:&str)->Result<String,String>{
     if service.local_integrations.closed.load(Ordering::Acquire)||state.local_public_key!=account||!hex(account,64){
@@ -129,8 +131,8 @@ impl PasswordsLocalDialogue {
     pub async fn serve(self,io:&mut impl PasswordsTransport)->Result<(),String>{
         let closed=|_|"Resource exchange closed";
         io.check_live().map_err(closed)?;
-        resource_exchange::write_identity(io,&self.account,&self.local)?;
-        let mode=resource_exchange::read_confirmation_mode_checked(io,&[resource_exchange::REVIEWED_WRITER_EXCHANGE,resource_exchange::LOCAL_UNLOCKED_RESUME],&self.account,|original| original.check_live().map_err(closed))?;
+        resource_exchange::write_android_identity(io,&self.account,&self.local,&self.mobile_epoch)?;
+        let mode=resource_exchange::read_android_confirmation_mode_checked(io,&[resource_exchange::REVIEWED_WRITER_EXCHANGE,resource_exchange::LOCAL_UNLOCKED_RESUME],&self.account,&self.mobile_epoch,|original| original.check_live().map_err(closed))?;
         io.check_live().map_err(closed)?;
         {
             let state=self.service.state.lock().await;

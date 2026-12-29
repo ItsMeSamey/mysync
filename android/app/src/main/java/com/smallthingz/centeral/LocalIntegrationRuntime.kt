@@ -13,9 +13,15 @@ internal object LocalIntegrationRuntime {
         val app = context.applicationContext
         LocalIntegrationAccess(LocalIntegrationStore(app), NativeLocalPackagePermissions(app),
             ownerPolicyChanging = { owner, policy ->
-                if (policy.principal.packageName == PASSWORDS_PACKAGE) PasswordsBrokerRuntime.retirePolicy(owner, policy)
+                if (policy.principal.packageName == PASSWORDS_PACKAGE) {
+                    PasswordsBrokerRuntime.retirePolicy(owner, policy)
+                    ResourceWakeRuntime.retireReview(owner)
+                }
             }, ownerPolicyAcknowledged = { owner, policy ->
-                if (policy.principal.packageName == PASSWORDS_PACKAGE) PasswordsBrokerRuntime.acknowledgePolicy(owner, policy)
+                if (policy.principal.packageName == PASSWORDS_PACKAGE) {
+                    PasswordsBrokerRuntime.acknowledgePolicy(owner, policy)
+                    ResourceWakeRuntime.reconsider(owner, policy.revision)
+                }
             }) { policy ->
             if (policy.principal.packageName == KEYBOARD_PACKAGE) KeyboardBrokerRuntime.permissionsChanged()
         }.also { processAccess = it }

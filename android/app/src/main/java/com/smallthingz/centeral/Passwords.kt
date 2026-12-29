@@ -21,19 +21,115 @@ import java.io.FileNotFoundException
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 private const val TIMEOUT_MS = 62_000L
 private const val CHUNK = 16 * 1024
 
+internal sealed interface ResourceExchangeAuthorization {
+    val owner: LocalProviderOwner
+    val stamp: PasswordsBrokerRuntime.Stamp
+    val installation: LocalPackageInstallation
+    fun json(): String
+    fun currentInstallation(app: Context): Boolean
+}
+
 internal data class PasswordsAuthorization(
-    val owner: LocalProviderOwner, val grant: LocalIntegrationGrant,
-    val stamp: PasswordsBrokerRuntime.Stamp,
-) {
-    fun json() = JSONObject().put("principal", passwordsPrincipalJson(grant.principal))
+    override val owner: LocalProviderOwner, val grant: LocalIntegrationGrant,
+    override val stamp: PasswordsBrokerRuntime.Stamp,
+    override val installation: LocalPackageInstallation,
+) : ResourceExchangeAuthorization {
+    override fun currentInstallation(app: Context) = verifiedPasswordsInstallation(app,
+        installation.principal.packageName, installation.principal.uid) == installation
+    override fun json() = JSONObject().put("principal", passwordsPrincipalJson(grant.principal))
         .put("policy", LocalPermissionCodec.policy(grant)).toString()
+}
+
+/** Neutral MyPass local identity and resume are independent from the
+ * optional exact peer-resource review. Only mode 1 uses that grant. */
+internal data class PasswordsLocalAuthorization(
+    override val owner: LocalProviderOwner,
+    override val stamp: PasswordsBrokerRuntime.Stamp,
+    override val installation: LocalPackageInstallation,
+    val reviewed: LocalIntegrationGrant?,
+) : ResourceExchangeAuthorization {
+    override fun json() = JSONObject().put("principal", passwordsPrincipalJson(installation.principal))
+        .put("policy", reviewed?.let(LocalPermissionCodec::policy) ?: JSONObject.NULL).toString()
+    override fun currentInstallation(app: Context) = verifiedPasswordsInstallation(app,
+        installation.principal.packageName, installation.principal.uid) == installation
+}
+
+internal data class OrdinaryResourceAuthorization(
+    override val owner: LocalProviderOwner,
+    override val stamp: PasswordsBrokerRuntime.Stamp,
+    override val installation: LocalPackageInstallation,
+    // Process-local exact cancellation correlation, not an external grant.
+    val token: String = java.util.UUID.randomUUID().toString().replace("-", ""),
+) : ResourceExchangeAuthorization {
+    override fun json() = JSONObject().put("principal", passwordsPrincipalJson(installation.principal))
+        .put("policy", JSONObject.NULL).toString()
+    override fun currentInstallation(app: Context) = verifiedOrdinaryInstallation(app,
+        installation.principal.packageName, installation.principal.uid) == installation
+}
+
+/** All data exchange routes share the original provider and exact typed descriptor.
+ * A URI does not provide authority or select an arbitrary resource. */
+internal fun authorizeResourceExchange(app: Context, caller: String?, uid: Int): LocalPackageInstallation {
+    app.enforceCallingPermission(PASSWORDS_PERMISSION, "Resource exchange access required")
+    return verifiedPasswordsInstallation(app, caller, uid)
+        ?: throw SecurityException("Resource exchange access required")
+}
+
+internal fun resourceExchangeAuthorization(app: Context, installation: LocalPackageInstallation): PasswordsAuthorization? {
+    if (!PasswordsBrokerRuntime.hasActiveAccount()) return null
+    val owner = LocalIntegrationRuntime.owner() ?: return null
+    val stamp = PasswordsBrokerRuntime.capture(owner) ?: return null
+    val grant = LocalIntegrationRuntime.access(app).passwordsPolicy(owner, installation.principal, restore = true)
+        ?: return null
+    val authorization = PasswordsAuthorization(owner, grant, stamp, installation)
+    if (grant.principal != installation.principal || !PasswordsBrokerRuntime.matches(authorization) ||
+        verifiedPasswordsInstallation(app, installation.principal.packageName, installation.principal.uid) != installation) return null
+    return authorization
+}
+
+internal fun openResourceExchange(app: Context, caller: String?, uid: Int, uri: Uri, mode: String): ParcelFileDescriptor {
+    // Privileged typed descriptor never falls back to ordinary admission.
+    val typed = caller == PASSWORDS_PACKAGE || (caller != null && requiresTypedPasswords(caller))
+    val installation = if (typed) authorizeResourceExchange(app, caller, uid) else {
+        app.enforceCallingPermission(OWN_DATA_PERMISSION, "Application data access required")
+        verifiedOrdinaryInstallation(app, caller, uid) ?: throw SecurityException("Application data access required")
+    }
+    if (!resourceExchangeUri(uri, mode)) throw FileNotFoundException("Resource exchange unavailable")
+    val identity = Binder.clearCallingIdentity()
+    try {
+        val auth: ResourceExchangeAuthorization? = if (typed) localPasswordsAuthorization(app, installation)
+        else ordinaryResourceAuthorization(app, installation)
+        return PasswordsBrokerRuntime.open(app, auth ?: throw FileNotFoundException("Resource exchange unavailable"), neutral = true)
+    } finally { Binder.restoreCallingIdentity(identity) }
+}
+
+private fun localPasswordsAuthorization(app: Context, installation: LocalPackageInstallation): PasswordsLocalAuthorization? {
+    if (!PasswordsBrokerRuntime.hasActiveAccount()) return null
+    val owner = LocalIntegrationRuntime.owner() ?: return null
+    val stamp = PasswordsBrokerRuntime.capture(owner) ?: return null
+    // Optional actual typed review metadata, no credential read. A peer
+    // absence/review mismatch cannot deny local identity or resume.
+    val reviewed = runCatching {
+        LocalIntegrationRuntime.access(app).passwordsPolicy(owner, installation.principal, restore = true)
+    }.getOrNull()?.takeIf { it.principal == installation.principal && it.accountId == owner.accountId }
+    val auth = PasswordsLocalAuthorization(owner, stamp, installation, reviewed)
+    return auth.takeIf { PasswordsBrokerRuntime.matches(it) && it.currentInstallation(app) }
+}
+
+internal fun ordinaryResourceAuthorization(app: Context, installation: LocalPackageInstallation): OrdinaryResourceAuthorization? {
+    if (!PasswordsBrokerRuntime.hasActiveAccount()) return null
+    val owner = LocalIntegrationRuntime.owner() ?: return null
+    val stamp = PasswordsBrokerRuntime.capture(owner) ?: return null
+    val auth = OrdinaryResourceAuthorization(owner, stamp, installation)
+    return auth.takeIf { PasswordsBrokerRuntime.matches(it) && it.currentInstallation(app) }
 }
 
 /** Historical authority, no child CLI, generic SDK request, arbitrary path,
@@ -41,32 +137,13 @@ internal data class PasswordsAuthorization(
 class Passwords : ContentProvider() {
     override fun onCreate() = context != null
 
-    private fun authorize(): Pair<Context, LocalPackagePrincipal> {
-        val app = context?.applicationContext ?: throw SecurityException("Passwords unavailable")
-        val caller = callingPackage
-        val uid = Binder.getCallingUid()
-        app.enforceCallingPermission(PASSWORDS_PERMISSION, "MyPass only")
-        val principal = verifiedPasswordsPrincipal(app, caller, uid)
-            ?: throw SecurityException("MyPass only")
-        return app to principal
-    }
-
-    private fun authorization(app: Context, principal: LocalPackagePrincipal): PasswordsAuthorization? {
-        // A stopped/uninitialized owner cannot authorize an exchange.
-        // Avoid touching JNI or the permission journal in that state.
-        // capture()/matches() below still fence concurrent owner changes.
-        if (!PasswordsBrokerRuntime.hasActiveAccount()) return null
-        val owner = LocalIntegrationRuntime.owner() ?: return null
-        val stamp = PasswordsBrokerRuntime.capture(owner) ?: return null
-        val grant = LocalIntegrationRuntime.access(app).passwordsPolicy(owner, principal, restore = true)
-            ?: return null
-        val authorization = PasswordsAuthorization(owner, grant, stamp)
-        if (!PasswordsBrokerRuntime.matches(authorization)) return null
-        return authorization
+    private fun authorize(): Pair<Context, LocalPackageInstallation> {
+        val app = context?.applicationContext ?: throw SecurityException("Resource exchange unavailable")
+        return app to authorizeResourceExchange(app, callingPackage, Binder.getCallingUid())
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        val (app, principal) = authorize()
+        val (app, installation) = authorize()
         when (passwordsCallKind(method, arg, extras != null)) {
             PasswordsCallKind.Identity -> Unit
             // Old screen nonce was tied to retired PeerService; no substitute/export.
@@ -77,18 +154,19 @@ class Passwords : ContentProvider() {
         }
         val identity = Binder.clearCallingIdentity()
         try {
-            val auth = authorization(app, principal) ?: return Bundle()
+            val auth = resourceExchangeAuthorization(app, installation) ?: return Bundle()
             val account = RustBridge.nativePasswordsDialogue(auth.owner.accountId, auth.owner.providerGeneration, auth.json(), null)
-            return Bundle().apply { if (account == auth.owner.accountId && PasswordsBrokerRuntime.matches(auth)) putString("account", account) }
+            return Bundle().apply { if (account == auth.owner.accountId && PasswordsBrokerRuntime.matches(auth) &&
+                    verifiedPasswordsInstallation(app, installation.principal.packageName, installation.principal.uid) == installation) putString("account", account) }
         } finally { Binder.restoreCallingIdentity(identity) }
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        val (app, principal) = authorize()
+        val (app, installation) = authorize()
         val account = passwordsSyncAccount(uri, mode) ?: throw FileNotFoundException("Passwords unavailable")
         val identity = Binder.clearCallingIdentity()
         try {
-            val auth = authorization(app, principal) ?: throw FileNotFoundException("Passwords review required")
+            val auth = resourceExchangeAuthorization(app, installation) ?: throw FileNotFoundException("Passwords review required")
             if (auth.owner.accountId != account) throw FileNotFoundException("Passwords account changed")
             return PasswordsBrokerRuntime.open(app, auth)
         } finally { Binder.restoreCallingIdentity(identity) }
@@ -102,7 +180,7 @@ class Passwords : ContentProvider() {
 }
 
 internal object PasswordsBrokerRuntime {
-    private val active = AtomicReference<PasswordsSocket?>(null)
+    private val active = ResourceFdSlots<PasswordsSocket>()
     private val ownerLock = Any()
     private var current: Session? = null
 
@@ -114,12 +192,16 @@ internal object PasswordsBrokerRuntime {
     internal class Session(private val app: Context?) : AutoCloseable {
         internal var account: Pair<String, Long>? = null
         internal val policyFence = PasswordsAdmissionFence()
+        internal var resume: LocalVolatileResume? = null
+        internal var resumeOwner: LocalProviderOwner? = null
         fun accountChanged(id: String?, generation: Long): Unit = synchronized(ownerLock) {
             if (current !== this) return@synchronized
             val next = id?.let { it to generation }
             if (account != next) {
-                active.get()?.takeIf { it.session === this }?.cancel()
+                active.snapshot().filter { it.session === this }.forEach { it.cancel() }
                 policyFence.reset()
+                resume?.invalidate()
+                resumeOwner = null
                 account = next
             }
             Unit
@@ -129,10 +211,17 @@ internal object PasswordsBrokerRuntime {
             val context = app ?: return
             val candidate = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
-                    if (intent.data?.schemeSpecificPart != PASSWORDS_PACKAGE) return
-                    val socket = active.get()?.takeIf { it.session === this@Session } ?: return
-                    // Check exact captured socket off the UI thread, not any successor.
-                    deadlines.execute { if (!socket.checkLive()) socket.cancel() }
+                    // The existing package event retires the exact ordinary
+                    // install subscription; no per-app watcher or package poll.
+                    intent.data?.schemeSpecificPart?.let(ResourceWakeRuntime::installationChanged)
+                    if (intent.data?.schemeSpecificPart == PASSWORDS_PACKAGE) synchronized(ownerLock) {
+                        if (current === this@Session) resume?.invalidate()
+                    }
+                    val sockets = synchronized(ownerLock) { active.snapshot().filter {
+                        it.session === this@Session && intent.data?.schemeSpecificPart == it.authorization.installation.principal.packageName
+                    } }
+                    // Check exact captured sockets off the UI thread, not successors.
+                    sockets.forEach { socket -> deadlines.execute { if (!socket.checkLive()) socket.cancel() } }
                 }
             }
             val filter = IntentFilter().apply {
@@ -143,16 +232,21 @@ internal object PasswordsBrokerRuntime {
             }
             ContextCompat.registerReceiver(context, candidate, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             receiver = candidate
+            // Missing screen observer disables only local resume, not sync.
+            resume = runCatching { LocalVolatileResume(context) }.getOrNull()
         }
         override fun close(): Unit = synchronized(ownerLock) {
             if (current === this) {
                 current = null
                 account = null
                 policyFence.reset()
-                active.get()?.takeIf { it.session === this }?.cancel()
+                active.snapshot().filter { it.session === this }.forEach { it.cancel() }
             }
             receiver?.let { r -> app?.let { runCatching { it.unregisterReceiver(r) } } }
             receiver = null
+            resume?.let { runCatching { it.close() } }
+            resume = null
+            resumeOwner = null
             Unit
         }
     }
@@ -174,21 +268,57 @@ internal object PasswordsBrokerRuntime {
     fun hasActiveAccount(): Boolean = synchronized(ownerLock) { current?.account != null }
     fun permitsAccount(account: String): Boolean = synchronized(ownerLock) { current?.account?.first == account }
 
-    private fun permitsLocked(auth: PasswordsAuthorization): Boolean {
+    private fun permitsLocked(auth: ResourceExchangeAuthorization): Boolean {
         val stamp = auth.stamp
-        return current === stamp.session && current?.account == stamp.account &&
-            stamp.owner == auth.owner && auth.grant.accountId == auth.owner.accountId &&
-            stamp.session.policyFence.allows(auth.owner, auth.grant.revision)
+        if (current !== stamp.session || current?.account != stamp.account || stamp.owner != auth.owner ||
+            !auth.installation.validEpoch()) return false
+        return when (auth) {
+            is PasswordsAuthorization -> auth.grant.accountId == auth.owner.accountId &&
+                auth.grant.principal == auth.installation.principal &&
+                stamp.session.policyFence.allows(auth.owner, auth.grant.revision)
+            is PasswordsLocalAuthorization -> true
+            is OrdinaryResourceAuthorization -> true
+        }
     }
 
-    fun matches(auth: PasswordsAuthorization): Boolean = synchronized(ownerLock) { permitsLocked(auth) }
+    fun matches(auth: ResourceExchangeAuthorization): Boolean = synchronized(ownerLock) { permitsLocked(auth) }
+
+    private fun reviewed(socket: PasswordsSocket): LocalIntegrationGrant? = when (val auth = socket.authorization) {
+        is PasswordsAuthorization -> auth.grant
+        is PasswordsLocalAuthorization -> auth.reviewed
+        is OrdinaryResourceAuthorization -> null
+    }
 
     fun matches(socket: PasswordsSocket): Boolean = synchronized(ownerLock) {
-        permitsLocked(socket.authorization) && active.get() === socket
+        permitsLocked(socket.authorization) && active.contains(socket) &&
+            (!socket.reviewedMode || reviewed(socket)?.let { socket.session.policyFence.allows(socket.authorization.owner, it.revision) } == true)
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
-    private val deadlines = Executors.newSingleThreadScheduledExecutor()
+    fun enterReviewedMode(socket: PasswordsSocket): Boolean = synchronized(ownerLock) {
+        if (socket.authorization !is PasswordsLocalAuthorization || !matches(socket)) return@synchronized false
+        val review = reviewed(socket) ?: return@synchronized false
+        if (!socket.session.policyFence.allows(socket.authorization.owner, review.revision)) return@synchronized false
+        socket.reviewedMode = true
+        socket.checkLive()
+    }
+
+    fun emitResume(socket: PasswordsSocket, write: (ByteArray) -> Unit): Boolean = synchronized(ownerLock) {
+        if (socket.authorization !is PasswordsLocalAuthorization || socket.reviewedMode || !socket.checkLive()) return@synchronized false
+        // The actor performs only a nonblocking 33-byte terminal send under
+        // this original owner/screen gate; no arbitrary I/O or JNI reentry.
+        if (socket.session.resumeOwner != socket.authorization.owner) {
+            socket.session.resume?.invalidate()
+            socket.session.resumeOwner = socket.authorization.owner
+        }
+        socket.session.resume?.emit(write) == true
+    }
+
+    // Ordinary short exchanges cannot starve the exclusive reviewed owner.
+    // No queued socket/buffer backlog and no permanent idle worker threads.
+    private fun pool(limit: Int) = ThreadPoolExecutor(0, limit, 15, TimeUnit.SECONDS, SynchronousQueue<Runnable>())
+    private val ordinaryWorkers = pool(ResourceFdSlots.MAX_ORDINARY)
+    private val reviewedWorkers = pool(1)
+    private val deadlines = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
 
     // Integrate with original policy revision, provider retirement,
     // account and package invalidation callbacks. Cancellation only ever
@@ -197,8 +327,11 @@ internal object PasswordsBrokerRuntime {
         if (policy.accountId != owner.accountId || policy.principal.packageName != PASSWORDS_PACKAGE) return@synchronized
         val session = current?.takeIf { it.account?.first == owner.accountId } ?: return@synchronized
         session.policyFence.retire(owner, policy.revision)
-        active.get()?.takeIf { it.session === session &&
-            !session.policyFence.allows(it.authorization.owner, it.authorization.grant.revision) }?.cancel()
+        active.snapshot().filter { socket ->
+            val review = reviewed(socket)
+            socket.session === session && socket.reviewedMode && review != null &&
+                !session.policyFence.allows(socket.authorization.owner, review.revision)
+        }.forEach { it.cancel() }
         Unit
     }
 
@@ -208,7 +341,7 @@ internal object PasswordsBrokerRuntime {
         Unit
     }
 
-    fun open(app: Context, auth: PasswordsAuthorization): ParcelFileDescriptor {
+    fun open(app: Context, auth: ResourceExchangeAuthorization, neutral: Boolean = false): ParcelFileDescriptor {
         // Fast refusal before allocating a socket; the locked admission below
         // repeats the check to cover a concurrent transition during allocation.
         if (!matches(auth)) throw FileNotFoundException("Passwords synchronization unavailable")
@@ -216,8 +349,11 @@ internal object PasswordsBrokerRuntime {
         val socket = try {
             synchronized(ownerLock) {
                 if (!permitsLocked(auth)) throw IOException("Provider or permission changed")
-                if (active.get() != null) throw IOException("Passwords synchronization busy")
-                PasswordsSocket(app, auth, auth.stamp.session, auth.stamp.account, pair[1]).also { active.set(it) }
+                val ordinary = auth is OrdinaryResourceAuthorization
+                if (!active.available(ordinary)) throw IOException("Resource exchange busy")
+                PasswordsSocket(app, auth, auth.stamp.session, auth.stamp.account, pair[1]).also {
+                    check(active.add(it, ordinary))
+                }
             }
         } catch (_: Exception) {
             runCatching { pair[0].close() }
@@ -227,15 +363,17 @@ internal object PasswordsBrokerRuntime {
         try {
             val timer = deadlines.schedule({ socket.cancel() }, TIMEOUT_MS, TimeUnit.MILLISECONDS)
             try {
+                val worker = if (auth is OrdinaryResourceAuthorization) ordinaryWorkers else reviewedWorkers
                 worker.execute {
                     try {
                         if (socket.checkLive()) RustBridge.nativePasswordsDialogue(
-                            auth.owner.accountId, auth.owner.providerGeneration, auth.json(), socket)
+                            auth.owner.accountId, auth.owner.providerGeneration, auth.json(), socket, neutral,
+                            (auth as? OrdinaryResourceAuthorization)?.token)
                     } catch (_: Exception) { /* fail closed: caller observes EOF */ }
                     finally {
                         timer.cancel(false)
                         socket.close()
-                        active.compareAndSet(socket, null)
+                        synchronized(ownerLock) { active.remove(socket) }
                     }
                 }
             } catch (e: Exception) {
@@ -246,7 +384,7 @@ internal object PasswordsBrokerRuntime {
         } catch (_: Exception) {
             runCatching { pair[0].close() }
             socket.close()
-            active.compareAndSet(socket, null)
+            synchronized(ownerLock) { active.remove(socket) }
             throw FileNotFoundException("Passwords synchronization unavailable")
         }
     }
@@ -258,21 +396,33 @@ internal object PasswordsBrokerRuntime {
 @Keep
 class PasswordsSocket internal constructor(
     private val app: Context,
-    internal val authorization: PasswordsAuthorization,
+    internal val authorization: ResourceExchangeAuthorization,
     internal val session: PasswordsBrokerRuntime.Session,
     internal val accountGeneration: Pair<String, Long>,
     private val socket: ParcelFileDescriptor,
 ) {
-    private val principal = authorization.grant.principal
     private val deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS
     private val lock = Any()
     @Volatile private var retired = false
+    @Volatile internal var reviewedMode = authorization is PasswordsAuthorization
     private var closed = false
     private val input = FileInputStream(socket.fileDescriptor)
     private val output = FileOutputStream(socket.fileDescriptor)
 
     @Keep fun checkLive(): Boolean = !retired && SystemClock.elapsedRealtime() < deadline &&
-        PasswordsBrokerRuntime.matches(this) && verifiedPasswordsPrincipal(app, principal.packageName, principal.uid) == principal
+        PasswordsBrokerRuntime.matches(this) && authorization.currentInstallation(app)
+
+    @Keep fun enterReviewedMode(): Boolean = PasswordsBrokerRuntime.enterReviewedMode(this)
+
+    @Keep fun writeLocalResumeReceipt(): Boolean = PasswordsBrokerRuntime.emitResume(this) { receipt ->
+        requireOpen()
+        // Terminal response only. No blocking write while holding the actual
+        // account/screen owner gate; this is the original socket, not a new FD.
+        val flags = Os.fcntlInt(socket.fileDescriptor, android.system.OsConstants.F_GETFL, 0)
+        Os.fcntlInt(socket.fileDescriptor, android.system.OsConstants.F_SETFL, flags or android.system.OsConstants.O_NONBLOCK)
+        if (Os.write(socket.fileDescriptor, receipt, 0, receipt.size) != receipt.size)
+            throw IOException("Local resume receipt incomplete")
+    }
 
     private fun requireOpen() {
         if (retired || SystemClock.elapsedRealtime() >= deadline) throw IOException("Passwords dialogue closed")
@@ -302,6 +452,10 @@ class PasswordsSocket internal constructor(
     // and close are serialized against descriptor reuse.
     fun cancel() = synchronized(lock) {
         retired = true
+        (authorization as? OrdinaryResourceAuthorization)?.let { auth ->
+            // Exact old token only; no current-owner lookup, no join on UI.
+            runCatching { RustBridge.nativeRetireOwnedResource(auth.token) }
+        }
         if (!closed) runCatching { Os.shutdown(socket.fileDescriptor, SHUT_RDWR) }
         Unit
     }

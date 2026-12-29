@@ -34,6 +34,7 @@ mod pinned_mobile_request_tests {
             files_clients: Arc::default(),
             provider_generation: "original-owned-generation".into(),
             shutdown: shutdown.subscribe(),
+            resource_epoch_live: None, // Generic legacy request fixture; no typed authority.
         }
     }
 

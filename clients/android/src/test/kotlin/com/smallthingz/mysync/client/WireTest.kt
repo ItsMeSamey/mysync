@@ -7,8 +7,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WireTest {
-    private val id = Identity("a".repeat(64), "b".repeat(64))
-    private val hello = ("ORE1" + id.account + id.local).toByteArray(Charsets.US_ASCII)
+    private val id = Identity("a".repeat(64), "b".repeat(64), "c".repeat(64))
+    private val hello = ("ORE2" + id.account + id.local + id.epoch).toByteArray(Charsets.US_ASCII)
     private fun invoke(op: Int, response: ByteArray, before: () -> Boolean = { true },
                        greeting: ByteArray = hello): Pair<Result<ByteArray>, ByteArray> {
         val out = ByteArrayOutputStream()
@@ -22,8 +22,8 @@ class WireTest {
         val (result, out) = invoke(2, value(byteArrayOf()))
         assertTrue(result is Result.Ok && result.value.isEmpty())
         val expected = frame(2, resource("example"))
-        assertArrayEquals(ByteBuffer.allocate(1 + 64 + 4 + expected.size).put(2)
-            .put(id.account.toByteArray()).putInt(expected.size).put(expected).array(), out)
+        assertArrayEquals(ByteBuffer.allocate(1 + 64 + 64 + 4 + expected.size).put(2)
+            .put(id.account.toByteArray()).put(id.epoch.toByteArray()).putInt(expected.size).put(expected).array(), out)
     }
     @Test fun absenceDiffersFromEmpty() {
         assertSame(Result.Absent, invoke(2, byteArrayOf(3)).first)
@@ -32,10 +32,47 @@ class WireTest {
         assertTrue(invoke(3, byteArrayOf(1)).first is Result.Ok)
     }
     @Test fun pinMismatchDoesNotWrite() {
-        val mismatch = ("ORE1" + id.account + "c".repeat(64)).toByteArray()
+        val mismatch = ("ORE2" + id.account + "d".repeat(64) + id.epoch).toByteArray()
         val (result, wire) = invoke(3, byteArrayOf(1), { fail("crossed effect"); false }, mismatch)
-        assertSame(Result.IdentityChanged, result)
+        assertSame(Result.AccountChanged, result)
         assertEquals(0, wire.size)
+    }
+    @Test fun modeZeroCapturesEpochWithoutAnyEffectingConfirmation() {
+        val out = ByteArrayOutputStream()
+        assertEquals(id, inspectWire(DataInputStream(ByteArrayInputStream(hello)), DataOutputStream(out)))
+        assertArrayEquals(byteArrayOf(0), out.toByteArray())
+        assertThrows(IOException::class.java) {
+            inspectWire(DataInputStream(ByteArrayInputStream(hello + byteArrayOf(1))), DataOutputStream(ByteArrayOutputStream()))
+        }
+    }
+    @Test fun missingTerminalAfterEpochConfirmationIsUncertainAndNotReplayed() {
+        val state = Pending<Unit>(null)
+        val out = ByteArrayOutputStream()
+        assertThrows(IOException::class.java) {
+            request(DataInputStream(ByteArrayInputStream(hello)), DataOutputStream(out), id,
+                frame(3, resource("fixture"), textBytes("key", 4096), byteArrayOf()), state::effect)
+        }
+        assertTrue(state.uncertain())
+        assertTrue(state.stop(Result.TimedOut))
+        assertSame(Result.Unknown, state.future.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        val sent = out.toByteArray()
+        assertEquals(2, sent[0].toInt())
+        assertEquals(id.epoch, String(sent, 65, 64, Charsets.US_ASCII))
+        assertFalse(state.effect())
+        assertArrayEquals(sent, out.toByteArray())
+    }
+    @Test fun rotatedEpochRejectsBeforeAnyWriteEvenForSameAccountAndDevice() {
+        val rotated = ("ORE2" + id.account + id.local + "d".repeat(64)).toByteArray()
+        val (result, wire) = invoke(3, byteArrayOf(1), { fail("crossed effect"); false }, rotated)
+        assertSame(Result.OwnerChanged, result)
+        assertEquals(0, wire.size)
+        assertSame(Result.AccountChanged, mismatch(Identity("e".repeat(64), id.local, "d".repeat(64)), id))
+    }
+    @Test fun legacyAndMalformedEpochFailBeforeEffect() {
+        for (greeting in listOf(("ORE1" + id.account + id.local).toByteArray(),
+            hello.copyOf().also { it[195] = 'G'.code.toByte() })) {
+            assertThrows(IOException::class.java) { invoke(3, byteArrayOf(1), { fail("crossed effect"); false }, greeting) }
+        }
     }
     @Test fun interruptionBeforeEffectDoesNotWrite() {
         val (result, wire) = invoke(3, byteArrayOf(1), { false })
@@ -43,7 +80,7 @@ class WireTest {
         assertEquals(0, wire.size)
     }
     @Test fun malformedGreetingsAndResponses() {
-        for (greeting in listOf(hello.copyOf(131), hello.copyOf().also { it[0] = 0 },
+        for (greeting in listOf(hello.copyOf(195), hello.copyOf().also { it[0] = 0 },
             hello.copyOf().also { it[6] = 'A'.code.toByte() })) {
             assertThrows(IOException::class.java) { invoke(3, byteArrayOf(1), greeting = greeting) }
         }

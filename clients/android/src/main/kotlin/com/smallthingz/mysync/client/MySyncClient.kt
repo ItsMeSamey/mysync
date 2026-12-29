@@ -112,15 +112,9 @@ private inline fun <T> socket(context: Context, trust: ProviderTrust, pending: P
         return body(it)
     }
 }
-private fun probe(connection: Duplex): Identity {
-    val identity = readIdentity(connection.input)
-    connection.output.writeByte(0)
-    connection.output.flush()
-    if (connection.input.read() != -1) throw IOException("Probe trailing data")
-    return identity
-}
+private fun probe(connection: Duplex): Identity = inspectWire(connection.input, connection.output)
 
-/** A single owner's explicitly retained account and local installation identity.
+/** A single sync pass with explicitly retained account, local installation and provider epoch.
  * No native library, account token, root or caller-supplied app identifier is used.
  */
 class MySyncClient(context: Context, val identity: Identity, private val trust: ProviderTrust) {
@@ -130,7 +124,7 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
         const val WAKE_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
         const val WAKE_ACTION = "com.smallthingz.centeral.RESOURCE_CHANGED"
 
-        /** Capture identity on an explicit first binding; do not silently rebind on mismatch. */
+        /** Capture a fresh pass identity; compare account/local against the persisted owner before use. */
         @JvmStatic fun inspect(context: Context, trust: ProviderTrust, timeoutMillis: Long = 5000): Call<Identity> =
             submit(timeoutMillis) { p -> socket(context.applicationContext, trust, p) { Result.Ok(probe(it)) } }
     }
@@ -166,7 +160,7 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
             require(component.exported && component.permission == WAKE_PERMISSION &&
                 component.applicationInfo.uid == app.applicationInfo.uid)
             val check = socket(app, trust, p) {
-                if (probe(it) == identity) Result.Ok(Unit) else Result.IdentityChanged
+                mismatch(probe(it), identity) ?: Result.Ok(Unit)
             }
             when (check) {
                 is Result.Ok -> {
@@ -176,6 +170,7 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
                             putString("resource", resource)
                             putString("receiver", receiverClass)
                             putBoolean("enabled", enabled)
+                            putString("expectedEpoch", identity.epoch)
                         }
                         val response = app.contentResolver.call(authority, "observe_own_resource_v1", null, extras)
                         @Suppress("DEPRECATION")

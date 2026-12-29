@@ -17,14 +17,16 @@ authority name alone.
 
 ```kotlin
 val trust = ProviderTrust("com.smallthingz.centeral", trustedReleaseSha256)
-// Only on initial explicit binding, capture/store the identity:
+// At each sync pass inspect the current account, local device and epoch:
 MySyncClient.inspect(context, trust).completion.thenAccept { result ->
     if (result is Result.Ok) {
-        // Retain result.value (account and local) in your owner's secure storage.
+        // Persist only account and local after explicit owner binding.
+        // Compare both against the persisted owner on subsequent opens.
+        // Retain the full result.value only for this pass in memory.
     }
 }
-// On subsequent app opens receive that retained identity from your own storage:
-val client = MySyncClient(context, retainedIdentity, trust)
+// Once that comparison or explicit initial binding succeeds, use this pass identity:
+val client = MySyncClient(context, passIdentity, trust)
 client.register("example", "Example").completion.thenAccept { result ->
     // Proceed with get/put/etc only with Result.Ok(Unit).
 }
@@ -35,10 +37,12 @@ use thenAcceptAsync with your chosen executor for explicit dispatch), and
 `cancel()` requests cancellation without blocking UI. Do not cancel the derived
 completion stage instead of the Call. Deadlines include queue and IPC time;
 default 5000 ms, range 1–60000 ms. One fresh rw descriptor per operation.
-No automatic retries, especially after uncertain writes. Account or local
-identity mismatch returns IdentityChanged before handing over any effecting
-request; do not silently replace a retained identity. Explicit rebind is an app
-decision. Call ordering is not guaranteed for concurrently submitted requests;
+No automatic retries, especially after uncertain writes. Account or local device mismatch returns AccountChanged before handing over
+any effecting request; changed provider generation with the same account/local
+returns OwnerChanged. Stop the current sync pass on either result. Persist only
+account/local, never epoch; require explicit rebind for a different account/local.
+A new pass may inspect a new epoch after the app reconciles state. Do not silently
+retry or re-open a request across epoch changes. Android ORE2 has no ORE1 fallback. Call ordering is not guaranteed for concurrently submitted requests;
 chain dependent operations by their results.
 
 register/delete/put return Ok(Unit) when applied. get returns Ok(ByteArray),
@@ -61,8 +65,10 @@ app. The observer API queues best-effort interest only, not authorization,
 persistence, or guaranteed delivery. Missing/changed resource is not created
 or granted. Provider replacement, app update and account changes can retire the
 interest; re-register on a later actual sync/open. False means not queued.
-The observation call is separate from the socket identity probe; provider
-independently enforces current installation and account at the call boundary.
+The observation call is separate from the socket identity probe and sends
+the exact pass epoch; provider independently enforces current installation,
+account and epoch at final admission. The epoch is also sent in every effect
+confirmation and is not a credential. No extra Binder call is needed for it.
 
 The receiver must check `trust.verifyWake(context, this, intent)` before
 scheduling reconciliation. API34+ verifies system-disclosed sender UID and
@@ -90,9 +96,9 @@ may return Unavailable. No APK or service is supplied here.
 ## Qualification status
 
 The release AAR was assembled offline with Android SDK 37.0, AGP 9.5.3,
-Gradle 9.8.2, and JDK 21. All 11 synthetic Gradle JVM tests passed and release
-lint reported no issues. A separate synthetic Kotlin consumer compiled against
-the AAR's classes.jar and official Android SDK platform jar. The AAR contains
+Gradle 9.8.2, and JDK 21. All 15 synthetic ORE2 Gradle JVM tests passed and release
+lint reported no issues. A separate synthetic Kotlin
+consumer compiled against this AAR and official Android SDK platform jar. The AAR contains
 the client bytecode and its MIT license; no native libraries or service
 implementation. These tests cover framing, response validation, bounds,
 identity, roster and cancellation/effect state. They do not qualify actual

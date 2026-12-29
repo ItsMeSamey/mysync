@@ -5,15 +5,16 @@ import java.io.*
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
-/** A caller-retained account/device binding. Neither identifier grants authority. */
-data class Identity(val account: String, val local: String) {
-    init { require(canonical(account) && canonical(local)) }
+/** Account/device and opaque provider epoch for one sync pass. No identifier grants authority. */
+data class Identity(val account: String, val local: String, val epoch: String) {
+    init { require(canonical(account) && canonical(local) && canonical(epoch)) }
 }
 sealed interface Result<out T> {
     data class Ok<T>(val value: T) : Result<T>
     data object Rejected : Result<Nothing>
     data object Absent : Result<Nothing>
-    data object IdentityChanged : Result<Nothing>
+    data object AccountChanged : Result<Nothing>
+    data object OwnerChanged : Result<Nothing>
     data object Unavailable : Result<Nothing>
     data object Cancelled : Result<Nothing>
     data object TimedOut : Result<Nothing>
@@ -51,20 +52,36 @@ internal fun frame(op: Int, vararg fields: ByteArray): ByteArray {
     return b.array()
 }
 internal fun readIdentity(input: DataInputStream): Identity {
-    val raw = ByteArray(132).also(input::readFully)
-    if (!raw.copyOfRange(0, 4).contentEquals("ORE1".toByteArray(Charsets.US_ASCII))) throw IOException("Protocol")
+    val raw = ByteArray(196).also(input::readFully)
+    if (!raw.copyOfRange(0, 4).contentEquals("ORE2".toByteArray(Charsets.US_ASCII))) throw IOException("Protocol")
     val account = String(raw, 4, 64, Charsets.US_ASCII)
     val local = String(raw, 68, 64, Charsets.US_ASCII)
-    if (!canonical(account) || !canonical(local)) throw IOException("Identity")
-    return Identity(account, local)
+    val epoch = String(raw, 132, 64, Charsets.US_ASCII)
+    if (!canonical(account) || !canonical(local) || !canonical(epoch)) throw IOException("Identity")
+    return Identity(account, local, epoch)
 }
+internal fun inspectWire(input: DataInputStream, output: DataOutputStream): Identity {
+    val identity = readIdentity(input)
+    output.writeByte(0)
+    output.flush()
+    if (input.read() != -1) throw IOException("Probe trailing data")
+    return identity
+}
+internal fun mismatch(actual: Identity, expected: Identity): Result<Nothing>? =
+    when {
+        actual.account != expected.account || actual.local != expected.local -> Result.AccountChanged
+        actual.epoch != expected.epoch -> Result.OwnerChanged
+        else -> null
+    }
+
 internal fun request(input: DataInputStream, output: DataOutputStream, expected: Identity,
                      frame: ByteArray, beforeEffect: () -> Boolean): Result<ByteArray> {
-    if (readIdentity(input) != expected) return Result.IdentityChanged
+    mismatch(readIdentity(input), expected)?.let { return it }
     // Commit to the uncertainty boundary before any request byte is handed to the OS.
     if (!beforeEffect()) return Result.Cancelled
     output.writeByte(2)
     output.write(expected.account.toByteArray(Charsets.US_ASCII))
+    output.write(expected.epoch.toByteArray(Charsets.US_ASCII))
     output.writeInt(frame.size)
     output.write(frame)
     output.flush()
@@ -102,7 +119,8 @@ internal inline fun <A, B> Result<A>.map(f: (A) -> B): Result<B> = when (this) {
     is Result.Ok -> Result.Ok(f(value))
     Result.Rejected -> Result.Rejected
     Result.Absent -> Result.Absent
-    Result.IdentityChanged -> Result.IdentityChanged
+    Result.AccountChanged -> Result.AccountChanged
+    Result.OwnerChanged -> Result.OwnerChanged
     Result.Unavailable -> Result.Unavailable
     Result.Cancelled -> Result.Cancelled
     Result.TimedOut -> Result.TimedOut

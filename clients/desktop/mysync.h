@@ -55,6 +55,9 @@ mysync_status mysync_v1_mail_register_app(const mysync_client *, mysync_cancel *
 mysync_status mysync_v1_mail_register_resource(const mysync_client *, mysync_cancel *, uint32_t);
 mysync_status mysync_v1_mail_get(const mysync_client *, mysync_cancel *, uint32_t, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_mail_put(const mysync_client *, mysync_cancel *, uint32_t, mysync_slice, mysync_slice);
+/* Explicit first seed; original provider checks all historical credential keys
+ * absent under the same owner/resource/queue admission. No generic selector. */
+mysync_status mysync_v1_mail_seed_credentials(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice);
 mysync_status mysync_v1_mail_seal(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_mail_open(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_mail_devices(const mysync_client *, mysync_cancel *, uint32_t, mysync_buffer **);

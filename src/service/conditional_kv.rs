@@ -214,6 +214,7 @@ impl CenteralService {
             app,
             expected,
             mutation,
+            false,
             || true,
             #[cfg(test)]
             None,
@@ -221,7 +222,21 @@ impl CenteralService {
         .await
     }
     pub(super) async fn conditional_kv_mutation_owned(&self,app:&str,expected:KvMutationTarget,mutation:KvMutation,live:impl FnMut()->bool)->Response{
-        self.conditional_kv_inner(app,expected,mutation,live,#[cfg(test)] None).await
+        self.conditional_kv_inner(app,expected,mutation,false,live,#[cfg(test)] None).await
+    }
+
+    /// First historical credential seed is not a normal overwrite. Only the
+    /// actual typed owner can test the original resource's completely empty
+    /// history under the very same lifecycle and State commit ownership.
+    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    pub(super) async fn conditional_kv_seed_empty_owned(&self,app:&str,expected:KvMutationTarget,
+        mutation:KvMutation,live:impl FnMut()->bool)->Response{
+        if self.local_own_data_owner.is_none()||app!="app.smallthingz.bettermail"
+            ||expected.resource.key.resource_id!="account-only-v1:bettermail-credentials"
+            ||!matches!(&mutation,KvMutation::Put{..}){
+            return denied(KvMutationRejection::PermissionDenied);
+        }
+        self.conditional_kv_inner(app,expected,mutation,true,live,#[cfg(test)] None).await
     }
 
     async fn conditional_kv_inner(
@@ -229,6 +244,7 @@ impl CenteralService {
         app: &str,
         expected: KvMutationTarget,
         mutation: KvMutation,
+        require_empty_history:bool,
         mut live: impl FnMut() -> bool,
         #[cfg(test)] hook: Option<&AdmissionHook>,
     ) -> Response {
@@ -265,6 +281,19 @@ impl CenteralService {
         }
         if Self::ensure_resource_write_locked(&state, resource).is_err() {
             return denied(KvMutationRejection::PermissionDenied);
+        }
+        if require_empty_history{
+            // The actual resource lifecycle lock excludes all local and
+            // replicated append admission, and State pins the same owner and
+            // resource. One actual block read proves local empty history;
+            // any entry, including a tombstone or old removed writer, refuses
+            // seeding without rescanning each device or decoding credentials.
+            if !live(){return denied(KvMutationRejection::PermissionDenied);}
+            match self.backends.blocks(self.resource_path(&resource.key),0,1).await{
+                Ok(blocks) if blocks.is_empty()=>{},
+                Ok(_)=>return denied(KvMutationRejection::PermissionDenied),
+                Err(_)=>return denied(KvMutationRejection::StorageUnavailable),
+            }
         }
         if self.local_own_data_owner.is_some() {
             // Complete every await before capturing the original admission.
@@ -545,7 +574,7 @@ mod tests {
         let checked = AssertUnwindSafe(async {
             let expected = fixture(&service).await;
             let hook = AdmissionHook::default();
-            let mutation = service.conditional_kv_inner(APP, expected.clone(), put(b"admitted"), || true, Some(&hook));
+            let mutation = service.conditional_kv_inner(APP, expected.clone(), put(b"admitted"), false, || true, Some(&hook));
             tokio::pin!(mutation);
             tokio::select! { biased; result = mutation.as_mut() => panic!("append unexpectedly completed: {result:?}"), _ = hook.entered.notified() => {} }
             assert!(service.state.try_lock().is_err(), "account/registration/permission/resource changes remain excluded");

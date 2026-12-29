@@ -50,6 +50,7 @@ pub enum MailOperation {
     AppDataDevices,
     Session(String),
     SessionPeer(String),
+    SeedCredentials(String,Vec<u8>),
     Enrollment(EnrollmentControlRequestV1),
 }
 #[derive(Clone, Copy)]
@@ -64,6 +65,7 @@ pub enum MailOperationRef<'a> {
     AppDataDevices,
     Session(&'a str),
     SessionPeer(&'a str),
+    SeedCredentials(&'a str,&'a [u8]),
     Enrollment { opcode: u8, control: &'a [u8] },
 }
 
@@ -81,6 +83,12 @@ fn text(value: &str, maximum: usize) -> bool {
 pub fn valid_credential_key(key: &str) -> bool {
     matches!(key, "vault-v1"|"vault-desktop-v1")
         || key.strip_prefix("vault-device-v2:").is_some_and(|v| text(v, 1024))
+}
+/// First reviewed credential seed has no caller-selected resource and
+/// accepts only a canonical local writer key. The actual provider checks
+/// original owner and all historical key absence atomically before append.
+pub fn valid_seed_key(key:&str)->bool {
+    key.strip_prefix("vault-device-v2:").is_some_and(|id|canonical(id,64))
 }
 /// Provider separately enforces the current authenticated writer's local ID
 /// for credentials. Clients cannot choose an arbitrary resource namespace.
@@ -146,6 +154,7 @@ impl<'a> MailOperationRef<'a> {
             Self::Seal(value)=>plain(value),
             Self::Open(value)=>sealed(value),
             Self::Session(id)|Self::SessionPeer(id)=>text(id,SESSION_MAX),
+            Self::SeedCredentials(key,value)=>valid_seed_key(key)&&sealed(value),
             Self::Enrollment{opcode,control}=>return decode_enrollment(opcode,control).map(|_|ValidatedMailOperation(self)),
         };
         if ok {Ok(ValidatedMailOperation(self))} else {Err("Mail operation invalid")}
@@ -168,6 +177,7 @@ impl ValidatedMailOperation<'_> {
             MailOperationRef::AppDataDevices=>(8,[None,None,None]),
             MailOperationRef::Session(id)=>(9,[Some(id.as_bytes()),None,None]),
             MailOperationRef::SessionPeer(id)=>(10,[Some(id.as_bytes()),None,None]),
+            MailOperationRef::SeedCredentials(key,value)=>(11,[Some(key.as_bytes()),Some(value),None]),
             MailOperationRef::Enrollment{opcode,control}=>(opcode,[Some(control),None,None]),
         };
         let length=1+fields.iter().flatten().map(|v|4+v.len()).sum::<usize>();
@@ -181,7 +191,7 @@ impl ValidatedMailOperation<'_> {
     }
     pub fn max_reply_bytes(self) -> usize {
         match self.0 {
-            MailOperationRef::RegisterApp|MailOperationRef::RegisterResource(_)|MailOperationRef::Put(..)=>0,
+            MailOperationRef::RegisterApp|MailOperationRef::RegisterResource(_)|MailOperationRef::Put(..)|MailOperationRef::SeedCredentials(..)=>0,
             MailOperationRef::Get(MailResource::Credentials,_)|MailOperationRef::Seal(_)=>SEALED_MAX,
             MailOperationRef::Get(MailResource::Settings,_)|MailOperationRef::Open(_)=>PLAIN_MAX,
             _=>METADATA_MAX,
@@ -193,7 +203,7 @@ impl ValidatedMailOperation<'_> {
     pub fn validate_reply(self, reply:Reply) -> Reply {
         match (&self.0,&reply) {
             (_,Reply::Rejected|Reply::Unknown)=>reply,
-            (MailOperationRef::RegisterApp|MailOperationRef::RegisterResource(_)|MailOperationRef::Put(..),Reply::Applied)=>reply,
+            (MailOperationRef::RegisterApp|MailOperationRef::RegisterResource(_)|MailOperationRef::Put(..)|MailOperationRef::SeedCredentials(..),Reply::Applied)=>reply,
             (MailOperationRef::Get(..),Reply::Absent)=>reply,
             (MailOperationRef::Get(r,_),Reply::Value(value)) if valid_value(*r,value)=>reply,
             (MailOperationRef::Seal(_),Reply::Value(value)) if sealed(value)=>reply,
@@ -251,6 +261,12 @@ pub fn read_operation(input:&mut impl Read)->Result<MailOperation,&'static str>{
         8=>MailOperation::AppDataDevices,
         9=>MailOperation::Session(string_field(&mut frame,SESSION_MAX)?),
         10=>MailOperation::SessionPeer(string_field(&mut frame,SESSION_MAX)?),
+        11=>{
+            let key=string_field(&mut frame,KEY_MAX)?;
+            let value=field(&mut frame,SEALED_MAX)?;
+            if !valid_seed_key(&key)||!sealed(&value){return Err("Mail credential seed invalid");}
+            MailOperation::SeedCredentials(key,value)
+        },
         opcode @ 16..=27=>MailOperation::Enrollment(decode_enrollment(opcode,&field(&mut frame,ENROLLMENT_MAX)?)?),
         _=>return Err("Mail operation invalid"),
     };
@@ -323,6 +339,7 @@ mod tests {
                 MailOperation::AppDataDevices=>R::AppDataDevices,
                 MailOperation::Session(id)=>R::Session(id),
                 MailOperation::SessionPeer(id)=>R::SessionPeer(id),
+                MailOperation::SeedCredentials(key,value)=>R::SeedCredentials(key,value),
                 MailOperation::Enrollment(control)=>R::Enrollment{opcode:enrollment_opcode(control),control:&body[5..]},
             };
             let mut encoded=vec![];
@@ -360,4 +377,23 @@ mod tests {
         assert!(valid_settings_key(&format!("avatar.{}=","A".repeat(43))));
         assert!(!valid_settings_key(&format!("avatar.{}B=","A".repeat(42))));
     }
+    #[test]
+    fn reviewed_seed_is_exact_fixed_resource_and_bounded(){
+        let local=format!("vault-device-v2:{}","b".repeat(64));
+        let mut cipher=b"CTRAP1".to_vec();cipher.extend_from_slice(&[0;40]);
+        let mut encoded=Vec::new();
+        MailOperationRef::SeedCredentials(&local,&cipher).write(&mut encoded).unwrap();
+        assert_eq!(encoded[4],11);
+        assert_eq!(read_operation(&mut encoded.as_slice()).unwrap(),MailOperation::SeedCredentials(local.clone(),cipher.clone()));
+        let op=MailOperationRef::SeedCredentials(&local,&cipher).prepare().unwrap();
+        assert_eq!(op.max_reply_bytes(),0);
+        assert_eq!(op.validate_reply(Reply::Applied),Reply::Applied);
+        assert_eq!(op.validate_reply(Reply::Absent),Reply::Unknown);
+        assert_eq!(op.validate_reply(Reply::Rejected),Reply::Rejected);
+        for invalid in ["vault-v1","vault-device-v2:","vault-device-v2:bad"]{
+            assert!(MailOperationRef::SeedCredentials(invalid,&cipher).prepare().is_err());
+        }
+        assert!(MailOperationRef::SeedCredentials(&local,b"not cipher").prepare().is_err());
+    }
+
 }

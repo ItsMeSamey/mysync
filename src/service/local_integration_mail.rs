@@ -146,6 +146,17 @@ impl OwnDataExchange {
                 }
                 self.mutate(r.id(),KvMutation::Put{key,value},io).await
             }
+            MailOperation::SeedCredentials(key,value)=>{
+                if !local_key(&self.local,&key)||!credential_value(&value){
+                    return Err("Original MyMail first credential writer unavailable".into());
+                }
+                let target=self.target(MailResource::Credentials.id()).await?;
+                match self.service.conditional_kv_seed_empty_owned(APP,target,KvMutation::Put{key,value},||io.check_live().is_ok()).await{
+                    Response::KvMutation(KvMutationOutcome::Applied{..})=>Ok(OwnDataReply::Applied),
+                    Response::KvMutation(KvMutationOutcome::Rejected{..})=>Err("Original MyMail credential history is not empty or owner changed".into()),
+                    _=>Ok(OwnDataReply::Unknown),
+                }
+            }
             MailOperation::Seal(value)=>{
                 if !plain(&value){return Err("MyMail credentials exceed bound".into());}
                 let reply=self.crypt(MailResource::Credentials.id(),value,true,io).await?;
@@ -288,7 +299,12 @@ mod tests{
             let prior_key=derive_app_data_key(&[7;32],APP,MailResource::Credentials.id());
             assert_eq!(open_app_data(&prior_key,cipher.clone()).unwrap(),fixture);
             let local_key=format!("vault-device-v2:{local}");
-            assert!(matches!(actor.mail_execute(MailOperation::Put(MailResource::Credentials,local_key.clone(),cipher.clone()),&mut living()).await.unwrap(),OwnDataReply::Applied));
+            let mut seed_cancel=Live{checks:0,retire_at:Some(2)};
+            assert!(actor.mail_execute(MailOperation::SeedCredentials(local_key.clone(),cipher.clone()),&mut seed_cancel).await.is_err());
+            assert!(matches!(actor.mail_execute(MailOperation::SeedCredentials(local_key.clone(),cipher.clone()),&mut living()).await.unwrap(),OwnDataReply::Applied));
+            let before_seed_retry=service.state.lock().await.kv_revision_sequences.clone();
+            assert!(actor.mail_execute(MailOperation::SeedCredentials(local_key.clone(),cipher.clone()),&mut living()).await.is_err());
+            assert_eq!(service.state.lock().await.kv_revision_sequences,before_seed_retry);
             let OwnDataReply::Value(stored)=actor.mail_execute(MailOperation::Get(MailResource::Credentials,local_key.clone()),&mut living()).await.unwrap()else{panic!()};
             assert_eq!(stored,cipher);
             let OwnDataReply::Value(opened)=actor.mail_execute(MailOperation::Open(stored),&mut living()).await.unwrap()else{panic!()};

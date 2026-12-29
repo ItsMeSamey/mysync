@@ -79,6 +79,20 @@ pub unsafe extern "C" fn mysync_v1_mail_put(client:*const MysyncClient,cancel:*m
     })
 }
 
+/// Explicit reviewed first seed only; no arbitrary resource or key
+/// selector. Original provider performs atomic all-historical-key absence.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_mail_seed_credentials(client:*const MysyncClient,cancel:*mut MysyncCancel,key:MysyncSlice,
+    bytes:MysyncSlice)->i32{
+    ffi(||{
+        let client=require_client!(client);
+        let key=get_or_return!(unsafe{text(key,1040)});
+        if key.strip_prefix("vault-device-v2:")!=Some(client.identity.local_device.as_str()){return Status::Invalid;}
+        let bytes=get_or_return!(unsafe{slice(bytes,SEALED_MAX)});
+        mutation(client,cancel,Op::SeedCredentials(key,bytes))
+    })
+}
+
 unsafe fn seal_open(client:*const MysyncClient,cancel:*mut MysyncCancel,input:MysyncSlice,out:*mut *mut MysyncBuffer,seal:bool)->i32{
     ffi(||{
         if out.is_null(){return Status::Invalid;}

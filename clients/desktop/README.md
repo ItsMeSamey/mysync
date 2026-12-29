@@ -28,3 +28,11 @@ Build and synthetic socket checks: make -j1 test (uses the existing locked Rust 
 Package the runtime as libmysync.so.1.0.0 plus .so.1 symlink with matching exact protocol-generation compatibility metadata; development package contains .so linker symlink, header and mysync.pc. Require a daemon release known to provide the relevant ORE1 mode and verified application ownership. The ORE1 greeting is a runtime gate; no existing deployed provider is assumed to support this candidate. Existing apps must be rebuilt against the header and depend on the qualified libmysync package major. Verify actual DT_NEEDED libmysync.so.1 on each linked consumer, DT_SONAME libmysync.so.1, MYSYNC_1 symbols and no separate SDK/Qt runtime library NEEDED. Validate clean staging installation with pkg-config and real packaged consumer, incompatible package/daemon protocol rejected, and socket/account-generation replacement aborts without effect. A future incompatible change needs a new symbol/SONAME major or explicitly versioned specialized wire mode; do not claim compatibility from a matching library filename alone.
 
 No installation, daemon restart, upstream push or real-account testing is implied by this source candidate.
+
+The Rust standard-library copyright HTML is included verbatim in deterministic
+`COPYRIGHT-library.html.gz` to avoid storing 1.5 MB of repetitive markup.
+Use `gzip -dc COPYRIGHT-library.html.gz` to recover the original complete text;
+`NOTICE-INDEX.json` records original and stored filenames, byte counts and
+SHA-256 identities. MIT, Apache and LLVM exception texts remain uncompressed.
+The reversible notice-staging regression can run independently of Cargo with
+`python3 clients/desktop/test-package-notices.py` from the repository root.

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Stage notices for the actual locked native MySync client graph."""
 
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 
@@ -47,16 +48,44 @@ def main(output: Path):
     # its dual-license texts, rather than copying unrelated compiler artifacts.
     sysroot = Path(subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip())
     rustdoc = sysroot / "share/doc/rust"
-    destination = output / "rust-standard-library"
+    stage_rust_standard_library_notices(rustdoc, output / "rust-standard-library")
+
+
+def stage_rust_standard_library_notices(rustdoc: Path, destination: Path):
+    """Preserve all actual std notice bytes; compress only the large HTML."""
     destination.mkdir(parents=True, exist_ok=True)
+    records = []
     for name in ("COPYRIGHT-library.html", "licenses/MIT.txt",
                  "licenses/Apache-2.0.txt", "licenses/LLVM-exception.txt"):
         source = rustdoc / name
         if not source.is_file():
             raise ValueError(f"Rust standard-library notice unavailable: {name}")
-        target = destination / source.name
-        shutil.copyfile(source, target)
+        original = source.read_bytes()
+        if name.endswith(".html"):
+            stored = gzip.compress(original, compresslevel=9, mtime=0)
+            target = destination / (source.name + ".gz")
+            codec = "gzip"
+            if gzip.decompress(stored) != original:
+                raise ValueError("Rust notice compression did not preserve source bytes")
+        else:
+            stored = original
+            target = destination / source.name
+            codec = "none"
+        target.write_bytes(stored)
         target.chmod(0o644)
+        records.append({"original_path": name, "stored_path": target.name, "compression": codec,
+            "original_bytes": len(original), "original_sha256": hashlib.sha256(original).hexdigest(),
+            "stored_bytes": len(stored), "stored_sha256": hashlib.sha256(stored).hexdigest()})
+    index = destination / "NOTICE-INDEX.json"
+    index.write_text(json.dumps({"format": "mysync.rust-std-notices.v1", "files": records},
+                               indent=2, sort_keys=True) + "\n")
+    index.chmod(0o644)
+    legacy = destination / "COPYRIGHT-library.html"
+    if legacy.is_file() and not legacy.is_symlink():
+        # A repeated stage may contain the previous generated uncompressed
+        # copy. Remove only when its exact bytes are already preserved.
+        if hashlib.sha256(legacy.read_bytes()).hexdigest() == records[0]["original_sha256"]:
+            legacy.unlink()
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:

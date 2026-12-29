@@ -4305,6 +4305,8 @@ pub struct CenteralService {
     local_own_data_owner: Option<Arc<local_integration::own_data::OwnDataOwner>>,
     #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
     desktop_folder_hosts:Arc<desktop_folder_rw::HostRegistry>,
+    #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+    control_file_actors:Arc<local_integration::control_file::Registry>,
     vpn_packet_capabilities: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
@@ -4646,6 +4648,8 @@ impl CenteralService {
             local_own_data_owner: None,
             #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
             desktop_folder_hosts:Arc::default(),
+            #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+            control_file_actors:Arc::default(),
             vpn_packet_capabilities: Arc::default(),
             file_payload_received_hello: Arc::default(),
             account_scope_received_hello: Arc::default(),
@@ -21580,6 +21584,8 @@ impl Drop for ServiceRuntimeTasks {
             if let Some(facade)=service.legacy_host.get(){let _=facade.retire_provider();}
         }
         if let Some(service) = &self.local_integration_service {
+            #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+            service.control_file_actors.request_stop();
             service.local_integrations.close_admission();
         }
         // Construction-error / executor-destruction fallback only. Registered
@@ -21861,6 +21867,9 @@ impl ServiceRuntimeTasks {
         #[cfg(all(target_os = "linux", feature = "desktop"))]
         let linux_folder_failure = self.folder_linux.join().await.err();
         if let Some(service) = &self.local_integration_service {
+            // Original transfer cleanup still needs this exact account/backend.
+            #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
+            service.control_file_actors.shutdown().await?;
             service.local_integrations.shutdown().await?;
         }
         if let Some(service) = &self.managed_service {

@@ -14,6 +14,8 @@ use centeral_sdk::file_transfer::PROTOCOL;
 
 mod native_direct_file_read;
 pub(in crate::service) use native_direct_file_read::run_native_control_file;
+mod registry;
+pub(in crate::service) use registry::{Registry,serve};
 
 fn control_file_live(io: &mut impl PasswordsTransport) -> Result<(), String> {
     io.check_live()

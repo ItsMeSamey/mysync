@@ -345,6 +345,20 @@ impl DesktopSocket{
         self.check_original()?;
         Ok(file)
     }
+    #[cfg(feature="desktop-native-control-file")]
+    pub(super) fn retain_original_peer(&self)->io::Result<DesktopPeerLease>{
+        self.check_original()?;
+        let peer=&self.peer;
+        let copy=DesktopPeerLease{peer_pid:peer.peer_pid,uid:peer.uid,pidfd:peer.pidfd.try_clone()?,
+            executable:peer.executable.try_clone()?,canonical:peer.canonical.clone(),stamp:peer.stamp,identity:peer.identity.clone()};
+        copy.check_current()?;
+        Ok(copy)
+    }
+    #[cfg(feature="desktop-native-control-file")]
+    pub(super) fn same_original_peer(&self,old:&DesktopPeerLease)->bool{
+        self.peer.peer_pid==old.peer_pid&&self.peer.uid==old.uid&&self.peer.stamp==old.stamp
+            &&self.peer.canonical==old.canonical&&old.check_current().is_ok()&&self.check_original().is_ok()
+    }
     pub(super) fn endpoint_marker(&self)->&str{self.connection.endpoint_marker()}
     pub(super) fn retain_endpoint(&self)->centeral_sdk::EndpointRetention{self.connection.retain_endpoint()}
     fn check_original(&self)->io::Result<()>{
@@ -481,8 +495,18 @@ pub(super) fn serve_connection(
         use centeral_sdk::resource_exchange::{IDENTITY_ONLY,CONTROL_PORTABLE};
         let mut socket=DesktopSocket::new(connection,peer);
         return runtime.block_on(async{
-            let (original,mode)=confirm_specialized(&service,&mut socket,&[CONTROL_PORTABLE]).await?;
+            #[cfg(feature="desktop-native-control-file")]
+            let allowed=&[CONTROL_PORTABLE,centeral_sdk::resource_exchange::CONTROL_FILE_METADATA,centeral_sdk::resource_exchange::CONTROL_FILE_ACTOR][..];
+            #[cfg(not(feature="desktop-native-control-file"))]
+            let allowed=&[CONTROL_PORTABLE][..];
+            let (original,mode)=confirm_specialized(&service,&mut socket,allowed).await?;
             if mode==IDENTITY_ONLY{return Ok(());}
+            #[cfg(feature="desktop-native-control-file")]
+            if mode!=CONTROL_PORTABLE{
+                socket.configure_role(mode).map_err(|_|"Original Control file role unavailable")?;
+                original.verify(&service).await.map_err(|_|"Original Control file provider identity changed")?;
+                return super::local_integration::control_file::serve(service,&mut socket,mode,&original.account,&original.local,original.write_generation).await;
+            }
             let exchange=super::local_integration::own_data::open_control_desktop(service.clone(),socket.peer.identity()).await?;
             if exchange.desktop_identity()!=(original.account.as_str(),original.local.as_str()){return Err("Original Control owner changed".into());}
             original.verify(&service).await.map_err(|_|"Original Control provider identity changed")?;

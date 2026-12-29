@@ -4,6 +4,8 @@ mod conditional_kv;
 mod desktop_own_data_identity;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_keyboard_offer;
+#[cfg(all(test, target_os="linux", feature="desktop-owned-data"))]
+mod local_typed_api_integration_tests;
 mod kv_range_projection;
 mod kv_read_metadata;
 #[cfg(test)]

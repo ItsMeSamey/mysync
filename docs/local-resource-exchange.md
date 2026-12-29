@@ -46,3 +46,45 @@ delivery log. Android platform FD/Binder integration, verified package
 install epochs, foreground lifecycle and the generic signed local change
 delivery require their separate coordinated product qualification. The
 explicit Android opt-in does not activate these by itself.
+
+## Mode allocation
+
+The current checked provider source uses mode 0 for identity-only close,
+mode 1 for the reviewed writer exchange, mode 2 for ordinary own data,
+mode 3 for original local volatile resume, and mode 4 for the verified
+desktop keyboard offer. Each descriptor explicitly admits its own mode;
+none of these numbers authorizes an unrelated descriptor. Android platform
+activation remains a separately qualified product boundary.
+
+Modes 5–7 are reserved for coordinated future typed portable/file
+operations; no wire contract is finalized or supported by that reservation.
+Modes 8, 9 and 10 are provisionally reserved for linked-folder broad
+requester, retained host, and reviewed browse/copy respectively. These
+are distinct operations with different existing ownership and settlement
+requirements; reservation does not enable a request or imply broad access.
+An unknown or unsupported mode is refused before the account confirmation
+and before any data or registration effect. Clients must not silently use
+a raw app ID, alternate transport or replay after such refusal.
+
+## Actual local integration fixtures
+
+The ignored tests in service/local_typed_api_integration_tests exercise a
+real private provider and an isolated paired encrypted peer, not the
+currently running user service. Run them only in a disposable fixture
+environment with an isolated HOME/XDG runtime and loopback-only networking.
+
+For the direct ABI test, build the release libmysync shared target first.
+Compile tests/fixtures/mysync_client_provider_probe.c against the matching
+public mysync.h and link dynamically to libmysync.so.1 (and libdl where
+required). Set MYSYNC_ABI_PROBE and MYSYNC_ABI_PROBE_SHA to the exact
+regular test executable and its SHA-256; set MYSYNC_ABI_LIBRARY_DIR and
+MYSYNC_ABI_LIBRARY_SHA to the retained library directory and exact
+libmysync.so.1 target digest. The fixture verifies the actually loaded DSO,
+UID/executable admission, original endpoint and same-account replacement.
+
+Build the native test target with Cargo's locked desktop-owned-data feature
+and no default features. Run the two exact ignored tests
+actual_public_abi_real_provider_uds_generation_and_raw_spoof and
+actual_encrypted_remote_new_winner_pulses_only_current_subscription. The
+second test uses an actual private enrolled encrypted pair; no production
+account, user resource, prior pairing, or phone is used.

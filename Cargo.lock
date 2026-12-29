@@ -789,6 +789,7 @@ dependencies = [
  "libudx",
  "libudx-windows-unicast",
  "memchr",
+ "nix 0.31.3",
  "notify-rust",
  "peeroxide",
  "peeroxide-dht",

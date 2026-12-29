@@ -12,6 +12,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub trait Handler: Send + Sync + 'static {
+    /// An application-specific OS-authenticated route may reject its former
+    /// caller-claimed raw app ID on the legacy local socket.
+    fn permits_raw_app(&self, _app: &str) -> bool { true }
+    /// Ordinary local SDK resource exchange is opt-in and kernel-authenticated.
+    fn owned_resource_supported(&self) -> bool { false }
+    #[cfg(all(target_os="linux",feature="owned-resource-unix"))]
+    fn serve_owned_resource(&self, _connection:crate::OwnedResourceConnection, _runtime:&tokio::runtime::Handle)->Result<()>{
+        Err(Error::Protocol("Ordinary application data endpoint unavailable".into()))
+    }
+
     /// The returned object owns actual native execution controllers and must
     /// synchronously retire them in Drop (including connection-task abort).
     fn open_native_folder_session(
@@ -212,6 +222,7 @@ pub struct Server<H> {
     _endpoint_locks: Vec<Arc<std::fs::File>>,
     token: String,
     handler: Arc<H>,
+    owned_resources: crate::owned_resource_unix::OwnedResources,
     #[cfg(test)]
     test_transport: crate::framing::TestTransportMode,
 }
@@ -240,6 +251,7 @@ impl<H: Handler> Server<H> {
             port: listener.local_addr()?.port(),
             token: token.clone(),
         };
+        let owned_resources=crate::owned_resource_unix::OwnedResources::bind(&endpoint_path,&token,handler.owned_resource_supported());
         write_endpoint(&endpoint_path, &endpoint).await?;
         Ok(Self {
             listener,
@@ -247,6 +259,7 @@ impl<H: Handler> Server<H> {
             _endpoint_locks: endpoint_locks,
             token,
             handler: Arc::new(handler),
+            owned_resources,
             #[cfg(test)]
             test_transport: Default::default(),
         })
@@ -263,7 +276,7 @@ impl<H: Handler> Server<H> {
     /// Stops accepting on shutdown and joins authenticated connection tasks
     /// before releasing the endpoint. Dropping this future is only a fallback
     /// cancellation request; callers requiring a barrier must await it.
-    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run_until(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let io_bytes = Arc::new(Semaphore::new(MAX_IN_FLIGHT_IPC_BYTES));
         let packet_lanes = Arc::new(crate::vpn_packet_lane::LaneRegistry::default());
         let native_folder_sessions = Arc::new(Semaphore::new(
@@ -274,14 +287,22 @@ impl<H: Handler> Server<H> {
         let mut accept_retry_at = None;
         tokio::pin!(shutdown);
         let result = loop {
+            let owned_count=self.owned_resources.len();
+            let ordinary_available=MAX_CONNECTIONS.saturating_sub(connections.len()+owned_count);
+            let retention=EndpointRetention{_locks:self._endpoint_locks.clone()};
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 _ = connections.join_next(), if !connections.is_empty() => {},
+                result=self.owned_resources.step(self.handler.clone(),io_bytes.clone(),ordinary_available,retention)=>{
+                    // An ordinary local listener or connection refusal never
+                    // tears down the existing trusted control-plane server.
+                    let _=result;
+                },
                 accepted = accept_with_retry(
                     &mut accept_retry_at,
                     || self.listener.accept(),
-                ), if connections.len() < MAX_CONNECTIONS => {
+                ), if connections.len()+owned_count < MAX_CONNECTIONS => {
                     let (stream, _) = match accepted {
                         Ok(accepted) => accepted,
                         Err(error) => break Err(error.into()),
@@ -302,7 +323,7 @@ impl<H: Handler> Server<H> {
                 }
             }
         };
-        connections.shutdown().await;
+        tokio::join!(self.owned_resources.shutdown(), connections.shutdown());
         result
     }
 }
@@ -389,6 +410,13 @@ async fn serve_connection<H: Handler>(
             app_id,
             request,
         } = envelope;
+        if provided_token == token && validate_app_id(&app_id) && !handler.permits_raw_app(&app_id) {
+            drop(request_byte_permit);
+            tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write_json(&mut stream,
+                &rejected("typed_app_required", "Application requires its typed local endpoint")))
+                .await.map_err(|_| Error::Protocol("IPC response write timed out".into()))??;
+            return Ok(());
+        }
         let announce_compact_writes =
             offer_session_write_compact_v1 && matches!(&request, Request::Ping);
         let announce_guarded_compact_writes =

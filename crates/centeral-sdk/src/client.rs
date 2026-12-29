@@ -1061,7 +1061,7 @@ impl Client {
         if matches!(&request,Request::EnrollmentControlV1{..}|Request::OwnedRecordV1{..})&&self.pinned_endpoint.is_none(){
             return Err(Error::Protocol("enrollment control requires a pinned Provider client".into()));
         }
-        if let Request::KvGetSnapshotRangeIfCurrent { expected, .. } = &request {
+        if let Request::KvGetSnapshotRangeIfCurrent { expected, .. } | Request::KvGetSnapshotIfCurrent { expected, .. } = &request {
             self.ensure_pinned_conditional_kv_endpoint()?;
             expected.validate_for(&self.app_id)?;
         }
@@ -1985,6 +1985,25 @@ impl Client {
             .await?
         {
             Response::ValueRange(value) => Ok(value),
+            response => unexpected(response),
+        }
+    }
+
+    /// Read one bounded complete value from the original pinned Provider.
+    /// No legacy fallback; the bytes, hash and size must describe the same value.
+    pub async fn kv_get_snapshot_if_current(
+        &self,
+        expected: &crate::conditional_kv::KvMutationTarget,
+        key: &str,
+    ) -> Result<ValueRange> {
+        match self.request(Request::KvGetSnapshotIfCurrent {
+            expected: expected.clone(),
+            key: key.into(),
+        }).await? {
+            Response::ValueRange(value) => {
+                crate::conditional_kv::validate_full_snapshot(&value)?;
+                Ok(value)
+            }
             response => unexpected(response),
         }
     }

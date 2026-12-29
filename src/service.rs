@@ -1,5 +1,9 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 mod conditional_kv;
+#[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+mod desktop_own_data_identity;
+#[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+mod desktop_keyboard_offer;
 mod kv_range_projection;
 mod kv_read_metadata;
 #[cfg(test)]
@@ -505,7 +509,7 @@ mod persistent_udp_bridge;
 pub use local_integration::{KeyboardSelectionReceipt,KeyboardOfferHint,KeyboardOpenReceipt};
 pub use local_integration::{
     LocalIntegrationController, LocalIntegrationPolicy, LocalPackageAuthorization,
-    LocalPackagePrincipal, LocalSharingAction, LocalSharingApproval, PasswordsExchange, PasswordsTransport,
+    LocalPackagePrincipal, LocalSharingAction, LocalSharingApproval, PasswordsExchange, PasswordsLocalDialogue, PasswordsTransport, OwnDataExchange, OwnDataRetirement, OwnResourceWake, PasswordsResourceWake, ResourceWakeListener,
 };
 mod folder_read;
 mod folder_read_audience;
@@ -3799,6 +3803,22 @@ struct KvReadWinner {
     block: Vec<u8>,
 }
 
+/// Internal exact-winner decode errors shared by generic KV readers and
+/// typed account-owned snapshot actors. No authorization is created here.
+enum KvEntryReadError {
+    Storage(String),
+    Decode(String),
+    Changed,
+}
+impl KvEntryReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Storage(error) | Self::Decode(error) => error,
+            Self::Changed => "key-value read index no longer matches storage history".into(),
+        }
+    }
+}
+
 fn kv_read_fingerprint(resource_public_key: &str, key: &str) -> [u8; 32] {
     // Bind cached history offsets to the core incarnation as well as the query.
     // Length framing avoids ambiguous public-key/key pairs without allocating.
@@ -4274,6 +4294,7 @@ pub struct CenteralService {
     local_package_principal: Option<local_integration::LocalPackagePrincipal>,
     local_package_cleanup: bool,
     local_package_owner: Option<Arc<local_integration::Owner>>,
+    local_own_data_owner: Option<Arc<local_integration::own_data::OwnDataOwner>>,
     vpn_packet_capabilities: Arc<tcp_v2_capabilities::Capabilities>,
     file_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
@@ -4612,6 +4633,7 @@ impl CenteralService {
             local_package_principal: None,
             local_package_cleanup: false,
             local_package_owner: None,
+            local_own_data_owner: None,
             vpn_packet_capabilities: Arc::default(),
             file_payload_received_hello: Arc::default(),
             account_scope_received_hello: Arc::default(),
@@ -11631,6 +11653,9 @@ impl CenteralService {
             }
             ResourceMutation::CoreBlock { .. } => {}
         }
+        // Retain the already decoded op only when a real in-process
+        // subscription exists. No historical-winner read in the normal case.
+        let mut incoming_wake_op = None;
         let incoming_kv_revision = match (&resource.kind, &mutation) {
             (ResourceKind::KeyValue, ResourceMutation::CoreBlock { block }) => {
                 let Ok(operation) = centeral_core::kv::KvOp::decode(block) else {
@@ -11643,7 +11668,11 @@ impl CenteralService {
                 {
                     return;
                 }
-                Some(operation.revision.counter)
+                let counter = operation.revision.counter;
+                if self.local_integrations.resource_wake.has_interest(&resource.key) {
+                    incoming_wake_op = Some(operation);
+                }
+                Some(counter)
             }
             (ResourceKind::AppendOnlyLog, ResourceMutation::CoreBlock { block })
                 if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES =>
@@ -11852,6 +11881,22 @@ impl CenteralService {
         if core_already_applied && clocks_current && resource_was_present_initially && missing_owner.is_none() {
             return;
         }
+
+        let resource_wake = if !core_already_applied && resource_was_present_initially {
+            if let Some(incoming) = incoming_wake_op.take() {
+                let captured = {
+                    let state = self.state.lock().await;
+                    self.local_integrations.resource_wake.capture(&state, &canonical_resource, incoming.revision.writer, &incoming.key)
+                };
+                if !captured.is_empty() {
+                    match self.materialize_kv_entry_with_backend(&canonical_resource, &incoming.key, &self.backends).await {
+                        Ok(old) if local_integration::resource_wake::changes_winner(old.as_ref(), &incoming) => Some(captured),
+                        _ => None,
+                    }
+                } else { None }
+            } else { None }
+        } else { None };
+        drop(incoming_wake_op);
 
         let path = self.resource_path(&canonical_resource.key);
         let mut file_intent_handle = None;
@@ -12181,6 +12226,9 @@ impl CenteralService {
         }
         drop(account_revision_rollback);
         drop(event_rollback);
+        if let Some(captured) = resource_wake {
+            self.local_integrations.resource_wake.publish(&state, &canonical_resource, captured);
+        }
         drop(state);
         if let Some(handle) = file_intent_handle.as_ref()
             && let Err(error) = clear_file_mutation_intent(handle)
@@ -12256,8 +12304,20 @@ impl CenteralService {
     async fn send_own_device_bytes(
         &self, target: &PeerReplayRequest, bytes: Arc<[u8]>, requires_scope: bool,
     ) -> Result<(), String> {
-        let network = self.network.as_ref().ok_or("network is unavailable")?;
-        let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes).await?;
+        self.send_own_device_bytes_with_admission(target, bytes, requires_scope, |_| Ok(()))
+            .await.map_err(|(_, error)| error)
+    }
+
+    /// The original typed local dialogue may add its own exact admission
+    /// at the existing queue commit boundary. The error flag distinguishes
+    /// pre-enqueue rejection from uncertainty after a committed frame.
+    async fn send_own_device_bytes_with_admission(
+        &self, target: &PeerReplayRequest, bytes: Arc<[u8]>, requires_scope: bool,
+        admit: impl FnOnce(&ServiceState) -> Result<(), String>,
+    ) -> Result<(), (bool, String)> {
+        let network = self.network.as_ref().ok_or((false, "network is unavailable".into()))?;
+        let reservation = network.reserve_shared(target.peer, Some(target.generation), bytes)
+            .await.map_err(|error| (false,error))?;
         let pending = {
             let state = self.state.lock().await;
             let accounts = self.peer_accounts.read().unwrap_or_else(|e| e.into_inner());
@@ -12265,11 +12325,12 @@ impl CenteralService {
                     self.file_payload_received_hello.observed(&target.peer))
                 || (requires_scope && !self.scope_capable_target(target))
             {
-                return Err("linked device account or authenticated generation changed".into());
+                return Err((false,"linked device account or authenticated generation changed".into()));
             }
-            reservation.commit()?
+            admit(&state).map_err(|error| (false,error))?;
+            reservation.commit().map_err(|error| (false,error))?
         };
-        pending.wait().await
+        pending.wait().await.map_err(|error| (true,error))
     }
 
     async fn send_own_session_request(
@@ -14344,6 +14405,16 @@ impl CenteralService {
         registration: centeral_sdk::protocol::ResourceRegistration,
         draft: Option<&android_upload_drafts::DraftRegistrationPermit>,
     ) -> Response {
+        self.register_resource_bound(app_id, registration, draft, || true).await
+    }
+
+    async fn register_resource_bound(
+        &self,
+        app_id: &str,
+        registration: centeral_sdk::protocol::ResourceRegistration,
+        draft: Option<&android_upload_drafts::DraftRegistrationPermit>,
+        mut live: impl FnMut() -> bool,
+    ) -> Response {
         if android_upload_drafts::reserved_resource(app_id,&registration.id) != draft.is_some() {
             return rejected("android_upload_draft", "Dedicated upload metadata requires original private review");
         }
@@ -14372,6 +14443,9 @@ impl CenteralService {
         let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
         {
             let state = self.state.lock().await;
+            if !live() || local_integration::own_data::check(self, &state, app_id).is_err() {
+                return rejected("own_data", "Original application data owner changed");
+            }
             if let Some(permit)=draft {
                 if !permit.matches(self,&state,&key) || state.resources.iter().any(|r|r.key==key)
                     || state.pending_resource_deletions.contains(&key) {
@@ -14405,6 +14479,13 @@ impl CenteralService {
 
         let path = self.resource_path(&key);
         let storage_existed = path.exists();
+        if self.local_own_data_owner.is_some()
+            && !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // No original durable row existed at admission; never adopt a
+            // prior uncertain backend or replay a lost registration.
+            return rejected("own_data", "Original application resource storage is unresolved");
+        }
         if draft.is_some() && !matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
             // Any original node/unknown stat, even a dangling link, is debt.
             return rejected("android_upload_draft", "Original upload metadata backend is unresolved");
@@ -14426,6 +14507,9 @@ impl CenteralService {
             metadata: registration.metadata,
         };
         let mut state = self.state.lock().await;
+        if !live() || local_integration::own_data::check(self, &state, app_id).is_err() {
+            return rejected("own_data", "Original application resource registration is unresolved");
+        }
         if let Some(permit)=draft {
             if !permit.matches(self,&state,&resource.key) || state.resources.iter().any(|r|r.key==resource.key)
                 || state.pending_resource_deletions.contains(&resource.key) {
@@ -14493,14 +14577,31 @@ impl CenteralService {
             }
             return Response::Resource(resource);
         }
+        if !live() { return rejected("own_data", "Original application resource registration is unresolved"); }
+        let own_data_guard = match local_integration::own_data::admit(self, &state, app_id) {
+            Ok(guard) => guard,
+            Err(error) => return rejected("own_data", error),
+        };
+        // One durable account-state publication binds the first ordinary
+        // resource and its empty-protocol app row. No second RegisterApp,
+        // no LWW alias overwrite, no unbound intermediate app registration.
+        let first_owned_app = self.local_own_data_owner.as_ref()
+            .filter(|_| !state.apps.iter().any(|app| app.id == app_id))
+            .map(|owner| owner.app_record());
+        if first_owned_app.is_some() && state.apps.len() >= MAX_ACCOUNT_APPS {
+            return rejected("app_limit", "application registration limit reached");
+        }
+        let previous_apps_len = state.apps.len();
         let previous_resource_len = state.resources.len();
         let owner_id = resource_entity_id(&resource.key);
         let revision_mask = AccountStateSyncChangeMask {
+            apps: first_owned_app.is_some(),
             resources: true,
             resource_owners: true,
             ..Default::default()
         };
         let mut revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
+        if let Some(app) = first_owned_app { state.apps.push(app); }
         state.resources.push(resource.clone());
         let local_public_key = state.local_public_key.clone();
         state
@@ -14512,11 +14613,13 @@ impl CenteralService {
             prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
                 .and_then(|_| self.persist(&state))
         {
+            state.apps.truncate(previous_apps_len);
             state.resources.truncate(previous_resource_len);
             state.resource_owners.remove(&owner_id);
             restore_app_event_push(&mut state, event_rollback);
             revision_rollback.restore(&mut state);
-            let cleanup = !storage_existed;
+            let cleanup = !storage_existed && self.local_own_data_owner.is_none();
+            drop(own_data_guard);
             drop(state);
             if cleanup {
                 self.cleanup_uncommitted_resource_backend(path).await;
@@ -14525,6 +14628,7 @@ impl CenteralService {
         }
         drop(revision_rollback);
         drop(event_rollback);
+        drop(own_data_guard);
         drop(state);
         self.broadcast_current_account_state().await;
         Response::Resource(resource)
@@ -15485,17 +15589,37 @@ impl CenteralService {
         key: &str,
         backends: &BackendWorker,
     ) -> Result<Option<Vec<u8>>, String> {
-        let Some(winner) = self.read_kv_winner(resource, key, backends).await? else {
+        self.materialize_kv_entry_with_backend(resource, key, backends)
+            .await
+            .map(|entry| entry.and_then(|operation| operation.value))
+            .map_err(KvEntryReadError::into_message)
+    }
+
+    /// Decode the exact winning entry once. Unlike the generic value view,
+    /// this retains a tombstone and its revision, so an own-writer actor can
+    /// reject a deleted or foreign slot. Callers retain their original
+    /// resource lifecycle/State guards and independently authorize access.
+    async fn materialize_kv_entry_with_backend(
+        &self,
+        resource: &ResourceRecord,
+        key: &str,
+        backends: &BackendWorker,
+    ) -> Result<Option<centeral_core::kv::KvOp>, KvEntryReadError> {
+        let Some(winner) = self
+            .read_kv_winner(resource, key, backends)
+            .await
+            .map_err(KvEntryReadError::Storage)?
+        else {
             return Ok(None);
         };
         let (_, payload) = decode_core_entry_ref(&resource.key, winner.physical_index, &winner.block);
-        let operation =
-            centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
+        let operation = centeral_core::kv::KvOp::decode(payload)
+            .map_err(|error| KvEntryReadError::Decode(error.to_string()))?;
         if operation.key != key || operation.revision != winner.expected_revision {
             self.kv_read_indexes.lock().await.remove(&winner.storage);
-            return Err("key-value read index no longer matches storage history".into());
+            return Err(KvEntryReadError::Changed);
         }
-        Ok(operation.value)
+        Ok(Some(operation))
     }
 
     async fn materialize_kv_range(
@@ -17518,6 +17642,18 @@ impl CenteralService {
 }
 
 impl Handler for CenteralService {
+    fn permits_raw_app(&self, app: &str) -> bool {
+        !cfg!(all(target_os="linux", feature="desktop-owned-data")) || app != "dev.mykb"
+    }
+    fn owned_resource_supported(&self)->bool{
+        cfg!(all(target_os="linux",feature="desktop-owned-data"))
+    }
+    #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+    fn serve_owned_resource(&self, connection:centeral_sdk::OwnedResourceConnection, runtime:&tokio::runtime::Handle)->centeral_sdk::Result<()>{
+        desktop_own_data_identity::serve_connection(self.clone(),connection,runtime)
+            .map_err(|error|centeral_sdk::Error::Protocol(error.into()))
+    }
+
     async fn open_native_folder_session(
         &self,
         app: &str,
@@ -17735,6 +17871,11 @@ impl Handler for CenteralService {
             .await
     }
     async fn handle(&self, app_id: &str, request: Request) -> Response {
+        if local_integration::own_data::reserved_namespace(app_id)
+            && !self.local_own_data_owner.as_ref().is_some_and(|owner| owner.permits(app_id, &request))
+        {
+            return rejected("own_data", "Original application data owner unavailable");
+        }
         if android_upload_drafts::blocks_generic_data(app_id,&request)
         {
             return rejected("android_upload_draft", "Dedicated upload metadata is not a generic data resource");
@@ -20113,6 +20254,9 @@ impl Handler for CenteralService {
             } => {
                 self.conditional_kv_read(app_id, expected, key, offset, length, expected_hash)
                     .await
+            }
+            Request::KvGetSnapshotIfCurrent { expected, key } => {
+                self.conditional_kv_read_full(app_id, expected, key).await
             }
             Request::SealAppData { resource_id, value } => {
                 let key = match self.app_data_key(app_id, &resource_id).await {

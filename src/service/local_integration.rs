@@ -18,9 +18,16 @@ mod sharing;
 mod keyboard;
 #[path = "local_integration_passwords.rs"]
 mod passwords;
+pub use passwords::PasswordsResourceWake;
+#[path = "local_integration_own_data.rs"]
+pub(super) mod own_data;
+pub use own_data::{OwnDataExchange, OwnDataRetirement, OwnResourceWake};
+#[path = "local_integration_resource_wake.rs"]
+pub(super) mod resource_wake;
+pub use resource_wake::{ResourceWakeSubscription, ResourceWakeListener};
 #[path = "local_integration_passwords_bridge.rs"]
 mod passwords_bridge;
-pub use passwords_bridge::{PasswordsExchange, PasswordsTransport};
+pub use passwords_bridge::{PasswordsExchange, PasswordsLocalDialogue, PasswordsTransport};
 pub(super) use keyboard::{KeyboardForwardOwner,KeyboardAdmission,Proof,KeyboardCallFence,keyboard_forward_grant,capture_keyboard_admission};
 #[cfg(any(feature="typed-keyboard-broker",test))]
 pub use keyboard::{KeyboardSelectionReceipt,KeyboardOfferHint,KeyboardOpenReceipt};
@@ -290,6 +297,7 @@ pub(super) struct Runtime {
     cleanup_slots: Arc<tokio::sync::Semaphore>,
     cleanup_debt: AtomicBool,
     keyboard_selection: StdMutex<keyboard::Selection>,
+    pub(super) resource_wake: resource_wake::Registry,
 }
 impl Runtime {
     pub(super) fn new() -> Self {
@@ -301,10 +309,12 @@ impl Runtime {
             cleanup_slots: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
             cleanup_debt: AtomicBool::new(false),
             keyboard_selection: StdMutex::new(keyboard::Selection::default()),
+            resource_wake: resource_wake::Registry::new(),
         }
     }
     pub(super) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
+        self.resource_wake.close();
         self.keyboard_selection.lock().unwrap_or_else(|p|p.into_inner()).retire();
         if let Ok(slots) = self.packages.lock() {
             for slot in slots.values() {

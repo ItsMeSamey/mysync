@@ -396,6 +396,29 @@ impl Context {
     }
 }
 
+/// Existing typed permission/roster guard, no new authority and no
+/// identity-derived or persisted wake secret. The platform holds this exact
+/// subscription only while its verified install and FGS owner remain current.
+pub struct PasswordsResourceWake {
+    service: CenteralService,
+    context: Context,
+    subscription: resource_wake::ResourceWakeSubscription,
+}
+impl PasswordsResourceWake {
+    pub(super) fn capture(service: CenteralService, state: &ServiceState) -> Result<Self, String> {
+        let context = Context::with_live(&service, state, None, Ok)?;
+        let subscription = service.local_integrations.resource_wake
+            .subscribe(state, context.target.resource.clone(), true)?;
+        Ok(Self { service, context, subscription })
+    }
+    pub async fn take_current(&self) -> Result<bool, String> {
+        let state = self.service.state.lock().await;
+        Context::with_live(&self.service, &state, Some(&self.context), |_| {
+            Ok(self.subscription.take_current(&state))
+        })
+    }
+}
+
 // No Debug, JSON, copy or retained aggregate buffer of the opaque envelopes.
 pub(super) struct SnapshotFrame {
     writer: String,
@@ -434,23 +457,20 @@ async fn read_writer_locked(
     writer: &str,
     backends: &crate::backend::BackendWorker,
 ) -> Result<WriterSnapshot, String> {
-    let Some(winner) = service
-        .read_kv_winner(resource, writer, backends)
+    let Some(operation) = service
+        .materialize_kv_entry_with_backend(resource, writer, backends)
         .await
-        .map_err(|_| "passwords writer storage unavailable")?
+        .map_err(|error| match error {
+            KvEntryReadError::Storage(_) => "passwords writer storage unavailable",
+            KvEntryReadError::Decode(_) => "invalid passwords writer history",
+            KvEntryReadError::Changed => "passwords writer snapshot changed",
+        })?
     else {
         return Ok(WriterSnapshot {
             version: WriterVersion::Absent,
             value: None,
         });
     };
-    let (_, payload) = decode_core_entry_ref(&resource.key, winner.physical_index, &winner.block);
-    let operation =
-        centeral_core::kv::KvOp::decode(payload).map_err(|_| "invalid passwords writer history")?;
-    if operation.key != writer || operation.revision != winner.expected_revision {
-        service.kv_read_indexes.lock().await.remove(&winner.storage);
-        return Err("passwords writer snapshot changed".into());
-    }
     let expected = decode_public_key(writer).map_err(|_| "invalid passwords writer")?;
     if operation.revision.writer != expected {
         return Err("passwords writer slot has a different writer".into());

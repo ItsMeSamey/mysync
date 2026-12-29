@@ -22,6 +22,10 @@ typed-keyboard-broker = []
 mesh-core = ["dep:rustix"]
 desktop-stdio-host = ["dep:rustix"]
 desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
+# Exact Linux kernel peer pidfd identity foundation; no listener by itself.
+desktop-owned-data = ["desktop-provider-owner", "dep:nix", "centeral-sdk/owned-resource-unix"]
+# Explicit future coordinated Android product opt-in; not enabled by existing builds.
+android-owned-data = []
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.
 linux-vpn = ["mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
 
@@ -136,6 +140,7 @@ crossterm = { version = "0.29", optional = true }
 rfd = { version = "0.15", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "=0.31.3", default-features = false, features = ["socket"], optional = true }
 # Same locked portal API/features already used by rfd; preserve typed chooser errors.
 ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"], optional = true }
 centeral-vpn = { path = "crates/centeral-vpn", default-features = false, optional = true }

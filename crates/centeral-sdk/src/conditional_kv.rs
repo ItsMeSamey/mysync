@@ -183,3 +183,62 @@ pub(crate) mod tests {
         assert!(KvMutationOutcome::Unknown.valid_reply());
     }
 }
+
+/// Validate one complete, bounded response independently of provider framing.
+pub(crate) fn validate_full_snapshot(snapshot: &crate::ValueRange) -> crate::Result<()> {
+    use sha2::{Digest, Sha256};
+    let valid = match (&snapshot.value, &snapshot.content_hash) {
+        (None, None) => snapshot.total_size == 0,
+        (Some(value), Some(hash)) if value.len() <= MAX_VALUE_BYTES &&
+            snapshot.total_size == value.len() as u64 => {
+            let local: String = Sha256::digest(value).iter()
+                .map(|byte| format!("{byte:02x}")).collect();
+            &local == hash
+        }
+        _ => false,
+    };
+    if valid { Ok(()) } else {
+        Err(crate::Error::Protocol("Invalid full conditional KV snapshot".into()))
+    }
+}
+
+#[cfg(test)]
+mod full_snapshot_tests {
+    use super::*;
+    #[test]
+    fn full_snapshot_rejects_partial_hash_size_and_noncanonical_absence() {
+        let absent = crate::ValueRange { value: None, content_hash: None, total_size: 0 };
+        assert!(validate_full_snapshot(&absent).is_ok());
+        let mut bad = absent.clone();bad.total_size=1;
+        assert!(validate_full_snapshot(&bad).is_err());
+        let bytes=b"abc".to_vec();
+        let value = crate::ValueRange {
+            value:Some(bytes), content_hash:Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()),
+            total_size:3,
+        };
+        assert!(validate_full_snapshot(&value).is_ok());
+        let mut bad=value.clone();bad.value.as_mut().unwrap().pop();
+        assert!(validate_full_snapshot(&bad).is_err());
+        let mut bad=value.clone();bad.content_hash=Some("0".repeat(64));
+        assert!(validate_full_snapshot(&bad).is_err());
+        let mut bad=value.clone();bad.content_hash=bad.content_hash.map(|s|s.to_uppercase());
+        assert!(validate_full_snapshot(&bad).is_err());
+        let mut bad=value;bad.value=Some(vec![0;MAX_VALUE_BYTES+1]);bad.total_size=(MAX_VALUE_BYTES+1) as u64;
+        assert!(validate_full_snapshot(&bad).is_err());
+    }
+
+    #[test]
+    fn full_snapshot_maximum_wire_and_empty_value_are_distinct_from_absence() {
+        use sha2::{Digest,Sha256};
+        let bytes=vec![255;MAX_VALUE_BYTES];
+        let hash:String=Sha256::digest(&bytes).iter().map(|byte|format!("{byte:02x}")).collect();
+        let full=crate::ValueRange {total_size:bytes.len() as u64,value:Some(bytes),content_hash:Some(hash)};
+        assert!(validate_full_snapshot(&full).is_ok());
+        let wire=serde_json::to_vec(&crate::protocol::Response::ValueRange(full)).unwrap();
+        assert!(wire.len()<crate::framing::MAX_MESSAGE);
+        let empty=crate::ValueRange {total_size:0,value:Some(Vec::new()),
+            content_hash:Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into())};
+        assert!(validate_full_snapshot(&empty).is_ok());
+        assert_ne!(empty,crate::ValueRange{value:None,content_hash:None,total_size:0});
+    }
+}

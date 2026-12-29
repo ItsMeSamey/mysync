@@ -1267,6 +1267,12 @@ pub enum Request {
         length: u32,
         expected_hash: Option<String>,
     },
+    /// One coherent full value under the original resource/registration guard.
+    /// Bounded by conditional_kv::MAX_VALUE_BYTES; the ordinary page cap is unchanged.
+    KvGetSnapshotIfCurrent {
+        expected: crate::conditional_kv::KvMutationTarget,
+        key: String,
+    },
     KvMutateIfCurrent {
         expected: crate::conditional_kv::KvMutationTarget,
         mutation: crate::conditional_kv::KvMutation,

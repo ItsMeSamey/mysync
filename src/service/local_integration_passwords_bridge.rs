@@ -2,11 +2,15 @@
 //! resource/route/revision, no generic Provider Request.
 use super::*;
 use std::io::{Read, Write};
+use centeral_sdk::resource_exchange;
 
 /// Private same-process transport; check_live revalidates original Android
 /// caller, provider and deadline. No caller-provided endpoint enters native.
 pub trait PasswordsTransport: Read + Write {
     fn check_live(&mut self) -> std::io::Result<()>;
+    /// Only the actual Android local typed descriptor may implement these.
+    fn enter_reviewed_mode(&mut self)->std::io::Result<()> { self.check_live() }
+    fn write_local_resume_receipt(&mut self)->std::io::Result<bool> { Ok(false) }
 }
 
 pub struct PasswordsExchange {
@@ -57,6 +61,102 @@ impl LocalIntegrationController {
             .map_err(|_| "Original Provider unavailable")?
             .clone();
         open_exchange(service, account, authorization).await
+    }
+    /// Trusted in-process FGS subscription; same original reviewed package
+    /// admission as the resource exchange, but no snapshot or writer lease.
+    pub async fn subscribe_passwords_resource_wake(
+        &self, account: String, authorization: LocalPackageAuthorization,
+    ) -> Result<passwords::PasswordsResourceWake, String> {
+        let mut service = self.service(false).map_err(|_| "Original Provider unavailable")?.clone();
+        if authorization.principal.package_name != "dev.mypass" || !authorization.principal.valid() {
+            return Err("Original package owner unavailable".into());
+        }
+        let owner = service.local_integrations.admission(&account, &authorization)
+            .map_err(|_| "Original resource review unavailable")?;
+        if !Self::valid_mobile_passwords_grant(&owner.policy) {
+            return Err("Original resource review unavailable".into());
+        }
+        service.local_package_principal = Some(authorization.principal);
+        service.local_package_cleanup = false;
+        service.local_package_owner = Some(owner);
+        let state_owner = service.clone();
+        let state = state_owner.state.lock().await;
+        if state.local_public_key != account { return Err("Original resource account changed".into()); }
+        passwords::PasswordsResourceWake::capture(service, &state)
+    }
+}
+
+/// Same exact provider/account and device; local identity/resume requires
+/// no peer roster or resource review. Only mode 1 may open the original
+/// native reviewed data exchange after explicit account confirmation.
+pub struct PasswordsLocalDialogue {
+    service:CenteralService,
+    account:String,
+    local:String,
+    authorization:LocalPackageAuthorization,
+}
+impl LocalIntegrationController {
+    pub async fn open_passwords_local_dialogue(&self,account:String,authorization:LocalPackageAuthorization)->Result<PasswordsLocalDialogue,String>{
+        if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
+            return Err("Local resource identity unavailable".into());
+        }
+        let service=self.service(false).map_err(|_|"Original Provider unavailable")?.clone();
+        open_local_dialogue(service,account,authorization).await
+    }
+}
+pub(super) async fn open_local_dialogue(service:CenteralService,account:String,authorization:LocalPackageAuthorization)->Result<PasswordsLocalDialogue,String>{
+    if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
+        return Err("Local resource identity unavailable".into());
+    }
+    let local={
+        let state=service.state.lock().await;
+        local_dialogue_device(&service,&state,&account)?
+    };
+    Ok(PasswordsLocalDialogue{service,account,local,authorization})
+}
+fn local_dialogue_device(service:&CenteralService,state:&ServiceState,account:&str)->Result<String,String>{
+    if service.local_integrations.closed.load(Ordering::Acquire)||state.local_public_key!=account||!hex(account,64){
+        return Err("Original local account unavailable".into());
+    }
+    let mut current=state.devices.iter().filter(|row|row.current&&!row.revoked);
+    let local=current.next().ok_or("Original local device unavailable")?.id.clone();
+    if !hex(&local,64)||state.current_device_id!=local||current.next().is_some(){
+        return Err("Original local device unavailable".into());
+    }
+    Ok(local)
+}
+impl PasswordsLocalDialogue {
+    pub async fn serve(self,io:&mut impl PasswordsTransport)->Result<(),String>{
+        let closed=|_|"Resource exchange closed";
+        io.check_live().map_err(closed)?;
+        resource_exchange::write_identity(io,&self.account,&self.local)?;
+        let mode=resource_exchange::read_confirmation_mode_checked(io,&[resource_exchange::REVIEWED_WRITER_EXCHANGE,resource_exchange::LOCAL_UNLOCKED_RESUME],&self.account,|original| original.check_live().map_err(closed))?;
+        io.check_live().map_err(closed)?;
+        {
+            let state=self.service.state.lock().await;
+            if local_dialogue_device(&self.service,&state,&self.account)?!=self.local{
+                return Err("Original local device changed".into());
+            }
+        }
+        match mode {
+            resource_exchange::IDENTITY_ONLY=>Ok(()),
+            resource_exchange::LOCAL_UNLOCKED_RESUME=>{
+                // No native copy of the nonce. Original Kotlin owner checks
+                // exact screen/account/install epoch and writes one receipt.
+                if !io.write_local_resume_receipt().map_err(closed)?{
+                    io.write_all(&[0]).map_err(closed)?;
+                    io.flush().map_err(closed)?;
+                }
+                Ok(())
+            }
+            resource_exchange::REVIEWED_WRITER_EXCHANGE=>{
+                if self.authorization.policy.is_none(){return Err("Original resource review unavailable".into());}
+                io.enter_reviewed_mode().map_err(closed)?;
+                let exchange=open_exchange(self.service,self.account,self.authorization).await?;
+                exchange.serve_confirmed(io).await
+            }
+            _=>Err("Resource exchange mode unavailable".into()),
+        }
     }
 }
 
@@ -114,15 +214,59 @@ impl PasswordsExchange {
     /// provider actor. Native futures are polled from the worker's block_on.
     /// Output callbacks have no shared State or owner slot locks held.
     /// A caller losing the response must not or cannot replay this lease.
-    pub async fn serve(mut self, io: &mut impl PasswordsTransport) -> Result<(), String> {
-        let local = {
+    pub async fn serve(self, io: &mut impl PasswordsTransport) -> Result<(), String> {
+        self.serve_inner(io, false).await
+    }
+
+    /// Neutral local resource exchange. Only native admission selects the
+    /// exact reviewed descriptor. Identity confirmation precedes materialization.
+    pub async fn serve_owned_resource(
+        self,
+        io: &mut impl PasswordsTransport,
+    ) -> Result<(), String> {
+        self.serve_inner(io, true).await
+    }
+
+    async fn serve_inner(
+        self,
+        io: &mut impl PasswordsTransport,
+        neutral: bool,
+    ) -> Result<(), String> {
+        let (account, local) = {
             let state = self.service.state.lock().await;
-            self.reader.header(&self.service, &state)?
+            (
+                state.local_public_key.clone(),
+                self.reader.header(&self.service, &state)?,
+            )
         };
-        io.check_live().map_err(|_| "Passwords dialogue closed")?;
-        io.write_all(local.as_bytes())
-            .map_err(|_| "Passwords dialogue closed")?;
+        let closed = |_| {
+            if neutral {
+                "Resource exchange closed"
+            } else {
+                "Passwords dialogue closed"
+            }
+        };
+        io.check_live().map_err(closed)?;
+        if neutral {
+            resource_exchange::write_identity(io,&account,&local)?;
+            let confirmed=resource_exchange::read_confirmation_checked(io,resource_exchange::REVIEWED_WRITER_EXCHANGE,&account,|original| original.check_live().map_err(closed))?;
+            io.check_live().map_err(closed)?;
+            if !confirmed{return Ok(());}
+            {
+                let state=self.service.state.lock().await;
+                if state.local_public_key!=account||self.reader.header(&self.service,&state)?!=local{
+                    return Err("Resource exchange changed".into());
+                }
+            }
+        } else {
+            io.write_all(local.as_bytes()).map_err(closed)?;
+        }
+        self.serve_confirmed(io).await
+    }
+    async fn serve_confirmed(mut self,io:&mut impl PasswordsTransport)->Result<(),String>{
+        let closed=|_|"Resource exchange closed";
         loop {
+            io.check_live().map_err(closed)?;
             match self.reader.read_next(&self.service).await? {
                 passwords::NextSnapshot::Complete => break,
                 passwords::NextSnapshot::Missing => continue,

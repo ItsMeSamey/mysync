@@ -6,6 +6,7 @@ description = "IPC client SDK for applications using the Centeral daemon"
 license = "GPL-3.0-only"
 
 [features]
+owned-resource-unix = []
 endpoint-dns = ["dep:smoltcp"]
 
 [dependencies]

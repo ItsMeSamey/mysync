@@ -738,7 +738,7 @@ pub(super) fn data_resource(request: &Request) -> Option<(&str, bool)> {
         | Request::KvPut { resource_id, .. }
         | Request::KvDelete { resource_id, .. }
         | Request::LogAppend { resource_id, .. } => Some((resource_id, true)),
-        Request::KvGetSnapshotRangeIfCurrent { expected, .. } => {
+        Request::KvGetSnapshotRangeIfCurrent { expected, .. } | Request::KvGetSnapshotIfCurrent { expected, .. } => {
             Some((&expected.resource.key.resource_id, false))
         }
         Request::KvMutateIfCurrent { expected, .. } => {

@@ -1,0 +1,1136 @@
+//! Private ordinary own-data admission foundation. No exported raw Request
+//! or arbitrary namespace comes from the caller. Platform FD lifecycle must
+//! retain the actual Binder installation and Provider owner before invoking.
+use super::passwords_bridge::PasswordsTransport;
+use super::*;
+use centeral_sdk::conditional_kv::{KvMutation, KvMutationOutcome, KvMutationTarget};
+use centeral_sdk::protocol::{
+    ACCOUNT_ONLY_RESOURCE_ID_PREFIX, ACCOUNT_ONLY_RESOURCE_SCOPE_KEY,
+    ACCOUNT_ONLY_RESOURCE_SCOPE_V1, ResourceRegistration,
+};
+use std::io::{Read, Write};
+use centeral_sdk::resource_exchange::{self, OwnDataOperation};
+
+const NAMESPACE_PREFIX: &str = "owned-app-v1:";
+const OWNER_MARKER: &str = "centeral.owner_binding_v1";
+const WIKIDICT_NAMESPACE: &str = "app.smallthingz.dict";
+const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
+const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
+
+// This digest is a namespace identity, not a secret/encryption layer. The
+// account already owns the resource and the ordinary peer channel replicates
+// the ciphertext unchanged. UID/install-time remain per-device lease fences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OwnDataDescriptor {
+    package: String,
+    historical_package: bool,
+    namespace: String,
+    binding: String,
+    known_wikidict: bool,
+}
+
+pub(in crate::service) fn reserved_namespace(app: &str) -> bool {
+    app.starts_with(NAMESPACE_PREFIX) || ((cfg!(all(target_os="linux", feature="desktop-owned-data")) || cfg!(all(target_os="android", feature="android-owned-data"))) && app == WIKIDICT_NAMESPACE)
+}
+
+fn ordinary_package(package: &str) -> bool {
+    let mut count = 0;
+    for segment in package.split('.') {
+        count += 1;
+        let mut bytes = segment.bytes();
+        if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+    }
+    count >= 2
+        && !matches!(
+            package,
+            "dev.mypass"
+                | "org.smallthingz.mypass"
+                | "dev.mykb"
+                | "com.smallthingz.centeral"
+                | "com.smallthingz.centeral.qa"
+                | "com.smallthingz.centeral.ownedwakeqa"
+                | "dev.itsmesamey.mysync"
+        )
+        && !super::super::personal_apps::is_transport(package)
+}
+impl OwnDataDescriptor {
+    /// Called only with the actual already verified local package principal.
+    /// Stable across equal signing set on linked devices, never a string
+    /// supplied in the wire request. An APK update gets a fresh local lease.
+    pub(super) fn from_principal(principal: &LocalPackagePrincipal) -> Result<Self, &'static str> {
+        if !principal.valid() || !ordinary_package(&principal.package_name) {
+            return Err("Ordinary own-data principal unavailable");
+        }
+        if principal.package_name == WIKIDICT_NAMESPACE {
+            if principal.signer_sha256.len() != 1 || principal.signer_sha256[0] != WIKIDICT_SIGNER {
+                return Err("Original application signing identity changed");
+            }
+            return Ok(Self::wikidict());
+        }
+        let package = principal.package_name.as_bytes();
+        let mut namespace_hash = Sha256::new();
+        namespace_hash.update(b"MySync account-owned application namespace v1\0");
+        namespace_hash.update((package.len() as u32).to_be_bytes());
+        namespace_hash.update(package);
+        let namespace = hex::encode(namespace_hash.finalize());
+        let mut hasher = Sha256::new();
+        hasher.update(b"MySync verified application signing binding v1\0");
+        hasher.update((package.len() as u32).to_be_bytes());
+        hasher.update(package);
+        hasher.update((principal.signer_sha256.len() as u32).to_be_bytes());
+        for signer in &principal.signer_sha256 {
+            hasher.update(signer.as_bytes());
+        }
+        let binding = hex::encode(hasher.finalize());
+        Ok(Self {
+            package: principal.package_name.clone(),
+            historical_package: true,
+            namespace: format!("{NAMESPACE_PREFIX}{namespace}"),
+            binding,
+            known_wikidict: false,
+        })
+    }
+
+    #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+    fn desktop(identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Self{
+        if identity.known_wikidict {
+            return Self::wikidict();
+        }
+        Self{package:identity.label.clone(),historical_package:false,namespace:identity.namespace.clone(),binding:identity.binding.clone(),known_wikidict:false}
+    }
+
+    // The exact previously published package/signer and privileged installed
+    // executable both designate this historical namespace. Existing data
+    // and metadata stay byte-for-byte unchanged; no inferred alias.
+    fn wikidict() -> Self {
+        Self {
+            package: "WikiDict".into(),
+            historical_package: false,
+            namespace: WIKIDICT_NAMESPACE.into(),
+            binding: String::new(),
+            known_wikidict: true,
+        }
+    }
+    fn permits_resource(&self, id: &str) -> bool {
+        !self.known_wikidict || id == WIKIDICT_RESOURCE
+    }
+    fn registration_allowed(&self, reg: &ResourceRegistration) -> bool {
+        reg.kind == ResourceKind::KeyValue && self.permits_resource(&reg.id)
+            && if self.known_wikidict {
+                reg.display_name == "Learning" && reg.metadata.len() == 1
+                    && reg.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
+            } else {
+                reg.metadata.get(OWNER_MARKER) == Some(&self.binding) && reg.metadata.len() == 2
+            }
+    }
+    pub(super) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Old unbound package namespace cannot silently become this identity's
+    /// property or be reset under a replacement package signer. A known
+    /// legacy app needs a separate original durable binding receipt first.
+    pub(super) fn check_current(
+        &self,
+        state: &ServiceState,
+        account: &str,
+    ) -> Result<(), &'static str> {
+        if !hex(account, 64) || state.local_public_key != account {
+            return Err("Own-data account changed");
+        }
+        if self.historical_package && (state.apps.iter().any(|app| app.id == self.package)
+            || state
+                .resources
+                .iter()
+                .any(|resource| resource.key.app_id == self.package)
+            || state
+                .pending_resource_deletions
+                .iter()
+                .any(|resource| resource.app_id == self.package)
+        ) {
+            return Err("Historical namespace binding unavailable");
+        }
+        let mut apps = state.apps.iter().filter(|app| app.id == self.namespace);
+        let registered = apps.next();
+        if registered
+            .is_some_and(|app| !app.protocols.is_empty() || app.display_name != self.package)
+            || apps.next().is_some()
+        {
+            return Err("Own-data namespace conflict");
+        }
+        let mut resources = state
+            .resources
+            .iter()
+            .filter(|resource| resource.key.app_id == self.namespace)
+            .peekable();
+        // A bare registration contains no verified signer binding. The new
+        // actor commits first resource marker and app row atomically; never
+        // adopt a historic unbound app registration or signer replacement.
+        if (!self.known_wikidict && registered.is_some() != resources.peek().is_some())
+            || (self.known_wikidict && registered.is_none() && resources.peek().is_some()) {
+            return Err("Historical namespace binding unavailable");
+        }
+        if resources.any(|resource| !self.owns_resource(state, resource))
+            || state
+                .pending_resource_deletions
+                .iter()
+                .any(|resource| resource.app_id == self.namespace)
+        {
+            return Err("Own-data namespace conflict");
+        }
+        Ok(())
+    }
+
+    pub(super) fn owns_resource(&self, state: &ServiceState, resource: &ResourceRecord) -> bool {
+        resource.key.app_id == self.namespace
+            && resource.kind == ResourceKind::KeyValue
+            && account_only_resource(resource)
+            && scoped_local_owner(state, resource)
+            && self.permits_resource(&resource.key.resource_id)
+            && if self.known_wikidict {
+                resource.display_name == "Learning" && resource.metadata.len() == 1
+                    && resource.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
+            } else {
+                resource.metadata.get(OWNER_MARKER) == Some(&self.binding) && resource.metadata.len() == 2
+            }
+    }
+
+    fn registration(&self, id: String, label: String) -> ResourceRegistration {
+        let mut metadata = BTreeMap::from([(
+            ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(),
+            ACCOUNT_ONLY_RESOURCE_SCOPE_V1.into(),
+        )]);
+        if !self.known_wikidict {
+            metadata.insert(OWNER_MARKER.into(), self.binding.clone());
+        }
+        ResourceRegistration {
+            id,
+            display_name: label,
+            kind: ResourceKind::KeyValue,
+            metadata,
+        }
+    }
+
+    /// Typed internal translation only. Never feed arbitrary raw Request or
+    /// app id from an Android client into the generic desktop provider.
+    #[cfg(test)]
+    pub(super) fn request(&self, op: OwnDataOperation) -> Request {
+        match op {
+            OwnDataOperation::Roster => Request::ListAppDataDevices,
+            OwnDataOperation::Register { id, label } => {
+                Request::RegisterResource(self.registration(id, label))
+            }
+            OwnDataOperation::Get { id, key } => Request::KvGet {
+                resource_id: id,
+                key,
+            },
+            OwnDataOperation::Put { id, key, value } => Request::KvPut {
+                resource_id: id,
+                key,
+                value,
+            },
+            OwnDataOperation::Delete { id, key } => Request::KvDelete {
+                resource_id: id,
+                key,
+            },
+            OwnDataOperation::Seal { id, value } => Request::SealAppData {
+                resource_id: id,
+                value,
+            },
+            OwnDataOperation::Open { id, value } => Request::OpenAppData {
+                resource_id: id,
+                value,
+            },
+        }
+    }
+}
+
+/// Exact process-local lease; neither its descriptor nor a retirement handle
+/// is minted from a generic Provider request. State → lease lock order.
+pub(in crate::service) struct OwnDataOwner {
+    descriptor: OwnDataDescriptor,
+    account: String,
+    local: String,
+    open: AtomicBool,
+    gate: StdMutex<()>,
+}
+impl OwnDataOwner {
+    pub(in crate::service) fn permits(&self, app: &str, request: &Request) -> bool {
+        app == self.descriptor.namespace()
+            && matches!(request,Request::RegisterResource(reg)
+            if self.descriptor.registration_allowed(reg))
+    }
+    pub(in crate::service) fn app_record(&self) -> AppRecord {
+        AppRecord {
+            id: self.descriptor.namespace().into(),
+            display_name: self.descriptor.package.clone(),
+            protocols: vec![],
+        }
+    }
+    fn current(&self, service: &CenteralService, state: &ServiceState) -> Result<(), &'static str> {
+        if service.local_integrations.closed.load(Ordering::Acquire) {
+            return Err("Original Provider is closed");
+        }
+        self.descriptor.check_current(state, &self.account)?;
+        let mut current = state
+            .devices
+            .iter()
+            .filter(|row| row.current && !row.revoked);
+        if state.current_device_id != self.local
+            || current.next().map(|row| row.id.as_str()) != Some(self.local.as_str())
+            || current.next().is_some()
+        {
+            return Err("Own-data local device changed");
+        }
+        Ok(())
+    }
+}
+pub(in crate::service) fn check(
+    service: &CenteralService,
+    state: &ServiceState,
+    app: &str,
+) -> Result<(), &'static str> {
+    let _guard = admit(service, state, app)?;
+    Ok(())
+}
+pub(in crate::service) fn admit<'a>(
+    service: &'a CenteralService,
+    state: &ServiceState,
+    app: &str,
+) -> Result<Option<std::sync::MutexGuard<'a, ()>>, &'static str> {
+    let Some(owner) = service.local_own_data_owner.as_ref() else {
+        return if reserved_namespace(app) {
+            Err("Original application data owner unavailable")
+        } else {
+            Ok(None)
+        };
+    };
+    if owner.descriptor.namespace() != app {
+        return Err("Original application data owner changed");
+    }
+    let guard = owner
+        .gate
+        .lock()
+        .map_err(|_| "Original application data owner unavailable")?;
+    if !owner.open.load(Ordering::Acquire) {
+        return Err("Original application data owner retired");
+    }
+    owner.current(service, state)?;
+    Ok(Some(guard))
+}
+
+/// Held only by the actual platform FD worker; retirement never searches
+/// for or adopts a replacement lease.
+#[derive(Clone)]
+pub struct OwnDataRetirement(Arc<OwnDataOwner>);
+impl OwnDataRetirement {
+    pub fn retire(&self) {
+        // Linearize closure without blocking the Android owner callback.
+        // A queue commitment already holding admission remains its original
+        // operation and can report unknown; no later admission can enter.
+        self.0.open.store(false, Ordering::Release);
+    }
+}
+
+pub struct OwnDataExchange {
+    service: CenteralService,
+    owner: Arc<OwnDataOwner>,
+    local: String,
+}
+impl Drop for OwnDataExchange {
+    fn drop(&mut self) {
+        self.retirement().retire();
+    }
+}
+impl LocalIntegrationController {
+    /// Trusted same-process OS adapter only: actual installation identity
+    /// still checked by that adapter for this complete retained FD.
+    pub async fn open_own_data_exchange(
+        &self,
+        account: String,
+        principal: LocalPackagePrincipal,
+    ) -> Result<OwnDataExchange, String> {
+        let service = self
+            .service(false)
+            .map_err(|_| "Original Provider unavailable")?
+            .clone();
+        open(service, account, principal).await
+    }
+    /// In-process trusted platform registration only. Binder install/UID
+    /// epoch must be verified by the retained FGS before capture and take.
+    /// This cannot choose an app id or a foreign resource.
+    pub async fn subscribe_own_resource_wake(
+        &self, account: String, principal: LocalPackagePrincipal, id: String,
+    ) -> Result<OwnResourceWake, String> {
+        let service = self.service(false).map_err(|_| "Original Provider unavailable")?;
+        let descriptor = OwnDataDescriptor::from_principal(&principal)?;
+        let state = service.state.lock().await;
+        descriptor.check_current(&state, &account)?;
+        let resource = CenteralService::owned_resource_locked(&state, descriptor.namespace(), &id, &[ResourceKind::KeyValue])
+            .map_err(|_| "Original own-data resource unavailable")?;
+        if !descriptor.owns_resource(&state, &resource) { return Err("Original own-data resource changed".into()); }
+        let subscription = service.local_integrations.resource_wake.subscribe(&state, resource, false)?;
+        Ok(OwnResourceWake { subscription, principal, descriptor, account, provider: service.provider_write_generation.clone() })
+    }
+    pub async fn take_own_resource_wake(
+        &self, wake: &OwnResourceWake, principal: &LocalPackagePrincipal,
+    ) -> Result<bool, String> {
+        let service = self.service(false).map_err(|_| "Original Provider unavailable")?;
+        if &wake.principal != principal || service.provider_write_generation != wake.provider {
+            return Err("Original resource wake owner changed".into());
+        }
+        let state = service.state.lock().await;
+        wake.descriptor.check_current(&state, &wake.account)?;
+        Ok(wake.subscription.take_current(&state))
+    }
+}
+pub struct OwnResourceWake {
+    subscription: resource_wake::ResourceWakeSubscription,
+    principal: LocalPackagePrincipal,
+    descriptor: OwnDataDescriptor,
+    account: String,
+    provider: Arc<str>,
+}
+async fn open(
+    service: CenteralService,
+    account: String,
+    principal: LocalPackagePrincipal,
+) -> Result<OwnDataExchange, String> {
+    let descriptor = OwnDataDescriptor::from_principal(&principal)?;
+    open_descriptor(service,account,descriptor).await
+}
+#[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+pub(in crate::service) async fn open_desktop(
+    service:CenteralService,
+    identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity,
+)->Result<OwnDataExchange,String>{
+    let account=service.state.lock().await.local_public_key.clone();
+    open_descriptor(service,account,OwnDataDescriptor::desktop(identity)).await
+}
+async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor)->Result<OwnDataExchange,String>{
+    let local = {
+        let state = service.state.lock().await;
+        descriptor.check_current(&state, &account)?;
+        let mut current = state
+            .devices
+            .iter()
+            .filter(|row| row.current && !row.revoked);
+        let id = current
+            .next()
+            .ok_or("Own-data local device unavailable")?
+            .id
+            .clone();
+        if current.next().is_some() || state.current_device_id != id || !hex(&id, 64) {
+            return Err("Own-data local device unavailable".into());
+        }
+        id
+    };
+    let owner = Arc::new(OwnDataOwner {
+        descriptor,
+        account,
+        local: local.clone(),
+        open: AtomicBool::new(true),
+        gate: StdMutex::new(()),
+    });
+    service.local_own_data_owner = Some(owner.clone());
+    Ok(OwnDataExchange {
+        service,
+        owner,
+        local,
+    })
+}
+impl OwnDataExchange {
+    pub fn retirement(&self) -> OwnDataRetirement {
+        OwnDataRetirement(self.owner.clone())
+    }
+    async fn verify(&self) -> Result<(), String> {
+        let state = self.service.state.lock().await;
+        check(&self.service, &state, self.owner.descriptor.namespace())?;
+        if state
+            .devices
+            .iter()
+            .filter(|row| row.current && !row.revoked)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>()
+            != [self.local.as_str()]
+        {
+            return Err("Own-data local device changed".into());
+        }
+        Ok(())
+    }
+    async fn target(&self, id: &str) -> Result<KvMutationTarget, String> {
+        let state = self.service.state.lock().await;
+        let app = self.owner.descriptor.namespace();
+        check(&self.service, &state, app)?;
+        if !self.owner.descriptor.permits_resource(id) {
+            return Err("Own-data resource unavailable".into());
+        }
+        let registration = self
+            .service
+            .app_registration_binding(&state, app)
+            .map_err(|_| "Own-data registration changed")?
+            .ok_or("Own-data registration unavailable")?;
+        let resource =
+            CenteralService::owned_resource_locked(&state, app, id, &[ResourceKind::KeyValue])
+                .map_err(|_| "Own-data resource unavailable")?;
+        if !self.owner.descriptor.owns_resource(&state, &resource) {
+            return Err("Own-data resource binding changed".into());
+        }
+        Ok(KvMutationTarget {
+            registration,
+            resource,
+        })
+    }
+
+    /// ORE1 common local prelude; mode 0 identity only, mode 2 typed one-op.
+    /// No generic remote request, no arbitrary account/namespace, no repeat
+    /// after unknown. Values are opaque and bounded before writing.
+    pub async fn serve(self, io: &mut impl PasswordsTransport) -> Result<(), String> {
+        let closed = |_| "Resource exchange closed";
+        self.verify().await?;
+        io.check_live().map_err(closed)?;
+        resource_exchange::write_identity(io,&self.owner.account,&self.local)?;
+        let confirmed=resource_exchange::read_confirmation_checked(io,resource_exchange::ORDINARY_OWN_DATA,&self.owner.account,|original| original.check_live().map_err(closed))?;
+        io.check_live().map_err(closed)?;
+        if !confirmed{return Ok(());}
+        let op=resource_exchange::read_operation(io)?;
+        self.verify().await?;
+        io.check_live().map_err(closed)?;
+        let response = self.execute(op, io).await;
+        io.check_live().map_err(closed)?;
+        self.verify().await?;
+        let reply=match response{
+            Ok(OwnDataReply::Applied)=>resource_exchange::Reply::Applied,
+            Ok(OwnDataReply::Absent)=>resource_exchange::Reply::Absent,
+            Ok(OwnDataReply::Value(value))=>resource_exchange::Reply::Value(value),
+            Ok(OwnDataReply::Unknown)=>return Err("Own-data receipt unknown".into()),
+            Err(_)=>resource_exchange::Reply::Rejected,
+        };
+        resource_exchange::write_reply(io,&reply)?;
+        Ok(())
+    }
+    async fn execute(
+        &self,
+        op: OwnDataOperation,
+        io: &mut impl PasswordsTransport,
+    ) -> Result<OwnDataReply, String> {
+        let app = self.owner.descriptor.namespace();
+        match op {
+            OwnDataOperation::Roster => {
+                let state = self.service.state.lock().await;
+                let _admission = admit(&self.service, &state, app)?;
+                io.check_live().map_err(|_| "Own-data roster cancelled")?;
+                let mut seen = BTreeSet::new();
+                let mut active = BTreeSet::new();
+                for row in &state.devices {
+                    if !hex(&row.id, 64) || !seen.insert(row.id.as_str()) {
+                        return Err("Own-data roster invalid".into());
+                    }
+                    if !row.revoked {
+                        active.insert(row.id.as_str());
+                        if active.len() > 128 {
+                            return Err("Own-data roster limit".into());
+                        }
+                    }
+                }
+                if !active.contains(self.local.as_str()) {
+                    return Err("Own-data roster changed".into());
+                }
+                let mut value = Vec::with_capacity(2 + 64 * active.len());
+                value.extend_from_slice(&(active.len() as u16).to_be_bytes());
+                for id in active {
+                    value.extend_from_slice(id.as_bytes());
+                }
+                Ok(OwnDataReply::Value(value))
+            }
+            OwnDataOperation::Register { id, label } => {
+                let registration = self.owner.descriptor.registration(id, label);
+                if !self.owner.descriptor.registration_allowed(&registration) {
+                    return Err("Own-data registration refused".into());
+                }
+                let resource = match self
+                    .service
+                    .register_resource_bound(
+                        app,
+                        registration,
+                        None,
+                        || io.check_live().is_ok(),
+                    )
+                    .await
+                {
+                    Response::Resource(resource) => resource,
+                    Response::Error { code, .. }
+                        if matches!(
+                            code.as_str(),
+                            "resource_id"
+                                | "display_name"
+                                | "metadata"
+                                | "resource_scope"
+                                | "resource_conflict"
+                                | "resource_limit"
+                                | "app_limit"
+                        ) =>
+                    {
+                        return Err("Own-data registration refused".into());
+                    }
+                    _ => return Ok(OwnDataReply::Unknown),
+                };
+                let state = self.service.state.lock().await;
+                check(&self.service, &state, app)?;
+                if !self.owner.descriptor.owns_resource(&state, &resource) {
+                    return Err("Own-data resource binding changed".into());
+                }
+                Ok(OwnDataReply::Applied)
+            }
+            OwnDataOperation::Get { id, key } => {
+                let target = self.target(&id).await?;
+                match self
+                    .service
+                    .conditional_kv_read_full_owned(app, target, key, || io.check_live().is_ok())
+                    .await
+                {
+                    Response::ValueRange(value) => match value.value {
+                        None if value.total_size == 0 && value.content_hash.is_none() => {
+                            Ok(OwnDataReply::Absent)
+                        }
+                        Some(bytes)
+                            if bytes.len() as u64 == value.total_size
+                                && value.content_hash.as_deref()
+                                    == Some(hex::encode(Sha256::digest(&bytes)).as_str()) =>
+                        {
+                            Ok(OwnDataReply::Value(bytes))
+                        }
+                        _ => Err("Own-data snapshot invalid".into()),
+                    },
+                    _ => Err("Own-data snapshot unavailable".into()),
+                }
+            }
+            OwnDataOperation::Put { id, key, value } => {
+                self.mutate(&id, KvMutation::Put { key, value }, io).await
+            }
+            OwnDataOperation::Delete { id, key } => {
+                self.mutate(&id, KvMutation::Delete { key }, io).await
+            }
+            OwnDataOperation::Seal { id, value } => self.crypt(&id, value, true, io).await,
+            OwnDataOperation::Open { id, value } => self.crypt(&id, value, false, io).await,
+        }
+    }
+    async fn mutate(
+        &self,
+        id: &str,
+        mutation: KvMutation,
+        io: &mut impl PasswordsTransport,
+    ) -> Result<OwnDataReply, String> {
+        let target = self.target(id).await?;
+        match self
+            .service
+            .conditional_kv_mutation_owned(
+                self.owner.descriptor.namespace(),
+                target,
+                mutation,
+                || io.check_live().is_ok(),
+            )
+            .await
+        {
+            Response::KvMutation(KvMutationOutcome::Applied { .. }) => Ok(OwnDataReply::Applied),
+            Response::KvMutation(KvMutationOutcome::Rejected { .. }) => {
+                Err("Own-data mutation refused".into())
+            }
+            _ => Ok(OwnDataReply::Unknown),
+        }
+    }
+    async fn crypt(
+        &self,
+        id: &str,
+        value: Vec<u8>,
+        seal: bool,
+        io: &mut impl PasswordsTransport,
+    ) -> Result<OwnDataReply, String> {
+        let target = self.target(id).await?;
+        let state = self.service.state.lock().await;
+        let app = self.owner.descriptor.namespace();
+        io.check_live().map_err(|_| "Own-data owner changed")?;
+        let _guard = admit(&self.service, &state, app)?;
+        if self
+            .service
+            .app_registration_binding(&state, app)
+            .map_err(|_| "Own-data registration changed")?
+            .as_ref()
+            != Some(&target.registration)
+            || !state.resources.iter().any(|res| res == &target.resource)
+        {
+            return Err("Own-data resource changed".into());
+        }
+        let key = self
+            .service
+            .state_key
+            .as_ref()
+            .ok_or("Own-data key unavailable")?;
+        let key = derive_app_data_key(key, app, id);
+        let encoded = if seal {
+            seal_app_data(&key, value)
+        } else {
+            open_app_data(&key, value)
+        }?;
+        Ok(OwnDataReply::Value(encoded))
+    }
+}
+enum OwnDataReply {
+    Applied,
+    Absent,
+    Value(Vec<u8>),
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn principal(package: &str, signer: u8, uid: u32) -> LocalPackagePrincipal {
+        LocalPackagePrincipal {
+            package_name: package.into(),
+            uid,
+            signer_sha256: vec![char::from(signer).to_string().repeat(64)],
+        }
+    }
+    fn frame(op: u8, fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![op];
+        for field in fields {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+    #[test]
+    fn wikidict_pinned_original_scope_no_alias_or_marker_rewrite() {
+        let mut pinned = principal(WIKIDICT_NAMESPACE, b'a', 12345);
+        assert!(OwnDataDescriptor::from_principal(&pinned).is_err());
+        pinned.signer_sha256 = [WIKIDICT_SIGNER.to_string()].into_iter().collect();
+        let descriptor = OwnDataDescriptor::from_principal(&pinned).unwrap();
+        assert_eq!(descriptor.namespace(), WIKIDICT_NAMESPACE);
+        assert!(reserved_namespace(WIKIDICT_NAMESPACE));
+        let reg = descriptor.registration(WIKIDICT_RESOURCE.into(), "Learning".into());
+        assert!(descriptor.registration_allowed(&reg));
+        assert_eq!(reg.metadata.len(), 1);
+        assert!(!descriptor.registration_allowed(&descriptor.registration("account-only-v1:other".into(), "Learning".into())));
+        assert!(!descriptor.registration_allowed(&descriptor.registration(WIKIDICT_RESOURCE.into(), "Other".into())));
+    }
+    #[test]
+    fn stable_signer_namespace_no_uid_or_claimed_app_alias() {
+        let first =
+            OwnDataDescriptor::from_principal(&principal("dev.unknown", b'a', 12345)).unwrap();
+        let linked =
+            OwnDataDescriptor::from_principal(&principal("dev.unknown", b'a', 23456)).unwrap();
+        let new_signer =
+            OwnDataDescriptor::from_principal(&principal("dev.unknown", b'b', 12345)).unwrap();
+        let other =
+            OwnDataDescriptor::from_principal(&principal("dev.foreign", b'a', 12345)).unwrap();
+        assert_eq!(first, linked);
+        assert_eq!(first.namespace(), new_signer.namespace());
+        assert_ne!(first.binding, new_signer.binding);
+        assert_ne!(first.namespace(), other.namespace());
+        for reserved in [
+            "dev.mypass",
+            "dev.mykb",
+            "org.smallthingz.mypass",
+            "com.smallthingz.centeral.files",
+            "owned-app-v1:x",
+            "../dev.foreign",
+        ] {
+            assert!(OwnDataDescriptor::from_principal(&principal(reserved, b'a', 12345)).is_err());
+        }
+        let mut state = ServiceState {
+            local_public_key: "c".repeat(64),
+            ..Default::default()
+        };
+        assert!(first.check_current(&state, &"c".repeat(64)).is_ok());
+        assert!(first.check_current(&state, &"d".repeat(64)).is_err());
+        state.apps.push(AppRecord {
+            id: "dev.unknown".into(),
+            display_name: "Old".into(),
+            protocols: vec![],
+        });
+        assert!(first.check_current(&state, &"c".repeat(64)).is_err());
+        state.apps.clear();
+        let record = ResourceRecord {
+            key: ResourceKey {
+                app_id: first.namespace().into(),
+                resource_id: "account-only-v1:settings".into(),
+            },
+            display_name: "Settings".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: "e".repeat(64),
+            metadata: first
+                .registration("account-only-v1:settings".into(), "Settings".into())
+                .metadata,
+        };
+        state
+            .resource_owners
+            .insert(resource_entity_id(&record.key), "c".repeat(64));
+        state.resources.push(record);
+        state.apps.push(AppRecord {
+            id: first.namespace().into(),
+            display_name: first.package.clone(),
+            protocols: vec![],
+        });
+        assert!(first.check_current(&state, &"c".repeat(64)).is_ok());
+        assert!(new_signer.check_current(&state, &"c".repeat(64)).is_err());
+        state.apps[0].protocols.push("privileged".into());
+        assert!(first.check_current(&state, &"c".repeat(64)).is_err());
+    }
+    #[test]
+    fn bounded_typed_grammar_and_opaque_payload() {
+        let owner =
+            OwnDataDescriptor::from_principal(&principal("dev.unknown", b'a', 12345)).unwrap();
+        let put = frame(3, &[b"settings", b"one", b"\0\xff\x80"]);
+        let op = OwnDataOperation::decode(&mut put.as_slice()).unwrap();
+        assert!(
+            matches!(owner.request(op),Request::KvPut{resource_id,key,value} if resource_id=="account-only-v1:settings"&&key=="one"&&value==[0,255,128])
+        );
+        let registration = frame(1, &[b"settings", b"Settings"]);
+        let op = OwnDataOperation::decode(&mut registration.as_slice()).unwrap();
+        assert!(
+            matches!(owner.request(op),Request::RegisterResource(reg) if reg.kind==ResourceKind::KeyValue&&reg.metadata.get(OWNER_MARKER)==Some(&owner.binding)&&reg.metadata.len()==2)
+        );
+        for invalid in [
+            frame(8, &[]),
+            frame(1, &[b"../dev.mypass", b"vault"]),
+            frame(2, &[b"account-only-v1:mypass", b"one"]),
+            frame(3, &[b"settings", b"one"]),
+        ] {
+            assert!(OwnDataOperation::decode(&mut invalid.as_slice()).is_err());
+        }
+        let mut oversized = frame(3, &[b"settings", b"one"]);
+        oversized.extend_from_slice(&((MAX_LOCAL_BINARY_PAYLOAD_BYTES + 1) as u32).to_be_bytes());
+        assert!(OwnDataOperation::decode(&mut oversized.as_slice()).is_err());
+        let value = vec![0xa5; MAX_LOCAL_BINARY_PAYLOAD_BYTES];
+        let valid = frame(3, &[b"settings", b"one", &value]);
+        assert!(
+            matches!(owner.request(OwnDataOperation::decode(&mut valid.as_slice()).unwrap()),Request::KvPut{value:actual,..} if actual==value)
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_owned_fd_real_storage_raw_spoof_and_epoch_retirement() {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+        struct Socket(UnixStream);
+        impl Read for Socket {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(b)
+            }
+        }
+        impl Write for Socket {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl PasswordsTransport for Socket {
+            fn check_live(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        async fn exchange(
+            service: &CenteralService,
+            principal: LocalPackagePrincipal,
+            command: Option<Vec<u8>>,
+            retire: bool,
+        ) -> (Vec<u8>, Result<(), String>) {
+            let exchange = open(service.clone(), "a".repeat(64), principal)
+                .await
+                .unwrap();
+            let retirement = exchange.retirement();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            for stream in [&client, &server] {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+            }
+            let runtime = tokio::runtime::Handle::current();
+            let worker = tokio::task::spawn_blocking(move || {
+                runtime.block_on(exchange.serve(&mut Socket(server)))
+            });
+            let request = tokio::task::spawn_blocking(move || {
+                let mut header = [0; 132];
+                client.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4], b"ORE1");
+                assert_eq!(&header[4..68], &[b'a'; 64]);
+                assert_eq!(&header[68..], &[b'b'; 64]);
+                if retire {
+                    retirement.retire();
+                }
+                if let Some(command) = command {
+                    client.write_all(&[2]).unwrap();
+                    client.write_all(&[b'a'; 64]).unwrap();
+                    client
+                        .write_all(&(command.len() as u32).to_be_bytes())
+                        .unwrap();
+                    client.write_all(&command).unwrap();
+                } else {
+                    client.write_all(&[0]).unwrap();
+                }
+                let mut out = Vec::new();
+                if let Err(error) = client.read_to_end(&mut out) {
+                    assert!(out.is_empty() && error.kind() == std::io::ErrorKind::ConnectionReset);
+                }
+                out
+            });
+            let result = request.await.unwrap();
+            (result, worker.await.unwrap())
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let service =
+            CenteralService::open_with_state_key(directory.path().to_path_buf(), Some([7; 32]))
+                .unwrap();
+        let checked = AssertUnwindSafe(async {
+            service.set_local_public_key("a".repeat(64)).await.unwrap();
+            {
+                let mut state = service.state.lock().await;
+                state.current_device_id = "b".repeat(64);
+                state.devices = vec![DeviceRecord {
+                    id: "b".repeat(64),
+                    name: "Owned".into(),
+                    platform: "test".into(),
+                    added_at: 1,
+                    last_seen_at: 1,
+                    current: true,
+                    revoked: false,
+                }];
+                service.persist(&state).unwrap();
+            }
+            let app = principal("dev.unknown", b'a', 12345);
+            let descriptor = OwnDataDescriptor::from_principal(&app).unwrap();
+            let (out, result) = exchange(&service, app.clone(), None, false).await;
+            assert!(out.is_empty() && result.is_ok());
+            assert!(service.state.lock().await.apps.is_empty());
+            let (roster, result) = exchange(&service, app.clone(), Some(vec![7]), false).await;
+            assert!(result.is_ok());
+            let mut expected = vec![2, 0, 0, 0, 66, 0, 1];
+            expected.extend_from_slice(&[b'b'; 64]);
+            assert_eq!(roster, expected);
+            assert!(service.state.lock().await.apps.is_empty());
+            assert!(matches!(
+                service
+                    .handle(
+                        descriptor.namespace(),
+                        Request::RegisterResource(
+                            descriptor
+                                .registration("account-only-v1:settings".into(), "Fake".into())
+                        )
+                    )
+                    .await,
+                Response::Error { .. }
+            ));
+            let (out, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(1, &[b"settings", b"Settings"])),
+                false,
+            )
+            .await;
+            assert_eq!(out, [1]);
+            assert!(result.is_ok());
+            let first = {
+                let state = service.state.lock().await;
+                descriptor.check_current(&state, &"a".repeat(64)).unwrap();
+                assert_eq!(state.apps.len(), 1);
+                assert_eq!(state.resources.len(), 1);
+                state.resources[0].clone()
+            };
+            assert!(
+                open(
+                    service.clone(),
+                    "a".repeat(64),
+                    principal("dev.unknown", b'f', 12345)
+                )
+                .await
+                .is_err()
+            );
+            assert!(matches!(
+                service
+                    .handle(
+                        descriptor.namespace(),
+                        Request::KvGet {
+                            resource_id: first.key.resource_id.clone(),
+                            key: "one".into()
+                        }
+                    )
+                    .await,
+                Response::Error { .. }
+            ));
+            let data = vec![0xa5; MAX_LOCAL_BINARY_PAYLOAD_BYTES];
+            let (out, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(3, &[b"settings", b"one", &data])),
+                false,
+            )
+            .await;
+            assert_eq!(out, [1]);
+            assert!(result.is_ok());
+            let (out, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(2, &[b"settings", b"one"])),
+                false,
+            )
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(out[0], 2);
+            assert_eq!(
+                u32::from_be_bytes(out[1..5].try_into().unwrap()) as usize,
+                data.len()
+            );
+            assert_eq!(&out[5..], data);
+            let before = service.state.lock().await.kv_revision_sequences.clone();
+            let before_mutation = service
+                .state
+                .lock()
+                .await
+                .resource_mutation_sequences
+                .clone();
+            // This callback runs at the real shared actor's last admission
+            // point, not merely when the command was parsed.
+            struct CommitProbe<'a> {
+                service: &'a CenteralService,
+                reject: bool,
+                checks: usize,
+                held: Vec<crate::backend::PreparedCompletionAppend>,
+            }
+            impl Read for CommitProbe<'_> {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    unreachable!("no transport read during commitment")
+                }
+            }
+            impl Write for CommitProbe<'_> {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    unreachable!("no response during commitment")
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    unreachable!("no response during commitment")
+                }
+            }
+            impl PasswordsTransport for CommitProbe<'_> {
+                fn check_live(&mut self) -> std::io::Result<()> {
+                    self.checks += 1;
+                    if self.reject {
+                        return Err(std::io::Error::other("original OS epoch changed"));
+                    }
+                    while let Ok(slot) = self.service.backends.try_prepare_completion_append(
+                        PathBuf::from("synthetic-uncommitted-own-data"),
+                        vec![1],
+                    ) {
+                        self.held.push(slot);
+                        assert!(self.held.len() <= 64);
+                    }
+                    assert_eq!(self.held.len(), 64);
+                    Ok(())
+                }
+            }
+            for reject in [true, false] {
+                let actor = open(service.clone(), "a".repeat(64), app.clone())
+                    .await
+                    .unwrap();
+                let mut probe = CommitProbe {
+                    service: &service,
+                    reject,
+                    checks: 0,
+                    held: vec![],
+                };
+                let outcome = actor
+                    .execute(
+                        OwnDataOperation::Put {
+                            id: first.key.resource_id.clone(),
+                            key: "one".into(),
+                            value: b"must not append".to_vec(),
+                        },
+                        &mut probe,
+                    )
+                    .await;
+                assert!(outcome.is_err());
+                assert_eq!(probe.checks, 1);
+                drop(probe);
+                drop(actor);
+                let state = service.state.lock().await;
+                assert_eq!(state.kv_revision_sequences, before);
+                assert_eq!(state.resource_mutation_sequences, before_mutation);
+            }
+            let (out, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(3, &[b"settings", b"one", b"retired"])),
+                true,
+            )
+            .await;
+            assert!(out.is_empty() && result.is_err());
+            assert_eq!(service.state.lock().await.kv_revision_sequences, before);
+            let mut malformed = frame(3, &[b"settings", b"one", b"bad"]);
+            malformed.push(0);
+            let (out, result) = exchange(&service, app.clone(), Some(malformed), false).await;
+            assert!(out.is_empty() && result.is_err());
+            assert_eq!(service.state.lock().await.kv_revision_sequences, before);
+            // Existing vetted account-only sealing, not an extra transport.
+            let (sealed, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(5, &[b"settings", b"opaque"])),
+                false,
+            )
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(sealed[0], 2);
+            let (opened, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(6, &[b"settings", &sealed[5..]])),
+                false,
+            )
+            .await;
+            assert!(result.is_ok());
+            assert_eq!(&opened[5..], b"opaque");
+            let (out, result) = exchange(
+                &service,
+                app.clone(),
+                Some(frame(4, &[b"settings", b"one"])),
+                false,
+            )
+            .await;
+            assert_eq!(out, [1]);
+            assert!(result.is_ok());
+            let (out, result) =
+                exchange(&service, app, Some(frame(2, &[b"settings", b"one"])), false).await;
+            assert_eq!(out, [3]);
+            assert!(result.is_ok());
+            let state = service.state.lock().await;
+            assert_eq!(state.resources, [first]);
+            assert_eq!(state.apps.len(), 1);
+        })
+        .catch_unwind()
+        .await;
+        service.local_integrations.shutdown().await.unwrap();
+        service.controlled.stop();
+        service.relay_tasks.close();
+        service.pairing_invite_tasks.close();
+        service.controlled.join().await;
+        service.relay_tasks.shutdown().await;
+        service.pairing_invite_tasks.shutdown().await;
+        service.backends.shutdown().await.unwrap();
+        if let Err(error) = checked {
+            std::panic::resume_unwind(error);
+        }
+    }
+}

@@ -29,6 +29,7 @@ pub mod managed_sync;
 pub mod native_folder_session;
 pub mod protocol;
 pub mod publication_lease;
+pub mod resource_exchange;
 pub mod subnet;
 pub mod sync_point;
 pub mod terminal_stream;
@@ -38,6 +39,9 @@ pub mod vpn_packet_lane;
 pub use forward_lease::OwnedLocalForward;
 pub use publication_lease::OwnedTunnelPublication;
 mod server;
+mod owned_resource_unix;
+#[cfg(all(target_os="linux",feature="owned-resource-unix"))]
+pub use owned_resource_unix::{OwnedResourceConnection,socket_path as owned_resource_socket_path};
 
 pub use client::Client;
 pub use error::{Error, Result};

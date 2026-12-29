@@ -1526,3 +1526,247 @@ async fn actual_typed_bridge_writes_once_after_legacy_duplex_and_refuses_partial
         std::panic::resume_unwind(error);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neutral_exchange_confirms_identity_before_read_and_never_adopts_replacement() {
+    use super::super::passwords_bridge::{PasswordsTransport, open_exchange};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    struct Socket(UnixStream, Arc<AtomicBool>);
+    impl Read for Socket {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(out)
+        }
+    }
+    impl Write for Socket {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl PasswordsTransport for Socket {
+        fn check_live(&mut self) -> std::io::Result<()> {
+            if self.1.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("original owner retired"))
+            }
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let service = CenteralService::open(directory.path().to_path_buf()).unwrap();
+    let checked = AssertUnwindSafe(async {
+        let policy = fixture(&service).await;
+        let _scoped = scoped(&service, &policy).await;
+        let local = "b".repeat(64);
+        put_desktop(&service, &local, b"seed").await;
+        let before = clocks(&service).await;
+        let auth = || LocalPackageAuthorization {
+            principal: policy.principal(),
+            policy: Some(policy.clone()),
+        };
+        let resource = {
+            let state = service.state.lock().await;
+            CenteralService::owned_resource_locked(
+                &state,
+                WIRE_APP,
+                RESOURCE,
+                &[ResourceKind::KeyValue],
+            )
+            .unwrap()
+        };
+        for action in 0..7 {
+            // Identity-only and invalid modes must finish even while real
+            // materialization's original resource lifecycle gate is held.
+            let held = if action < 5 {
+                Some(
+                    service
+                        .resource_lifecycle_lock(&storage_id(&resource.key))
+                        .lock_owned()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let exchange = open_exchange(service.clone(), policy.account_id.clone(), auth())
+                .await
+                .unwrap();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            for stream in [&client, &server] {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+            }
+            let live = Arc::new(AtomicBool::new(true));
+            let owner = live.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let worker = tokio::task::spawn_blocking(move || {
+                runtime.block_on(exchange.serve_owned_resource(&mut Socket(server, owner)))
+            });
+            let request = tokio::task::spawn_blocking(move || {
+                let mut header = [0; 132];
+                client.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4], b"ORE1");
+                assert_eq!(&header[4..68], &[b'a'; 64]);
+                assert_eq!(&header[68..], &[b'b'; 64]);
+                match action {
+                    0 => client.write_all(&[0]).unwrap(),
+                    1 => client.write_all(&[9]).unwrap(),
+                    2 => {
+                        client.write_all(&[1]).unwrap();
+                        client.write_all(&[b'f'; 64]).unwrap();
+                    }
+                    3 => {
+                        client.write_all(&[1]).unwrap();
+                        client.write_all(b"short").unwrap();
+                        client.shutdown(std::net::Shutdown::Write).unwrap();
+                    }
+                    4 => {
+                        live.store(false, Ordering::SeqCst);
+                        client.write_all(&[1]).unwrap();
+                    }
+                    5 | 6 => {
+                        client.write_all(&[1]).unwrap();
+                        client.write_all(&[b'a'; 64]).unwrap();
+                        let mut len = [0; 4];
+                        client.read_exact(&mut len).unwrap();
+                        assert_eq!(u32::from_be_bytes(len), 4);
+                        let mut writer = [0; 64];
+                        client.read_exact(&mut writer).unwrap();
+                        assert_eq!(&writer, &[b'b'; 64]);
+                        let mut seed = [0; 4];
+                        client.read_exact(&mut seed).unwrap();
+                        assert_eq!(&seed, b"seed");
+                        client.read_exact(&mut len).unwrap();
+                        assert_eq!(len, [0; 4]);
+                        if action == 5 {
+                            client
+                                .write_all(&((MAX_VALUE_BYTES + 1) as u32).to_be_bytes())
+                                .unwrap();
+                        } else {
+                            client
+                                .write_all(&(MAX_VALUE_BYTES as u32).to_be_bytes())
+                                .unwrap();
+                            client.write_all(&vec![0xa5; MAX_VALUE_BYTES]).unwrap();
+                            let mut ack = [0];
+                            client.read_exact(&mut ack).unwrap();
+                            assert_eq!(ack, [1]);
+                            return;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let mut trailing = [0];
+                assert_eq!(
+                    client.read(&mut trailing).unwrap(),
+                    0,
+                    "refusal/identity must not emit data or ACK"
+                );
+            });
+            let client_result = request.await;
+            drop(held);
+            client_result.unwrap();
+            let result = worker.await.unwrap();
+            if action == 0 || action == 6 {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.is_err());
+            }
+            if action < 6 {
+                assert_eq!(clocks(&service).await, before);
+                assert_eq!(
+                    actual_writer(&service, &local).await.value,
+                    Some(b"seed".to_vec())
+                );
+            } else {
+                assert_eq!(
+                    actual_writer(&service, &local).await.value,
+                    Some(vec![0xa5; MAX_VALUE_BYTES])
+                );
+                assert_eq!(
+                    clocks(&service).await,
+                    (before.0.map(|n| n + 1), before.1.map(|n| n + 1))
+                );
+            }
+        }
+    })
+    .catch_unwind()
+    .await;
+    close(service).await;
+    if let Err(error) = checked {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn local_resume_and_identity_do_not_require_peer_resource_but_mode_one_still_does(){
+    use super::super::passwords_bridge::{open_local_dialogue,PasswordsTransport};
+    use std::{io::{Read,Write},os::unix::net::UnixStream,time::Duration};
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    struct Socket(UnixStream,Arc<AtomicUsize>,bool);
+    impl Read for Socket{fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{self.0.read(b)}}
+    impl Write for Socket{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.write(b)}fn flush(&mut self)->std::io::Result<()>{self.0.flush()}}
+    impl PasswordsTransport for Socket{
+        fn check_live(&mut self)->std::io::Result<()>{Ok(())}
+        fn write_local_resume_receipt(&mut self)->std::io::Result<bool>{
+            self.1.fetch_add(1,Ordering::SeqCst);
+            if !self.2{return Ok(false);}
+            // Synthetic local callback marker only; production actual random
+            // nonce is written by the original Kotlin secure screen owner.
+            let mut receipt=[0x7a;33];receipt[0]=1;
+            self.0.write_all(&receipt)?;self.0.flush()?;Ok(true)
+        }
+    }
+    let directory=tempfile::tempdir().unwrap();
+    let service=CenteralService::open(directory.path().to_path_buf()).unwrap();
+    let checked=AssertUnwindSafe(async{
+        service.set_local_public_key("a".repeat(64)).await.unwrap();
+        {
+            let mut state=service.state.lock().await;
+            state.current_device_id="b".repeat(64);
+            state.devices=vec![device(&"b".repeat(64),true,false)];
+            service.persist(&state).unwrap();
+        }
+        let calls=Arc::new(AtomicUsize::new(0));
+        for (mode,available,valid_account) in [(0,false,true),(3,true,true),(3,false,true),(3,true,false),(1,true,true),(2,true,true)]{
+            let auth=LocalPackageAuthorization{principal:principal(),policy:None};
+            let exchange=open_local_dialogue(service.clone(),"a".repeat(64),auth).await.unwrap();
+            let (mut client,server)=UnixStream::pair().unwrap();
+            for stream in [&client,&server]{stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();}
+            let runtime=tokio::runtime::Handle::current();let observed=calls.clone();
+            let worker=tokio::task::spawn_blocking(move||runtime.block_on(exchange.serve(&mut Socket(server,observed,available))));
+            let request=tokio::task::spawn_blocking(move||{
+                let mut header=[0;132];client.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4],b"ORE1");assert_eq!(&header[4..68],&[b'a';64]);assert_eq!(&header[68..],&[b'b';64]);
+                let mut confirmation=vec![mode];
+                if mode!=0{confirmation.extend_from_slice(&[if valid_account{b'a'}else{b'f'};64]);}
+                client.write_all(&confirmation).unwrap();
+                let mut reply=Vec::new();if let Err(error)=client.read_to_end(&mut reply){assert!(reply.is_empty()&&error.kind()==std::io::ErrorKind::ConnectionReset);}
+                reply
+            });
+            let reply=request.await.unwrap();let result=worker.await.unwrap();
+            if mode==0{assert!(result.is_ok()&&reply.is_empty());}
+            else if mode==3&&valid_account{
+                assert!(result.is_ok());
+                if available{assert_eq!(reply.len(),33);assert_eq!(reply[0],1);assert_eq!(&reply[1..],&[0x7a;32]);}
+                else{assert_eq!(reply,[0]);}
+            }else{assert!(result.is_err()&&reply.is_empty());}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),2);
+        let state=service.state.lock().await;
+        assert!(state.resources.is_empty()&&state.kv_revision_sequences.is_empty()&&state.resource_mutation_sequences.is_empty());
+    }).catch_unwind().await;
+    close(service).await;
+    if let Err(error)=checked{std::panic::resume_unwind(error);}
+}

@@ -236,6 +236,21 @@ impl OwnDataExchange {
         else {
             return Err("Original Control portable snapshot unavailable".into());
         };
+        self.finish_control_snapshot(target, &key, snapshot, io).await
+    }
+
+    // The full snapshot was materialized under the exact original target,
+    // owner and resource lifecycle guard. Its immutable bytes are the
+    // read's linearization point; a later replicated write does not
+    // retroactively invalidate this read. Authorization remains live
+    // through account key use and final delivery.
+    async fn finish_control_snapshot(
+        &self,
+        target: &KvMutationTarget,
+        key: &str,
+        snapshot: centeral_sdk::ValueRange,
+        io: &mut impl PasswordsTransport,
+    ) -> Result<Reply, String> {
         let Some(sealed) = snapshot.value else {
             if snapshot.total_size != 0 || snapshot.content_hash.is_some() {
                 return Err("Original Control portable snapshot invalid".into());
@@ -255,33 +270,11 @@ impl OwnDataExchange {
             return Err("Original Control portable snapshot invalid".into());
         }
         let opened = self.control_crypt(target, sealed, false, io).await?;
-        // The legacy seal key is account/resource-ID scoped. Even if the
-        // same key opens ciphertext, after opening verify the original
-        // target and complete content hash/size with the guarded metadata
-        // admission. Never return bytes under a replacement value/target.
-        let Response::ValueRange(now) = self
-            .service
-            .conditional_kv_read_range_owned(
-                CONTROL_APP,
-                target.clone(),
-                key.clone(),
-                0,
-                0,
-                Some(hash.clone()),
-                || io.check_live().is_ok(),
-            )
-            .await
-        else {
-            return Err("Original Control portable snapshot changed".into());
-        };
-        if now.content_hash.as_deref() != Some(hash.as_str())
-            || now.total_size != size
-            || now.value.as_ref().is_none_or(|bytes| !bytes.is_empty())
-        {
-            return Err("Original Control portable snapshot changed".into());
-        }
+        // Recheck the original authority, not the current value. Returning
+        // a previously admitted immutable snapshot is valid even when a
+        // later writer has already committed a different value.
         self.verify_control_target(target, io).await?;
-        Ok(Reply::Value(control_open_envelope(&key, opened)?))
+        Ok(Reply::Value(control_open_envelope(key, opened)?))
     }
 
     async fn control_write(
@@ -588,6 +581,35 @@ mod tests {
                     .unwrap(),
                 Reply::Value(value)
             );
+            // Deterministic actual backend race: capture a real guarded,
+            // complete immutable snapshot, then commit a different actual
+            // value before completing that same original read. The old
+            // second hash lookup rejects this exact interleaving.
+            let Response::ValueRange(snapshot)=actor.service
+                .conditional_kv_read_full_owned(CONTROL_APP,target.clone(),local_key.clone(),||true).await
+            else { panic!("original complete snapshot unavailable"); };
+            let original_hash=snapshot.content_hash.clone().expect("actual snapshot digest");
+            assert_eq!(actor.control_write(&target,local_key.clone(),vec![],&mut living()).await.unwrap(),Reply::Applied);
+            assert!(matches!(
+                actor.service.conditional_kv_read_range_owned(CONTROL_APP,target.clone(),local_key.clone(),0,0,Some(original_hash),||true).await,
+                Response::Error{code,..} if code=="snapshot_changed"
+            ));
+            assert_eq!(
+                actor.finish_control_snapshot(&target,&local_key,snapshot,&mut living()).await.unwrap(),
+                Reply::Value(vec![0x5a;CONTROL_CHUNK_BYTES])
+            );
+            assert_eq!(
+                actor.control_read(&target,local_key.clone(),&mut living()).await.unwrap(),
+                Reply::Value(vec![])
+            );
+            let Response::ValueRange(stale_snapshot)=actor.service
+                .conditional_kv_read_full_owned(CONTROL_APP,target.clone(),local_key.clone(),||true).await
+            else { panic!("original stale snapshot fixture unavailable"); };
+            let Response::ValueRange(retiring_snapshot)=actor.service
+                .conditional_kv_read_full_owned(CONTROL_APP,target.clone(),local_key.clone(),||true).await
+            else { panic!("original retiring snapshot fixture unavailable"); };
+            assert!(actor.finish_control_snapshot(&target,&local_key,retiring_snapshot,&mut Live{checks:0,reject_at:Some(1)}).await.is_err());
+
             let before = service.state.lock().await.kv_revision_sequences.clone();
             let before_mutation = service
                 .state
@@ -634,6 +656,7 @@ mod tests {
                     .await
                     .is_err()
             );
+            assert!(actor.finish_control_snapshot(&target,&local_key,stale_snapshot,&mut living()).await.is_err());
             let changed = actor
                 .control_write(&target, local_key.clone(), b"stale".to_vec(), &mut living())
                 .await;

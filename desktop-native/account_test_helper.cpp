@@ -27,15 +27,23 @@ int main(int argc,char **argv) {
             {"requests",QJsonArray{QJsonObject{{"id","request-review"},{"name","Pending fixture"},{"platform","android"},{"short","012345"}}}}};
     } else if(req.value("owner")!="synthetic-owner")return 3;
     else if(op=="invite")answer={{"code","owned-test-invite"},{"expires_ms",QDateTime::currentMSecsSinceEpoch()+10000}};
-    else if(op=="apps") {
+    else if(op=="registrations") {
         if(qgetenv("CENTERAL_TEST_APP_RESPONSE")!="missing") {
             QJsonArray rows;
             rows.append(QJsonObject{{"id","android.only"},{"display_name","Same"},
                 {"resources",QJsonArray{QJsonObject{{"display_name","Fixture database"},{"kind","key_value"}}}}});
             rows.append(QJsonObject{{"id","desktop.other"},{"display_name","Same"},
                 {"resources",QJsonArray{QJsonObject{{"display_name","Fixture log"},{"kind","append_only_log"}}}}});
-            answer.insert("personal_apps",rows);
+            for(int i=0;i<rows.size();++i) {
+                auto row=rows[i].toObject();
+                row.insert("registration","fixture-"+row["id"].toString());
+                rows[i]=row;
+            }
+            answer.insert("registered_apps",rows);
         }
+    }
+    else if(op=="removeapp") {
+        if(req["id"]!="desktop.other"||req["registration"]!="fixture-desktop.other")return 5;
     }
     else if(op!="rename"&&op!="deny"&&op!="accept"&&op!="revoke")return 4;
     const auto bytes=QJsonDocument(answer).toJson(QJsonDocument::Compact)+'\n';

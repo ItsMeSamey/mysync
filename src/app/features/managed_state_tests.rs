@@ -295,10 +295,61 @@ fn peer_completion(ticket: Ticket, result: PeerResult) -> Completion {
     }
 }
 
+fn peer_request(row: &Attachment) -> ManagedSyncRequestRecord {
+    use centeral_sdk::managed_sync::{ManagedFolderDescriptor, ManagedSyncIntent, ManagedSyncOperationId, ManagedSyncMode};
+    use centeral_sdk::protocol::{ResourceKey, ResourceKind, ResourceRecord};
+    let set_id = row.sync_point_id.clone();
+    ManagedSyncRequestRecord {
+        app_id: row.application_id.clone(),
+        operation_id: ManagedSyncOperationId {
+            namespace: "d".repeat(32),
+            sequence: 1,
+        },
+        intent: ManagedSyncIntent {
+            expected_account: row.account_id.clone(),
+            descriptor: ManagedFolderDescriptor::CenteralSyncV1 {
+                set_id: set_id.clone(),
+                name: "Browser files".into(),
+            },
+            expected_bundle: [
+                ("files", ResourceKind::Hyperdrive),
+                ("manifest", ResourceKind::KeyValue),
+                ("entries", ResourceKind::AppendOnlyLog),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (suffix, kind))| ResourceRecord {
+                key: ResourceKey {
+                    app_id: row.application_id.clone(),
+                    resource_id: format!("sync/{set_id}/{suffix}"),
+                },
+                display_name: suffix.into(),
+                kind,
+                public_key: format!("{:064x}", index + 1),
+                metadata: std::collections::BTreeMap::from([
+                    ("centeralsync.set_id".into(), set_id.clone()),
+                    ("centeralsync.alpha".into(), "true".into()),
+                ]),
+            })
+            .collect(),
+            suggested_name: "Browser files".into(),
+        },
+        revision: row.revision,
+        status: ManagedSyncStatus::Approved,
+        attachment_id: Some(row.id.clone()),
+        selected_mode: Some(ManagedSyncMode::SendReceive),
+    }
+}
+
 fn checking_peer() -> (State, Attachment, Ticket, PeerCandidate) {
-    let mut state =
-        crate::app::features::managed_files_view::local_report_render_fixture("completed");
-    let row = state.attachments()[0].clone();
+    let mut state = State::default();
+    let mut row = row(&"a".repeat(64));
+    row.sync_point_id = row.set.as_ref().unwrap().id.clone();
+    state.set_context(Some(context(&row.account_id, 1)));
+    let ticket = state.admit(Action::Refresh).unwrap();
+    let mut refreshed = completion(ticket, row.clone());
+    refreshed.snapshot.as_mut().unwrap().requests.push(peer_request(&row));
+    state.finish(refreshed);
     assert!(state.peer_control(&PeerAction::Toggle(Box::new(row.clone()))));
     let inventory = state
         .admit(Action::Peer(state.peer_inventory(&row).unwrap()))

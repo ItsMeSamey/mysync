@@ -37,7 +37,26 @@ async fn exercise(helper:&Path,base:&Path,public:&str)->Result<(),String>{
     std::fs::rename(&held,&registry).map_err(|e|e.to_string())?;
     let missing=missing?;
     if !missing["error"].is_string()||missing.get("personal_apps").is_some(){return Err("missing actual account registry produced fake empty inventory".into());}
-    println!("ACTUAL_ACCOUNT_HELPER_LAYOUT metadata, genuine empty, wrong owner and missing exact account root PASS");
+    let id="org.smallthingz.synthetic.no-resources";
+    let second=Client::connect(id).await.map_err(|e|e.to_string())?;
+    second.register_app("Owned Android-only fixture",vec![]).await.map_err(|e|e.to_string())?;
+    let owner=call(helper,json!({"op":"status"}))?["owner"].clone();
+    let listed=call(helper,json!({"op":"registrations","owner":owner}))?;
+    let apps=listed["registered_apps"].as_array().ok_or("missing registrations")?;
+    let registration=apps.iter().find(|app|app["id"]==id).ok_or("resource-free app missing")?["registration"].clone();
+    if registration.as_str().map(str::len)!=Some(64) {return Err("registration binding missing".into())}
+    let mut remove=json!({"op":"removeapp","id":id,"owner":owner,"registration":"stale"});
+    if !call(helper,remove.clone())?["error"].is_string(){return Err("stale binding accepted".into())}
+    remove["registration"]=registration;
+    if call(helper,remove.clone())?!=json!({}){return Err("reviewed removal rejected".into())}
+    let owner=call(helper,json!({"op":"status"}))?["owner"].clone();
+    if call(helper,json!({"op":"apps","owner":owner}))?["personal_apps"]!=expected{return Err("unrelated application changed".into())}
+    let listed=call(helper,json!({"op":"registrations","owner":owner}))?;
+    if listed["registered_apps"].as_array().ok_or("post-removal inventory missing")?.iter().any(|app|app["id"]==id){return Err("removed app still listed".into())}
+    second.register_app("Owned Android-only fixture",vec![]).await.map_err(|e|e.to_string())?;
+    remove["owner"]=call(helper,json!({"op":"status"}))?["owner"].clone();
+    if !call(helper,remove)?["error"].is_string(){return Err("old review removed successor".into())}
+    println!("ACTUAL_ACCOUNT_HELPER_LAYOUT metadata, empty, ownership, registry, exact app removal and replay PASS");
     Ok(())
 }
 #[tokio::main(flavor="multi_thread",worker_threads=2)]

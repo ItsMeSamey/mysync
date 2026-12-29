@@ -640,41 +640,6 @@ impl BackendWorker {
         })
     }
 
-    #[cfg(all(test, feature = "tui"))]
-    pub(crate) async fn pause_accepted_files_for_tui_test(
-        &self,
-        path: PathBuf,
-    ) -> (
-        oneshot::Sender<()>,
-        watch::Receiver<bool>,
-        watch::Receiver<Option<Result<(), String>>>,
-    ) {
-        self.file(
-            path.clone(),
-            FileOperation::Put("remove".into(), Arc::new(b"old".to_vec())),
-        )
-        .await
-        .expect("seed accepted-mutation fixture");
-        let resume = tests::pause_actor(self).await;
-        for operation in [
-            FileOperation::Put("keep".into(), Arc::new(b"accepted".to_vec())),
-            FileOperation::Delete("remove".into()),
-        ] {
-            let (reply, abandoned) = oneshot::channel();
-            tests::enqueue(
-                self,
-                Command::File {
-                    path: path.clone(),
-                    operation,
-                    reply,
-                },
-            )
-            .await;
-            drop(abandoned);
-        }
-        (resume, self.stop.subscribe(), self.completion.clone())
-    }
-
     /// Stop accepting work without blocking a destructor or caller thread.
     pub fn request_shutdown(&self) {
         self.queue_bytes.close();

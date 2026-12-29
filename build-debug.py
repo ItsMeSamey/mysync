@@ -28,7 +28,6 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "mysync"
 TUI_APP_NAME = "centeral-tui"
-LEGACY_MANIFEST = ROOT / "legacy-iced/Cargo.toml"
 ANDROID_PLATFORM = "37.2"
 ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_NDK_VERSION = "29.0.14206865"
@@ -67,9 +66,6 @@ def validate_source_checkout(os_name: str) -> None:
     if missing:
         fail("Missing sibling sources. See source-pins.json for the pinned checkouts:\n  "
              + "\n  ".join(missing))
-    if os_name != "android" and not (ROOT / "assets/SpaceGrotesk.ttf").is_file():
-        fail("Missing assets/SpaceGrotesk.ttf. See README.md and run "
-             "scripts/prepare-source.py font with the FontTools environment.")
 
 
 def run(command: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
@@ -602,19 +598,14 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
     host_arch = "aarch64" if platform.machine().lower() in {"aarch64", "arm64"} else "x86_64"
     if os_name == "linux" and arch != host_arch:
         build_env[f"CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_LINKER"] = f"{arch}-linux-gnu-gcc"
-    # Build each frontend with only its own feature graph. Keeping desktop and
-    # TUI in one Cargo invocation causes Iced/WGPU and Ratatui/Crossterm to be
-    # enabled for both binaries through package-level feature unification.
     artifacts = []
-    for binary, feature in ((APP_NAME, "desktop"), (TUI_APP_NAME, "tui")):
-        manifest = LEGACY_MANIFEST if binary == APP_NAME else None
+    for binary, feature in (("centeral-account", "desktop-provider-owner"), (TUI_APP_NAME, "tui")):
         binary_env = macos_binary_environment(build_env, binary) if os_name == "macos" else build_env
         run(
             [
                 "cargo",
                 "build",
                 "--locked",
-                *(["--manifest-path", str(manifest)] if manifest else []),
                 "--target",
                 target,
                 "--no-default-features",
@@ -626,7 +617,7 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
             env=binary_env,
         )
         suffix = ".exe" if os_name == "windows" else ""
-        output = cargo_target_directory(binary_env, manifest) / target / "debug"
+        output = cargo_target_directory(binary_env, None) / target / "debug"
         artifacts.append(output / f"{binary}{suffix}")
     return artifacts
 
@@ -636,11 +627,11 @@ def package_windows_notices(artifacts: list[Path], arch: str) -> None:
     if len(artifacts) != 2:
         fail("Expected the built Windows desktop and TUI artifacts")
     target = rust_target("windows", arch)
-    for artifact, feature in zip(artifacts, ("desktop", "tui"), strict=True):
+    for artifact, feature in zip(artifacts, ("desktop-provider-owner", "tui"), strict=True):
         result = subprocess.run(
             ["cargo", "metadata", "--locked", "--format-version", "1",
              "--filter-platform", target, "--no-default-features", "--features", feature,
-             *(["--manifest-path", str(LEGACY_MANIFEST)] if feature == "desktop" else [])],
+            ],
             cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
         )
         distribution_notice_helper().copy_resolved_desktop_notices(
@@ -675,12 +666,7 @@ def main() -> None:
         default=None,
         help="desktop or Android CPU architecture",
     )
-    parser.add_argument("--legacy-iced", action="store_true", help="Explicitly request the historical Iced frontend on Linux")
     args = parser.parse_args()
-    if args.target == "linux" and not args.legacy_iced:
-        fail("Linux now uses the Qt account manager; see desktop-native/README.md for the native build. Use --legacy-iced only for the older frontend.")
-    if args.target != "android" and not LEGACY_MANIFEST.with_name("Cargo.lock").is_file():
-        fail("Historical Iced frontend is not currently qualified: its exact upstream Git dependencies are unavailable. See legacy-iced/README.md. The native Qt, provider, TUI and Android graphs do not require those dependencies.")
     arch = args.arch or (
         "aarch64" if args.target == "android" or platform.machine().lower() in {"aarch64", "arm64"}
         else "x86_64"

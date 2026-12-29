@@ -7,31 +7,13 @@ part of this repository.
 
 For Linux, use the [Qt account manager](desktop-native/README.md) to pair devices and sync MyPass login history.
 
-For the older clients, see [Using MySync](docs/using-centeral.md) for device connections,
-resource access, file sending, folder sync and application tunnels. The main
-pages are Devices, Files, Network, People and Apps; SSH and remote-desktop
-clients remain separate. The guide distinguishes native folders, application
-sync points and shared configuration, including current platform limits.
+Devices lists linked devices and pending invitations. Apps lists registered apps.
+Remove an app to delete its registration and synced resources. Local files stay on disk.
+File transfer and networking remain available through the provider APIs.
 
 ## Debug builds
 
-Before building, verify the sibling revisions against `source-pins.json`. Desktop builds also require the static
-Space Grotesk font. Restore it from the repository root in an isolated Python
-environment.
-
-```bash
-python3 -m venv /tmp/centeral-source-prep
-/tmp/centeral-source-prep/bin/python -m pip install fonttools==4.67.0
-/tmp/centeral-source-prep/bin/python scripts/prepare-source.py font
-```
-
-On Windows, choose a local venv path and use its `Scripts\python.exe` for the
-last two commands. The tracked variable source is `assets/source/SpaceGrotesk[wght].ttf`,
-licensed by `assets/OFL-SpaceGrotesk.txt`; it is not the static build output.
-The setup verifies that input (or its pinned download if absent) and regenerates
-the 400-weight font at `assets/SpaceGrotesk.ttf`, checking both SHA-256 hashes. It preserves an existing verified font
-and reports an error if an existing file differs. The generated font is ignored
-by Git. See [Android](docs/android.md) for the companion Gradle launchers.
+Before building, verify the sibling revisions against `source-pins.json`. See [Android](docs/android.md) for the companion Gradle launchers.
 
 Use a current stable Rust toolchain (the workspace declares Rust 1.91 as its
 minimum) and a native linker for the build target. On a small Linux build
@@ -42,28 +24,19 @@ set these variables in the shell running Cargo or Gradle.
 export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 ```
 
-Linux uses the [native Qt account manager](desktop-native/README.md). Android uses the normal build entry point below. Historical Iced builds for Windows/macOS and the older Linux client are retained separately, but currently require recovery of the exact upstream Git dependencies and a qualified independent lock; see [legacy Iced](legacy-iced/README.md). The commands are preserved for that recovery, not presented as currently buildable.
+Linux uses the [native Qt account manager](desktop-native/README.md). Android uses the normal build entry point below. Desktop debug builds produce the terminal client and its account helper.
 
 ```bash
-python3 build-debug.py linux --legacy-iced
-python3 build-debug.py windows
-python3 build-debug.py macos
 python3 build-debug.py android
+python3 build-debug.py linux
 ```
-
-On Windows, `py -3 build-debug.py windows` works with the standard Python
-launcher.
-
-The explicit historical Linux debug script installs legacy executables under
-`~/.local/bin` after a successful qualified build. The active Qt build is separate. The preserved historical no-install command is
-`cargo build --manifest-path legacy-iced/Cargo.toml --locked --no-default-features --features desktop --bin mysync`.
 
 Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
 defaults to ARM64 and packages only the selected ABI. The script checks Rust
 targets, cross-linkers, Java, the Android SDK, Gradle, and `cargo-ndk` before
 building.
 
-The macOS target produces desktop and TUI debug executables. On macOS it uses
+The macOS target produces account helper and TUI debug executables. On macOS it uses
 the configured Rust/Xcode toolchain. Cross-compiling from another host requires
 an Apple SDK and target-specific compiler/linker wrappers;
 `python3 build-debug.py --help` describes the required environment variables.
@@ -72,7 +45,7 @@ MySync is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
 encrypted service tunnels.
 
-The active Linux desktop account manager uses Qt; the older Iced 0.14 frontend is preserved in its separate legacy workspace. Android uses Kotlin-UI native Views
+The active Linux desktop account manager uses Qt. Android uses Kotlin-UI native Views
 and Reverb appearance over a thin Rust JNI bridge. Local calendar, contact, photo,
 file, or database apps use [`centeral-sdk`](crates/centeral-sdk); it discovers
 the running desktop app and sends operations over authenticated local IPC.
@@ -105,7 +78,7 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
   keys rather than parsed namespaces and are hashed before filesystem use.
 - Centralized KV, append-log, Hyperdrive, blob, reliable-message,
   stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
-- A responsive native Iced management interface with light and dark themes.
+- A Qt account manager with light and dark themes.
 - An Android 9+ Kotlin-UI client with System, Light and Dark appearance, which scans and
   renders device-invite QR codes, and uses the same provider protocol as desktop.
 
@@ -155,10 +128,10 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
 cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
-cargo run --manifest-path legacy-iced/Cargo.toml --locked --bin mysync
 
 # TUI only, without pulling the desktop renderer stack.
-cargo run --no-default-features --features tui --bin centeral-tui
+cargo build --locked --no-default-features --features desktop-provider-owner,tui --bin centeral-account --bin centeral-tui
+./target/debug/centeral-tui
 
 # Linux: pinned Holepunch compatibility, including direct Corestore storage.
 scripts/test-holepunch-compat.sh

@@ -20,7 +20,7 @@ pub struct PersonalAppResource {
 // Exact reserved application identities from the existing native folder helper,
 // Android BuiltInIntegration/BuildConfig and FileTransferProvider. Never hide
 // ordinary apps by name, by a broad prefix, or by the presence of file storage.
-fn is_transport(id: &str) -> bool {
+pub fn is_transport(id: &str) -> bool {
     matches!(id,
         "centeral.shared-folders" | "dev.itsmesamey.mysync" |
         "com.centeral.desktop.qt" |

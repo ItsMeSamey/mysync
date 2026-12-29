@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <smallthingz/desktop_ui.hpp>
 #include <smallthingz/central/account.hpp>
-#include <smallthingz/central/personal_apps.hpp>
 #include <smallthingz/chrome.hpp>
 #include <smallthingz/properties.hpp>
 #include "instance.hpp"
@@ -30,7 +29,7 @@ class Account : public AccountFrame {
     QScrollArea content,options;
     QWidget *spacer_=nullptr;
     QAction *backAction_=nullptr,*refreshAction_=nullptr,*preferencesAction_=nullptr;
-    QAction *inviteAction_=nullptr,*notifyAllAction_=nullptr,*appsAction_=nullptr;
+    QAction *inviteAction_=nullptr,*appsAction_=nullptr;
     QPointer<AccountRoster> roster_;
     QString owner,currentAccount,selection_;
     QString operationMessage_;
@@ -38,39 +37,13 @@ class Account : public AccountFrame {
     void toolbarMode(bool detail) {
         backAction_->setVisible(detail);preferencesAction_->setVisible(!detail);
         refreshAction_->setVisible(!detail);appsAction_->setVisible(!detail&&!currentAccount.isEmpty());inviteAction_->setVisible(!detail&&!currentAccount.isEmpty());
-        notifyAllAction_->setVisible(!detail&&!currentAccount.isEmpty()&&notifyAllAction_->property("available").toBool());
     }
     void busy(QString instruction={}) { operation(true,instruction); }
     void ready() {
         operation(false,operationMessage_);
         if(roster_)if(auto *actions=findChild<QPushButton*>("centeral-device-actions"))
-            actions->setEnabled(!roster_->selectedDevice().id.isEmpty());
+            actions->setEnabled(!roster_->selectedDevice().id.isEmpty()&&!roster_->selectedDevice().local);
     }
-    void notifyDevice(const QString &target)
-    {
-        busy();
-        auto process = new QProcess(this);
-        auto timeout = new QTimer(process);
-        timeout->setSingleShot(true);
-        connect(timeout, &QTimer::timeout, process, &QProcess::kill);
-        connect(process, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error){
-            if (error != QProcess::FailedToStart) return;
-            process->deleteLater();
-            ready();
-            QMessageBox::warning(this, "Notify devices", "Could not start notifications.");
-        });
-        connect(process, &QProcess::finished, this, [=](int code, QProcess::ExitStatus status) {
-            timeout->stop();
-            process->deleteLater();
-            ready();
-            if (code || status != QProcess::NormalExit)
-                QMessageBox::warning(this, "Notify devices", "Could not reach every device.");
-        });
-        timeout->start(30000);
-        process->start(QCoreApplication::applicationDirPath() + "/centeral-passwords",
-                       {"--notify", currentAccount, target});
-    }
-
     int startupChecks = 0;
 
     QVBoxLayout *detailPage(int) {
@@ -181,24 +154,17 @@ class Account : public AccountFrame {
                     send({{"op","accept"},{"id",id}});
             });
             add(&menu,tr("Deny"),{},[=]{send({{"op","deny"},{"id",id}});});
-        } else {
-            add(&menu,tr("Rename"),{},[=]{
-                auto next=QInputDialog::getText(this,tr("Rename device"),tr("Device name"),QLineEdit::Normal,name).trimmed();
-                if(!next.isEmpty()&&next!=name)send({{"op","rename"},{"id",id},{"name",next}});
+        } else if(!device.local) {
+            add(&menu,tr("Remove device"),{},[=]{
+                if(confirm(tr("Remove device"),tr("Stop syncing with %1? Existing copies may remain.").arg(name)))
+                    send({{"op","revoke"},{"id",id}});
             });
-            if(!device.local) {
-                add(&menu,tr("Notify"),{},[this,id]{notifyDevice(id);});
-                add(&menu,tr("Revoke access"),{},[=]{
-                    if(confirm(tr("Revoke device"),tr("Stop syncing with %1? Existing copies may remain.").arg(name)))
-                        send({{"op","revoke"},{"id",id}});
-                });
-            }
         }
     }
     void deviceMenu(QWidget *anchor,const QPoint &global) {
         if(!roster_||operationPending())return;
         auto device=roster_->selectedDevice();
-        if(device.id.isEmpty())return;
+        if(device.id.isEmpty()||device.local)return;
         ChromeMenu menu(anchor);actionsForDevice(menu,device);menu.exec(global);
     }
     void display(QJsonObject state,QString error={}) {
@@ -213,7 +179,6 @@ class Account : public AccountFrame {
             const auto requests=state["requests"].toArray(),devices=state["devices"].toArray();
             const bool canPair=state["pairing"].toBool(true);
             inviteAction_->setEnabled(canPair);
-            notifyAllAction_->setProperty("available",devices.size()>1);
             if(!canPair)operationMessage_=tr("Pairing unavailable");
             QList<AccountDevice> rows;
             for(const QJsonValue value:requests)rows.append(AccountDevice{value["id"].toString(),value["name"].toString().simplified(),value["platform"].toString().simplified(),value["short"].toString(),false,true});
@@ -229,8 +194,8 @@ class Account : public AccountFrame {
                 auto *item=roster_->itemAt(point);if(!item)return;
                 roster_->setCurrentItem(item);deviceMenu(roster_,roster_->viewport()->mapToGlobal(point));
             });
-            connect(roster_,&QTreeWidget::itemSelectionChanged,actions,[this,actions]{actions->setEnabled(!operationPending()&&roster_&&!roster_->selectedDevice().id.isEmpty());});
-            actions->setEnabled(!rows.isEmpty());
+            connect(roster_,&QTreeWidget::itemSelectionChanged,actions,[this,actions]{actions->setEnabled(!operationPending()&&roster_&&!roster_->selectedDevice().id.isEmpty()&&!roster_->selectedDevice().local);});
+            actions->setEnabled(!rows.isEmpty()&&!roster_->selectedDevice().local);
         } else {
             auto *title=accountHeading(offline?tr("Sync paused"):error.isEmpty()?tr("Set up MySync"):tr("Account unavailable"));
             body->addWidget(title);
@@ -245,7 +210,6 @@ class Account : public AccountFrame {
                 button(choices,tr("Join account"),[this]{join();});
             }
             choices->addStretch(1);body->addLayout(choices);body->addStretch(1);
-            notifyAllAction_->setProperty("available",false);inviteAction_->setEnabled(false);
         }
         scrollContent(content,page);toolbarMode(false);showPage(&content);ready();
     }
@@ -284,17 +248,45 @@ class Account : public AccountFrame {
     }
 
     void apps(QJsonArray inventory) {
-        auto *body=detailPage(80);body->addWidget(accountHeading(tr("Apps")));
-        auto *tree=new PersonalAppsRoster;QList<AppDataSummary> rows;
+        auto *body=detailPage(80);
+        auto *heading=new QHBoxLayout;
+        auto *remove=new QPushButton(tr("Remove app"));
+        remove->setObjectName("centeral-remove-app");
+        remove->setEnabled(false);
+        heading->addWidget(accountHeading(tr("Apps")),1);
+        heading->addWidget(remove);
+        body->addLayout(heading);
+        auto *tree=new QTreeWidget;
+        tree->setObjectName("centeral-personal-apps");
+        tree->setAccessibleName(tr("Registered apps"));
+        tree->setHeaderLabels({tr("App"),tr("Application ID")});
+        tree->setRootIsDecorated(false);
+        tree->setItemsExpandable(false);
+        tree->setUniformRowHeights(true);
+        tree->header()->setStretchLastSection(false);
+        tree->header()->setSectionResizeMode(QHeaderView::Stretch);
+        useSlimBars(*tree,"centeral-apps-scroll");
         for(const QJsonValue value:inventory) {
-            const auto app=value.toObject();AppDataSummary row{app.value("id").toString(),app.value("display_name").toString(),{}};
-            for(const QJsonValue v:app.value("resources").toArray()) {
-                auto entry=v.toObject();row.items.append(AppDataItem{entry.value("display_name").toString(),entry.value("kind").toString()});
-            }
-            rows.append(std::move(row));
+            const auto id=value["id"].toString();
+            auto *item=new QTreeWidgetItem(tree,{value["display_name"].toString(),id});
+            item->setData(0,Qt::UserRole,id);
+            item->setData(0,Qt::UserRole+1,value["registration"].toString());
+            item->setToolTip(1,id);
         }
-        tree->replace(rows);
-        if(inventory.isEmpty())body->addWidget(accountLabel(tr("No app data")));
+        connect(tree,&QTreeWidget::itemSelectionChanged,remove,[=]{
+            auto *item=tree->currentItem();
+            remove->setEnabled(item&&item->isSelected()&&!item->data(0,Qt::UserRole+1).toString().isEmpty());
+        });
+        connect(remove,&QPushButton::clicked,tree,[=]{
+            auto *item=tree->currentItem();
+            if(!item||!item->isSelected()||operationPending())return;
+            const auto id=item->data(0,Qt::UserRole).toString();
+            const auto registration=item->data(0,Qt::UserRole+1).toString();
+            if(!registration.isEmpty()&&confirm(tr("Remove app"),
+                tr("Remove %1 (%2) and its synced data from MySync? Local files will stay on this device.").arg(item->text(0),id)))
+                send({{"op","removeapp"},{"id",id},{"registration",registration}});
+        });
+        if(inventory.isEmpty())body->addWidget(accountLabel(tr("No registered apps")));
         body->addWidget(tree,1);tree->setFocus();
     }
     void settings() {
@@ -336,7 +328,7 @@ class Account : public AccountFrame {
 
     void status() { send({{"op","status"}}); }
     void requestFailed(const QString &op,QString error) {
-        if(op=="apps") { ready();message(error);return; }
+        if(op=="registrations"||op=="removeapp") { ready();message(error);return; }
         failed(std::move(error));
     }
 
@@ -389,9 +381,10 @@ class Account : public AccountFrame {
                 display(reply);
                 return;
             }
-            if(op=="apps") {
-                if(!reply["personal_apps"].isArray()) {requestFailed(op,tr("App data inventory unavailable"));return;}
-                ready();apps(reply["personal_apps"].toArray());return;
+            if(op=="removeapp") { closeSettings();send({{"op","registrations"}});return; }
+            if(op=="registrations") {
+                if(!reply["registered_apps"].isArray()) {requestFailed(op,tr("App list unavailable"));return;}
+                ready();apps(reply["registered_apps"].toArray());return;
             }
             if (op == "invite") {
                 ready();
@@ -419,8 +412,7 @@ public:
         refresh.setToolTip(tr("Refresh account (F5)"));refresh.setShortcut(QKeySequence::Refresh);
         connect(&refresh,&QToolButton::clicked,this,&Account::status);refreshAction_=toolbar.addWidget(&refresh);
         inviteAction_=addAccountAction(tr("Invite device"),"list-add",QStyle::SP_FileDialogNewFolder,[this]{send({{"op","invite"}});});
-        notifyAllAction_=addAccountAction(tr("Notify all"),"notifications",QStyle::SP_MessageBoxInformation,[this]{notifyDevice("all");});
-        appsAction_=addAccountAction(tr("Apps"),"view-grid",QStyle::SP_FileDialogDetailedView,[this]{send({{"op","apps"}});});
+        appsAction_=addAccountAction(tr("Apps"),"view-grid",QStyle::SP_FileDialogDetailedView,[this]{send({{"op","registrations"}});});
         spacer_=new QWidget;spacer_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);toolbar.addWidget(spacer_);
         preferences.setShortcut(QKeySequence::Preferences);connect(&preferences,&QToolButton::clicked,this,&Account::settings);
         preferencesAction_=toolbar.addWidget(&preferences);toolbarMode(false);

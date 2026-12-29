@@ -763,7 +763,10 @@ async fn run_cycle(
         if result.is_ok() {
             // Shared recovery acknowledgment cannot establish a prior sync outcome.
             // Only this normal, fully closed successful cycle records new history.
-            let completed_at = crate::app::unix_millis();
+            let completed_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             if completed_at > 0 {
                 data.records[index].view.last_completed_sync_ms = Some(completed_at);
                 registry.save(data)?;

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![forbid(unsafe_code)]
+#[path = "account/apps.rs"]
+mod apps;
+#[path = "../app/managed_app_removal_store.rs"]
+mod removal_store;
 use centeral::{account, service};
 use centeral_sdk::{
     Client, EndpointReservation, default_endpoint_path,
@@ -22,6 +26,8 @@ const OFFLINE: &str = "Start the Centeral provider first.";
 enum Op {
     Status,
     Apps,
+    Registrations,
+    RemoveApp,
     Create,
     Join,
     Invite,
@@ -43,6 +49,8 @@ struct Command {
     code: String,
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    registration: String,
 }
 
 fn name(value: &str) -> Result<&str> {
@@ -192,16 +200,53 @@ async fn run(cmd: Command) -> Result<Value> {
     }
     current().await?;
     match cmd.op {
-        Op::Apps => {
+        Op::Apps | Op::Registrations | Op::RemoveApp => {
             let expected_account = account.clone();
-            let root = dirs.data_dir().join("centeral").join("accounts").join(&expected_account);
-            let snapshot = tokio::task::spawn_blocking(move ||
-                service::load_ui_snapshot_for_account(&root, &expected_account))
-                .await.map_err(|_| "Could not read app data inventory.")?
-                .map_err(|_| "Could not read app data inventory.")?;
-            if snapshot.local_public_key != account { return Err(CHANGED); }
+            let root = dirs
+                .data_dir()
+                .join("centeral")
+                .join("accounts")
+                .join(&expected_account);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                service::load_ui_snapshot_for_account(&root, &expected_account)
+            })
+            .await
+            .map_err(|_| "Could not read app data inventory.")?
+            .map_err(|_| "Could not read app data inventory.")?;
+            if snapshot.local_public_key != account {
+                return Err(CHANGED);
+            }
             current().await?;
-            return Ok(json!({"personal_apps": snapshot.personal_apps}));
+            if cmd.op == Op::Apps {
+                return Ok(json!({"personal_apps": snapshot.personal_apps}));
+            }
+            let mut rows = Vec::new();
+            for app in snapshot
+                .apps
+                .iter()
+                .filter(|app| !service::is_transport_app(&app.id))
+            {
+                if cmd.op == Op::RemoveApp && app.id != cmd.id {
+                    continue;
+                }
+                let (peer, binding, digest) = apps::registered(&client, &account, app).await?;
+                if cmd.op == Op::RemoveApp {
+                    if digest != cmd.registration {
+                        return Err(CHANGED);
+                    }
+                    current().await?;
+                    apps::remove(dirs.config_dir().join("centeral"), peer, binding).await?;
+                    return Ok(json!({}));
+                }
+                rows.push(
+                    json!({"id":app.id,"display_name":app.display_name,"registration":digest}),
+                );
+            }
+            if cmd.op == Op::RemoveApp {
+                return Err(CHANGED);
+            }
+            current().await?;
+            return Ok(json!({"registered_apps":rows}));
         }
         Op::Invite => {
             let invite = client

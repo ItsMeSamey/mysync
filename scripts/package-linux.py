@@ -431,7 +431,7 @@ def package_project_notices(output: Path) -> None:
 
 
 def require_legacy_desktop() -> None:
-    raise ValueError("Historical Iced full bundle unavailable pending exact legacy source/lock and independent notice graph qualification; see legacy-iced/README.md. Use --component vpn-helper for the separate helper or desktop-native/README.md for active Qt.")
+    raise ValueError("The historical desktop bundle has been retired. Use --component vpn-helper for the separate helper or desktop-native/README.md for active Qt.")
 
 
 def build_bundle(output: Path, arch: str, jobs: int, archive: bool, component: str = "full") -> None:

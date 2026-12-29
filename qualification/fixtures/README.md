@@ -1,27 +1,6 @@
 # Opt-in UI regression fixtures
 
-Each patch contains one complete test scenario and its wiring for a disposable Centeral source checkout. Start each scenario in a separate checkout with the companion repositories alongside it. From its root, check and apply the selected patch. For example, the Files fixture uses these commands.
-
-```sh
-git apply --check qualification/fixtures/files-peer-overview.patch
-git apply qualification/fixtures/files-peer-overview.patch
-```
-
-| Patch | Regression covered |
-| --- | --- |
-| `apps-group-identity.patch` | Groups with identical names and overlapping IDs resolve to the selected full group and resource in the permission review. |
-| `files-peer-overview.patch` | Switching devices at desktop widths updates the associated report. Keyboard focus, radio semantics and narrow layout are checked. |
-| `sharing-choices.patch` | Android accessibility distinguishes colliding group choices and opens the expected review with zero approvals. |
-| `send-recipient-lookup.patch` | Android recipient lookup failure, recovery and account generation changes preserve the correct Send action and recipient. |
-
-## Linux desktop
-
-Restore the build assets using the root README and `source-pins.json`. Create a fresh capture directory for the selected scenario and set `CENTERAL_MINIMUM_LAYOUT_CAPTURE_DIR` to its absolute path. The Linux desktop fixtures are ignored by default. Select the matching command after applying the patch.
-
-```sh
-CENTERAL_APPS_GROUP_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin mysync app::tests::dashboard_status_tests::app_resource_duplicate_group_identity_and_exact_review -- --ignored --exact
-CENTERAL_PEER_OVERVIEW_ARM=candidate cargo test --manifest-path legacy-iced/Cargo.toml --bin mysync app::tests::dashboard_status_tests::files_wide_peer_overview_ab_and_resize_keyboard -- --ignored --exact
-```
+Each patch contains one complete test scenario and its wiring for a disposable Centeral source checkout. Start each scenario in a separate checkout with the companion repositories alongside it. From its root, check and apply the selected patch.
 
 ## Android
 

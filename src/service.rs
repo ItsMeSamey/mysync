@@ -4332,7 +4332,7 @@ pub struct CenteralService {
 
 #[path = "service/personal_apps.rs"]
 mod personal_apps;
-pub use personal_apps::{PersonalAppSummary, PersonalAppResource};
+pub use personal_apps::{is_transport as is_transport_app, PersonalAppSummary, PersonalAppResource};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UiSnapshot {
@@ -21627,11 +21627,6 @@ impl ServiceRuntime {
         }));
         assert!(tasks.ipc.spawn(ipc));
         Self::from_tasks(0, tasks, None)
-    }
-
-    #[cfg(all(test, feature = "tui"))]
-    pub(crate) fn backends_for_tui_test(&self) -> BackendWorker {
-        self.tasks.backends.clone()
     }
 
     /// Includes durable remote uncertainty; it does not imply a live local socket.

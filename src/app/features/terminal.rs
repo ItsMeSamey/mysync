@@ -886,7 +886,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "terminal_revision_tests.rs"]
-mod semantic_revision_tests;

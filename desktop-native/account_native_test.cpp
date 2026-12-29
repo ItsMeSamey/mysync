@@ -47,6 +47,9 @@ int main(int argc,char **argv) {
     auto *brand=dynamic_cast<AccountBrand*>(window.findChild<QWidget*>("centeral-brand"));
     require(brand&&brand->isVisible()&&brand->icon().cacheKey()==app.windowIcon().cacheKey(),"visible exact launcher brand");
     require(roster()->topLevelItem(2)->text(0)==roster()->topLevelItem(3)->text(0),"same-name rows preserved");
+    require(!action(window,"Notify all"),"no broadcast action");
+    roster()->setCurrentItem(roster()->topLevelItem(1));
+    require(!window.findChild<QPushButton*>("centeral-device-actions")->isEnabled(),"cannot remove local device");
     roster()->setCurrentItem(roster()->topLevelItem(3));require(roster()->selectedDevice().id=="two","distinct exact selection");
     QTest::keyClick(&window,Qt::Key_F5);
     require(waitUntil([&]{return receipt(fixture)>=2&&!window.operationPending();}),"F5 actual helper refresh");
@@ -75,13 +78,29 @@ int main(int argc,char **argv) {
     QTest::keyClick(&window,Qt::Key_Escape);require(waitUntil([&]{return roster()->isVisible();}),"invite back");
     auto *appsAction=action(window,"Apps");require(appsAction&&appsAction->isVisible(),"desktop personal Apps action");
     qputenv("CENTERAL_TEST_APP_RESPONSE","missing");appsAction->trigger();
-    require(waitUntil([&]{return receipt(fixture,"apps")==1&&!window.operationPending();}),"old unsupported inventory helper reply");
+    require(waitUntil([&]{return receipt(fixture,"registrations")==1&&!window.operationPending();}),"old unsupported inventory helper reply");
     require(roster()->isVisible()&&window.statusBar()->currentMessage().contains("unavailable"),"unavailable is not fake empty app list");
     qunsetenv("CENTERAL_TEST_APP_RESPONSE");appsAction->trigger();
     auto appTree=[&]{return window.findChild<QTreeWidget*>("centeral-personal-apps");};
     require(waitUntil([&]{return appTree()&&appTree()->topLevelItemCount()==2&&!window.operationPending();}),"actual Apps helper metadata");
     require(appTree()->topLevelItem(0)->data(0,Qt::UserRole).toString()=="android.only"&&appTree()->topLevelItem(1)->text(0)=="Same","Android-only and equal display labels retained");
-    appTree()->expandItem(appTree()->topLevelItem(0));require(appTree()->topLevelItem(0)->child(0)->text(1)=="Database","real app data metadata type");
+    require(!appTree()->topLevelItem(0)->childCount(),"flat app list");
+    auto *remove=window.findChild<QPushButton*>("centeral-remove-app");
+    appTree()->setCurrentItem(appTree()->topLevelItem(1));
+    require(remove&&remove->isEnabled(),"app removal available for exact selection");
+    for(auto decision:{QMessageBox::No,QMessageBox::Yes}) {
+        QTimer::singleShot(0,[decision]{
+            auto *dialog=qobject_cast<QMessageBox*>(qApp->activeModalWidget());
+            require(dialog&&dialog->text().contains("desktop.other"),"exact selected registration in confirmation");
+            dialog->button(decision)->click();
+        });
+        remove->click();
+        if(decision==QMessageBox::No)require(!receipt(fixture,"removeapp"),"cancel preserves registration");
+    }
+    require(waitUntil([&]{return receipt(fixture,"removeapp")==1&&receipt(fixture,"registrations")==3&&!window.operationPending();}),"one confirmed removal and one refresh");
+    // The offscreen platform does not restore activation after a modal dialog closes.
+    window.activateWindow();
+    require(waitUntil([&]{return window.isActiveWindow();}),"account window active after modal");
     QTest::keyClick(&window,Qt::Key_Escape);require(waitUntil([&]{return roster()->isVisible();}),"Apps keyboard back");
     window.close();
     std::cout<<"Native account roster, no grain, duplicate names, owner selection, F5, narrow view, light/dark, invite/back PASS\n";

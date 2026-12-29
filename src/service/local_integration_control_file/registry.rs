@@ -23,7 +23,8 @@ impl Progress {
             if receipt.account != owner.account || receipt.device != owner.peer
                 || receipt.offer_id != offer.id || receipt.size != offer.size
                 || receipt.sha256 != offer.sha256
-                || self.receipt.as_ref().is_some_and(|before|receipt.validate_next(before).is_err()) {
+                || self.receipt.as_ref().map_or(receipt.phase!=ControlFilePhase::Prepared,
+                    |before|receipt.validate_next(before).is_err()) {
                 return Err("Original Control file receipt changed".into());
             }
             ControlFileObservation::Retained{offer_id:offer.id.clone(), cancellation_requested:false,
@@ -107,7 +108,11 @@ impl Registry {
         snapshot.selected(selection)?;
         let mut slot=self.slot.lock().await;
         self.check_open()?;self.reap(&mut slot).await?;
-        if let Some(entry)=slot.as_ref().filter(|entry|entry.matches(&snapshot.account,&snapshot.local,selection,offer)){
+        if let Some(entry)=slot.as_ref().filter(|entry|entry.offer.id==offer){
+            if !entry.matches(&snapshot.account,&snapshot.local,selection,offer)
+                || snapshot.provider_generation.as_deref()!=Some(entry.generation.as_str()){
+                return Err("Original Control file observation owner changed".into());
+            }
             control_file_live(io)?;
             return entry.observation();
         }
@@ -139,6 +144,15 @@ impl Registry {
         let mut slot=self.slot.lock().await;
         self.check_open()?;self.reap(&mut slot).await?;
         if slot.is_some(){return Err("Original Control file actor already retained".into());}
+        // Reject an already consumed durable correlation before reservation.
+        // The existing broker still checks again under its original account
+        // history lock; this pre-check does not authorize a missing receipt.
+        let receipt_root=private_config.join("file-transfers").join(&owner.account).join("direct-receipts").join(&offer.id);
+        match std::fs::symlink_metadata(receipt_root){
+            Ok(_)=>return Err("Original transfer attempt already exists; observe its exact status".into()),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>return Err("Original Control file receipt unavailable".into()),
+        }
         let origin=io.retain_original_peer().map_err(|_|"Original Control file process changed")?;
         let endpoint=io.endpoint_marker().to_owned();
         let retention=io.retain_endpoint();
@@ -239,6 +253,40 @@ pub(in crate::service) async fn serve(
         || state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation))!=generation.as_deref(){
         return Err("Original Control file provider generation changed".into());
     }
+    drop(state);
     control_file_live(io)?;
     resource_exchange::write_reply(io,&reply).map_err(str::to_owned)
+}
+
+
+#[cfg(test)]
+pub(super) fn exercise_retained_progress(owner:&ControlReviewedFileOwner){
+    let offer=TransferOffer{id:"e".repeat(32),file_name:"owned.bin".into(),size:4,sha256:"f".repeat(64)};
+    let receipt=|status,acknowledged| direct_file_sender::PublicReceipt {
+        offer_id:offer.id.clone(),account:owner.account.clone(),device:owner.peer.clone(),
+        size:offer.size,sha256:offer.sha256.clone(),acknowledged,status,
+    };
+    let mut progress=Progress::default();
+    // Reservation itself is not Prepared and cannot be cancelled as if it were.
+    assert!(!progress.cancellable());
+    progress.observe(receipt("prepared",0),owner,&offer);
+    assert!(progress.cancellable());
+    progress.observe(receipt("awaiting_acceptance",0),owner,&offer);
+    progress.observe(receipt("sending",2),owner,&offer);
+    assert!(progress.cancellable());
+    progress.cancelled=true;
+    assert!(!progress.cancellable());
+    progress.observe(receipt("unresolved",2),owner,&offer);
+    progress.observe(receipt("local_stopped_remote_unconfirmed",2),owner,&offer);
+    assert!(!progress.poisoned);
+    assert!(!progress.cancellable());
+    let mut foreign=receipt("local_stopped_remote_unconfirmed",2);
+    foreign.device=owner.local.clone();
+    progress.observe(foreign,owner,&offer);
+    assert!(progress.poisoned);
+    assert!(!progress.cancellable());
+    let mut missing=Progress::default();
+    missing.observe(receipt("completed",4),owner,&offer);
+    assert!(missing.poisoned);
+    assert!(missing.receipt.is_none());
 }

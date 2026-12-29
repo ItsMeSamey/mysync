@@ -414,6 +414,7 @@ mod tests {
                     .unwrap();
             let review = snapshot.review(&selected).unwrap();
             assert_eq!(review.peer_added_at, 2);
+            registry::exercise_retained_progress(&review);
             assert!(
                 snapshot
                     .review(&ControlFileSelection {

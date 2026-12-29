@@ -164,13 +164,13 @@ impl Drop for RemoveFileOnDrop {
 /// until the containing Provider's real storage/actor retirement.
 pub struct EndpointReservation {
     endpoint_path: PathBuf,
-    lock: Arc<std::fs::File>,
+    locks: Vec<Arc<std::fs::File>>,
 }
 
 /// Keeps the original reservation's OS lock held without authority to bind
 /// or publish an endpoint. Dropping the final owner releases the exact lock.
 pub struct EndpointRetention {
-    _lock: Arc<std::fs::File>,
+    _locks: Vec<Arc<std::fs::File>>,
 }
 
 impl EndpointReservation {
@@ -185,7 +185,16 @@ impl EndpointReservation {
         if endpoint_is_live(&endpoint_path).await {
             return Err(Error::AlreadyRunning);
         }
-        Ok(Self { endpoint_path, lock: Arc::new(lock) })
+        Ok(Self { endpoint_path, locks: vec![Arc::new(lock)] })
+    }
+
+    /// Hold a separately acquired legacy endpoint lock through the same
+    /// provider startup, live service, and actual storage retirement. Only
+    /// the primary path may be published.
+    pub async fn retain_legacy_endpoint(mut self, legacy: PathBuf) -> Result<Self> {
+        let mut alias = Self::reserve(legacy).await?;
+        self.locks.append(&mut alias.locks);
+        Ok(self)
     }
 
     pub fn endpoint_path(&self) -> &Path {
@@ -193,14 +202,14 @@ impl EndpointReservation {
     }
 
     pub fn retain(&self) -> EndpointRetention {
-        EndpointRetention { _lock: self.lock.clone() }
+        EndpointRetention { _locks: self.locks.clone() }
     }
 }
 
 pub struct Server<H> {
     listener: TcpListener,
     endpoint_path: PathBuf,
-    _endpoint_lock: Arc<std::fs::File>,
+    _endpoint_locks: Vec<Arc<std::fs::File>>,
     token: String,
     handler: Arc<H>,
     #[cfg(test)]
@@ -222,7 +231,7 @@ impl<H: Handler> Server<H> {
     /// path and lock cannot be substituted; an optional retention handle
     /// survives Server teardown until the containing owner truly retires.
     pub async fn bind_reserved(reservation: EndpointReservation, handler: H) -> Result<Self> {
-        let EndpointReservation { endpoint_path, lock: endpoint_lock } = reservation;
+        let EndpointReservation { endpoint_path, locks: endpoint_locks } = reservation;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -235,7 +244,7 @@ impl<H: Handler> Server<H> {
         Ok(Self {
             listener,
             endpoint_path,
-            _endpoint_lock: endpoint_lock,
+            _endpoint_locks: endpoint_locks,
             token,
             handler: Arc::new(handler),
             #[cfg(test)]
@@ -721,6 +730,29 @@ mod tests {
         let next = EndpointReservation::reserve(&endpoint).await.unwrap();
         drop(next);
         assert!(!endpoint.exists());
+    }
+
+    #[tokio::test]
+    async fn retained_legacy_endpoint_is_held_until_original_storage_retires() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("current/endpoint.json");
+        let legacy = temp.path().join("legacy/endpoint.json");
+        let old = EndpointReservation::reserve(&legacy).await.unwrap();
+        let candidate = EndpointReservation::reserve(&primary).await.unwrap();
+        assert!(matches!(candidate.retain_legacy_endpoint(legacy.clone()).await, Err(Error::AlreadyRunning)));
+        drop(old);
+        let reservation = EndpointReservation::reserve(&primary).await.unwrap()
+            .retain_legacy_endpoint(legacy.clone()).await.unwrap();
+        let retained = reservation.retain();
+        let server = Server::bind_reserved(reservation, ReservationHandler).await.unwrap();
+        assert!(primary.is_file() && !legacy.exists());
+        drop(server);
+        for path in [&primary, &legacy] {
+            assert!(matches!(EndpointReservation::reserve(path).await, Err(Error::AlreadyRunning)));
+        }
+        drop(retained);
+        let _current=EndpointReservation::reserve(&primary).await.unwrap();
+        let _old=EndpointReservation::reserve(&legacy).await.unwrap();
     }
 
     #[tokio::test]

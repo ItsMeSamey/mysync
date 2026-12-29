@@ -507,11 +507,7 @@ fn enrollment_regular_file(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn read_enrollment(
-    store: &AccountStore,
-    data_root: &Path,
-    device_root: Option<&Path>,
-) -> Result<Option<(PendingEnrollment, Vec<u8>)>, String> {
+fn read_enrollment_unvalidated(store: &AccountStore) -> Result<Option<(PendingEnrollment, Vec<u8>)>, String> {
     let path = enrollment_record_path(store);
     if !enrollment_regular_file(&path)? {
         return Ok(None);
@@ -531,8 +527,41 @@ fn read_enrollment(
     // Do not include parser diagnostics that could echo a secret field value.
     let record: PendingEnrollment = serde_json::from_slice(&bytes)
         .map_err(|_| "pending enrollment is malformed; original record retained".to_string())?;
+    Ok(Some((record, bytes)))
+}
+
+fn read_enrollment(store: &AccountStore, data_root: &Path, device_root: Option<&Path>) -> Result<Option<(PendingEnrollment, Vec<u8>)>, String> {
+    let Some((record, bytes)) = read_enrollment_unvalidated(store)? else {return Ok(None)};
     validate_enrollment_record(&record, store, data_root, device_root)?;
     Ok(Some((record, bytes)))
+}
+
+/// Recover only the exact old CLI or current Android journal under the same
+/// account lock. A malformed record is not a fallback or a new enrollment.
+pub fn recover_android_layout_enrollment_locked(
+    guard: &EnrollmentGuard, store: &AccountStore, data_root: &Path,
+    files_dir: &Path, legacy_layout: bool,
+) -> Result<Option<centeral_core::Identity>, String> {
+    check_enrollment_guard(guard, store)?;
+    let Some((record, _)) = read_enrollment_unvalidated(store)? else {return Ok(None)};
+    let root = match record.device_root.as_deref() {
+        None if legacy_layout => None,
+        Some(actual) if actual == normalized_enrollment_path(files_dir)? => Some(files_dir),
+        _ => return Err("pending enrollment belongs to another device layout".into()),
+    };
+    validate_enrollment_record(&record, store, data_root, root)?;
+    // The exact record is still durable. Check the original account before
+    // publishing any credential/seed/registry; bind the imported registry
+    // before retiring the approved intent, including cold retry.
+    crate::service::preflight_android_enrollment_registry(&enrollment_registry(&record), &record.approved.account_seed)?;
+    recover_pending_enrollment_locked_with_barriers_and_progress(
+        guard, store, data_root, root,
+        |path| sync_enrollment_parent(path,root),
+        |record| {
+            import_enrollment_registry(record)?;
+            crate::service::seal_android_enrollment_registry(&enrollment_registry(record), &record.approved.account_seed, &record.device_public_key)
+        }, &mut false,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1084,6 +1113,37 @@ mod enrollment_tests {
             Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => panic!("fixture read failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn android_layout_recovery_seals_exact_cli_and_current_journals_before_retirement() {
+        for legacy in [true,false] {
+            let temp=tempfile::tempdir().unwrap();
+            let files=temp.path().join("files");
+            std::fs::create_dir_all(&files).unwrap();
+            let store=AccountStore::new(if legacy {files.join("config/centeral/account.json")} else {files.join("account.json")});
+            let data=if legacy {files.join("data/centeral")} else {files.join("data")};
+            let root=if legacy {None} else {Some(files.as_path())};
+            let record=enrollment_record(&store,&data,root,approved()).unwrap();
+            let journal=serde_json::to_vec(&record).unwrap();
+            publish_enrollment_file(&enrollment_record_path(&store),&journal,None).unwrap();
+            let lock=lock_enrollment(&store).unwrap();
+            if legacy {
+                assert!(recover_android_layout_enrollment_locked(&lock,&store,&data,&files,false).is_err());
+                assert_eq!(std::fs::read(enrollment_record_path(&store)).unwrap(),journal);
+                assert!(!store.exists());
+            }
+            let identity=recover_android_layout_enrollment_locked(&lock,&store,&data,&files,legacy).unwrap().unwrap();
+            assert_eq!(identity.public_key_hex(),record.account_public_key);
+            let base=enrollment_registry(&record);
+            assert_eq!(crate::service::authenticated_mobile_migration_device(&base,&record.approved.account_seed).unwrap(),record.device_public_key);
+            assert_eq!(load_device_identity(&enrollment_device_root(&record)).unwrap().public_key, KeyPair::from_seed(record.approved.device_seed).public_key);
+            assert!(!enrollment_record_path(&store).exists());
+            let registry=base.join("service/registry.json");
+            let before=std::fs::read(&registry).unwrap();
+            assert!(recover_android_layout_enrollment_locked(&lock,&store,&data,&files,legacy).unwrap().is_none());
+            assert_eq!(std::fs::read(&registry).unwrap(),before);
         }
     }
 

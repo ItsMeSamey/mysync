@@ -36,6 +36,34 @@ class SafExportDraftJournalTest {
         assertEquals("content://owned.example/tree/root",actual.getString("tree"))
         assertTrue(actual.isNull("resource"))
     }
+    @Test fun retainedTreeNeverInventsPickerResultOrWriteAuthority()=fixture {journal,root,_->
+        val id="e".repeat(32)
+        val selected=LegacySharedFolderMigration.Candidate("1".repeat(32),"content://owned.example/tree/root","Root�",true,true,true,"Root\n")
+        journal.initialize(id,"f".repeat(32),selected)
+        val file=File(root,"shared-folders-drafts-v1/${owner.nonce}/receipt.json")
+        val initial=JSONObject(file.readText())
+        assertEquals("legacy_tree_ready",initial.getString("phase"))
+        assertEquals(id,initial.getString("id"))
+        assertEquals(selected.id,initial.getJSONObject("legacy_origin").getString("id"))
+        assertNotEquals(id,selected.id)
+        assertEquals(selected.tree,initial.getString("tree"))
+        assertTrue(initial.getJSONObject("legacy_origin").getBoolean("previously_writable"))
+        assertTrue(initial.getJSONObject("legacy_origin").getBoolean("retained_write"))
+        assertEquals(selected.originalLabel,initial.getJSONObject("legacy_origin").getString("original_label"))
+        assertEquals(selected.label,initial.getJSONObject("legacy_origin").getString("label"))
+        assertFalse(initial.has("offered_flags"))
+        journal.record("legacy_tree_result_entered")
+        // Stop intent remains durable even at the crash cut before cleanup.
+        journal.record("legacy_tree_result_entered") {it.put("legacy_user_stopped",true)}
+        val interrupted=JSONObject(file.readText())
+        assertEquals("legacy_tree_result_entered",interrupted.getString("phase"))
+        assertTrue(interrupted.getBoolean("legacy_user_stopped"))
+        journal.record("fully_settled")
+        val final=JSONObject(file.readText())
+        assertTrue(final.getBoolean("legacy_user_stopped"))
+        assertFalse(final.has("offered_flags"))
+        assertEquals(selected.tree,final.getString("tree"))
+    }
     @Test fun actualFailedWritePoisonsOriginalDraftWithoutReadbackReset()=fixture {journal,root,_->
         journal.initialize("e".repeat(32),"f".repeat(32))
         val directory=File(root,"shared-folders-drafts-v1/${owner.nonce}")

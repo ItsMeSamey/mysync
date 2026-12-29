@@ -210,10 +210,7 @@ internal class SafExportRuntime private constructor(private val application: Cen
                 }
             }
             val wire = when (requested) {
-                is SafLiveFolderOperation.ListDirectory -> {
-                    require(requested.limit == 32)
-                    JSONObject().put("kind", "list").put("directory", requested.handle).put("cursor", JSONObject.NULL)
-                }
+                is SafLiveFolderOperation.ListDirectory -> SafLiveFolderWire.listRequest(requested)
                 is SafLiveFolderOperation.Stat -> JSONObject().put("kind", "stat").put("item", requested.handle)
                 is SafLiveFolderOperation.Read -> JSONObject().put("kind", "read_range").put("item", requested.handle)
                     .put("offset", requested.offset).put("length", requested.length)
@@ -500,8 +497,7 @@ internal class SafExportRuntime private constructor(private val application: Cen
         fun entry(v: SafLiveFolderEntry) = JSONObject().put("handle", session.wire(v.handle)).put("name", v.name)
             .put("directory", v.directory).put("size", v.size ?: JSONObject.NULL)
         return when (value) {
-            is SafLiveFolderResult.Directory -> listOf(JSONObject().put("kind", "entries")
-                .put("entries", JSONArray(value.entries.map(::entry))).put("next_cursor", JSONObject.NULL))
+            is SafLiveFolderResult.Directory -> listOf(SafLiveFolderWire.listResult(value, ::entry))
             is SafLiveFolderResult.Metadata -> listOf(JSONObject().put("kind", "stat").put("entry", entry(value.entry)))
             is SafLiveFolderResult.Failed -> listOf(failed(value.problem))
             is SafLiveFolderResult.Bytes -> {
@@ -524,16 +520,8 @@ internal class SafExportRuntime private constructor(private val application: Cen
             }
         }
     }
-    private fun failed(problem: SafLiveFolderProblem): JSONObject {
-        val code = when (problem) {
-            SafLiveFolderProblem.Cancelled -> "cancelled"
-            SafLiveFolderProblem.AuthorityLost -> "permission_lost"
-            SafLiveFolderProblem.Changed -> "changed"
-            SafLiveFolderProblem.UnsupportedRange, SafLiveFolderProblem.LimitExceeded -> "unsupported"
-            else -> "io"
-        }
-        return JSONObject().put("kind", "failed").put("code", code)
-    }
+    private fun failed(problem: SafLiveFolderProblem): JSONObject = SafLiveFolderWire.failure(problem)
+
 }
 
 /** Opaque dual-closure proof. The backend verifies original object identity under its transaction;

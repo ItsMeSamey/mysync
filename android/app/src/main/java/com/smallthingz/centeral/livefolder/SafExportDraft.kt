@@ -35,11 +35,17 @@ internal data class SafExportDraftView(val owner: SafExportOwner,val id: String,
 /** One retained original picker/resource producer. Calls run on its process owner's serialized
  * worker. It never releases a shared persisted grant, replaces a journal or creates a Sync row. */
 internal class SafExportDraft private constructor(private val application: CenteralApplication,
-    val owner: SafExportOwner,private val foreground: TransferForegroundSession,private val label: String) {
+    val owner: SafExportOwner,private val foreground: TransferForegroundSession,private val label: String,
+    private val retainedTree: LegacySharedFolderMigration.Candidate?=null) {
+    // Export ID/revision is the actual peer route. Reusing an old ID
+    // with a new nonce resource would admit stale sessions at revision 1.
+    // The deterministic legacy identity lives separately in the journal.
     val id=UUID.randomUUID().toString().replace("-","")
     private val rootIdentity=UUID.randomUUID().toString().replace("-","")
     val picker=SafFolderPickerClaim(owner,id)
     private val stopped=AtomicBoolean(false)
+    private val explicitlyStopped=AtomicBoolean(false)
+    private var explicitStopRecorded=false
     private val journal=SafExportDraftJournal(application,owner)
     private var initializationEntered=false
     private var journalClosure=SafDraftJournalClosure.Pending
@@ -65,6 +71,12 @@ internal class SafExportDraft private constructor(private val application: Cente
             val draft=SafExportDraft(application,owner,foreground,label);retain(draft)
             draft.admit();draft.initializationEntered=true;draft.journal.initialize(draft.id,draft.rootIdentity);return draft
         }
+        fun createRetained(application: CenteralApplication,owner: SafExportOwner,foreground: TransferForegroundSession,
+            selected: LegacySharedFolderMigration.Candidate,retain: (SafExportDraft)->Unit): SafExportDraft {
+            require(selected.retainedRead)
+            val draft=SafExportDraft(application,owner,foreground,selected.label,selected);retain(draft)
+            draft.admit();draft.initializationEntered=true;draft.journal.initialize(draft.id,draft.rootIdentity,selected);return draft
+        }
     }
     private fun admit() {
         check(Looper.myLooper()!=Looper.getMainLooper());check(!stopped.get() && foreground.isActive())
@@ -74,12 +86,12 @@ internal class SafExportDraft private constructor(private val application: Cente
     }
     /** Durable once claim precedes Activity launcher invocation. Unknown delivery never relaunches. */
     fun claimPicker(expected: SafFolderPickerClaim): Intent {
-        admit();check(expected===picker && !pickerLaunchEntered && !resultEntered && phase==SafExportDraftPhase.PickerReady)
+        admit();check(retainedTree==null && expected===picker && !pickerLaunchEntered && !resultEntered && phase==SafExportDraftPhase.PickerReady)
         pickerLaunchEntered=true;journal.record("picker_launch_entered");phase=SafExportDraftPhase.PickerLaunched
         return picker.intent()
     }
     fun submitTree(expected: SafFolderPickerClaim,resultCode: Int,data: Intent?): SafFolderDraftReview? {
-        admit();check(expected===picker && pickerLaunchEntered && !resultEntered && phase==SafExportDraftPhase.PickerLaunched)
+        admit();check(retainedTree==null && expected===picker && pickerLaunchEntered && !resultEntered && phase==SafExportDraftPhase.PickerLaunched)
         resultEntered=true
         if(resultCode!=Activity.RESULT_OK) {journal.record("picker_cancelled");stopped.set(true);phase=SafExportDraftPhase.Stopping;return null}
         try {
@@ -97,6 +109,24 @@ internal class SafExportDraft private constructor(private val application: Cente
                 resolver.takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             check(resolver.persistedUriPermissions.any { it.uri==tree && it.isReadPermission })
+            return registerTree(tree)
+        } catch(failure: Throwable) {issue=failure.javaClass.simpleName;closeAdmission();phase=SafExportDraftPhase.CleanupRequired;throw failure}
+    }
+    /** Distinct migration origin: an old exact persisted READ grant is not an Activity result.
+     * Re-observe the original account row before registration; never retake a grant or synthesize flags. */
+    fun submitRetained(expected: LegacySharedFolderMigration.Candidate): SafFolderDraftReview {
+        admit();check(expected===retainedTree && !resultEntered && !pickerLaunchEntered && phase==SafExportDraftPhase.PickerReady)
+        resultEntered=true;phase=SafExportDraftPhase.Preparing
+        try {
+            val current=LegacySharedFolderMigration.inspect(application,owner,application.managedRoots.exportSnapshot())
+                .singleOrNull { it.candidate.id==expected.id }
+            check(current?.status==LegacySharedFolderMigration.Status.Ready && current.candidate==expected)
+            journal.record("legacy_tree_result_entered")
+            return registerTree(Uri.parse(expected.tree))
+        } catch(failure: Throwable) {issue=failure.javaClass.simpleName;closeAdmission();phase=SafExportDraftPhase.CleanupRequired;throw failure}
+    }
+
+    private fun registerTree(tree: Uri): SafFolderDraftReview {
             admit();journal.record("resource_registration_entered");resourceEntered=true
             nativePending=true
             val original=NativeFolderRequester.openCatalog(application,owner) { requester=it }
@@ -111,11 +141,13 @@ internal class SafExportDraft private constructor(private val application: Cente
             admit();val review=SafFolderDraftReview(owner,id,row,recipients)
             journal.record("reviewed") { it.put("export",row.json()) }
             reviewed=review;phase=SafExportDraftPhase.Recipients;return review
-        } catch(failure: Throwable) {issue=failure.javaClass.simpleName;closeAdmission();phase=SafExportDraftPhase.CleanupRequired;throw failure}
     }
+
     /** Explicit recipient Review commits only this new resource's selected group, then captures
      * the actual native audience. Final Start never refreshes or broadens that original review. */
-    suspend fun reviewRecipients(selected: SafFolderDraftReview,group: FolderRecipientGroup?,policy: FolderPolicy): SafFolderStartReview {
+    suspend fun reviewRecipients(selected: SafFolderDraftReview,group: FolderRecipientGroup?,policy: FolderPolicy,
+        legacyAutomatic: Boolean=false): SafFolderStartReview {
+        check(!legacyAutomatic || retainedTree!=null && group==null)
         admit();check(reviewed===selected && selected.owner==owner && selected.id==id && !recipientsEntered && phase==SafExportDraftPhase.Recipients)
         group?.let {selected.recipients.requireOriginal(it)}
         recipientsEntered=true
@@ -141,13 +173,40 @@ internal class SafExportDraft private constructor(private val application: Cente
             runtimeReview = policyReview
             admit()
             val audience=policyReview.audience
-            if(group==null)check(audience.resourceGroups.isEmpty()) {"Actual audience is not own-devices-only"}
-            else check(audience.resourceGroups.size==1 && audience.resourceGroups.single().id==group.id)
+            if(group==null && !legacyAutomatic)check(audience.resourceGroups.isEmpty()) {"Actual audience is not own-devices-only"}
+            else if(group!=null)check(audience.resourceGroups.size==1 && audience.resourceGroups.single().id==group.id)
             val actual=SafFolderStartReview(owner,id,row,audience)
             journal.record("ready_for_start")
             startReview=actual;phase=SafExportDraftPhase.Review;return actual
         } catch(failure: Throwable) {issue=failure.javaClass.simpleName;closeAdmission();phase=SafExportDraftPhase.CleanupRequired;throw failure}
     }
+    /** The old encrypted service only admitted own nonrevoked linked devices.
+     * Native review must return that exact prospective READ audience before
+     * using the old explicit approval. A broader review stays visible at Start. */
+    suspend fun reviewRetainedAndMaybeStart(selected: SafFolderDraftReview) {
+        check(retainedTree!=null)
+        val read=FolderPolicyRights(true,false)
+        val intended=FolderPolicy(read,listOf(FolderPolicyGrant(FolderPolicyPrincipal.Account(owner.account),read)))
+        val actual=reviewRecipients(selected,null,intended,legacyAutomatic=true)
+        val audience=actual.audience
+        val policy=audience.policy?.policy
+        val samePolicy=policy!=null && policy.ceiling==read && policy.grants==intended.grants
+        if(LegacySharedFolderMigration.sameScope(owner.account,audience.account,audience.resourceGroups.size,
+                audience.currentlyConnectedAccounts,audience.policyCurrent,audience.policyProspective,samePolicy,
+                audience.policy?.audience.orEmpty().map { LegacySharedFolderMigration.Effective(it.account,it.effective.read,it.effective.write) })) {
+            admit()
+            approve(actual)
+        }
+    }
+
+    /** Mark a user Stop/Cancel, not a foreground shutdown or account transition. */
+    fun legacyKey(): LegacySharedFolderMigration.StopKey? = retainedTree?.let {
+        LegacySharedFolderMigration.StopKey(owner.account,it.id,it.tree)
+    }
+    fun stopLegacyExplicitly(): LegacySharedFolderMigration.StopKey? = legacyKey()?.also {
+        explicitlyStopped.set(true)
+    }
+
     suspend fun approve(selected: SafFolderStartReview): SafExportRuntimeView {
         admit();check(startReview===selected && selected.owner==owner && selected.id==id && !startEntered && phase==SafExportDraftPhase.Review)
         startEntered=true;phase=SafExportDraftPhase.Starting
@@ -164,6 +223,13 @@ internal class SafExportDraft private constructor(private val application: Cente
      * original draft requester, preserving any pending registration/ACL result and its journal. */
     fun settleRequester(): SafExportDraftView {
         check(Looper.myLooper()!=Looper.getMainLooper())
+        // One necessary durable write for explicit legacy Stop before any
+        // native cleanup. Keep the actual prior phase for cold reconciliation.
+        if(retainedTree!=null && explicitlyStopped.get() && !explicitStopRecorded && initializationEntered && journal.healthy()) {
+            val original=checkNotNull(journal.snapshot()).text("phase")
+            journal.record(original) {it.put("legacy_user_stopped",true)}
+            explicitStopRecorded=true
+        }
         if(phase==SafExportDraftPhase.Settled)return snapshot()
         closeAdmission();phase=SafExportDraftPhase.Stopping
         if(!initializationEntered) {
@@ -194,7 +260,8 @@ internal class SafExportDraft private constructor(private val application: Cente
             (actual.providerClosureKind==SafProviderClosureKind.NoNativeOwner || actual.providerClosureKind==SafProviderClosureKind.NoApprovalEntered ||
                 actual.providerClosureKind==SafProviderClosureKind.OriginalProviderJoined && actual.providerJoined))
         journal.record("fully_settled") {it.put("original_requester_settlement_verified",true).put("requester_settled",true)
-            .put("root_owner_settled",true).put("resource_may_remain",resourceEntered)}
+            .put("root_owner_settled",true).put("resource_may_remain",resourceEntered)
+            .also { receipt -> if(retainedTree!=null && explicitlyStopped.get())receipt.put("legacy_user_stopped",true) }}
         journalClosure=SafDraftJournalClosure.Recorded;phase=SafExportDraftPhase.Settled;return snapshot()
     }
     fun snapshot()=SafExportDraftView(owner,id,phase,reviewed,startReview,

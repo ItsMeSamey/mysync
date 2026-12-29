@@ -21906,6 +21906,17 @@ pub async fn start_with_pairing_identity_at(
     .await
 }
 
+/// Start with the exact caller-acquired endpoint and any retained legacy lock.
+pub async fn start_with_pairing_identity_reserved(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    public_key: Option<String>,
+    pairing_seed: Option<[u8; 32]>,
+    reservation: centeral_sdk::EndpointReservation,
+) -> Result<ServiceRuntime, String> {
+    start_with_pairing_and_device_identity_reserved(base_path, network, public_key, pairing_seed, None, reservation).await
+}
+
 async fn start_with_pairing_and_device_identity_at(
     base_path: PathBuf,
     network: Option<Arc<crate::net::Swarm>>,
@@ -22224,6 +22235,79 @@ pub fn load_ui_snapshot_with_seed(
 ) -> Result<UiSnapshot, String> {
     let state_key = derive_state_key(account_seed);
     load_state(base_path, Some(&state_key)).map(snapshot_from_state)
+}
+
+/// Exact account/device owner for a legacy Android layout migration. The
+/// caller holds both historical and current endpoint locks before this read.
+/// Unlike a UI snapshot, absence/default or unauthenticated legacy bytes are
+/// not evidence of an established device owner.
+fn read_authenticated_mobile_migration_registry(base_path: &Path, account_seed: &[u8;32]) -> Result<ServiceState,String> {
+    use std::io::{Seek, SeekFrom};
+    let path = state_path(base_path);
+    if !std::fs::symlink_metadata(&path).map_err(|_| "original registry unavailable")?.is_file() {
+        return Err("original registry is not a regular file".into());
+    }
+    let mut file = std::fs::File::open(&path).map_err(|_| "original registry unavailable")?;
+    let mut prefix = [0; 6];
+    file.read_exact(&mut prefix).map_err(|_| "original registry header unavailable")?;
+    if ![b"CTRAL1", ENCRYPTED_REGISTRY_V2_MAGIC, SCOPED_REGISTRY_MAGIC, ANDROID_UPLOAD_REGISTRY_MAGIC].contains(&&prefix) {
+        return Err("original registry is not authenticated".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "original registry unavailable")?;
+    decode_registry_file(file, Some(&derive_state_key(account_seed)))
+}
+
+pub(crate) fn preflight_android_enrollment_registry(base_path: &Path, account_seed: &[u8;32]) -> Result<(),String> {
+    match std::fs::symlink_metadata(state_path(base_path)) {
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("pending original registry unavailable".into()),
+        Ok(_) => {
+            let state=read_authenticated_mobile_migration_registry(base_path,account_seed)?;
+            let account=hex::encode(peeroxide::KeyPair::from_seed(*account_seed).public_key);
+            if !state.local_public_key.is_empty() && state.local_public_key!=account {
+                return Err("pending original registry account conflicts".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn exact_migration_device(state:&ServiceState)->Result<String,String> {
+    let device=&state.current_device_id;
+    validate_public_key(device)?;
+    if !valid_device_records(&state.devices)
+        || state.devices.iter().filter(|row| row.current).count()!=1
+        || !state.devices.iter().any(|row| row.current&&!row.revoked&&row.id==*device) {
+        return Err("original registry owner is ambiguous".into());
+    }
+    Ok(device.clone())
+}
+
+/// Invoked only inside exact approved-journal replay, before retiring that
+/// original journal. Bind a never-started imported registry to its actual
+/// authenticated account without changing the original device/roster/grants.
+pub(crate) fn seal_android_enrollment_registry(base_path:&Path, account_seed:&[u8;32], expected_device:&str)->Result<(),String> {
+    let mut state=read_authenticated_mobile_migration_registry(base_path,account_seed)?;
+    let account=hex::encode(peeroxide::KeyPair::from_seed(*account_seed).public_key);
+    if exact_migration_device(&state)?!=expected_device || (!state.local_public_key.is_empty()&&state.local_public_key!=account) {
+        return Err("approved original registry identity conflicts".into());
+    }
+    if state.local_public_key.is_empty() {
+        state.local_public_key=account;
+        persist_state(base_path,&state,Some(&derive_state_key(account_seed)))?;
+    }
+    sync_service_state_directory(base_path)
+}
+
+pub fn authenticated_mobile_migration_device(base_path:&Path, account_seed:&[u8;32])->Result<String,String> {
+    let state=read_authenticated_mobile_migration_registry(base_path,account_seed)?;
+    let account=hex::encode(peeroxide::KeyPair::from_seed(*account_seed).public_key);
+    // Historical approved enrollment could durably import its roster and
+    // retire its intent before the first Provider assigned local_public_key.
+    // The exact AEAD-authenticated account seed and unique current row still
+    // prove that original; a nonempty different account is never accepted.
+    if !state.local_public_key.is_empty() && state.local_public_key!=account {return Err("original registry account is ambiguous".into());}
+    exact_migration_device(&state)
 }
 
 fn snapshot_from_state(state: ServiceState) -> UiSnapshot {

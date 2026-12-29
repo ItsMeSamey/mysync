@@ -54,10 +54,10 @@ class SafLiveFolderAdapterTest {
         assertTrue(f.provider.descriptors.all { !it.fileDescriptor.valid() })
     }
 
-    @Test fun cursorLoadingErrorsDuplicatesAndBoundedOverflowNeverYieldPartialDirectory() {
+    @Test fun cursorLoadingErrorsDuplicatesAndInvalidMetadataNeverYieldPartialDirectory() {
         val variants: List<(Provider) -> Unit> = listOf(
             { it.loading = true }, { it.providerError = true }, { it.lateLoading = true },
-            { it.duplicates = true }, { it.cycle = true }, { it.overflow = true }, { it.throwAfterFirst = true },
+            { it.duplicates = true }, { it.cycle = true }, { it.throwAfterFirst = true },
             { it.childName = "é".repeat(128) }, { it.childName = "bad\nname" },
         )
         for (configure in variants) fixture { f ->
@@ -66,6 +66,123 @@ class SafLiveFolderAdapterTest {
             assertTrue(f.provider.cursors.all { it.isClosed })
             assertTrue(f.provider.modes.isEmpty())
         }
+    }
+
+    @Test fun partialCloudDirectoryIsPendingUntilACompleteFreshQuery() = fixture { f ->
+        f.provider.extraRows = 40
+        f.provider.loading = true
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.DirectoryPending),
+            f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)))
+        f.provider.loading = false
+        f.provider.lateLoading = true
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.DirectoryPending),
+            f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)))
+        assertTrue(f.provider.cursors.all { it.isClosed })
+        f.provider.lateLoading = false
+        val complete = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        assertEquals(32, complete.entries.size)
+        val rest = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = complete.nextCursor)) as SafLiveFolderResult.Directory
+        assertEquals(9, rest.entries.size)
+        assertNull(rest.nextCursor)
+        assertEquals(3, f.provider.childQueries)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+    }
+
+    @Test fun navigationAwayCancelsLatePartialOwnershipWithoutPublishingAListing() = fixture { f ->
+        f.provider.loading = true
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.provider.afterChildren = { entered.countDown();check(release.await(5,TimeUnit.SECONDS)) }
+        val request = f.adapter.start(f.permit,SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle))
+        try {
+            assertTrue(entered.await(5,TimeUnit.SECONDS))
+            request.cancel()
+            assertFalse(f.offMain {request.awaitJoined(20)})
+            assertThrows(IllegalStateException::class.java) {request.result()}
+        } finally { release.countDown() }
+        assertTrue(f.offMain {request.awaitJoined(5_000)})
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.Cancelled),request.result())
+        f.provider.loading=false
+        f.provider.afterChildren=null
+        val complete=f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        assertEquals(1,complete.entries.size)
+        assertNull(complete.nextCursor)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+    }
+
+    @Test fun ordinaryLargeDirectoryUsesOneListingAndPagesPastOldHandleLimit() = fixture { f ->
+        f.provider.extraRows = 130
+        val entries = mutableListOf<SafLiveFolderEntry>()
+        val first = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        assertEquals(32, first.entries.size)
+        assertNotNull(first.nextCursor)
+        entries += first.entries
+        var token = first.nextCursor
+        while (token != null) {
+            val page = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = token)) as SafLiveFolderResult.Directory
+            assertTrue(page.entries.size in 1..32)
+            val repeated = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = token))
+            assertEquals(page, repeated)
+            entries += page.entries
+            token = page.nextCursor
+        }
+        assertEquals(131, entries.size)
+        assertEquals(131, entries.map { it.handle }.toSet().size)
+        assertEquals(1, f.provider.childQueries)
+        assertEquals(entries.last(), (f.run(SafLiveFolderOperation.Stat(entries.last().handle)) as SafLiveFolderResult.Metadata).entry)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+    }
+
+    @Test fun tenThousandEntriesHaveARealFirstPageAndClosedProviderCursor() = fixture { f ->
+        f.provider.extraRows = 10_000
+        val runtime = Runtime.getRuntime()
+        val usedBefore = runtime.totalMemory() - runtime.freeMemory()
+        val started = System.nanoTime()
+        val first = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        val elapsed = (System.nanoTime() - started) / 1_000_000
+        val usedAfter = runtime.totalMemory() - runtime.freeMemory()
+        println("Owned 10001-row provider: first page ${elapsed}ms, JVM used delta ${usedAfter - usedBefore} bytes (not device RSS)")
+        assertEquals(32, first.entries.size)
+        assertNotNull(first.nextCursor)
+        assertEquals(1, f.provider.childQueries)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+        val next = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = first.nextCursor)) as SafLiveFolderResult.Directory
+        assertEquals(32, next.entries.size)
+        assertEquals(1, f.provider.childQueries)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+    }
+
+    @Test fun nestedContinuationDoesNotRelistLargeParentAndDisplacedDirectoryFails() = fixture { f ->
+        f.provider.nestedPresent = true
+        f.provider.extraRows = 80
+        val root = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        val nested = root.entries.single { it.name == "Nested" }
+        val first = f.run(SafLiveFolderOperation.ListDirectory(nested.handle)) as SafLiveFolderResult.Directory
+        assertEquals(32, first.entries.size)
+        val parentQueries = f.provider.rootChildQueries
+        val next = f.run(SafLiveFolderOperation.ListDirectory(nested.handle, cursor = first.nextCursor)) as SafLiveFolderResult.Directory
+        assertEquals(32, next.entries.size)
+        assertEquals(parentQueries, f.provider.rootChildQueries)
+        f.provider.rootModified = 2L
+        f.provider.nestedPresent = false
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.Changed),
+            f.run(SafLiveFolderOperation.ListDirectory(nested.handle, cursor = next.nextCursor)))
+        assertEquals(parentQueries + 1, f.provider.rootChildQueries)
+        assertTrue(f.provider.cursors.all { it.isClosed })
+    }
+
+    @Test fun changedDirectoryCursorFailsAndFreshListingRecoversWithCurrentHandles() = fixture { f ->
+        f.provider.extraRows = 40
+        val first = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        val token = checkNotNull(first.nextCursor)
+        f.provider.modified = 2L
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.Changed),
+            f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = token)))
+        val refreshed = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
+        assertNotEquals(first.entries.first().handle, refreshed.entries.first().handle)
+        assertEquals(SafLiveFolderResult.Failed(SafLiveFolderProblem.UnknownHandle),
+            f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = token)))
+        assertTrue(f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle, cursor = refreshed.nextCursor)) is SafLiveFolderResult.Directory)
     }
 
     @Test fun revokedReadOrWithdrawnOriginalPermitWithholdsActualIoResult() {
@@ -222,7 +339,11 @@ class SafLiveFolderAdapterTest {
         var lateLoading = false
         var duplicates = false
         var cycle = false
-        var overflow = false
+        var extraRows = 0
+        var childQueries = 0
+        var rootChildQueries = 0
+        var nestedPresent = false
+        var rootModified: Long? = null
         var throwAfterFirst = false
         var absent = false
         var childName = "sample.bin"
@@ -257,20 +378,22 @@ class SafLiveFolderAdapterTest {
                 cursor.addRow(columns.map { column -> when (column) {
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID -> id
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME -> name
-                    DocumentsContract.Document.COLUMN_MIME_TYPE -> if (id == ROOT_ID) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
-                    DocumentsContract.Document.COLUMN_SIZE -> if (id == ROOT_ID) null else 5L
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED -> modified
+                    DocumentsContract.Document.COLUMN_MIME_TYPE -> if (id == ROOT_ID || id == "nested-dir") DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
+                    DocumentsContract.Document.COLUMN_SIZE -> if (id == ROOT_ID || id == "nested-dir") null else 5L
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED -> if (id == ROOT_ID) rootModified ?: modified else modified
                     DocumentsContract.Document.COLUMN_FLAGS -> 0L
                     else -> error("Unexpected projection")
                 } }.toTypedArray<Any?>())
             }
             if (children) {
+                childQueries++
+                if (parent == ROOT_ID) { rootChildQueries++; if (nestedPresent) row("nested-dir","Nested") }
                 if (!absent) row(if (cycle) ROOT_ID else FILE_ID, childName)
                 if (duplicates) row(FILE_ID, "sample.bin")
                 if (throwAfterFirst) row("second", "second.bin")
-                if (overflow) repeat(33) { row("extra-$it", "extra-$it") }
+                repeat(extraRows) { row("extra-$it", "extra-$it") }
                 afterChildren?.invoke()
-            } else row(parent, if (parent == ROOT_ID) "Owned root" else "sample.bin")
+            } else row(parent, when(parent) { ROOT_ID -> "Owned root"; "nested-dir" -> "Nested"; else -> "sample.bin" })
             cursors += cursor
             return cursor
         }
@@ -297,6 +420,6 @@ class SafLiveFolderAdapterTest {
         private const val AUTHORITY = "com.smallthingz.centeral.livefolder.ownedtest"
         private const val ROOT_ID = "opaque-root"
         private const val FILE_ID = "opaque-file"
-        private val TREE = DocumentsContract.buildTreeDocumentUri(AUTHORITY, ROOT_ID)
+        private val TREE get() = DocumentsContract.buildTreeDocumentUri(AUTHORITY, ROOT_ID)
     }
 }

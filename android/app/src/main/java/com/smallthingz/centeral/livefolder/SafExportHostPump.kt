@@ -207,30 +207,5 @@ internal class SafExportHostPump private constructor(
         if (sessions.containsKey(id)) { port.close(id);sessions.remove(id) }
     }
 
-    private fun browseOperation(value: JSONObject): SafLiveFolderOperation? = when (value.text("kind")) {
-        "list" -> {
-            value.exact("kind", "directory", "cursor")
-            if (!value.isNull("cursor")) null else SafLiveFolderOperation.ListDirectory(handle(value, "directory"))
-        }
-        "stat" -> { value.exact("kind", "item");SafLiveFolderOperation.Stat(handle(value, "item")) }
-        "read_range" -> {
-            value.exact("kind", "item", "offset", "length")
-            val offset = value.integer("offset");val length = value.integer("length")
-            require(offset >= 0 && length in 1..262_144 && offset <= Long.MAX_VALUE - length)
-            SafLiveFolderOperation.Read(handle(value, "item"), offset, length.toInt())
-        }
-        "open_copy" -> { value.exact("kind","item");SafLiveFolderOperation.OpenCopy(handle(value,"item")) }
-        "read_copy" -> {
-            value.exact("kind","token","offset","length")
-            val offset=value.integer("offset");val length=value.integer("length")
-            require(offset>=0 && length in 1..262_144 && offset<=Long.MAX_VALUE-length)
-            SafLiveFolderOperation.ReadCopy(handle(value,"token"),offset,length.toInt())
-        }
-        "finish_copy" -> { value.exact("kind","token");SafLiveFolderOperation.FinishCopy(handle(value,"token")) }
-        "close_copy" -> { value.exact("kind","token");SafLiveFolderOperation.CloseCopy(handle(value,"token")) }
-        else -> null
-    }
-    private fun handle(value: JSONObject, key: String): String = value.text(key).also {
-        require(it.matches(Regex("[A-Za-z0-9_-]{1,128}")))
-    }
+    private fun browseOperation(value: JSONObject): SafLiveFolderOperation? = SafLiveFolderWire.decode(value)
 }

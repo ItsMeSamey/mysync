@@ -2,6 +2,7 @@ package com.smallthingz.centeral.livefolder
 
 import android.content.Intent
 import com.smallthingz.centeral.CenteralApplication
+import com.smallthingz.centeral.ProcessAccountOperations
 import com.smallthingz.centeral.transfer.TransferForegroundSession
 import java.io.File
 import java.nio.file.Files
@@ -18,7 +19,8 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 internal data class SafFolderDraftProcessView(val revision: Long,val drafts: List<SafExportDraftView>,
-    val inventoryObserved: Boolean,val coldDebt: List<String>,val admissionOpen: Boolean,val inventoryIssue: String?=null,val busyDraftIds: Set<String> = emptySet(),val capturePending: Boolean=false)
+    val inventoryObserved: Boolean,val coldDebt: List<String>,val admissionOpen: Boolean,val inventoryIssue: String?=null,val busyDraftIds: Set<String> = emptySet(),val capturePending: Boolean=false,
+    val legacyPlan: List<LegacySharedFolderMigration.Row> = emptyList(),val legacyIssue: String?=null)
 internal data class SafFolderDraftClosure(val view: SafFolderDraftProcessView,val jobsJoined: Boolean,val settled: Boolean)
 
 /** Retains original picker and producer Jobs independently of Activities. No cold draft is
@@ -36,6 +38,10 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
     private var inventoryObserved=false
     private var inventoryIssue: String?=null
     private var coldDebt=listOf<String>()
+    private val legacyStopped=hashSetOf<LegacySharedFolderMigration.StopKey>()
+    private var legacyAttempt: Pair<String,Long>?=null
+    private var legacyPlan=listOf<LegacySharedFolderMigration.Row>()
+    private var legacyIssue: String?=null
     private var revision=0L
     private var lastClosure: SafFolderDraftClosure?=null
     private var retirement: CompletableFuture<SafFolderDraftClosure>?=null
@@ -44,6 +50,7 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
         launch("inventory",allowStopped=true) {
             val root=File(application.noBackupFilesDir,"shared-folders-drafts-v1")
             val debt=mutableListOf<String>()
+            val stoppedRows=hashSetOf<LegacySharedFolderMigration.StopKey>()
             if(root.exists()) {
                 check(root.isDirectory && !Files.isSymbolicLink(root.toPath()))
                 val dirs=checkNotNull(root.listFiles());check(dirs.size<=256)
@@ -54,13 +61,23 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
                         val receipt=JSONObject(file.readText());check(receipt.integer("version")==1L)
                         check(SafExportOwner.parse(receipt.getJSONObject("owner")).nonce==dir.name)
                         check(receipt.text("phase")=="fully_settled" && receipt.getBoolean("original_requester_settlement_verified") && receipt.getBoolean("requester_settled") && receipt.getBoolean("root_owner_settled"))
+                        if(receipt.optBoolean("legacy_user_stopped") && !receipt.isNull("legacy_origin")) {
+                            val original=receipt.getJSONObject("legacy_origin")
+                            val legacyId=original.text("id")
+                            check(legacyId.matches(Regex("[0-9a-f]{32}")))
+                            stoppedRows+=LegacySharedFolderMigration.StopKey(SafExportOwner.parse(receipt.getJSONObject("owner")).account,
+                                legacyId,receipt.text("tree"))
+                        }
                     }.isSuccess
                     if(!settled)debt+=dir.name
                 }
             }
-            synchronized(monitor) {coldDebt=debt.toList();inventoryObserved=true}
+            synchronized(monitor) {coldDebt=debt.toList();legacyStopped.addAll(stoppedRows);inventoryObserved=true}
         }
     }
+    @Suppress("unused")
+    private val legacyAccountSubscription=ProcessAccountOperations.get(application).observe { maybeMigrateLegacy() }
+
     fun currentView()=published
     fun subscribe(listener: (SafFolderDraftProcessView)->Unit): AutoCloseable {
         listeners+=listener;runCatching {listener(published)};return AutoCloseable {listeners-=listener}
@@ -69,9 +86,10 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
         val next=synchronized(monitor) {
             SafFolderDraftProcessView(++revision,entries.values.map {it.snapshot()},inventoryObserved,coldDebt.toList(),
                 !stopped && inventoryObserved && coldDebt.isEmpty() && foreground?.isActive()==true,inventoryIssue,
-                active.filterValues {!it.isCompleted}.keys.map {it.removePrefix("cleanup:")}.filter {it in entries}.toSet(),active["capture"]?.isCompleted==false)
+                active.filterValues {!it.isCompleted}.keys.map {it.removePrefix("cleanup:")}.filter {it in entries}.toSet(),active["capture"]?.isCompleted==false,legacyPlan.toList(),legacyIssue)
         }
         published=next;listeners.forEach {runCatching {it(next)}}
+        maybeMigrateLegacy()
     }
     fun foregroundStarted(session: TransferForegroundSession) {
         synchronized(monitor) {
@@ -85,7 +103,7 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
         publish()
     }
     fun foregroundLost(session: TransferForegroundSession) {
-        synchronized(monitor) {if(foreground!==session)return;foreground=null}
+        synchronized(monitor) {if(foreground!==session)return;foreground=null;legacyAttempt=null;legacyPlan=emptyList();legacyIssue=null}
         closeAdmission();settleAll(false)
     }
     fun closeAdmission() {
@@ -116,6 +134,59 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
         }
         publish();job.start();return result
     }
+    /** Once per ready authenticated foreground/account, inspect only old
+     * explicit rows. No picker, no native registration for missing grant or
+     * stopped/revoked/duplicate rows, no startup work on a new install. */
+    private fun maybeMigrateLegacy() {
+        val account=ProcessAccountOperations.get(application).snapshot()
+        val identity=account.identity?.takeIf { it.authenticated } ?: return
+        if(account.operation!=null || account.dashboard.operation!=null)return
+        val key=identity.publicId to account.accountGeneration
+        synchronized(monitor) {
+            if(stopped || !inventoryObserved || coldDebt.isNotEmpty() || foreground?.isActive()!=true ||
+                legacyAttempt==key || active["capture"]?.isCompleted==false)return
+            legacyAttempt=key;legacyIssue=null
+        }
+        try {
+            launch("capture") {
+                val session=requireReady()
+                if(application.getSharedPreferences("shared-trees",0).all.keys.none { it.startsWith("${key.first}:") })
+                    return@launch Unit
+                // The native owner is captured only when old account rows exist.
+                val observed=NativeFolderRequester.captureOwner(application,key.first,key.second)
+                val stoppedRows=synchronized(monitor){legacyStopped.toSet()}
+                val rows=LegacySharedFolderMigration.inspect(application,observed,application.managedRoots.exportSnapshot(),stoppedRows)
+                synchronized(monitor){legacyPlan=rows}
+                for(row in rows) {
+                    if(row.status!=LegacySharedFolderMigration.Status.Ready)continue
+                    val original=row.candidate
+                    val migrationKey=LegacySharedFolderMigration.StopKey(key.first,original.id,original.tree)
+                    if(synchronized(monitor){entries.size>=16 || entries.values.any { it.legacyKey()==migrationKey } ||
+                            migrationKey in legacyStopped})continue
+                    check(requireReady()===session)
+                    // Every exact retained draft owns its own native nonce; the
+                    // inventory capture is not reused as a resource registration.
+                    val owner=NativeFolderRequester.captureOwner(application,key.first,key.second)
+                    check(requireReady()===session)
+                    val draft=SafExportDraft.createRetained(application,owner,session,original) { retained ->
+                        synchronized(monitor) {
+                            check(!stopped && foreground===session && entries.putIfAbsent(retained.id,retained)==null)
+                            active[retained.id]=checkNotNull(active["capture"])
+                        }
+                    }
+                    val review=draft.submitRetained(original)
+                    draft.reviewRetainedAndMaybeStart(review)
+                }
+                Unit
+            }.whenComplete { _, failure ->
+                if(failure!=null)synchronized(monitor){legacyIssue=failure.javaClass.simpleName}
+                publish()
+            }
+        } catch(failure: Throwable) {
+            synchronized(monitor){if(legacyAttempt==key)legacyAttempt=null;legacyIssue=failure.javaClass.simpleName}
+        }
+    }
+
     fun preparePicker(account: String,accountGeneration: Long,label: String): CompletableFuture<SafFolderPickerClaim> =
         launch("capture") {
             val session=requireReady();synchronized(monitor) {check(entries.size<16)}
@@ -146,6 +217,7 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
     }
     fun cleanupOriginal(id: String,owner: SafExportOwner): CompletableFuture<SafExportDraftView> {
         val draft=synchronized(monitor) {checkNotNull(entries[id]).also {check(it.owner==owner)}}
+        draft.stopLegacyExplicitly()?.let { synchronized(monitor){legacyStopped.add(it)} }
         draft.closeAdmission();return reconcile(draft)
     }
     fun cancel(claim: SafFolderPickerClaim): CompletableFuture<SafExportDraftView> {
@@ -188,7 +260,7 @@ internal class SafExportDraftProcessOwner(private val application: CenteralAppli
     fun transitionCompleted(proof: SafFolderDraftClosure) {
         synchronized(monitor) {
             check(stopped && lastClosure===proof && proof.settled && jobs.all(Job::isCompleted))
-            entries.clear();stopped=false;lastClosure=null;accountTransition=false;retirement=null
+            entries.clear();stopped=false;lastClosure=null;accountTransition=false;retirement=null;legacyAttempt=null;legacyPlan=emptyList();legacyIssue=null
         };publish()
     }
 }

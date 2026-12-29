@@ -65,6 +65,9 @@ struct MobileRuntime {
     account_path: PathBuf,
     data_dir: PathBuf,
     endpoint_path: PathBuf,
+    legacy_layout: bool,
+    legacy_overlap: bool,
+    startup_reservation: Option<centeral_sdk::EndpointReservation>,
     runtime: Arc<tokio::runtime::Runtime>,
     #[cfg(feature = "legacy-client-regressions")]
     desktop: Arc<streaming::DesktopRegistry>,
@@ -98,12 +101,34 @@ impl MobileRuntime {
                 match std::fs::symlink_metadata(&legacy_account) {
                     Ok(metadata) if metadata.file_type().is_file() => true,
                     Ok(_) => return Err("legacy account location is not a regular file".into()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The CLI's approved journal may precede its account file.
+                        match std::fs::symlink_metadata(legacy_account.with_extension("pairing-pending.json")) {
+                            Ok(metadata) if metadata.is_file() => true,
+                            Ok(_) => return Err("legacy enrollment is not a regular file".into()),
+                            Err(error) if error.kind()==std::io::ErrorKind::NotFound => false,
+                            Err(_) => return Err("legacy enrollment location unavailable".into()),
+                        }
+                    }
                     Err(error) => return Err(format!("inspect legacy account location: {error}")),
                 }
             }
             Err(error) => return Err(format!("inspect account location: {error}")),
         };
+        let regular_present = |path: &Path| -> Result<bool, String> {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_file() => Ok(true),
+                Ok(_) => Err("account layout contains a non-file identity or journal".into()),
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err("account layout unavailable".into()),
+            }
+        };
+        let pending_current=regular_present(&current_account.with_extension("pairing-pending.json"))?;
+        let pending_legacy=regular_present(&legacy_account.with_extension("pairing-pending.json"))?;
+        let legacy_overlap=!legacy && regular_present(&legacy_account)?;
+        if (legacy && pending_current) || (!legacy && pending_legacy) {
+            return Err("another account layout has pending enrollment; original retained".into());
+        }
         let account_path = if legacy {
             legacy_account
         } else {
@@ -120,6 +145,9 @@ impl MobileRuntime {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             endpoint_path: files_dir.join("centeral-ipc.json"),
+            legacy_layout: legacy,
+            legacy_overlap,
+            startup_reservation: None,
             files_dir,
             account_path,
             data_dir,
@@ -144,7 +172,63 @@ impl MobileRuntime {
         self.files_dir.join("device-seed")
     }
 
+    fn reserve_legacy_startup(&mut self) -> Result<(), String> {
+        if (self.legacy_layout || self.legacy_overlap) && self.provider.is_none() && self.startup_reservation.is_none() {
+            let legacy = self.files_dir.join("run/centeral/endpoint.json");
+            let current = self.endpoint_path.clone();
+            self.startup_reservation = Some(self.runtime.block_on(async {
+                centeral_sdk::EndpointReservation::reserve(current).await?
+                    .retain_legacy_endpoint(legacy).await
+            }).map_err(|error| error.to_string())?);
+        }
+        Ok(())
+    }
+
+    fn prepare_existing_transport(&self, identity: &centeral_core::Identity) -> Result<(), String> {
+        if !self.legacy_layout && !self.legacy_overlap { return self.ensure_device_transport_identity(); }
+        if self.startup_reservation.is_none() {
+            return Err("legacy migration requires both original endpoint locks".into());
+        }
+        let key = identity.keypair();
+        let account_seed: [u8;32] = key.secret_key[..32].try_into().map_err(|_| "invalid account identity")?;
+        let account = hex::encode(key.public_key);
+        if self.legacy_overlap {
+            let old = AccountStore::new(self.files_dir.join("config/centeral/account.json")).load()
+                .map_err(|_| "overlapping original account cannot be verified")?;
+            if old.public_key_hex() != account { return Err("account layouts conflict; originals retained".into()); }
+        }
+        let base = self.data_dir.join("accounts").join(&account);
+        let current = self.device_seed_path();
+        let legacy = self.files_dir.join("data/centeral/accounts").join(&account).join("device-seed");
+        let read = |path: &Path| -> Result<Option<[u8;32]>, String> {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_file() => read_secret_seed(path, "device transport seed").map(Some),
+                Ok(_) => Err("device transport seed is not a regular file".into()),
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err("device transport seed unavailable".into()),
+            }
+        };
+        let original = centeral::service::authenticated_mobile_migration_device(&base, &account_seed)?;
+        let matches = |seed: &[u8;32]| hex::encode(peeroxide::KeyPair::from_seed(*seed).public_key)==original;
+        if let Some(seed)=read(&current)? {
+            // A proved current original is authoritative. Do not consult or
+            // repair any obsolete historical seed after that proof.
+            if !matches(&seed) {return Err("original device transport identity conflicts; retained unchanged".into());}
+            return std::fs::File::open(&self.files_dir).and_then(|dir| dir.sync_all())
+                .map_err(|_| "original device seed durability unresolved".into());
+        }
+        // Copy only an established historical original into an absent current
+        // location. Never invent a new transport or replace a second seed.
+        if self.legacy_layout {
+            if let Some(seed)=read(&legacy)? {
+                if matches(&seed) {return write_new_migration_seed(&current,seed);}
+            }
+        }
+        Err("original device transport identity is missing or conflicts; retained unchanged".into())
+    }
+
     fn begin_enrollment_mutation(&mut self) -> Result<centeral::account::EnrollmentGuard, String> {
+        self.reserve_legacy_startup()?;
         let store = self.account_store();
         let guard = centeral::account::lock_enrollment(&store)?;
         let pending = store.path().with_extension("pairing-pending.json");
@@ -159,6 +243,7 @@ impl MobileRuntime {
             // under the newly acquired guard before making any local mutation.
             drop(guard);
             self.stop_provider()?;
+            self.reserve_legacy_startup()?;
             centeral::account::lock_enrollment(&store)
         } else {
             Ok(guard)
@@ -170,11 +255,8 @@ impl MobileRuntime {
         guard: &centeral::account::EnrollmentGuard,
     ) -> Result<Option<centeral_core::Identity>, String> {
         let store = self.account_store();
-        centeral::account::recover_pending_enrollment_locked(
-            guard,
-            &store,
-            &self.data_dir,
-            Some(&self.files_dir),
+        centeral::account::recover_android_layout_enrollment_locked(
+            guard, &store, &self.data_dir, &self.files_dir, self.legacy_layout,
         )
     }
 
@@ -213,6 +295,8 @@ impl MobileRuntime {
 
     fn start_provider(&mut self, keypair: peeroxide::KeyPair) -> Result<(), String> {
         self.stop_provider()?;
+        self.reserve_legacy_startup()?;
+        let reservation = self.startup_reservation.take();
         let public_key = hex::encode(keypair.public_key);
         let seed: [u8; 32] = keypair.secret_key[..32]
             .try_into()
@@ -227,15 +311,13 @@ impl MobileRuntime {
             self.runtime
                 .block_on(swarm.connect_account(account_public_key))?;
         }
-        let provider = self
-            .runtime
-            .block_on(centeral::service::start_with_pairing_identity_at(
-                self.data_dir.join("accounts").join(&public_key),
-                Some(swarm.clone()),
-                Some(public_key.clone()),
-                Some(seed),
-                &self.endpoint_path,
-            ))?;
+        let base = self.data_dir.join("accounts").join(&public_key);
+        let provider = match reservation {
+            Some(reservation) => self.runtime.block_on(centeral::service::start_with_pairing_identity_reserved(
+                base, Some(swarm.clone()), Some(public_key.clone()), Some(seed), reservation))?,
+            None => self.runtime.block_on(centeral::service::start_with_pairing_identity_at(
+                base, Some(swarm.clone()), Some(public_key.clone()), Some(seed), &self.endpoint_path))?,
+        };
         self.swarm = Some(swarm);
         self.provider = Some(provider);
         self.provider_account = Some(public_key);
@@ -753,6 +835,14 @@ fn sync_created_directory_entries(missing: &[PathBuf]) -> Result<(), String> {
 }
 
 fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
+    write_secret_seed_mode(path, seed, false)
+}
+
+fn write_new_migration_seed(path: &Path, seed: [u8;32]) -> Result<(), String> {
+    write_secret_seed_mode(path, seed, true)
+}
+
+fn write_secret_seed_mode(path: &Path, seed: [u8; 32], no_replace: bool) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path
@@ -794,6 +884,12 @@ fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
+        if no_replace {
+            std::fs::hard_link(&temporary, path).map_err(|_| "original device seed publication conflicts")?;
+            std::fs::remove_file(&temporary).map_err(|_| "original device seed temporary cleanup unresolved")?;
+            std::fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|_| "original device seed durability unresolved")?;
+            return Ok(());
+        }
         std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
         #[cfg(unix)]
         {
@@ -1073,7 +1169,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<
                 return match runtime.account_store().load() {
                     Ok(identity) => {
                         if runtime.provider.is_none() {
-                            runtime.ensure_device_transport_identity()?;
+                            runtime.prepare_existing_transport(&identity)?;
                             drop(enrollment_guard);
                             runtime.start_provider(identity.keypair())?;
                         }
@@ -1090,7 +1186,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<
             runtime.recover_pending_enrollment_locked(&enrollment_guard)?;
             let response = match runtime.account_store().load() {
                 Ok(identity) => {
-                    runtime.ensure_device_transport_identity()?;
+                    runtime.prepare_existing_transport(&identity)?;
                     drop(enrollment_guard);
                     runtime.start_provider(identity.keypair())?;
                     runtime.identity_json()?
@@ -1207,6 +1303,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                     if let Some(identity) =
                         mobile.recover_pending_enrollment_locked(&enrollment_guard)?
                     {
+                        mobile.prepare_existing_transport(&identity)?;
                         drop(enrollment_guard);
                         mobile.start_provider(identity.keypair())?;
                         return mobile.identity_json();
@@ -1897,6 +1994,126 @@ mod tests {
         let mobile = MobileRuntime::new(temp.path().to_path_buf()).unwrap();
         assert_eq!(mobile.account_path, temp.path().join("account.json"));
         assert_eq!(mobile.data_dir, temp.path().join("data"));
+    }
+
+    // Actual encrypted registry produced by the real provider and enrollment
+    // import; keys are synthetic and never sourced from a device.
+    fn legacy_migration_fixture(path: &Path, established_seed: [u8;32]) -> (MobileRuntime, centeral_core::Identity, PathBuf) {
+        let account_seed=[17;32];
+        let account_path=path.join("config/centeral/account.json");
+        std::fs::create_dir_all(account_path.parent().unwrap()).unwrap();
+        let identity=AccountStore::new(account_path).import_seed(account_seed).unwrap();
+        let account=identity.public_key_hex();
+        let base=path.join("data/centeral/accounts").join(&account);
+        let mut mobile=MobileRuntime::new(path.to_path_buf()).unwrap();
+        let rt=mobile.runtime.clone();
+        let service=rt.block_on(centeral::service::start_with_pairing_identity_at(
+            base.clone(), None, Some(account), Some(account_seed), path.join("fixture/endpoint.json"))).unwrap();
+        rt.block_on(service.shutdown());
+        let device=hex::encode(peeroxide::KeyPair::from_seed(established_seed).public_key);
+        centeral::service::import_paired_devices(&base,&account_seed,device,"synthetic".into(),"android".into(),vec![]).unwrap();
+        mobile.reserve_legacy_startup().unwrap();
+        (mobile,identity,base)
+    }
+
+    #[test]
+    fn legacy_device_migration_preserves_exact_seed_and_registry() {
+        let temp=TestDir::new();
+        let seed=[21;32];
+        let (mobile,identity,base)=legacy_migration_fixture(temp.path(),seed);
+        centeral::account::store_device_identity(&base,seed).unwrap();
+        let registry=base.join("service/registry.json");
+        let before=std::fs::read(&registry).unwrap();
+        let guard=centeral::account::lock_enrollment(&mobile.account_store()).unwrap();
+        mobile.prepare_existing_transport(&identity).unwrap();
+        assert_eq!(read_secret_seed(&mobile.device_seed_path(),"fixture").unwrap(),seed);
+        assert_eq!(centeral::account::load_device_identity(&base).unwrap().public_key,mobile.transport_keypair().unwrap().public_key);
+        assert_eq!(std::fs::read(&registry).unwrap(),before);
+        mobile.prepare_existing_transport(&identity).unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(registry).unwrap(),before);
+    }
+
+    #[test]
+    fn active_full_device_is_not_replaced_by_retained_old_seed() {
+        let temp=TestDir::new();
+        let seed=[22;32];
+        let (mobile,identity,base)=legacy_migration_fixture(temp.path(),seed);
+        centeral::account::store_device_identity(&base,[21;32]).unwrap();
+        write_secret_seed(&mobile.device_seed_path(),seed).unwrap();
+        let guard=centeral::account::lock_enrollment(&mobile.account_store()).unwrap();
+        mobile.prepare_existing_transport(&identity).unwrap();
+        assert_eq!(read_secret_seed(&mobile.device_seed_path(),"fixture").unwrap(),seed);
+        assert_eq!(centeral::account::load_device_identity(&base).unwrap().public_key,peeroxide::KeyPair::from_seed([21;32]).public_key);
+        drop(guard);
+    }
+
+    #[test]
+    fn authenticated_current_device_ignores_obsolete_malformed_legacy_seed() {
+        let temp=TestDir::new();
+        let seed=[22;32];
+        let (mobile,identity,base)=legacy_migration_fixture(temp.path(),seed);
+        std::fs::write(base.join("device-seed"),b"obsolete malformed fixture").unwrap();
+        write_secret_seed(&mobile.device_seed_path(),seed).unwrap();
+        let guard=centeral::account::lock_enrollment(&mobile.account_store()).unwrap();
+        mobile.prepare_existing_transport(&identity).unwrap();
+        assert_eq!(mobile.transport_keypair().unwrap().public_key,peeroxide::KeyPair::from_seed(seed).public_key);
+        assert_eq!(std::fs::read(base.join("device-seed")).unwrap(),b"obsolete malformed fixture");
+        drop(guard);
+    }
+
+    #[test]
+    fn mobile_real_pending_enrollment_recovers_legacy_and_current_without_provider_replay() {
+        for legacy in [true,false] {
+            let temp=TestDir::new();
+            let files=temp.path();
+            let store=AccountStore::new(if legacy {files.join("config/centeral/account.json")} else {files.join("account.json")});
+            let data=if legacy {files.join("data/centeral")} else {files.join("data")};
+            let account_seed=[31;32];let seed=[47;32];
+            let account=hex::encode(peeroxide::KeyPair::from_seed(account_seed).public_key);
+            let device=hex::encode(peeroxide::KeyPair::from_seed(seed).public_key);
+            let peer=hex::encode(peeroxide::KeyPair::from_seed([61;32]).public_key);
+            let base=data.join("accounts").join(&account);
+            // Cause an actual storage failure after the original approved
+            // journal/account/device publish, not a fabricated journal DTO.
+            let registry=base.join("service/registry.json");
+            std::fs::create_dir_all(&registry).unwrap();
+            let approved=centeral::account::ApprovedEnrollment{account_seed,device_seed:seed,
+                expected_previous_device_seed:None,device_name:"fixture".into(),platform:"android".into(),
+                devices:vec![centeral_sdk::protocol::DeviceRecord{id:peer.clone(),name:"synthetic peer".into(),platform:"fixture".into(),added_at:11,last_seen_at:19,current:false,revoked:false}]};
+            assert!(centeral::account::save_approved_enrollment(&store,&data,if legacy {None}else{Some(files)},approved).is_err());
+            let journal=store.path().with_extension("pairing-pending.json");
+            assert!(journal.is_file());
+            assert!(store.exists());
+            std::fs::remove_dir(&registry).unwrap();
+            let mut mobile=MobileRuntime::new(files.to_path_buf()).unwrap();
+            let guard=mobile.begin_enrollment_mutation().unwrap();
+            let identity=mobile.recover_pending_enrollment_locked(&guard).unwrap().unwrap();
+            assert_eq!(identity.public_key_hex(),account);
+            assert_eq!(centeral::service::authenticated_mobile_migration_device(&base,&account_seed).unwrap(),device);
+            let before=std::fs::read(&registry).unwrap();
+            mobile.prepare_existing_transport(&identity).unwrap();
+            assert_eq!(mobile.transport_keypair().unwrap().public_key,peeroxide::KeyPair::from_seed(seed).public_key);
+            assert!(!journal.exists());
+            assert!(mobile.recover_pending_enrollment_locked(&guard).unwrap().is_none());
+            assert_eq!(std::fs::read(&registry).unwrap(),before);
+            let snapshot=centeral::service::load_ui_snapshot_with_seed(&base,&account_seed).unwrap();
+            assert!(snapshot.devices.iter().any(|row|row.id==peer&&!row.current&&!row.revoked));
+        }
+    }
+
+    #[test]
+    fn legacy_device_conflict_or_missing_never_mints_or_overwrites() {
+        let temp=TestDir::new();
+        let (mobile,identity,base)=legacy_migration_fixture(temp.path(),[21;32]);
+        let guard=centeral::account::lock_enrollment(&mobile.account_store()).unwrap();
+        assert!(mobile.prepare_existing_transport(&identity).is_err());
+        assert!(!mobile.device_seed_path().exists());
+        centeral::account::store_device_identity(&base,[21;32]).unwrap();
+        write_secret_seed(&mobile.device_seed_path(),[23;32]).unwrap();
+        assert!(mobile.prepare_existing_transport(&identity).is_err());
+        assert_eq!(read_secret_seed(&mobile.device_seed_path(),"fixture").unwrap(),[23;32]);
+        drop(guard);
     }
 
     fn local_mobile(path: &Path) -> MobileRuntime {

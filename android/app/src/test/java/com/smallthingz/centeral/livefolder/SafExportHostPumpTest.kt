@@ -108,6 +108,22 @@ class SafExportHostPumpTest {
             assertNull(pump.failure())
         }
     }
+    @Test fun continuationCursorReachesOriginalHostOperationWithoutClosingSession() {
+        val port = FakePort()
+        val operation = SafLiveFolderOperation.ListDirectory("root", cursor = "owned-page")
+        port.expectedOperations += operation
+        val request = FolderHostEvent.Request("session", 1, JSONObject().put("kind", "list")
+            .put("directory", "root").put("cursor", "owned-page"))
+        port.batches.add(batch(FolderHostEvent.Requested(session()), request,
+            FolderHostEvent.Acknowledged("session", 1), FolderHostEvent.Closed("session")))
+        withPump(port) { pump ->
+            assertTrue(port.closed.await(5, TimeUnit.SECONDS))
+            assertTrue(port.expectedOperations.isEmpty())
+            assertEquals(listOf("accept:session", "start:session:1", "finish", "retire:session:1", "close:session"), port.trace.toList())
+            assertNull(pump.failure())
+        }
+    }
+
     @Test fun eventWithoutAcceptedOriginalSessionCannotBeginIo() {
         val port = FakePort();port.batches.add(batch(request()))
         withPump(port) { pump ->

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 set -eu
 # Inputs are retained build artifacts. No installed service or real account.
 qt=$(realpath "${1:?exact Qt executable}")

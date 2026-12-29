@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 set -euo pipefail
 umask 077
 elf=$(realpath "${1:?root libtest}")

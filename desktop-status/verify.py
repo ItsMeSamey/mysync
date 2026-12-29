@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 import gzip, hashlib, pathlib, subprocess, sys, tarfile, io
 if not __debug__:
     raise RuntimeError("Verification requires normal Python mode")

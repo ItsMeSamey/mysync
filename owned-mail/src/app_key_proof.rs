@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 //! Explicitly pinned, bilateral BetterMail application-key proof.
 //! No transport, key creation, account credentials, or enrollment authority.
 //! The owning application must independently approve/pin both application

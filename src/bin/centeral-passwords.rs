@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 // One private IPC session per explicit sync. Only opaque login envelopes cross it.
 use centeral_sdk::{

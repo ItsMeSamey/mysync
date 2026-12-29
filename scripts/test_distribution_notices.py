@@ -46,7 +46,7 @@ class DistributionNoticeTests(unittest.TestCase):
             path = source / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(("notice fixture: " + relative + "\n").encode())
-        first_party = {"LICENSE": b"GPL-3.0-only license fixture\n",
+        first_party = {"LICENSE": b"MIT license fixture\n",
                        "NOTICE": b"First-party attribution fixture\n"}
         for name, content in first_party.items():
             (source / name).write_bytes(content)
@@ -95,7 +95,7 @@ class DistributionNoticeTests(unittest.TestCase):
         self.assertFalse((sidecar / "LICENSE-MIT").exists())
         self.assertFalse((sidecar / "LICENSE-APACHE").exists())
 
-    def test_gpl_repository_notices_override_legacy_root_but_not_vendor_licenses(self):
+    def test_mit_repository_notices_override_legacy_root_but_not_vendor_licenses(self):
         collector = load("gpl_notice_fixture", FAMILY / "centeral/scripts/package-linux.py")
         source = self.directory / "source"
         source.mkdir()
@@ -108,8 +108,8 @@ class DistributionNoticeTests(unittest.TestCase):
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             (vendor / name).write_bytes(("vendor fixture: " + name + "\n").encode())
         for label, name, directory, expression, origin, expected in (
-            ("root", "centeral", source, "GPL-3.0-only", source, {"LICENSE", "NOTICE"}),
-            ("workspace", "centeral-core", workspace, "GPL-3.0-only", source, {"LICENSE", "NOTICE"}),
+            ("root", "centeral", source, "MIT", source, {"LICENSE", "NOTICE"}),
+            ("workspace", "centeral-core", workspace, "MIT", source, {"LICENSE", "NOTICE"}),
             ("vendor", "vendor", vendor, "MIT OR Apache-2.0", vendor, {"LICENSE-MIT", "LICENSE-APACHE"}),
         ):
             with self.subTest(package=label):

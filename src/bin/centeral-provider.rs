@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 //! Explicit independent Provider owner. No GUI, no user-facing credentials,
 //! no socket/lock alternatives. Only the actual existing Provider lifecycle.

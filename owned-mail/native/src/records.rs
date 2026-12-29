@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! BetterMail local actor boundary. Enrollment is not a record grant.
 use super::*;
 use centeral_owned_mail::{Apply, Position, ReceiveScope, ReceiveFailure, ReceiveTransaction, receive};

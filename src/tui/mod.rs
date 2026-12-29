@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! The terminal and Qt windows use the same local account helper and exact reviews.
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},

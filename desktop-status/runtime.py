@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Pack independently approved runtime ELFs and the exact production notices.
 Read-only inputs, new output only. No provider launch, unit or install scripts.
 """
@@ -38,6 +38,7 @@ assert {str(p.relative_to(grants)) for p in grants.rglob('*') if not p.is_dir()}
 files={'usr/bin/'+name:read(release,name,pin) for name,pin in pins.items()}
 files.update({'usr/share/licenses/'+package+'/'+name:read(grants,name,pin) for name,pin in proof.items()})
 stamp=int(time.time())
+# Exact historical GPL release bytes/notice hashes are not relicensed by this source update.
 files['.PKGINFO']=f"""pkgname = {package}
 pkgbase = {package}
 pkgver = 0.1.0-1

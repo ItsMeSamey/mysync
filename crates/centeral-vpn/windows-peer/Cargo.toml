@@ -2,7 +2,7 @@
 name = "centeral-vpn-windows-peer"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "MIT"
 publish = false
 
 [target.'cfg(windows)'.dependencies]

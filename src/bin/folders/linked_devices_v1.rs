@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! One coherent own-account device roster, not folder availability, pairing or a grant.
 //! This finite typed reader never registers an app, starts a Provider, or accesses files.
 use centeral_sdk::{Client, protocol::DeviceRecord};

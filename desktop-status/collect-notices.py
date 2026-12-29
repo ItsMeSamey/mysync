@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # Run only inside the reviewed read-only release namespace. See README.
 if not __debug__:
     raise RuntimeError("Verification requires normal Python mode")

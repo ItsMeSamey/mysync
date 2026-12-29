@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
 project(CenteralNativeDesktop LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)

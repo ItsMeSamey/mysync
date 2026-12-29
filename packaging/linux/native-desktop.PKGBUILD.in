@@ -7,7 +7,7 @@ pkgrel=@PKGREL@
 pkgdesc='Unprivileged native MySync desktop and account helpers'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/mysync'
-license=('GPL-3.0-only')
+license=('MIT')
 depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'bash' 'coreutils' 'systemd' 'smallthingz.central-runtime>=0.1.0-2')
 options=('!strip' '!debug' '!lto' '!buildflags' '!makeflags' '!zipman')
 source=('centeral-native-prebuilt.tar.gz')

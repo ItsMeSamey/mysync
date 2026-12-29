@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 //! Private stdio adapter for the native Qt view. This process never owns or
 //! starts the Provider; its EOF cannot retire any independent service.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 //! Synthetic QA only. No real provider approval, mailbox or credentials.
 #![forbid(unsafe_code)]
 use centeral_owned_mail::*;

@@ -203,7 +203,7 @@ def notice_files(directory: Path, prefixes: tuple[str, ...]) -> set[Path]:
             if item.name.upper().startswith(prefixes) and item.is_file()}
 
 
-# Explicit project boundaries: imported crates never inherit the application GPL.
+# Explicit project boundaries: imported crates never inherit the application license.
 FIRST_PARTY_MANIFESTS = {
     "Cargo.toml": ("centeral", "."),
     **{f"crates/{name}/Cargo.toml": (name, ".") for name in (
@@ -228,7 +228,10 @@ def shared_component_notices(package: dict) -> tuple[set[Path], set[Path]]:
     first_party = FIRST_PARTY_MANIFESTS.get(relative)
     if first_party:
         name, repository = first_party
-        if package["name"] != name or package.get("license") != "GPL-3.0-only":
+        # MySync's current first-party license is MIT. Separate companion
+        # repositories retain their own exact declarations and notice text.
+        expected_license = "MIT" if repository == "." else "GPL-3.0-only"
+        if package["name"] != name or package.get("license") != expected_license:
             raise ValueError(f"First-party notice declaration mismatch: {relative}")
         root = (ROOT / repository).resolve()
         return {root / "LICENSE"}, {root / "NOTICE"}
@@ -399,7 +402,7 @@ def package_selected_dependency_notices(packages: list[dict], output: Path) -> N
             if shared_licenses:
                 licenses = shared_licenses
             # No generic ancestor fallback: an import without local texts must supply
-            # its own upstream notices, never the first-party GPL or legacy root pair.
+            # its own upstream notices, never the first-party license or legacy root pair.
             if not licenses:
                 licenses, supplement_metadata = declared_license_supplement(package, directory)
             if not licenses:

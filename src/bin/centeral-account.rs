@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 #[path = "account/apps.rs"]
 mod apps;

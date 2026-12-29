@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 //! One original account-bound app-data session for Control. No folder or peer IPC.
 use centeral_sdk::{

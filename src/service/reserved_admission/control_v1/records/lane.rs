@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! One bounded volatile lane per reviewed operation. A record is retained
 //! until the recipient confirms its cache transaction.
 const LIMIT: usize = 65536;

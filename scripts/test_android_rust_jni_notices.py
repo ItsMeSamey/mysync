@@ -26,12 +26,12 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         self.package.mkdir(parents=True)
         self.rust = self.package / "lib.rs"
         self.rust.write_text("fn checked() {}\n")
-        self.gnu = b"Main GPL-3.0-only fixture\n"
+        self.mit = b"Main MIT fixture\n"
         self.apache = b"Imported license fixture\r\n"
-        (self.root / "LICENSE").write_bytes(self.gnu)
+        (self.root / "LICENSE").write_bytes(self.mit)
         (self.root / "NOTICE").write_bytes(b"Main notice fixture\n")
         (self.root / "LICENSE-MIT").write_bytes(b"Historical root MIT file\n")
-        (self.root / "Cargo.toml").write_text('[workspace]\n[workspace.package]\nlicense = "GPL-3.0-only"\n')
+        (self.root / "Cargo.toml").write_text('[workspace]\n[workspace.package]\nlicense = "MIT"\n')
         (self.package / "Cargo.toml").write_text(
             f'[package]\nname = "{notices.PACKAGE}"\nversion = "1.0.0"\nlicense.workspace = true\n'
         )
@@ -103,11 +103,11 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         self.assertEqual(generated["source"], self.source)
         packages = {package["name"]: package for package in generated["packages"]}
         self.assertEqual(set(packages), {notices.PACKAGE, "fixture-macro"})
-        for package, license_bytes in [(packages[notices.PACKAGE], self.gnu), (packages["fixture-macro"], self.apache)]:
+        for package, license_bytes in [(packages[notices.PACKAGE], self.mit), (packages["fixture-macro"], self.apache)]:
             emitted = {(path.parent / entry["path"]).read_bytes() for entry in package["files"]}
             self.assertIn(license_bytes, emitted)
             self.assertNotIn(b"Historical root MIT file\n", emitted)
-        self.assertEqual(packages[notices.PACKAGE]["license_expression"], "GPL-3.0-only")
+        self.assertEqual(packages[notices.PACKAGE]["license_expression"], "MIT")
         self.assertEqual(packages["fixture-macro"]["license_expression"], "Apache-2.0")
 
     def test_wrong_profile_source_or_producer_bytes_are_rejected(self):

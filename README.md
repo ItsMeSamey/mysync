@@ -171,7 +171,7 @@ Android build requirements and commands are in [docs/android.md](docs/android.md
 ## License
 
 MySync's first-party code is licensed under the
-[GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+[MIT License](LICENSE) (`MIT`).
 See [NOTICE](NOTICE) for the project notice.
 Imported forks retain their upstream copyright and license notices; see
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

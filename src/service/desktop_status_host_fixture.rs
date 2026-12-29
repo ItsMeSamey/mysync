@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Opt-in native test: actual SDK Provider + exact prebuilt readonly adapter,
 //! only synthetic state in a private loopback namespace. No real account,
 //! mesh, device, setup or external connection.

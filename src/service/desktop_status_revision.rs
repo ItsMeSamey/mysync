@@ -1,5 +1,5 @@
 //! Volatile, bounded, read-only own-device status invalidation.
-//! SPDX-License-Identifier: GPL-3.0-only
+//! SPDX-License-Identifier: MIT
 use super::ServiceState;
 use centeral_sdk::protocol::DeviceRecord;
 use tokio::sync::{Semaphore,watch};

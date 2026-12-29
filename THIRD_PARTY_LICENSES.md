@@ -1,6 +1,6 @@
 # Imported forks and third-party licenses
 
-Centeral's root `GPL-3.0-only` license applies to Centeral-owned code. It
+MySync's root `MIT` license applies to MySync-owned code. It
 does not replace the licenses or copyright notices of imported projects.
 
 The repository contains modified source forks:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 //! Local mailbox review and replay policy. Never use the result as a channel
 //! capability. The provider remains responsible for atomic IPC admission.
 #![forbid(unsafe_code)]

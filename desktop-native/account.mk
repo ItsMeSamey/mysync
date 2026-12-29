@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 UI ?= ../../ui/qt
 OUT ?= ../build/account
 RCC ?= $(shell pkg-config --variable=libexecdir Qt6Core)/rcc

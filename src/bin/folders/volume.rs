@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Android local host only. The signed host resolves the selected base, mode,
 //! file identities and paths from private storage, separate from the peer request.
 use super::{DIR, R, V, json, name, valid};

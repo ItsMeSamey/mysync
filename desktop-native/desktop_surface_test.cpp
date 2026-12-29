@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 // Actual native widgets + exact frame decoder, generated synthetic snapshots only.
 #define main centeral_native_product_main
 #include "main.cpp"

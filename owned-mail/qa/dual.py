@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Isolated synthetic provider integration test. No production enrollment authority."""
 from contextlib import ExitStack
 from pathlib import Path

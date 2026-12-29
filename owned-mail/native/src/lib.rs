@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Typed control and record operations. No generic fallback or OAuth export.
 #![forbid(unsafe_code)]
 pub mod records;

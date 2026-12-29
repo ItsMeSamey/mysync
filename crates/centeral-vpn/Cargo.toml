@@ -3,7 +3,7 @@ name = "centeral-vpn"
 version = "0.1.0"
 edition = "2024"
 description = "Owned VPN packet and exit-node backends for Centeral"
-license = "GPL-3.0-only"
+license = "MIT"
 
 [features]
 default = []

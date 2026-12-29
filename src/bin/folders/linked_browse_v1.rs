@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Retained existing standard reviewed live-folder requester. A pairing
 //! record or live connection alone is not a shared root. No legacy fallback.
 use centeral_sdk::{Client,live_folder as wire,live_folder_catalog::{FolderCatalogEntry,ReadSelection},

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Separate one-use application record lane. This provider handles opaque
 //! app envelopes only. It does not establish an app key, issue OAuth grants,
 //! persist message payloads or expose them on the generic event queue.

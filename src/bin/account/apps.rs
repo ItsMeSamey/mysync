@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Local UI only. Resolve each review to the exact provider and registration revision.
 use super::removal_store::{Intent, RetirementEvidence, Store};
 use super::{CHANGED, Client, Digest, OFFLINE, Result, Sha256};

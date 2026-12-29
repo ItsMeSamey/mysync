@@ -726,11 +726,11 @@ class NoticeAttributionTests(unittest.TestCase):
             root, dependency = base / "repository", base / "optional"
             root.mkdir()
             dependency.mkdir()
-            (root / "LICENSE").write_text("root GPL license")
+            (root / "LICENSE").write_text("root MIT license")
             (root / "NOTICE").write_text("root attribution")
             metadata = self.metadata(root)
             package = metadata["packages"][0]
-            package["license"] = "GPL-3.0-only"
+            package["license"] = "MIT"
             package["dependencies"] = [{"name": "actual-package", "rename": "extra-dep",
                 "optional": True, "kind": None, "target": None}]
             package["features"] = {"weak": ["extra-dep?/std"], "direct": ["dep:extra-dep"],
@@ -805,7 +805,7 @@ class NoticeAttributionTests(unittest.TestCase):
             (repository / "NOTICE").write_bytes(b"actual repository attribution\n")
             output = Path(temporary) / "output"
             metadata = self.metadata(package)
-            metadata["packages"][0].update(name="centeral-core", license="GPL-3.0-only")
+            metadata["packages"][0].update(name="centeral-core", license="MIT")
             with mock.patch.object(PACKAGE, "ROOT", repository):
                 PACKAGE.package_dependency_notices(metadata, output, root_packages=("centeral-core",))
             index = json.loads((output / "share/dependency-notices.json").read_text())
@@ -1053,7 +1053,7 @@ class HelperComponentPackagingTests(unittest.TestCase):
             def dep(name):
                 return {"name": name, "optional": False, "kind": None, "target": None}
             packages = [{"id": key, "name": names[key], "version": "0.1", "source": None,
-                         "license": "GPL-3.0-only", "manifest_path": str(path / "Cargo.toml"),
+                         "license": "GPL-3.0-only" if key == "sync" else "MIT", "manifest_path": str(path / "Cargo.toml"),
                          "dependencies": [dep("centeral-sdk")] if key == "vpn" else [dep("centeralsync-core")] if key == "desktop" else [],
                          "features": {"linux-backend": ["linux-exit-node"], "linux-exit-node": []} if key == "vpn" else {}}
                         for key, path in package_dirs.items()]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 #define main centeral_entry_for_test
 #include "account.cpp"
 #undef main

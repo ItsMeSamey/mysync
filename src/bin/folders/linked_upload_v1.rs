@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MIT
 //! Linux local retained requester for explicit reviewed upload-only offers.
 //! Separate from legacy centeral-folders routes. No filesystem paths, grants,
 //! Provider credentials, registration mutation or generic session fallback.

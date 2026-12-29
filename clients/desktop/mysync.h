@@ -40,6 +40,92 @@ mysync_status mysync_v1_resource_open(const mysync_client *, mysync_cancel *, my
 const uint8_t *mysync_v1_buffer_data(const mysync_buffer *);
 size_t mysync_v1_buffer_len(const mysync_buffer *);
 void mysync_v1_buffer_free(mysync_buffer *);
+/* Control's fixed portable resource. The returned roster belongs to the same
+ * retained connection and account, not an ambient/new client. Empty expected
+ * account is {NULL,0}, otherwise exact 64-byte lowerhex. Only one operation may
+ * run concurrently per handle. A canceled or uncertain active frame retires
+ * the original connection; never retry/rebind automatically. Close sends the
+ * original close frame; free drops the original socket after callers join.
+ * Each operation owns a distinct one-use cancellation token. */
+typedef struct mysync_control_portable mysync_control_portable;
+mysync_status mysync_v1_control_portable_open(const mysync_client *, mysync_cancel *, mysync_slice expected_account, mysync_control_portable **, mysync_roster **);
+mysync_status mysync_v1_control_portable_read(const mysync_control_portable *, mysync_cancel *, mysync_slice key, mysync_buffer **);
+mysync_status mysync_v1_control_portable_write(const mysync_control_portable *, mysync_cancel *, mysync_slice key, mysync_slice value);
+mysync_status mysync_v1_control_portable_close(const mysync_control_portable *, mysync_cancel *);
+void mysync_v1_control_portable_free(mysync_control_portable *);
+/* MyFM fixed linked-folder operations. No public role/app/endpoint or generic
+ * Request. Unused slices must be {NULL,0}; unused number fields must be zero.
+ * IDs are exact original account_device[.opaque] receipts. Write data is raw
+ * borrowed bytes (1..256KiB), not hex. Thumbnail always uses edge128.
+ * OK mode8 frame header is the exact JSON result value, not an envelope.
+ * Error frames contain exact provider state/error; may be returned alongside
+ * non-OK status. Raw views borrow the frame until freed. One original request
+ * per call; after potential mutation any transport uncertainty is UNKNOWN.
+ * The caller must never retry an uncertain operation automatically. */
+typedef struct mysync_folder_frame mysync_folder_frame;
+typedef struct mysync_folder_host mysync_folder_host;
+typedef struct mysync_folder_browse mysync_folder_browse;
+enum {
+ MYSYNC_FOLDER_ROOTS=1, MYSYNC_FOLDER_LIST=2, MYSYNC_FOLDER_STAT=3,
+ MYSYNC_FOLDER_READ=4, MYSYNC_FOLDER_CREATE=5, MYSYNC_FOLDER_RENAME=6,
+ MYSYNC_FOLDER_TRUNCATE=7, MYSYNC_FOLDER_WRITE=8, MYSYNC_FOLDER_DELETE=9,
+ MYSYNC_FOLDER_TRASH=10, MYSYNC_FOLDER_RESTORE=11, MYSYNC_FOLDER_MOUNT=12,
+ MYSYNC_FOLDER_UNMOUNT=13, MYSYNC_FOLDER_THUMBNAIL=14, MYSYNC_FOLDER_DIGEST=15
+};
+typedef struct {
+ uint32_t kind;
+ mysync_slice id, name, mime, parent, version;
+ uint64_t offset, length, size;
+} mysync_folder_query;
+mysync_status mysync_v1_folder_request(const mysync_client *, mysync_cancel *,
+ const mysync_folder_query *, mysync_slice raw, mysync_folder_frame **);
+mysync_slice mysync_v1_folder_frame_header(const mysync_folder_frame *);
+mysync_slice mysync_v1_folder_frame_raw(const mysync_folder_frame *);
+void mysync_v1_folder_frame_free(mysync_folder_frame *);
+/* One original retained host. Host next waits idle without polling; cancel
+ * shuts down that original socket. Each command has one-use cancellation
+ * token, and no concurrent command on a handle. Reply uses exact original
+ * request_id and corresponding provider-validated host result DTO, never
+ * a path or generic operation. An UNKNOWN settlement may follow local host
+ * effects; do not replay it. An idle terminal error retires the original.
+ * Free only after all calls using the handle/token have joined. */
+mysync_status mysync_v1_folder_host_open(const mysync_client *, mysync_cancel *,
+ mysync_folder_host **, mysync_folder_frame **error);
+mysync_status mysync_v1_folder_host_next(const mysync_folder_host *, mysync_cancel *, mysync_folder_frame **);
+mysync_status mysync_v1_folder_host_reply(const mysync_folder_host *, mysync_cancel *, uint64_t request_id,
+ mysync_slice result_json, mysync_slice raw, mysync_folder_frame **);
+void mysync_v1_folder_host_free(mysync_folder_host *);
+/* Reviewed READ/copy capability is separate from broad device operations.
+ * All returned metadata are exact typed catalog/reply/ack/close envelopes.
+ * Open returns catalog_begin; next consumes pages through catalog_end.
+ * Refresh/selection use same retained catalog; exact returned ReadSelection
+ * (not an arbitrary remote path), and a new original durable operation id.
+ * Version1 only until actual reviewed wake counterpart is qualified.
+ * ACK only after actual caller/model/file consumption, not on frame receipt.
+ * Close is local terminal receipt, not peer worker join. Catalog-only handle
+ * may simply be freed. Every command uses original connection and a distinct
+ * one-use cancellation token; free only after active worker join. */
+enum {
+ MYSYNC_BROWSE_LIST=1, MYSYNC_BROWSE_STAT=2, MYSYNC_BROWSE_OPEN_COPY=3,
+ MYSYNC_BROWSE_READ_COPY=4, MYSYNC_BROWSE_FINISH_COPY=5, MYSYNC_BROWSE_CLOSE_COPY=6
+};
+typedef struct {
+ uint32_t kind;
+ mysync_slice handle,cursor;
+ uint64_t offset;
+ uint32_t length;
+} mysync_folder_browse_query;
+mysync_status mysync_v1_folder_browse_open(const mysync_client *, mysync_cancel *,
+ mysync_folder_browse **, mysync_folder_frame **begin);
+mysync_status mysync_v1_folder_browse_catalog_next(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **);
+mysync_status mysync_v1_folder_browse_refresh(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **begin);
+mysync_status mysync_v1_folder_browse_select(const mysync_folder_browse *, mysync_cancel *,
+ mysync_slice selected_catalog_json,mysync_slice operation_namespace,uint64_t sequence,mysync_folder_frame **);
+mysync_status mysync_v1_folder_browse_request(const mysync_folder_browse *, mysync_cancel *,
+ uint64_t request_id,const mysync_folder_browse_query *,mysync_folder_frame **);
+mysync_status mysync_v1_folder_browse_ack(const mysync_folder_browse *, mysync_cancel *, uint64_t request_id,mysync_folder_frame **);
+mysync_status mysync_v1_folder_browse_close(const mysync_folder_browse *, mysync_cancel *, mysync_folder_frame **);
+void mysync_v1_folder_browse_free(mysync_folder_browse *);
 #ifdef __cplusplus
 }
 #endif

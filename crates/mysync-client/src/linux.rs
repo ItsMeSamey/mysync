@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     sync::{
-        Mutex,
+        Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -234,27 +234,33 @@ fn verify_peer(stream: &UnixStream) -> Result<(), Status> {
 }
 struct DeadlineStream {
     stream: UnixStream,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 impl DeadlineStream {
-    fn remaining(&self) -> io::Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             Err(io::Error::new(io::ErrorKind::TimedOut, "Resource deadline"))
         } else {
-            Ok(remaining)
+            Ok(Some(remaining))
         }
     }
 }
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.set_read_timeout(self.remaining()?)?;
         self.stream.read(buf)
     }
 }
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.set_write_timeout(self.remaining()?)?;
         self.stream.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -280,7 +286,10 @@ fn connect(path: &Path, generation: &File, call: &Call<'_>) -> Result<DeadlineSt
     }
     verify_peer(&stream)?;
     call.attach(&stream)?;
-    Ok(DeadlineStream { stream, deadline })
+    Ok(DeadlineStream {
+        stream,
+        deadline: Some(deadline),
+    })
 }
 fn open_client(call: &Call<'_>) -> Result<MysyncClient, Status> {
     open_path(endpoint_path()?, call)
@@ -314,6 +323,63 @@ fn confirmed_session(
     call.check()?;
     Ok(stream)
 }
+// A retained operation owns one authenticated connection and never reopens it.
+// The caller controls bounded frame deadlines; idle host receive may block
+// until the independently owned cancellation token shuts down this socket.
+struct RetainedSession {
+    path: PathBuf,
+    generation: File,
+    stream: Mutex<Option<DeadlineStream>>,
+}
+impl RetainedSession {
+    fn new(client: &MysyncClient, stream: DeadlineStream) -> Result<Self, Status> {
+        Ok(Self {
+            path: client.path.clone(),
+            generation: client
+                .generation
+                .try_clone()
+                .map_err(|_| Status::Unavailable)?,
+            stream: Mutex::new(Some(stream)),
+        })
+    }
+    fn with_command<T>(
+        &self,
+        cancel: Option<&MysyncCancel>,
+        deadline: Option<Duration>,
+        run: impl FnOnce(&mut DeadlineStream, &Call<'_>) -> (Result<T, Status>, bool),
+    ) -> Result<T, Status> {
+        let mut guard = match self.stream.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(Status::Busy),
+            Err(TryLockError::Poisoned(error)) => {
+                error.into_inner().take();
+                return Err(Status::Internal);
+            }
+        };
+        let stream = guard.as_mut().ok_or(Status::Unavailable)?;
+        if generation_identity(&self.generation)
+            .ok()
+            .zip(socket_identity(&self.path).ok())
+            .is_none_or(|(original, current)| original != current)
+        {
+            guard.take();
+            return Err(Status::Unavailable);
+        }
+        let call = Call::new(cancel)?;
+        call.attach(&stream.stream)?;
+        stream.set_deadline(deadline.map(|duration| Instant::now() + duration));
+        let (result, keep) = run(stream, &call);
+        if !keep {
+            guard.take();
+        }
+        result
+    }
+}
+mod control;
+pub use control::*;
+mod folders;
+pub use folders::*;
+
 fn request(
     client: &MysyncClient,
     call: &Call<'_>,

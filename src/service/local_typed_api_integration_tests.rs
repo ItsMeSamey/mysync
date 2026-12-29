@@ -596,7 +596,7 @@ async fn actual_control_file_mode6_7_public_abi_paired() {
         let (mut peer_result, mut child_result) = (None, None);
         let result = AssertUnwindSafe(async {
             let receiver_task = {
-                let receiver = receiver.clone();
+                let receiver = pair.pair().client(1, APP).await?;
                 let destination = destination.clone();
                 let account = account.clone();
                 let local = local.clone();

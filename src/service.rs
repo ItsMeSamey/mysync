@@ -467,7 +467,7 @@ mod tcp_v2_peer_routing_tests;
 use blake2::{Blake2b512, Digest as Blake2Digest};
 use centeral_sdk::protocol::{
     ACCOUNT_ONLY_RESOURCE_ID_PREFIX, ACCOUNT_ONLY_RESOURCE_SCOPE_KEY, ACCOUNT_ONLY_RESOURCE_SCOPE_V1,
-    AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
+    AccountRecord, AppRecord, AppRegistration, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord,
     ExpectedResourceIdentity, GroupAccessSnapshot, GroupMember, GroupRecord, GroupRole,
     LocalForwardRecord, NotificationRequest, Request, ResourceKey, ResourceKind, ResourceRecord,

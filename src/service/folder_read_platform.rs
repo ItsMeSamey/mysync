@@ -850,8 +850,8 @@ impl FolderReadWakeHost{
 mod reviewed_read_cold_tests {
     use super::*;
     use crate::service::start_with_pairing_and_device_identity_at;
-    use centeral_sdk::{live_folder_policy::{FolderGrant,FolderPrincipal,FolderRights},
-        protocol::{AppRegistration,ResourceRegistration,ResourceKind}};
+    use centeral_sdk::{Handler,live_folder_policy::{FolderGrant,FolderPrincipal,FolderRights},
+        protocol::{AppRegistration,ResourceRegistration,ResourceKind,Request}};
     use std::collections::BTreeMap;
     use sha2::{Digest,Sha256};
 

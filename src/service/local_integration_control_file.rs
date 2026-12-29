@@ -12,8 +12,10 @@ use centeral_sdk::control_file_exchange::{
 };
 use centeral_sdk::file_transfer::PROTOCOL;
 
+#[path="local_integration_control_file/native_direct_file_read.rs"]
 mod native_direct_file_read;
 pub(in crate::service) use native_direct_file_read::run_native_control_file;
+#[path="local_integration_control_file/registry.rs"]
 mod registry;
 pub(in crate::service) use registry::{Registry,serve};
 

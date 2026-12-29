@@ -158,13 +158,13 @@ async fn exercise(pair: &mut OwnedMeshPair) -> R<()> {
         .await?;
     let lease = controller.approve(review).await?;
     let run=async{
-        use centeral_sdk::read_wake::{Request,Outcome,State,Reason};
+        use centeral_sdk::read_wake::{Request as WakeRequest,Outcome,State,Reason};
         let mut io=Lease{live:true};
         let owner=ReviewedOwner::capture(&service,Owner{account:remote.account_id.clone(),local:remote.device_id.clone()},&mut io).await?;
         if cfg!(feature="reviewed-read-wake"){
         let wake_host=controller.attach_read_wake_host(&local.account_id,&local.device_id).await?;
         for stage in 0..3{
-            let request=Request{request_id:hex::encode(rand::random::<[u8;16]>()),device_id:local.device_id.clone()};
+            let request=WakeRequest{request_id:hex::encode(rand::random::<[u8;16]>()),device_id:local.device_id.clone()};
             if stage==0{check(owner.catalog(&service,&mut io).await?.0.is_empty(),"native wake invented prior root")?;}
             let responding=async{
                 let q=tokio::time::timeout(Duration::from_secs(12),async{

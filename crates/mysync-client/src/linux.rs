@@ -582,6 +582,8 @@ macro_rules! require_client {
         }
     };
 }
+mod mail_owner;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mysync_v1_keyboard_offer(
     client: *const MysyncClient,

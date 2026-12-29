@@ -37,6 +37,30 @@ mysync_status mysync_v1_resource_put(const mysync_client *, mysync_cancel *, mys
 mysync_status mysync_v1_resource_delete(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice);
 mysync_status mysync_v1_resource_seal(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_resource_open(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice, mysync_buffer **);
+/* Exact historical MyMail owner capability. The provider derives the
+ * actual installed principal. These constants cannot name another app or
+ * resource. Enrollment input is the strict typed control object alone;
+ * opcode must match its command. No generic Request is accepted. */
+enum {
+ MYSYNC_MAIL_CREDENTIALS=1, MYSYNC_MAIL_SETTINGS=2,
+ MYSYNC_MAIL_DEVICES_OWN=7, MYSYNC_MAIL_DEVICES_APP_DATA=8,
+ MYSYNC_MAIL_ENROLL_CAPTURE=16, MYSYNC_MAIL_ENROLL_PREPARE_OWNER=17,
+ MYSYNC_MAIL_ENROLL_PENDING=18, MYSYNC_MAIL_ENROLL_OFFER=19,
+ MYSYNC_MAIL_ENROLL_ACCEPT=20, MYSYNC_MAIL_ENROLL_STATUS=21,
+ MYSYNC_MAIL_ENROLL_RETIRE=22, MYSYNC_MAIL_ENROLL_LOOKUP_OPERATION=23,
+ MYSYNC_MAIL_ENROLL_LOOKUP_REVIEW=24, MYSYNC_MAIL_ENROLL_RECOVER_OPERATION=25,
+ MYSYNC_MAIL_ENROLL_RECOVER_REVIEW=26, MYSYNC_MAIL_ENROLL_RETIRE_RECOVERED=27
+};
+mysync_status mysync_v1_mail_register_app(const mysync_client *, mysync_cancel *);
+mysync_status mysync_v1_mail_register_resource(const mysync_client *, mysync_cancel *, uint32_t);
+mysync_status mysync_v1_mail_get(const mysync_client *, mysync_cancel *, uint32_t, mysync_slice, mysync_buffer **);
+mysync_status mysync_v1_mail_put(const mysync_client *, mysync_cancel *, uint32_t, mysync_slice, mysync_slice);
+mysync_status mysync_v1_mail_seal(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
+mysync_status mysync_v1_mail_open(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
+mysync_status mysync_v1_mail_devices(const mysync_client *, mysync_cancel *, uint32_t, mysync_buffer **);
+mysync_status mysync_v1_mail_session(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
+mysync_status mysync_v1_mail_session_peer(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
+mysync_status mysync_v1_mail_enrollment(const mysync_client *, mysync_cancel *, uint32_t, mysync_slice, mysync_buffer **);
 const uint8_t *mysync_v1_buffer_data(const mysync_buffer *);
 size_t mysync_v1_buffer_len(const mysync_buffer *);
 void mysync_v1_buffer_free(mysync_buffer *);

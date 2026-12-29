@@ -66,6 +66,7 @@ pub(super) struct DesktopOwnIdentity {
     known_mykb: bool,
     known_myfm: bool,
     pub(super) known_control:bool,
+    pub(super) known_mymail:bool,
 }
 
 pub(super) struct DesktopPeerLease {
@@ -248,6 +249,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
         known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
         known_control:stamp.uid==0&&path==Path::new("/usr/bin/control"),
+        known_mymail:stamp.uid==0&&path==Path::new("/usr/bin/mymail"),
     })
 }
 
@@ -400,11 +402,11 @@ impl super::local_integration::own_data::ControlRetainedTransport for DesktopSoc
 /// Shared specialized desktop identity; no ordinary resource or active
 /// roster is read before selecting the authorized mode. The original
 /// service instance and native session-write epoch are retained.
-#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control",feature="desktop-native-mail"))]
 struct DesktopIdentitySnapshot{
     account:String,local:String,provider:std::sync::Arc<str>,write_generation:Option<String>,
 }
-#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control",feature="desktop-native-mail"))]
 impl DesktopIdentitySnapshot{
     fn exact_local(state:&super::ServiceState)->io::Result<(&str,&str)>{
         let account=state.local_public_key.as_str();let local=state.current_device_id.as_str();
@@ -433,7 +435,7 @@ impl DesktopIdentitySnapshot{
         Ok(())
     }
 }
-#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control"))]
+#[cfg(any(feature="desktop-native-folder",feature="desktop-native-control",feature="desktop-native-mail"))]
 async fn confirm_specialized(service:&super::CenteralService,socket:&mut DesktopSocket,allowed:&[u8])->Result<(DesktopIdentitySnapshot,u8),String>{
     use centeral_sdk::resource_exchange;
     let original=DesktopIdentitySnapshot::capture(service).await.map_err(|_|"Original provider identity unavailable")?;
@@ -458,6 +460,19 @@ pub(super) fn serve_connection(
         let mut socket=DesktopSocket::new(connection,peer);
         return runtime.block_on(super::desktop_keyboard_offer::serve(service,&mut socket))
             .map_err(|_|"Original keyboard offer unavailable");
+    }
+    #[cfg(feature="desktop-native-mail")]
+    if peer.identity.known_mymail{
+        use centeral_sdk::resource_exchange::{IDENTITY_ONLY,MAIL_OWNER};
+        let mut socket=DesktopSocket::new(connection,peer);
+        return runtime.block_on(async{
+            let (original,mode)=confirm_specialized(&service,&mut socket,&[MAIL_OWNER]).await?;
+            if mode==IDENTITY_ONLY{return Ok(());}
+            let exchange=super::local_integration::own_data::open_mail_desktop(service.clone(),socket.peer.identity()).await?;
+            if exchange.desktop_identity()!=(original.account.as_str(),original.local.as_str()){return Err("Original MyMail owner changed".into());}
+            original.verify(&service).await.map_err(|_|"Original MyMail provider identity changed")?;
+            exchange.serve_mail_confirmed(&mut socket).await
+        }).map_err(|_|"Original typed MyMail exchange unavailable");
     }
     #[cfg(feature="desktop-native-control")]
     if peer.identity.known_control{

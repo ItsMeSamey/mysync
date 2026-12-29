@@ -21,12 +21,33 @@ const CONTROL_RESOURCE:&str="account-only-v1:control.browser-sync.v1";
 #[cfg(all(target_os="linux",feature="desktop-native-control"))]
 #[path="local_integration_control.rs"]
 mod control;
+#[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+#[path="local_integration_mail.rs"]
+mod mail;
+const MAIL_NAMESPACE:&str="app.smallthingz.bettermail";
+const MAIL_CREDENTIALS:&str="account-only-v1:bettermail-credentials";
+const MAIL_SETTINGS:&str="account-only-v1:bettermail-settings";
+fn mail_app()->AppRecord{
+    AppRecord{id:MAIL_NAMESPACE.into(),display_name:"BetterMail".into(),protocols:vec!["bettermail.auth.v1".into(),"bettermail.sync.v1".into()]}
+}
+fn mail_registration_current(service:&CenteralService,state:&ServiceState)->Result<(),&'static str>{
+    use crate::service::bettermail_registration::LegacyDisposition;
+    if matches!(service.bettermail_registration.legacy_disposition(service,state,&mail_app(),2),LegacyDisposition::Deny){
+        Err("Original MyMail registration review unavailable")
+    }else{Ok(())}
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum HistoricalOwned{WikiDict,Control}
+enum HistoricalOwned{WikiDict,Control,Mail}
 impl HistoricalOwned{
-    fn resource(self)->(&'static str,&'static str){
-        match self{Self::WikiDict=>(WIKIDICT_RESOURCE,"Learning"),Self::Control=>(CONTROL_RESOURCE,"Control settings and scripts")}
+    fn label(self,id:&str)->Option<&'static str>{
+        match (self,id){
+            (Self::WikiDict,WIKIDICT_RESOURCE)=>Some("Learning"),
+            (Self::Control,CONTROL_RESOURCE)=>Some("Control settings and scripts"),
+            (Self::Mail,MAIL_CREDENTIALS)=>Some("BetterMail credentials"),
+            (Self::Mail,MAIL_SETTINGS)=>Some("BetterMail settings"),
+            _=>None,
+        }
     }
 }
 
@@ -46,6 +67,7 @@ pub(super) struct OwnDataDescriptor {
 pub(in crate::service) fn reserved_namespace(app: &str) -> bool {
     app.starts_with(NAMESPACE_PREFIX) || ((cfg!(all(target_os="linux", feature="desktop-owned-data")) || cfg!(all(target_os="android", feature="android-owned-data"))) && app == WIKIDICT_NAMESPACE)
         || (cfg!(all(target_os="linux",feature="desktop-native-control"))&&app==CONTROL_NAMESPACE)
+        || (cfg!(all(target_os="linux",feature="desktop-native-mail"))&&app==MAIL_NAMESPACE)
 }
 
 fn ordinary_package(package: &str) -> bool {
@@ -136,13 +158,18 @@ impl OwnDataDescriptor {
         Self{package:"Control".into(),historical_package:false,namespace:CONTROL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Control)}
     }
     fn known_control(&self)->bool{self.historical==Some(HistoricalOwned::Control)}
+    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    fn mail()->Self{
+        Self{package:"BetterMail".into(),historical_package:false,namespace:MAIL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Mail)}
+    }
+    fn known_mail(&self)->bool{self.historical==Some(HistoricalOwned::Mail)}
     fn permits_resource(&self, id: &str) -> bool {
-        self.historical.is_none_or(|owner|owner.resource().0==id)
+        self.historical.is_none_or(|owner|owner.label(id).is_some())
     }
     fn registration_allowed(&self, reg: &ResourceRegistration) -> bool {
         reg.kind == ResourceKind::KeyValue && self.permits_resource(&reg.id)
             && if let Some(owner)=self.historical {
-                reg.display_name == owner.resource().1 && reg.metadata.len() == 1
+                owner.label(&reg.id)==Some(reg.display_name.as_str()) && reg.metadata.len() == 1
                     && reg.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
             } else {
                 reg.metadata.get(OWNER_MARKER) == Some(&self.binding) && reg.metadata.len() == 2
@@ -177,8 +204,12 @@ impl OwnDataDescriptor {
         }
         let mut apps = state.apps.iter().filter(|app| app.id == self.namespace);
         let registered = apps.next();
-        if registered
-            .is_some_and(|app| !app.protocols.is_empty() || app.display_name != self.package)
+        if registered.is_some_and(|app| {
+            if self.known_mail(){
+                app.display_name!="BetterMail"||!(app.protocols==["bettermail.auth.v1","bettermail.sync.v1"]
+                    ||app.protocols==["bettermail.auth.v1","bettermail.sync.v1","centeral.enrollment-control.v1","centeral.owned-record.v1"])
+            }else{!app.protocols.is_empty()||app.display_name!=self.package}
+        })
             || apps.next().is_some()
         {
             return Err("Own-data namespace conflict");
@@ -213,7 +244,7 @@ impl OwnDataDescriptor {
             && scoped_local_owner(state, resource)
             && self.permits_resource(&resource.key.resource_id)
             && if let Some(owner)=self.historical {
-                resource.display_name == owner.resource().1 && resource.metadata.len() == 1
+                owner.label(&resource.key.resource_id)==Some(resource.display_name.as_str()) && resource.metadata.len() == 1
                     && resource.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
             } else {
                 resource.metadata.get(OWNER_MARKER) == Some(&self.binding) && resource.metadata.len() == 2
@@ -297,7 +328,7 @@ pub(in crate::service) struct OwnDataOwner {
     local: String,
     core_generation: Arc<str>,
     mobile_epoch: Option<String>,
-    control_active:Option<BTreeSet<String>>,
+    expected_active:Option<BTreeSet<String>>,
     open: AtomicBool,
     gate: StdMutex<()>,
 }
@@ -308,6 +339,7 @@ impl OwnDataOwner {
             if self.descriptor.registration_allowed(reg))
     }
     pub(in crate::service) fn app_record(&self) -> AppRecord {
+        if self.descriptor.known_mail(){return mail_app();}
         AppRecord {
             id: self.descriptor.namespace().into(),
             display_name: self.descriptor.package.clone(),
@@ -319,6 +351,7 @@ impl OwnDataOwner {
             return Err("Original Provider is closed");
         }
         self.descriptor.check_current(state, &self.account)?;
+        if self.descriptor.known_mail(){mail_registration_current(service,state)?;}
         let mut current = state
             .devices
             .iter()
@@ -329,9 +362,9 @@ impl OwnDataOwner {
         {
             return Err("Own-data local device changed");
         }
-        if let Some(expected)=&self.control_active{
+        if let Some(expected)=&self.expected_active{
             if !active_roster(state,&self.local)?.iter().copied().eq(expected.iter().map(String::as_str)){
-                return Err("Original Control active roster changed");
+                return Err("Original application active roster changed");
             }
         }
         Ok(())
@@ -467,11 +500,18 @@ pub(in crate::service) async fn open_control_desktop(service:CenteralService,ide
     let account=service.state.lock().await.local_public_key.clone();
     open_descriptor(service,account,OwnDataDescriptor::control(),None).await
 }
+#[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+pub(in crate::service) async fn open_mail_desktop(service:CenteralService,identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Result<OwnDataExchange,String>{
+    if !identity.known_mymail{return Err("Original MyMail executable unavailable".into());}
+    let account=service.state.lock().await.local_public_key.clone();
+    open_descriptor(service,account,OwnDataDescriptor::mail(),None).await
+}
 async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor,mobile_epoch:Option<String>)->Result<OwnDataExchange,String>{
     if mobile_epoch.as_ref().is_some_and(|epoch| !hex(epoch,64)){return Err("Original mobile Provider owner invalid".into());}
-    let (local,control_active) = {
+    let (local,expected_active) = {
         let state = service.state.lock().await;
         descriptor.check_current(&state, &account)?;
+        if descriptor.known_mail(){mail_registration_current(&service,&state)?;}
         let mut current = state
             .devices
             .iter()
@@ -484,7 +524,7 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         if current.next().is_some() || state.current_device_id != id || !hex(&id, 64) {
             return Err("Own-data local device unavailable".into());
         }
-        let roster=if descriptor.known_control(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
+        let roster=if descriptor.known_control()||descriptor.known_mail(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
         (id,roster)
     };
     let owner = Arc::new(OwnDataOwner {
@@ -493,7 +533,7 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         local: local.clone(),
         core_generation: service.provider_write_generation.clone(),
         mobile_epoch,
-        control_active,
+        expected_active,
         open: AtomicBool::new(true),
         gate: StdMutex::new(()),
     });
@@ -523,6 +563,18 @@ impl OwnDataExchange {
         }
         Ok(())
     }
+    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    async fn mail_register_app_bound(&self,io:&mut impl PasswordsTransport)->Result<OwnDataReply,String>{
+        if !self.owner.descriptor.known_mail(){return Err("Original MyMail owner unavailable".into());}
+        let guard=Some(self.service.controlled.registration_gate.lock().await);
+        let app=mail_app();
+        match self.service.register_app_bound(MAIL_NAMESPACE,AppRegistration{display_name:app.display_name,protocols:app.protocols},guard,
+            ||io.check_live().is_ok()).await {
+            Response::App(_)=>Ok(OwnDataReply::Applied),
+            Response::Error{code,..} if code=="storage"=>Ok(OwnDataReply::Unknown),
+            _=>Err("Original MyMail registration unavailable".into()),
+        }
+    }
     async fn target(&self, id: &str) -> Result<KvMutationTarget, String> {
         let state = self.service.state.lock().await;
         let app = self.owner.descriptor.namespace();
@@ -547,7 +599,7 @@ impl OwnDataExchange {
         })
     }
 
-    #[cfg(all(target_os="linux",any(feature="desktop-native-folder",feature="desktop-native-control")))]
+    #[cfg(all(target_os="linux",any(feature="desktop-native-folder",feature="desktop-native-control",feature="desktop-native-mail")))]
     pub(in crate::service) fn desktop_identity(&self)->(&str,&str){(&self.owner.account,&self.local)}
     /// ORE1 common local prelude; mode 0 identity only, mode 2 typed one-op.
     /// No generic remote request, no arbitrary account/namespace, no repeat
@@ -568,7 +620,7 @@ impl OwnDataExchange {
         self.serve_confirmed(io).await
     }
     pub(in crate::service) async fn serve_confirmed(self,io:&mut impl PasswordsTransport)->Result<(),String>{
-        if self.owner.descriptor.known_control(){return Err("Control requires its original typed exchange".into());}
+        if self.owner.descriptor.known_control()||self.owner.descriptor.known_mail(){return Err("Original application requires its typed exchange".into());}
         let closed=|_|"Resource exchange closed";
         let op=resource_exchange::read_operation(io)?;
         self.verify().await?;

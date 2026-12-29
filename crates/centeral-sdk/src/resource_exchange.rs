@@ -19,6 +19,8 @@ pub const CONTROL_FILE_ACTOR:u8=7;
 pub const FOLDER_REQUEST:u8=8;
 pub const FOLDER_HOST:u8=9;
 pub const REVIEWED_FOLDER:u8=10;
+// Specialized verified BetterMail owner; no implicit descriptor admission.
+pub const MAIL_OWNER:u8=11;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Identity {pub account:String,pub local_device:String}
 fn exact_id(id:&str)->bool{id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -70,7 +72,7 @@ pub fn write_android_confirmation(output:&mut impl Write,mode:u8,expected:Option
 fn write_confirmation_fields(output:&mut impl Write,mode:u8,expected:Option<&str>,epoch:Option<&str>)->Result<(),&'static str>{
     match (mode,expected,epoch){
         (IDENTITY_ONLY,None,None)=>output.write_all(&[mode]).map_err(|_|"Resource exchange closed")?,
-        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER,Some(account),epoch)if exact_id(account)=>{
+        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER,Some(account),epoch)if exact_id(account)=>{
             output.write_all(&[mode]).and_then(|_|output.write_all(account.as_bytes())).map_err(|_|"Resource exchange closed")?;
             if let Some(epoch)=epoch{output.write_all(epoch.as_bytes()).map_err(|_|"Resource exchange closed")?;}
         }
@@ -93,7 +95,7 @@ pub fn read_confirmation_checked<R:Read>(input:&mut R,allowed:u8,account:&str,ch
     Ok(read_confirmation_mode_checked(input,&[allowed],account,check)?!=IDENTITY_ONLY)
 }
 pub fn read_confirmation_mode_checked<R:Read>(input:&mut R,allowed:&[u8],account:&str,mut check:impl FnMut(&mut R)->Result<(), &'static str>)->Result<u8,&'static str>{
-    if allowed.is_empty()||allowed.iter().any(|mode|!matches!(*mode,REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER))||!exact_id(account){return Err("Resource exchange unavailable");}
+    if allowed.is_empty()||allowed.iter().any(|mode|!matches!(*mode,REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER))||!exact_id(account){return Err("Resource exchange unavailable");}
     let mut mode=[0];
     input.read_exact(&mut mode).map_err(|_|"Resource exchange closed")?;
     check(input)?;
@@ -310,12 +312,17 @@ impl OwnDataOperationRef<'_>{
 #[derive(Debug,PartialEq,Eq)]
 pub enum Reply{Applied,Value(Vec<u8>),Absent,Rejected,Unknown}
 pub fn write_reply(output:&mut impl Write,reply:&Reply)->Result<(),&'static str>{
+    write_reply_bounded(output,reply,MAX_VALUE_BYTES)
+}
+/// A specialized typed operation may impose a smaller exact response cap.
+/// The common global maximum remains a hard upper bound.
+pub fn write_reply_bounded(output:&mut impl Write,reply:&Reply,max:usize)->Result<(),&'static str>{
     let closed=|_|"Resource exchange closed";
     match reply{
         Reply::Applied=>output.write_all(&[1]).map_err(closed)?,
         Reply::Absent=>output.write_all(&[3]).map_err(closed)?,
         Reply::Rejected=>output.write_all(&[0]).map_err(closed)?,
-        Reply::Value(value)if value.len()<=MAX_VALUE_BYTES=>{
+        Reply::Value(value)if value.len()<=max.min(MAX_VALUE_BYTES)=>{
             output.write_all(&[2]).map_err(closed)?;
             output.write_all(&(value.len()as u32).to_be_bytes()).map_err(closed)?;
             output.write_all(value).map_err(closed)?;
@@ -325,17 +332,39 @@ pub fn write_reply(output:&mut impl Write,reply:&Reply)->Result<(),&'static str>
     output.flush().map_err(closed)
 }
 pub fn read_reply(input:&mut impl Read)->Reply{
+    read_reply_bounded(input,MAX_VALUE_BYTES)
+}
+/// Read the shared receipt without allocating a value beyond the exact
+/// selected operation's bound, even if a provider sends a malicious length.
+pub fn read_reply_bounded(input:&mut impl Read,max:usize)->Reply{
     let mut status=[0];
     if input.read_exact(&mut status).is_err(){return Reply::Unknown;}
     match status[0]{
         0=>Reply::Rejected,1=>Reply::Applied,3=>Reply::Absent,
-        2=>match bytes(input,MAX_VALUE_BYTES,false){Ok(value)=>Reply::Value(value),Err(_)=>Reply::Unknown},
+        2=>match bytes(input,max.min(MAX_VALUE_BYTES),false){Ok(value)=>Reply::Value(value),Err(_)=>Reply::Unknown},
         _=>Reply::Unknown,
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn mail_mode_requires_explicit_admission_and_bounded_receipt(){
+        let account="a".repeat(64);let epoch="b".repeat(64);
+        let mut confirm=Vec::new();
+        write_android_confirmation(&mut confirm,MAIL_OWNER,Some((&account,&epoch))).unwrap();
+        assert_eq!(confirm.len(),129);
+        assert_eq!(read_android_confirmation_mode_checked(&mut confirm.as_slice(),&[MAIL_OWNER],&account,&epoch,|_|Ok(())),Ok(MAIL_OWNER));
+        assert!(read_android_confirmation_mode_checked(&mut confirm.as_slice(),&[ORDINARY_OWN_DATA],&account,&epoch,|_|Ok(())).is_err());
+        let value=Reply::Value(vec![0xab;262144]);
+        let mut encoded=Vec::new();write_reply_bounded(&mut encoded,&value,262144).unwrap();
+        assert_eq!(read_reply_bounded(&mut encoded.as_slice(),262144),value);
+        let mut bounded=encoded.as_slice();
+        assert_eq!(read_reply_bounded(&mut bounded,262143),Reply::Unknown);
+        assert_eq!(bounded.len(),262144); // reject length before payload allocation/read
+        let mut denied=Vec::new();assert!(write_reply_bounded(&mut denied,&value,262143).is_err());assert!(denied.is_empty());
+    }
+
     #[test]
     fn android_epoch_prelude_is_distinct_and_checked_before_effect(){
         let account="a".repeat(64);let local="b".repeat(64);let epoch="c".repeat(64);

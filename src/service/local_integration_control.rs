@@ -87,7 +87,7 @@ impl OwnDataExchange {
             return Err("Original Control application owner unavailable");
         }
         self.owner
-            .control_active
+            .expected_active
             .as_ref()
             .ok_or("Original Control roster unavailable")
     }

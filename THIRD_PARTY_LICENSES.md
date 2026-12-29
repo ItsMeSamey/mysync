@@ -43,10 +43,6 @@ The repository contains modified source forks:
 - `crates/vendor/screencapturekit`: modified `screencapturekit` 0.3.6 from
   `svtlabs/screencapturekit-rs` (`MIT OR Apache-2.0`); its upstream
   `LICENSE-MIT` and `LICENSE-APACHE` are retained.
-- `crates/vendor/vte`: modified `vte` 0.15.0 from `alacritty/vte`
-  (`MIT OR Apache-2.0`), with a mode-aware newline dispatch correction.
-  Its upstream `LICENSE-MIT`, `LICENSE-APACHE` and revision metadata are
-  retained; `CENTERAL-PATCH.md` describes the local change.
 - `../centeralssh/crates/process-wrap`: modified `process-wrap` 10.0.1 from
   `watchexec/process-wrap`, authored by Felix Saparelli and licensed
   `Apache-2.0 OR MIT`. Managed-shell hosting uses this fork for process

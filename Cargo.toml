@@ -101,7 +101,7 @@ members = [
     "crates/hyperbee",
     "crates/hyperdrive",
 ]
-exclude = ["legacy-iced", "crates/peeroxide", "crates/rocksdb-background", "crates/winit", "crates/iced_winit", "crates/iced_wgpu", "crates/iced_tiny_skia", "crates/fontdb", "crates/vendor/windows-capture", "crates/vendor/enigo", "crates/vendor/screencapturekit", "crates/vendor/vte", "crates/vendor/iced_runtime-0.14.0", "crates/vendor/ashpd-0.11.1"]
+exclude = ["legacy-iced", "crates/peeroxide", "crates/rocksdb-background", "crates/winit", "crates/iced_winit", "crates/iced_tiny_skia", "crates/fontdb", "crates/vendor/windows-capture", "crates/vendor/enigo", "crates/vendor/screencapturekit", "crates/vendor/iced_runtime-0.14.0", "crates/vendor/ashpd-0.11.1"]
 
 [workspace.package]
 edition = "2024"
@@ -209,16 +209,12 @@ windows-capture = { path = "crates/vendor/windows-capture" }
 enigo = { path = "crates/vendor/enigo" }
 screencapturekit = { path = "crates/vendor/screencapturekit" }
 
-# Dispatch formatting controls through Alacritty's mode-aware newline handler.
-vte = { path = "crates/vendor/vte" }
-
 # Keep macOS Quit pending until the application completes its shutdown path.
 winit = { path = "crates/winit" }
 iced_winit = { path = "crates/iced_winit" }
 # Exact versions expose an owned native window and its portal identifier.
 iced_runtime = { path = "crates/vendor/iced_runtime-0.14.0" }
 ashpd = { path = "crates/vendor/ashpd-0.11.1" }
-iced_wgpu = { path = "crates/iced_wgpu" }
 
 # Keep software-rendered shadows inside their damage and layer bounds.
 iced_tiny_skia = { path = "crates/iced_tiny_skia" }

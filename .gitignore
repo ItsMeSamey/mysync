@@ -14,4 +14,3 @@ __pycache__
 /android/.kotlin/
 /assets/SpaceGrotesk.ttf
 /crates/winit/examples/data/*.png
-/crates/vendor/vte/tests/demo.vte

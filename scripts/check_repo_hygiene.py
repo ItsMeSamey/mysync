@@ -12,7 +12,7 @@ import sys
 
 # These pinned, locally modified upstream libraries are project source.
 SOURCE_VENDOR_LIBRARIES = {
-    "ashpd-0.11.1", "enigo", "iced_runtime-0.14.0", "screencapturekit", "vte",
+    "ashpd-0.11.1", "enigo", "iced_runtime-0.14.0", "screencapturekit",
     "windows-capture",
 }
 FORBIDDEN_PARTS = {"vendor", "node_modules", "target", ".gradle"}

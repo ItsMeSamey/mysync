@@ -2,16 +2,6 @@
 //! Single native entry point. The selected role owns its original runtime;
 //! the headless service and clients never load the Qt desktop library.
 #[cfg(target_os = "linux")]
-#[path = "centeral-account.rs"]
-mod account;
-#[cfg(target_os = "linux")]
-#[path = "centeral-passwords.rs"]
-mod passwords;
-#[cfg(target_os = "linux")]
-#[path = "centeral-provider.rs"]
-mod provider;
-
-#[cfg(target_os = "linux")]
 mod native {
     use std::{
         ffi::{CString, OsString, c_char, c_int, c_void},
@@ -66,7 +56,7 @@ mod native {
             let bytes = unsafe { std::slice::from_raw_parts(input, len) };
             let original = unsafe { BorrowedFd::borrow_raw(cancel) };
             let duplicate = original.try_clone_to_owned().ok()?;
-            Some(super::account::run_ui_request(bytes, duplicate))
+            Some(centeral::desktop_roles::account_ui_request(bytes, duplicate))
         });
         match response {
             Ok(Some(bytes)) if bytes.len() <= 1024 * 1024 => unsafe {
@@ -134,14 +124,8 @@ mod native {
                     ExitCode::FAILURE
                 }
             },
-            Role::Provider => super::provider::run_cli(args),
-            Role::Wake if args.is_empty() => match super::passwords::wake() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("MySync wake failed: {error}");
-                    ExitCode::FAILURE
-                }
-            },
+            Role::Provider => centeral::desktop_roles::provider_main(args),
+            Role::Wake if args.is_empty() => centeral::desktop_roles::wake_main(),
             Role::Wake => ExitCode::from(2),
             Role::Help if args.is_empty() => {
                 println!(

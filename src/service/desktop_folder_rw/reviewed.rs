@@ -692,7 +692,7 @@ pub(super) async fn serve(
         Some(Incoming::Catalog {
             version: 2,
             reasons,
-        }) => (2, reasons),
+        }) if cfg!(feature="reviewed-read-wake") => (2, reasons),
         _ => return Err("browse_version_or_initial_control_unavailable".into()),
     };
     let owner = ReviewedOwner::capture(&service, owner, io).await?;

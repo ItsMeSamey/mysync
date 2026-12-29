@@ -5220,12 +5220,12 @@ impl CenteralService {
             }
             PeerFrame::ReviewedReadWakeQueryV1{query}=>{
                 #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-                {let state=self.state.lock().await;self.read_wake.receive_query(self,&state,peer,query.clone());}
+                if cfg!(feature="reviewed-read-wake"){let state=self.state.lock().await;self.read_wake.receive_query(self,&state,peer,query.clone());}
                 return;
             }
             PeerFrame::ReviewedReadWakeReplyV1{reply}=>{
                 #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
-                {let state=self.state.lock().await;self.read_wake.receive_reply(self,&state,peer,reply.clone());}
+                if cfg!(feature="reviewed-read-wake"){let state=self.state.lock().await;self.read_wake.receive_reply(self,&state,peer,reply.clone());}
                 return;
             }
             PeerFrame::AndroidUploadOnlyDiscoveryQueryV1 {query}=>{
@@ -5485,7 +5485,7 @@ impl CenteralService {
                     {
                         let state=self.state.lock().await;
                         self.android_upload_discovery.authenticated_hello(self,&state,peer,*android_upload_discovery_v1&&trusted&&same_account);
-                        self.read_wake.hello(self,&state,peer,*reviewed_read_wake_v1&&trusted&&same_account);
+                        if cfg!(feature="reviewed-read-wake"){self.read_wake.hello(self,&state,peer,*reviewed_read_wake_v1&&trusted&&same_account);}
                     }
                     if mapping_inserted {
                         self.notify_authenticated_route_changed(peer, account_public_key)
@@ -8954,7 +8954,7 @@ impl CenteralService {
                 managed_folder_run_v1: true,
                 completed_folder_view_v1: true,
                 folder_action_report_v1: true,
-                reviewed_read_wake_v1:cfg!(all(feature="mesh-core",any(target_os="android",target_os="linux"))),
+                reviewed_read_wake_v1:cfg!(all(feature="reviewed-read-wake",feature="mesh-core",any(target_os="android",target_os="linux"))),
                 android_upload_discovery_v1: {
                     #[cfg(test)]{self.android_upload_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
                     #[cfg(not(test))]{false}

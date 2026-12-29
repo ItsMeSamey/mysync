@@ -633,7 +633,7 @@ impl CenteralService {
                 policy,
                 retired: false,
                 durable_root: durable_root.map(str::to_owned),
-                reviewed_folder_instance: durable_root.map(|_|self.folder_reads.instance.clone()),
+                reviewed_folder_instance: if cfg!(feature="reviewed-read-wake"){durable_root.map(|_|self.folder_reads.instance.clone())}else{None},
             },
         );
         if self.persist(state).is_err() {

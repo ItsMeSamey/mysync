@@ -161,6 +161,7 @@ async fn exercise(pair: &mut OwnedMeshPair) -> R<()> {
         use centeral_sdk::read_wake::{Request,Outcome,State,Reason};
         let mut io=Lease{live:true};
         let owner=ReviewedOwner::capture(&service,Owner{account:remote.account_id.clone(),local:remote.device_id.clone()},&mut io).await?;
+        if cfg!(feature="reviewed-read-wake"){
         let wake_host=controller.attach_read_wake_host(&local.account_id,&local.device_id).await?;
         for stage in 0..3{
             let request=Request{request_id:hex::encode(rand::random::<[u8;16]>()),device_id:local.device_id.clone()};
@@ -195,6 +196,7 @@ async fn exercise(pair: &mut OwnedMeshPair) -> R<()> {
             }
         }
         drop(wake_host);
+        }else{lease.publish().await?;}
         let selected=loop{
             let (rows,_)=owner.catalog(&service,&mut io).await?;
             if let Some(row)=rows.into_iter().find(|r|r.selection.resource==resource.key&&r.selection.descriptor.export_id==identity.id){break row.selection;}

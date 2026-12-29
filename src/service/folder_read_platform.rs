@@ -817,11 +817,13 @@ pub struct FolderReadWakeHost{controller:FolderReadController,original:super::re
 #[cfg(all(feature="mesh-core",any(target_os="android",all(test,target_os="linux"))))]
 impl FolderReadController{
     pub async fn retire_cold_reviewed_read(&self,identity:FolderExportIdentity,old_instance:&str,proof:FolderPolicyRootProof)->Result<bool>{
+        if !cfg!(feature="reviewed-read-wake"){return Err("Reviewed READ wake capability unavailable".into())}
         self.active()?;
         let approved=identity.approved()?;
         self.service.retire_cold_read(&approved,old_instance,&proof.digest).await
     }
     pub async fn attach_read_wake_host(&self,account:&str,device:&str)->Result<FolderReadWakeHost>{
+        if !cfg!(feature="reviewed-read-wake"){return Err("Reviewed READ wake capability unavailable".into())}
         self.active()?;
         let state=self.service.state.lock().await;
         if state.local_public_key!=account||state.current_device_id!=device{return Err("Original READ wake owner changed".into())}
@@ -844,7 +846,7 @@ impl FolderReadWakeHost{
     }
 }
 
-#[cfg(all(test,feature="mesh-core",target_os="linux"))]
+#[cfg(all(test,feature="reviewed-read-wake",feature="mesh-core",target_os="linux"))]
 mod reviewed_read_cold_tests {
     use super::*;
     use crate::service::start_with_pairing_and_device_identity_at;

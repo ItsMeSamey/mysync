@@ -32,6 +32,8 @@ desktop-native-control = ["desktop-owned-data"]
 desktop-native-control-file = ["desktop-native-control"]
 # Exact historical MyMail credential/settings owner, no enrollment authority.
 desktop-native-mail = ["desktop-owned-data"]
+# Qualified explicit selected reviewed READ wake, not a readiness inference.
+reviewed-read-wake = ["mesh-core"]
 # Explicit future coordinated Android product opt-in; not enabled by existing builds.
 android-owned-data = []
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.

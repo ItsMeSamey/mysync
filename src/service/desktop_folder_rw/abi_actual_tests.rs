@@ -497,6 +497,7 @@ async fn actual_myfm_public_abi_reviewed_verified_principal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "exact C ABI v2 and reviewed original demand/descriptor in private namespace only"]
+#[cfg(feature="reviewed-read-wake")]
 async fn actual_myfm_public_abi_reviewed_v2_verified_principal_cold_wake() {
     let probe = Probe::capture().expect("owned exact v2 C probe artifact");
     let mut pair = OwnedMeshPair::new().expect("owned pair");

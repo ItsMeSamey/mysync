@@ -45,6 +45,7 @@ class ProviderVariantContractTest {
         assertEquals(expectedPackage, context.packageName)
         val manager = context.packageManager
         val application = manager.getApplicationInfo(expectedPackage, 0)
+        assertEquals(28, application.minSdkVersion)
         assertEquals(expectedName, manager.getApplicationLabel(application).toString())
         assertEquals(expectedName, context.getString(R.string.app_name))
         assertEquals(0, application.flags and ApplicationInfo.FLAG_ALLOW_BACKUP)

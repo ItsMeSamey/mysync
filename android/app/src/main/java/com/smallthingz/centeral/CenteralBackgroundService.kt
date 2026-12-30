@@ -25,6 +25,7 @@ open class CenteralBackgroundService : Service() {
     private var latestStartId = 0
     private var transferForeground: TransferForegroundSession? = null
     private var accountObserver: AutoCloseable? = null
+    private var lanOwner: LanAccountSession? = null
     private var keyboardBroker: KeyboardBrokerSession? = null
     private var passwordsBroker: PasswordsBrokerRuntime.Session? = null
     private var resourceWake: ResourceWakeRuntime.Session? = null
@@ -42,6 +43,7 @@ open class CenteralBackgroundService : Service() {
             intent.getStringExtra(EXTRA_PROCESS_GENERATION) == processGeneration &&
             readyRequest != null && pendingRequest == readyRequest
         if (providerReady && startupAttempt != null) {
+            try {lanOwner?.providerReady()} catch(_:RuntimeException){android.util.Log.w("MySync","LAN provider-ready observation unavailable")}
             pendingProviderReady.compareAndSet(pendingRequest, null)
             return START_STICKY
         }
@@ -57,6 +59,7 @@ open class CenteralBackgroundService : Service() {
             startupAttempt = attempt
             try {
                 initializeProvider()
+                lanOwner = startLanDiscovery()
                 keyboardBroker = KeyboardBrokerRuntime.start(applicationContext)
                 passwordsBroker = PasswordsBrokerRuntime.start(applicationContext)
                 resourceWake = ResourceWakeRuntime.start(applicationContext)
@@ -73,6 +76,7 @@ open class CenteralBackgroundService : Service() {
                     val brokerAccount = state.identity?.takeIf {
                         it.authenticated && state.operation == null && state.bootstrapError == null
                     }?.publicId
+                    try {lanOwner?.accountChanged(brokerAccount, state.accountGeneration)} catch(_:RuntimeException){android.util.Log.w("MySync","LAN account observation unavailable")}
                     keyboardBroker?.accountChanged(brokerAccount, state.accountGeneration)
                     passwordsBroker?.accountChanged(brokerAccount, state.accountGeneration)
                     resourceWake?.accountChanged(brokerAccount, state.accountGeneration)
@@ -125,6 +129,9 @@ open class CenteralBackgroundService : Service() {
         val previous = accountObserver
         accountObserver = null
         listenIdentity = null
+        val originalLan=lanOwner
+        lanOwner = null
+        try {originalLan?.close()} catch(_:RuntimeException){android.util.Log.w("MySync","Original LAN service close unavailable")}
         val keyboard = keyboardBroker
         keyboardBroker = null
         keyboard?.close()
@@ -142,6 +149,13 @@ open class CenteralBackgroundService : Service() {
         myFmUploadOwner=null
         upload?.close()
         previous?.close()
+    }
+
+    internal open fun startLanDiscovery(): LanAccountSession? = try {
+        AndroidLanDiscovery.start(applicationContext)
+    } catch(_:RuntimeException){
+        android.util.Log.w("MySync","Wi-Fi discovery startup unavailable")
+        null // optional LAN never stops the existing Internet-capable provider
     }
 
     internal open fun observeTransferAccount(reconcile: Boolean,

@@ -37,6 +37,31 @@ class DeviceLiveStatusModelTest {
         assertEquals(3, sample.routes.size)
     }
 
+    @Test fun inventoryRequiresExactCurrentGenerationAndNeverDerivesFromRoute() {
+        fun inventory(device: String, generation: Int, status: String, account: String = ACCOUNT) =
+            row(account, device, "direct").put("generation", generation).put("resource_inventory_status", status)
+        val sample = decodeDeviceLiveSample(BINDING, "provider-one", response("provider-one",
+            inventory("old", 8, "incompatible"), inventory("current", 9, "current"),
+            inventory("wait", 10, "waiting_hello"), inventory("deferred", 11, "deferred"),
+            inventory("other", 12, "incompatible", "b".repeat(64)),
+            inventory("stale", 13, "incompatible"), inventory("stale", 14, "current"),
+            inventory("conflict", 15, "incompatible"), inventory("conflict", 15, "current"),
+            inventory("missing", 16, "incompatible"), row(ACCOUNT, "missing", "direct"),
+            inventory("unknown", 17, "synced"), inventory("zero", 0, "current"),
+            row(ACCOUNT, "legacy", "direct")))
+        val state = DeviceLiveStatusState(BINDING, sample, requestStartedMillis = 100)
+        assertEquals(ResourceInventoryStatus.Incompatible, state.inventoryStatus(ACCOUNT, "old", 100))
+        assertEquals(ResourceInventoryStatus.Current, state.inventoryStatus(ACCOUNT, "current", 100))
+        assertEquals(ResourceInventoryStatus.WaitingHello, state.inventoryStatus(ACCOUNT, "wait", 100))
+        assertEquals(ResourceInventoryStatus.Deferred, state.inventoryStatus(ACCOUNT, "deferred", 100))
+        for (device in listOf("other", "stale", "conflict", "missing", "unknown", "zero", "legacy"))
+            assertNull(device, state.inventoryStatus(ACCOUNT, device, 100))
+        assertEquals("Connected · Direct", state.connectionStatus(ACCOUNT, "legacy", 100))
+        assertNull(state.inventoryStatus(ACCOUNT, "old", 6_101))
+        assertNull(state.copy(binding = BuiltInTunnelBinding(ACCOUNT, 8)).inventoryStatus(ACCOUNT, "old", 100))
+        assertNull(state.copy(failed = true).inventoryStatus(ACCOUNT, "old", 100))
+    }
+
     @Test fun providerTurnoverMalformedRepliesAndDuplicateRouteProjection() {
         assertTrue(runCatching {
             decodeDeviceLiveSample(BINDING, "provider-one", response("provider-two", row(ACCOUNT, "Device-A", "direct")))

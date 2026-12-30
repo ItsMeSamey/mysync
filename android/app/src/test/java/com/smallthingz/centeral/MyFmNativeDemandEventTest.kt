@@ -5,6 +5,9 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** These protocol fixtures require actual Android JSON semantics, never the mockable android.jar. */
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [28, 35], application = android.app.Application::class)
 class MyFmNativeDemandEventTest {
     private val owner=JSONObject().put("token","a".repeat(32)).put("account","b".repeat(64))
         .put("local","c".repeat(64)).put("epoch","d".repeat(64))

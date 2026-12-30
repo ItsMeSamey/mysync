@@ -17,7 +17,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 35], application = Application::class,
+@Config(sdk = [28, 35], application = Application::class,
     shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class LocalIntegrationPrivateRootTest {
     private val principal = LocalPackagePrincipal("org.example.managedcaller", 21001, setOf("a".repeat(64)))

@@ -77,7 +77,11 @@ class DeviceInviteClipboardTest {
                         assertEquals(scale, value.resources.configuration.fontScale, 0f)
                         assertSame(image.parent, value.parent)
                         assertTrue(image.isShown && image.drawable != null && value.isShown)
-                        assertTrue(image.nativeLocalFullyVisibleIn(sheet.contentView) && value.nativeLocalFullyVisibleIn(sheet.contentView))
+                        val imageVisible = android.graphics.Rect().also { image.getGlobalVisibleRect(it) }
+                        val codeVisible = android.graphics.Rect().also { value.getGlobalVisibleRect(it) }
+                        assertTrue("fontScale=$scale QR bounds=${image.nativeLocalBounds()} visible=$imageVisible " +
+                            "code bounds=${value.nativeLocalBounds()} visible=$codeVisible sheet=${sheet.contentView.nativeLocalBounds()}",
+                            image.nativeLocalFullyVisibleIn(sheet.contentView) && value.nativeLocalFullyVisibleIn(sheet.contentView))
                         assertEquals((220f * density).roundToInt(), image.height)
                         assertEquals((12f * density).roundToInt(), value.nativeLocalBounds().top - image.nativeLocalBounds().bottom)
                         return value
@@ -124,6 +128,27 @@ class DeviceInviteClipboardTest {
                     live(next, "TEST-TWO")
                 }
             }
+        }
+    }
+
+    @Test
+    @Config(sdk = [35], application = android.app.Application::class, qualifiers = "w480dp-h800dp-mdpi")
+    @org.robolectric.annotation.LooperMode(org.robolectric.annotation.LooperMode.Mode.PAUSED)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun nominalViewportContainmentDoesNotAcceptAnActuallyClippedChild() {
+        NativeLocalUiFixture(480, 800, 1f).use { fixture ->
+            val viewport = FrameLayout(fixture.activity)
+            val clip = FrameLayout(fixture.activity).apply { clipChildren = true }
+            val item = View(fixture.activity)
+            viewport.addView(clip, FrameLayout.LayoutParams(100, 100))
+            clip.addView(item, FrameLayout.LayoutParams(60, 60).apply { leftMargin = 40; topMargin = 20 })
+            fixture.mount(viewport)
+            fixture.layout(fixture.activity.window.decorView)
+            assertTrue(item.nativeLocalFullyVisibleIn(viewport))
+            item.layoutParams = (item.layoutParams as FrameLayout.LayoutParams).apply { leftMargin = 60 }
+            fixture.layout(fixture.activity.window.decorView)
+            assertTrue(viewport.nativeLocalBounds().contains(item.nativeLocalBounds()))
+            assertFalse(item.nativeLocalFullyVisibleIn(viewport))
         }
     }
 

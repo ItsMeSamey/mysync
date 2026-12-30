@@ -142,7 +142,16 @@ internal fun View.nativeLocalFullyVisibleIn(viewport: View): Boolean {
     val bounds = nativeLocalBounds()
     if (bounds.isEmpty || !viewport.nativeLocalBounds().contains(bounds)) return false
     val visible = Rect()
-    return getGlobalVisibleRect(visible) && visible.width() == width && visible.height() == height
+    if (!getGlobalVisibleRect(visible)) return false
+    // Android global-visible coordinates are relative to the root view, whereas
+    // nativeLocalBounds() is in screen coordinates. Convert the nominal box to
+    // the same root coordinates, then require containment, not pixel equality.
+    // getGlobalVisibleRect rounds transformed edges outward (a fully visible
+    // 220px QR can report 222px), but a clipped edge must still fail.
+    val rootOnScreen = IntArray(2)
+    rootView.getLocationOnScreen(rootOnScreen)
+    val nominalGlobal = Rect(bounds).apply { offset(-rootOnScreen[0], -rootOnScreen[1]) }
+    return visible.contains(nominalGlobal)
 }
 
 internal fun assertNativeLocalCompleteText(label: ParagraphView, expected: String) {

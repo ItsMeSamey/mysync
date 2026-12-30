@@ -1047,6 +1047,36 @@ class AccountOperationOwnerTest {
     }
 
     @Test
+    fun initialBootstrapTicketNeverSuppressesNewerAccountOperationsOrFailureRecovery() {
+        val bootstrapCalls = AtomicInteger()
+        val failBootstrap = java.util.concurrent.atomic.AtomicBoolean(false)
+        val owner = AccountOperationOwner(bootstrap = {
+            bootstrapCalls.incrementAndGet()
+            check(!failBootstrap.get()) { "initial failure" }
+            "account"
+        }, signedOut = "signed-out", dispatch = { it() })
+        try {
+            val first = requireNotNull(owner.reconcileForInitialStart())
+            awaitState(owner) { it.operation == null && it.identity == "account" }
+            assertFalse(owner.reconcileForStart(first))
+            assertEquals(1, bootstrapCalls.get())
+            assertTrue(owner.submit(AccountOperation.Logout) { "signed-out" })
+            awaitState(owner) { it.operation == null && it.identity == "signed-out" }
+            assertTrue(owner.reconcileForStart(first))
+            awaitState(owner) { it.operation == null && it.identity == "account" }
+            assertEquals(2, bootstrapCalls.get())
+            failBootstrap.set(true)
+            val failed = requireNotNull(owner.reconcileForInitialStart())
+            awaitState(owner) { it.operation == null && it.bootstrapError == "initial failure" }
+            owner.clearError() // Clearing a display diagnostic is not a successful bootstrap.
+            failBootstrap.set(false)
+            assertTrue(owner.reconcileForStart(failed))
+            awaitState(owner) { it.operation == null && it.bootstrapError == null }
+            assertEquals(4, bootstrapCalls.get())
+        } finally { owner.close() }
+    }
+
+    @Test
     fun dashboardFailureSurvivesUnboundCompletionAndSameIdentityReconciliation() {
         val owner = AccountOperationOwner(bootstrap = { "account" }, signedOut = "signed-out", dispatch = { it() })
         val entered = CountDownLatch(1)
@@ -1077,7 +1107,7 @@ class AccountOperationOwnerTest {
             val replacement = owner.subscribe { rebound.add(it) }
             awaitState(owner) { it.operation == null }
             assertEquals("Policy change was rejected", owner.snapshot().dashboard.error)
-            assertFalse(rebound.any { it.dashboard.error != null })
+            assertTrue(rebound.all { it.dashboard.error == null || it.dashboard.error == "Policy change was rejected" })
             assertEquals(generation, owner.snapshot().accountGeneration)
             assertTrue(rebound.any { it.dashboard.error == "Policy change was rejected" })
             assertNull(owner.snapshot().error)

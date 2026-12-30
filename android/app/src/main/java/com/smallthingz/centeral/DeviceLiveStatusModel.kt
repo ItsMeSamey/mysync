@@ -17,10 +17,21 @@ internal enum class DeviceLiveRoute(val label: String) {
     Unknown("Connected · Path unknown"),
 }
 
+/** Read-only current generic inventory state, distinct from connection route. */
+internal enum class ResourceInventoryStatus(val wire: String, val description: String) {
+    WaitingHello("waiting_hello", "Waiting for sync capability"),
+    Incompatible("incompatible", "Inventory sync unavailable: update peer MySync"),
+    Reconciling("reconciling", "Inventory reconciling"),
+    Current("current", "Last inventory reconciliation verified"),
+    RetryWaiting("retry_waiting", "Inventory retry scheduled"),
+    Deferred("deferred", "Inventory needs reconciliation"),
+}
+
 internal data class DeviceLiveSample(
     val binding: BuiltInTunnelBinding,
     val providerGeneration: String,
     val routes: Map<String, DeviceLiveRoute>,
+    val inventory: Map<String, ResourceInventoryStatus> = emptyMap(),
 )
 
 internal data class DeviceLiveStatusState(
@@ -45,6 +56,11 @@ internal data class DeviceLiveStatusState(
         return current.routes[deviceId]?.label
     }
 
+    fun inventoryStatus(account: String, deviceId: String, nowMillis: Long = SystemClock.elapsedRealtime()): ResourceInventoryStatus? {
+        if (connectionStatus(account, deviceId, nowMillis) == null) return null
+        return sample?.inventory?.get(deviceId)
+    }
+
     fun isFresh(nowMillis: Long): Boolean {
         val started = requestStartedMillis ?: return false
         return nowMillis >= started && nowMillis - started <= 6_000
@@ -63,6 +79,9 @@ internal fun decodeDeviceLiveSample(
     val metrics = response.getJSONArray("data")
     require(metrics.length() <= 4096)
     val routes = linkedMapOf<String, DeviceLiveRoute>()
+    // A distinct transport generation cannot contribute to the same status;
+    // conflicting/absent duplicates stay unknown for this complete sample.
+    val observations = mutableMapOf<String, Pair<ULong, ResourceInventoryStatus>?>()
     for (index in 0 until metrics.length()) {
         val row = metrics.getJSONObject(index)
         val account = row.getString("account_public_key")
@@ -81,6 +100,15 @@ internal fun decodeDeviceLiveSample(
             "unknown" -> DeviceLiveRoute.Unknown
             else -> error("Unsupported connection path")
         }
+        val generationToken = row.opt("generation") as? Number
+        val peerGeneration = generationToken?.toString()?.let { raw ->
+            raw.toULongOrNull()?.takeIf { it > 0uL && it.toString() == raw }
+        }
+        val wire = row.opt("resource_inventory_status") as? String
+        val status = ResourceInventoryStatus.entries.firstOrNull { it.wire == wire }
+        val observation = if (peerGeneration != null && status != null) peerGeneration to status else null
+        if (!observations.containsKey(device)) observations[device] = observation
+        else if (observations[device] != observation) observations[device] = null
         val previous = routes[device]
         routes[device] = when {
             previous == null || previous == route -> route
@@ -89,7 +117,8 @@ internal fun decodeDeviceLiveSample(
             else -> DeviceLiveRoute.Unknown
         }
     }
-    return DeviceLiveSample(binding, generation, routes.toMap())
+    val inventory = observations.mapNotNull { (device, observed) -> observed?.let { device to it.second } }.toMap()
+    return DeviceLiveSample(binding, generation, routes.toMap(), inventory)
 }
 
 internal fun interface DeviceLiveStatusReader {

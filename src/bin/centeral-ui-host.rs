@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Private stdio adapter for the native Qt view. This process never owns or
 //! starts the Provider; its EOF cannot retire any independent service.
-use centeral_sdk::{Client,protocol::{ConnectionMetricRecord,ConnectionRoute,DeviceRecord}};
+use centeral_sdk::{Client,protocol::{ConnectionMetricRecord,ConnectionRoute,DeviceRecord,ResourceInventoryStatus}};
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::{collections::{HashMap,HashSet},io::{self,BufRead,Write},time::Duration};
@@ -128,21 +128,30 @@ async fn probe()->Probe{
     match tokio::time::timeout(QUERY_TIMEOUT,result).await{Ok(Ok(p))=>p,_=>Probe::Offline}
 }
 fn bounded_text(s:&str,limit:usize)->bool{!s.is_empty()&&s.len()<=limit&&!s.contains('\0')}
-fn route(owner:&Owner,device:&DeviceRecord,metrics:&[ConnectionMetricRecord])->&'static str{
+fn route_and_inventory(owner:&Owner,device:&DeviceRecord,metrics:&[ConnectionMetricRecord])->(&'static str,&'static str){
     let matching=metrics.iter().filter(|m|m.account_public_key==owner.account&&m.device_id==device.id);
-    let Some(metric)=matching.clone().max_by_key(|m|m.generation)else{return "linked"};
-    if matching.filter(|m|m.generation==metric.generation).count()!=1{return "unknown"}
-    match metric.route{
+    let Some(metric)=matching.clone().max_by_key(|m|m.generation)else{return ("linked","unknown")};
+    if matching.filter(|m|m.generation==metric.generation).count()!=1{return ("unknown","unknown")}
+    let route=match metric.route{
         ConnectionRoute::Direct if metric.selected_local_candidate.is_some()=>"direct_local",
         ConnectionRoute::Direct=>"direct",ConnectionRoute::Relayed=>"relay",ConnectionRoute::Unknown=>"unknown"
-    }
+    };
+    let status=if device.current||device.revoked||metric.generation==0{None}else{metric.resource_inventory_status};
+    let inventory=match status{
+        None=>"unknown",Some(ResourceInventoryStatus::WaitingHello)=>"waiting_hello",
+        Some(ResourceInventoryStatus::Incompatible)=>"incompatible",Some(ResourceInventoryStatus::Reconciling)=>"reconciling",
+        Some(ResourceInventoryStatus::Current)=>"current",Some(ResourceInventoryStatus::RetryWaiting)=>"retry_waiting",
+        Some(ResourceInventoryStatus::Deferred)=>"deferred"
+    };
+    (route,inventory)
 }
 fn presentation(owner:&Owner,devices:&[DeviceRecord],metrics:&[ConnectionMetricRecord])->Option<Vec<Value>>{
     if devices.len()>2048||provider_owner(&owner.account,devices).as_ref()!=Some(owner){return None}
     let mut seen=HashSet::new();let mut rows=Vec::new();
     for d in devices{
         if !bounded_text(&d.id,256)||!bounded_text(&d.name,512)||!bounded_text(&d.platform,128)||!seen.insert(&d.id){return None}
-        rows.push(json!({"id":d.id,"name":d.name,"platform":d.platform,"current":d.current,"revoked":d.revoked,"route":route(owner,d,metrics)}));
+        let (route,sync)=route_and_inventory(owner,d,metrics);
+        rows.push(json!({"id":d.id,"name":d.name,"platform":d.platform,"current":d.current,"revoked":d.revoked,"route":route,"sync":sync}));
     }
     Some(rows)
 }
@@ -352,6 +361,25 @@ mod tests{
         cmd.generation="view-0".into();assert_eq!(state.reply(&cmd)["error"],"owner_changed");
         cmd.op="snapshot".into();assert_eq!(state.reply(&cmd)["snapshot"]["status"],"offline");
     }
+    #[test]fn inventory_status_is_exact_owner_generation_and_never_implies_route(){
+        let owner=Owner{account:"a".repeat(64),device:"b".repeat(64)};
+        let peer=DeviceRecord{id:"c".repeat(64),name:"Peer".into(),platform:"Android".into(),added_at:1,last_seen_at:1,current:false,revoked:false};
+        let metric=|account:&str,generation:u64,status:&str|->ConnectionMetricRecord{
+            serde_json::from_value(json!({"account_public_key":account,"device_id":peer.id,"generation":generation,
+                "route":"direct","remote_endpoint":null,"sent_frame_bytes":0,"received_frame_bytes":0,
+                "sent_frames":0,"received_frames":0,"connected_elapsed_ms":1,"resource_inventory_status":status})).unwrap()
+        };
+        let old=metric(&owner.account,2,"incompatible");
+        let current=metric(&owner.account,3,"current");
+        let foreign=metric(&"d".repeat(64),4,"incompatible");
+        assert_eq!(route_and_inventory(&owner,&peer,&[old.clone()]),("direct","incompatible"));
+        assert_eq!(route_and_inventory(&owner,&peer,&[old.clone(),current.clone(),foreign]),("direct","current"));
+        assert_eq!(route_and_inventory(&owner,&peer,&[current.clone(),current.clone()]),("unknown","unknown"));
+        let mut absent=current;absent.resource_inventory_status=None;
+        assert_eq!(route_and_inventory(&owner,&peer,&[old,absent]),("direct","unknown"));
+        let mut self_row=peer.clone();self_row.current=true;
+        assert_eq!(route_and_inventory(&owner,&self_row,&[metric(&owner.account,2,"incompatible")]),("direct","unknown"));
+    }
     #[test]fn provider_owner_is_unique_current_nonrevoked_public_identity(){
         let account="a".repeat(64);
         let device=DeviceRecord{id:"b".repeat(64),name:"Device".into(),platform:"Linux".into(),added_at:1,last_seen_at:99,current:true,revoked:false};
@@ -365,9 +393,9 @@ mod tests{
         let mut stale=device.clone();stale.current=false;
         assert!(provider_owner(&account,&[stale.clone()]).is_none());
         assert!(provider_owner(&account,&[device.clone(),stale]).is_none());
-        assert_eq!(route(&owner,&device,&[]),"linked");
+        assert_eq!(route_and_inventory(&owner,&device,&[]),("linked","unknown"));
         let rows=presentation(&owner,&[device.clone()],&[]).unwrap();
-        assert_eq!(rows[0]["route"],"linked");assert!(rows[0].get("last_seen_at").is_none());
+        assert_eq!(rows[0]["route"],"linked");assert_eq!(rows[0]["sync"],"unknown");assert!(rows[0].get("last_seen_at").is_none());
         assert!(presentation(&owner,&[device.clone(),device],&[]).is_none());
     }
 }

@@ -31,3 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+# Native LAN only in physical Android builds; host SDK/bridge QA does not activate discovery.
+[target.'cfg(target_os = "android")'.dependencies]
+centeral = { path = "../..", default-features = false, features = ["lan-discovery"] }

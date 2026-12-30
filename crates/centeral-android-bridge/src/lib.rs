@@ -26,6 +26,8 @@ mod android_exit_platform;
 mod android_exit_system_dns;
 #[cfg(all(target_os = "android", feature = "android-exit-host"))]
 mod android_exit_worker;
+#[cfg(target_os = "android")]
+mod android_lan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod device_mesh;
 mod live_folder;

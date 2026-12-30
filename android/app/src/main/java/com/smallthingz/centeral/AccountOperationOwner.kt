@@ -320,6 +320,10 @@ internal class AccountOperationOwner<T>(
     private var state = AccountOperationState<T>()
     private var accountError: String? = null
     private var bootstrapError: String? = null
+    // Process-local exact account operation identity. Not an account credential
+    // or Provider generation; any newer accepted account operation invalidates it.
+    private var accountOperationTicket: Any? = null
+    private var successfulBootstrapTicket: Any? = null
     private val dashboardViews = mutableMapOf<Any, Long>()
     private var inviteOwner: Pair<Any, Long>? = null
     private var inviteIdentity: T? = null
@@ -411,6 +415,9 @@ internal class AccountOperationOwner<T>(
 
     fun submit(operation: AccountOperation, action: () -> T): Boolean = synchronized(lock) {
         if (closed || state.operation != null || state.dashboard.operation != null) return@synchronized false
+        val ticket = Any()
+        accountOperationTicket = ticket
+        successfulBootstrapTicket = null
         val accountChange = operation != AccountOperation.Bootstrap
         if (accountChange) {
             accountError = null
@@ -435,6 +442,7 @@ internal class AccountOperationOwner<T>(
                     result.exceptionOrNull()?.message ?: "Account operation failed"
                 } else null
                 if (operation == AccountOperation.Bootstrap) {
+                    if (result.isSuccess) successfulBootstrapTicket = ticket
                     bootstrapError = failure
                 } else {
                     accountError = failure
@@ -787,6 +795,24 @@ internal class AccountOperationOwner<T>(
     }
 
     fun reconcile(): Boolean = submit(AccountOperation.Bootstrap, bootstrap)
+
+    /** One Activity construction can share an already admitted bootstrap. This
+     * opaque identity is local to the process account owner and is invalidated
+     * by every subsequent accepted account operation. */
+    fun reconcileForInitialStart(): Any? = synchronized(lock) {
+        if (closed) return@synchronized null
+        if (state.operation == AccountOperation.Bootstrap || reconcile()) accountOperationTicket else null
+    }
+
+    /** First onStart avoids duplicating its construction bootstrap only while
+     * that exact operation is in flight or completed successfully. A failure,
+     * later account mutation/bootstrap, or genuine later resume still reconciles. */
+    fun reconcileForStart(initial: Any?): Boolean = synchronized(lock) {
+        if (initial != null && accountOperationTicket === initial &&
+            (state.operation == AccountOperation.Bootstrap ||
+                state.operation == null && successfulBootstrapTicket === initial)) return@synchronized false
+        reconcile()
+    }
 
     fun clearError() = synchronized(lock) {
         accountError = null

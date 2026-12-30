@@ -161,7 +161,7 @@ class CenteralNativeUiTest {
 
         fun assertOrder(expected: List<View>, tracked: List<View> = expected) {
             assertEquals(expected, children())
-            val gap = if (grouped) 4 else 8 // These fixtures use mdpi.
+            val gap = if (grouped) 0 else 8 // Nested groups use the shared compact default; these fixtures use mdpi.
             tracked.forEachIndexed { index, view ->
                 assertEquals(if (index == 0) 0 else gap, (view.layoutParams as LinearLayout.LayoutParams).topMargin)
             }

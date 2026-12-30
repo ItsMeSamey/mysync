@@ -73,10 +73,10 @@ inline std::optional<Frame> decode(const QJsonObject &o) {
     for(const auto &v:rows) {
         if(!v.isObject()) return {};
         auto d=v.toObject();
-        if (!keys(d,{"id","name","platform","current","revoked","route"}) ||
+        if (!keys(d,{"id","name","platform","current","revoked","route","sync"}) ||
             !bounded(d.value("id"),192) || !bounded(d.value("name"),512) ||
             !bounded(d.value("platform"),128) || !d.value("current").isBool() ||
-            !d.value("revoked").isBool() || !d.value("route").isString()) return {};
+            !d.value("revoked").isBool() || !d.value("route").isString() || !d.value("sync").isString()) return {};
         auto id=d.value("id").toString();
         if(seen.contains(id)) return {};
         seen.insert(id);
@@ -90,6 +90,13 @@ inline std::optional<Frame> decode(const QJsonObject &o) {
         else if (route=="linked") state=QStringLiteral("Linked");
         else if (route=="unknown") state=QStringLiteral("Route unknown");
         else return {};
+        const auto sync=d.value("sync").toString();
+        if ((here || revoked || route=="linked") && sync!="unknown") return {};
+        if (sync=="incompatible") state+=QStringLiteral(" · Update MySync");
+        else if (sync=="current") state+=QStringLiteral(" · Inventory last reconciled");
+        else if (sync=="retry_waiting") state+=QStringLiteral(" · Retry scheduled");
+        else if (sync=="deferred") state+=QStringLiteral(" · Needs reconciliation");
+        else if (sync!="unknown" && sync!="waiting_hello" && sync!="reconciling") return {};
         if (revoked) state=QStringLiteral("Revoked");
         else if (here) state=QStringLiteral("This device");
         f.view.devices.append(smallthingz::central::Device{id,displayName(d.value("name").toString()),state,1});

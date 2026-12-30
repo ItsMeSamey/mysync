@@ -191,8 +191,10 @@ class DashboardSharedRowsTest {
                         val projection = raw.dashboardPresentation()
                         val binding = BuiltInTunnelBinding(account, 1)
                         val calls = mutableListOf<String>()
-                        fun bind(value: DashboardPresentation, route: DeviceLiveRoute, ready: Boolean, marker: String) {
-                            val live = DeviceLiveStatusState(binding, DeviceLiveSample(binding, "generation", mapOf("remote" to route)),
+                        fun bind(value: DashboardPresentation, route: DeviceLiveRoute, ready: Boolean, marker: String,
+                                 inventory: ResourceInventoryStatus? = null) {
+                            val live = DeviceLiveStatusState(binding, DeviceLiveSample(binding, "generation", mapOf("remote" to route),
+                                inventory?.let { mapOf("remote" to it) }.orEmpty()),
                                 requestStartedMillis = SystemClock.elapsedRealtime())
                             overview.bind(value.raw, value.apps, live, true, ready, {}, {}, { _, _ -> }, { calls.add("$marker:$it") })
                         }
@@ -204,7 +206,16 @@ class DashboardSharedRowsTest {
                         fun delete() = overview.view.tree().filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>().single { it.visual.glyph.contentDescription == "Delete saved data for App" }
                         val retained = row("App")
                         val button = delete()
-                        assertEquals("Connected · Direct", ViewCompat.getStateDescription(row("Desktop").titleView))
+                        val device = row("Desktop")
+                        assertEquals("Connected · Direct", ViewCompat.getStateDescription(device.titleView))
+                        bind(projection, DeviceLiveRoute.Direct, true, "old-peer", ResourceInventoryStatus.Incompatible)
+                        assertSame(device, row("Desktop"))
+                        assertTrue(device.detailView.text.toString().contains("Update MySync"))
+                        assertEquals("Connected · Direct · Inventory sync unavailable: update peer MySync", ViewCompat.getStateDescription(device.titleView))
+                        bind(projection, DeviceLiveRoute.Direct, true, "covered", ResourceInventoryStatus.Current)
+                        assertSame(device, row("Desktop"))
+                        assertFalse(device.detailView.text.toString().contains("Update MySync"))
+                        assertEquals("Connected · Direct · Last inventory reconciliation verified", ViewCompat.getStateDescription(device.titleView))
                         bind(raw.dashboardPresentation(), DeviceLiveRoute.Relayed, true, "latest")
                         assertSame(retained, row("App"))
                         assertSame(button, delete())

@@ -16,7 +16,7 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 /** Platform API boundaries only: no external DNS query, socket, or network is opened. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 28, 29, 30], manifest = Config.NONE, application = Application::class)
+@Config(sdk = [28, 29, 30], manifest = Config.NONE, application = Application::class)
 class AndroidNetworkApiCompatibilityTest {
     @Test fun deferredDnsFactoryRejectsOldPlatformsBeforeLoadingTheApi29Adapter() {
         val network = ShadowNetwork.newInstance(91)

@@ -21,9 +21,9 @@ static QJsonObject snapshot(bool ready, int revision) {
     QJsonArray devices;
     if(ready) {
         devices.append(QJsonObject{{"id","fixture-desktop"},{"name","Fixture desktop"},
-            {"platform","linux"},{"current",true},{"revoked",false},{"route","direct_local"}});
+            {"platform","linux"},{"current",true},{"revoked",false},{"route","direct_local"},{"sync","unknown"}});
         devices.append(QJsonObject{{"id","fixture-android"},{"name","Fixture Android"},
-            {"platform","android"},{"current",false},{"revoked",false},{"route","relay"}});
+            {"platform","android"},{"current",false},{"revoked",false},{"route","relay"},{"sync","incompatible"}});
     }
     return {{"generation",ready?"view-2":(revision==1?"view-1":"view-3")},
             {"snapshot_revision",QString::number(revision)},{"status",ready?"ready":"offline"},
@@ -219,7 +219,7 @@ int main(int argc,char **argv) {
     if(!mailCard||!mailCard->isVisible()||roster->height()>2*roster->sizeHintForRow(0)+4
         ||bounds(view,*mailCard).top()<=bounds(view,*roster).bottom())return 9;
     if(roster->item(0)->data(smallthingz::central::DeviceRowDelegate::NameRole).toString()!="Fixture desktop"
-        ||roster->item(1)->data(smallthingz::central::DeviceRowDelegate::StatusRole).toString()!="Relay")return 9;
+        ||roster->item(1)->data(smallthingz::central::DeviceRowDelegate::StatusRole).toString()!="Relay · Update MySync")return 9;
     if(view.size()!=QSize(900,620)||!layoutOk(view,true)||!saveCapture(view,QStringLiteral("wide-ready")))return 10;
     // The outer shared semantic surfaces update their own spacing on live
     // font/style changes; our nested groups must retain proportional density.

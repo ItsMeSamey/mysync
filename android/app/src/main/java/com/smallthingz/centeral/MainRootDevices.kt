@@ -230,12 +230,16 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
                 val id = device.optString("id")
                 val current = device.optBoolean("current")
                 val title = name(device)
-                val status = if (current) "This device" else live.connectionStatus(snapshot.optString("local_public_key"), id)
+                val account = snapshot.optString("local_public_key")
+                val connected = if (current) "This device" else live.connectionStatus(account, id)
+                val inventory = if (!current && connected != null) live.inventoryStatus(account, id) else null
+                val status = listOfNotNull(connected, inventory?.description).joinToString(" · ").ifEmpty { null }
                 val detail = listOfNotNull(devicePlatformLabel(device.optString("platform")),
-                    id.takeLast(8).takeIf { counts.getValue(title) > 1 }).joinToString(" · ")
+                    id.takeLast(8).takeIf { counts.getValue(title) > 1 },
+                    "Update MySync".takeIf { inventory == ResourceInventoryStatus.Incompatible }).joinToString(" · ")
                 entry("device:$id", title, detail, when {
                     current -> MaterialRoundedIcon.CheckCircle
-                    status != null -> MaterialRoundedIcon.Check
+                    inventory == ResourceInventoryStatus.Incompatible -> MaterialRoundedIcon.Info
                     else -> MaterialRoundedIcon.Devices
                 }, status = status ?: "Connection status unavailable",
                     actions = if (current) emptyList() else listOf(

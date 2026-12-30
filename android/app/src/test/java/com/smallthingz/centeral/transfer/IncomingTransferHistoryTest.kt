@@ -104,8 +104,7 @@ class IncomingTransferHistoryTest {
     }
 
     @Test fun fullHistoryRefusesNewDecisionWithoutEvictingOldTombstones() = fixture { fixture ->
-        val rows = (0 until 4096).map { row(binding(it.toString(16).padStart(32, '0')), "declined") }
-        fixture.target.writeText(envelope(rows))
+        writeCapacityFixture(fixture.target, 4096)
         val committed = fixture.target.readBytes()
         expectFailure { fixture.store.reserve(binding("ff".repeat(16))) }
         expectFailure { fixture.store.record(binding("ff".repeat(16)), IncomingTransferDecision.Cancelled) }
@@ -124,8 +123,7 @@ class IncomingTransferHistoryTest {
     }
 
     @Test fun finalCapacitySlotIsReservedAcrossRestartAndCanStillBecomeTerminal() = fixture { fixture ->
-        val rows = (0 until 4095).map { row(binding(it.toString(16).padStart(32, '0')), "declined") }
-        fixture.target.writeText(envelope(rows))
+        writeCapacityFixture(fixture.target, 4095)
         val last = binding("ee".repeat(16))
         assertNull(fixture.store.reserve(last))
         val reserved = fixture.target.readBytes()
@@ -137,6 +135,80 @@ class IncomingTransferHistoryTest {
         assertEquals(IncomingTransferDecision.Cancelled, restarted.record(last, IncomingTransferDecision.Cancelled))
         assertEquals(IncomingTransferDecision.Cancelled, IncomingTransferHistory(fixture.context).decision(last))
         assertEquals(IncomingTransferDecision.Declined, restarted.decision(binding("0".repeat(32))))
+    }
+
+    @Test fun canonicalBytesAndStrictStreamReadingPreservePreviousJournalContract() = fixture { fixture ->
+        val offer = binding().let { it.copy(offer = it.offer.copy(fileName = "résumé.txt")) }
+        assertNull(fixture.store.reserve(offer))
+        assertEquals(envelope(listOf(row(offer, "reserved"))), fixture.target.readText())
+        val reservedBytes = fixture.target.length()
+        fixture.store.record(offer, IncomingTransferDecision.Cancelled)
+        assertEquals(reservedBytes + 1L, fixture.target.length())
+        assertEquals(envelope(listOf(row(offer, "cancelled"))), fixture.target.readText())
+        val committed = fixture.target.readBytes()
+        // Root fields may arrive in either order; canonical output remains unchanged.
+        val alternate = "{\"incoming\":[${row(offer, "cancelled")}],\"version\":1}"
+        fixture.target.writeText(alternate)
+        assertEquals(IncomingTransferDecision.Cancelled, fixture.store.decision(offer))
+        assertEquals(alternate, fixture.target.readText())
+        fixture.target.writeBytes(committed)
+        for (invalid in listOf(
+            alternate.replace("\"decision\":", "\"decision\":\"cancelled\",\"decision\":" ).toByteArray(),
+            alternate.toByteArray() + byteArrayOf(0xc3.toByte(), 0x28),
+            committed + ByteArray(4 * 1024 * 1024 - committed.size + 1) { 0x20 },
+        )) {
+            fixture.pending.writeBytes(invalid)
+            expectFailure { fixture.store.decision(offer) }
+            assertArrayEquals(committed, fixture.target.readBytes())
+            assertArrayEquals(invalid, fixture.pending.readBytes())
+            check(fixture.pending.delete())
+        }
+    }
+
+    @Test fun exactInputByteLimitAcceptsWhitespaceButOneExtraBytePreservesEvidence() = fixture { fixture ->
+        val offer = binding()
+        val canonical = envelope(listOf(row(offer, "declined"))).toByteArray(Charsets.UTF_8)
+        val exact = canonical + ByteArray(4 * 1024 * 1024 - canonical.size) { 0x20 }
+        fixture.target.writeBytes(exact)
+        assertEquals(IncomingTransferDecision.Declined, fixture.store.decision(offer))
+        assertArrayEquals(exact, fixture.target.readBytes())
+        fixture.pending.writeBytes(exact + byteArrayOf(0x20))
+        expectFailure { fixture.store.decision(offer) }
+        assertArrayEquals(exact, fixture.target.readBytes())
+        assertEquals(4L * 1024 * 1024 + 1, fixture.pending.length())
+        assertArrayEquals(exact + byteArrayOf(0x20), fixture.pending.readBytes())
+    }
+
+    @Test fun malformedConstructedBindingCannotCreatePendingOrChangeCommittedBytes() = fixture { fixture ->
+        val original = binding()
+        fixture.store.reserve(original)
+        fixture.store.record(original, IncomingTransferDecision.Declined)
+        val committed = fixture.target.readBytes()
+        val invalidName = String(charArrayOf(0xd800.toChar()))
+        assertFalse(validTransferFileName(invalidName))
+        expectFailure { binding("22".repeat(16)).offer.copy(fileName = invalidName) }
+        // Deliberately break an otherwise immutable value to exercise the
+        // independent persistence validation; normal constructors reject it.
+        val forged = binding("33".repeat(16))
+        org.robolectric.util.ReflectionHelpers.setField(forged.offer, "fileName", invalidName)
+        assertEquals(invalidName, forged.offer.fileName)
+        expectFailure { fixture.store.reserve(forged) }
+        assertArrayEquals(committed, fixture.target.readBytes())
+        assertFalse(fixture.pending.exists())
+        assertEquals(IncomingTransferDecision.Declined, fixture.store.decision(original))
+    }
+
+    private fun writeCapacityFixture(file: File, count: Int) {
+        // Construct the same canonical fixture bytes independently of production,
+        // without retaining a second full JSON tree for the entire test lifetime.
+        file.bufferedWriter(Charsets.UTF_8).use { out ->
+            out.write("{\"version\":1,\"incoming\":[")
+            repeat(count) { index ->
+                if (index > 0) out.write(",")
+                out.write(row(binding(index.toString(16).padStart(32, '0')), "declined").toString())
+            }
+            out.write("]}")
+        }
     }
 
     private fun binding(id: String = "44".repeat(16)) = TransferBinding(

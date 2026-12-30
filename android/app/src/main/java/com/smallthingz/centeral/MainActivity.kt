@@ -374,6 +374,7 @@ class MainActivity : ComponentActivity() {
     private var mode = ThemeMode.System
     private val subscriptions = mutableListOf<AutoCloseable>()
     private var started = false
+    private var initialStartBootstrap: Any? = null
     private var resumed = false
     private var closed = false
     private var pending = false
@@ -416,10 +417,11 @@ class MainActivity : ComponentActivity() {
             bindPalette()
         }
         val drafts = onboardingDrafts(this)
-        subscriptions += account.subscribe { state ->
+        subscriptions += account.observe { state ->
             drafts.observeAccount(state.identity?.authenticated, state.identity?.publicId)
             schedule()
         }
+        initialStartBootstrap = account.reconcileForInitialStart()
         subscriptions += transferAccounts.subscribe { schedule() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackStarted(backEvent: BackEventCompat) {
@@ -477,14 +479,18 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         started = true
+        AndroidLanDiscovery.permissionChanged()
         CenteralBackgroundService.retryPendingProviderReady(applicationContext)
-        account.reconcile()
+        val initial = initialStartBootstrap
+        initialStartBootstrap = null
+        account.reconcileForStart(initial)
         schedule()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
+        AndroidLanDiscovery.permissionChanged()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
             ProcessRecoveryClipboard.get(this).activate(clipboardFocusOwner, window.decorView.hasWindowFocus())
         schedule()

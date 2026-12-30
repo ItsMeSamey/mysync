@@ -56,6 +56,7 @@ internal class LocalNetworkConsent(
     ) {
         // Ask the actual OS again, rather than relying on an earlier result or a stale grant.
         gate.finish(!missing)
+        AndroidLanDiscovery.permissionChanged()
         changed()
     }
 

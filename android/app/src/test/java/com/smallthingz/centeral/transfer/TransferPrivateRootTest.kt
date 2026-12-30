@@ -14,7 +14,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 35], application = Application::class,
+@Config(sdk = [28, 35], application = Application::class,
     shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class TransferPrivateRootTest {
     @Test fun ancestorAliasResolvesSameRootAndReopensExistingStoresWithoutChangingBytes() = fixture { base ->

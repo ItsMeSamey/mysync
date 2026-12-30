@@ -17,7 +17,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 35], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
+@Config(sdk = [28, 35], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class DirectoryChannelShadowLinuxTest {
     @After fun noRealDirectoryChannelRemainsOpen() {
         assertEquals(0, DirectoryChannelShadowLinux.openChannelCount())

@@ -13,7 +13,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 35], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
+@Config(sdk = [28, 35], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class PrivateDirectorySyncTest {
     private fun withDirectory(block: (File) -> Unit) {
         val root = Files.createTempDirectory("centeral-directory-sync-").toFile().canonicalFile

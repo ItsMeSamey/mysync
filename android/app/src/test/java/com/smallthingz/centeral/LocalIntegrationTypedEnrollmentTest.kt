@@ -5,6 +5,9 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** These protocol fixtures require actual Android JSON semantics, never the mockable android.jar. */
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [28, 35], application = android.app.Application::class)
 class LocalIntegrationTypedEnrollmentTest {
     private val account = "a".repeat(64)
     private val local = "b".repeat(64)

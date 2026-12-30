@@ -81,6 +81,25 @@ class CenteralBackgroundServiceTest {
         assertEquals(1, service.sessions.size)
     }
 
+    @Test fun lanOwnerUsesSameForegroundAndExactAccountLifecycle() {
+        val first=createService()
+        val service=first.get()
+        service.onStartCommand(null,0,1)
+        service.emitState(authenticated())
+        service.emitState(authenticated().copy(operation=AccountOperation.Bootstrap))
+        service.emitState(authenticated().copy(accountGeneration=5))
+        assertEquals(listOf(ACCOUNT to 4L,null to 4L,ACCOUNT to 5L),service.lanAccounts)
+        assertEquals(1,service.lanStarts)
+        first.destroy();controllers.remove(first)
+        assertEquals(1,service.lanCloses)
+        val replacement=createService().get();replacement.onStartCommand(null,0,1)
+        service.emitState(authenticated())
+        replacement.emitState(authenticated())
+        assertEquals(3,service.lanAccounts.size)
+        assertEquals(listOf(ACCOUNT to 4L),replacement.lanAccounts)
+        assertEquals(0,replacement.lanCloses)
+    }
+
     @Test fun managedAccountObserverRejectsBusyAndDestroyedCallbacks() {
         val previous = createService()
         val old = previous.get()
@@ -205,11 +224,13 @@ class CenteralBackgroundServiceTest {
         val service = createService().get()
         service.onStartCommand(earlier, 0, 1)
         assertEquals(listOf(true), service.observerRequests)
+        assertEquals(0,service.lanReadyCalls)
         val retry = retryIntent()
         assertEquals(newer.getStringExtra("provider_ready_request"), retry.getStringExtra("provider_ready_request"))
         service.onStartCommand(retry, 0, 2)
         assertFalse(CenteralBackgroundService.retryPendingProviderReady(RuntimeEnvironment.getApplication()))
         assertEquals(1, service.observerRequests.size)
+        assertEquals(1,service.lanReadyCalls)
     }
 
     @Test fun equalButDistinctDeliveredTokenAcknowledgesPendingReady() {
@@ -332,6 +353,10 @@ class CenteralBackgroundServiceTest {
         val observerRequests = mutableListOf<Boolean>()
         var observerCloseCalls = 0
         var initializationCalls = 0
+        var lanStarts=0
+        var lanCloses=0
+        var lanReadyCalls=0
+        val lanAccounts=mutableListOf<Pair<String?,Long>>()
         var afterInitialization: (() -> Unit)? = null
         internal val sessions = mutableListOf<TransferForegroundSession>()
         internal val retiredSessions = mutableListOf<TransferForegroundSession>()
@@ -339,6 +364,14 @@ class CenteralBackgroundServiceTest {
         val managedAccountCalls = mutableListOf<Pair<String, Long>>()
         private val observers = mutableListOf<(AccountOperationState<Identity>) -> Unit>()
         override fun initializeProvider() { initializationCalls++; afterInitialization?.invoke() }
+        internal override fun startLanDiscovery():LanAccountSession {
+            lanStarts++
+            return object:LanAccountSession {
+                override fun accountChanged(account:String?,generation:Long){lanAccounts+=account to generation}
+                override fun providerReady(){lanReadyCalls++}
+                override fun close(){lanCloses++}
+            }
+        }
         internal override fun observeTransferAccount(reconcile: Boolean,
             listener: (AccountOperationState<Identity>) -> Unit): AutoCloseable {
             observerRequests += reconcile

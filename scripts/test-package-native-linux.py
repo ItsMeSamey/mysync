@@ -264,6 +264,140 @@ class NativePackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native.verify_unified_release_executable(explicit_row, receipt, info)
 
+    def test_postlink_actual_raw_and_final_load_identity_and_receipt(self):
+        import struct
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();raw=root/"raw";final=root/"final"
+            def synthetic(length,shoff):
+                data=bytearray(length);data[:7]=b"\x7fELF\x02\x01\x01"
+                struct.pack_into("<HHIQQQIHHHHHH",data,16,3,62,1,192,64,shoff,0,64,56,2,64,3,2)
+                struct.pack_into("<IIQQQQQQ",data,64,1,5,0,0,0,256,256,4096)
+                struct.pack_into("<IIQQQQQQ",data,120,3,4,192,192,192,16,16,1)
+                data[192:208]=b"synthetic-loader"
+                return data
+            r=synthetic(384,320);f=synthetic(320,256)
+            raw.write_bytes(r);final.write_bytes(f)
+            self.assertEqual(native.postlink_load_identity(raw),native.postlink_load_identity(final))
+            real_sha=native.sha;tool="9"*64
+            truth={"program_headers_exact","normalized_elf_header_exact","dynamic_table_exact","dynamic_symbols_exact",
+                   "version_requirements_exact","notes_exact","loader_dependencies_exact","final_symtab_absent",
+                   "final_strtab_absent","final_debug_absent","final_dynsym_present","relr_exact"}
+            proof={**dict.fromkeys(truth,True),"format":"mysync.normal-postlink-strip.v1",
+                   "raw_sha256":real_sha(raw),"raw_bytes":len(r),"final_sha256":real_sha(final),"final_bytes":len(f),
+                   "build_id":"a"*40,"loadable_segments_exact":native.postlink_load_identity(raw)[2],
+                   "strip_tool_sha256":tool,"strip_command":["/usr/bin/strip","--strip-all","owned-copy-only"]}
+            features=sorted(native.UNIFIED_FEATURES|native.SPECIALIZED_SOURCE_FEATURES)
+            receipt={"source_commit":"b"*40,"source_tree":"c"*40,"binaries":{"mysync":{"sha256":real_sha(final),"bytes":len(f)}},
+                     "post_link_strip_proof_sha256":"d"*64,"native_host_info_sha256":"e"*64,"selected_features":features}
+            release={"format":"mysync.normal-cgu8-final.v1","source_commit":receipt["source_commit"],"source_tree":receipt["source_tree"],
+                     "raw_executable":"/build/release/mysync","raw_sha256":proof["raw_sha256"],"raw_bytes":len(r),
+                     "final_sha256":proof["final_sha256"],"final_bytes":len(f),"final_build_id":proof["build_id"],
+                     "final_strip_proof_sha256":receipt["post_link_strip_proof_sha256"],"host_info_sha256":receipt["native_host_info_sha256"],
+                     "features":features,"actual_cargo_success":True,"cargo_fresh":False,"original_wrapper_terminal":1,
+                     "final_symbols_stripped":True,"runtime_loadable_bytes_equal":True,"raw_manifest_sha256":"f"*64,
+                     "profile_override":"profile.release.package.centeral.codegen-units=8",
+                     "root_rustc_flags":{"centeral":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C linker-plugin-lto"],
+                                         "mysync":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C lto=thin","-C link-arg=-Wl,-z,pack-relative-relocs"]}}
+            row={"executable":release["raw_executable"]}
+            def sha_mock(path):
+                return tool if path==Path("/usr/bin/strip") else real_sha(path)
+            def readelf(args,**kwargs):
+                flag=args[1];path=Path(args[-1])
+                data={"-SW":" .dynsym "+(" .symtab " if path==raw else ""),
+                      "-dW":"(RELR) (RELRSZ) (RELRENT)","--dyn-syms":"exact dynamic symbols",
+                      "-nW":"Build ID: "+"a"*40,"-VW":"GLIBC_ABI_DT_RELR"}[flag]
+                return SimpleNamespace(stdout=data)
+            with patch.object(native,"sha",side_effect=sha_mock),patch.object(native.subprocess,"run",side_effect=readelf):
+                native.verify_postlink_strip(raw,final,proof,release,receipt,row)
+                for changed in ({"raw_sha256":"0"*64},{"final_sha256":"0"*64},{"strip_tool_sha256":"0"*64},
+                                {"program_headers_exact":False},{"build_id":"0"*40}):
+                    with self.subTest(changed=changed),self.assertRaises(ValueError):
+                        native.verify_postlink_strip(raw,final,{**proof,**changed},release,receipt,row)
+                for changed in ({"source_commit":"0"*40},{"source_tree":"0"*40},{"final_strip_proof_sha256":"0"*64},
+                                {"host_info_sha256":"0"*64},{"profile_override":"global-cgu8"}):
+                    with self.subTest(changed=changed),self.assertRaises(ValueError):
+                        native.verify_postlink_strip(raw,final,proof,{**release,**changed},receipt,row)
+                # Attacker rehashes a changed final loadable byte and updates every
+                # final SHA claim; independent actual PT_LOAD proof still rejects.
+                f[220]=1;final.write_bytes(f);bad_sha=real_sha(final)
+                bad_receipt={**receipt,"binaries":{"mysync":{"sha256":bad_sha,"bytes":len(f)}}}
+                with self.assertRaisesRegex(ValueError,"runtime load bytes"):
+                    native.verify_postlink_strip(raw,final,{**proof,"final_sha256":bad_sha},
+                        {**release,"final_sha256":bad_sha},bad_receipt,row)
+
+    def test_postlink_raw_manifest_actual_cargo_row_flags_terminal_and_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();record=root/"record";record.mkdir()
+            target=root/"target";(target/"release").mkdir(parents=True)
+            raw=target/"release/mysync";raw.write_bytes(b"raw fixture")
+            host=target/".rustc_info.json";host.write_text("host probe fixture")
+            features=sorted(native.UNIFIED_FEATURES|native.SPECIALIZED_SOURCE_FEATURES)
+            row={"reason":"compiler-artifact","target":{"name":"mysync"},"executable":"/build/release/mysync",
+                 "fresh":False,"profile":{"test":False,"opt_level":"3"},"features":features}
+            flags={"centeral":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C linker-plugin-lto"],
+                   "mysync":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C lto=thin","-C link-arg=-Wl,-z,pack-relative-relocs"]}
+            for name in native.POSTLINK_RAW_FILES:(record/name).write_text("fixture")
+            (record/"terminal").write_text("1\n")
+            for name in ("source-before","source-after-final"):(record/name).write_text("exact source "+"b"*40+": 1 tracked blobs, 1 bytes\n")
+            (record/"normal-release.stderr").write_text("".join("Running `/toolchain/bin/rustc --crate-name "+name+" "+" ".join(v)+"`\n" for name,v in flags.items()))
+            (record/"normal-release-artifacts.jsonl").write_text(json.dumps(row)+"\n"+json.dumps({"reason":"build-finished","success":True})+"\n")
+            actual={"format":"mysync.normal-cgu8-raw.v1","source_commit":"b"*40,"source_tree":"c"*40,
+                    "raw_executable":row["executable"],"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
+                    "raw_build_id":"a"*40,"cargo_success":True,"cargo_fresh":False,"normal_wrapper_terminal":1,
+                    "raw_symtab_present":True,"raw_dynsym_present":True,"actual_features":features,
+                    "host_info_sha256":native.sha(host),"profile_override":"profile.release.package.centeral.codegen-units=8",
+                    "root_rustc_flags":flags,"cached_dependency_artifacts":184,"raw_loader_sha256":native.sha(record/"raw-loader.txt")}
+            (record/"raw-actual-release.json").write_text(json.dumps(actual))
+            manifest=record/"raw.sha256"
+            def seal():
+                manifest.write_text("".join(native.sha(record/name)+"  "+name+"\n" for name in sorted(native.POSTLINK_RAW_FILES))
+                    +native.sha(raw)+"  /actual/producer/target/release/mysync\n"
+                    +native.sha(host)+"  /actual/producer/target/.rustc_info.json\n")
+            def bind():
+                receipt={"source_commit":"b"*40,"source_tree":"c"*40,"selected_features":features,
+                         "post_link_raw_manifest_sha256":native.sha(manifest),"native_host_info_sha256":native.sha(host),
+                         "metadata_sha256":native.sha(record/"normal-metadata.json"),
+                         "production_tree_sha256":native.sha(record/"normal-feature-tree.txt"),
+                         "release_artifacts_sha256":native.sha(record/"normal-release-artifacts.jsonl")}
+                release={"raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
+                         "final_build_id":"a"*40,"profile_override":actual["profile_override"],"root_rustc_flags":flags,
+                         "cached_dependency_artifacts":184}
+                return receipt,release
+            seal();receipt,release=bind()
+            native.verify_postlink_provenance(raw,manifest,release,receipt,row,host)
+            with self.assertRaises(ValueError):native.verify_postlink_provenance(raw,manifest,release,receipt,{**row,"fresh":True},host)
+            with self.assertRaises(ValueError):native.verify_postlink_provenance(raw,manifest,{**release,"raw_manifest_sha256":"0"*64},receipt,row,host)
+            (record/"terminal").write_text("0\n");seal();bad_receipt,bad_release=bind()
+            with self.assertRaisesRegex(ValueError,"terminal/source"):
+                native.verify_postlink_provenance(raw,manifest,bad_release,bad_receipt,row,host)
+            (record/"terminal").write_text("1\n")
+            (record/"raw-actual-release.json").write_text(json.dumps({**actual,"source_tree":"0"*40}))
+            seal();bad_receipt,bad_release=bind()
+            with self.assertRaisesRegex(ValueError,"raw receipt"):
+                native.verify_postlink_provenance(raw,manifest,bad_release,bad_receipt,row,host)
+            (record/"raw-actual-release.json").write_text(json.dumps(actual));seal()
+            (record/"normal-release.stderr").write_text("forged flags")
+            bad_receipt,bad_release=bind()
+            with self.assertRaises(ValueError):native.verify_postlink_provenance(raw,manifest,bad_release,bad_receipt,row,host)
+
+    def test_postlink_never_passes_final_hash_as_actual_cargo_raw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target=Path(tmp).resolve()/native.TARGET/"release";target.mkdir(parents=True)
+            raw=target/"mysync";raw.write_bytes(b"raw executable fixture")
+            final=Path(tmp).resolve()/"final";final.write_bytes(b"final executable fixture")
+            row={"profile":{"opt_level":"3","debug_assertions":False,"test":False},"executable":str(raw),"filenames":[str(raw)]}
+            receipt={"binaries":{"mysync":{"sha256":native.sha(final)}}}
+            with patch.object(native,"elf_role"),patch.object(native,"verify_postlink_strip") as verify,patch.object(native,"verify_postlink_provenance") as provenance:
+                with self.assertRaisesRegex(ValueError,"Cargo production artifact"):
+                    native.verify_unified_release_executable(row,receipt,None)
+                proof={"raw_sha256":native.sha(raw)};release={};manifest=Path(tmp).resolve()/"raw.sha256"
+                self.assertEqual(native.verify_unified_release_executable(row,receipt,None,(proof,release,manifest),final),raw)
+                provenance.assert_called_once_with(raw,manifest,release,receipt,row,None)
+                verify.assert_called_once_with(raw,final,proof,release,receipt,row)
+                with self.assertRaises(ValueError):native.verify_unified_release_executable(row,receipt,None,(proof,release,manifest))
+                with self.assertRaises(ValueError):native.verify_unified_release_executable(row,receipt,None,({"raw_sha256":native.sha(final)},release,manifest),final)
+
     def test_host_native_release_rejects_wrong_elf_machine_even_with_matching_hash(self):
         import struct
         with tempfile.TemporaryDirectory() as tmp:

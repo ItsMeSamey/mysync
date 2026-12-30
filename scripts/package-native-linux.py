@@ -850,15 +850,178 @@ def elf_role(path: Path, *, library: bool) -> None:
         require(not any("Qt6" in dep for dep in dependencies), "Headless executable links Qt")
 
 
-def verify_unified_release_executable(row: dict, receipt: dict, native_host_info: Path | None) -> Path:
+def postlink_load_identity(path: Path):
+    """ELF64 native load identity, allowing only section-table metadata change."""
+    data = physical(path).read_bytes()
+    require(data[:7] == b"\x7fELF\x02\x01\x01" and len(data) >= 64, "Invalid post-link ELF")
+    kind,machine,version,entry,phoff,shoff,flags,ehsize,phentsize,phnum,shentsize,shnum,shstrndx = struct.unpack_from("<HHIQQQIHHHHHH",data,16)
+    require(kind == 3 and machine == 62 and version == 1 and ehsize == 64 and phentsize == 56
+            and 0 < phnum <= 128 and phoff + phnum*phentsize <= len(data), "Invalid post-link program table")
+    program = [struct.unpack_from("<IIQQQQQQ",data,phoff+i*phentsize) for i in range(phnum)]
+    require(any(p[0] == 1 and p[1]&1 for p in program) and any(p[0] == 3 for p in program),
+            "Post-link executable lacks mapped code or interpreter")
+    normalized = bytearray(data)
+    normalized[40:48] = b"\0"*8 # e_shoff
+    normalized[58:64] = b"\0"*6 # only section table metadata
+    loads=[]
+    for typ,pflags,offset,vaddr,paddr,filesz,memsz,align in program:
+        if typ != 1:
+            continue
+        require(offset+filesz <= len(data) and filesz <= memsz, "Invalid post-link load range")
+        loads.append({"offset":offset,"virtual":vaddr,"file_bytes":filesz,"memory_bytes":memsz,
+                      "flags":pflags,"alignment":align,
+                      "normalized_sha256":hashlib.sha256(normalized[offset:offset+filesz]).hexdigest()})
+    return bytes(normalized[:64]),program,loads
+
+
+POSTLINK_RAW_FILES={"terminal","cgroup-final","cgroup-limits","host-swap-before","host-swap-after",
+    "source-before","source-after-final","profile-admission.txt","normal-feature-tree.txt","normal-metadata.json",
+    "normal-release-artifacts.jsonl","normal-release.stderr","raw-dynamic.txt","raw-dynsym.txt","raw-loader.txt",
+    "raw-notes.txt","raw-program-headers.txt","raw-sections.txt","raw-version-info.txt","raw-actual-release.json",
+    "external-observer-result.txt"}
+
+
+def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt: dict, row: dict,
+                               native_host_info: Path | None) -> None:
+    """Bind actual raw compiler manifest without rewriting producer paths."""
+    require(native_host_info is not None and row.get("fresh") is False,
+            "Post-link requires actual host-native noncached Cargo executable")
+    check(manifest,receipt["post_link_raw_manifest_sha256"])
+    require(release.get("raw_manifest_sha256")==receipt["post_link_raw_manifest_sha256"],
+            "Final receipt raw manifest differs")
+    entries={}
+    for line in manifest.read_text().splitlines():
+        digest,sep,name=line.partition("  ")
+        require(sep=="  " and HEX.fullmatch(digest) is not None and name and name not in entries
+                and "\\" not in name,"Invalid raw compiler manifest row")
+        entries[name]=digest
+    relative={name for name in entries if not PurePosixPath(name).is_absolute()}
+    absolute=set(entries)-relative
+    require(relative==POSTLINK_RAW_FILES and len(absolute)==2,"Raw compiler manifest paths differ")
+    for name in relative:
+        check(relative_pin(manifest.parent,name),entries[name])
+    # Original manifest records physical producer host paths. Map only the
+    # exact two suffixes from the one same target, then hash actual private
+    # mounted Cargo raw executable and its actual host probe; never substitute
+    # final bytes or rewrite the original manifest.
+    producer_raw=[PurePosixPath(n) for n in absolute if PurePosixPath(n).name=="mysync"]
+    producer_host=[PurePosixPath(n) for n in absolute if PurePosixPath(n).name==".rustc_info.json"]
+    require(len(producer_raw)==len(producer_host)==1,"Ambiguous raw producer paths")
+    rp,hp=producer_raw[0],producer_host[0]
+    require(str(rp) in entries and str(hp) in entries and ".." not in rp.parts and ".." not in hp.parts
+            and rp.parent.name=="release" and rp.parent.parent==hp.parent
+            and raw.parent.parent==native_host_info.parent,"Raw producer target provenance differs")
+    check(raw,entries[str(rp)]);check(native_host_info,entries[str(hp)])
+    require(entries[str(rp)]==release.get("raw_sha256") and entries[str(hp)]==receipt["native_host_info_sha256"]
+            and entries["normal-metadata.json"]==receipt["metadata_sha256"]
+            and entries["normal-feature-tree.txt"]==receipt["production_tree_sha256"]
+            and entries["normal-release-artifacts.jsonl"]==receipt["release_artifacts_sha256"],
+            "Actual raw manifest graph/artifact digest differs")
+    require((manifest.parent/"terminal").read_text().strip()=="1"
+            and entries["source-before"]==entries["source-after-final"]
+            and (manifest.parent/"source-before").read_text().startswith("exact source "+receipt["source_commit"]+": "),
+            "Original raw terminal/source verification differs")
+    actual=json.loads((manifest.parent/"raw-actual-release.json").read_text())
+    require(actual.get("format")=="mysync.normal-cgu8-raw.v1"
+            and actual.get("source_commit")==receipt["source_commit"] and actual.get("source_tree")==receipt["source_tree"]
+            and actual.get("raw_executable")==row["executable"] and actual.get("raw_sha256")==release.get("raw_sha256")
+            and actual.get("raw_bytes")==release.get("raw_bytes") and actual.get("raw_build_id")==release.get("final_build_id")
+            and actual.get("cargo_success") is True and actual.get("cargo_fresh") is False
+            and actual.get("normal_wrapper_terminal")==1 and actual.get("raw_symtab_present") is True
+            and actual.get("raw_dynsym_present") is True and actual.get("actual_features")==receipt.get("selected_features")
+            and actual.get("host_info_sha256")==receipt["native_host_info_sha256"]
+            and actual.get("profile_override")==release.get("profile_override")
+            and actual.get("root_rustc_flags")==release.get("root_rustc_flags")
+            and actual.get("cached_dependency_artifacts")==release.get("cached_dependency_artifacts")
+            and actual.get("raw_loader_sha256")==entries["raw-loader.txt"],
+            "Actual raw receipt source/profile/artifact differs")
+    commands={}
+    for line in (manifest.parent/"normal-release.stderr").read_text().splitlines():
+        match=re.search(r"Running `/toolchain/bin/rustc --crate-name (centeral|mysync) ",line)
+        if match:
+            name=match.group(1);require(name not in commands,"Duplicate actual root rustc command")
+            commands[name]=re.findall(r"-C (?:opt-level=\S+|codegen-units=\S+|(?:linker-plugin-)?lto(?:=\S+)?|strip=\S+|link-arg=-Wl,-z,pack-relative-relocs)",line)
+    require(set(commands)=={"centeral","mysync"} and commands==actual.get("root_rustc_flags"),
+            "Actual verbose root profile commands differ")
+    records=[]
+    for line in (manifest.parent/"normal-release-artifacts.jsonl").read_text().splitlines():
+        if line.startswith("{"):
+            records.append(json.loads(line))
+    finished=[r.get("success") for r in records if r.get("reason")=="build-finished"]
+    selected=[r for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="mysync" and r.get("executable")]
+    require(finished==[True] and selected==[row] and row.get("fresh") is False
+            and sorted(row.get("features",[]))==receipt.get("selected_features")
+            and row["profile"]["test"] is False and row["profile"]["opt_level"]=="3",
+            "Actual raw Cargo success/selected row differs")
+
+
+def verify_postlink_strip(raw: Path, final: Path, proof: dict, release: dict, receipt: dict, row: dict) -> None:
+    """Verify explicit ordinary strip of owned copy; never substitute final for Cargo raw."""
+    truth={"program_headers_exact","normalized_elf_header_exact","dynamic_table_exact","dynamic_symbols_exact",
+           "version_requirements_exact","notes_exact","loader_dependencies_exact","final_symtab_absent",
+           "final_strtab_absent","final_debug_absent","final_dynsym_present","relr_exact"}
+    exact_keys(proof,truth|{"format","raw_sha256","raw_bytes","final_sha256","final_bytes","build_id",
+                           "loadable_segments_exact","strip_tool_sha256","strip_command"},"post-link strip proof")
+    require(proof["format"]=="mysync.normal-postlink-strip.v1" and all(proof[k] is True for k in truth),
+            "Incomplete actual strip proof")
+    require(proof["strip_command"]==["/usr/bin/strip","--strip-all","owned-copy-only"]
+            and proof["strip_tool_sha256"]==sha(Path("/usr/bin/strip")), "Actual ordinary strip tool differs")
+    require(raw != final and (raw.stat().st_dev,raw.stat().st_ino)!=(final.stat().st_dev,final.stat().st_ino)
+            and proof["raw_sha256"]==sha(raw) and proof["final_sha256"]==sha(final)
+            and proof["raw_bytes"]==raw.stat().st_size and proof["final_bytes"]==final.stat().st_size
+            and proof["raw_sha256"]!=proof["final_sha256"] and proof["raw_bytes"]>proof["final_bytes"]>64
+            and receipt["binaries"]["mysync"]=={"sha256":proof["final_sha256"],"bytes":proof["final_bytes"]},
+            "Raw/final distinct actual artifact binding differs")
+    require(release.get("format")=="mysync.normal-cgu8-final.v1"
+            and release.get("source_commit")==receipt["source_commit"] and release.get("source_tree")==receipt["source_tree"]
+            and release.get("raw_executable")==row["executable"] and release.get("raw_sha256")==proof["raw_sha256"]
+            and release.get("raw_bytes")==proof["raw_bytes"] and release.get("final_sha256")==proof["final_sha256"]
+            and release.get("final_bytes")==proof["final_bytes"] and release.get("final_build_id")==proof["build_id"]
+            and release.get("final_strip_proof_sha256")==receipt["post_link_strip_proof_sha256"]
+            and release.get("host_info_sha256")==receipt.get("native_host_info_sha256")
+            and release.get("features")==receipt.get("selected_features")
+            and release.get("actual_cargo_success") is True and release.get("cargo_fresh") is False
+            and release.get("original_wrapper_terminal")==1 and release.get("final_symbols_stripped") is True
+            and release.get("runtime_loadable_bytes_equal") is True
+            and isinstance(release.get("raw_manifest_sha256"),str) and HEX.fullmatch(release["raw_manifest_sha256"]) is not None,
+            "Actual final profile/source/Cargo receipt differs")
+    flags=release.get("root_rustc_flags")
+    require(release.get("profile_override")=="profile.release.package.centeral.codegen-units=8"
+            and isinstance(flags,dict) and set(flags)=={"centeral","mysync"}
+            and all(isinstance(v,list) and all(isinstance(flag,str) for flag in v) and {"-C opt-level=3","-C codegen-units=8","-C strip=debuginfo"}<=set(v) for v in flags.values())
+            and "-C linker-plugin-lto" in flags["centeral"]
+            and {"-C lto=thin","-C link-arg=-Wl,-z,pack-relative-relocs"}<=set(flags["mysync"]),
+            "Actual root profile override/flags differ")
+    ri=postlink_load_identity(raw);fi=postlink_load_identity(final)
+    require(ri==fi and ri[2]==proof["loadable_segments_exact"],"Post-link runtime load bytes or program headers changed")
+    def elf_read(path: Path, *flags: str) -> str:
+        return subprocess.run(["readelf",*flags,str(path)],check=True,capture_output=True,text=True).stdout
+    raw_sections=elf_read(raw,"-SW");final_sections=elf_read(final,"-SW")
+    require(re.search(r"\s\.symtab\s",raw_sections) is not None
+            and re.search(r"\s\.(?:symtab|strtab|debug_[^\s]+)\s",final_sections) is None
+            and re.search(r"\s\.dynsym\s",final_sections) is not None,
+            "Ordinary final symbol/debug stripping differs")
+    for args in (("-dW",),("--dyn-syms","-W"),("-nW",),("-VW",)):
+        require(elf_read(raw,*args)==elf_read(final,*args),"Post-link dynamic/version/note identity differs")
+    notes=elf_read(final,"-nW")
+    require(re.findall(r"Build ID: ([0-9a-f]+)",notes)==[proof["build_id"]],"Post-link build ID differs")
+    dynamic=elf_read(final,"-dW")
+    require(all(f"({tag})" in dynamic for tag in ("RELR","RELRSZ","RELRENT"))
+            and not re.search(r"NEEDED.*libQt6",dynamic)
+            and "GLIBC_ABI_DT_RELR" in elf_read(final,"-VW"),"Post-link native loader contract differs")
+
+
+def verify_unified_release_executable(row: dict, receipt: dict, native_host_info: Path | None,
+                                      postlink: tuple[dict,dict,Path] | None = None, final: Path | None = None) -> Path:
     """Bind explicit target or actual host-native Cargo release artifact."""
     profile = row["profile"]
     require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
             and profile["test"] is False, "Dispatcher is not normal optimized release")
     executable = physical(Path(row["executable"]))
+    require((postlink is None)==(final is None), "Incomplete post-link raw/final evidence")
+    expected = receipt["binaries"]["mysync"]["sha256"] if postlink is None else postlink[0]["raw_sha256"]
     require(executable.name == "mysync" and executable.parent.name == "release"
-            and str(executable) in row["filenames"]
-            and sha(executable) == receipt["binaries"]["mysync"]["sha256"],
+            and str(executable) in row["filenames"] and sha(executable)==expected,
             "Dispatcher identity differs from Cargo production artifact")
     host_digest = receipt.get("native_host_info_sha256")
     require((host_digest is not None) == (native_host_info is not None),
@@ -888,6 +1051,10 @@ def verify_unified_release_executable(row: dict, receipt: dict, native_host_info
             hosts.extend(matches)
         require(hosts == [TARGET], "Cargo host does not match package target")
     elf_role(executable, library=False)
+    if postlink is not None:
+        require(final is not None,"Missing final owned artifact")
+        verify_postlink_provenance(executable,postlink[2],postlink[1],receipt,row,native_host_info)
+        verify_postlink_strip(executable,final,postlink[0],postlink[1],receipt,row)
     return executable
 
 
@@ -1066,7 +1233,8 @@ def assemble_unified(args, receipt: dict) -> None:
         "production_tree_sha256", "release_artifacts_sha256", "binaries",
         "unit_sha256", "wake_unit_sha256", "ui"}
     optional = {"provider_api_proof_sha256", "consumer_readiness_sha256",
-                "packaging_source_commit", "packaging_source_tree", "selected_features", "native_host_info_sha256"}
+                "packaging_source_commit", "packaging_source_tree", "selected_features", "native_host_info_sha256",
+                "post_link_strip_proof_sha256", "post_link_final_receipt_sha256", "post_link_raw_manifest_sha256"}
     require(required <= receipt.keys() <= required | optional, "Unexpected unified input fields")
     require(receipt["format"] == UNIFIED_FORMAT and receipt["target"] == TARGET,
             "Expected unified native product")
@@ -1099,7 +1267,18 @@ def assemble_unified(args, receipt: dict) -> None:
                 "Wrong binary size")
         elf_role(path, library=name.endswith(".so"))
         paths[name] = path
-    verify_unified_release_executable(binaries["mysync"], receipt, args.native_host_info)
+    postlink_present="post_link_strip_proof_sha256" in receipt
+    require(postlink_present == ("post_link_final_receipt_sha256" in receipt)
+            == ("post_link_raw_manifest_sha256" in receipt)
+            == (args.post_link_strip_proof is not None) == (args.post_link_final_receipt is not None)
+            == (args.post_link_raw_manifest is not None),
+            "Incomplete post-link strip qualification inputs")
+    postlink=None
+    if postlink_present:
+        postlink=(json.loads(check(args.post_link_strip_proof,receipt["post_link_strip_proof_sha256"]).read_text()),
+                  json.loads(check(args.post_link_final_receipt,receipt["post_link_final_receipt_sha256"]).read_text()),
+                  check(args.post_link_raw_manifest,receipt["post_link_raw_manifest_sha256"]))
+    verify_unified_release_executable(binaries["mysync"], receipt, args.native_host_info,postlink,paths["mysync"] if postlink is not None else None)
     proof = None
     qualified_consumers=set()
     deferred_consumers=set(KNOWN_CONSUMERS)
@@ -1188,6 +1367,9 @@ def main() -> None:
     parser.add_argument("--production-tree", type=Path)
     parser.add_argument("--release-artifacts", type=Path)
     parser.add_argument("--native-host-info", type=Path, help="Exact Cargo .rustc_info.json for host-native release artifact")
+    parser.add_argument("--post-link-strip-proof", type=Path, help="Actual verified raw-to-final ordinary strip proof")
+    parser.add_argument("--post-link-final-receipt", type=Path, help="Actual source/profile/raw/final release receipt")
+    parser.add_argument("--post-link-raw-manifest", type=Path, help="Unmodified actual raw Cargo manifest and sibling receipts")
     parser.add_argument("--provider-api-proof", type=Path)
     parser.add_argument("--provider-client-library", type=Path)
     parser.add_argument("--consumer-readiness", type=Path)

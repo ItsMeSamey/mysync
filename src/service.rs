@@ -13936,10 +13936,10 @@ impl CenteralService {
                 Err(error)=>{
                     all_attested=false;
                     if matches!(&error,resource_inventory::ReplayError::Transient(_)|resource_inventory::ReplayError::Retired){
-                        return Err(resource_debt_owner::PassError::scoped(error,debt_context,false))
+                        return Err(resource_debt_owner::PassError::scoped(error,debt_context,None))
                     }
-                    let tracked=if let Some(context)=debt_context.as_ref(){let _=self.record_resource_failure(context,resource_debt_owner::reason(&error)).await;true}else{false};
-                    if inventory_debt.is_none(){inventory_debt=Some(resource_debt_owner::PassError::scoped(error,debt_context,tracked));}
+                    let recorded=if let Some(context)=debt_context.as_ref(){Some(self.record_resource_failure(context,resource_debt_owner::reason(&error)).await)}else{None};
+                    if inventory_debt.is_none(){inventory_debt=Some(resource_debt_owner::PassError::scoped(error,debt_context,recorded));}
                 }
             }
         }

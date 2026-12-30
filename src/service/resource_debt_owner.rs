@@ -15,13 +15,15 @@ pub(super) struct PeerContext {peer:Peer,ticket:Option<Ticket>,local:String,targ
 #[derive(Debug, Clone,Copy,PartialEq,Eq)]
 pub(super) enum Coverage { Complete, Empty, Retired }
 
-pub(super) struct PassError {pub(super) kind:ReplayError,context:Option<Context>,tracked:bool}
-impl From<ReplayError> for PassError {fn from(kind:ReplayError)->Self{Self{kind,context:None,tracked:false}}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum DebtRecording { Durable, Dirty, Unavailable }
+pub(super) struct PassError {pub(super) kind:ReplayError,context:Option<Context>,recorded:Option<DebtRecording>}
+impl From<ReplayError> for PassError {fn from(kind:ReplayError)->Self{Self{kind,context:None,recorded:None}}}
 impl From<String> for PassError {fn from(value:String)->Self{ReplayError::from(value).into()}}
 impl From<&str> for PassError {fn from(value:&str)->Self{ReplayError::from(value).into()}}
 impl std::fmt::Display for PassError {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{}",self.kind)}}
 impl PassError {
-    pub(super) fn scoped(kind:ReplayError,context:Option<Context>,tracked:bool)->Self{Self{kind,context,tracked}}
+    pub(super) fn scoped(kind:ReplayError,context:Option<Context>,recorded:Option<DebtRecording>)->Self{Self{kind,context,recorded}}
 }
 pub(super) fn reason(kind:&ReplayError)->Reason{match kind{
     ReplayError::Retired=>Reason::CommitUncertain,ReplayError::Transient(_)=>Reason::TransportExhausted,
@@ -87,18 +89,25 @@ impl CenteralService {
         self.resource_debt_dirty.store(!ok,std::sync::atomic::Ordering::Release);
         ok
     }
-    pub(super) async fn record_resource_failure(&self,context:&Context,reason:Reason)->bool{
-        if !self.debt_registry_available(){return false}
-        let ok={let mut state=self.state.lock().await;if state.local_public_key!=context.local{return false}
+    pub(super) async fn record_resource_failure(&self,context:&Context,reason:Reason)->DebtRecording{
+        if !self.debt_registry_available(){return DebtRecording::Unavailable}
+        let ok={let mut state=self.state.lock().await;if state.local_public_key!=context.local{return DebtRecording::Unavailable}
             let old=state.resource_recovery_debt.clone();
-            let changed=match state.resource_recovery_debt.record(&context.peer,&context.scope,reason){Ok(v)=>v,Err(_)=>return false};
+            let changed=match state.resource_recovery_debt.record(&context.peer,&context.scope,reason){Ok(v)=>v,Err(_)=>return DebtRecording::Unavailable};
             self.persist_debt_change(&mut state,changed.then_some(old),false)};
         self.set_inventory_health(context.target.peer,context.target.generation,&context.target.account,Some(centeral_sdk::protocol::ResourceInventoryStatus::Deferred)).await;
-        ok
+        if ok{DebtRecording::Durable}else{DebtRecording::Dirty}
     }
     pub(super) async fn record_pass_failure(&self,peer:&PeerContext,error:&PassError){
-        if error.tracked{return}
-        if let Some(context)=&error.context{let _=self.record_resource_failure(context,reason(&error.kind)).await;return}
+        if let Some(recorded)=error.recorded{
+            if recorded!=DebtRecording::Durable{tracing::warn!(?recorded,"resource recovery debt not yet confirmed durable; retain deferred state")}
+            return // next actual event retries dirty state, not immediate duplicate persistence
+        }
+        if let Some(context)=&error.context{
+            let recorded=self.record_resource_failure(context,reason(&error.kind)).await;
+            if recorded!=DebtRecording::Durable{tracing::warn!(?recorded,"resource recovery debt not yet confirmed durable; retain deferred state")}
+            return
+        }
         if matches!(&error.kind,ReplayError::Retired)||!self.debt_registry_available(){return}
         let mut state=self.state.lock().await;if state.local_public_key!=peer.local{return}
         let old=state.resource_recovery_debt.clone();
@@ -195,18 +204,27 @@ impl CenteralService {
         let _=group_id;
         LiveReport{local,owner,recipients,attempted:false}
     }
-    async fn live_send_one(&self,route:&LiveRoute,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->bool{
-        let current={let state=self.state.lock().await;state.resources.iter().any(|r|r==resource)&&!state.pending_resource_deletions.contains(&resource.key)
-            &&state.resource_owners.get(&resource_entity_id(&resource.key)).map(String::as_str)==owner};
-        if !current{return false}
+    async fn live_send_one(&self,route:&LiveRoute,local:&str,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->bool{
+        let peer=route.peer();let account=route.account();
+        if self.pairing_seed.is_some()&&!self.peer_has_account_proof(peer){return false}
+        // One exact authority snapshot: original local account, current resource
+        // owner/identity, current peer/account binding, trust and group membership.
+        // No old body may cross a replacement account between separate reads.
+        let allowed={let state=self.state.lock().await;
+            state.local_public_key==local&&self.peer_account_id(peer)==account
+            &&trusted_peer_in_state(&state,peer,account)
+            &&state.resources.iter().any(|r|r==resource)&&!state.pending_resource_deletions.contains(&resource.key)
+            &&state.resource_owners.get(&resource_entity_id(&resource.key)).map(String::as_str)==owner
+            &&match route{
+                LiveRoute::Own(target)=>linked_device_for_account(&state,target.peer,&target.account)&&(!requires_scope||self.scope_capable_target(target)),
+                LiveRoute::External{generation:Some(_),..}=>!requires_scope&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==account)),
+                LiveRoute::External{generation:None,..}=>false,
+            }
+        };
+        if !allowed{return false}
         match route{
             LiveRoute::Own(target)=>self.send_own_device_bytes(target,bytes,requires_scope).await.is_ok(),
-            LiveRoute::External{peer,account,generation:Some(generation)}=>{
-                if requires_scope||self.peer_account_id(*peer)!=*account{return false}
-                let allowed={let state=self.state.lock().await;
-                    state.resources.iter().any(|r|r==resource)&&!state.pending_resource_deletions.contains(&resource.key)
-                    &&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==*account))};
-                if !allowed{return false}
+            LiveRoute::External{peer,generation:Some(generation),..}=>{
                 if let Some(network)=self.network.as_ref(){network.send_shared_on_generation(*peer,*generation,bytes).await.is_ok()}else{false}
             }
             LiveRoute::External{generation:None,..}=>false,
@@ -220,8 +238,8 @@ impl CenteralService {
             let mut pending=batch.iter().copied().collect::<BTreeSet<_>>();let mut sends=tokio::task::JoinSet::new();
             let resource=Arc::new((*resource).clone());let group_id:Arc<str>=Arc::from(group_id);
             for &i in batch{let route=report.recipients[i].route.clone();let service=self.clone();let bytes=bytes.clone();
-                let group_id=group_id.clone();let resource=resource.clone();let owner=report.owner.clone();
-                sends.spawn(async move{(i,service.live_send_one(&route,owner.as_deref(),&group_id,&resource,bytes,requires_scope).await)});
+                let group_id=group_id.clone();let resource=resource.clone();let owner=report.owner.clone();let local=report.local.clone();
+                sends.spawn(async move{(i,service.live_send_one(&route,&local,owner.as_deref(),&group_id,&resource,bytes,requires_scope).await)});
             }
             while let Some(result)=sends.join_next().await{
                 if let Ok((i,ok))=result{pending.remove(&i);report.recipients[i].failed|=!ok;sent|=ok;}

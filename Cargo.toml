@@ -36,6 +36,8 @@ desktop-native-mail = ["desktop-owned-data"]
 reviewed-read-wake = ["mesh-core"]
 # Explicit future coordinated Android product opt-in; not enabled by existing builds.
 android-owned-data = []
+# Private coordinated installed typed actor graph; no default activation.
+android-native-specialized = ["android-owned-data", "mesh-core"]
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.
 linux-vpn = ["mesh-core", "dep:peeroxide-dht", "dep:libudx-windows-unicast", "dep:centeral-vpn", "centeral-vpn/linux-backend", "dep:libudx", "dep:rustix", "dep:socket2", "dep:zbus", "dep:hickory-proto", "dep:getrandom", "dep:futures-util"]
 

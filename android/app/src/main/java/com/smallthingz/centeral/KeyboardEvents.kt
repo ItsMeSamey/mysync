@@ -1,5 +1,6 @@
 package com.smallthingz.centeral
 
+import android.app.BroadcastOptions
 import android.content.BroadcastReceiver
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -9,6 +10,7 @@ import android.content.IntentFilter
 import android.database.ContentObserver
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
 import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
@@ -82,6 +84,10 @@ internal object KeyboardBrokerRuntime {
         return next
     }
     fun permissionsChanged() { current.get()?.refresh() }
+    /** Called on the original shared descriptor Binder entry after actual
+     * selected-IME permission/installation admission, before clearing identity. */
+    fun captureDescriptor(admission:KeyboardDescriptorAdmission):KeyboardDescriptorContext =
+        (current.get() ?: throw SecurityException("Keyboard unavailable")).captureDescriptor(admission)
     fun call(selected: SelectedKeyboard, method: String): Bundle =
         (current.get() ?: throw SecurityException("Keyboard unavailable")).call(selected, method)
 }
@@ -99,6 +105,7 @@ internal class KeyboardBrokerSession(
     private var account: Pair<String, Long>? = null
     private var retirement: CompletableFuture<*>? = null
     @Volatile private var active: KeyboardLease? = null
+    private val descriptors=KeyboardDescriptorRetirements<KeyboardLease>()
     private var observing = false
     private var packagesRegistered = false
     private var screenRegistered = false
@@ -146,7 +153,15 @@ internal class KeyboardBrokerSession(
         epoch = Math.addExact(epoch, 1)
         val previous = active
         active = null // close Binder admission immediately, before native join
-        if (previous != null) retirement = CompletableFuture.runAsync({ retire(previous) }, retirements)
+        if (previous != null) {
+            val detached=descriptors.retire(previous)
+            // Cancel original descriptor tokens off the broker lock; before
+            // native lease retirement, close admission of blocked FD work.
+            retirement = CompletableFuture.runAsync({
+                detached.forEach { cancel->runCatching { cancel() } }
+                retire(previous)
+            }, retirements)
+        }
         lock.notifyAll()
     }
     private fun invalidate(lease: KeyboardLease) = synchronized(lock) {
@@ -158,6 +173,44 @@ internal class KeyboardBrokerSession(
     private fun currentLease(lease: KeyboardLease): Boolean =
         active === lease && isCurrent(this) && verifiedSelectedKeyboard(app) == lease.selected &&
             LocalIntegrationRuntime.owner() == lease.owner
+
+    private fun descriptorLiveLocked(lease:KeyboardLease):Boolean =
+        running && isCurrent(this) && active===lease && epoch==lease.epoch &&
+            account?.first==lease.owner.accountId
+
+    /** JNI checkLive may call this, so never perform native owner lookup or
+     * policy restoration here. Native verifies its own exact epoch/lease
+     * independently; the current Android identity is observed before/after. */
+    private fun descriptorCurrent(lease:KeyboardLease,admission:KeyboardDescriptorAdmission):Boolean =
+        synchronized(lock){descriptorLiveLocked(lease)} &&
+            admission.selected==lease.selected && admission.current(app) &&
+            synchronized(lock){descriptorLiveLocked(lease)}
+
+    fun captureDescriptor(admission:KeyboardDescriptorAdmission):KeyboardDescriptorContext {
+        val lease=synchronized(lock){active?.takeIf(::descriptorLiveLocked)}
+            ?: throw SecurityException("Keyboard unavailable")
+        if(!descriptorCurrent(lease,admission))throw SecurityException("Selected keyboard owner changed")
+        return KeyboardDescriptorContext(lease.owner,lease.revision,lease.lease,lease.epoch,
+            validate={descriptorCurrent(lease,admission)},
+            subscribe={cancel->
+                if(!descriptorCurrent(lease,admission))null else {
+                    val subscription=synchronized(lock){
+                        if(descriptorLiveLocked(lease))descriptors.add(lease,cancel) else null
+                    }
+                    if(subscription==null)null else {
+                        if(descriptorCurrent(lease,admission))
+                            AutoCloseable { synchronized(lock){descriptors.remove(subscription)} }
+                        else {
+                            // Invalidation may have already removed and
+                            // scheduled this exact idempotent cancel. Either
+                            // way the caller cannot expose the new descriptor.
+                            synchronized(lock){descriptors.remove(subscription)}
+                            null
+                        }
+                    }
+                }
+            })
+    }
 
     private fun awaitWork(previous: Long): KeyboardWork? = synchronized(lock) {
         while (running && (epoch == previous || account == null)) lock.wait()
@@ -173,7 +226,12 @@ internal class KeyboardBrokerSession(
     private fun signal(lease: KeyboardLease, event: String) {
         if (!currentLease(lease)) return
         val intent = Intent("dev.mykb.$event").setClassName(KEYBOARD_PACKAGE, "dev.mykb.Wake")
-        app.sendBroadcast(intent, KEYBOARD_PERMISSION)
+        // Android 14+ receiver verifies the actual sender UID/package.
+        // Keep the existing exact destination and signature permission.
+        if(Build.VERSION.SDK_INT>=34){
+            val options=BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+            app.sendBroadcast(intent,KEYBOARD_PERMISSION,options.toBundle())
+        }else app.sendBroadcast(intent,KEYBOARD_PERMISSION)
     }
 
     private fun work() {

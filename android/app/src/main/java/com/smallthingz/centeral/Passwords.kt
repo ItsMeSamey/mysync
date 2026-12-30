@@ -96,6 +96,12 @@ internal fun resourceExchangeAuthorization(app: Context, installation: LocalPack
 }
 
 internal fun openResourceExchange(app: Context, caller: String?, uid: Int, uri: Uri, mode: String): ParcelFileDescriptor {
+    // Known specialized applications cannot fall through to ordinary mode2,
+    // even if their fixed principal is absent or invalid.
+    if(caller==CONTROL_PACKAGE)return ControlPortableResourceRuntime.runtime.open(app,caller,uid,uri,mode)
+    if(caller==MYFM_UPLOAD_PACKAGE)return MyFmFolderResourceRuntime.runtime.open(app,caller,uid,uri,mode)
+    if(caller==MAIL_OWNER_PACKAGE)return MailOwnerResourceRuntime.runtime.open(app,caller,uid,uri,mode)
+    if(caller==KEYBOARD_PACKAGE)return KeyboardTypedResourceOwner.runtime.open(app,caller,uid,uri,mode)
     // Privileged typed descriptor never falls back to ordinary admission.
     val typed = caller == PASSWORDS_PACKAGE || (caller != null && requiresTypedPasswords(caller))
     val installation = if (typed) authorizeResourceExchange(app, caller, uid) else {

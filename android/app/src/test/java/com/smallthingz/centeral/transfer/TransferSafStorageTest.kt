@@ -488,6 +488,141 @@ class TransferSafStorageTest {
         assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
     }
 
+    @Test fun automaticMediaRecoversOriginalUnmaterializedReservationWithoutAnotherInsert() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia().apply { failAfterInsert = true }
+        val bytes = "original lazy row".toByteArray(); val b = ownBinding(bytes)
+        storage.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+            assertNull(stage.destinationUri)
+            assertFalse(media.file.exists())
+        }
+        SafTransferStorage(context).receive(b).use { stage ->
+            assertEquals("received (1).txt", stage.finish().displayName)
+        }
+        assertArrayEquals(bytes, media.file.readBytes())
+        assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
+    }
+
+    @Test fun automaticMediaRecoversAfterNonTruncatingOpenBeforeWritingCheckpoint() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia().apply { failAfterMaterialize = true }
+        val bytes = "one actual payload".toByteArray(); val b = ownBinding(bytes)
+        storage.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+            assertNotNull(stage.destinationUri)
+            assertEquals(0L, media.file.length())
+        }
+        SafTransferStorage(context).receive(b).use { stage ->
+            assertEquals("received (1).txt", stage.finish().displayName)
+        }
+        assertArrayEquals(bytes, media.file.readBytes())
+        assertEquals(1, media.inserts); assertEquals(2, media.writes); assertEquals(1, media.updates)
+    }
+
+    @Test fun automaticMediaNeverWritesOverAnUnexpectedNonemptyPendingMarker() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val original = "must remain unchanged".toByteArray()
+        val media = automaticMedia().apply { existingBytes = original }
+        val bytes = "offered data".toByteArray(); val b = ownBinding(bytes)
+        storage.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            val failure = assertThrows(IllegalStateException::class.java) { stage.finish() }
+            assertTrue(failure.message.orEmpty().contains("not empty"))
+        }
+        assertArrayEquals(original, media.file.readBytes())
+        SafTransferStorage(context).receive(b).use { stage ->
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+        }
+        assertArrayEquals(original, media.file.readBytes())
+        assertTrue(media.pending); assertEquals(1, media.inserts); assertEquals(0, media.updates)
+    }
+
+    @Test fun startupRecoveryOnlyPublishesOriginalAuthenticatedFullReservation() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia().apply { failAfterInsert = true }
+        val bytes = "startup original".toByteArray(); val b = ownBinding(bytes)
+        val partial = ownBinding("incomplete".toByteArray())
+        storage.receive(partial).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "partial", localDevice) { false }
+            stage.append(0, byteArrayOf('i'.code.toByte()))
+        }
+        storage.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+        }
+        var authCalls = 0
+        val restarted = SafTransferStorage(context)
+        assertEquals(AutomaticRecoveryResult(0, 0), restarted.recoverAutomaticReservations(
+            autoOwner().copy(accountId = "f".repeat(64)), b.appId,
+            authorize = { _, _ -> error("Wrong account must not be authorized") }, stopped = { false }))
+        assertEquals(AutomaticRecoveryResult(0, 1), restarted.recoverAutomaticReservations(
+            autoOwner(), b.appId, authorize = { _, _ -> "f".repeat(64) }, stopped = { false }))
+        assertTrue(media.pending); assertFalse(media.file.exists())
+        restarted.receive(b).use {
+            assertEquals(AutomaticRecoveryResult(0, 1), restarted.recoverAutomaticReservations(
+                autoOwner(), b.appId, authorize = { _, _ -> error("Locked original must not be authorized") }, stopped = { false }))
+        }
+        assertEquals(AutomaticRecoveryResult(1, 0), restarted.recoverAutomaticReservations(
+            autoOwner().copy(providerGeneration = "f".repeat(64)), b.appId, authorize = { bound, attempts ->
+                authCalls++; assertEquals(b, bound)
+                assertEquals(listOf(AutomaticReceiveAttempt("original", "d".repeat(64), 1)), attempts)
+                localDevice
+            }, stopped = { false }))
+        assertEquals(1, authCalls)
+        assertArrayEquals(bytes, media.file.readBytes())
+        assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
+        assertEquals("received (1).txt", restarted.committedReceipt(b)?.displayName)
+        assertNull(restarted.committedReceipt(partial))
+        assertEquals(AutomaticRecoveryResult(0, 0), restarted.recoverAutomaticReservations(
+            autoOwner(), b.appId, authorize = { _, _ -> error("Published original must not replay") }, stopped = { false }))
+    }
+
+    @Test fun startupRecoveryDoesNotTruncateOrPublishAlteredPrivateStage() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia().apply { failAfterInsert = true }
+        val bytes = "verified before crash".toByteArray(); val b = ownBinding(bytes)
+        storage.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+        }
+        val file = privateStage(b)
+        val altered = bytes + byteArrayOf(1)
+        file.writeBytes(altered)
+        assertEquals(AutomaticRecoveryResult(0, 1), SafTransferStorage(context)
+            .recoverAutomaticReservations(autoOwner(), b.appId,
+                authorize = { _, _ -> error("Altered stage must not be authorized") }, stopped = { false }))
+        assertArrayEquals(altered, file.readBytes())
+        assertTrue(media.pending); assertFalse(media.file.exists())
+        assertEquals(1, media.inserts); assertEquals(0, media.updates)
+    }
+
+    @Test fun startupRecoveryDoesNotReplayUncertainPayloadWrite() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia()
+        val bytes = "payload effect uncertain".toByteArray(); val b = ownBinding(bytes)
+        val interrupted = SafTransferStorage(context, syncProviderDescriptor = { error("Sync receipt unavailable") })
+        interrupted.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "original", localDevice) { false }
+            stage.append(0, bytes)
+            assertThrows(IllegalStateException::class.java) { stage.finish() }
+            assertNotNull(stage.destinationUri); assertFalse(stage.committed)
+        }
+        assertArrayEquals(bytes, media.file.readBytes())
+        assertEquals(AutomaticRecoveryResult(0, 0), SafTransferStorage(context)
+            .recoverAutomaticReservations(autoOwner(), b.appId,
+                authorize = { _, _ -> error("Uncertain writing phase must not replay") }, stopped = { false }))
+        assertTrue(media.pending)
+        assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(0, media.updates)
+    }
+
     private fun automaticMedia(): AutomaticMedia {
         val media = AutomaticMedia(File(owned, "media-row"), context.packageName)
         media.attachInfo(context, ProviderInfo().apply { authority = "media" })
@@ -497,10 +632,13 @@ class TransferSafStorageTest {
     }
 
     /** Models native Downloads ownership/collision behavior; actual platform is separately qualified. */
-    private class AutomaticMedia(val file: File, private val owner: String) : ContentProvider() {
+    internal class AutomaticMedia(val file: File, private val owner: String) : ContentProvider() {
         private val item = Uri.parse("content://media/external_primary/downloads/12")
         var name = ""; var pending = false; var inserts = 0; var writes = 0; var updates = 0
         var failAfterPublish = false
+        var failAfterInsert = false
+        var failAfterMaterialize = false
+        var existingBytes: ByteArray? = null
         private val regularDescriptors = mutableListOf<ParcelFileDescriptor>()
         fun closeDescriptors() { regularDescriptors.forEach { it.close() } }
         override fun onCreate() = true
@@ -517,11 +655,26 @@ class TransferSafStorageTest {
         override fun insert(uri: Uri, values: ContentValues?): Uri {
             check(inserts++ == 0); val v = checkNotNull(values)
             check(v.getAsString("relative_path") == "Download/MySync/" && v.getAsInteger("is_pending") == 1)
-            name = v.getAsString("_display_name"); pending = true; check(file.createNewFile()); return item
+            name = v.getAsString("_display_name"); pending = true
+            // A platform MediaStore insertion can reserve only metadata, with no file
+            // until a writable open. Reproduce that actual native behavior here.
+            check(!file.exists())
+            existingBytes?.let { file.writeBytes(it) }
+            if (failAfterInsert) error("Insert receipt lost after effect")
+            return item
         }
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             check(uri == item)
-            if (mode != "r") { check(pending && mode == "wa" && writes++ == 0) }
+            if (mode == "r") {
+                if (!file.exists()) throw FileNotFoundException("Pending row has no backing file")
+            } else {
+                check(pending && mode == "wa"); writes++
+                if (failAfterMaterialize) {
+                    failAfterMaterialize = false
+                    check(file.createNewFile())
+                    error("Writable open receipt lost before any bytes")
+                }
+            }
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode)).also { descriptor ->
                 regularDescriptors += descriptor
                 DirectoryChannelShadowLinux.trackProviderDescriptor(descriptor.fileDescriptor, file.toPath())

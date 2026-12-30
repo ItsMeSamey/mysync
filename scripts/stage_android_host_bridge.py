@@ -9,14 +9,14 @@ import stat
 import subprocess
 import sys
 
+from android_bridge_recipe import ANDROID_API, PACKAGE, VARIANTS, build_recipe, cargo_args
+
 
 ROOT = Path(__file__).resolve().parents[1]
 COLLECT = [sys.executable, "-B", str(ROOT / "scripts/android_rust_jni_notices.py")]
 LIB = "libcenteral_android_bridge.so"
 TAGS = {"arm64-v8a": "Arm64V8a", "armeabi-v7a": "ArmeabiV7a", "x86": "X86", "x86_64": "X86_64"}
-ARGS = {"debug": ["--profile", "android-debug", "--features", "android-exit-host"],
-        "qa": ["--profile", "android-debug", "--features", "qa-app-id,android-exit-host"],
-        "release": ["--release", "--features", "android-exit-host"]}
+ARGS = {variant: cargo_args(variant) for variant in VARIANTS}
 
 
 def require(ok, message):
@@ -171,12 +171,16 @@ class Edition:
     def compile(self):
         self.begin()
         try:
-            before = subprocess.check_output(COLLECT + ["source-fingerprint"], cwd=ROOT)
+            before = subprocess.check_output(COLLECT + ["source-fingerprint", "--variant", self.v, "--abi", self.abi], cwd=ROOT)
+            captured = json.loads(before)
+            require(set(captured) == {"source", "recipe"} and
+                    captured["recipe"] == build_recipe(self.abi, self.v),
+                    "fresh JNI build recipe differs from collector")
             (self.work / "source-before.json").write_bytes(before)
             out = self.work / "cargo"
             out.mkdir()
-            subprocess.run(["cargo", "ndk", "-t", self.abi, "-o", str(out), "build", "--locked",
-                            "-p", "centeral-android-bridge", *ARGS[self.v]], cwd=ROOT, check=True)
+            subprocess.run(["cargo", "ndk", "-t", self.abi, "--platform", str(ANDROID_API), "-o", str(out), "build", "--locked",
+                            "-p", PACKAGE, *ARGS[self.v]], cwd=ROOT, check=True)
             lib = out / self.abi / LIB
             require(list(out.iterdir()) == [lib.parent] and list(direct(lib.parent).iterdir()) == [lib]
                     and regular(lib).stat().st_nlink == 1, "unexpected cargo-ndk output")
@@ -252,6 +256,7 @@ class Edition:
         subprocess.run(COLLECT + ["collect", "--variant", self.v, "--abi", self.abi, "--jni", str(lib),
                                   "--assets", str(staged), *origin], cwd=ROOT, check=True)
         manifest = load(staged / "legal/rust-jni/manifest.json")
+        require(manifest["recipe"] == build_recipe(self.abi, self.v), "admitted JNI recipe differs")
         library = manifest["producer_jni"]
         require(library["filename"] == LIB and library["sha256"] == digest(lib), "different admitted JNI")
         pkg = self.work / "packaging.so"

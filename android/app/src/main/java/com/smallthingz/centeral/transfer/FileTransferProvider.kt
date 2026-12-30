@@ -74,6 +74,8 @@ internal interface TransferTransport {
     fun peer(sessionId: String): TransferPeer
     fun automaticPeer(sessionId: String, binding: TransferBinding): String = error("Automatic receiver identity unavailable")
     fun automaticSessionTerminal(sessionId: String, binding: TransferBinding): Boolean = false
+    fun automaticRecoveryDevice(binding: TransferBinding, attempts: List<AutomaticReceiveAttempt>): String =
+        error("Automatic recovery identity unavailable")
     fun accept(sessionId: String)
     fun reject(sessionId: String)
     fun close(sessionId: String)
@@ -84,6 +86,77 @@ internal interface TransferTransport {
     }
     fun events(after: Long): List<TransferEventRecord>
     fun connectedRecipients(): List<TransferRecipient>
+}
+
+/** Exact provider request/response boundary; only this production helper reads the recovery roster/session. */
+internal class AutomaticReceiveWire(private val owner: TransferOwner, private val appId: String,
+    private val request: (JSONObject) -> JSONObject) {
+    private fun expect(response: JSONObject, kind: String): JSONObject = response.also {
+        check(it.optString("result") == kind) { "Unexpected Provider response for file transfer" }
+    }
+
+    fun session(sessionId: String, binding: TransferBinding): JSONObject {
+        val data = expect(request(JSONObject().put("operation", "get_session").put("session_id", sessionId)),
+            "session").getJSONObject("data")
+        check(data.transferString("id") == sessionId && data.transferString("owner_app") == appId &&
+            data.transferString("protocol") == TRANSFER_PROTOCOL && data.transferString("transport") == "reliable_stream")
+        check(TransferOffer.fromMetadata(data.getJSONObject("metadata")) == binding.offer)
+        return data
+    }
+
+    fun peerForAdmission(sessionId: String, binding: TransferBinding): String {
+        check(binding.appId == appId && binding.localAccount == owner.accountId && binding.peerAccount == owner.accountId)
+        check(session(sessionId, binding).transferString("status") == "requested")
+        val actual = peer(sessionId)
+        check(!actual.initiatedLocally && actual.accountId == binding.peerAccount && actual.deviceId == binding.peerDevice)
+        return rosterDevice(binding)
+    }
+
+    private fun rosterDevice(binding: TransferBinding): String {
+        check(binding.appId == appId && binding.localAccount == owner.accountId && binding.peerAccount == owner.accountId)
+        val devices = expect(request(JSONObject().put("operation", "list_devices")), "devices").getJSONArray("data")
+        val rows = (0 until devices.length()).map(devices::getJSONObject)
+        require(rows.map { it.transferString("id") }.toSet().size == rows.size)
+        rows.forEach { require(it.get("current") is Boolean && it.get("revoked") is Boolean) }
+        val local = rows.single { it.getBoolean("current") && !it.getBoolean("revoked") }.transferString("id")
+        check(rows.single { it.transferString("id") == binding.peerDevice }.let { !it.getBoolean("current") && !it.getBoolean("revoked") })
+        require(Regex("[0-9a-f]{64}").matches(local) && local != binding.peerDevice)
+        return local
+    }
+
+    fun recoveryDevice(binding: TransferBinding, attempts: List<AutomaticReceiveAttempt>): String {
+        check(attempts.isNotEmpty())
+        val device = rosterDevice(binding)
+        attempts.forEach { previous ->
+            // Current generation must explicitly prove a terminal original. A
+            // retired generation can have no remaining record in the new owner;
+            // only an exact application-scoped not_found proves there is no such
+            // current session. It does NOT prove the remote sender was settled.
+            val present = try { session(previous.session, binding) }
+                catch (failure: TransferProviderFailure) {
+                    if (failure.code == "not_found" && previous.provider != owner.providerGeneration) null
+                    else throw failure
+                }
+            if (present != null) {
+                check(present.transferString("status") in setOf("closed", "rejected"))
+                val actual = peer(previous.session)
+                check(!actual.initiatedLocally && actual.accountId == binding.peerAccount && actual.deviceId == binding.peerDevice)
+            }
+        }
+        check(rosterDevice(binding) == device)
+        return device
+    }
+
+    fun peer(sessionId: String): TransferPeer {
+        val data = expect(request(JSONObject().put("operation", "get_session_peer").put("session_id", sessionId)),
+            "session_peer").getJSONObject("data")
+        check(data.transferString("session_id") == sessionId)
+        val initiated = data.get("initiated_by_local")
+        require(initiated is Boolean)
+        return TransferPeer(sessionId, data.transferString("account_public_key"), data.transferString("device_id"), initiated)
+            .also { require(listOf(it.accountId, it.deviceId).all { id -> Regex("[0-9a-f]{64}").matches(id) }) }
+    }
+
 }
 
 /** No Binder exemption: this internal module uses the ordinary generation-bound JNI API. */
@@ -126,33 +199,17 @@ internal class FileTransferProvider private constructor(private val context: Con
         return current.transferString("id").also { require(Regex("[0-9a-f]{64}").matches(it)) }
     }
 
-    private fun automaticSession(sessionId: String, binding: TransferBinding): JSONObject {
-        val data = expect(request(JSONObject().put("operation", "get_session").put("session_id", sessionId)),
-            "session").getJSONObject("data")
-        check(data.transferString("id") == sessionId && data.transferString("owner_app") == appId &&
-            data.transferString("protocol") == TRANSFER_PROTOCOL && data.transferString("transport") == "reliable_stream")
-        check(TransferOffer.fromMetadata(data.getJSONObject("metadata")) == binding.offer)
-        return data
-    }
+    private val automaticWire = AutomaticReceiveWire(owner, appId, ::request)
 
-    override fun automaticPeer(sessionId: String, binding: TransferBinding): String {
-        check(binding.appId == appId && binding.localAccount == owner.accountId && binding.peerAccount == owner.accountId)
-        check(automaticSession(sessionId, binding).transferString("status") == "requested")
-        val actual = peer(sessionId)
-        check(!actual.initiatedLocally && actual.accountId == binding.peerAccount && actual.deviceId == binding.peerDevice)
-        val devices = expect(request(JSONObject().put("operation", "list_devices")), "devices").getJSONArray("data")
-        val rows = (0 until devices.length()).map(devices::getJSONObject)
-        require(rows.map { it.transferString("id") }.toSet().size == rows.size)
-        rows.forEach { require(it.get("current") is Boolean && it.get("revoked") is Boolean) }
-        val local = rows.single { it.getBoolean("current") && !it.getBoolean("revoked") }.transferString("id")
-        check(rows.single { it.transferString("id") == binding.peerDevice }.let { !it.getBoolean("current") && !it.getBoolean("revoked") })
-        require(Regex("[0-9a-f]{64}").matches(local) && local != binding.peerDevice)
-        return local
-    }
+    override fun automaticPeer(sessionId: String, binding: TransferBinding): String =
+        automaticWire.peerForAdmission(sessionId, binding)
+
+    override fun automaticRecoveryDevice(binding: TransferBinding, attempts: List<AutomaticReceiveAttempt>): String =
+        automaticWire.recoveryDevice(binding, attempts)
 
     // Missing history or a different session is not proof of retirement.
     override fun automaticSessionTerminal(sessionId: String, binding: TransferBinding): Boolean =
-        automaticSession(sessionId, binding).transferString("status") in setOf("closed", "rejected")
+        automaticWire.session(sessionId, binding).transferString("status") in setOf("closed", "rejected")
 
     override fun openOperation(intent: TransferOperationIntent): JSONObject {
         val value = intent.request().put("operation", "open_session_idempotent").put("operation_id", intent.id.json())
@@ -172,15 +229,7 @@ internal class FileTransferProvider private constructor(private val context: Con
             .put("namespace", namespace).put("through", through)), "applied")
     }
 
-    override fun peer(sessionId: String): TransferPeer {
-        val data = expect(request(JSONObject().put("operation", "get_session_peer").put("session_id", sessionId)),
-            "session_peer").getJSONObject("data")
-        check(data.transferString("session_id") == sessionId)
-        val initiated = data.get("initiated_by_local")
-        require(initiated is Boolean)
-        return TransferPeer(sessionId, data.transferString("account_public_key"), data.transferString("device_id"), initiated)
-            .also { require(listOf(it.accountId, it.deviceId).all { id -> Regex("[0-9a-f]{64}").matches(id) }) }
-    }
+    override fun peer(sessionId: String): TransferPeer = automaticWire.peer(sessionId)
 
     override fun accept(sessionId: String) = sessionOperation("accept_session", sessionId)
     override fun reject(sessionId: String) = sessionOperation("reject_session", sessionId)
@@ -254,7 +303,7 @@ internal class FileTransferProvider private constructor(private val context: Con
             return FileTransferProvider(app, TransferOwner(expectedAccount, expectedGeneration, providerGeneration))
         }
 
-        private fun checkedResponse(raw: String): JSONObject {
+        internal fun checkedResponse(raw: String): JSONObject {
             val response = JSONObject(raw)
             if (response.optString("result") == "error" || response.optString("response") == "error") {
                 val code = response.optJSONObject("data")?.optString("code").orEmpty()

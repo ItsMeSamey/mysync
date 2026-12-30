@@ -114,12 +114,16 @@ pub(super) async fn run_window(
     .await
 }
 
-// Private in-process wake duplex shares the same exact bounded sequenced
-// pump without opening a local TCP port or changing the native TCP fast path.
-pub(super) async fn run_duplex_window(
-    socket:tokio::io::DuplexStream,incoming:mpsc::Receiver<WireData>,
+// A private owned duplex shares the same bounded sequenced pump. It can
+// be an in-process wake pair or a provider-owned Unix descriptor; neither
+// opens a local listener or changes the native TCP fast path. Admission,
+// descriptor ownership and retirement stay with the caller.
+pub(super) async fn run_duplex_window<S>(
+    socket:S,incoming:mpsc::Receiver<WireData>,
     outgoing:mpsc::Sender<WireData>,abort:watch::Receiver<bool>,window:usize,
-)->Result<PumpOutcome,String>{
+)->Result<PumpOutcome,String>
+where S:AsyncRead+AsyncWrite+Unpin
+{
     let (reader,writer)=tokio::io::split(socket);
     let (_read,read_finished)=watch::channel(false);
     let (_write,write_finished)=watch::channel(false);

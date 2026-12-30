@@ -2,12 +2,22 @@
 mod conditional_kv;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_own_data_identity;
-#[cfg(all(target_os="linux",feature="desktop-owned-data"))]
+#[cfg(any(all(target_os="linux",feature="desktop-owned-data"),all(any(target_os="linux",target_os="android"),feature="android-owned-data")))]
 mod desktop_resource_retirement;
+#[cfg(any(all(target_os="linux",feature="desktop-owned-data"),all(any(target_os="linux",target_os="android"),feature="android-owned-data")))]
+mod retained_local_fd;
+#[cfg(any(all(target_os="linux",feature="desktop-owned-data"),all(any(target_os="linux",target_os="android"),feature="android-owned-data")))]
+pub use retained_local_fd::{RetainedLocalFd,LocalFdRetirement,RetainedLocalFdDuplex};
 #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
 mod desktop_resource_fd;
-#[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+#[cfg(any(all(target_os="linux",feature="desktop-native-folder"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
 mod desktop_folder_rw;
+#[cfg(feature="android-native-specialized")]
+pub use desktop_folder_rw::FolderTransport as LocalFolderTransport;
+#[cfg(feature="android-native-specialized")]
+pub use local_integration::{MobileSpecializedExchange,MobileSpecializedKind,MobileSpecializedTransport,MobileFolderDemandOwner,ControlRetainedTransport};
+#[cfg(all(feature="android-native-specialized",feature="typed-keyboard-broker"))]
+pub use local_integration::{MobileKeyboardExchange,MobileKeyboardTransport};
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_keyboard_offer;
 #[cfg(all(test, target_os="linux", feature="desktop-owned-data"))]
@@ -4311,7 +4321,7 @@ pub struct CenteralService {
     local_package_cleanup: bool,
     local_package_owner: Option<Arc<local_integration::Owner>>,
     local_own_data_owner: Option<Arc<local_integration::own_data::OwnDataOwner>>,
-    #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-native-folder"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
     desktop_folder_hosts:Arc<desktop_folder_rw::HostRegistry>,
     #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
     control_file_actors:Arc<local_integration::control_file::Registry>,
@@ -4656,7 +4666,7 @@ impl CenteralService {
             local_package_cleanup: false,
             local_package_owner: None,
             local_own_data_owner: None,
-            #[cfg(all(target_os="linux",feature="desktop-native-folder"))]
+            #[cfg(any(all(target_os="linux",feature="desktop-native-folder"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
             desktop_folder_hosts:Arc::default(),
             #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
             control_file_actors:Arc::default(),
@@ -5845,6 +5855,8 @@ impl CenteralService {
             return;
         }
         let mut new_session_rollback = None;
+        #[cfg(feature="android-native-specialized")]
+        let mut mobile_folder_new_request=None;
         #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
         let mut legacy_folder_new_request = None;
         let mut existing_session_rollback = None;
@@ -5962,6 +5974,11 @@ impl CenteralService {
                             capacity: capacity_rollback,
                             event: event_rollback,
                         });
+                        #[cfg(feature="android-native-specialized")]
+                        if app_id==mysync_payload_wire::APP&&session.protocol==mysync_payload_wire::PROTOCOL
+                            &&session.transport==SessionTransport::ReliableStream{
+                            mobile_folder_new_request=Some((session.clone(),std::time::Instant::now()));
+                        }
                         #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
                         if app_id == mysync_payload_wire::APP && session.protocol == mysync_payload_wire::PROTOCOL {
                             legacy_folder_new_request = Some(session.clone());
@@ -6287,6 +6304,13 @@ impl CenteralService {
             }
             tracing::warn!("persist incoming peer event: {error}; rolled back in-memory event");
             return;
+        }
+        // Actual accepted incoming request + route only after durable commit.
+        // Persist already notifies the existing global event wait; registry
+        // independently retains the original request and wakes the FGS.
+        #[cfg(feature="android-native-specialized")]
+        if let Some((session,at))=mobile_folder_new_request{
+            self.desktop_folder_hosts.mobile_demand.observe_requested(self,&state,peer,&session,at);
         }
         #[cfg(all(test, target_os = "linux", feature = "mesh-core"))]
         if let Some(session) = legacy_folder_new_request {
@@ -21631,6 +21655,8 @@ impl Drop for ServiceRuntimeTasks {
         if let Some(service) = &self.local_integration_service {
             #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
             service.control_file_actors.request_stop();
+            #[cfg(feature="android-native-specialized")]
+            service.desktop_folder_hosts.mobile_demand.stop();
             service.local_integrations.close_admission();
         }
         // Construction-error / executor-destruction fallback only. Registered
@@ -21915,6 +21941,8 @@ impl ServiceRuntimeTasks {
             // Original transfer cleanup still needs this exact account/backend.
             #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
             service.control_file_actors.shutdown().await?;
+            #[cfg(feature="android-native-specialized")]
+            service.desktop_folder_hosts.mobile_demand.stop();
             service.local_integrations.shutdown().await?;
         }
         if let Some(service) = &self.managed_service {

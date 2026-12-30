@@ -889,11 +889,11 @@ fn request_stop(raw: &str) -> Result<String> {
 
 macro_rules! entry {
     ($name:ident,$operation:ident) => {
-        #[expect(
-            unsafe_code,
-            reason = "Required JNI export; implementation uses safe JNI APIs"
+        #[cfg_attr(
+            not(feature = "android-release-pruned-jni"),
+            expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
         )]
-        #[unsafe(no_mangle)]
+        #[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
         pub extern "system" fn $name<'a>(
             mut env: EnvUnowned<'a>,
             _: JClass<'a>,

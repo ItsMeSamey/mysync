@@ -18,10 +18,10 @@ const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
 const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const CONTROL_NAMESPACE:&str="app.smallthingz.control";
 const CONTROL_RESOURCE:&str="account-only-v1:control.browser-sync.v1";
-#[cfg(all(target_os="linux",feature="desktop-native-control"))]
+#[cfg(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))]
 #[path="local_integration_control.rs"]
 mod control;
-#[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+#[cfg(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))]
 #[path="local_integration_mail.rs"]
 mod mail;
 const MAIL_NAMESPACE:&str="app.smallthingz.bettermail";
@@ -66,8 +66,8 @@ pub(super) struct OwnDataDescriptor {
 
 pub(in crate::service) fn reserved_namespace(app: &str) -> bool {
     app.starts_with(NAMESPACE_PREFIX) || ((cfg!(all(target_os="linux", feature="desktop-owned-data")) || cfg!(all(target_os="android", feature="android-owned-data"))) && app == WIKIDICT_NAMESPACE)
-        || (cfg!(all(target_os="linux",feature="desktop-native-control"))&&app==CONTROL_NAMESPACE)
-        || (cfg!(all(target_os="linux",feature="desktop-native-mail"))&&app==MAIL_NAMESPACE)
+        || (cfg!(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))&&app==CONTROL_NAMESPACE)
+        || (cfg!(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))&&app==MAIL_NAMESPACE)
 }
 
 fn ordinary_package(package: &str) -> bool {
@@ -82,6 +82,7 @@ fn ordinary_package(package: &str) -> bool {
         }
     }
     count >= 2
+        && !(cfg!(feature="android-native-specialized")&&package==MAIL_NAMESPACE)
         && !matches!(
             package,
             "dev.mypass"
@@ -153,12 +154,12 @@ impl OwnDataDescriptor {
             historical: Some(HistoricalOwned::WikiDict),
         }
     }
-    #[cfg(all(target_os="linux",feature="desktop-native-control"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))]
     fn control()->Self{
         Self{package:"Control".into(),historical_package:false,namespace:CONTROL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Control)}
     }
     fn known_control(&self)->bool{self.historical==Some(HistoricalOwned::Control)}
-    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))]
     fn mail()->Self{
         Self{package:"BetterMail".into(),historical_package:false,namespace:MAIL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Mail)}
     }
@@ -314,8 +315,8 @@ fn active_roster<'a>(state:&'a ServiceState,local:&str)->Result<BTreeSet<&'a str
     if !active.contains(local){return Err("Own-data roster changed");}
     Ok(active)
 }
-#[cfg(all(target_os="linux",feature="desktop-native-control"))]
-pub(in crate::service) trait ControlRetainedTransport:PasswordsTransport{
+#[cfg(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))]
+pub trait ControlRetainedTransport:PasswordsTransport{
     fn start_control_frame(&mut self)->std::io::Result<()>;
     fn finish_control_frame(&mut self)->std::io::Result<()>;
 }
@@ -500,11 +501,27 @@ pub(in crate::service) async fn open_control_desktop(service:CenteralService,ide
     let account=service.state.lock().await.local_public_key.clone();
     open_descriptor(service,account,OwnDataDescriptor::control(),None).await
 }
+#[cfg(feature="android-native-specialized")]
+pub(super) async fn open_control_android(service:CenteralService,principal:&LocalPackagePrincipal,account:String,mobile_epoch:String)->Result<OwnDataExchange,String>{
+    if !principal.valid()||principal.package_name!=CONTROL_NAMESPACE||principal.signer_sha256.as_slice()!=[WIKIDICT_SIGNER]{
+        return Err("Original Control installed application identity changed".into());
+    }
+    open_descriptor(service,account,OwnDataDescriptor::control(),Some(mobile_epoch)).await
+}
 #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
 pub(in crate::service) async fn open_mail_desktop(service:CenteralService,identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Result<OwnDataExchange,String>{
     if !identity.known_mymail{return Err("Original MyMail executable unavailable".into());}
     let account=service.state.lock().await.local_public_key.clone();
     open_descriptor(service,account,OwnDataDescriptor::mail(),None).await
+}
+#[cfg(feature="android-native-specialized")]
+pub(super) async fn open_mail_android(service:CenteralService,principal:&LocalPackagePrincipal,account:String,mobile_epoch:String)->Result<OwnDataExchange,String>{
+    // Exact current installed leaf independently verified; no past lineage
+    // or caller-supplied namespace grants historical credential access.
+    if !principal.valid()||principal.package_name!=MAIL_NAMESPACE||principal.signer_sha256.as_slice()!=[WIKIDICT_SIGNER]{
+        return Err("Original MyMail installed application identity changed".into());
+    }
+    open_descriptor(service,account,OwnDataDescriptor::mail(),Some(mobile_epoch)).await
 }
 async fn open_descriptor(mut service:CenteralService,account:String,descriptor:OwnDataDescriptor,mobile_epoch:Option<String>)->Result<OwnDataExchange,String>{
     if mobile_epoch.as_ref().is_some_and(|epoch| !hex(epoch,64)){return Err("Original mobile Provider owner invalid".into());}
@@ -545,6 +562,8 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
     })
 }
 impl OwnDataExchange {
+    #[cfg(feature="android-native-specialized")]
+    pub(super) fn original_identity(&self)->(&str,&str){(&self.owner.account,&self.local)}
     pub fn retirement(&self) -> OwnDataRetirement {
         OwnDataRetirement(self.owner.clone())
     }
@@ -563,7 +582,7 @@ impl OwnDataExchange {
         }
         Ok(())
     }
-    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))]
     async fn mail_register_app_bound(&self,io:&mut impl PasswordsTransport)->Result<OwnDataReply,String>{
         if !self.owner.descriptor.known_mail(){return Err("Original MyMail owner unavailable".into());}
         let guard=Some(self.service.controlled.registration_gate.lock().await);

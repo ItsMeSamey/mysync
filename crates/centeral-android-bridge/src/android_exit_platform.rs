@@ -452,11 +452,11 @@ fn finish(env: &Env<'_>, callback: &JObject<'_>, owner: &str) -> Result<String, 
     Ok("finished".into())
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeVpnHostRun<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -470,11 +470,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeVpnHostRun
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeVpnHostFinish<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -487,11 +487,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeVpnHostFin
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeVpnHostFence<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

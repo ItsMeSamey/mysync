@@ -82,6 +82,59 @@ class AndroidRuntimeNoticesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
             self.collect(catalog)
 
+    def client_archive(self, embedded=b"Exact own MIT", extra=None, outer=None):
+        license = self.root / "source-license"
+        license.write_bytes(b"Exact own MIT")
+        entries = {"com/smallthingz/mysync/client/Client.class": b"synthetic class",
+                   notices.FIRST_PARTY_LICENSE: embedded, "META-INF/NOTICE": b"Required attribution"}
+        entries.update(extra or {})
+        self.artifact.write_bytes(jar({"classes.jar": jar(entries), **(outer or {})}))
+        self.catalog.write_text(json.dumps({"format": 1, "artifacts": {}, "texts": {}}))
+        return (self.artifact, notices.digest(self.artifact.read_bytes()), license)
+
+    def test_exact_first_party_client_preserves_embedded_license_and_other_notice(self):
+        client = self.client_archive()
+        files = notices.collect(self.catalog, [(notices.FIRST_PARTY_CLIENT, self.artifact)],
+                                "release", self.application, client)
+        item, = json.loads(files["manifest.json"])["artifacts"]
+        self.assertEqual(item["artifact_sha256"], client[1])
+        self.assertEqual({row["source"]["archive_entry"]: files[row["path"]] for row in item["notices"]},
+                         {"classes.jar!META-INF/NOTICE": b"Required attribution",
+                          "classes.jar!META-INF/MYSYNC-LICENSE": b"Exact own MIT"})
+
+    def test_first_party_client_does_not_weaken_third_party_notice_gate(self):
+        client = self.client_archive()
+        dep = self.root / "module-2.0.jar"
+        dep.write_bytes(jar({"META-INF/LICENSE": b"External dependency license"}))
+        artifacts = [(notices.FIRST_PARTY_CLIENT, self.artifact), (self.coordinate, dep)]
+        files = notices.collect(self.catalog, artifacts, "release", self.application, client)
+        self.assertIn(b"External dependency license", files.values())
+        dep.write_bytes(jar({"Foreign.class": b"No license"}))
+        with self.assertRaisesRegex(ValueError, "lack license text"):
+            notices.collect(self.catalog, artifacts, "release", self.application, client)
+
+    def test_first_party_coordinate_requires_exact_qualified_path_sha_and_presence(self):
+        client = self.client_archive()
+        artifact = [(notices.FIRST_PARTY_CLIENT, self.artifact)]
+        for qualification in (None, (self.artifact, "0" * 64, client[2]),
+                              (self.root / "another.aar", client[1], client[2])):
+            with self.subTest(qualification=qualification):
+                with self.assertRaisesRegex(ValueError, "Unqualified MySync client AAR"):
+                    notices.collect(self.catalog, artifact, "release", self.application, qualification)
+        with self.assertRaisesRegex(ValueError, "not in the resolved runtime"):
+            notices.collect(self.catalog, [], "release", self.application, client)
+
+    def test_first_party_rejects_wrong_license_and_foreign_code_even_with_matching_digest(self):
+        for changes in ({"embedded": b"Different license"},
+                        {"extra": {"foreign/Outside.class": b"foreign"}},
+                        {"outer": {"jni/arm64-v8a/libfoo.so": b"foreign"}},
+                        {"outer": {"libs/foreign.jar": jar({"LICENSE": b"foreign"})}}):
+            with self.subTest(changes=changes):
+                client = self.client_archive(**changes)
+                with self.assertRaisesRegex(ValueError, "MySync client AAR"):
+                    notices.collect(self.catalog, [(notices.FIRST_PARTY_CLIENT, self.artifact)],
+                                    "release", self.application, client)
+
     def test_verifier_checks_exact_namespace_and_leaves_other_notices_alone(self):
         self.artifact.write_bytes(jar({"META-INF/LICENSE": b"Artifact license"}))
         files = self.collect({"format": 1, "artifacts": {}, "texts": {}})

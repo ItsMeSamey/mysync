@@ -20,8 +20,9 @@ internal class MainRootOverview(private val ui: CenteralNativeUi) : AutoCloseabl
 
     fun bind(snapshot: JSONObject, live: DeviceLiveStatusState,
              deviceReady: Boolean, appsReady: Boolean, invite: () -> Unit,
-             revoke: (String) -> Unit, respond: (String, Boolean) -> Unit, remove: (String) -> Unit) {
-        devices.bind(snapshot, live, deviceReady, invite, revoke, respond)
+             revoke: (String) -> Unit, respond: (String, Boolean) -> Unit, remove: (String) -> Unit,
+             localNetwork: LocalNetworkDeviceAction? = null) {
+        devices.bind(snapshot, live, deviceReady, invite, revoke, respond, localNetwork)
         apps.bind(snapshot, appsReady, remove)
     }
 

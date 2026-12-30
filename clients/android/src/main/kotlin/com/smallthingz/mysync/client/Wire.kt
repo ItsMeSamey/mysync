@@ -76,26 +76,34 @@ internal fun mismatch(actual: Identity, expected: Identity): Result<Nothing>? =
 
 internal fun request(input: DataInputStream, output: DataOutputStream, expected: Identity,
                      frame: ByteArray, beforeEffect: () -> Boolean): Result<ByteArray> {
-    mismatch(readIdentity(input), expected)?.let { return it }
-    // Commit to the uncertainty boundary before any request byte is handed to the OS.
-    if (!beforeEffect()) return Result.Cancelled
-    output.writeByte(2)
-    output.write(expected.account.toByteArray(Charsets.US_ASCII))
-    output.write(expected.epoch.toByteArray(Charsets.US_ASCII))
+    val op = frame[0].toInt()
+    return requestMode(input, output, expected, 2, frame, beforeEffect,
+        op in listOf(1, 3, 4), op in listOf(2, 5, 6, 7), op == 2, MAX_VALUE)
+}
+
+/** Internal shared one-shot framing. Public callers only see typed adapters,
+ * not a mode selector, arbitrary frame, or caller-supplied app identity. */
+internal fun requestMode(input: DataInputStream, output: DataOutputStream, expected: Identity,
+                         mode: Int, frame: ByteArray, beforeEffect: () -> Boolean,
+                         allowApplied: Boolean, allowValue: Boolean, allowAbsent: Boolean,
+                         maxReply: Int): Result<ByteArray> {
+    require(mode == 2 || mode == MAIL_MODE)
+    require(frame.isNotEmpty() && frame.size <= MAX_FRAME && maxReply in 0..MAX_VALUE)
+    val confirmed = confirmResourceMode(input, output, expected, mode, beforeEffect)
+    if (confirmed !is Result.Ok) return confirmed.map { byteArrayOf() }
     output.writeInt(frame.size)
     output.write(frame)
     output.flush()
-    val op = frame[0].toInt()
     val answer = when (input.readUnsignedByte()) {
         0 -> Result.Rejected
-        1 -> if (op in listOf(1, 3, 4)) Result.Ok(ByteArray(0)) else throw IOException("Response kind")
+        1 -> if (allowApplied) Result.Ok(ByteArray(0)) else throw IOException("Response kind")
         2 -> {
-            if (op !in listOf(2, 5, 6, 7)) throw IOException("Response kind")
+            if (!allowValue) throw IOException("Response kind")
             val size = input.readInt()
-            if (size !in 0..MAX_VALUE) throw IOException("Response length")
+            if (size !in 0..maxReply) throw IOException("Response length")
             Result.Ok(ByteArray(size).also(input::readFully))
         }
-        3 -> if (op == 2) Result.Absent else throw IOException("Response kind")
+        3 -> if (allowAbsent) Result.Absent else throw IOException("Response kind")
         else -> throw IOException("Response kind")
     }
     if (input.read() != -1) throw IOException("Trailing data")

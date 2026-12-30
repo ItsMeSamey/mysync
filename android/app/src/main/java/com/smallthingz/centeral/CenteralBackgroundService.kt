@@ -29,6 +29,8 @@ open class CenteralBackgroundService : Service() {
     private var passwordsBroker: PasswordsBrokerRuntime.Session? = null
     private var resourceWake: ResourceWakeRuntime.Session? = null
     private var myFmUploadOwner:MyFmUploadHostSession?=null
+    private var typedResourceOwners:List<ResourceTypedRuntime.Session> = emptyList()
+    private var myFmDemandOwner:MyFmDemandRuntime?=null
     private var listenIdentity: Pair<String, Long>? = null
     private val transfers by lazy { FileTransferRuntime.get(applicationContext) }
 
@@ -59,6 +61,8 @@ open class CenteralBackgroundService : Service() {
                 passwordsBroker = PasswordsBrokerRuntime.start(applicationContext)
                 resourceWake = ResourceWakeRuntime.start(applicationContext)
                 myFmUploadOwner=MyFmUploadHostRuntime.start(applicationContext)
+                typedResourceOwners=ResourceTypedRuntime.startAll(applicationContext,listOf(MyFmFolderResourceRuntime.runtime,ControlPortableResourceRuntime.runtime,MailOwnerResourceRuntime.runtime,KeyboardTypedResourceOwner.runtime))
+                myFmDemandOwner=MyFmDemandRuntime.start(applicationContext)
                 transferForegroundReady()
                 // subscribe() drives Bootstrap through the one account worker. Do not also run
                 // the old independent nativeBootstrap thread, which would duplicate startup.
@@ -73,6 +77,8 @@ open class CenteralBackgroundService : Service() {
                     passwordsBroker?.accountChanged(brokerAccount, state.accountGeneration)
                     resourceWake?.accountChanged(brokerAccount, state.accountGeneration)
                     myFmUploadOwner?.accountChanged(brokerAccount,state.accountGeneration)
+                    typedResourceOwners.forEach { it.accountChanged(brokerAccount,state.accountGeneration) }
+                    myFmDemandOwner?.accountChanged(brokerAccount,state.accountGeneration)
                     if (state.operation != null) return@observeTransferAccount
                     val identity = state.identity
                     if (state.bootstrapError != null) {
@@ -124,6 +130,11 @@ open class CenteralBackgroundService : Service() {
         keyboard?.close()
         resourceWake?.close()
         resourceWake = null
+        myFmDemandOwner?.close()
+        myFmDemandOwner=null
+        val typed = typedResourceOwners
+        typedResourceOwners = emptyList()
+        typed.asReversed().forEach { runCatching { it.close() } }
         val passwords = passwordsBroker
         passwordsBroker = null
         passwords?.close()

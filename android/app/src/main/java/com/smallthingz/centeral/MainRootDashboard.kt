@@ -31,10 +31,15 @@ internal class MainRootDashboard(
     private val setTheme: (ThemeMode) -> Unit,
     private val canChangeTheme: () -> Boolean,
     private val invalidate: () -> Unit,
+    private val localNetwork: LocalNetworkConsent,
 ) : AutoCloseable {
     private val token = Any()
     private val scope = CoroutineScope(ui.scope.coroutineContext + SupervisorJob(ui.scope.coroutineContext[Job]))
     private val application = activity.application as CenteralApplication
+    private val transferRuntime = FileTransferRuntime.get(activity)
+    private var recovery: TransferRecovery? = null
+    private var recoveryBusy = false
+    private var recoveryChecked = false
     private val binding = BuiltInTunnelBinding(identity.publicId, generation)
     private val live = DeviceLiveStatusModel(ProviderDeviceLiveStatusReader(account))
     private val dialogs = MainRootDashboardDialogs(activity, ui, account, identity, generation, session,
@@ -66,6 +71,10 @@ internal class MainRootDashboard(
     private var responseError: String? = null
 
     private val cleanup = ui.button("Review cleanup", onClick = dialogs::reviewCleanup)
+    private val transferRecovery = ui.button("Check file transfer", onClick = ::recoverTransfer)
+    private val transferRecoveryText = ui.text("Previous transfer is unresolved", tone = CenteralTextTone.MUTED)
+    private val transferRecoveryNotice = ui.column(transferRecoveryText, transferRecovery)
+    private var transferSubscription: AutoCloseable? = null
     private val responseNotice = Notice(ui)
     private val accountNotice = Notice(ui)
     private val localNotice = Notice(ui)
@@ -88,6 +97,15 @@ internal class MainRootDashboard(
     init {
         account.attachDashboardUi(token, identity, generation)
         chrome.notices.addView(cleanup, LinearLayout.LayoutParams(-1, -2))
+        chrome.notices.addView(transferRecoveryNotice, LinearLayout.LayoutParams(-1, -2))
+        transferRecoveryNotice.visibility = View.GONE
+        transferSubscription = transferRuntime.subscribe {
+            if (!closed) {
+                // A queued observer publication never authorizes a stale operation.
+                val next = currentRecovery()
+                if (next != recovery) { recovery = next; recoveryChecked = false; recoveryBusy = false; invalidate() }
+            }
+        }
         chrome.feedback.addView(feedbackRow, LinearLayout.LayoutParams(-1, -2))
         cleanup.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
@@ -136,7 +154,12 @@ internal class MainRootDashboard(
                 overview.bind(displayed.value, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
                     ready && refreshError == null && displayed.value.optString("local_public_key").equals(identity.publicId, true),
                     ready && dialogs.removalReady, ::addDevice, dialogs::revoke,
-                    { id, accept -> respond(displayed, IncomingRequestKind.DevicePairing, id, accept) }, dialogs::removeApp)
+                    { id, accept -> respond(displayed, IncomingRequestKind.DevicePairing, id, accept) }, dialogs::removeApp,
+                    localNetwork = LocalNetworkDeviceAction(localNetwork.missing, localNetwork.waiting) {
+                        if (resumed && available() && tab == MobileTab.Overview) {
+                            localNetwork.explicitlyEnable({ available() && tab == MobileTab.Overview }) { invalidate() }
+                        }
+                    })
             }
             MobileTab.Account -> {
                 mountScroll(settings.view, tab)
@@ -166,7 +189,32 @@ internal class MainRootDashboard(
         if (next != null) chrome.page.addView(next, FrameLayout.LayoutParams(-1, -1))
     }
 
+    private fun currentRecovery(): TransferRecovery? =
+        if (current()) transferRuntime.originalRecovery(identity.publicId, generation) else null
+
+    private fun recoverTransfer() {
+        val original = recovery ?: return
+        if (recoveryBusy || !available() || currentRecovery() != original) return
+        recoveryBusy = true
+        invalidate()
+        transferRuntime.recoverOriginal(original).whenComplete { resolved, failure ->
+            activity.runOnUiThread {
+                if (!closed && current() && recovery == original) {
+                    recoveryBusy = false
+                    recoveryChecked = failure != null || resolved != true
+                    recovery = currentRecovery()
+                    invalidate()
+                }
+            }
+        }
+    }
+
     private fun bindFeedback(state: AccountOperationState<Identity>, transition: TransferAccountTransition) {
+        val actual = currentRecovery()
+        if (actual != recovery) { recovery = actual; recoveryBusy = false; recoveryChecked = false }
+        transferRecoveryNotice.visibility = if (actual == null) View.GONE else View.VISIBLE
+        transferRecoveryText.setText(if (recoveryChecked) "Previous transfer still unresolved" else "Previous transfer is unresolved")
+        transferRecovery.isEnabled = actual != null && !recoveryBusy && available()
         val accountError = listOfNotNull(state.error, transition.error).distinct().joinToString("\n").ifEmpty { null }
         accountNotice.bind(accountError) { if (current()) { account.clearError(); transfers.clearError() } }
         localNotice.bind(state.dashboard.error) { if (current()) account.clearDashboardError() }
@@ -239,9 +287,14 @@ internal class MainRootDashboard(
     }
 
     private fun addDevice() {
-        if (available()) account.submitDashboard(identity, token, DashboardRequest.DeviceInvite) {
-            checkedProviderRequest(PROVIDER_APP_ID, JSONObject().put("operation", "create_device_invite")
-                .put("expires_in_ms", 900_000), expectedResult = "device_invite").getJSONObject("data").getString("pairing_payload")
+        if (!resumed || !available() || tab != MobileTab.Overview) return
+        val originalCurrent = { available() && tab == MobileTab.Overview }
+        localNetwork.forPairing(originalCurrent) {
+            // The original explicit invitation is still valid over Internet on denial.
+            if (originalCurrent()) account.submitDashboard(identity, token, DashboardRequest.DeviceInvite) {
+                checkedProviderRequest(PROVIDER_APP_ID, JSONObject().put("operation", "create_device_invite")
+                    .put("expires_in_ms", 900_000), expectedResult = "device_invite").getJSONObject("data").getString("pairing_payload")
+            }
         }
     }
 
@@ -298,6 +351,10 @@ internal class MainRootDashboard(
         scope.cancel()
         account.detachDashboardUi(token)
         mount(null)
+        transferSubscription?.close()
+        transferSubscription = null
+        chrome.notices.removeView(transferRecoveryNotice)
+        ui.release(transferRecoveryNotice)
         dialogs.close()
         sensitive.close()
         live.close()

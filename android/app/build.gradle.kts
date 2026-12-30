@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+import org.gradle.api.tasks.Exec
 import java.util.Locale
 
 plugins {
@@ -41,7 +43,7 @@ android {
         buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels\"")
         minSdk = 28
         targetSdk = 37
-        versionCode = 16
+        versionCode = 21
         versionName = "0.1.0"
         ndk {
             abiFilters += centeralAndroidAbi.get()
@@ -120,11 +122,54 @@ android {
 
 apply(from = "../rust-jni-notices.gradle")
 
+// Release-only export pruning is valid only for the actual minified APK.
+// Typed AGP artifact access must live in this plugin-classpath script, not
+// the separately applied Groovy script's isolated compilation classloader.
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    val root = layout.projectDirectory.dir("../..").asFile.canonicalFile
+    val apkDirectory = variant.artifacts.get(SingleArtifact.APK)
+    val loader = variant.artifacts.getBuiltArtifactsLoader()
+    val policy = root.resolve("scripts/android_jni_export_policy.py")
+    val allowlist = root.resolve("scripts/android_release_jni_exports.txt")
+    val verifyExports = tasks.register<Exec>("verifyReleaseMainJniExports") {
+        // This provider is the package task's output, carrying its dependency.
+        inputs.dir(apkDirectory)
+        inputs.files(policy, allowlist)
+        doNotTrackState("Check the current packaged DEX/native ABI, not a previous artifact")
+        workingDir(root)
+        doFirst {
+            val directory = apkDirectory.get()
+            val artifacts = loader.load(directory)
+                ?: throw GradleException("Expected exactly one current release APK")
+            if (artifacts.variantName != "release" ||
+                artifacts.applicationId != "com.smallthingz.centeral" ||
+                artifacts.elements.size != 1)
+                throw GradleException("Expected exactly one current release APK")
+            val apk = file(artifacts.elements.single().outputFile).canonicalFile
+            if (!apk.isFile || apk.parentFile != directory.asFile.canonicalFile)
+                throw GradleException("Release APK is outside the actual artifact directory")
+            commandLine("python3", "-B", policy.absolutePath, "--apk", apk.absolutePath,
+                "--abi", centeralAndroidAbi.get())
+        }
+    }
+    tasks.matching { it.name == "assembleRelease" }.configureEach { dependsOn(verifyExports) }
+}
+
+
 dependencies {
     // ICU4J 78 uses Java 11 APIs; supply the supported backport for API 28.
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5") {
         version { strictly("2.1.5") }
     }
+    // One shared Java-only installed-service API artifact. Qualify and pin
+    // the exact combined client AAR before the provider/app product graph.
+    val mysyncClientAar = providers.gradleProperty("mysyncClientAar")
+    if (!mysyncClientAar.isPresent || !file(mysyncClientAar.get()).isFile)
+        throw GradleException("Provide the verified shared MySync Android client AAR with -PmysyncClientAar")
+    val mysyncClientAarSha256 = providers.gradleProperty("mysyncClientAarSha256")
+    if (!mysyncClientAarSha256.isPresent || !Regex("[0-9a-f]{64}").matches(mysyncClientAarSha256.get()))
+        throw GradleException("Provide its exact qualified SHA-256 with -PmysyncClientAarSha256")
+    implementation(files(mysyncClientAar.get()))
     implementation(project(":native-ui"))
     implementation(project(":folder-sync-feature"))
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")

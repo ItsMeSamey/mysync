@@ -442,11 +442,11 @@ fn cleanup(raw: &str) -> Result<String> {
 }
 macro_rules! entry {
     ($name:ident,$operation:ident) => {
-        #[expect(
-            unsafe_code,
-            reason = "Required JNI export; implementation uses safe JNI APIs"
+        #[cfg_attr(
+            not(feature = "android-release-pruned-jni"),
+            expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
         )]
-        #[unsafe(no_mangle)]
+        #[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
         pub extern "system" fn $name<'a>(
             mut env: EnvUnowned<'a>,
             _: JClass<'a>,
@@ -481,11 +481,11 @@ entry!(
 fn dns_exchange(raw: &str) -> Result<String> {
     dns::exchange(raw)
 }
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeMeshPacketSend<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -511,11 +511,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeMeshPacket
     };
     super::super::jni_entry(&mut env, operation)
 }
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeMeshPacketPoll<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -546,11 +546,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeMeshPacket
         .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeMeshPacketAnswerName<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

@@ -14,6 +14,7 @@ pub(super) struct InitialRegistration {
     generation: String,
     pub(super) changed: bool,
 }
+#[derive(Clone)]
 pub(super) struct Pinned {
     original: Owner,
     registration: AppRegistrationBinding,
@@ -153,6 +154,22 @@ impl Pinned {
             registration,
             generation: initial.generation,
         })
+    }
+    /// Snapshot existing exact registration without any registration or
+    /// filesystem effect. Caller holds original Provider state after persist.
+    #[cfg(feature="android-native-specialized")]
+    pub(super) fn existing(service:&CenteralService,state:&ServiceState,owner:Owner)->R<Self>{
+        Self::owner_matches(&owner,state)?;
+        if !Self::exact_app(state)?{return Err("Original folder registration unavailable".into());}
+        let generation=state.session_write_generation.as_ref()
+            .and_then(|g|g.current_for(&service.provider_write_generation))
+            .ok_or("Original provider generation unavailable")?.to_owned();
+        let registration=service.app_registration_binding(state,APP)
+            .map_err(|_|"Original folder application binding invalid")?
+            .ok_or("Original folder application registration absent")?;
+        let pinned=Self{original:owner,registration,generation};
+        pinned.verify(service,state)?;
+        Ok(pinned)
     }
     pub(super) fn verify(&self, service: &CenteralService, state: &ServiceState) -> R<()> {
         Self::owner_matches(&self.original, state)?;
@@ -454,6 +471,7 @@ impl Pinned {
         outgoing: bool,
         status: SessionStatus,
         check_live: Option<&mut dyn FnMut() -> R<()>>,
+        original_route:Option<(u64,Instant)>,
     ) -> R<SessionRecord> {
         let mut state = service.state.lock().await;
         let current = state
@@ -466,6 +484,10 @@ impl Pinned {
             self.cleanup_route(service, &state, &current, device, outgoing)?;
         } else {
             self.stored_route(service, &state, &current, device, outgoing)?;
+        }
+        if let Some((generation,deadline))=original_route{
+            if Instant::now()>=deadline{return Err("Original incoming folder demand expired".into());}
+            self.route(service,&state,&current,device,outgoing,generation)?;
         }
         if status == SessionStatus::Open
             && (outgoing || current.status != SessionStatus::Requested || check_live.is_none())
@@ -542,6 +564,7 @@ impl Pinned {
                 false,
                 SessionStatus::Rejected,
                 Some(&mut || live(io)),
+                None,
             )
             .await?;
         tokio::time::timeout_at(deadline.into(), async {
@@ -573,10 +596,23 @@ impl Pinned {
     }
     /// Accept only authenticated same-account pending original session.
     pub(super) async fn accept(
+        &self,service:&CenteralService,identity:&SessionRecord,deadline:Instant,io:&mut impl FolderTransport,
+    )->R<Accepted>{
+        self.accept_with_generation(service,identity,deadline,None,io).await
+    }
+    #[cfg(feature="android-native-specialized")]
+    pub(super) async fn accept_exact(
+        &self,service:&CenteralService,identity:&SessionRecord,deadline:Instant,generation:u64,
+        io:&mut impl FolderTransport,
+    )->R<Accepted>{
+        self.accept_with_generation(service,identity,deadline,Some(generation),io).await
+    }
+    async fn accept_with_generation(
         &self,
         service: &CenteralService,
         identity: &SessionRecord,
         deadline: Instant,
+        original_generation:Option<u64>,
         io: &mut impl FolderTransport,
     ) -> R<Accepted> {
         let (device, peer) = {
@@ -600,6 +636,11 @@ impl Pinned {
                 .find(|s| *s == identity && s.status == SessionStatus::Requested)
                 .ok_or("Original incoming folder request changed")?;
             let peer = self.peer(service, &state, &device)?;
+            if let Some(generation)=original_generation{
+                if generation!=peer.generation||Instant::now()>=deadline{
+                    return Err("Original incoming folder demand route retired".into());
+                }
+            }
             self.route(service, &state, current, &device, false, peer.generation)?;
             (device, peer)
         };
@@ -611,6 +652,7 @@ impl Pinned {
                 false,
                 SessionStatus::Open,
                 Some(&mut || live(io)),
+                original_generation.map(|generation|(generation,deadline)),
             )
             .await?;
         let sent = tokio::time::timeout_at(deadline.into(), async {
@@ -682,6 +724,7 @@ impl Pinned {
                 device,
                 outgoing,
                 SessionStatus::Closed,
+                None,
                 None,
             )
             .await?;

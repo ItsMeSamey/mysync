@@ -26,6 +26,8 @@ pub(super) struct ProviderBackend {
     service: CenteralService,
     original: tokio::sync::OnceCell<Pinned>,
     host: tokio::sync::Mutex<HostState>,
+    #[cfg(feature="android-native-specialized")]
+    mobile_hosts:Option<Arc<super::HostRegistry>>,
 }
 impl ProviderBackend {
     pub(super) fn new(service: CenteralService) -> Self {
@@ -33,7 +35,13 @@ impl ProviderBackend {
             service,
             original: tokio::sync::OnceCell::new(),
             host: tokio::sync::Mutex::new(HostState::default()),
+            #[cfg(feature="android-native-specialized")]
+            mobile_hosts:None,
         }
+    }
+    #[cfg(feature="android-native-specialized")]
+    pub(super) fn new_mobile_host(service:CenteralService,hosts:Arc<super::HostRegistry>)->Self{
+        let mut backend=Self::new(service);backend.mobile_hosts=Some(hosts);backend
     }
     async fn original(&self, owner: &Owner, io: &mut impl FolderTransport) -> R<&Pinned> {
         self.original
@@ -342,6 +350,24 @@ impl Backend for ProviderBackend {
                     self.close(pending.accepted).await;
                 }
             }
+            #[cfg(feature="android-native-specialized")]
+            if let Some(hosts)=self.mobile_hosts.as_ref(){
+                // The actual original ingress may predate a bounded event
+                // queue eviction. Retain its exact context in native memory,
+                // never restart its 15s opportunity on cold app startup.
+                while host.pending.len()<PENDING_MAX{
+                    let original={
+                        let state=self.service.state.lock().await;
+                        hosts.mobile_demand.take_next(&self.service,&state,_owner,Instant::now())
+                    };
+                    let Some((session,deadline,generation))=original else{break;};
+                    if let Ok(accepted)=pinned.accept_exact(&self.service,&session,deadline,generation,io).await{
+                        host.pending.insert(session.id.clone(),Pending{
+                            started:deadline-OP_LIMIT,accepted,frame:wire::Frame::default()
+                        });
+                    }
+                }
+            }
             let events = self.next_events(pinned, host.cursor).await?;
             if !events.is_empty() {
                 for (sequence, event) in events {
@@ -357,10 +383,16 @@ impl Backend for ProviderBackend {
                             // checked by original MyFM DeviceHost on the
                             // retained channel. This is not a generic host
                             // filesystem capability or a new grant.
+                            // Android requests are consumed exactly once from
+                            // the authenticated post-persist demand registry,
+                            // never from a replayed/evicted event journal row.
+                            #[cfg(feature="android-native-specialized")]
+                            if self.mobile_hosts.is_some(){continue;}
                             if host.pending.len() < PENDING_MAX {
-                                let started = Instant::now();
+                                let started=Instant::now();
+                                let deadline=started+OP_LIMIT;
                                 if let Ok(accepted) = pinned
-                                    .accept(&self.service, session, started + OP_LIMIT, io)
+                                    .accept(&self.service, session, deadline, io)
                                     .await
                                 {
                                     host.pending.insert(

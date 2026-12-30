@@ -19,6 +19,12 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(raw: &str, limit: usize) -> 
     }
     serde_json::from_str(raw).map_err(|_| "Invalid typed package request".into())
 }
+fn parse_request(raw: &str) -> Result<Request, String> {
+    if raw.len() > MAX_REQUEST_BYTES {
+        return Err("Package request exceeds boundary limit".into());
+    }
+    centeral_sdk::decode_request_json(raw).map_err(|_| "Invalid typed package request".into())
+}
 pub(super) fn owner(
     account: &str,
     generation: &str,
@@ -77,7 +83,7 @@ fn request(
     generation: &str,
     authorization: &str,
 ) -> Result<String, String> {
-    let request: Request = parse(raw, MAX_REQUEST_BYTES)?;
+    let request = parse_request(raw)?;
     let authorization: LocalPackageAuthorization = parse(authorization, MAX_POLICY_BYTES)?;
     if matches!(authorization.principal.package_name.as_str(), "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") {
         return Err("Application requires its dedicated broker".into());
@@ -109,7 +115,7 @@ fn bootstrap(
     if matches!(package, "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") || package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
         return Err("Invalid verified package".into());
     }
-    let request: Request = parse(raw, MAX_REQUEST_BYTES)?;
+    let request = parse_request(raw)?;
     let account_private = match &request {
         Request::RegisterApp(registration) => !registration.display_name.trim().is_empty(),
         Request::RegisterResource(registration) => registration.id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)
@@ -241,4 +247,29 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativePackageBoo
         super::java_string(env, result)
     };
     super::jni_entry(&mut env, operation)
+}
+
+#[cfg(test)]
+mod request_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn typed_request_keeps_legacy_limit_and_error_projection() {
+        for raw in [
+            r#"{"operation":"ping"}"#,
+            r#"{"operation":"register_app","display_name":"雪😀"}"#,
+            r#"{"operation":"ping","operation":"ping"}"#,
+            r#"{"operation":"register_app","display_name":"\uD800"}"#,
+            r#"{"operation":"no_such_operation"}"#,
+            r#"{"operation":"ping"} trailing"#,
+        ] {
+            assert_eq!(parse_request(raw), parse::<Request>(raw, MAX_REQUEST_BYTES));
+        }
+        let mut boundary = String::from(r#"{"operation":"ping"}"#);
+        let remaining = MAX_REQUEST_BYTES - boundary.len();
+        boundary.extend(std::iter::repeat_n(' ', remaining));
+        assert_eq!(parse_request(&boundary), parse::<Request>(&boundary, MAX_REQUEST_BYTES));
+        boundary.push(' ');
+        assert_eq!(parse_request(&boundary), Err("Package request exceeds boundary limit".into()));
+    }
 }

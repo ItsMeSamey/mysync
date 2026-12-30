@@ -1466,8 +1466,10 @@ impl CenteralService {
         );
         self.tcp_v2_coordinate_pumps(owner.clone(),outbound,pumps).await
     }
-    async fn tcp_v2_keyboard_duplex(&self,owner:Arc<Owner>,socket:tokio::io::DuplexStream,
-        incoming:mpsc::Receiver<WireData>)->SocketJoin {
+    async fn tcp_v2_keyboard_duplex<S>(&self,owner:Arc<Owner>,socket:S,
+        incoming:mpsc::Receiver<WireData>)->SocketJoin
+    where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin
+    {
         let capacity=owner.incoming.max_capacity();
         let (outgoing,outbound)=mpsc::channel(capacity);
         let pumps=super::tcp_v2::run_duplex_window(socket,incoming,outgoing,owner.stop.subscribe(),

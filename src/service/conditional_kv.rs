@@ -228,7 +228,7 @@ impl CenteralService {
     /// First historical credential seed is not a normal overwrite. Only the
     /// actual typed owner can test the original resource's completely empty
     /// history under the very same lifecycle and State commit ownership.
-    #[cfg(all(target_os="linux",feature="desktop-native-mail"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))]
     pub(super) async fn conditional_kv_seed_empty_owned(&self,app:&str,expected:KvMutationTarget,
         mutation:KvMutation,live:impl FnMut()->bool)->Response{
         if self.local_own_data_owner.is_none()||app!="app.smallthingz.bettermail"

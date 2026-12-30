@@ -205,12 +205,18 @@ internal class MainRootDevices(private val ui: CenteralNativeUi) : AutoCloseable
     val view = ui.column(sectionHeading(ui, "Devices"), surface)
 
     fun bind(snapshot: JSONObject, live: DeviceLiveStatusState, ready: Boolean,
-        invite: () -> Unit, revoke: (String) -> Unit, respond: (String, Boolean) -> Unit) {
+        invite: () -> Unit, revoke: (String) -> Unit, respond: (String, Boolean) -> Unit,
+        localNetwork: LocalNetworkDeviceAction? = null) {
         val devices = snapshot.array("devices").filterNot { it.optBoolean("revoked") }.sortedByDescending { it.optBoolean("current") }
         fun name(device: JSONObject) = deviceDisplayName(device.opt("name") as? String, device.optBoolean("current"))
         val counts = devices.groupingBy(::name).eachCount()
         rows.render {
-            entry("invite", "Invite device", null, MaterialRoundedIcon.Add, enabled = ready, rowAction = invite)
+            if (localNetwork?.missing == true) {
+                entry("local-network", "Allow local network", null, MaterialRoundedIcon.Devices,
+                    enabled = ready && !localNetwork.waiting, rowAction = localNetwork.enable)
+            }
+            entry("invite", "Invite device", null, MaterialRoundedIcon.Add,
+                enabled = ready && localNetwork?.waiting != true, rowAction = invite)
             for (request in snapshot.array("device_pairing_requests")) {
                 val id = request.optString("id")
                 val title = deviceDisplayName(request.opt("device_name") as? String, false)

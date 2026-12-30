@@ -21,6 +21,15 @@ mod passwords;
 pub use passwords::PasswordsResourceWake;
 #[path = "local_integration_own_data.rs"]
 pub(super) mod own_data;
+#[cfg(feature="android-native-specialized")]
+#[path="local_integration_mobile_specialized.rs"]
+mod mobile_specialized;
+#[cfg(feature="android-native-specialized")]
+pub use mobile_specialized::{MobileSpecializedExchange,MobileSpecializedKind,MobileSpecializedTransport,MobileFolderDemandOwner};
+#[cfg(all(feature="android-native-specialized",feature="typed-keyboard-broker"))]
+pub use mobile_specialized::{MobileKeyboardExchange,MobileKeyboardTransport};
+#[cfg(feature="android-native-specialized")]
+pub use own_data::ControlRetainedTransport;
 #[cfg(all(target_os="linux",feature="desktop-native-control-file"))]
 #[path="local_integration_control_file.rs"]
 pub(super) mod control_file;

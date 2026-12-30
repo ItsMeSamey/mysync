@@ -1050,8 +1050,11 @@ pub(super) fn prepare_provider_shutdown(runtime: &Arc<tokio::runtime::Runtime>) 
     }
     Ok(())
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadOpen<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1064,8 +1067,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     };
     super::jni_entry(&mut env, action)
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadInvoke<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1078,8 +1084,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     };
     super::jni_entry(&mut env, action)
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadChunk<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1107,8 +1116,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     };
     super::jni_entry(&mut env, action)
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadPoll<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1122,8 +1134,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     };
     super::jni_entry(&mut env, action)
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadStop<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1136,8 +1151,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     };
     super::jni_entry(&mut env, action)
 }
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadState<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1151,8 +1169,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     super::jni_entry(&mut env, action)
 }
 
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadClose<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -1166,8 +1187,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolder
     super::jni_entry(&mut env, action)
 }
 
-#[expect(unsafe_code, reason = "Required JNI export; safe implementation")]
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; safe implementation")
+)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLiveFolderUploadRelease<
     'a,
 >(

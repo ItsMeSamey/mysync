@@ -2466,7 +2466,7 @@ pub struct HyperDhtHandle {
     random_punch_limiter: Arc<crate::holepuncher::RandomPunchLimiter>,
     network_generation: Arc<AtomicU64>,
     network_tx: broadcast::Sender<u64>,
-    validated_local_addresses: Arc<Mutex<std::collections::HashMap<String, bool>>>,
+    validated_local_addresses: Arc<Mutex<LocalAddressValidationCache>>,
     listening_targets: Arc<Mutex<HashSet<[u8; 32]>>>,
     connectable: Arc<AtomicBool>,
     destroyed: Arc<AtomicBool>,
@@ -3953,6 +3953,9 @@ impl HyperDhtHandle {
         self.dht.network_changed().await?;
         self.clear_reusable_routes();
         let generation = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut cache) = self.validated_local_addresses.lock() {
+            cache.entries.retain(|_, sample| sample.generation >= generation);
+        }
         let _ = self.network_tx.send(generation);
         Ok(generation)
     }
@@ -5561,39 +5564,24 @@ impl HyperDhtHandle {
     }
 
     /// Validate candidate local IPv4 addresses using the same self-echo
-    /// heuristic as HyperDHT 6.33 `validateLocalAddresses()`. Each host is
-    /// checked once and cached: bind a UDP socket to the host, send one byte
-    /// to that socket through the same host, and require the echo to arrive
-    /// within 500 ms. Returned entries preserve caller order and ports.
+    /// heuristic as HyperDHT 6.33. A self-echo is only a bounded local
+    /// eligibility sample, not proof of a peer route. Cache samples within the
+    /// actual network generation and finite expiry (including failures).
     pub async fn validate_local_addresses(
         &self,
         addresses: &[crate::messages::Ipv4Peer],
     ) -> Vec<crate::messages::Ipv4Peer> {
+        let generation = self.network_generation.load(Ordering::Acquire);
         let mut valid = Vec::new();
-
         for address in addresses {
-            let cached = self
-                .validated_local_addresses
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(&address.host).copied());
-            let accepted = match cached {
-                Some(accepted) => accepted,
-                None => {
-                    let accepted = validate_local_host(&self.shared_runtime(), &address.host).await;
-                    if let Ok(mut cache) = self.validated_local_addresses.lock() {
-                        cache.insert(address.host.clone(), accepted);
-                    }
-                    accepted
-                }
-            };
-
-            if accepted {
+            if validate_current_local_host(
+                &self.shared_runtime(), &self.validated_local_addresses,
+                &self.network_generation, generation, &address.host,
+            ).await {
                 valid.push(address.clone());
             }
         }
-
-        valid
+        if self.network_generation.load(Ordering::Acquire) == generation { valid } else { Vec::new() }
     }
 
     /// Build the IPv4 `addresses4` list advertised by the connecting side of
@@ -8838,7 +8826,7 @@ pub struct HyperDhtServerEngine {
     holepunch_policy: Option<HolepunchPolicy>,
     handshake_factory: Option<HandshakeFactory>,
     secret_stream_factory: Option<SecretStreamFactory>,
-    validated_local_addresses: std::collections::HashMap<String, bool>,
+    standalone_local_validation: LocalAddressValidationCache,
 }
 
 struct ServerEngineSession {
@@ -9237,7 +9225,7 @@ impl HyperDhtServerEngine {
             holepunch_policy: None,
             handshake_factory: None,
             secret_stream_factory: None,
-            validated_local_addresses: std::collections::HashMap::new(),
+            standalone_local_validation: LocalAddressValidationCache::default(),
         }
     }
 
@@ -9278,12 +9266,14 @@ impl HyperDhtServerEngine {
         }
 
         for candidate in candidates {
-            let accepted = match self.validated_local_addresses.get(&candidate.host).copied() {
+            // The legacy standalone engine cannot observe a DHT generation.
+            // Reuse only a finite local self-echo sample (epoch 0), never a
+            // permanent cached positive/negative across topology changes.
+            let accepted = match self.standalone_local_validation.get(&candidate.host, 0, Instant::now()) {
                 Some(accepted) => accepted,
                 None => {
                     let accepted = validate_local_host(&self.runtime, &candidate.host).await;
-                    self.validated_local_addresses
-                        .insert(candidate.host.clone(), accepted);
+                    self.standalone_local_validation.record(&candidate.host, 0, Instant::now(), accepted);
                     accepted
                 }
             };
@@ -11077,7 +11067,7 @@ pub async fn spawn(
         random_punch_limiter,
         network_generation: Arc::new(AtomicU64::new(1)),
         network_tx,
-        validated_local_addresses: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        validated_local_addresses: Arc::new(Mutex::new(LocalAddressValidationCache::default())),
         listening_targets: Arc::new(Mutex::new(HashSet::new())),
         connectable: Arc::new(AtomicBool::new(true)),
         destroyed: Arc::new(AtomicBool::new(false)),
@@ -11099,11 +11089,9 @@ pub async fn spawn(
                     ticker.tick().await;
                     let current =
                         local_network_fingerprint(libudx::network_interfaces().unwrap_or_default());
-                    if current == previous {
-                        continue;
-                    }
-                    previous = current;
-                    if let Err(err) = handle.network_changed().await {
+                    if let Err(err) = refresh_network_fingerprint(
+                        &mut previous, current, handle.network_changed()
+                    ).await {
                         tracing::debug!(%err, "automatic HyperDHT network refresh failed");
                         if matches!(err, HyperDhtError::Destroyed | HyperDhtError::ChannelClosed) {
                             break;
@@ -11141,9 +11129,25 @@ pub async fn spawn(
     Ok((join, handle, server_rx))
 }
 
+type LocalNetworkFingerprint = Vec<(String, IpAddr, IpAddr)>;
+
+async fn refresh_network_fingerprint(
+    previous: &mut LocalNetworkFingerprint,
+    current: LocalNetworkFingerprint,
+    refresh: impl Future<Output = Result<u64, HyperDhtError>>,
+) -> Result<(), HyperDhtError> {
+    if *previous != current {
+        // A transient DHT failure leaves the last proved fingerprint intact.
+        // The existing network watch tick may try again; no extra timer.
+        refresh.await?;
+        *previous = current;
+    }
+    Ok(())
+}
+
 fn local_network_fingerprint(
     interfaces: Vec<libudx::NetworkInterface>,
-) -> Vec<(String, IpAddr, IpAddr)> {
+) -> LocalNetworkFingerprint {
     let mut fingerprint = interfaces
         .into_iter()
         .filter(|interface| !interface.internal)
@@ -11151,6 +11155,155 @@ fn local_network_fingerprint(
         .collect::<Vec<_>>();
     fingerprint.sort_unstable();
     fingerprint
+}
+
+// Historical self-echo optimization is not permanent authority. An OS
+// permission or route can change while an interface retains the same IPv4.
+#[derive(Default)]
+struct LocalAddressValidationCache {
+    entries: HashMap<String, LocalAddressValidation>,
+}
+
+struct LocalAddressValidation {
+    generation: u64,
+    expires: Instant,
+    accepted: bool,
+}
+
+impl LocalAddressValidationCache {
+    fn get(&self, host: &str, generation: u64, now: Instant) -> Option<bool> {
+        self.entries.get(host).filter(|sample|
+            sample.generation == generation && now < sample.expires
+        ).map(|sample| sample.accepted)
+    }
+
+    fn record(&mut self, host: &str, generation: u64, now: Instant, accepted: bool) {
+        self.entries.retain(|_, sample| sample.generation == generation && now < sample.expires);
+        // Actual interface counts are small. Avoid unbounded historic IPs.
+        if self.entries.len() >= 128 && !self.entries.contains_key(host) {
+            return;
+        }
+        let ttl = if accepted { Duration::from_secs(30) } else { Duration::from_secs(5) };
+        self.entries.insert(host.to_owned(), LocalAddressValidation {
+            generation, expires: now + ttl, accepted,
+        });
+    }
+}
+
+async fn validate_current_local_host(
+    runtime: &UdxRuntime,
+    cache: &Mutex<LocalAddressValidationCache>,
+    network: &AtomicU64,
+    generation: u64,
+    host: &str,
+) -> bool {
+    validate_current_local_sample(cache, network, generation, host, validate_local_host(runtime, host)).await
+}
+
+async fn validate_current_local_sample(
+    cache: &Mutex<LocalAddressValidationCache>,
+    network: &AtomicU64,
+    generation: u64,
+    host: &str,
+    probe: impl Future<Output = bool>,
+) -> bool {
+    if network.load(Ordering::Acquire) != generation { return false; }
+    let sample = match cache.lock() {
+        Ok(cache) => cache.get(host, generation, Instant::now()),
+        Err(_) => return false,
+    };
+    if let Some(accepted) = sample {
+        return accepted && network.load(Ordering::Acquire) == generation;
+    }
+    let accepted = probe.await;
+    {
+        let Ok(mut cache) = cache.lock() else { return false; };
+        if network.load(Ordering::Acquire) != generation { return false; }
+        cache.record(host, generation, Instant::now(), accepted);
+    }
+    accepted && network.load(Ordering::Acquire) == generation
+}
+
+#[cfg(test)]
+mod local_validation_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn same_ip_rechecks_both_polarities_on_new_epoch_and_expiry() {
+        let mut cache = LocalAddressValidationCache::default();
+        let start = Instant::now();
+        let host = "192.168.1.9";
+        cache.record(host, 1, start, false);
+        assert_eq!(cache.get(host, 1, start), Some(false));
+        assert_eq!(cache.get(host, 2, start), None);
+        assert_eq!(cache.get(host, 1, start + Duration::from_secs(5)), None);
+        cache.record(host, 2, start, true);
+        assert_eq!(cache.get(host, 2, start), Some(true));
+        assert_eq!(cache.get(host, 1, start), None);
+        assert_eq!(cache.get(host, 3, start), None);
+        assert_eq!(cache.get(host, 2, start + Duration::from_secs(30)), None);
+        cache.record(host, 3, start, false);
+        assert_eq!(cache.get(host, 3, start), Some(false));
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_probe_cannot_poison_new_epoch_for_either_polarity() {
+        for old_answer in [false, true] {
+            let cache = Arc::new(Mutex::new(LocalAddressValidationCache::default()));
+            let network = Arc::new(AtomicU64::new(1));
+            let old_cache = Arc::clone(&cache);
+            let old_network = Arc::clone(&network);
+            let (started, started_rx) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel();
+            let old = tokio::spawn(async move {
+                validate_current_local_sample(&old_cache, &old_network, 1, "192.0.2.9", async {
+                    started.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    old_answer
+                }).await
+            });
+            started_rx.await.unwrap();
+            network.store(2, Ordering::Release);
+            let new_answer = !old_answer;
+            assert_eq!(validate_current_local_sample(&cache, &network, 2, "192.0.2.9",
+                async { new_answer }).await, new_answer);
+            release.send(()).unwrap();
+            assert!(!old.await.unwrap());
+            assert_eq!(cache.lock().unwrap().get("192.0.2.9", 2, Instant::now()), Some(new_answer));
+            assert_eq!(cache.lock().unwrap().get("192.0.2.9", 1, Instant::now()), None);
+            assert_eq!(validate_current_local_sample(&cache, &network, 2, "192.0.2.9",
+                async { panic!("current cached sample must not probe again") }).await, new_answer);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_original_fingerprint_for_next_existing_tick() {
+        let mut previous = vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.255.0".parse().unwrap())];
+        let current = vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.0.0".parse().unwrap())];
+        let original = previous.clone();
+        assert!(refresh_network_fingerprint(&mut previous, current.clone(), async {
+            Err(HyperDhtError::HandshakeFailed("synthetic transient refresh".into()))
+        }).await.is_err());
+        assert_eq!(previous, original);
+        refresh_network_fingerprint(&mut previous, current.clone(), async { Ok(2) }).await.unwrap();
+        assert_eq!(previous, current);
+        refresh_network_fingerprint(&mut previous, current, async {
+            panic!("unchanged topology must not refresh again")
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_cannot_reuse_cached_affirmative_sample() {
+        let cache = Mutex::new(LocalAddressValidationCache::default());
+        let network = AtomicU64::new(2);
+        let runtime = UdxRuntime::new().expect("owned runtime");
+        cache.lock().unwrap().record("127.0.0.1", 1, Instant::now(), true);
+        assert!(!validate_current_local_host(&runtime, &cache, &network, 1, "127.0.0.1").await);
+        // Actual current self-echo revalidates, not the old affirmative cache.
+        assert!(validate_current_local_host(&runtime, &cache, &network, 2, "127.0.0.1").await);
+        assert_eq!(cache.lock().unwrap().get("127.0.0.1", 2, Instant::now()), Some(true));
+    }
 }
 
 async fn validate_local_host(runtime: &UdxRuntime, host: &str) -> bool {

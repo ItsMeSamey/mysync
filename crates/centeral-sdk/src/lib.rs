@@ -31,6 +31,7 @@ pub mod native_folder_session;
 pub mod protocol;
 pub mod publication_lease;
 pub mod resource_exchange;
+pub mod resource_deadline;
 pub mod mail_owner_exchange;
 pub mod subnet;
 pub mod sync_point;
@@ -51,6 +52,17 @@ pub use client::Client;
 pub use error::{Error, Result};
 pub use protocol::ValueRange;
 pub use server::{EndpointReservation, EndpointRetention, Handler, Server};
+
+/// Keep the ordinary Android JSON boundary on the SDK's existing concrete
+/// Request deserializer instead of compiling another copy in each JNI crate.
+/// Caller-specific size limits, error projection and owner checks remain with
+/// the caller. This is not a second wire parser or a new transport.
+#[doc(hidden)]
+#[inline(never)]
+pub fn decode_request_json(raw: &str) -> serde_json::Result<protocol::Request> {
+    serde_json::from_str(raw)
+}
+
 
 /// Opt-in compact event reply for a platform bridge that already owns the typed response.
 #[doc(hidden)]
@@ -116,6 +128,47 @@ pub fn default_endpoint_path() -> PathBuf {
 mod tests {
     use super::*;
     use protocol::{AppRecord, AppRegistration, Request, Response};
+
+    #[test]
+    fn request_json_boundary_matches_existing_serde_parser() {
+        let mut inputs = [
+            r#"{"operation":"ping"}"#,
+            r#"{"\u006fperation":"ping"}"#,
+            r#"{"operation":"ping","\u006fperation":"ping"}"#,
+            r#"{"operation":"register_app","display_name":"café 雪 😀 e\u0301","protocols":["a"]}"#,
+            r#"{"operation":"kv_put","resource_id":"fixture","key":"雪😀","value":[0,255]}"#,
+            r#"{"operation":"kv_put","resource_id":"fixture","key":"x","value":[256]}"#,
+            r#"{"operation":"kv_put","resource_id":"fixture","key":"x","key":"y","value":[]}"#,
+            r#"{"operation":"list_folder_upload_offers"}"#,
+            r#"{"operation":"wait_events","after_sequence":1,"limit":32,"timeout_ms":250,"files_compact_events_v1":true}"#,
+            r#"{"operation":"register_app","display_name":"\uD800"}"#,
+            r#"{"operation":"ping"} trailing"#,
+            r#"{"operation":"unknown"}"#,
+            r#"{"operation":null}"#,
+            r#"{"operation":1}"#,
+            r#"{}"#,
+            r#"[]"#,
+            r#"null"#,
+            r#"["register_app","fixture",["a"]]"#,
+            r#"{"operation":"register_app", "display_name":"fixture","#,
+        ].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        for depth in 116..=136 {
+            let nested = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+            inputs.push(format!(r#"{{"operation":"ping","unknown":{nested}}}"#));
+        }
+        for input in inputs {
+            match (serde_json::from_str::<Request>(&input), decode_request_json(&input)) {
+                (Ok(expected), Ok(actual)) => assert_eq!(actual, expected),
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(actual.classify(), expected.classify());
+                    assert_eq!((actual.line(), actual.column()), (expected.line(), expected.column()));
+                    assert_eq!(actual.to_string(), expected.to_string());
+                }
+                _ => panic!("Request boundary changed legacy parse acceptance"),
+            }
+        }
+    }
+
 
     #[cfg(unix)]
     #[test]

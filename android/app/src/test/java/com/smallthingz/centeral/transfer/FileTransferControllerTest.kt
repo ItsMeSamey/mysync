@@ -52,6 +52,72 @@ class FileTransferControllerTest {
         }
     }
 
+    @Test fun successfulEmptyPollsKeepSnapshotIdentityAndDoNotRepublish() {
+        val scheduler = RecordingScheduler()
+        Fixture(blockPoll = true, scheduler = scheduler).use { fixture ->
+            assertTrue(fixture.wire.pollEntered.await(10, TimeUnit.SECONDS))
+            val delivered = mutableListOf<TransferSnapshot>()
+            val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            val observer = fixture.controller.subscribe { delivered += it }
+            try {
+                main.idle()
+                delivered.clear()
+                val initial = fixture.controller.snapshot()
+                fixture.wire.releasePoll.countDown()
+                // Scheduling the successor proves the preceding actual actor
+                // poll returned. No command/barrier that could publish a snapshot.
+                await("three completed empty polls") { scheduler.delays.size >= 4 }
+                main.idle()
+                assertEquals(listOf(0L, 100L, 100L, 100L), scheduler.delays.take(4))
+                assertSame("An empty successful wait must not allocate a new snapshot", initial, fixture.controller.snapshot())
+                assertTrue("An empty successful wait must not wake observers", delivered.isEmpty())
+
+                fixture.wire.incoming("empty-poll-real-event")
+                await("new incoming event") {
+                    fixture.controller.snapshot().entries.singleOrNull()?.id == "empty-poll-real-event"
+                }
+                fixture.awaitActorIdle()
+                main.idle()
+                val eventSnapshot = fixture.controller.snapshot()
+                assertNotSame(initial, eventSnapshot)
+                assertTrue(delivered.any { it.entries.singleOrNull()?.id == "empty-poll-real-event" })
+                assertEquals(TransferPhase.AwaitingDestination, eventSnapshot.entries.single().phase)
+                delivered.clear()
+                val afterEvent = scheduler.delays.size
+                await("empty waits after event") { scheduler.delays.size >= afterEvent + 3 }
+                main.idle()
+                assertSame(eventSnapshot, fixture.controller.snapshot())
+                assertTrue(delivered.isEmpty())
+
+                fixture.wire.failNextPoll.set(true)
+                await("actual failed wait") { fixture.controller.snapshot().error == "Owned test poll failed" }
+                fixture.awaitActorIdle()
+                main.idle()
+                val failed = fixture.controller.snapshot()
+                assertNotSame(eventSnapshot, failed)
+                assertTrue(delivered.any { it.error == "Owned test poll failed" })
+                delivered.clear()
+                val afterFailure = scheduler.delays.size
+                await("empty waits after failure") { scheduler.delays.size >= afterFailure + 3 }
+                main.idle()
+                assertSame(failed, fixture.controller.snapshot())
+                assertTrue(delivered.isEmpty())
+
+                // Explicit commands and original retirement still publish even
+                // without a new provider event; no change to the real worker join.
+                fixture.controller.connectedRecipients().get(10, TimeUnit.SECONDS)
+                main.idle()
+                assertNotSame(failed, fixture.controller.snapshot())
+                assertTrue(delivered.isNotEmpty())
+                fixture.controller.retire().get(10, TimeUnit.SECONDS)
+                main.idle()
+                assertTrue(delivered.last().retiring)
+                assertEquals(listOf("empty-poll-real-event"), fixture.wire.closed)
+                assertWorkerStopped(fixture.wire)
+            } finally { observer.close() }
+        }
+    }
+
     @Test fun retirementInvalidatesQueuedImmediatePollAndJoinsBeforeReplacement() {
         val scheduler = RecordingScheduler(holdSecondPoll = true)
         Fixture(blockPoll = true, scheduler = scheduler).use { fixture ->
@@ -319,6 +385,41 @@ class FileTransferControllerTest {
                 f.controller.acceptAutomatic(f.wire.owner, "auto-original", offer, sender).get(10, TimeUnit.SECONDS)
             }
             assertEquals(listOf("auto-original"), f.wire.accepted)
+        }
+    }
+
+    @Test fun realStartupActorRecoversOriginalLocalReservationOnceWithoutNetworkEffects() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val bytes = "startup original actor".toByteArray()
+        val b = TransferBinding("com.smallthingz.centeral.files.qa", ACCOUNT, ACCOUNT, DEVICE,
+            TransferOffer("12".repeat(16), "received.txt", bytes.size.toLong(), transferSha256(bytes)))
+        lateinit var media: TransferSafStorageTest.AutomaticMedia
+        Fixture(automatic = true, prepareContext = { context ->
+            media = TransferSafStorageTest.AutomaticMedia(File(context.noBackupFilesDir, "startup-media"),
+                context.packageName).apply {
+                failAfterInsert = true
+                attachInfo(context, android.content.pm.ProviderInfo().apply { authority = "media" })
+            }
+            org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("media", media)
+            SafTransferStorage(context).receive(b).use { stage ->
+                stage.prepareAutomatic(TransferOwner(ACCOUNT, 6, "66".repeat(32)), "original", "44".repeat(32)) { false }
+                stage.append(0, bytes)
+                assertThrows(IllegalStateException::class.java) { stage.finish() }
+            }
+            assertFalse(media.file.exists())
+        }).use { f ->
+            try {
+                f.awaitActorIdle()
+                assertEquals(1, f.wire.recoveryCalls.get())
+                assertArrayEquals(bytes, media.file.readBytes())
+                assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
+                assertFalse(media.pending)
+                assertTrue(f.wire.accepted.isEmpty()); assertTrue(f.wire.written.isEmpty())
+                assertTrue(f.wire.rejected.isEmpty()); assertTrue(f.wire.closed.isEmpty())
+                assertEquals(0, f.wire.openCalls.get())
+                f.awaitActorIdle()
+                assertEquals(1, f.wire.recoveryCalls.get())
+            } finally { media.closeDescriptors() }
         }
     }
 
@@ -946,6 +1047,7 @@ class FileTransferControllerTest {
         override val owner = TransferOwner(ACCOUNT, generation, if (automatic) "55".repeat(32) else if (generation == 7L) "fixed-provider-generation" else "replacement-provider-generation-$generation")
         override val appId = "com.smallthingz.centeral.files.qa"
         val openCalls = AtomicInteger()
+        val recoveryCalls = AtomicInteger()
         val pollCalls = AtomicInteger()
         val recipientPollCounts = CopyOnWriteArrayList<Int>()
         val failNextPoll = AtomicBoolean(false)
@@ -987,6 +1089,13 @@ class FileTransferControllerTest {
             return localDeviceId()
         }
         override fun automaticSessionTerminal(sessionId: String, binding: TransferBinding) = sessionId in closed
+        override fun automaticRecoveryDevice(binding: TransferBinding, attempts: List<AutomaticReceiveAttempt>): String {
+            recoveryCalls.incrementAndGet()
+            check(automaticAllowed && binding.appId == appId && binding.localAccount == ACCOUNT &&
+                binding.peerAccount == ACCOUNT && binding.peerDevice == DEVICE)
+            check(attempts == listOf(AutomaticReceiveAttempt("original", "66".repeat(32), 6)))
+            return localDeviceId()
+        }
         override fun accept(sessionId: String) { accepted += sessionId }
         override fun reject(sessionId: String) { rejected += sessionId }
         override fun close(sessionId: String) {

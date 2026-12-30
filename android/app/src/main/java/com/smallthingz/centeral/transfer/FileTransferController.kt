@@ -34,9 +34,11 @@ internal data class TransferView(
 internal enum class TransferStartBlock {
     HistoryRecovery, DocumentClosing, IncomingClosing, PreviousTransferRecovery, ActiveTransfer, SessionClosing,
 }
+internal data class TransferRecovery(val owner: TransferOwner, val transferId: String,
+    val operationId: TransferOperationId)
 internal data class TransferSnapshot(val owner: TransferOwner?, val entries: List<TransferView>, val error: String?, val retiring: Boolean,
     val canStartTransfer: Boolean = false, val startBlock: TransferStartBlock? = null,
-    val recipientRevision: Long = 0)
+    val recipientRevision: Long = 0, val recovery: TransferRecovery? = null)
 internal data class TransferDestinationRequest(val token: String, val sessionId: String, val fileName: String,
     val existingDestination: Boolean = false)
 internal data class TransferRetirement(val errors: List<String>)
@@ -81,7 +83,13 @@ internal class FileTransferController(
     private val rows = linkedMapOf<String, Row>()
     private val incomingCleanup = linkedSetOf<String>()
     private var globalError: String? = null
+    // Only one outstanding durable operation exists. Automatic recovery is at most once
+    // per original token per process owner; explicit status checks use the same token.
+    private var lastAutomaticRecovery: TransferOperationId? = null
     @Volatile private var current = TransferSnapshot(null, emptyList(), null, false)
+    // Only the actor writes this alongside a successfully published snapshot.
+    // External retirement/cancellation can change while an empty wait is in flight.
+    private var publishedDocumentClosing = false
     private var retirement: CompletableFuture<TransferRetirement>? = null
     private var pendingCancellation: CompletableFuture<List<String>>? = null
 
@@ -126,6 +134,18 @@ internal class FileTransferController(
                 restoreSessionBindings()
                 restoreOperationBinding()
                 operationStorageBlocked = false
+                if (automaticReceives) rows.values.singleOrNull { it.operationPending }?.let(::tryAutomaticRecovery)
+                if (automaticReceives) {
+                    // Local-only original receive recovery, separate from outgoing settlement.
+                    val selected = wire().owner
+                    val recovered = storage.recoverAutomaticReservations(selected, wire().appId,
+                        authorize = { binding, attempts ->
+                            check(!retiring.get() && wire().owner == selected)
+                            wire().automaticRecoveryDevice(binding, attempts)
+                        }, stopped = { retiring.get() || wire().owner != selected })
+                    if (recovered.retained != 0)
+                        globalError = "Some previously received files remain safely staged; automatic recovery could not confirm their original reservation."
+                }
             } catch (failure: Exception) { globalError = message(failure) }
             publish()
         }
@@ -350,6 +370,15 @@ internal class FileTransferController(
         persistOutcome(row)
     }
 
+    /** Status-only recovery: the displayed token cannot target a successor row. */
+    fun recoverOriginal(expected: TransferRecovery): CompletableFuture<Boolean> = submit {
+        check(automaticReceives && wire().owner == expected.owner)
+        val row = rows.getValue(expected.transferId)
+        check(row.operationPending && row.operationId == expected.operationId &&
+            recoveryTicket() == expected) { "The original transfer recovery changed" }
+        settleOriginal(row, terminalOnly = true)
+    }
+
     /** Resolve a discovered previous offer without replaying OpenSession or its payload. */
     fun reconcile(id: String): CompletableFuture<Unit> = submit {
         val row = rows.getValue(id)
@@ -472,6 +501,13 @@ internal class FileTransferController(
         val receiveBatch = ReceiveBatch()
         val progressed = try {
             val records = wire().events(sequence)
+            if (records.isEmpty()) {
+                // No event, frame, timing or journal mutation occurred. Avoid
+                // rebuilding all TransferViews and waking the process/UI observers.
+                // Preserve independently changed admission/retirement flags.
+                if (current.retiring != retiring.get() || publishedDocumentClosing != cancelIo.get()) publish()
+                return false
+            }
             for (record in records) {
                 val next = record.sequence
                 check(next > sequence)
@@ -482,11 +518,11 @@ internal class FileTransferController(
             }
             receiveBatch.flush()
             // Emit only after terminal decoder validation and the complete batch succeeds.
-            if (records.isNotEmpty() && !retiring.get()) rows.values.forEach {
+            if (!retiring.get()) rows.values.forEach {
                 if (!it.incoming && it.phase == TransferPhase.Completed && it.sessionClosed &&
                     !it.operationPending && it.error == null) it.timing?.emitDiagnostic(provider?.owner, it.session)
             }
-            records.isNotEmpty()
+            true
         } catch (failure: Exception) {
             receiveBatch.discard(failure)
             rows.values.forEach { it.timing?.invalidate() }
@@ -885,6 +921,7 @@ internal class FileTransferController(
         runCatching { row.receive?.close(); row.receive = null }
             .onFailure { row.error += " Storage closure remains unconfirmed." }
         runCatching { persistOutcome(row) }.onFailure { row.error += " Transfer history save remains unconfirmed." }
+        tryAutomaticRecovery(row)
         publish()
     }
     private fun loadSelections() {
@@ -932,7 +969,26 @@ internal class FileTransferController(
         if (row.phase !in setOf(TransferPhase.Completed, TransferPhase.Cancelled, TransferPhase.Declined)) row.phase = TransferPhase.OutcomeUnknown
         row.error = "Finish the previous attempt before sending another file."
     }
-    private fun settleOperation(row: Row) {
+    private fun recoveryTicket(): TransferRecovery? {
+        if (!automaticReceives || retiring.get()) return null
+        val owner = provider?.owner ?: return null
+        val row = rows.values.singleOrNull { it.operationPending && !it.incoming &&
+            (it.cancelled.get() || it.sessionClosed || it.phase == TransferPhase.OutcomeUnknown) } ?: return null
+        return TransferRecovery(owner, row.id, row.operationId ?: return null)
+    }
+
+    private fun tryAutomaticRecovery(row: Row): Boolean {
+        if (!automaticReceives || retiring.get() || !row.operationPending) return false
+        val id = row.operationId ?: return false
+        if (lastAutomaticRecovery == id) return false
+        lastAutomaticRecovery = id
+        return try { settleOriginal(row, terminalOnly = true) }
+        catch (_: Exception) { false } // Durable unresolved state remains available for an exact status check.
+    }
+
+    private fun settleOperation(row: Row) { check(settleOriginal(row, terminalOnly = false)) }
+
+    private fun settleOriginal(row: Row, terminalOnly: Boolean): Boolean {
         check(!row.incoming && row.operationPending)
         val journal = checkNotNull(operations)
         // Reconcile an uncertain final queue commit: absence is accepted only when this
@@ -940,7 +996,16 @@ internal class FileTransferController(
         val operation = journal.pending()
         if (operation != null) {
             check(operation.transferId == row.id)
-            journal.settle(operation)
+            check(operation.id == row.operationId)
+            if (terminalOnly) {
+                if (!journal.settleObservedTerminal(operation)) return false
+            } else {
+                try { journal.settle(operation) }
+                catch (failure: Exception) {
+                    if (tryAutomaticRecovery(row)) return true
+                    throw failure
+                }
+            }
         }
         check(journal.retirementAcknowledged(checkNotNull(row.operationId)))
         val saved = queue.read().single { it.transferString("local_account") == accountId && it.transferString("id") == row.id }
@@ -958,6 +1023,7 @@ internal class FileTransferController(
         // Journal cleanup, including an explicit retry, cannot validate a failed stream.
         row.error = row.decoderTerminal?.exceptionOrNull()?.let { message(it) }
         operationStorageBlocked = false
+        return true
     }
     private fun validateOutgoingPeer(row: Row) {
         check(!row.incoming && row.selection?.optString("provider_generation") == wire().owner.providerGeneration)
@@ -1055,7 +1121,8 @@ internal class FileTransferController(
                     row.timing?.snapshot(provider?.owner, row.session) else null,
                 restoredVerifiedOutgoing = row.restoredVerifiedOutgoing,
                 incomingSessionOpen = row.incoming && row.session != null && !row.sessionClosed)
-        }, globalError, isRetiring, canStart, startBlock, recipientRevision)
+        }, globalError, isRetiring, canStart, startBlock, recipientRevision, recoveryTicket())
+        publishedDocumentClosing = documentClosing
         // Keep the current snapshot synchronous, but retain at most one pending progress callback.
         if (publicationQueued.compareAndSet(false, true) && !main.post(deliverLatest)) {
             publicationQueued.set(false)

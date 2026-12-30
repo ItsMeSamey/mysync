@@ -9,6 +9,7 @@
 use super::controlled_io::{self, WireData};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
 pub(super) const WIRE_QUEUE_CAPACITY: usize = 2;
@@ -114,10 +115,12 @@ pub(super) async fn run_window(
     }
     coordinate_window(stop,|aborted|controlled_io::run_window(socket,incoming,outgoing,aborted,window)).await
 }
-pub(super) async fn run_duplex_window(
-    socket:tokio::io::DuplexStream,incoming:mpsc::Receiver<WireData>,
+pub(super) async fn run_duplex_window<S>(
+    socket:S,incoming:mpsc::Receiver<WireData>,
     outgoing:mpsc::Sender<WireData>,stop:watch::Receiver<bool>,window:usize,queue_capacity:usize,
-)->SocketJoin{
+)->SocketJoin
+where S:AsyncRead+AsyncWrite+Unpin
+{
     if !valid_window(window,queue_capacity,incoming.max_capacity(),outgoing.max_capacity()){
         drop(socket);drop(incoming);drop(outgoing);
         return SocketJoin::joined(false,Some("TCP socket coordinator queue exceeds its bound".into()));
@@ -295,6 +298,81 @@ mod tests {
             assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
         })
         .await;
+    }
+
+    // This is an actual OS AF_UNIX stream pair, not fabricated Read/Write
+    // callbacks. It verifies a future locally owned PFD can use the same
+    // bounded sequenced pump; it grants no Android or peer authority.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_unix_pair_window_half_close_and_delayed_reply() {
+        use tokio::net::UnixStream;
+        bounded(async {
+            let (mut client, source)=UnixStream::pair().unwrap();
+            let (destination, mut server)=UnixStream::pair().unwrap();
+            let capacity=WINDOW_WIRE_QUEUE_CAPACITY;
+            let window=controlled_io::MAX_TCP_WINDOW;
+            let (source_out,destination_in)=mpsc::channel(capacity);
+            let (destination_out,source_in)=mpsc::channel(capacity);
+            let _source_route=source_out.clone();
+            let _destination_route=destination_out.clone();
+            let (_stop_source,stopped_source)=watch::channel(false);
+            let (_stop_destination,stopped_destination)=watch::channel(false);
+            let mut pumps=JoinSet::new();
+            pumps.spawn(run_duplex_window(source,source_in,source_out,stopped_source,window,capacity));
+            pumps.spawn(run_duplex_window(destination,destination_in,destination_out,stopped_destination,window,capacity));
+            let request=vec![19;controlled_io::MAX_PAYLOAD_BYTES*2+17];
+            let response=vec![83;controlled_io::MAX_PAYLOAD_BYTES+41];
+            let expected_request=request.clone();
+            let expected_response=response.clone();
+            let (finished_write,observed_write)=tokio::sync::oneshot::channel();
+            let (release_response,allow_response)=tokio::sync::oneshot::channel();
+            let server=tokio::spawn(async move {
+                let mut actual=Vec::new();
+                server.read_to_end(&mut actual).await.unwrap();
+                assert_eq!(actual,expected_request);
+                finished_write.send(()).unwrap();
+                allow_response.await.unwrap();
+                server.write_all(&response).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            observed_write.await.unwrap();
+            assert!(pumps.try_join_next().is_none());
+            release_response.send(()).unwrap();
+            let mut actual=Vec::new();
+            client.read_to_end(&mut actual).await.unwrap();
+            assert_eq!(actual,expected_response);
+            server.await.unwrap();
+            for _ in 0..2 {
+                let outcome=pumps.join_next().await.unwrap().unwrap();
+                assert!(outcome.confirms_join()&&!outcome.cancelled&&outcome.io_error.is_none(),"{outcome:?}");
+            }
+            assert!(pumps.join_next().await.is_none());
+        }).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_unix_pair_cancel_does_not_wait_for_consumption() {
+        use tokio::net::UnixStream;
+        bounded(async {
+            let (mut client,source)=UnixStream::pair().unwrap();
+            let (_incoming,incoming)=mpsc::channel(WIRE_QUEUE_CAPACITY);
+            let (outgoing,mut observed)=mpsc::channel(WIRE_QUEUE_CAPACITY);
+            let (stop,stopped)=watch::channel(false);
+            let task=tokio::spawn(run_duplex_window(source,incoming,outgoing,stopped,1,WIRE_QUEUE_CAPACITY));
+            client.write_all(b"owned pending descriptor payload").await.unwrap();
+            match observed.recv().await.unwrap(){
+                WireData::Payload{sequence:1,bytes}=>assert_eq!(bytes,b"owned pending descriptor payload"),
+                _=>panic!("first descriptor frame is not payload"),
+            }
+            stop.send_replace(true);
+            let outcome=task.await.unwrap();
+            assert!(outcome.confirms_join()&&outcome.cancelled&&outcome.io_error.is_none(),"{outcome:?}");
+            assert_eq!(client.read(&mut [0;1]).await.unwrap(),0);
+        }).await;
     }
 
     #[test]

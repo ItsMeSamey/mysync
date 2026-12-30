@@ -25,7 +25,8 @@ internal class MainRootHost(
     private var restored = saved?.getBundle("main.dashboard")
     private val application = activity.application as CenteralApplication
     private val drafts = onboardingDrafts(activity)
-    private val onboarding = MainRootOnboarding(activity, ui, saved, drafts, account)
+    private val localNetwork = LocalNetworkConsent(activity, invalidate)
+    private val onboarding = MainRootOnboarding(activity, ui, saved, drafts, account, localNetwork)
     private val transitionNotice = ConnectionCleanupNotice(ui) { transfers.retryCleanup() }
     private val cleanupTitle = ui.text("", NativeTypographyRole.TITLE_MEDIUM)
     private val cleanupError = ui.text("", tone = CenteralTextTone.ERROR)
@@ -123,7 +124,7 @@ internal class MainRootHost(
             val dashboard = session ?: MainRootDashboard(activity, ui, chrome, account, transfers,
                 current, state.accountGeneration, state.sessionGeneration,
                 restored?.takeIf { mainRootStateMatches(it, current, state.accountGeneration, state.sessionGeneration) },
-                debugLogout, appearance::edit, { !appearance.saving }, invalidate).also { session = it; restored = null }
+                debugLogout, appearance::edit, { !appearance.saving }, invalidate, localNetwork).also { session = it; restored = null }
             val attempted = applyFromRevision
             if (attempted != null && !appearance.saving) {
                 applyFromRevision = null
@@ -183,6 +184,7 @@ internal class MainRootHost(
         closed = true
         session?.close()
         onboarding.close()
+        localNetwork.close()
         chrome.close()
     }
 }

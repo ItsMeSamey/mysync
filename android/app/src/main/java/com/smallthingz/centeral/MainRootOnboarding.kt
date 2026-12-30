@@ -34,6 +34,7 @@ internal class MainRootOnboarding(
     saved: Bundle?,
     private val drafts: OnboardingDrafts,
     private val accountOwner: AccountOperationOwner<Identity>,
+    private val localNetwork: LocalNetworkConsent,
 ) : AutoCloseable {
     private var state = accountOwner.snapshot()
     private var transition = TransferAccountTransition(null, null)
@@ -380,6 +381,7 @@ internal class MainRootOnboarding(
     }
 
     private inner class JoinForm : Form("Connect device", ui.field("Pairing code", "", {})) {
+        private val nearby = ui.button("Allow local network", tier = CenteralButtonTier.TEXT) {}
         private val progressHost = FrameLayout(activity)
         private val progress = ui.environment.let { env ->
             val scope = ui.scope
@@ -409,7 +411,7 @@ internal class MainRootOnboarding(
         }
 
         override fun populate(body: LinearLayout) {
-            for (child in listOf(field, waiting)) body.addView(child)
+            for (child in listOf(field, nearby, waiting)) body.addView(child)
         }
 
         override fun bind() {
@@ -436,15 +438,30 @@ internal class MainRootOnboarding(
                 busy -> "Checking…"
                 else -> "Request access"
             }
-            ui.bindButton(confirm, submitLabel, canSubmit(gate)) {
-                if (form === this && canSubmit(gate)) {
+            val owner = state.identity
+            val generation = state.accountGeneration
+            val originalCurrent = {
+                form === this && callbacks === gate && canSubmit(gate) &&
+                    accountOwner.snapshot().let { it.identity == owner && it.accountGeneration == generation }
+            }
+            nearby.isVisible = localNetwork.missing
+            ui.bindButton(nearby, "Allow local network", canSubmit(gate) && !localNetwork.waiting) {
+                localNetwork.explicitlyEnable(originalCurrent) { if (originalCurrent()) bind() }
+            }
+            ui.bindButton(confirm, submitLabel, canSubmit(gate) && !localNetwork.waiting) {
+                if (originalCurrent()) {
                     val invite = drafts.invite
                     if (invite.isBlank()) {
                         joinError = "Enter a pairing code"
                         bind()
                     } else {
-                        submit(AccountOperation.Join) {
-                            RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
+                        val originalInviteCurrent = { originalCurrent() && drafts.invite == invite }
+                        localNetwork.forPairing(originalInviteCurrent) {
+                            // The device connection was explicitly requested before the permission
+                            // dialog. Denial leaves that exact original Internet-capable request.
+                            if (originalInviteCurrent()) submit(AccountOperation.Join) {
+                                RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
+                            }
                         }
                     }
                 }

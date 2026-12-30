@@ -40,6 +40,42 @@ class DashboardSharedRowsTest {
     }
 
     @Test
+    fun localNetworkActionIsConditionalAndExplicit() {
+        Robolectric.buildActivity(ComponentActivity::class.java).use { ctl ->
+            ctl.create()
+            CenteralNativeUi(ctl.get(), false).use { ui ->
+                MainRootDevices(ui).use { devices ->
+                    val snapshot = JSONObject("""{"devices":[{"id":"local","name":"Phone","platform":"android","current":true}]}""")
+                    var requests = 0
+                    fun bind(action: LocalNetworkDeviceAction?) = devices.bind(snapshot, DeviceLiveStatusState(), true,
+                        {}, {}, { _, _ -> }, action)
+                    fun row() = devices.view.tree().filterIsInstance<DashboardNativeRow>()
+                        .singleOrNull { it.titleView.text.toString() == "Allow local network" }
+                    ctl.get().setContentView(devices.view)
+                    ctl.start().postCreate(null).resume().visible().topActivityResumed(true)
+                    ctl.windowFocusChanged(true)
+                    bind(null)
+                    assertNull(row())
+                    bind(LocalNetworkDeviceAction(true, false) { requests++ })
+                    assertEquals(0, requests)
+                    assertTrue(checkNotNull(row()).isEnabled)
+                    assertTrue(checkNotNull(row()).performClick())
+                    assertEquals(1, requests)
+                    bind(LocalNetworkDeviceAction(true, true) { requests++ })
+                    assertFalse(checkNotNull(row()).isEnabled)
+                    // Android programmatic performClick may return true on a disabled view;
+                    // the actual listener must still refuse any permission action.
+                    checkNotNull(row()).performClick()
+                    assertEquals(1, requests)
+                    bind(LocalNetworkDeviceAction(false, false) { requests++ })
+                    assertNull(row())
+                    assertEquals(1, requests)
+                }
+            }
+        }
+    }
+
+    @Test
     @Config(qualifiers = "w360dp-h640dp-port-mdpi")
     fun narrowLargeTextLight() = exercise(360, 640, 2f, false)
 

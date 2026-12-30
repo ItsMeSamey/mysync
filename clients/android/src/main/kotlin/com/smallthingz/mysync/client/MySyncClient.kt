@@ -32,33 +32,49 @@ internal class Pending<T>(val signal: CancellationSignal?) {
     private val lock = Any()
     internal val future = CompletableFuture<Result<T>>()
     private var connection: Closeable? = null
+    private var interruptedOwner: AtomicBoolean? = null
     private var started = false
     private var terminal = false
     private var timeout: ScheduledFuture<*>? = null
-    fun installTimeout(value: ScheduledFuture<*>) = synchronized(lock) {
-        if (terminal) value.cancel(false) else timeout = value
+    private var deadlineOwner:Any?=null
+    /** Replace an exact pending operation's phase deadline using the one
+     * existing scheduler. A predecessor timer already in flight cannot
+     * retire this operation after a successful replacement. */
+    fun armTimeout(timeoutMillis:Long):Boolean=synchronized(lock) {
+        require(timeoutMillis in 1..60_000)
+        if(terminal)false else{
+            timeout?.cancel(false)
+            val owner=Any()
+            deadlineOwner=owner
+            timeout=timer.schedule({end(Result.TimedOut,true,owner)},timeoutMillis,TimeUnit.MILLISECONDS)
+            true
+        }
     }
     fun active() = synchronized(lock) { !terminal }
     fun uncertain() = synchronized(lock) { started }
-    fun install(value: Closeable): Boolean = synchronized(lock) {
-        if (terminal) false else { connection = value; true }
+    fun install(value: Closeable, onInterrupted:AtomicBoolean?=null): Boolean = synchronized(lock) {
+        if (terminal) false else { connection = value; interruptedOwner=onInterrupted; true }
     }
     fun effect(): Boolean = synchronized(lock) {
         if (terminal) false else { started = true; true }
     }
     fun finish(value: Result<T>): Boolean = end(value, false)
     fun stop(value: Result<Nothing>): Boolean = end(value, true)
-    private fun end(value: Result<T>, interrupted: Boolean): Boolean {
-        val (socket, result) = synchronized(lock) {
-            if (terminal) return false
+    private fun end(value: Result<T>, interrupted: Boolean, deadline:Any?=null): Boolean {
+        val (socket, owner, result) = synchronized(lock) {
+            if (terminal || (deadline!=null && deadlineOwner!==deadline)) return false
             terminal = true
+            deadlineOwner=null
             timeout?.cancel(false)
+            timeout=null
             val actual = if (interrupted && started) Result.Unknown else value
-            Pair(connection, actual)
+            Triple(connection.also { connection = null },interruptedOwner.also { interruptedOwner=null },actual)
         }
-        if (interrupted) closing.execute {
-            socket?.close()
-            signal?.cancel()
+        if (interrupted) {
+            // Retire a retained owner synchronously before delivering Unknown
+            // or Cancelled; physical close runs off the callback/UI thread.
+            owner?.set(true)
+            closing.execute { socket?.close(); signal?.cancel() }
         }
         callbacks.execute { future.complete(result) }
         return true
@@ -71,6 +87,8 @@ internal class Duplex(private val descriptor: ParcelFileDescriptor) : Closeable 
     private val sink = FileOutputStream(descriptor.fileDescriptor)
     val input = DataInputStream(BufferedInputStream(source, 8192))
     val output = DataOutputStream(BufferedOutputStream(sink, 8192))
+    fun isClosed(): Boolean = closed.get()
+    fun shutdownWrite() { output.flush(); Os.shutdown(descriptor.fileDescriptor, OsConstants.SHUT_WR) }
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         // Closing a socket descriptor alone need not unblock an in-progress read.
@@ -86,10 +104,10 @@ internal class Duplex(private val descriptor: ParcelFileDescriptor) : Closeable 
 private val exchange by lazy { Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1") }
 private val authority by lazy { Uri.parse("content://com.smallthingz.centeral.ipc") }
 
-private fun <T> submit(timeoutMillis: Long, run: (Pending<T>) -> Result<T>): Call<T> {
-    require(timeoutMillis in 1..60_000)
+internal fun <T> submit(timeoutMillis: Long?, run: (Pending<T>) -> Result<T>): Call<T> {
+    require(timeoutMillis == null || timeoutMillis in 1..60_000)
     val pending = Pending<T>(CancellationSignal())
-    pending.installTimeout(timer.schedule({ pending.stop(Result.TimedOut) }, timeoutMillis, TimeUnit.MILLISECONDS))
+    timeoutMillis?.let { pending.armTimeout(it) }
     try {
         workers.execute {
             if (pending.active()) {
@@ -101,17 +119,20 @@ private fun <T> submit(timeoutMillis: Long, run: (Pending<T>) -> Result<T>): Cal
     } catch (_: RejectedExecutionException) { pending.finish(Result.Unavailable) }
     return Call(pending)
 }
-private inline fun <T> socket(context: Context, trust: ProviderTrust, pending: Pending<*>, body: (Duplex) -> Result<T>): Result<T> {
+internal fun ownedSocket(context: Context, trust: ProviderTrust, pending: Pending<*>): Result<Duplex> {
     if (trust.verifyProvider(context) == null || !pending.active()) return Result.Unavailable
     val pfd = context.contentResolver.openFileDescriptor(exchange, "rw", pending.signal)
         ?: return Result.Unavailable
     val connection = try { Duplex(pfd) }
         catch (e: Exception) { try { pfd.close() } catch (_: IOException) { }; throw e }
-    connection.use {
-        if (!pending.install(it)) return Result.Cancelled
-        return body(it)
-    }
+    if (!pending.install(connection)) { connection.close(); return Result.Cancelled }
+    return Result.Ok(connection)
 }
+internal inline fun <T> socket(context: Context, trust: ProviderTrust, pending: Pending<*>, body: (Duplex) -> Result<T>): Result<T> =
+    when (val opened = ownedSocket(context, trust, pending)) {
+        is Result.Ok -> opened.value.use(body)
+        else -> opened.map { error("Unreachable successful resource socket") }
+    }
 private fun probe(connection: Duplex): Identity = inspectWire(connection.input, connection.output)
 
 /** A single sync pass with explicitly retained account, local installation and provider epoch.
@@ -123,6 +144,8 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
         const val OWN_DATA_PERMISSION = "com.smallthingz.centeral.permission.OWN_DATA"
         const val WAKE_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
         const val WAKE_ACTION = "com.smallthingz.centeral.RESOURCE_CHANGED"
+        @JvmStatic fun available(context:Context,trust:ProviderTrust):Boolean =
+            context.checkSelfPermission(OWN_DATA_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED && trust.verifyProvider(context)!=null
 
         /** Capture a fresh pass identity; compare account/local against the persisted owner before use. */
         @JvmStatic fun inspect(context: Context, trust: ProviderTrust, timeoutMillis: Long = 5000): Call<Identity> =
@@ -134,6 +157,44 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
                 request(io.input, io.output, identity, bytes, p::effect).map(decode)
             }
         }
+
+    private fun <T> mailExchange(request:MailFrame, timeout:Long, decode:(ByteArray)->T):Call<T> =
+        submit(timeout) { p ->
+            socket(app, trust, p) { io ->
+                requestMode(io.input,io.output,identity,MAIL_MODE,request.bytes,p::effect,
+                    request.allowApplied,request.allowValue,request.allowAbsent,request.maxReply)
+                    .map { decode(request.validate(it)) }
+            }
+        }
+
+    /** Historical MyMail resources and typed owner metadata only. Provider
+     * checks actual installed app identity and original local review. */
+    fun mailRegisterApp(timeoutMillis:Long=5000):Call<Unit> =
+        mailExchange(MailFrame.registerApp(),timeoutMillis){}
+    fun mailRegisterResource(resource:MailResource,timeoutMillis:Long=5000):Call<Unit> =
+        mailExchange(MailFrame.registerResource(resource),timeoutMillis){}
+    fun mailGet(resource:MailResource,key:String,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.get(resource,key),timeoutMillis){it}
+    fun mailPut(resource:MailResource,key:String,value:ByteArray,timeoutMillis:Long=5000):Call<Unit> {
+        if(resource==MailResource.Credentials) require(key=="vault-device-v2:"+identity.local)
+        return mailExchange(MailFrame.put(resource,key,value),timeoutMillis){}
+    }
+    /** Explicit reviewed first seed. The actual provider atomically
+     * checks original owner and empty historical credential history. */
+    fun mailSeedCredentials(key:String,value:ByteArray,timeoutMillis:Long=5000):Call<Unit> {
+        require(key=="vault-device-v2:"+identity.local)
+        return mailExchange(MailFrame.seedCredentials(key,value),timeoutMillis){}
+    }
+    fun mailSeal(value:ByteArray,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.seal(value),timeoutMillis){it}
+    fun mailOpen(sealed:ByteArray,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.open(sealed),timeoutMillis){it}
+    fun mailDevices(kind:MailDeviceList,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.devices(kind),timeoutMillis){it}
+    fun mailSession(id:String,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.session(id),timeoutMillis){it}
+    fun mailSessionPeer(id:String,timeoutMillis:Long=5000):Call<ByteArray> =
+        mailExchange(MailFrame.sessionPeer(id),timeoutMillis){it}
 
     fun register(resource: String, label: String, timeoutMillis: Long = 5000): Call<Unit> =
         exchange(frame(1, resource(resource), textBytes(label, 128)), timeoutMillis) {}
@@ -182,4 +243,82 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
             }
         }
     }
+}
+
+
+
+/** Shared retained original PFD ownership. This never reconnects. A typed
+ * codec controls its own effect boundary and exact terminal receipt; the
+ * common owner serializes commands and cancels only their original socket.
+ * A null deadline is internal-only for genuine idle receive, not poll loops.
+ */
+internal class RetainedResourceSession(private val io:Duplex):Closeable {
+    private val busy=AtomicBoolean(false)
+    private val retired=AtomicBoolean(false)
+    internal fun <T> command(timeoutMillis:Long?,run:(Duplex,Pending<T>)->Pair<Result<T>,Boolean>):Call<T> =
+        submit(timeoutMillis) { pending ->
+            if(retired.get()||io.isClosed()||!busy.compareAndSet(false,true))return@submit Result.Unavailable
+            try {
+                if(!pending.install(io,retired))return@submit Result.Cancelled
+                val(reply,keep)=run(io,pending)
+                if(!keep||io.isClosed()||!pending.active())close()
+                reply
+            }catch(_:Exception){
+                close();if(pending.uncertain())Result.Unknown else Result.Unavailable
+            }finally{busy.set(false)}
+        }
+    override fun close(){retired.set(true);io.close()}
+}
+internal fun <R,T> openRetained(context:Context,trust:ProviderTrust,timeoutMillis:Long,
+    bind:(Duplex,Pending<T>)->Result<R>,build:(R,RetainedResourceSession)->T):Call<T> =
+    submit(timeoutMillis){pending->
+        when(val opened=ownedSocket(context.applicationContext,trust,pending)){
+            is Result.Ok->{
+                val connection=opened.value
+                var transferred=false
+                try{
+                    when(val receipt=bind(connection,pending)){
+                        is Result.Ok->{val result=build(receipt.value,RetainedResourceSession(connection));transferred=true;Result.Ok(result)}
+                        else->receipt.map{error("Unreachable successful retained bind")}
+                    }
+                }finally{if(!transferred)connection.close()}
+            }
+            else->opened.map{error("Unreachable successful resource socket")}
+        }
+    }
+
+/** One actual installed-provider Control portable session. No app ID or
+ * resource argument, no bundled JNI, no fallback to ordinary mode2 or RPC.
+ * Every command has a new Call cancellation owner; uncertainty retires this
+ * exact retained connection. Explicit close drops the original descriptor.
+ */
+class ControlPortableSession private constructor(
+    val identity:Identity,
+    val activeDevices:List<String>,
+    private val retained:RetainedResourceSession,
+):Closeable {
+    companion object {
+        const val CHUNK_BYTES=CONTROL_CHUNK_BYTES
+        @JvmStatic fun writerFor(key:String):String?=try{controlWriter(key)}catch(_:IllegalArgumentException){null}
+        @JvmStatic fun open(context:Context,trust:ProviderTrust,expected:Identity,timeoutMillis:Long=40_000):Call<ControlPortableSession> =
+            openRetained(context,trust,timeoutMillis,
+                { io,pending -> startControl(io.input,io.output,expected,pending::effect) },
+                { roster,retained -> ControlPortableSession(expected,roster.toList(),retained) })
+    }
+    private fun <T> command(op:ControlOp,key:String?,bytes:ByteArray?,timeout:Long,decode:(ByteArray)->T):Call<T> =
+        retained.command(timeout){io,pending->
+            val reply=exchangeControl(io.input,io.output,op,key,bytes,pending::effect)
+            Pair(reply.map(decode),op!=ControlOp.CLOSE && (reply is Result.Ok || reply==Result.Absent))
+        }
+    fun read(key:String,timeoutMillis:Long=40_000):Call<ByteArray>{
+        require(controlWriter(key) in activeDevices)
+        return command(ControlOp.READ,key,null,timeoutMillis){it}
+    }
+    /** Keep [value] immutable until the returned call completes. No whole-chunk copy is made. */
+    fun write(key:String,value:ByteArray,timeoutMillis:Long=40_000):Call<Unit>{
+        require(controlWriter(key)==identity.local && value.size<=CHUNK_BYTES)
+        return command(ControlOp.WRITE,key,value,timeoutMillis){}
+    }
+    fun finish(timeoutMillis:Long=40_000):Call<Unit> = command(ControlOp.CLOSE,null,null,timeoutMillis){}
+    override fun close()=retained.close()
 }

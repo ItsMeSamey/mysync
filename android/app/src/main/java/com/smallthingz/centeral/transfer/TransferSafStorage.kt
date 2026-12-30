@@ -62,6 +62,8 @@ private fun copyStage(stage: File, output: java.io.OutputStream, stop: () -> Boo
 
 internal data class PreparedOutgoing(val offer: TransferOffer, val stage: File)
 internal data class SavedDocument(val uri: String, val displayName: String)
+internal data class AutomaticReceiveAttempt(val session: String, val provider: String, val generation: Long)
+internal data class AutomaticRecoveryResult(val saved: Int, val retained: Int)
 internal class PendingDocumentCommitException(val documentUri: String, cause: Throwable? = null) :
     IOException("The document save is not confirmed. It will only be checked, never automatically written again.", cause)
 
@@ -143,6 +145,50 @@ internal class SafTransferStorage(context: Context,
 
     fun receive(binding: TransferBinding): ReceiveStage = ReceiveStage(binding)
 
+    /**
+     * One startup pass over app-private incoming journals, not shared Downloads.
+     * Only an already authenticated Finish can enter allocating/allocated: the
+     * complete stage hash was verified before the first reservation checkpoint.
+     * No network session or sender completion is created by this local recovery.
+     */
+    fun recoverAutomaticReservations(owner: TransferOwner, appId: String,
+        authorize: (TransferBinding, List<AutomaticReceiveAttempt>) -> String,
+        stopped: () -> Boolean): AutomaticRecoveryResult {
+        var savedCount = 0
+        var retainedCount = 0
+        Files.newDirectoryStream(root.toPath(), "in-*").use { directories ->
+            for (entry in directories) {
+                if (stopped()) break
+                if (!entry.fileName.toString().matches(Regex("in-[0-9a-f]{64}")) ||
+                    !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
+                // Inspect identity metadata only; never touch another account's staged bytes.
+                val saved = try { readJournal(entry.resolve("journal.json").toFile()) }
+                    catch (_: Exception) { continue }
+                val identity = saved.optJSONObject("binding") ?: continue
+                if (identity.optString("local_account") != owner.accountId ||
+                    identity.optString("peer_account") != owner.accountId ||
+                    identity.optString("app_id") != appId) continue
+                val raw = saved.optJSONObject("automatic") ?: continue
+                if (raw.optString("kind") != "media" ||
+                    raw.optString("phase") !in setOf("allocating", "allocated")) continue
+                try {
+                    val binding = TransferBinding.fromJson(identity)
+                    check(entry.fileName.toString() == "in-${binding.storageKey()}")
+                    // ReceiveStage holds the original exclusive storage lock and reloads
+                    // the journal, so metadata from the directory scan is not authority.
+                    ReceiveStage(binding, recoveryOnly = true).use { stage ->
+                        if (stage.recoverAutomaticReservation(owner, appId, authorize, stopped)) savedCount++
+                    }
+                } catch (_: Exception) {
+                    // Preserve the original marker/journal on any refusal. No paths,
+                    // account identifiers or provider exception payloads enter logs.
+                    retainedCount++
+                }
+            }
+        }
+        return AutomaticRecoveryResult(savedCount, retainedCount)
+    }
+
     /** Historical receipt only: never creates a stage or rereads the user's document. */
     fun hasCommittedReceipt(binding: TransferBinding): Boolean = committedReceipt(binding) != null
 
@@ -172,8 +218,12 @@ internal class SafTransferStorage(context: Context,
         return SavedDocument(checkNotNull(uri), name)
     }
 
-    inner class ReceiveStage internal constructor(private val binding: TransferBinding) : Closeable {
-        private val directory = File(root, "in-${binding.storageKey()}").also(::privateDirectory)
+    inner class ReceiveStage internal constructor(private val binding: TransferBinding,
+        recoveryOnly: Boolean = false) : Closeable {
+        private val directory = File(root, "in-${binding.storageKey()}").also {
+            if (recoveryOnly) check(Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS))
+            else privateDirectory(it)
+        }
         private val lock = PrivateLock(directory)
         private val stage = File(directory, "stage.bin")
         private var journal: JSONObject
@@ -190,6 +240,7 @@ internal class SafTransferStorage(context: Context,
             try {
                 val journalFile = File(directory, "journal.json")
                 journal = if (journalFile.exists()) readJournal(journalFile) else {
+                    check(!recoveryOnly) { "Original recovery journal is unavailable" }
                     if (!stage.exists()) check(stage.createNewFile())
                     requirePrivateFile(stage)
                     check(stage.length() == 0L) { "Unjournaled received bytes must be preserved" }
@@ -208,6 +259,7 @@ internal class SafTransferStorage(context: Context,
                 if (destinationUri != null) requireReceiveDestination(Uri.parse(destinationUri), automatic, journal.optionalString("destination_name"))
                 requirePrivateFile(stage)
                 check(stage.length() >= nextOffset) { "Checkpoint exceeds retained private bytes" }
+                if (recoveryOnly) check(stage.length() == nextOffset) { "Original recovery stage length differs" }
                 prefix = hashPrefix(stage, nextOffset, { false })
                 check(snapshotHash(prefix) == journal.getString("prefix_sha256")) { "Checkpoint prefix changed" }
                 if (state == "commit_pending" || state == "saved") {
@@ -271,6 +323,32 @@ internal class SafTransferStorage(context: Context,
             next.getJSONArray("attempts").put(JSONObject().put("session", session).put("provider", owner.providerGeneration)
                 .put("generation", owner.accountGeneration))
             checkpoint(copyJournal().put("schema", 2).put("automatic", next))
+        }
+
+        internal fun recoverAutomaticReservation(owner: TransferOwner, appId: String,
+            authorize: (TransferBinding, List<AutomaticReceiveAttempt>) -> String,
+            stopped: () -> Boolean): Boolean {
+            checkOpen()
+            check(binding.appId == appId && binding.localAccount == owner.accountId &&
+                binding.peerAccount == owner.accountId)
+            val auto = checkedAutomatic(journal) ?: return false
+            if (auto.transferString("kind") != "media" ||
+                auto.transferString("phase") !in setOf("allocating", "allocated")) return false
+            check(nextOffset == binding.offer.size && journal.transferString("prefix_sha256") == binding.offer.sha256)
+            checkCancellation(stopped)
+            val attempts = auto.getJSONArray("attempts")
+            val original = List(attempts.length()) { i ->
+                val attempt = attempts.getJSONObject(i)
+                AutomaticReceiveAttempt(attempt.transferString("session"), attempt.transferString("provider"),
+                    attempt.transferLong("generation"))
+            }
+            val device = authorize(binding, original)
+            check(device == auto.transferString("local_device") && device != binding.peerDevice) {
+                "The original receive device changed"
+            }
+            checkCancellation(stopped)
+            finish(stopped) // Rehashes actual staged bytes before exact-row publication.
+            return true
         }
 
         fun append(offset: Long, bytes: ByteArray) {
@@ -419,8 +497,10 @@ internal class SafTransferStorage(context: Context,
                     }) ?: error("Downloads reservation unavailable")
                 }
                 val selected = mediaRow(uri, io)
-                check(selected.pending && selected.name == pendingName)
-                requireEmptyDocument(uri, io)
+                check(selected.pending && selected.name == pendingName) { "Downloads reservation identity changed" }
+                // MediaStore may register the pending row without creating its backing file.
+                // Record the exact owned URI before opening it; a read-only open of an
+                // unmaterialized row fails even though reservation succeeded.
                 autoCheckpoint("allocated", destination = uri, name = selected.name)
             }
             val uri = Uri.parse(checkNotNull(destinationUri))
@@ -428,13 +508,20 @@ internal class SafTransferStorage(context: Context,
             var phase = automaticRecord().transferString("phase")
             var verifiedInThisCall = false
             if (phase == "allocated") {
-                check(row.pending && row.name == pendingName)
-                requireEmptyDocument(uri, io); checkCancellation(stop)
-                autoCheckpoint("writing")
-                val descriptor = io.track(resolver.openFileDescriptor(uri, "wa", io.signal) ?: error("Downloads stream unavailable"))
+                check(row.pending && row.name == pendingName) { "Downloads reservation identity changed" }
+                checkCancellation(stop)
+                // Append is non-truncating and materializes a lazily inserted row. No
+                // payload effect is possible until the durable writing checkpoint.
+                // A crash after open but before that checkpoint can safely reopen the
+                // same exact pending row; reject any non-empty or irregular descriptor.
+                val descriptor = io.track(resolver.openFileDescriptor(uri, "wa", io.signal)
+                    ?: error("Downloads stream unavailable"))
                 io.track(ParcelFileDescriptor.AutoCloseOutputStream(descriptor)).use { output ->
                     val st = Os.fstat(descriptor.fileDescriptor)
-                    check(OsConstants.S_ISREG(st.st_mode) && st.st_size == 0L)
+                    check(OsConstants.S_ISREG(st.st_mode)) { "Downloads reservation is not a regular file" }
+                    check(st.st_size == 0L) { "Downloads reservation is not empty; it will not be overwritten" }
+                    checkCancellation(stop)
+                    autoCheckpoint("writing")
                     copyStage(stage, output, stop); output.flush(); syncProviderDescriptor(descriptor.fileDescriptor)
                 }
                 phase = "writing"

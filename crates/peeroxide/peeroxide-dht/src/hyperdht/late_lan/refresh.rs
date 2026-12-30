@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 use std::net::SocketAddrV4;
 
 const LIMIT: usize = crate::lan_candidates::MAX_CANDIDATES;
@@ -7,7 +6,8 @@ type Candidates = [Option<SocketAddrV4>; LIMIT];
 
 pub(super) struct ResponderValidation {
     runtime: Arc<libudx::RuntimeHandle>,
-    cache: Arc<Mutex<HashMap<String, bool>>>,
+    cache: Arc<Mutex<LocalAddressValidationCache>>,
+    network: Arc<AtomicU64>,
 }
 
 impl ResponderValidation {
@@ -15,21 +15,17 @@ impl ResponderValidation {
         Self {
             runtime: Arc::clone(&dht.runtime_handle),
             cache: Arc::clone(&dht.validated_local_addresses),
+            network: Arc::clone(&dht.network_generation),
         }
     }
 
     async fn accepts(&self, address: SocketAddrV4) -> bool {
         let host = address.ip().to_string();
-        let cached = match self.cache.lock() {
-            Ok(cache) => cache.get(&host).copied(),
-            Err(_) => return false,
-        };
-        match cached {
-            Some(accepted) => accepted,
-            None => {
-                validate_local_host(&UdxRuntime::shared(Arc::clone(&self.runtime)), &host).await
-            }
-        }
+        let generation = self.network.load(Ordering::Acquire);
+        validate_current_local_host(
+            &UdxRuntime::shared(Arc::clone(&self.runtime)),
+            &self.cache, &self.network, generation, &host,
+        ).await
     }
 }
 

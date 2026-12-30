@@ -22,22 +22,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from distribution_notices import _read_regular, _regular_file, dependency_notice_collector
-
-PACKAGE = "centeral-android-bridge"
+from android_bridge_recipe import ABIS, PACKAGE, VARIANTS, build_recipe
 LIBRARY = "libcenteral_android_bridge.so"
 SUBTREE = Path("legal/rust-jni")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-ABIS = {
-    "arm64-v8a": ("aarch64-linux-android", 2, 183),
-    "armeabi-v7a": ("armv7-linux-androideabi", 1, 40),
-    "x86": ("i686-linux-android", 1, 3),
-    "x86_64": ("x86_64-linux-android", 2, 62),
-}
-VARIANTS = {
-    "debug": ("android-debug", ["android-exit-host"]),
-    "release": ("release", ["android-exit-host"]),
-    "qa": ("android-debug", ["android-exit-host", "qa-app-id"]),
-}
 NOTICE_NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 SOURCE_SCOPE = "Main .rs, .toml, .lock and .cargo inputs in Cargo.toml, Cargo.lock, .cargo, src, crates, examples, tests and third_party"
 
@@ -48,12 +36,6 @@ def sha(content: bytes) -> str:
 
 def json_bytes(value) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
-
-
-def build_recipe(abi: str, variant: str) -> dict:
-    profile, features = VARIANTS[variant]
-    return {"abi": abi, "target": ABIS[abi][0], "package": PACKAGE, "profile": profile,
-            "features": features, "default_features": True}
 
 
 def source_fingerprint(root: Path) -> dict:
@@ -88,8 +70,8 @@ def producer(source: dict, recipe: dict, library: dict, receipt: Path | None, fr
     if (receipt is None) == (fresh_source is None):
         raise ValueError("Provide exactly one JNI origin")
     if fresh_source is not None:
-        if json.loads(_read_regular(fresh_source)) != source:
-            raise ValueError("Rust inputs changed after the fresh JNI build began")
+        if json.loads(_read_regular(fresh_source)) != {"source": source, "recipe": recipe}:
+            raise ValueError("Rust inputs changed after the fresh JNI build began, or its exact recipe differs")
         return {"kind": "fresh"}
     receipt_bytes = _read_regular(receipt)
     qualified = json.loads(receipt_bytes)
@@ -237,7 +219,7 @@ def stage(root: Path, output: Path, abi: str, variant: str, jni: Path, *,
     with tempfile.TemporaryDirectory(prefix=".rust-jni-", dir=destination.parent) as scratch:
         scratch = Path(scratch)
         collected = scratch / "assets"
-        collector.package_selected_dependency_notices(packages, collected)
+        collector.package_selected_dependency_notices(packages, collected, content_addressed=True)
         index = collected / "share/dependency-notices.json"
         rows = json.loads(_read_regular(index))
         index.unlink()
@@ -247,7 +229,7 @@ def stage(root: Path, output: Path, abi: str, variant: str, jni: Path, *,
                 row["registry_checksum"] = package["checksum"]
             for entry in row["files"]:
                 entry["bytes"] = (collected / entry["path"]).stat().st_size
-        manifest = {"format": "centeral.android-rust-jni-notices.v1",
+        manifest = {"format": "centeral.android-rust-jni-notices.v2",
                     "scope": "Locked Cargo target graph with normal and build edges, including host build inputs and proc macros. The inventory describes build inputs and is broader than a linked-code inventory.",
                     "recipe": recipe, "source": source, "producer": provenance,
                     "cargo": cargo_version, "producer_jni": library, "packages": rows}
@@ -329,24 +311,62 @@ def verify(apk: Path, assets: Path, packaged_jni: Path | None) -> None:
     subtree = assets / SUBTREE
     manifest_bytes = _read_regular(subtree / "manifest.json")
     manifest = json.loads(manifest_bytes)
-    if manifest["format"] != "centeral.android-rust-jni-notices.v1":
+    if manifest["format"] != "centeral.android-rust-jni-notices.v2":
         raise ValueError("Unrecognized Android Rust JNI notice manifest")
     prefix = f"assets/{SUBTREE.as_posix()}/"
     manifest_name = prefix + "manifest.json"
     notices = {}
-    for package in manifest["packages"]:
-        for notice in package["files"]:
-            path = Path(notice["path"])
-            if path.is_absolute() or ".." in path.parts or not path.is_relative_to("share/dependency-notices"):
-                raise ValueError(f"Invalid Rust notice path: {path}")
-            name = prefix + path.as_posix()
-            if name in notices or not isinstance(notice["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", notice["sha256"]):
-                raise ValueError(f"Invalid Rust notice hash or duplicate manifest entry: {path}")
-            notices[name] = (subtree / path, notice["bytes"], notice["sha256"])
+    original_paths = set()
+    package_ids = set()
+    packages = manifest["packages"]
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("Missing Rust JNI package notice attribution")
+    for package in packages:
+        identity = package["cargo_id"]
+        if not isinstance(identity, str) or not identity or identity in package_ids:
+            raise ValueError("Invalid or repeated Rust JNI package identity")
+        package_ids.add(identity)
+        label = sha(identity.encode())[:16]
+        files = package["files"]
+        if not isinstance(files, list) or not files:
+            raise ValueError("Missing Rust JNI package notice files")
+        for ordinal, notice in enumerate(files):
+            if set(notice) != {"path", "sha256", "bytes", "original_path", "original_filename"}:
+                raise ValueError("Invalid Rust notice attribution fields")
+            digest = notice["sha256"]
+            size = notice["bytes"]
+            filename = notice["original_filename"]
+            original = notice["original_path"]
+            if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                    or type(size) is not int or size < 0
+                    or not isinstance(filename, str) or filename in ("", ".", "..")
+                    or Path(filename).name != filename or chr(92) in filename
+                    or any(ord(c) < 32 or ord(c) == 127 for c in filename)
+                    or original != f"share/dependency-notices/{label}/{ordinal:02d}-{filename}"
+                    or original in original_paths):
+                raise ValueError("Invalid or repeated original Rust notice attribution")
+            original_paths.add(original)
+            relative = f"share/dependency-notices/sha256/{digest}"
+            if notice["path"] != relative:
+                raise ValueError("Rust notice content path differs from SHA-256")
+            name = prefix + relative
+            item = (subtree / relative, size, digest)
+            if name in notices and notices[name] != item:
+                raise ValueError("Conflicting repeated Rust notice content identity")
+            notices[name] = item
+    # Independently reject unindexed loose members, not just extra APK entries.
+    # Staged assets are generated only by the exact source-checked collector.
+    actual = {prefix + item.relative_to(subtree).as_posix()
+              for item in (subtree / "share/dependency-notices").rglob("*")
+              if not item.is_dir() or item.is_symlink()}
+    if actual != set(notices):
+        raise ValueError("Unindexed or missing staged Rust notice content")
 
     abi = manifest["recipe"]["abi"]
     producer_jni = manifest["producer_jni"]
-    if (abi not in ABIS or producer_jni["filename"] != LIBRARY
+    if abi not in ABIS or manifest["recipe"] not in [build_recipe(abi, v) for v in VARIANTS]:
+        raise ValueError("APK JNI recipe is not a current exact Android variant")
+    if (producer_jni["filename"] != LIBRARY
             or type(producer_jni["bytes"]) is not int or producer_jni["bytes"] <= 0
             or not isinstance(producer_jni["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", producer_jni["sha256"])):
         raise ValueError("Invalid producer JNI identity")
@@ -380,6 +400,10 @@ def verify(apk: Path, assets: Path, packaged_jni: Path | None) -> None:
             with _original(packaged_jni) as stream:
                 _verify_member(archive, entry, buffer, "APK JNI vs AGP packaging input",
                                size=os.fstat(stream.fileno()).st_size, original=stream, abi=abi)
+        if "android-release-pruned-jni" in manifest["recipe"]["features"]:
+            from android_jni_export_policy import verify_release_jni
+            count = verify_release_jni(archive, archive.read(entry))
+            print(f"Exact release DEX and JNI ELF native exports: {count}")
 
 
 def main() -> None:
@@ -391,16 +415,19 @@ def main() -> None:
     collect.add_argument("--jni", type=Path, required=True)
     collect.add_argument("--assets", type=Path, required=True)
     origin = collect.add_mutually_exclusive_group(required=True)
-    origin.add_argument("--fresh-source", type=Path, help="Source fingerprint recorded before the successful buildRust task")
+    origin.add_argument("--fresh-source", type=Path, help="Exact source and recipe recorded before the successful buildRust task")
     origin.add_argument("--reuse-receipt", type=Path)
-    commands.add_parser("source-fingerprint")
+    fingerprint = commands.add_parser("source-fingerprint")
+    fingerprint.add_argument("--abi", choices=ABIS, required=True)
+    fingerprint.add_argument("--variant", choices=VARIANTS, required=True)
     inspect = commands.add_parser("verify")
     inspect.add_argument("--apk", type=Path, required=True)
     inspect.add_argument("--assets", type=Path, required=True)
     inspect.add_argument("--packaged-jni", type=Path, help="AGP's actual JNI input after optional stripping")
     args = parser.parse_args()
     if args.command == "source-fingerprint":
-        print(json_bytes(source_fingerprint(ROOT)).decode(), end="")
+        print(json_bytes({"source": source_fingerprint(ROOT),
+                          "recipe": build_recipe(args.abi, args.variant)}).decode(), end="")
     elif args.command == "collect":
         print(stage(ROOT, args.assets, args.abi, args.variant, args.jni,
                     receipt=args.reuse_receipt, fresh_source=args.fresh_source))

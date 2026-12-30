@@ -430,11 +430,11 @@ fn invoke(raw: &str) -> Result<String, String> {
     }
     Ok(reply)
 }
-#[expect(
-    unsafe_code,
-    reason = "Required JNI export; implementation uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required JNI export; implementation uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeManagedSyncPeer<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

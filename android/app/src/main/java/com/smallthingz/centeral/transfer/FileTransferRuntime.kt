@@ -113,6 +113,14 @@ internal class FileTransferRuntime private constructor(context: Context) {
             else current.incomingFileReview(accountId, accountGeneration)
         }
 
+    fun originalRecovery(accountId: String, accountGeneration: Long): TransferRecovery? =
+        synchronized(retirementLock) {
+            if (admissionClosed.get() || foreground?.isActive() != true || current.retiring) null
+            else current.transfer?.recovery?.takeIf {
+                it.owner.accountId == accountId && it.owner.accountGeneration == accountGeneration
+            }
+        }
+
     fun subscribe(listener: (TransferRuntimeSnapshot) -> Unit): AutoCloseable {
         listeners += listener
         main.post { if (listener in listeners) listener(current) }
@@ -227,6 +235,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
     fun cancel(owner: TransferOwner, id: String) = action(owner) { it.cancel(id) }
     fun retrySessionClose(owner: TransferOwner, id: String) = action(owner) { it.retrySessionClose(id) }
     fun reconcile(owner: TransferOwner, id: String) = action(owner) { it.reconcile(id) }
+    fun recoverOriginal(expected: TransferRecovery) = action(expected.owner) { it.recoverOriginal(expected) }
 
     // Explicit Send/retry and authenticated automatic receives request the dataSync foreground type.
     fun send(owner: TransferOwner, uri: Uri, flags: Int, recipient: TransferRecipient) =

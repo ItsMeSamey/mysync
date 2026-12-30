@@ -143,6 +143,97 @@ class TransferSessionOperationsTest {
         assertThrows(ExecutionException::class.java) { actor.resume(ID).get(10, TimeUnit.SECONDS) }
     }
 
+    @Test fun automaticReceiverRestoresLostTerminalRetirementWithoutReplay() = fixture { f ->
+        val wire = f.transport()
+        val journal = f.journal(wire)
+        val original = f.begin(journal)
+        journal.admit(original)
+        wire.rejectOutgoing("session-1")
+        wire.loseRetireReply = true
+        assertThrows(IllegalStateException::class.java) { journal.settle(original) }
+        val replacement = f.transport()
+        val actor = f.actor(replacement, automatic = true)
+        await { actor.snapshot().canStartTransfer }
+        assertEquals(TransferPhase.Declined, actor.snapshot().entries.single().phase)
+        assertTrue(journal.retirementAcknowledged(original.id))
+        assertEquals(listOf(original.id), replacement.queried)
+        assertTrue(replacement.opened.isEmpty() && replacement.closed.isEmpty() && replacement.written.isEmpty())
+        assertNull(actor.snapshot().recovery)
+        val next = actor.send(f.sourceUri, Intent.FLAG_GRANT_READ_URI_PERMISSION, RECIPIENT).get(10, TimeUnit.SECONDS)
+        assertNotEquals(ID, next)
+        assertEquals(original.id.copy(sequence = original.id.sequence + 1), replacement.opened.single().id)
+    }
+
+    @Test fun automaticRecoveryNeverClosesOrReplaysAnUnconfirmedOriginal() = fixture { f ->
+        val wire = f.transport()
+        val journal = f.journal(wire)
+        val original = f.begin(journal)
+        journal.admit(original)
+        val replacement = f.transport()
+        val actor = f.actor(replacement, automatic = true)
+        await { actor.snapshot().recovery != null }
+        val ticket = checkNotNull(actor.snapshot().recovery)
+        assertEquals(original.id, ticket.operationId)
+        assertEquals(listOf(original.id), replacement.queried)
+        assertFalse(actor.snapshot().canStartTransfer)
+        assertThrows(ExecutionException::class.java) {
+            actor.recoverOriginal(ticket.copy(owner = ticket.owner.copy(providerGeneration = "stale"))).get(10, TimeUnit.SECONDS)
+        }
+        assertThrows(ExecutionException::class.java) {
+            actor.recoverOriginal(ticket.copy(operationId = original.id.copy(sequence = original.id.sequence + 1))).get(10, TimeUnit.SECONDS)
+        }
+        replacement.missing = true
+        assertFalse(actor.recoverOriginal(ticket).get(10, TimeUnit.SECONDS))
+        assertFalse(actor.snapshot().canStartTransfer)
+        replacement.missing = false
+        assertFalse(actor.recoverOriginal(ticket).get(10, TimeUnit.SECONDS))
+        assertTrue(replacement.closed.isEmpty() && replacement.opened.isEmpty() && replacement.written.isEmpty() && replacement.retired.isEmpty())
+        wire.rejectOutgoing("session-1")
+        assertTrue(actor.recoverOriginal(ticket).get(10, TimeUnit.SECONDS))
+        assertTrue(actor.snapshot().canStartTransfer)
+        assertEquals(listOf(original.id), replacement.retired)
+        assertNull(actor.snapshot().recovery)
+        assertThrows(ExecutionException::class.java) { actor.recoverOriginal(ticket).get(10, TimeUnit.SECONDS) }
+    }
+
+    @Test fun automaticReceiverRecoversLostRetirementInSameActor() = fixture { f ->
+        f.store.write(emptyList())
+        val wire = f.transport()
+        val actor = f.actor(wire, automatic = true)
+        await { actor.snapshot().canStartTransfer }
+        val id = actor.send(f.sourceUri, Intent.FLAG_GRANT_READ_URI_PERMISSION, RECIPIENT).get(10, TimeUnit.SECONDS)
+        val original = wire.opened.single().id
+        wire.rejectOutgoing("session-1")
+        wire.loseRetireReply = true
+        val event = wire.closedEvent("session-1", "rejected")
+        await { wire.delivered >= event && actor.snapshot().canStartTransfer }
+        assertEquals(id, actor.snapshot().entries.single().id)
+        assertEquals(TransferPhase.Declined, actor.snapshot().entries.single().phase)
+        assertEquals(listOf(original, original), wire.queried)
+        assertEquals(listOf(original), wire.retired)
+        assertEquals(1, wire.opened.size)
+        assertTrue(wire.closed.isEmpty() && wire.written.isEmpty())
+        assertNull(f.journal(wire).pending())
+        assertNull(actor.snapshot().recovery)
+    }
+
+    @Test fun automaticRecoveryWrongDeviceRetainsOriginal() = fixture { f ->
+        val wire = f.transport()
+        val journal = f.journal(wire)
+        val original = f.begin(journal)
+        journal.admit(original)
+        wire.rejectOutgoing("session-1")
+        val replacement = f.transport(device = "55".repeat(32))
+        val actor = f.actor(replacement, automatic = true)
+        await { actor.snapshot().recovery != null }
+        val ticket = checkNotNull(actor.snapshot().recovery)
+        assertFalse(actor.snapshot().canStartTransfer)
+        assertThrows(ExecutionException::class.java) { actor.recoverOriginal(ticket).get(10, TimeUnit.SECONDS) }
+        assertTrue(replacement.queried.isEmpty() && replacement.retired.isEmpty() &&
+            replacement.closed.isEmpty() && replacement.opened.isEmpty())
+        assertEquals(original.id, checkNotNull(journal.pending()).id)
+    }
+
     @Test fun ordinaryClosedOfferRemainsResumable() = sending(7) { f, actor, wire, id ->
         wire.close("session-1")
         val closed = wire.closedEvent("session-1")
@@ -1199,8 +1290,8 @@ class TransferSessionOperationsTest {
         fun begin(journal: TransferSessionOperations) = journal.begin(ID, RECIPIENT, OFFER)
         fun actor(wire: FakeTransport, clock: () -> Long = android.os.SystemClock::elapsedRealtimeNanos,
             diagnosticFactory: () -> SenderAggregate? = { null },
-            cancel: (SafTransferStorage) -> Unit = { it.cancelPendingIo() }): FileTransferController =
-            FileTransferController(context, ACCOUNT, 7, cancel, monotonicNanos = clock, diagnosticFactory = diagnosticFactory) { _, _, _ -> wire }.also { actors += it }
+            automatic: Boolean = false, cancel: (SafTransferStorage) -> Unit = { it.cancelPendingIo() }): FileTransferController =
+            FileTransferController(context, ACCOUNT, 7, cancel, monotonicNanos = clock, diagnosticFactory = diagnosticFactory, automaticReceives = automatic) { _, _, _ -> wire }.also { actors += it }
         override fun close() {
             actors.forEach { it.retire().get(10, TimeUnit.SECONDS) }
             check(root.deleteRecursively())

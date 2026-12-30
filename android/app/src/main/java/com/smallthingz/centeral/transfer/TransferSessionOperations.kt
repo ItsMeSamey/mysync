@@ -121,6 +121,30 @@ internal class TransferSessionOperations(private val queue: TransferQueueStore, 
         error("The original offer is still closing. Resolve this same operation again.")
     }
 
+    /** Automatic/explicit status recovery only. Observe the original operation,
+     * never Close an active session, replay Open, or infer terminal from absence. */
+    fun settleObservedTerminal(operation: TransferOperationIntent): Boolean {
+        requireCurrent(operation)
+        val current = checkNotNull(pending())
+        check(current.id == operation.id)
+        val value = current.json()
+        val session = try { wire.sessionOperation(current.id) } catch (failure: TransferProviderFailure) {
+            if (failure.code != "operation_retired" || !value.has("retire_provider")) throw failure
+            finishRetirement(current)
+            return true
+        } ?: return false
+        validateOwnedSession(current, session)
+        if (session.transferString("status") !in setOf("closed", "rejected")) return false
+        mutate(current) {
+            it.put("closing", true).put("observed", session)
+                .put("verified_provider", wire.owner.providerGeneration).put("terminal", true)
+                .put("retire_provider", wire.owner.providerGeneration)
+        }
+        wire.retireOperations(current.id.namespace, current.id.sequence)
+        finishRetirement(current)
+        return true
+    }
+
     /** Storage failure never becomes retirement success. Only an exact queried record can
      * authorize closure on another Provider generation; no writes or admission occur here. */
     fun closeReturnedAfterStorageFailure() {

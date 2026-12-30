@@ -13,6 +13,7 @@ import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.process.ExecOperations
@@ -45,6 +46,15 @@ abstract class StageAndroidRuntimeNotices extends DefaultTask {
     @PathSensitive(PathSensitivity.RELATIVE)
     abstract DirectoryProperty getCatalog()
 
+    @InputFile @Optional
+    abstract RegularFileProperty getMySyncClientAar()
+
+    @Input @Optional
+    abstract Property<String> getMySyncClientSha256()
+
+    @InputFile @Optional
+    abstract RegularFileProperty getMySyncClientLicense()
+
     @OutputDirectory
     abstract DirectoryProperty getAssetsDirectory()
 
@@ -56,20 +66,32 @@ abstract class StageAndroidRuntimeNotices extends DefaultTask {
         File identities = new File(temporaryDir, "runtime-archives.json")
         identities.setText(runtimeIdentities.get(), "UTF-8")
         execOperations.exec { spec ->
-            spec.commandLine(
+            def argv = [
                 python.get(), "-B", collector.get().asFile, "stage",
                 "--catalog", catalog.file("catalog.json").get().asFile,
                 "--artifacts", identities,
                 "--variant", variantName.get(),
                 "--application-id", applicationIdentifier.get(),
                 "--assets", assetsDirectory.get().asFile
-            )
+            ]
+            if (mySyncClientAar.isPresent()) {
+                argv += ["--mysync-client", mySyncClientAar.get().asFile.absolutePath,
+                         mySyncClientSha256.get(), mySyncClientLicense.get().asFile.absolutePath]
+            }
+            spec.commandLine(argv)
         }
     }
 }
 
 // The same script is applied by both app modules, from its published Main path.
 def mainRoot = buildscript.sourceFile.parentFile.parentFile
+def clientAar = providers.gradleProperty("mysyncClientAar").map { location ->
+    def declared = file(location).absoluteFile
+    if (!declared.isFile() || declared.canonicalFile != declared)
+        throw new GradleException("MySync client AAR must be an exact direct regular file")
+    declared
+}
+def clientSha = providers.gradleProperty("mysyncClientAarSha256")
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def archives = variant.runtimeConfiguration.incoming.artifactView {
         componentFilter { !(it instanceof ProjectComponentIdentifier) }
@@ -87,8 +109,15 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
         def records = resolved.collect { artifact ->
             def id = artifact.id.componentIdentifier
             if (!(id instanceof ModuleComponentIdentifier)) {
-                throw new GradleException("Android runtime artifact needs an explicit attribution coordinate: ${artifact.id}")
+                if (!clientAar.isPresent() || !clientSha.isPresent() ||
+                    !(clientSha.get() ==~ /[0-9a-f]{64}/) ||
+                    artifact.file.absoluteFile != clientAar.get() ||
+                    artifact.file.canonicalFile != clientAar.get())
+                    throw new GradleException("Android runtime artifact needs an explicit attribution coordinate: ${artifact.id}")
+                return [coordinate: "com.smallthingz.mysync:mysync-android-client:0.1.0", file: artifact.file.absolutePath]
             }
+            if ("${id.group}:${id.module}" == "com.smallthingz.mysync:mysync-android-client")
+                throw new GradleException("MySync client AAR requires its exact locally qualified identity")
             [coordinate: "${id.group}:${id.module}:${id.version}".toString(), file: artifact.file.absolutePath]
         }
         JsonOutput.toJson(records.sort { entry -> [entry.coordinate, entry.file].join("\u0000") })
@@ -103,6 +132,11 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
         python.set(providers.gradleProperty("centeralNoticePython").orElse("python3"))
         collector.fileValue(new File(mainRoot, "scripts/check_android_runtime_notices.py"))
         catalog.fileValue(new File(mainRoot, "distribution/android-runtime-notices"))
+        if (clientAar.isPresent()) {
+            mySyncClientAar.fileValue(clientAar.get())
+            mySyncClientSha256.set(clientSha)
+            mySyncClientLicense.fileValue(new File(mainRoot, "clients/android/LICENSE"))
+        }
     }
     variant.sources.assets.addGeneratedSourceDirectory(task) { it.assetsDirectory }
 }

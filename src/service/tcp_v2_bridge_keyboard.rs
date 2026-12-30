@@ -16,9 +16,26 @@ pub(in crate::service) struct KeyboardOpenResult {
     pub(in crate::service) port: u16,
     pub(in crate::service) proof: Proof,
 }
+// This receipt never leaves the verified installed service exchange. It has
+// no serializable address, port, caller id or alternate transport. The original
+// native descriptor is handed off once after the in-band proof was written.
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+pub(in crate::service) struct KeyboardDescriptorReady {
+    pub(in crate::service) proof: Proof,
+    pub(in crate::service) handoff: oneshot::Sender<super::super::retained_local_fd::RetainedLocalFdDuplex>,
+    pub(in crate::service) finished: oneshot::Receiver<Result<(), String>>,
+}
+#[derive(Clone,Copy)]
+enum OpenTransport {
+    Loopback,
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+    Descriptor,
+}
 enum Reply {
     Open(KeyboardOpenResult),
     Wake,
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+    Descriptor(KeyboardDescriptorReady),
 }
 type ReplySender = oneshot::Sender<Result<Reply, String>>;
 
@@ -75,40 +92,51 @@ impl CenteralService {
     pub(in crate::service) async fn open_keyboard_forward(
         &self,
     ) -> Result<KeyboardOpenResult, String> {
-        match self.keyboard_call("mykb", None).await? {
+        match self.keyboard_call("mykb", None, OpenTransport::Loopback).await? {
             Reply::Open(result) => Ok(result),
-            Reply::Wake => Err("keyboard result mismatch".into()),
+            _ => Err("keyboard result mismatch".into()),
         }
     }
     #[cfg(test)]
     pub(in crate::service) async fn wake_keyboard_forward(&self) -> Result<(), String> {
-        match self.keyboard_call("mykb-wake", None).await? {
+        match self.keyboard_call("mykb-wake", None, OpenTransport::Loopback).await? {
             Reply::Wake => Ok(()),
-            Reply::Open(_) => Err("keyboard result mismatch".into()),
+            _ => Err("keyboard result mismatch".into()),
         }
     }
     pub(in crate::service) async fn open_keyboard_forward_for(
         &self,
         fence: KeyboardCallFence,
     ) -> Result<KeyboardOpenResult, String> {
-        match self.keyboard_call("mykb", Some(fence)).await? {
+        match self.keyboard_call("mykb", Some(fence), OpenTransport::Loopback).await? {
             Reply::Open(result) => Ok(result),
-            Reply::Wake => Err("keyboard result mismatch".into()),
+            _ => Err("keyboard result mismatch".into()),
         }
     }
     pub(in crate::service) async fn wake_keyboard_forward_for(
         &self,
         fence: KeyboardCallFence,
     ) -> Result<(), String> {
-        match self.keyboard_call("mykb-wake", Some(fence)).await? {
+        match self.keyboard_call("mykb-wake", Some(fence), OpenTransport::Loopback).await? {
             Reply::Wake => Ok(()),
-            Reply::Open(_) => Err("keyboard result mismatch".into()),
+            _ => Err("keyboard result mismatch".into()),
+        }
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+    pub(in crate::service) async fn prepare_keyboard_descriptor_for(
+        &self,
+        fence: KeyboardCallFence,
+    ) -> Result<KeyboardDescriptorReady, String> {
+        match self.keyboard_call("mykb", Some(fence), OpenTransport::Descriptor).await? {
+            Reply::Descriptor(result) => Ok(result),
+            _ => Err("keyboard result mismatch".into()),
         }
     }
     async fn keyboard_call(
         &self,
         tunnel: &str,
         fence: Option<KeyboardCallFence>,
+        transport: OpenTransport,
     ) -> Result<Reply, String> {
         let permit = self
             .active_tunnel_relays
@@ -123,7 +151,7 @@ impl CenteralService {
         if !admission.spawn(move |admission| async move {
             let _permit = permit;
             service
-                .run_keyboard_owned(admission, reply, cancelled)
+                .run_keyboard_owned(admission, reply, cancelled, transport)
                 .await;
         }) {
             return Err("keyboard owner retired before startup".into());
@@ -140,6 +168,7 @@ impl CenteralService {
         mut admission: KeyboardAdmission,
         reply: ReplySender,
         cancelled: oneshot::Receiver<()>,
+        transport: OpenTransport,
     ) {
         let expected = admission.expected.clone();
         let mut proof = admission.take_proof();
@@ -192,6 +221,8 @@ impl CenteralService {
                     .map_err(|_| "keyboard peer generation retired")
             });
         let mut stored = false;
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+        let mut descriptor_finished = None::<oneshot::Sender<Result<(), String>>>;
         let completed = {
             let work = async {
                 let _generation_guard = generation_guard?;
@@ -229,6 +260,34 @@ impl CenteralService {
                     // boundary; a stopped owner is never held at this gate.
                     #[cfg(test)]
                     self.keyboard_test_disclosure_gate(&owner).await?;
+                    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+                    if matches!(transport, OpenTransport::Descriptor) {
+                        // No local socket is created or accepted here. The
+                        // owner-verified original PFD is already retained by
+                        // the shared service exchange and is handed to this
+                        // exact actor once after authenticated peer Ready.
+                        let (handoff, received) = oneshot::channel();
+                        let (done, finished) = oneshot::channel();
+                        {
+                            let state = self.state.lock().await;
+                            let _grant = keyboard_forward_grant(self, &state, &expected)?;
+                            if !self.keyboard_live_ready(&state, &owner) {
+                                return Err("keyboard owner retired before descriptor disclosure".into());
+                            }
+                            let proof = proof.take().ok_or("keyboard offer unavailable")?;
+                            let sender = reply.take().ok_or("keyboard caller unavailable")?;
+                            sender.send(Ok(Reply::Descriptor(KeyboardDescriptorReady {
+                                proof, handoff, finished,
+                            }))).map_err(|_| "keyboard caller retired")?;
+                            descriptor_finished = Some(done);
+                        }
+                        let socket = self.keyboard_receive_descriptor(&owner, received).await?;
+                        let outcome = self.tcp_v2_keyboard_duplex(owner.clone(), socket, incoming).await;
+                        return Ok((outcome, false));
+                    }
+                    // Keep the existing reviewed loopback actor unchanged
+                    // until the actual installed descriptor exchange is qualified.
+                    let _ = transport;
                     // Do not even create a local listener before authenticated
                     // remote Ready. Recheck grant again after actual bind and
                     // immediately before disclosing the one port/proof.
@@ -276,6 +335,8 @@ impl CenteralService {
         };
         let local_joined = outcome.confirms_join();
         let local_ok = local_joined && outcome.io_error.is_none();
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+        let descriptor_ok = local_ok && !outcome.cancelled;
         let mut settled = false;
         if stored && local_joined {
             self.tcp_v2_finish(&owner, outcome).await;
@@ -294,6 +355,20 @@ impl CenteralService {
         // the original one-operation slot before reporting Wake/failure, so
         // a caller can immediately start the next operation without a race.
         drop(admission);
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+        if let Some(sender) = descriptor_finished {
+            // This is only transport completion; the app-level TLS data ACK
+            // remains the caller's own authenticated protocol. Never report
+            // success after partial join, retirement or unresolved debt.
+            let result = if descriptor_ok && settled {
+                let state = self.state.lock().await;
+                keyboard_forward_grant(self, &state, &expected)
+                    .map(|_| ()).map_err(|_| "keyboard owner retired".into())
+            } else {
+                Err("keyboard descriptor operation unavailable or cleanup pending".into())
+            };
+            let _ = sender.send(result);
+        }
         if let Some(sender) = reply {
             let result = if wake && wake_ack && local_ok && settled {
                 // No successful wake return to a revoked/replaced selection.
@@ -345,6 +420,33 @@ impl CenteralService {
                 }
             }
         }).await.map_err(|_|"keyboard readiness timed out".to_string())?
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "android-owned-data", feature = "typed-keyboard-broker"))]
+    async fn keyboard_receive_descriptor(
+        &self,
+        owner: &Arc<Owner>,
+        received: oneshot::Receiver<super::super::retained_local_fd::RetainedLocalFdDuplex>,
+    ) -> Result<super::super::retained_local_fd::RetainedLocalFdDuplex, String> {
+        let mut stop = owner.stop.subscribe();
+        let mut remote = owner.remote.subscribe();
+        let socket = tokio::time::timeout(ACCEPT_LIMIT, async {
+            if *stop.borrow() || remote.borrow().is_some() {
+                return Err("keyboard owner retired before descriptor".to_owned());
+            }
+            tokio::select! { biased;
+                _=stopped(&mut stop)=>Err("keyboard owner retired before descriptor".into()),
+                _=remote.changed()=>Err("keyboard peer retired before descriptor".into()),
+                result=received=>result.map_err(|_|"keyboard original descriptor not transferred".into()),
+            }
+        }).await.map_err(|_| "keyboard descriptor handoff timed out")??;
+        let expected = owner.stored.keyboard_owner.as_ref().ok_or("keyboard owner unavailable")?;
+        let state = self.state.lock().await;
+        let _grant = keyboard_forward_grant(self, &state, expected)?;
+        if !self.keyboard_live_ready(&state, owner) {
+            return Err("keyboard owner retired after descriptor handoff".into());
+        }
+        socket.check_live().map_err(|_| "keyboard original descriptor retired")?;
+        Ok(socket)
     }
     async fn keyboard_accept(
         &self,
@@ -711,4 +813,165 @@ mod lifecycle_pair_tests {
             "owned native keyboard lifecycle failed"
         );
     }
+    #[cfg(all(feature="android-owned-data",feature="typed-keyboard-broker"))]
+    async fn owned_descriptor_pair() -> Result<
+        (tokio::net::UnixStream, super::super::super::retained_local_fd::RetainedLocalFdDuplex,
+         Arc<super::super::super::retained_local_fd::LocalFdRetirement>), String
+    > {
+        use super::super::super::retained_local_fd::RetainedLocalFd;
+        let (client, server) = std::os::unix::net::UnixStream::pair().map_err(err)?;
+        client.set_nonblocking(true).map_err(err)?;
+        let client = tokio::net::UnixStream::from_std(client).map_err(err)?;
+        let fd = RetainedLocalFd::new(server).map_err(err)?;
+        let token = fd.retirement();
+        let duplex = fd.into_keyboard_duplex().map_err(err)?;
+        Ok((client, duplex, token))
+    }
+
+    #[cfg(all(feature="android-owned-data",feature="typed-keyboard-broker"))]
+    async fn descriptor_eof(local: &mut tokio::net::UnixStream) -> Result<(),String> {
+        let mut b=[0];
+        match local.read(&mut b).await {
+            Ok(0)=>Ok(()),
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::BrokenPipe)=>Ok(()),
+            _=>Err("owned descriptor remained active".into()),
+        }
+    }
+
+    #[cfg(all(feature="android-owned-data",feature="typed-keyboard-broker"))]
+    async fn exercise_descriptor(pair:&mut OwnedMeshPair)->Result<(),String>{
+        pair.setup().await?;
+        let source=pair.service(0)?;
+        let left=pair.pair().side(0)?;
+        let right=pair.pair().side(1)?;
+        let peer=decode_public_key(&right.device_id)?;
+        let generation=current(&source,peer).await?;
+        let local=pair.pair().client(0,APP).await?;
+        let remote=pair.pair().client(1,APP).await?;
+        for client in [&local,&remote] {
+            client.register_app("owned descriptor fixture",vec![OFFER.into(),BARRIER.into()]).await.map_err(err)?;
+        }
+        let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.map_err(err)?;
+        remote.register_tunnel("mykb","owned descriptor peer",TunnelTransport::Tcp,"127.0.0.1",
+            listener.local_addr().map_err(err)?.port()).await.map_err(err)?;
+        let selected=test_select_keyboard_forward(&source,peer,generation,"mykb").await?;
+        let fence=selected.test_call_fence();
+        offer(&remote,&local,&left.device_id,&right.device_id,11).await?;
+
+        // Actual current owner differs by exactly one authority fact. A denied
+        // call must not consume the real current selected owner's offer.
+        let mut wrong=fence.clone();wrong.lease=0;
+        check(source.prepare_keyboard_descriptor_for(wrong).await.is_err())?;
+        let mut wrong=fence.clone();wrong.revision=wrong.revision.checked_add(1).ok_or("test revision exhausted")?;
+        check(source.prepare_keyboard_descriptor_for(wrong).await.is_err())?;
+        let mut wrong=fence.clone();wrong.principal.uid=wrong.principal.uid.checked_add(1).ok_or("test UID exhausted")?;
+        check(source.prepare_keyboard_descriptor_for(wrong).await.is_err())?;
+        let mut wrong=fence.clone();wrong.principal.signer_sha256=vec!["f".repeat(64)];
+        check(source.prepare_keyboard_descriptor_for(wrong).await.is_err())?;
+        let mut wrong=fence.clone();wrong.account=if wrong.account=="0".repeat(64) {"1".repeat(64)}else{"0".repeat(64)};
+        check(source.prepare_keyboard_descriptor_for(wrong).await.is_err())?;
+        check(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err())?;
+
+        // Exact production fenced operation, actual peer Ready and one owned
+        // AF_UNIX descriptor. No local TCP listener for the keyboard actor.
+        let ready=source.prepare_keyboard_descriptor_for(fence.clone()).await?;
+        check(ready.proof.as_ascii()==&[b'e';128])?;
+        let id=active_id(&source,"mykb").await?;
+        let(mut client,duplex,token)=owned_descriptor_pair().await?;
+        check(token.is_live())?;
+        ready.handoff.send(duplex).map_err(|_|"owned descriptor handoff failed".to_string())?;
+        let(mut host,_)=listener.accept().await.map_err(err)?;
+        let sent=b"owned original descriptor";
+        let reverse=b"delayed independent reverse";
+        let a=async{
+            client.write_all(sent).await.map_err(err)?;
+            client.shutdown().await.map_err(err)?;
+            let mut got=vec![0;reverse.len()];
+            client.read_exact(&mut got).await.map_err(err)?;
+            check(got==reverse)?;
+            descriptor_eof(&mut client).await
+        };
+        let b=async{
+            let mut got=vec![0;sent.len()];host.read_exact(&mut got).await.map_err(err)?;
+            check(got==sent)?;eof(&mut host).await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            host.write_all(reverse).await.map_err(err)?;
+            host.shutdown().await.map_err(err)?;
+            Ok::<_,String>(())
+        };
+        let(a,b)=tokio::join!(a,b);a?;b?;
+        check(matches!(ready.finished.await,Ok(Ok(()))))?;
+        drop((client,host));
+        check(!token.is_live())?;
+        settled(&source,&id).await?;test_wait_keyboard_idle(&source).await?;
+        check(source.prepare_keyboard_descriptor_for(fence.clone()).await.is_err())?;
+
+        // After Ready but before actual descriptor ownership transfer, replace
+        // selected A by a new exact selection. Stale handoff must close only
+        // its original fd; no successful receipt and no replay.
+        offer(&remote,&local,&left.device_id,&right.device_id,12).await?;
+        let ready=source.prepare_keyboard_descriptor_for(fence.clone()).await?;
+        let id=active_id(&source,"mykb").await?;
+        let(mut host,_)=listener.accept().await.map_err(err)?;
+        let(mut client,duplex,token)=owned_descriptor_pair().await?;
+        let successor=test_select_keyboard_forward(&source,peer,generation,"mykb").await?;
+        drop(ready.handoff.send(duplex));
+        descriptor_eof(&mut client).await?;eof(&mut host).await?;
+        drop((client,host));
+        check(matches!(ready.finished.await,Ok(Err(_))))?;check(!token.is_live())?;
+        settled(&source,&id).await?;test_wait_keyboard_idle(&source).await?;
+        check(source.prepare_keyboard_descriptor_for(fence.clone()).await.is_err())?;
+        let fence=successor.test_call_fence();
+
+        // Original native token retirement while both actual sockets live.
+        // A joined cancellation (no I/O error) is not a success.
+        offer(&remote,&local,&left.device_id,&right.device_id,13).await?;
+        let ready=source.prepare_keyboard_descriptor_for(fence.clone()).await?;
+        let id=active_id(&source,"mykb").await?;
+        let(mut client,duplex,token)=owned_descriptor_pair().await?;
+        ready.handoff.send(duplex).map_err(|_|"owned descriptor handoff failed".to_string())?;
+        let(mut host,_)=listener.accept().await.map_err(err)?;
+        client.write_all(&[42]).await.map_err(err)?;
+        let mut b=[0];host.read_exact(&mut b).await.map_err(err)?;check(b==[42])?;
+        token.retire();
+        descriptor_eof(&mut client).await?;eof(&mut host).await?;
+        drop((client,host));
+        check(matches!(ready.finished.await,Ok(Err(_))))?;
+        settled(&source,&id).await?;test_wait_keyboard_idle(&source).await?;
+        check(source.prepare_keyboard_descriptor_for(fence.clone()).await.is_err())?;
+
+        // Caller drops its exact one-shot handoff following real peer Ready.
+        // No original descriptor is created, no local listener, no success.
+        offer(&remote,&local,&left.device_id,&right.device_id,14).await?;
+        let ready=source.prepare_keyboard_descriptor_for(fence.clone()).await?;
+        let id=active_id(&source,"mykb").await?;
+        let(mut host,_)=listener.accept().await.map_err(err)?;
+        drop(ready.handoff);
+        eof(&mut host).await?;drop(host);
+        check(matches!(ready.finished.await,Ok(Err(_))))?;
+        settled(&source,&id).await?;test_wait_keyboard_idle(&source).await?;
+        check(source.prepare_keyboard_descriptor_for(fence).await.is_err())?;
+        Ok(())
+    }
+
+    #[cfg(all(feature="android-owned-data",feature="typed-keyboard-broker"))]
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    #[ignore="owned real paired selected descriptor half-close/retirement; no external endpoint"]
+    async fn exact_native_descriptor_half_close_original_cancel_and_stale_fence(){
+        let mut pair=OwnedMeshPair::new().expect("owned descriptor pair");
+        let result={
+            let future=exercise_descriptor(&mut pair);tokio::pin!(future);
+            let guarded=std::future::poll_fn(|cx|{
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||future.as_mut().poll(cx))){
+                    Ok(r)=>r,
+                    Err(_)=>std::task::Poll::Ready(Err("owned descriptor fixture panic".into())),
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(120),guarded).await
+        };
+        let cleanup=tokio::time::timeout(Duration::from_secs(60),pair.cleanup()).await;
+        assert!(matches!(cleanup,Ok(Ok(())))&&pair.owned_remaining().is_empty(),"owned descriptor cleanup incomplete");
+        assert!(matches!(result,Ok(Ok(()))),"owned native keyboard descriptor lifecycle failed");
+    }
+
 }

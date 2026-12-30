@@ -61,11 +61,11 @@ fn fixed(env: &mut Env<'_>, value: &JString<'_>) -> Result<String, String> {
 
 /// UI-safe scalar exact generation CAS only. No registry, JNI call, runtime,
 /// lock or filesystem. Old generations never stop a successor.
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body is safe Rust"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body is safe Rust")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeStopHandle_nativeRequestStop<
     'a,
 >(
@@ -151,11 +151,11 @@ fn allocation(
 
 macro_rules! factory_entry {
     ($name:ident,$create:expr) => {
-        #[expect(
-            unsafe_code,
-            reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+        #[cfg_attr(
+            not(feature = "android-release-pruned-jni"),
+            expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
         )]
-        #[unsafe(no_mangle)]
+        #[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
         pub extern "system" fn $name<'a>(
             mut env: EnvUnowned<'a>,
             _: JObject<'a>,
@@ -191,11 +191,11 @@ factory_entry!(
     false
 );
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeEnsure<'a>(
     mut env: EnvUnowned<'a>,
     _: JObject<'a>,
@@ -211,11 +211,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeReviewTargets<
     'a,
 >(
@@ -256,11 +256,11 @@ fn installed_receipt(
 }
 // Status only: does not bind an unentered original if the first result was
 // lost before mutation. A retired actor receipt remains original cleanup data.
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeEnsureStatus<
     'a,
 >(
@@ -275,11 +275,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
         super::java_string(env, result)
     })
 }
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeCancelUnentered<
     'a,
 >(
@@ -306,11 +306,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
 }
 // Not a joined receipt: keep every original in the registry until actual
 // native endpoint/worker and durable retirement reconciliation proves release.
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI symbol; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI symbol; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeStopAdmission<
     'a,
 >(
@@ -497,11 +497,11 @@ fn outcome(
 fn done() -> Result<String, String> {
     Ok("ok".into())
 }
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativePrepareReview<
     'a,
 >(
@@ -521,11 +521,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeReviewStatus<
     'a,
 >(
@@ -539,11 +539,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeFinalizeReview<
     'a,
 >(
@@ -558,11 +558,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeRegistrationStatus<
     'a,
 >(
@@ -576,11 +576,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeSubmitObservation<
     'a,
 >(
@@ -604,11 +604,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeRejectObservation<
     'a,
 >(
@@ -622,11 +622,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeObservationStatus<
     'a,
 >(
@@ -640,11 +640,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeAcknowledgeObservation<
     'a,
 >(
@@ -660,11 +660,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeWithdrawReview<
     'a,
 >(
@@ -689,11 +689,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeWithdrawalStatus<
     'a,
 >(
@@ -718,11 +718,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeRetirePendingReview<
     'a,
 >(
@@ -740,11 +740,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeAdmitOpen<
     'a,
 >(
@@ -770,11 +770,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeObserveJoinedOpen<
     'a,
 >(
@@ -794,11 +794,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativePublishJoinedOpen<
     'a,
 >(
@@ -822,11 +822,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeAdmitWork<
     'a,
 >(
@@ -859,11 +859,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeObserveJoinedWork<
     'a,
 >(
@@ -888,11 +888,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativePublishJoinedWork<
     'a,
 >(
@@ -922,11 +922,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeRetireSession<
     'a,
 >(
@@ -941,11 +941,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeRetireSetup<
     'a,
 >(
@@ -964,11 +964,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeObserveRetirement<
     'a,
 >(
@@ -986,11 +986,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeMayAcknowledgeRetirement<
     'a,
 >(
@@ -1014,11 +1014,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeMayAcknowledgeOpenNotAdmitted<
     'a,
 >(
@@ -1042,11 +1042,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeConfirmRetirementAck<
     'a,
 >(
@@ -1065,11 +1065,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeConfirmOpenNotAdmittedAck<
     'a,
 >(
@@ -1090,11 +1090,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeObserveOpenNotAdmitted<
     'a,
 >(
@@ -1127,11 +1127,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeJoinOriginalOwner<
     'a,
 >(
@@ -1148,11 +1148,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeOriginalJoinStatus<
     'a,
 >(
@@ -1220,11 +1220,11 @@ fn encode_session(event: Option<AndroidUploadSessionEvent>) -> Result<Vec<u8>, S
     }
     Ok(out)
 }
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeNext<'a>(
     mut env: EnvUnowned<'a>,
     _: JObject<'a>,
@@ -1266,11 +1266,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeSessionSettlementStatus<
     'a,
 >(
@@ -1288,11 +1288,11 @@ pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_
         )
     })
 }
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeAcknowledgeSessionSettlement<
     'a,
 >(
@@ -1340,11 +1340,11 @@ impl From<AndroidUploadOwnerJoinReceipt> for JoinWire {
         }
     }
 }
-#[expect(
-    unsafe_code,
-    reason = "Required dedicated JNI export; body uses safe JNI APIs"
+#[cfg_attr(
+    not(feature = "android-release-pruned-jni"),
+    expect(unsafe_code, reason = "Required dedicated JNI export; body uses safe JNI APIs")
 )]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "android-release-pruned-jni"), unsafe(no_mangle))]
 pub extern "system" fn Java_com_smallthingz_centeral_MyFmUploadNativeActorEntry_nativeReleaseJoinedOwner<
     'a,
 >(

@@ -17,6 +17,8 @@ mod actual_tests;
 #[cfg(all(test,target_os="linux",feature="mesh-core"))]
 mod abi_actual_tests;
 mod adapter;
+#[cfg(feature="android-native-specialized")]
+pub(super) mod mobile_demand;
 mod provider;
 mod reviewed;
 mod wire;
@@ -29,7 +31,7 @@ pub(super) const MODE_HOST: u8 = 9;
 pub(super) const MODE_REVIEWED: u8 = 10;
 type R<T> = Result<T, String>;
 
-pub(super) trait FolderTransport: super::local_integration::PasswordsTransport {
+pub trait FolderTransport: super::local_integration::PasswordsTransport {
     fn begin_retained(&mut self) -> std::io::Result<()>;
     fn set_frame_deadline(&mut self, deadline: Option<Instant>) -> std::io::Result<()>;
     fn retirement_signal(
@@ -88,19 +90,39 @@ impl Failure {
 #[derive(Default)]
 pub(super) struct HostRegistry {
     claimed: AtomicBool,
+    #[cfg(feature="android-native-specialized")]
+    pub(super) mobile_demand:mobile_demand::HostDemandRegistry,
 }
-struct Claim(Arc<HostRegistry>);
+struct Claim {
+    registry:Arc<HostRegistry>,
+    #[cfg(feature="android-native-specialized")]
+    mobile_identity:Option<Arc<()>>,
+}
 impl HostRegistry {
     fn claim(self: &Arc<Self>) -> R<Claim> {
         self.claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Original linked-folder host already connected".to_string())?;
-        Ok(Claim(self.clone()))
+        Ok(Claim{registry:self.clone(),
+            #[cfg(feature="android-native-specialized")]
+            mobile_identity:None})
+    }
+    #[cfg(feature="android-native-specialized")]
+    pub(super) fn has_host(&self)->bool{self.claimed.load(Ordering::Acquire)}
+    #[cfg(feature="android-native-specialized")]
+    fn claim_mobile(self:&Arc<Self>,identity:Arc<()>)->R<Claim>{
+        let mut claim=self.claim()?;
+        claim.mobile_identity=Some(identity);
+        Ok(claim)
     }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.0.claimed.store(false, Ordering::Release);
+        self.registry.claimed.store(false, Ordering::Release);
+        #[cfg(feature="android-native-specialized")]
+        if let Some(identity)=self.mobile_identity.as_ref(){
+            self.registry.mobile_demand.host_retired(identity);
+        }
     }
 }
 
@@ -303,36 +325,112 @@ pub(super) async fn serve_selected<B: Backend>(
                 wire::write_local(io, &Failure::refused(reason.clone()).response(), &[])?;
                 return Err(reason);
             }
-            let mut idle_failure = None;
-            let result = host_loop(backend, io, &owner, &mut idle_failure).await;
-            backend.release_host(&owner).await;
-            // Original host's pending exact sessions have retired before a
-            // replacement can claim; never rebind this original host.
-            drop(claim);
-            if let Some(reason) = idle_failure {
-                // No local filesystem request was in flight. A precise
-                // terminal refusal can be delivered at the idle boundary,
-                // only if the original FD is still current. If the owner
-                // actually retired or the frame failed, never reopen it.
-                io.set_frame_deadline(Some(Instant::now() + OP_LIMIT))
-                    .map_err(|_| "Original folder retirement deadline unavailable")?;
-                live(io)?;
-                wire::write_local(io, &Failure::refused(reason).response(), &[])?;
-            }
-            result
+            run_claimed_host(backend,io,&owner,claim,true).await
         }
         _ => Err("Unsupported typed folder operation".into()),
     }
 }
+async fn run_claimed_host<B:Backend>(backend:&B,io:&mut impl FolderTransport,owner:&Owner,claim:Claim,
+    emit_claim:bool)->R<()>{
+    let mut idle_failure=None;
+    let result=host_loop(backend,io,owner,&mut idle_failure,emit_claim).await;
+    backend.release_host(owner).await;
+    // Retire exact original pending sessions before letting a successor claim.
+    drop(claim);
+    if let Some(reason)=idle_failure{
+        io.set_frame_deadline(Some(Instant::now()+OP_LIMIT))
+            .map_err(|_|"Original folder retirement deadline unavailable")?;
+        live(io)?;
+        wire::write_local(io,&Failure::refused(reason).response(),&[])?;
+    }
+    result
+}
+
+#[cfg(feature="android-native-specialized")]
+fn read_mobile_claim(io:&mut impl Read)->R<String>{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Frame{kind:String,token:String}
+    let mut count=[0;4];
+    io.read_exact(&mut count).map_err(|_|"Missing original Android host demand")?;
+    let length=u32::from_be_bytes(count) as usize;
+    let mut data=[0;128];
+    if length==0||length>data.len(){return Err("Invalid Android host demand frame".into());}
+    io.read_exact(&mut data[..length]).map_err(|_|"Incomplete original Android host demand")?;
+    io.read_exact(&mut count).map_err(|_|"Incomplete original Android host demand")?;
+    if u32::from_be_bytes(count)!=0{return Err("Unexpected Android host demand raw payload".into());}
+    let frame:Frame=serde_json::from_slice(&data[..length]).map_err(|_|"Invalid Android host demand frame")?;
+    if frame.kind!="claim"||frame.token.len()!=32||
+        !frame.token.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+        return Err("Invalid Android host demand identity".into());
+    }
+    Ok(frame.token)
+}
+
+/// Android-only mode9 claim on the exact original verified installed-service
+/// descriptor. The local demand token correlates one authenticated ingress;
+/// neither the token nor the local app can supply peer/SAF authority.
+#[cfg(feature="android-native-specialized")]
+pub(super) async fn serve_mobile_host(service:super::CenteralService,io:&mut impl FolderTransport,
+    account:String,local:String,epoch:String,hosts:&Arc<HostRegistry>)->R<()>{
+    let owner=Owner{account,local};
+    owner.verify()?;live(io)?;
+    io.set_frame_deadline(Some(Instant::now()+OP_LIMIT))
+        .map_err(|_|"Original Android folder claim deadline unavailable")?;
+    let token=read_mobile_claim(io)?;
+    live(io)?;
+    let identity=Arc::new(());
+    let reserved={
+        let state=service.state.lock().await;
+        hosts.mobile_demand.reserve_claim(&service,&state,&owner,&epoch,&token,&identity,Instant::now())
+    };
+    let deadline=match reserved{
+        Ok(deadline)=>deadline,
+        Err(reason)=>{wire::write_local(io,&Failure::refused(reason.clone()).response(),&[])?;return Err(reason);}
+    };
+    let claim=match hosts.claim_mobile(identity.clone()){
+        Ok(claim)=>claim,
+        Err(reason)=>{
+            hosts.mobile_demand.host_retired(&identity);
+            wire::write_local(io,&Failure::refused(reason.clone()).response(),&[])?;return Err(reason);
+        }
+    };
+    io.begin_retained().map_err(|_|"Original retained Android host unavailable")?;
+    io.set_frame_deadline(Some(deadline)).map_err(|_|"Original Android host deadline unavailable")?;
+    let backend=adapter::ProviderBackend::new_mobile_host(service.clone(),hosts.clone());
+    if let Err(reason)=backend.claim_host(&owner,io).await{
+        wire::write_local(io,&Failure::refused(reason.clone()).response(),&[])?;
+        return Err(reason);
+    }
+    {
+        let state=service.state.lock().await;
+        if !hosts.mobile_demand.reserved_current(&service,&state,&owner,&epoch,&token,&identity,Instant::now()){
+            return Err("Original Android folder demand retired before claim".into());
+        }
+    }
+    live(io)?;
+    wire::write_local(io,&json!({"kind":"claimed"}),&[])?;
+    {
+        let state=service.state.lock().await;
+        // A local frame is not a peer success receipt: the actual original
+        // claim must still be current when native admits its FGS ACK.
+        hosts.mobile_demand.host_claimed(&service,&state,&identity,Instant::now())?;
+    }
+    run_claimed_host(&backend,io,&owner,claim,false).await
+}
+
 async fn host_loop<B: Backend>(
     backend: &B,
     io: &mut impl FolderTransport,
     owner: &Owner,
     idle_failure: &mut Option<String>,
+    emit_claim:bool,
 ) -> R<()> {
-    io.set_frame_deadline(Some(Instant::now() + OP_LIMIT))
-        .map_err(|_| "Original folder operation deadline unavailable")?;
-    wire::write_local(io, &json!({"kind":"claimed"}), &[])?;
+    if emit_claim {
+        io.set_frame_deadline(Some(Instant::now() + OP_LIMIT))
+            .map_err(|_| "Original folder operation deadline unavailable")?;
+        wire::write_local(io, &json!({"kind":"claimed"}), &[])?;
+    }
     let mut next = 0u64;
     loop {
         io.set_frame_deadline(None)
@@ -394,6 +492,24 @@ async fn host_loop<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature="android-native-specialized")]
+    #[test]
+    fn exact_android_claim_frame_bounded_original_token_only(){
+        let token="c".repeat(32);
+        let mut bytes=Vec::new();
+        wire::write_local(&mut bytes,&json!({"kind":"claim","token":token}),&[]).unwrap();
+        assert_eq!(read_mobile_claim(&mut bytes.as_slice()).unwrap(),token);
+        for (value,raw) in [
+            (json!({"kind":"claim","token":token,"peer":"foreign"}),Vec::new()),
+            (json!({"kind":"claim","token":"C".repeat(32)}),Vec::new()),
+            (json!({"kind":"claim","token":null}),Vec::new()),
+            (json!({"kind":"claim","token":token}),vec![1]),
+            (json!({"kind":"claim","token":"c".repeat(300)}),Vec::new()),
+        ]{
+            let mut frame=Vec::new();wire::write_local(&mut frame,&value,&raw).unwrap();
+            assert!(read_mobile_claim(&mut frame.as_slice()).is_err());
+        }
+    }
     #[test]
     fn singleton_releases_only_when_original_claim_drops() {
         let registry = Arc::new(HostRegistry::default());

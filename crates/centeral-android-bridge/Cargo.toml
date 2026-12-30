@@ -12,7 +12,11 @@ crate-type = ["cdylib"]
 default = []
 qa-app-id = ["centeral-streaming?/qa-app-id", "centeral/qa-app-id"]
 android-exit-host = ["centeral/android-exit-host"]
+android-native-specialized = ["centeral/android-native-specialized"]
 legacy-client-regressions = ["dep:centeral-streaming"]
+# Release R8-proven unreachable JNI names only; Rust implementations and
+# debug/QA/test exports remain. Packaging requires exact DEX/ELF agreement.
+android-release-pruned-jni = []
 
 [dependencies]
 centeral = { path = "../..", default-features = false, features = ["mesh-core", "typed-keyboard-broker", "android-owned-data"] }

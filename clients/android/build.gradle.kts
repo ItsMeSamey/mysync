@@ -11,4 +11,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
-dependencies { testImplementation("junit:junit:4.13.2") }
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    // Host-only pure wire fixtures require real JSON; no runtime dependency.
+    testImplementation("org.json:json:20260814")
+}

@@ -780,7 +780,7 @@ impl CenteralService {
     /// One-use direct selected READ Open. The original executable lease and
     /// catalog selection must be current at both durable admission and the
     /// actual original peer queue commit. No generic operation resend.
-    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-provider-owner"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
     pub(super) async fn open_native_read_selected(&self,
         operation:SessionOperationId, selected:&centeral_sdk::live_folder_catalog::ReadSelection,
         registration:&centeral_sdk::app_unregister::AppRegistrationBinding,
@@ -814,7 +814,7 @@ impl CenteralService {
             metadata,deadline,|state|owner.check_original_locked(self,state).is_ok(),admit).await
     }
 
-    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-provider-owner"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
     async fn open_native_owned_session(&self,owner:NativeSessionOwner,operation:SessionOperationId,
         device:&str,registration:&centeral_sdk::app_unregister::AppRegistrationBinding,
         local:&str,provider_generation:&str,protocol:&str,metadata:BTreeMap<String,String>,
@@ -904,14 +904,14 @@ impl CenteralService {
 
     /// Local durable retirement of an exact native read operation, including
     /// pre-accept failure. No new transport route or file access is selected.
-    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-provider-owner"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
     pub(super) async fn retire_native_read_local(&self,identity:&SessionRecord,operation:&SessionOperationId,
         registration:&centeral_sdk::app_unregister::AppRegistrationBinding,local:&str,provider_generation:&str)->Result<(),String>{
         self.retire_native_owned_local(NativeSessionOwner::ReviewedRead,identity,operation,registration,local,provider_generation).await
     }
 
     /// Close an original exact typed local session only; no replacement Open.
-    #[cfg(all(target_os="linux",feature="desktop-provider-owner"))]
+    #[cfg(any(all(target_os="linux",feature="desktop-provider-owner"),all(any(target_os="linux",target_os="android"),feature="android-native-specialized")))]
     async fn retire_native_owned_local(&self,kind:NativeSessionOwner,identity:&SessionRecord,operation:&SessionOperationId,
         registration:&centeral_sdk::app_unregister::AppRegistrationBinding,local:&str,provider_generation:&str)->Result<(),String>{
         let mut state=self.state.lock().await;

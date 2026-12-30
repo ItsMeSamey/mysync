@@ -41,6 +41,7 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         published = {
             "Cargo.toml": b'[package]\nname = "fixture-macro"\nversion = "1.0.0"\nlicense = "Apache-2.0"\n',
             "LICENSE-APACHE": self.apache,
+            "NOTICE": self.apache,  # distinct attribution, identical signed text
         }
         unpacked = registry / "src" / "fixture-index" / crate
         unpacked.mkdir(parents=True)
@@ -93,7 +94,7 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         self.assertEqual(invocation[:4], ["cargo", "tree", "--locked", "--offline"])
         self.assertEqual(invocation[invocation.index("--package") + 1], notices.PACKAGE)
         self.assertEqual(invocation[invocation.index("--target") + 1], "aarch64-linux-android")
-        self.assertEqual(invocation[invocation.index("--features") + 1], f"{notices.PACKAGE}/android-exit-host")
+        self.assertEqual(invocation[invocation.index("--features") + 1], f"{notices.PACKAGE}/android-exit-host,{notices.PACKAGE}/android-native-specialized")
         self.assertEqual(invocation[invocation.index("--edges") + 1], "normal,build")
 
     def test_selected_inputs_keep_exact_first_party_and_imported_notices(self):
@@ -109,6 +110,16 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
             self.assertNotIn(b"Historical root MIT file\n", emitted)
         self.assertEqual(packages[notices.PACKAGE]["license_expression"], "MIT")
         self.assertEqual(packages["fixture-macro"]["license_expression"], "Apache-2.0")
+        self.assertEqual(generated["format"], "centeral.android-rust-jni-notices.v2")
+        duplicate = packages["fixture-macro"]["files"]
+        self.assertEqual(len(duplicate), 2)
+        self.assertEqual({row["original_filename"] for row in duplicate}, {"LICENSE-APACHE", "NOTICE"})
+        self.assertEqual(len({row["original_path"] for row in duplicate}), 2)
+        self.assertEqual(len({row["path"] for row in duplicate}), 1)
+        self.assertEqual({row["path"] for row in duplicate},
+                         {f"share/dependency-notices/sha256/{notices.sha(self.apache)}"})
+        entry = (f"lib/arm64-v8a/{notices.LIBRARY}", self.jni.read_bytes())
+        notices.verify(self.write_apk([entry]), self.assets, self.jni)
 
     def test_wrong_profile_source_or_producer_bytes_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "match the current inputs"):
@@ -130,9 +141,32 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
             self.stage()
         self.assertEqual(path.read_bytes(), previous)
 
+    def test_old_or_other_variant_receipts_do_not_admit_specialized_bridge(self):
+        old=json.loads(self.receipt.read_bytes())
+        old["recipe"]["features"]=["android-exit-host"]
+        self.receipt.write_bytes(notices.json_bytes(old))
+        with self.assertRaisesRegex(ValueError,"match the current inputs"):
+            self.stage()
+        before=self.scratch/"before.json"
+        for proof in (self.source, {"source":self.source,"recipe":old["recipe"]},
+                      {"source":self.source,"recipe":notices.build_recipe("arm64-v8a","qa")}):
+            before.write_bytes(notices.json_bytes(proof))
+            with self.subTest(proof=proof), self.assertRaisesRegex(ValueError,"exact recipe"):
+                self.stage(fresh_source=before)
+        self.assertFalse((self.assets/notices.SUBTREE).exists())
+
+    def test_apk_rejects_old_recipe_even_if_binary_and_notice_bytes_match(self):
+        path=self.stage()
+        manifest=json.loads(path.read_bytes())
+        manifest["recipe"]["features"]=["android-exit-host"]
+        path.write_bytes(notices.json_bytes(manifest))
+        apk=self.write_apk([(f"lib/arm64-v8a/{notices.LIBRARY}",self.jni.read_bytes())])
+        with self.assertRaisesRegex(ValueError,"current exact Android variant"):
+            notices.verify(apk,self.assets,None)
+
     def test_fresh_uses_before_build_source_fingerprint(self):
         before = self.scratch / "before.json"
-        before.write_bytes(notices.json_bytes(self.source))
+        before.write_bytes(notices.json_bytes({"source":self.source,"recipe":self.recipe}))
         path = self.stage(fresh_source=before)
         self.assertEqual(json.loads(path.read_bytes())["producer"]["kind"], "fresh")
         self.rust.write_text("fn changed() {}\n")
@@ -177,7 +211,7 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         produced = self.jni.read_bytes() + bytes(2 * notices._VERIFY_CHUNK) + b"P"
         self.jni.write_bytes(produced)
         before = self.scratch / "before.json"
-        before.write_bytes(notices.json_bytes(self.source))
+        before.write_bytes(notices.json_bytes({"source":self.source,"recipe":self.recipe}))
         self.stage(fresh_source=before)
         entry = f"lib/arm64-v8a/{notices.LIBRARY}"
         apk = self.write_apk([(entry, produced), ("lib/x86/libunrelated.so", b"other owner")])
@@ -265,12 +299,19 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
     def test_streamed_notices_validate_original_digest_and_last_byte(self):
         path = self.stage()
         manifest = json.loads(path.read_bytes())
-        row = manifest["packages"][0]["files"][0]
+        row = next(package for package in manifest["packages"] if package["name"] == notices.PACKAGE)["files"][0]
         loose = path.parent / row["path"]
         entry = (f"lib/arm64-v8a/{notices.LIBRARY}", self.jni.read_bytes())
         for data in (b"", b"n" * (2 * notices._VERIFY_CHUNK) + b"Z"):
+            # Streaming fixture deliberately substitutes an exact new content
+            # identity, never an inconsistent SHA-addressed path.
+            self.assertEqual(sum(item["path"] == row["path"] for package in manifest["packages"]
+                                 for item in package["files"]), 1)
+            loose.unlink()
+            digest = notices.sha(data)
+            row.update(bytes=len(data), sha256=digest, path=f"share/dependency-notices/sha256/{digest}")
+            loose = path.parent / row["path"]
             loose.write_bytes(data)
-            row.update(bytes=len(data), sha256=notices.sha(data))
             path.write_bytes(notices.json_bytes(manifest))
             apk = self.write_apk([entry])
             with patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("whole-member read")):
@@ -281,6 +322,60 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         # Loose and APK now agree with each other, but NOT with the listed hash.
         with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
             notices.verify(self.write_apk([entry]), self.assets, None)
+
+    def test_v2_rejects_missing_or_orphan_objects_and_tampered_original_mapping(self):
+        path = self.stage()
+        original = path.read_bytes()
+        manifest = json.loads(original)
+        package_index = next(i for i, package in enumerate(manifest["packages"]) if package["name"] == "fixture-macro")
+        row = manifest["packages"][package_index]["files"][0]
+        loose = path.parent / row["path"]
+        data = loose.read_bytes()
+        jni = (f"lib/arm64-v8a/{notices.LIBRARY}", self.jni.read_bytes())
+        apk = self.write_apk([jni])
+        for change in (
+            {"original_path": "../LICENSE"},
+            {"original_filename": "other"},
+            {"original_filename": "../LICENSE"},
+            {"path": "share/dependency-notices/sha256/" + "0" * 64},
+            {"bytes": len(data)+1},
+        ):
+            tampered = json.loads(original)
+            tampered["packages"][package_index]["files"][0].update(change)
+            path.write_bytes(notices.json_bytes(tampered))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                notices.verify(self.write_apk([jni]), self.assets, self.jni)
+        path.write_bytes(original)
+        apk = self.write_apk([jni])
+        loose.unlink()
+        with self.assertRaisesRegex(ValueError, "missing staged Rust notice"):
+            notices.verify(apk, self.assets, self.jni)
+        loose.write_bytes(data)
+        orphan = loose.with_name("0" * 64)
+        orphan.write_bytes(b"unattributed object")
+        with self.assertRaisesRegex(ValueError, "Unindexed"):
+            notices.verify(apk, self.assets, self.jni)
+        orphan.unlink()
+        notices.verify(apk, self.assets, self.jni)
+        # No repeated physical ZIP object, even if duplicate bytes are
+        # identical. Multiple attributions exist only in the manifest.
+        member = "assets/legal/rust-jni/" + row["path"]
+        with zipfile.ZipFile(apk,"a") as archive:
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                archive.writestr(member,data)
+        with self.assertRaisesRegex(ValueError, "entries differ"):
+            notices.verify(apk, self.assets, self.jni)
+        # Missing physical object in APK while staged object remains intact.
+        apk = self.scratch / "missing-object.apk"
+        with zipfile.ZipFile(apk,"w") as archive:
+            archive.writestr(*jni)
+            for source in (self.assets / notices.SUBTREE).rglob("*"):
+                if source.is_file() and source != loose:
+                    archive.write(source,"assets/" + source.relative_to(self.assets).as_posix())
+        with self.assertRaisesRegex(ValueError, "entries differ"):
+            notices.verify(apk, self.assets, self.jni)
 
     def test_damaged_zip_member_crc_is_not_accepted(self):
         self.stage()

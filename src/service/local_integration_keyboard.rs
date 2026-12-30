@@ -445,6 +445,15 @@ impl KeyboardForwardOwner {
     pub(in crate::service) fn tunnel(&self) -> &str {
         &self.tunnel
     }
+    #[cfg(test)]
+    pub(in crate::service) fn test_call_fence(&self) -> KeyboardCallFence {
+        KeyboardCallFence {
+            account: self.account.clone(),
+            principal: self.principal.clone(),
+            revision: self.revision,
+            lease: self.selected_lease,
+        }
+    }
 }
 // Holds the actual selected-owner lock and original active package grant
 // across one synchronous effect; no await with either guard. The selection
@@ -692,6 +701,18 @@ impl KeyboardCallFence {
             && owner.policy.revision == self.revision
     }
 }
+/// Selected owner check without consuming an offer/proof or opening a peer
+/// stream. Exact original active policy and native selection remain authority.
+#[cfg(feature="android-native-specialized")]
+pub(super) fn check_installed_fence(service:&CenteralService,state:&ServiceState,fence:&KeyboardCallFence)->Result<(),String>{
+    let runtime=&service.local_integrations;
+    let selection=runtime.keyboard_selection.lock().map_err(|_|"keyboard selection unavailable")?;
+    let owner=selection.owner.as_ref().and_then(|owner|owner.upgrade()).ok_or("keyboard owner unavailable")?;
+    if !fence.matches(service,state,&selection,&owner){return Err("keyboard selected owner changed".into());}
+    let _grant=active_owner_grant(runtime,&owner,&fence.principal,&fence.account,"keyboard grant changed",valid_policy)?;
+    Ok(())
+}
+
 #[cfg(any(feature = "typed-keyboard-broker", test))]
 pub struct KeyboardSelectionReceipt {
     pub lease: u64,

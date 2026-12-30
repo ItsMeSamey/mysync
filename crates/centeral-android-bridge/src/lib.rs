@@ -38,6 +38,11 @@ mod myfm_upload_jni;
 mod managed_sync;
 mod native_folder_session;
 mod package_policy;
+mod resource_epoch;
+#[cfg(any(target_os="linux",target_os="android"))]
+mod typed_resource_fd;
+#[cfg(feature="android-native-specialized")]
+mod mobile_specialized;
 mod keyboard_policy;
 mod passwords_policy;
 mod resource_wake;
@@ -75,7 +80,7 @@ struct MobileRuntime {
     provider_account: Option<String>,
     swarm: Option<Arc<centeral::net::Swarm>>,
     request_shutdown: Option<watch::Sender<bool>>,
-    resource_epoch_live: Option<Arc<AtomicBool>>,
+    resource_epoch_live: Option<Arc<resource_epoch::ResourceEpochLease>>,
     // One private endpoint association; only the independent random ID leaves Rust.
     provider_generation: Option<(
         centeral_sdk::Endpoint,
@@ -322,12 +327,12 @@ impl MobileRuntime {
         self.provider = Some(provider);
         self.provider_account = Some(public_key);
         self.request_shutdown = Some(watch::channel(false).0);
-        self.resource_epoch_live = Some(Arc::new(AtomicBool::new(true)));
+        self.resource_epoch_live = Some(Arc::new(resource_epoch::ResourceEpochLease::new()));
         Ok(())
     }
 
     fn retire_resource_epoch(&self) {
-        if let Some(live)=self.resource_epoch_live.as_ref(){live.store(false,Ordering::Release);}
+        if let Some(live)=self.resource_epoch_live.as_ref(){live.retire();}
     }
 
     fn stop_provider(&mut self) -> Result<(), String> {
@@ -495,7 +500,7 @@ struct MobileRequest {
     provider_generation: String,
     files_clients: Arc<session_write::FilesClients>,
     shutdown: watch::Receiver<bool>,
-    resource_epoch_live: Option<Arc<AtomicBool>>,
+    resource_epoch_live: Option<Arc<resource_epoch::ResourceEpochLease>>,
 }
 
 struct MobileResponse {
@@ -531,7 +536,7 @@ impl Drop for MobileRuntime {
 
 impl MobileRequest {
     fn resource_epoch_is_live(&self)->bool{
-        self.resource_epoch_live.as_ref().is_some_and(|live|live.load(Ordering::Acquire)) && !*self.shutdown.borrow() && self.shutdown.has_changed().is_ok()
+        self.resource_epoch_live.as_ref().is_some_and(|live|live.is_live()) && !*self.shutdown.borrow() && self.shutdown.has_changed().is_ok()
     }
     fn execute_with_generation(
         self,
@@ -1438,7 +1443,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
         let result = rust_string(env, &app_id).and_then(|app_id| {
             let json = rust_string(env, &request_json)?;
             let request: Request =
-                serde_json::from_str(&json).map_err(|error| error.to_string())?;
+                centeral_sdk::decode_request_json(&json).map_err(|error| error.to_string())?;
             mobile_request_with_generation(mobile(), app_id, request)?.json()
         });
         java_string(env, result)
@@ -1464,7 +1469,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequestFor
             let json = rust_string(env, &request_json)?;
             let expected_account = rust_string(env, &expected_account)?;
             let request: Request =
-                serde_json::from_str(&json).map_err(|error| error.to_string())?;
+                centeral_sdk::decode_request_json(&json).map_err(|error| error.to_string())?;
             mobile_request_for_account_with_generation(
                 mobile(),
                 app_id,
@@ -1522,7 +1527,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequestFor
             let expected_account = rust_string(env, &expected_account)?;
             let expected_provider_generation = rust_string(env, &expected_provider_generation)?;
             let request: Request =
-                serde_json::from_str(&json).map_err(|error| error.to_string())?;
+                centeral_sdk::decode_request_json(&json).map_err(|error| error.to_string())?;
             let compact_files_wait = files_wait_compact_requested(&app_id, &request, &json)?;
             let result = mobile_request_for_owner_with_encoding(
                 mobile(),
@@ -1567,7 +1572,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSyncReques
             let expected_account = rust_string(env, &expected_account)?;
             let expected_provider_generation = rust_string(env, &expected_provider_generation)?;
             let request: Request =
-                serde_json::from_str(&json).map_err(|error| error.to_string())?;
+                centeral_sdk::decode_request_json(&json).map_err(|error| error.to_string())?;
             mobile_sync_request_for_owner(
                 mobile(),
                 request,
@@ -3230,7 +3235,7 @@ mod tests {
         let stale = {
             let mut guard = holder.lock().unwrap();
             let mobile = guard.as_mut().unwrap();
-            mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
+            mobile.resource_epoch_live=Some(Arc::new(resource_epoch::ResourceEpochLease::new()));
             let stale = mobile.request_context().unwrap();
             assert!(stale.resource_epoch_is_live());
             mobile.stop_provider().unwrap();
@@ -3248,7 +3253,7 @@ mod tests {
             );
             mobile.provider_account = Some(account.clone());
             mobile.request_shutdown = Some(watch::channel(false).0);
-            mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
+            mobile.resource_epoch_live=Some(Arc::new(resource_epoch::ResourceEpochLease::new()));
             assert!(mobile.request_context().unwrap().resource_epoch_is_live());
             assert!(!stale.resource_epoch_is_live());
             stale
@@ -3313,7 +3318,7 @@ mod tests {
     fn mobile_generation_response_stays_bound_to_its_captured_authenticated_endpoint() {
         let temp = TestDir::new();
         let mut mobile = local_mobile(temp.path());
-        mobile.resource_epoch_live=Some(Arc::new(AtomicBool::new(true)));
+        mobile.resource_epoch_live=Some(Arc::new(resource_epoch::ResourceEpochLease::new()));
         let captured = mobile.request_context().unwrap();
         assert!(captured.resource_epoch_is_live());
         let original_generation = captured.provider_generation.clone();

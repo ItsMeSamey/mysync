@@ -881,6 +881,100 @@ POSTLINK_RAW_FILES={"terminal","cgroup-final","cgroup-limits","host-swap-before"
     "external-observer-result.txt"}
 
 
+
+# The second producer format preserves actual cold-graph receipts rather than
+# manufacturing the older runner's source-before/source-after log filenames.
+POSTLINK_V2_ORIGINAL_RESULTS = {"terminal", "memory-before", "memory-after", "peak-after",
+    "swap-before", "swap-after", "swap-report.json", "watcher.json", "normal-feature-tree.txt",
+    "normal-metadata.json", "normal-release-artifacts.jsonl", "normal-release.stderr"}
+POSTLINK_V2_PLAN_FILES = {"mount-build.sh", "verify-archives.py", "expected-archives.json",
+    "archive-preflight.txt", "archive-expanded.txt", "graph.txt", "graph.stderr",
+    "expected-artifacts.json", "verify-release-cgu8.py", "verify-artifacts.py", "watch.py",
+    "report-swap.py", "verify-closure.py", "client-exports.txt", "run.sh", "prior-release-pins.sha256"}
+POSTLINK_RAW_FILES_V2 = POSTLINK_V2_ORIGINAL_RESULTS | {"raw-loader.txt", "raw-actual-release.json",
+    "producer-raw.sha256", "producer-plan/strict.sha256", "source-tracked-tree", "source-commit-object"} | {
+    "producer-plan/" + n for n in POSTLINK_V2_PLAN_FILES}
+
+
+def postlink_manifest_rows(manifest: Path) -> dict[str, str]:
+    rows={}
+    for line in manifest.read_text().splitlines():
+        digest,sep,name=line.partition("  ")
+        require(sep=="  " and HEX.fullmatch(digest) is not None and name and name not in rows
+                and "\\" not in name,"Invalid raw compiler manifest row")
+        rows[name]=digest
+    return rows
+
+
+def postlink_v2_source_identity(tree_file: Path, commit_file: Path, receipt: dict) -> None:
+    """Recompute actual staged tracked Git blob/tree and commit identities."""
+    def oid(kind: bytes, data: bytes) -> str:
+        return hashlib.sha1(kind+b" "+str(len(data)).encode()+b"\0"+data).hexdigest()
+    commit=commit_file.read_bytes()
+    require(oid(b"commit",commit)==receipt["source_commit"] and
+            commit.startswith(b"tree "+receipt["source_tree"].encode()+b"\n"),"V2 source commit identity differs")
+    tree={}
+    rows=tree_file.read_bytes().split(b"\0")
+    require(rows[-1]==b"" and len(rows)>1,"Invalid V2 tracked tree")
+    for row in rows[:-1]:
+        meta,sep,name=row.partition(b"\t")
+        fields=meta.split(b" ")
+        require(sep==b"\t" and len(fields)==3 and fields[0] in (b"100644",b"100755")
+                and fields[1]==b"blob" and re.fullmatch(rb"[0-9a-f]{40}",fields[2]) is not None,
+                "Invalid V2 tracked source row")
+        parts=name.split(b"/")
+        require(all(x not in (b"",b".",b"..") for x in parts),"Unsafe V2 tracked source path")
+        current=tree
+        for part in parts[:-1]:
+            current=current.setdefault(part,{})
+            require(isinstance(current,dict),"V2 tracked file/directory conflict")
+        require(parts[-1] not in current,"Duplicate V2 tracked path")
+        file=relative_pin(ROOT,name.decode("utf-8"))
+        data=file.read_bytes()
+        require(oid(b"blob",data).encode()==fields[2] and
+                bool(file.stat().st_mode&0o100)==(fields[0]==b"100755"),"V2 tracked source bytes or mode differ")
+        current[parts[-1]]=(fields[0],bytes.fromhex(fields[2].decode()))
+    def tree_oid(entries):
+        data=bytearray()
+        for name,value in sorted(entries.items(),key=lambda item:item[0]+(b"/" if isinstance(item[1],dict) else b"")):
+            mode,digest=(b"40000",bytes.fromhex(tree_oid(value))) if isinstance(value,dict) else value
+            data.extend(mode+b" "+name+b"\0"+digest)
+        return oid(b"tree",bytes(data))
+    require(tree_oid(tree)==receipt["source_tree"],"V2 recomputed source tree differs")
+
+
+def verify_postlink_v2_original(root: Path, entries: dict, receipt: dict, raw: Path, host: Path) -> None:
+    original=postlink_manifest_rows(root/"producer-raw.sha256")
+    require(set(original)=={"results/"+n for n in POSTLINK_V2_ORIGINAL_RESULTS} |
+            {"target/release/mysync","target/.rustc_info.json"},"V2 actual producer manifest paths differ")
+    require(all(original["results/"+n]==entries[n] for n in POSTLINK_V2_ORIGINAL_RESULTS)
+            and original["target/release/mysync"]==sha(raw) and original["target/.rustc_info.json"]==sha(host),
+            "V2 original producer manifest content differs")
+    plan=postlink_manifest_rows(root/"producer-plan/strict.sha256")
+    require(set(plan)==POSTLINK_V2_PLAN_FILES and all(plan[n]==entries["producer-plan/"+n] for n in plan)
+            and plan["graph.txt"]==entries["normal-feature-tree.txt"],"V2 sealed producer plan differs")
+    actual=json.loads((root/"raw-actual-release.json").read_text())
+    require(actual.get("producer_raw_manifest_sha256")==entries["producer-raw.sha256"]
+            and actual.get("producer_plan_sha256")==entries["producer-plan/strict.sha256"]
+            and actual.get("source_tracked_tree_sha256")==entries["source-tracked-tree"],"V2 raw/source plan identity differs")
+    require((root/"terminal").read_text()=="1\n" and
+            (root/"memory-before").read_bytes()==(root/"memory-after").read_bytes(),
+            "V2 original terminal/memory events differ")
+    peak=(root/"peak-after").read_text().splitlines()
+    require(len(peak)==3 and all(v.isdecimal() for v in peak) and peak[1:]==["0","0"],
+            "V2 owned scope swap/peak receipt differs")
+    report=json.loads((root/"swap-report.json").read_text())
+    watcher=json.loads((root/"watcher.json").read_text())
+    require(report.get("watcher")==watcher and watcher.get("stop_reason")=="" and
+            report.get("global_before",0)<=report.get("global_after",-1) and
+            report.get("global_delta_pages")==report["global_after"]-report["global_before"] and
+            report.get("global_delta_bytes")==report["global_delta_pages"]*watcher["page_bytes"] and
+            (root/"swap-before").read_text()==f"pswpout {report['global_before']}\n" and
+            (root/"swap-after").read_text()==f"pswpout {report['global_after']}\n",
+            "V2 host swap receipt differs")
+    postlink_v2_source_identity(root/"source-tracked-tree",root/"source-commit-object",receipt)
+
+
 def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt: dict, row: dict,
                                native_host_info: Path | None) -> None:
     """Bind actual raw compiler manifest without rewriting producer paths."""
@@ -889,15 +983,11 @@ def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt
     check(manifest,receipt["post_link_raw_manifest_sha256"])
     require(release.get("raw_manifest_sha256")==receipt["post_link_raw_manifest_sha256"],
             "Final receipt raw manifest differs")
-    entries={}
-    for line in manifest.read_text().splitlines():
-        digest,sep,name=line.partition("  ")
-        require(sep=="  " and HEX.fullmatch(digest) is not None and name and name not in entries
-                and "\\" not in name,"Invalid raw compiler manifest row")
-        entries[name]=digest
+    entries=postlink_manifest_rows(manifest)
     relative={name for name in entries if not PurePosixPath(name).is_absolute()}
     absolute=set(entries)-relative
-    require(relative==POSTLINK_RAW_FILES and len(absolute)==2,"Raw compiler manifest paths differ")
+    v2=relative==POSTLINK_RAW_FILES_V2
+    require((relative==POSTLINK_RAW_FILES or v2) and len(absolute)==2,"Raw compiler manifest paths differ")
     for name in relative:
         check(relative_pin(manifest.parent,name),entries[name])
     # Original manifest records physical producer host paths. Map only the
@@ -917,12 +1007,15 @@ def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt
             and entries["normal-feature-tree.txt"]==receipt["production_tree_sha256"]
             and entries["normal-release-artifacts.jsonl"]==receipt["release_artifacts_sha256"],
             "Actual raw manifest graph/artifact digest differs")
-    require((manifest.parent/"terminal").read_text().strip()=="1"
-            and entries["source-before"]==entries["source-after-final"]
-            and (manifest.parent/"source-before").read_text().startswith("exact source "+receipt["source_commit"]+": "),
-            "Original raw terminal/source verification differs")
+    if v2:
+        verify_postlink_v2_original(manifest.parent,entries,receipt,raw,native_host_info)
+    else:
+        require((manifest.parent/"terminal").read_text().strip()=="1"
+                and entries["source-before"]==entries["source-after-final"]
+                and (manifest.parent/"source-before").read_text().startswith("exact source "+receipt["source_commit"]+": "),
+                "Original raw terminal/source verification differs")
     actual=json.loads((manifest.parent/"raw-actual-release.json").read_text())
-    require(actual.get("format")=="mysync.normal-cgu8-raw.v1"
+    require(actual.get("format")==("mysync.normal-cgu8-raw.v2" if v2 else "mysync.normal-cgu8-raw.v1")
             and actual.get("source_commit")==receipt["source_commit"] and actual.get("source_tree")==receipt["source_tree"]
             and actual.get("raw_executable")==row["executable"] and actual.get("raw_sha256")==release.get("raw_sha256")
             and actual.get("raw_bytes")==release.get("raw_bytes") and actual.get("raw_build_id")==release.get("final_build_id")

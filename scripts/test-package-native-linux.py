@@ -381,6 +381,79 @@ class NativePackageTests(unittest.TestCase):
             bad_receipt,bad_release=bind()
             with self.assertRaises(ValueError):native.verify_postlink_provenance(raw,manifest,bad_release,bad_receipt,row,host)
 
+    def test_postlink_v2_actual_producer_schema_source_and_drift(self):
+        import hashlib
+        def oid(kind,data):
+            return hashlib.sha1(kind+b" "+str(len(data)).encode()+b"\0"+data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();record=root/"record";record.mkdir()
+            plan=record/"producer-plan";plan.mkdir();source=root/"source";source.mkdir()
+            target=root/"target";(target/"release").mkdir(parents=True)
+            raw=target/"release/mysync";raw.write_bytes(b"raw fixture")
+            host=target/".rustc_info.json";host.write_text("host probe fixture")
+            file=source/"a";file.write_bytes(b"source bytes")
+            blob=oid(b"blob",file.read_bytes());tree=oid(b"tree",b"100644 a\0"+bytes.fromhex(blob))
+            commit_bytes=b"tree "+tree.encode()+b"\n\nfixture\n";commit=oid(b"commit",commit_bytes)
+            (record/"source-tracked-tree").write_bytes(b"100644 blob "+blob.encode()+b"\ta\0")
+            (record/"source-commit-object").write_bytes(commit_bytes)
+            features=sorted(native.UNIFIED_FEATURES|native.SPECIALIZED_SOURCE_FEATURES)
+            row={"reason":"compiler-artifact","target":{"name":"mysync"},"executable":"/build/release/mysync",
+                 "fresh":False,"profile":{"test":False,"opt_level":"3"},"features":features}
+            flags={"centeral":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C linker-plugin-lto"],
+                   "mysync":["-C opt-level=3","-C codegen-units=8","-C strip=debuginfo","-C lto=thin","-C link-arg=-Wl,-z,pack-relative-relocs"]}
+            for name in native.POSTLINK_V2_ORIGINAL_RESULTS:
+                (record/name).write_text(name)
+            (record/"terminal").write_text("1\n")
+            (record/"memory-before").write_text("oom 0\n");(record/"memory-after").write_text("oom 0\n")
+            (record/"peak-after").write_text("12\n0\n0\n")
+            (record/"swap-before").write_text("pswpout 10\n");(record/"swap-after").write_text("pswpout 13\n")
+            watch={"stop_reason":"","page_bytes":4096}
+            (record/"watcher.json").write_text(json.dumps(watch))
+            (record/"swap-report.json").write_text(json.dumps({"watcher":watch,"global_before":10,"global_after":13,"global_delta_pages":3,"global_delta_bytes":12288}))
+            (record/"normal-release-artifacts.jsonl").write_text(json.dumps(row)+"\n"+json.dumps({"reason":"build-finished","success":True})+"\n")
+            (record/"normal-release.stderr").write_text("".join("Running `/toolchain/bin/rustc --crate-name "+n+" "+" ".join(f)+"`\n" for n,f in flags.items()))
+            (record/"raw-loader.txt").write_text("loader")
+            for name in native.POSTLINK_V2_PLAN_FILES:(plan/name).write_text(name)
+            (plan/"graph.txt").write_bytes((record/"normal-feature-tree.txt").read_bytes())
+            (plan/"strict.sha256").write_text("".join(native.sha(plan/n)+"  "+n+"\n" for n in sorted(native.POSTLINK_V2_PLAN_FILES)))
+            (record/"producer-raw.sha256").write_text("".join(native.sha(record/n)+"  results/"+n+"\n" for n in sorted(native.POSTLINK_V2_ORIGINAL_RESULTS))
+                +native.sha(raw)+"  target/release/mysync\n"+native.sha(host)+"  target/.rustc_info.json\n")
+            actual={"format":"mysync.normal-cgu8-raw.v2","source_commit":commit,"source_tree":tree,
+                    "raw_executable":row["executable"],"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,"raw_build_id":"a"*40,
+                    "cargo_success":True,"cargo_fresh":False,"normal_wrapper_terminal":1,"raw_symtab_present":True,
+                    "raw_dynsym_present":True,"actual_features":features,"host_info_sha256":native.sha(host),
+                    "profile_override":"profile.release.package.centeral.codegen-units=8","root_rustc_flags":flags,
+                    "cached_dependency_artifacts":0,"raw_loader_sha256":native.sha(record/"raw-loader.txt"),
+                    "producer_raw_manifest_sha256":native.sha(record/"producer-raw.sha256"),
+                    "producer_plan_sha256":native.sha(plan/"strict.sha256"),
+                    "source_tracked_tree_sha256":native.sha(record/"source-tracked-tree")}
+            (record/"raw-actual-release.json").write_text(json.dumps(actual))
+            manifest=record/"raw.sha256"
+            def seal(missing=None,duplicate=None):
+                manifest.write_text("".join(native.sha(record/n)+"  "+n+"\n" for n in sorted(native.POSTLINK_RAW_FILES_V2) if n!=missing)
+                    +native.sha(raw)+"  /actual/producer/target/release/mysync\n"+native.sha(host)+"  /actual/producer/target/.rustc_info.json\n"
+                    +(native.sha(record/duplicate)+"  "+duplicate+"\n" if duplicate else ""))
+                receipt={"source_commit":commit,"source_tree":tree,"selected_features":features,
+                         "post_link_raw_manifest_sha256":native.sha(manifest),"native_host_info_sha256":native.sha(host),
+                         "metadata_sha256":native.sha(record/"normal-metadata.json"),"production_tree_sha256":native.sha(record/"normal-feature-tree.txt"),
+                         "release_artifacts_sha256":native.sha(record/"normal-release-artifacts.jsonl")}
+                release={"raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
+                         "final_build_id":"a"*40,"profile_override":actual["profile_override"],"root_rustc_flags":flags,"cached_dependency_artifacts":0}
+                return receipt,release
+            def verify(receipt,release):
+                native.verify_postlink_provenance(raw,manifest,release,receipt,row,host)
+            with patch.object(native,"ROOT",source):
+                receipt,release=seal();verify(receipt,release)
+                for missing,duplicate in (("watcher.json",None),(None,"terminal")):
+                    with self.assertRaises(ValueError):verify(*seal(missing,duplicate))
+                receipt,release=seal()
+                with self.assertRaises(ValueError):verify({**receipt,"source_tree":"0"*40},release)
+                file.write_bytes(b"changed")
+                with self.assertRaises(ValueError):verify(receipt,release)
+                file.write_bytes(b"source bytes")
+                (record/"normal-release.stderr").write_text("forged flags")
+                with self.assertRaises(ValueError):verify(*seal())
+
     def test_postlink_never_passes_final_hash_as_actual_cargo_raw(self):
         with tempfile.TemporaryDirectory() as tmp:
             target=Path(tmp).resolve()/native.TARGET/"release";target.mkdir(parents=True)

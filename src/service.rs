@@ -5130,6 +5130,7 @@ impl CenteralService {
                     self.resource_inventory_capability.disconnect(peer, previous);
                     self.logical_history_capability.disconnect(peer, previous);
                     self.live_receipt_capability.disconnect(peer, previous);
+                    self.live_receipt_tracker.retire(*peer, previous);
                     self.retire_inventory_health(*peer, previous);
                     self.enrollment_control.disconnect(peer,previous);
                     self.file_payload_sent_hello.disconnect(peer, previous);
@@ -5153,6 +5154,7 @@ impl CenteralService {
                     self.resource_inventory_capability.disconnect(peer, *generation);
                     self.logical_history_capability.disconnect(peer, *generation);
                     self.live_receipt_capability.disconnect(peer, *generation);
+                    self.live_receipt_tracker.retire(*peer, *generation);
                     self.retire_inventory_health(*peer, *generation);
                     self.enrollment_control.disconnect(peer,*generation);
                     self.file_payload_sent_hello.disconnect(peer, *generation);

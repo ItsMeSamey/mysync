@@ -168,14 +168,36 @@ impl CenteralService {
             &&self.live_receipt_capability.supports(&target.peer,target.generation)
             &&state.resource_recovery_debt.exclusive_live_ticket(&context.peer,&context.scope,mutation_id)==context.ticket
     }
-    pub(super) async fn reopen_live_debt_context(&self,context:&Context,group_id:&str,resource:&ResourceRecord){
+    pub(super) async fn reopen_live_debt_context(&self,context:&Context,group_id:&str,resource:&ResourceRecord,folded:bool){
         let target=&context.target;let storage=storage_id(&resource.key);
         let needed={let state=self.state.lock().await;
             state.local_public_key==context.local&&scope_for(&state,group_id,resource).as_ref()==Some(&context.scope)
             &&(linked_device_for_account(&state,target.peer,&target.account)&&(!account_only_resource(resource)||self.scope_capable_target(target))
                 ||!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,&target.account,&resource.key)))
             &&state.resource_recovery_debt.should_reopen(&context.peer,Trigger::RelevantResource(&storage))};
-        if needed{let mut target=target.clone();target.sessions=false;self.reopen_exact_replay(target).await;}
+        if needed{
+            let mut target=target.clone();target.sessions=false;
+            if folded{self.schedule_folded_live_debt(target,&context.local).await;}
+            else{self.reopen_exact_replay(target).await;}
+        }
+    }
+    // Successful current live body + prior/folded debt is one useful event,
+    // not an immediate full scan per write. Existing known-failure retry stays
+    // immediate; only successful/folded work follows the quiet/max deadline.
+    async fn schedule_folded_live_debt(&self,target:PeerReplayRequest,local:&str){
+        match self.live_receipt_tracker.fold(target.clone(),local.to_owned()){
+            Ok(false)=>{},
+            Ok(true)=>if !self.spawn_live_receipt_worker(){
+                self.live_receipt_tracker.worker_unavailable();
+                self.reopen_folded_live_target(target,local).await;
+            },
+            Err(())=>self.reopen_folded_live_target(target,local).await,
+        }
+    }
+    pub(super) async fn reopen_folded_live_target(&self,target:PeerReplayRequest,local:&str){
+        let needed={let state=self.state.lock().await;state.local_public_key==local
+            &&peer_for(&state,&target).is_some_and(|peer|state.resource_recovery_debt.has_peer_debt(&peer))};
+        if needed{self.reopen_exact_replay(target).await;}
     }
     pub(super) async fn clear_verified_peer(&self,context:&PeerContext,all_attested:bool)->bool{
         let Some(ticket)=context.ticket.as_ref()else{return true};
@@ -393,7 +415,11 @@ impl CenteralService {
                     let permitted={let state=self.state.lock().await;
                         state.resources.iter().any(|x|x==resource)&&!state.pending_resource_deletions.contains(&resource.key)
                         &&(linked_device_for_account(&state,r.route.peer(),r.route.account())||(!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,r.route.account(),&resource.key))))};
-                    if permitted{self.reopen_exact_replay(PeerReplayRequest{peer:r.route.peer(),generation,account:r.route.account().into(),sessions:false}).await;}
+                    if permitted{
+                        let target=PeerReplayRequest{peer:r.route.peer(),generation,account:r.route.account().into(),sessions:false};
+                        if r.failed{self.reopen_exact_replay(target).await;}
+                        else{self.schedule_folded_live_debt(target,&report.local).await;}
+                    }
                 }
             }
         }

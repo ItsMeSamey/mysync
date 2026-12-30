@@ -1933,6 +1933,8 @@ impl<'a> From<&'a ResourceMutation> for ResourceMutationRef<'a> {
     }
 }
 
+enum ResourceRegistryCommit { Durable, VisibleUncertain(String) }
+
 enum LocalCoreInput { Encoded(Vec<u8>), Kv{key:String,value:Option<Vec<u8>>} }
 
 enum LocalFileMutation {
@@ -12456,10 +12458,23 @@ impl CenteralService {
             true
         };
         let persist_result = if account_revision_ready {
-            self.persist(&state)
-                .and_then(|_| self.confirm_inventory_state_directory_after_commit())
+            self.persist_resource_registry(&state)
         } else {
             Err("account replication revision could not be prepared".into())
+        };
+        let persist_result=match persist_result{
+            Ok(ResourceRegistryCommit::Durable)=>Ok(()),
+            Ok(ResourceRegistryCommit::VisibleUncertain(error))=>{
+                // Rename already installed this exact registry. The second
+                // barrier also failed: keep visible metadata/body and any
+                // file journal, but never emit a durable proof/resource wake.
+                if debt_rollback.is_some(){self.resource_debt_dirty.store(true,std::sync::atomic::Ordering::Release);}
+                tracing::warn!(%error,%mutation_id,"replicated mutation registry visible but directory durability unresolved");
+                drop(event_rollback);drop(account_revision_rollback);drop(state);
+                if account_changed&&account_revision_ready{self.broadcast_current_account_state().await;}
+                return;
+            }
+            Err(error)=>Err(error),
         };
         if let Err(error) = persist_result {
             if is_file_mutation {
@@ -14481,7 +14496,9 @@ impl CenteralService {
         if !metadata_committed {
             return Err("previous file mutation still requires recovery".into());
         }
-        self.persist(&state).and_then(|_|self.confirm_inventory_state_directory_after_commit())?;
+        match self.persist_resource_registry(&state)?{
+            ResourceRegistryCommit::Durable=>{},ResourceRegistryCommit::VisibleUncertain(error)=>return Err(error),
+        }
         drop(state);
         clear_file_mutation_intent(&handle)?;
         drop(_gate);
@@ -14566,6 +14583,9 @@ impl CenteralService {
     /// Keep the caller's admission guard through durable commit, then release it before
     /// notifying owners. Mesh notification takes the same mesh lock under ServiceState.
     fn persist_with_commit_guard<G>(&self, state: &ServiceState, guard: G) -> Result<(), String> {
+        self.persist_with_commit_guard_observed(state,guard).map(|_|())
+    }
+    fn persist_with_commit_guard_observed<G>(&self,state:&ServiceState,guard:G)->Result<bool,String>{
         #[cfg(all(any(target_os = "linux", windows), feature = "linux-vpn"))]
         if let Some(authority) = &self.vpn_authority {
             authority.reconcile_state(state);
@@ -14576,7 +14596,6 @@ impl CenteralService {
         }
         let result=persist_state_with_durability(&self.base_path,state,self.state_key.as_ref());
         if let Ok(confirmed)=result.as_ref(){self.resource_inventory_durability.registry_commit(*confirmed);if *confirmed{self.resource_debt_dirty.store(false,std::sync::atomic::Ordering::Release)}}
-        let result=result.map(|_|());
         drop(guard);
         if result.is_ok() {
             #[cfg(all(target_os = "android", feature = "android-exit-host"))]
@@ -14608,10 +14627,16 @@ impl CenteralService {
         result
     }
 
-    fn confirm_inventory_state_directory_after_commit(&self)->Result<(),String>{
-        sync_service_state_directory(&self.base_path)?;
-        self.resource_inventory_durability.registry_commit(true);
-        Ok(())
+    /// Called with the exact current State guard still held. The boolean
+    /// belongs to this very rename/fsync operation, never a global observation
+    /// from another caller. No duplicate fsync after successful first barrier.
+    fn persist_resource_registry(&self,state:&ServiceState)->Result<ResourceRegistryCommit,String>{
+        let first=self.persist_with_commit_guard_observed(state,())?;
+        if first{return Ok(ResourceRegistryCommit::Durable)}
+        match sync_service_state_directory(&self.base_path){
+            Ok(())=>{self.resource_inventory_durability.registry_commit(true);self.resource_debt_dirty.store(false,std::sync::atomic::Ordering::Release);Ok(ResourceRegistryCommit::Durable)},
+            Err(error)=>Ok(ResourceRegistryCommit::VisibleUncertain(error)),
+        }
     }
 
     fn persist_resource_mutation_marker(
@@ -16825,12 +16850,9 @@ impl CenteralService {
                             .or_default()
                             .insert(mutation_path.clone(), mutation_id.clone());
                         let debt_rollback=self.invalidate_resource_debt_locked(&mut state,&resource_storage_id);
-                        match self
-                            .persist(&state)
-                            .and_then(|_| self.confirm_inventory_state_directory_after_commit())
-                        {
-                            Ok(()) => true,
-                            Err(error) => {
+                        match self.persist_resource_registry(&state) {
+                            Ok(ResourceRegistryCommit::Durable) => true,
+                            Ok(ResourceRegistryCommit::VisibleUncertain(error))|Err(error) => {
                                 if debt_rollback.is_some(){self.resource_debt_dirty.store(true,std::sync::atomic::Ordering::Release);}
                                 // The intent was fsynced before Hyperdrive changed, so the
                                 // mutation remains crash-recoverable even though the large

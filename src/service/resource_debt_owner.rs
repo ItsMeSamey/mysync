@@ -90,11 +90,12 @@ impl CenteralService {
     fn persist_debt_change(&self,state:&mut ServiceState,previous:Option<resource_recovery_debt::Ledger>,clearing:bool)->bool{
         if previous.is_none()&&!self.resource_debt_dirty.load(std::sync::atomic::Ordering::Acquire){return true}
         if !self.debt_registry_available(){return false}
-        let commit=self.persist(state).and_then(|_|{
-            if self.resource_inventory_durability.confirmed(){Ok(())}else{self.confirm_inventory_state_directory_after_commit()}
-        });
-        let ok=commit.is_ok();
-        if !ok&&clearing&&let Some(previous)=previous{state.resource_recovery_debt=previous;}
+        let commit=self.persist_resource_registry(state);
+        let ok=matches!(commit,Ok(ResourceRegistryCommit::Durable));
+        // Before rename, restore prior debt. After visible-but-uncertain rename,
+        // keep the authoritative in-memory ledger and dirty status rather than
+        // overwrite the visible new registry with an older state image.
+        if matches!(commit,Err(_))&&clearing&&let Some(previous)=previous{state.resource_recovery_debt=previous;}
         // Preserve failed recorded debt in memory and retry only on an actual
         // subsequent recovery/resource event. Failed clear restores prior debt.
         self.resource_debt_dirty.store(!ok,std::sync::atomic::Ordering::Release);
@@ -157,7 +158,7 @@ impl CenteralService {
         self.persist_debt_change(&mut state,Some(old),true)
     }
     pub(super) async fn has_resource_debt(&self,peer:&PeerContext)->bool{
-        let state=self.state.lock().await;state.local_public_key==peer.local&&state.resource_recovery_debt.has_peer_debt(&peer.peer)
+        let state=self.state.lock().await;state.local_public_key==peer.local&&(state.resource_recovery_debt.has_peer_debt(&peer.peer)||self.resource_debt_dirty.load(std::sync::atomic::Ordering::Acquire))
     }
     // Exact existing authenticated routes only. No polling; called after a real
     // committed local/incoming mutation or explicitly recovered backend.

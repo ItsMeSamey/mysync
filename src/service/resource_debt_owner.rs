@@ -1,0 +1,277 @@
+//! Exact-scope local recovery ownership. Durable obligations are not network
+//! authority and transport send success is never a durable receipt.
+use super::*;
+use resource_recovery_debt::{Direction,Peer,Reason,Scope,Ticket,Trigger};
+use resource_inventory::{ReplayError,Scope as InventoryScope};
+
+#[derive(Clone)]
+pub(super) struct Context {
+    peer:Peer,scope:Scope,ticket:Option<Ticket>,
+    local:String,target:PeerReplayRequest,
+    mutation_clock:Option<u64>,kv_clock:Option<u64>,account_revision:String,group_revision:Option<String>,
+}
+#[derive(Clone)]
+pub(super) struct PeerContext {peer:Peer,ticket:Option<Ticket>,local:String,target:PeerReplayRequest,inventory_identity:Option<String>}
+#[derive(Debug, Clone,Copy,PartialEq,Eq)]
+pub(super) enum Coverage { Complete, Empty, Retired }
+
+pub(super) struct PassError {pub(super) kind:ReplayError,context:Option<Context>,tracked:bool}
+impl From<ReplayError> for PassError {fn from(kind:ReplayError)->Self{Self{kind,context:None,tracked:false}}}
+impl From<String> for PassError {fn from(value:String)->Self{ReplayError::from(value).into()}}
+impl From<&str> for PassError {fn from(value:&str)->Self{ReplayError::from(value).into()}}
+impl std::fmt::Display for PassError {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{}",self.kind)}}
+impl PassError {
+    pub(super) fn scoped(kind:ReplayError,context:Option<Context>,tracked:bool)->Self{Self{kind,context,tracked}}
+}
+pub(super) fn reason(kind:&ReplayError)->Reason{match kind{
+    ReplayError::Retired=>Reason::CommitUncertain,ReplayError::Transient(_)=>Reason::TransportExhausted,
+    ReplayError::Conflict(_)=>Reason::Conflict,ReplayError::Deferred(_)=>Reason::SemanticDeferred,
+    ReplayError::Incompatible=>Reason::Incompatible,
+}}
+fn peer_for(state:&ServiceState,target:&PeerReplayRequest)->Option<Peer>{
+    Peer::new(&state.local_public_key,&target.account,target.peer,Direction::Outbound)
+}
+fn scope_for(state:&ServiceState,group_id:&str,resource:&ResourceRecord)->Option<Scope>{
+    if !state.resources.iter().any(|r|r==resource)||state.pending_resource_deletions.contains(&resource.key){return None}
+    let owner=state.resource_owners.get(&resource_entity_id(&resource.key))?;
+    Scope::new(&storage_id(&resource.key),owner,&InventoryScope::fingerprint(resource).ok()?,group_id)
+}
+// This is a local authority/change observation only, not remote coverage.
+// Broad clear requires all resources actually attested, current full own-device
+// scope unchanged, and the exact durable debt ticket unchanged.
+fn own_inventory_identity(state:&ServiceState,target:&PeerReplayRequest)->Option<String>{
+    if !linked_device_for_account(state,target.peer,&target.account){return None}
+    let mut hash=Sha256::new();hash.update(b"mysync-debt-own-enumeration-v1\0");
+    hash.update((state.account_state_revision.len() as u64).to_be_bytes());hash.update(state.account_state_revision.as_bytes());
+    for resource in &state.resources{
+        let scope=scope_for(state,"",resource)?;
+        let encoded=serde_json::to_vec(&scope).ok()?;
+        hash.update((encoded.len() as u64).to_be_bytes());hash.update(encoded);
+        let storage=storage_id(&resource.key);
+        for clock in [state.resource_mutation_sequences.get(&storage),state.kv_revision_sequences.get(&storage)]{
+            hash.update([u8::from(clock.is_some())]);hash.update(clock.copied().unwrap_or(0).to_be_bytes());
+        }
+    }
+    hash.update((state.resources.len() as u64).to_be_bytes());Some(hex::encode(hash.finalize()))
+}
+
+impl CenteralService {
+    fn debt_registry_available(&self)->bool{self.state_key.is_some()||cfg!(test)}
+    pub(super) async fn begin_peer_debt(&self,target:&PeerReplayRequest)->Option<PeerContext>{
+        let state=self.state.lock().await;let peer=peer_for(&state,target)?;
+        let ticket=state.resource_recovery_debt.peer_ticket(&peer);
+        let identity=ticket.as_ref().and_then(|_|own_inventory_identity(&state,target));
+        Some(PeerContext{peer,ticket,local:state.local_public_key.clone(),target:target.clone(),inventory_identity:identity})
+    }
+    pub(super) async fn begin_resource_debt(&self,group_id:&str,resource:&ResourceRecord)->Option<Context>{
+        let target=self.peer_replay_target.as_ref()?;
+        let state=self.state.lock().await;self.debt_context(&state,target,group_id,resource)
+    }
+    fn debt_context(&self,state:&ServiceState,target:&PeerReplayRequest,group_id:&str,resource:&ResourceRecord)->Option<Context>{
+        let peer=peer_for(state,target)?;let scope=scope_for(state,group_id,resource)?;
+        let ticket=state.resource_recovery_debt.ticket(&peer,&scope);let storage=storage_id(&resource.key);
+        Some(Context{peer,scope,ticket,local:state.local_public_key.clone(),target:target.clone(),
+            mutation_clock:state.resource_mutation_sequences.get(&storage).copied(),kv_clock:state.kv_revision_sequences.get(&storage).copied(),
+            account_revision:state.account_state_revision.clone(),group_revision:state.group_revisions.get(group_id).cloned()})
+    }
+    fn persist_debt_change(&self,state:&mut ServiceState,previous:Option<resource_recovery_debt::Ledger>,clearing:bool)->bool{
+        if previous.is_none()&&!self.resource_debt_dirty.load(std::sync::atomic::Ordering::Acquire){return true}
+        if !self.debt_registry_available(){return false}
+        let commit=self.persist(state).and_then(|_|{
+            if self.resource_inventory_durability.confirmed(){Ok(())}else{self.confirm_inventory_state_directory_after_commit()}
+        });
+        let ok=commit.is_ok();
+        if !ok&&clearing&&let Some(previous)=previous{state.resource_recovery_debt=previous;}
+        // Preserve failed recorded debt in memory and retry only on an actual
+        // subsequent recovery/resource event. Failed clear restores prior debt.
+        self.resource_debt_dirty.store(!ok,std::sync::atomic::Ordering::Release);
+        ok
+    }
+    pub(super) async fn record_resource_failure(&self,context:&Context,reason:Reason)->bool{
+        if !self.debt_registry_available(){return false}
+        let ok={let mut state=self.state.lock().await;if state.local_public_key!=context.local{return false}
+            let old=state.resource_recovery_debt.clone();
+            let changed=match state.resource_recovery_debt.record(&context.peer,&context.scope,reason){Ok(v)=>v,Err(_)=>return false};
+            self.persist_debt_change(&mut state,changed.then_some(old),false)};
+        self.set_inventory_health(context.target.peer,context.target.generation,&context.target.account,Some(centeral_sdk::protocol::ResourceInventoryStatus::Deferred)).await;
+        ok
+    }
+    pub(super) async fn record_pass_failure(&self,peer:&PeerContext,error:&PassError){
+        if error.tracked{return}
+        if let Some(context)=&error.context{let _=self.record_resource_failure(context,reason(&error.kind)).await;return}
+        if matches!(&error.kind,ReplayError::Retired)||!self.debt_registry_available(){return}
+        let mut state=self.state.lock().await;if state.local_public_key!=peer.local{return}
+        let old=state.resource_recovery_debt.clone();
+        if let Ok(changed)=state.resource_recovery_debt.record_peer_inventory(&peer.peer,reason(&error.kind)){
+            let _=self.persist_debt_change(&mut state,changed.then_some(old),false);
+        }
+    }
+    pub(super) async fn clear_verified_resource(&self,context:&Context,group_id:&str,resource:&ResourceRecord)->bool{
+        let Some(ticket)=context.ticket.as_ref()else{return true};
+        if self.resource_debt_revision_exhausted.load(std::sync::atomic::Ordering::Acquire){return false}
+        if self.check_replay_resource(group_id,resource).await.is_err(){return false}
+        let storage=storage_id(&resource.key);let _lifecycle=self.resource_lifecycle_lock(&storage).lock_owned().await;
+        let mut state=self.state.lock().await;
+        let own=linked_device_for_account(&state,context.target.peer,&context.target.account)&&(!account_only_resource(resource)||self.scope_capable_target(&context.target));
+        let shared=!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==context.target.account));
+        if !(own||shared)||self.peer_account_id(context.target.peer)!=context.target.account||state.local_public_key!=context.local||scope_for(&state,group_id,resource).as_ref()!=Some(&context.scope)
+            ||state.account_state_revision!=context.account_revision||state.group_revisions.get(group_id)!=context.group_revision.as_ref()
+            ||state.resource_mutation_sequences.get(&storage).copied()!=context.mutation_clock
+            ||state.kv_revision_sequences.get(&storage).copied()!=context.kv_clock
+            ||!self.network.as_ref().is_some_and(|n|n.is_current_generation(&context.target.peer,context.target.generation))
+            ||!self.resource_inventory_capability.supports(&context.target.peer,context.target.generation){return false}
+        let old=state.resource_recovery_debt.clone();
+        if !state.resource_recovery_debt.clear_resource(ticket){return false}
+        self.persist_debt_change(&mut state,Some(old),true)
+    }
+    pub(super) async fn clear_verified_peer(&self,context:&PeerContext,all_attested:bool)->bool{
+        let Some(ticket)=context.ticket.as_ref()else{return true};
+        if self.resource_debt_revision_exhausted.load(std::sync::atomic::Ordering::Acquire){return false}
+        if !all_attested||context.inventory_identity.is_none()||self.check_peer_replay().await.is_err(){return false}
+        let mut state=self.state.lock().await;
+        if self.peer_account_id(context.target.peer)!=context.target.account||state.local_public_key!=context.local||own_inventory_identity(&state,&context.target)!=context.inventory_identity
+            ||!self.network.as_ref().is_some_and(|n|n.is_current_generation(&context.target.peer,context.target.generation))
+            ||!self.resource_inventory_capability.supports(&context.target.peer,context.target.generation){return false}
+        let old=state.resource_recovery_debt.clone();
+        if !state.resource_recovery_debt.clear_peer_inventory(ticket){return false}
+        self.persist_debt_change(&mut state,Some(old),true)
+    }
+    pub(super) async fn has_resource_debt(&self,peer:&PeerContext)->bool{
+        let state=self.state.lock().await;state.local_public_key==peer.local&&state.resource_recovery_debt.has_peer_debt(&peer.peer)
+    }
+    // Exact existing authenticated routes only. No polling; called after a real
+    // committed local/incoming mutation or explicitly recovered backend.
+    pub(super) async fn reopen_resource_debt(&self,resource:&ResourceRecord,backend_ready:bool){
+        let storage=storage_id(&resource.key);
+        let targets={let state=self.state.lock().await;if state.resource_recovery_debt.is_empty()||!state.resources.iter().any(|r|r==resource){return}
+            let trigger=if backend_ready{Trigger::BackendReady(&storage)}else{Trigger::RelevantResource(&storage)};
+            let mut candidates=self.linked_device_peers(&state);
+            if !account_only_resource(resource){
+                let accounts=state.groups.iter().filter(|g|g.resources.contains(&resource.key)).flat_map(|g|g.members.iter())
+                    .filter(|m|m.public_key!=state.local_public_key).filter_map(|m|decode_public_key(&m.public_key).ok()).collect::<BTreeSet<_>>();
+                for peer in self.resolve_account_transports(accounts){
+                    if candidates.iter().any(|t|t.peer==peer){continue}
+                    if let Some(generation)=self.network.as_ref().and_then(|n|n.connection_generation(&peer)){
+                        candidates.push(PeerReplayRequest{peer,generation,account:self.peer_account_id(peer),sessions:false});
+                    }
+                }
+            }
+            candidates.into_iter().filter(|target|self.resource_inventory_capability.supports(&target.peer,target.generation)
+                &&(!account_only_resource(resource)||self.scope_capable_target(target))
+                &&peer_for(&state,target).is_some_and(|peer|state.resource_recovery_debt.should_reopen(&peer,trigger))).collect::<Vec<_>>()};
+        for target in targets{self.reopen_exact_replay(target).await;}
+    }
+}
+
+#[derive(Clone)]
+enum LiveRoute { Own(PeerReplayRequest), External{peer:[u8;32],account:String,generation:Option<u64>} }
+impl LiveRoute {
+    fn peer(&self)->[u8;32]{match self{Self::Own(t)=>t.peer,Self::External{peer,..}=>*peer}}
+    fn account(&self)->&str{match self{Self::Own(t)=>&t.account,Self::External{account,..}=>account}}
+    fn generation(&self)->Option<u64>{match self{Self::Own(t)=>Some(t.generation),Self::External{generation,..}=>*generation}}
+}
+struct LiveRecipient {route:LiveRoute,peer:Option<Peer>,failed:bool,had_debt:bool}
+pub(super) struct LiveReport {local:String,owner:Option<String>,recipients:Vec<LiveRecipient>,attempted:bool}
+
+impl CenteralService {
+    pub(super) fn invalidate_resource_debt_locked(&self,state:&mut ServiceState,storage:&str)->Option<resource_recovery_debt::Ledger>{
+        if state.resource_recovery_debt.is_empty(){return None}
+        let old=state.resource_recovery_debt.clone();let account=state.local_public_key.clone();
+        match state.resource_recovery_debt.invalidate_resource(&account,storage){
+            Ok(true)=>Some(old),Ok(false)=>None,Err(_)=>{self.resource_debt_revision_exhausted.store(true,std::sync::atomic::Ordering::Release);None}
+        }
+    }
+    pub(super) async fn begin_live_report(&self,external:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,resource:&ResourceRecord)->LiveReport{
+        let state=self.state.lock().await;let local=state.local_public_key.clone();
+        let owner=state.resource_owners.get(&resource_entity_id(&resource.key)).cloned();
+        let mut recipients=Vec::with_capacity(external.len()+own.len());let storage=storage_id(&resource.key);
+        for route in own.iter().cloned().map(LiveRoute::Own).chain(external.iter().copied().map(|peer|LiveRoute::External{
+            peer,account:self.peer_account_id(peer),generation:self.network.as_ref().and_then(|n|n.connection_generation(&peer)),
+        })){
+            let identity=Peer::new(&local,route.account(),route.peer(),Direction::Outbound);
+            let had_debt=identity.as_ref().is_some_and(|p|state.resource_recovery_debt.should_reopen(p,Trigger::RelevantResource(&storage)));
+            recipients.push(LiveRecipient{route,peer:identity,failed:false,had_debt});
+        }
+        let _=group_id;
+        LiveReport{local,owner,recipients,attempted:false}
+    }
+    async fn live_send_one(&self,route:&LiveRoute,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->bool{
+        let current={let state=self.state.lock().await;state.resources.iter().any(|r|r==resource)&&!state.pending_resource_deletions.contains(&resource.key)
+            &&state.resource_owners.get(&resource_entity_id(&resource.key)).map(String::as_str)==owner};
+        if !current{return false}
+        match route{
+            LiveRoute::Own(target)=>self.send_own_device_bytes(target,bytes,requires_scope).await.is_ok(),
+            LiveRoute::External{peer,account,generation:Some(generation)}=>{
+                if requires_scope||self.peer_account_id(*peer)!=*account{return false}
+                let allowed={let state=self.state.lock().await;
+                    state.resources.iter().any(|r|r==resource)&&!state.pending_resource_deletions.contains(&resource.key)
+                    &&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==*account))};
+                if !allowed{return false}
+                if let Some(network)=self.network.as_ref(){network.send_shared_on_generation(*peer,*generation,bytes).await.is_ok()}else{false}
+            }
+            LiveRoute::External{generation:None,..}=>false,
+        }
+    }
+    pub(super) async fn send_live_resource_chunk(&self,report:&mut LiveReport,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->Result<(),String>{
+        if report.recipients.is_empty(){return Ok(())}
+        report.attempted=true;let mut sent=false;
+        let indices=report.recipients.iter().enumerate().filter_map(|(i,r)|(!r.failed).then_some(i)).collect::<Vec<_>>();
+        for batch in indices.chunks(MAX_CONCURRENT_PEER_SENDS){
+            let mut pending=batch.iter().copied().collect::<BTreeSet<_>>();let mut sends=tokio::task::JoinSet::new();
+            let resource=Arc::new((*resource).clone());let group_id:Arc<str>=Arc::from(group_id);
+            for &i in batch{let route=report.recipients[i].route.clone();let service=self.clone();let bytes=bytes.clone();
+                let group_id=group_id.clone();let resource=resource.clone();let owner=report.owner.clone();
+                sends.spawn(async move{(i,service.live_send_one(&route,owner.as_deref(),&group_id,&resource,bytes,requires_scope).await)});
+            }
+            while let Some(result)=sends.join_next().await{
+                if let Ok((i,ok))=result{pending.remove(&i);report.recipients[i].failed|=!ok;sent|=ok;}
+            }
+            for i in pending{report.recipients[i].failed=true;}
+        }
+        if sent{Ok(())}else{Err("replication transport is unavailable".into())}
+    }
+    async fn reopen_exact_replay(&self,target:PeerReplayRequest){
+        let Some(network)=self.network.as_ref()else{return};
+        if self.peer_account_id(target.peer)!=target.account||!self.peer_is_trusted(target.peer).await||!self.resource_inventory_capability.supports(&target.peer,target.generation){return}
+        let peer=target.peer;let generation=target.generation;
+        self.peer_replays.enqueue(target,||network.is_current_generation(&peer,generation));
+    }
+    pub(super) async fn finish_live_report(&self,mut report:LiveReport,group_id:&str,resource:&ResourceRecord,send_completed:bool){
+        if report.recipients.is_empty(){return}
+        if !send_completed{for r in &mut report.recipients{r.failed=true;}}
+        // One local-registry transition for actual known send failures, not a
+        // write per recipient/chunk. Successful transport is still not proof.
+        if self.debt_registry_available()&&report.recipients.iter().any(|r|r.failed){
+            // Hash exact original metadata only on a known failed delivery;
+            // successful live hot path adds no resource serialization/digest.
+            let scope=report.owner.as_deref().and_then(|owner|Scope::new(&storage_id(&resource.key),owner,&InventoryScope::fingerprint(resource).ok()?,group_id));
+            let mut state=self.state.lock().await;
+            if state.local_public_key==report.local{
+                let old=state.resource_recovery_debt.clone();let mut changed=false;
+                let reason=if report.attempted{Reason::CommitUncertain}else{Reason::SemanticDeferred};
+                for r in report.recipients.iter().filter(|r|r.failed){
+                    if let Some(peer)=r.peer.as_ref(){
+                        let result=if let Some(scope)=scope.as_ref(){state.resource_recovery_debt.record(peer,scope,reason)}else{state.resource_recovery_debt.record_peer_inventory(peer,reason)};
+                        if let Ok(v)=result{changed|=v;}
+                    }
+                }
+                let _=self.persist_debt_change(&mut state,changed.then_some(old),false);
+            }
+        }
+        for r in &report.recipients{
+            if let Some(generation)=r.route.generation(){
+                if r.failed{self.set_inventory_health(r.route.peer(),generation,r.route.account(),Some(centeral_sdk::protocol::ResourceInventoryStatus::Deferred)).await;}
+                // Reopen only this actual selected resource event and matching
+                // compatible authenticated generation; not duplicate Hello/idle.
+                if ((r.failed&&report.attempted)||r.had_debt)&&self.resource_inventory_capability.supports(&r.route.peer(),generation)
+                    &&self.network.as_ref().is_some_and(|n|n.is_current_generation(&r.route.peer(),generation))
+                    &&self.peer_account_id(r.route.peer())==r.route.account(){
+                    let permitted={let state=self.state.lock().await;
+                        state.resources.iter().any(|x|x==resource)&&!state.pending_resource_deletions.contains(&resource.key)
+                        &&(linked_device_for_account(&state,r.route.peer(),r.route.account())||(!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==r.route.account()))))};
+                    if permitted{self.reopen_exact_replay(PeerReplayRequest{peer:r.route.peer(),generation,account:r.route.account().into(),sessions:false}).await;}
+                }
+            }
+        }
+    }
+}

@@ -25,6 +25,8 @@ mod local_typed_api_integration_tests;
 mod kv_range_projection;
 mod kv_read_metadata;
 mod resource_inventory;
+mod resource_recovery_debt;
+mod resource_debt_owner;
 #[cfg(test)]
 mod kv_read_metadata_tests;
 mod vpn_host_availability;
@@ -3444,6 +3446,8 @@ struct ServiceState {
     resources: Vec<ResourceRecord>,
     #[serde(default)]
     resource_owners: BTreeMap<String, String>,
+    #[serde(default,skip_serializing_if="resource_recovery_debt::Ledger::is_empty")]
+    resource_recovery_debt: resource_recovery_debt::Ledger,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folder_advertisements: folder_read_advertisement::AdvertisementsMap,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4112,12 +4116,13 @@ impl PeerReplayTasks {
                 let result = async {
                     use centeral_sdk::protocol::ResourceInventoryStatus as InventoryStatus;
                     let delays=[2u64,8,30,120];
-                    let mut content=Err(resource_inventory::ReplayError::Deferred("resource replay not attempted".into()));
+                    let peer_debt=replay.begin_peer_debt(&request).await;
+                    let mut content=Err(resource_debt_owner::PassError::from("resource replay not attempted"));
                     let mut sessions=if request.sessions {Err("session replay not attempted".to_string())}else{Ok(())};
                     for attempt in 0..=delays.len() {
                         replay.check_peer_replay().await?;
                         if hello.as_ref().is_some_and(|ticket|!ticket.current()) {return Err("authenticated replay scope changed".into())}
-                        if attempt==0||matches!(&content,Err(resource_inventory::ReplayError::Transient(_))) {
+                        if attempt==0||matches!(&content,Err(error) if matches!(&error.kind,resource_inventory::ReplayError::Transient(_))) {
                             if replay.resource_inventory_capability.supports(&peer,generation){
                                 replay.set_inventory_health(peer,generation,&request.account,Some(InventoryStatus::Reconciling)).await;
                             }
@@ -4125,16 +4130,19 @@ impl PeerReplayTasks {
                         }
                         replay.check_peer_replay().await?;
                         if attempt==0&&sessions.is_err(){sessions=replay.replay_sessions_for_peer(peer).await;}
-                        if !matches!(&content,Err(resource_inventory::ReplayError::Transient(_)))||attempt==delays.len(){break}
+                        if !matches!(&content,Err(error) if matches!(&error.kind,resource_inventory::ReplayError::Transient(_)))||attempt==delays.len(){break}
                         replay.set_inventory_health(peer,generation,&request.account,Some(InventoryStatus::RetryWaiting)).await;
                         tokio::time::sleep(std::time::Duration::from_secs(delays[attempt])).await;
                     }
                     replay.check_peer_replay().await?;
+                    if let (Some(context),Err(error))=(&peer_debt,&content){replay.record_pass_failure(context,error).await;}
+                    let outstanding=if let Some(context)=peer_debt.as_ref(){replay.has_resource_debt(context).await}else{false};
                     if replay.resource_inventory_capability.supports(&peer,generation){
                         let status=match &content{
+                            Ok(()) if outstanding=>Some(InventoryStatus::Deferred),
                             Ok(()) if replay.inventory_had_proof(peer,generation,&request.account)=>Some(InventoryStatus::Current),
                             Ok(())=>None,
-                            Err(resource_inventory::ReplayError::Retired)=>None,
+                            Err(error) if matches!(&error.kind,resource_inventory::ReplayError::Retired)=>None,
                             Err(_)=>Some(InventoryStatus::Deferred),
                         };
                         replay.set_inventory_health(peer,generation,&request.account,status).await;
@@ -4479,6 +4487,8 @@ pub struct CenteralService {
     resource_inventory_capability: Arc<tcp_v2_capabilities::Capabilities>,
     resource_inventory_health: Arc<std::sync::Mutex<HashMap<[u8;32],resource_inventory::Health>>>,
     resource_inventory_durability: Arc<resource_inventory::Durability>,
+    resource_debt_dirty: Arc<std::sync::atomic::AtomicBool>,
+    resource_debt_revision_exhausted: Arc<std::sync::atomic::AtomicBool>,
     resource_inventory_order: Arc<Mutex<HashMap<String,resource_inventory::OrderedCore>>>,
     resource_inventory_replies: tokio::sync::broadcast::Sender<([u8;32],u64,u64,String,Vec<resource_inventory::Proof>)>,
     enrollment_control:Arc<reserved_admission::control_v1::Runtime>,
@@ -4767,7 +4777,8 @@ impl CenteralService {
             }
         }
         dirty |= prepare_account_state_revision_in_place(&mut state)?;
-        let inventory_durable=if dirty {persist_state_with_durability(&base_path,&state,state_key.as_ref())?}else{true};
+        let inventory_durable=if dirty {persist_state_with_durability(&base_path,&state,state_key.as_ref())?}
+            else if state_path(&base_path).is_file(){sync_service_state_directory(&base_path).is_ok()}else{true};
         // Preserve prior-generation uncertainty without recreating listeners
         // or sockets. Only new, explicitly admitted work can open an endpoint.
         let tcp_v2 = Arc::new(tcp_v2_bridge::Bridge::new(&state.tcp_v2_sessions));
@@ -4829,6 +4840,8 @@ impl CenteralService {
             resource_inventory_capability: Arc::default(),
             resource_inventory_health: Arc::default(),
             resource_inventory_durability: Arc::new(resource_inventory::Durability::new(inventory_durable)),
+            resource_debt_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            resource_debt_revision_exhausted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resource_inventory_order: Arc::default(),
             resource_inventory_replies: tokio::sync::broadcast::channel(64).0,
             enrollment_control:Arc::default(),
@@ -12433,6 +12446,7 @@ impl CenteralService {
         let account_changed = !resource_was_present || inserted_owner.is_some();
         debug_assert_eq!(account_changed, account_may_change);
 
+        let debt_rollback=if !core_already_applied||is_file_mutation||account_changed{self.invalidate_resource_debt_locked(&mut state,&resource_storage_id)}else{None};
         let account_revision_ready = if account_changed {
             account_revision_rollback.as_mut().is_none_or(|previous| {
                 prepare_account_state_revision_scoped(&mut state, previous, account_revision_mask)
@@ -12449,6 +12463,7 @@ impl CenteralService {
         };
         if let Err(error) = persist_result {
             if is_file_mutation {
+                if debt_rollback.is_some(){self.resource_debt_dirty.store(true,std::sync::atomic::Ordering::Release);}
                 // Hyperdrive and the fsynced intent are already the durable commit
                 // record. Keep the converged in-memory metadata and leave the intent
                 // for startup recovery instead of allocating/rewriting the previous
@@ -12467,6 +12482,7 @@ impl CenteralService {
                 return;
             }
 
+            if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
             if let Some(entity_id) = inserted_owner.as_ref() {
                 state.resource_owners.remove(entity_id);
             }
@@ -12527,6 +12543,7 @@ impl CenteralService {
         if account_changed {
             self.broadcast_current_account_state().await;
         }
+        if !core_already_applied||is_file_mutation||account_changed||!clocks_current{self.reopen_resource_debt(&canonical_resource,!clocks_current).await;}
     }
 
     // A mapping may outlive native socket retirement until its ordered disconnect
@@ -13348,6 +13365,13 @@ impl CenteralService {
         mutation_id: &str,
         mutation: ResourceMutationRef<'_>,
     ) -> Result<(), String> {
+        let mut report=if self.peer_replay_target.is_none(){Some(self.begin_live_report(peers,own,group_id,resource).await)}else{None};
+        let result=self.send_resource_mutation_frame_inner(peers,own,group_id,resource,mutation_id,mutation,report.as_mut()).await;
+        if let Some(report)=report{self.finish_live_report(report,group_id,resource,result.is_ok()).await;}
+        result
+    }
+    async fn send_resource_mutation_frame_inner(&self,peers:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,
+        resource:&ResourceRecord,mutation_id:&str,mutation:ResourceMutationRef<'_>,mut report:Option<&mut resource_debt_owner::LiveReport>)->Result<(),String>{
         self.check_replay_resource(group_id, resource).await?;
         let requires_scope = account_only_resource(resource);
         let (peers, own) = if requires_scope && !peers.is_empty() {
@@ -13397,7 +13421,8 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            return self.send_replication_bytes(peers, own, bytes, false, requires_scope).await;
+            return if let Some(report)=report.as_deref_mut(){self.send_live_resource_chunk(report,group_id,resource,bytes,requires_scope).await}
+            else{self.send_replication_bytes(peers,own,bytes,false,requires_scope).await};
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -13423,7 +13448,8 @@ impl CenteralService {
                 )
                 .await?;
             self.check_replay_resource(group_id, resource).await?;
-            self.send_replication_bytes(peers, own, bytes, false, requires_scope).await?;
+            if let Some(report)=report.as_deref_mut(){self.send_live_resource_chunk(report,group_id,resource,bytes,requires_scope).await?;}
+            else{self.send_replication_bytes(peers,own,bytes,false,requires_scope).await?;}
         }
         Ok(())
     }
@@ -13743,15 +13769,17 @@ impl CenteralService {
         Ok(())
     }
 
-    async fn sync_peer_now(&self, peer: [u8; 32]) -> Result<(), resource_inventory::ReplayError> {
+    async fn sync_peer_now(&self, peer: [u8; 32]) -> Result<(), resource_debt_owner::PassError> {
         self.check_peer_replay().await?;
         let mut incomplete = false;
         let mut inventory_debt=None;
+        let peer_debt=if let Some(target)=&self.peer_replay_target{self.begin_peer_debt(target).await}else{None};
+        let mut all_attested;
         if let Some(target)=self.peer_replay_target.as_ref() {
             match self.resource_inventory_capability.observed(&peer) {
                 Some((generation,true)) if generation==target.generation=>{},
-                Some((generation,false)) if generation==target.generation=>return Err("incompatible peer: durable resource inventory protocol required".into()),
-                _=>return Err(resource_inventory::ReplayError::Retired),
+                Some((generation,false)) if generation==target.generation=>return Err(resource_inventory::ReplayError::Incompatible.into()),
+                _=>return Err(resource_inventory::ReplayError::Retired.into()),
             }
         }
         let public_key = self.peer_account_id(peer);
@@ -13846,6 +13874,7 @@ impl CenteralService {
             }
         }
 
+        all_attested=!resource_keys.is_empty();
         let mut replay_budget = 0;
         if own_device&&self.peer_replay_target.as_ref().is_some_and(|t|!self.scope_capable_target(t)) {
             incomplete|=self.state.lock().await.resources.iter().any(account_only_resource);
@@ -13885,16 +13914,46 @@ impl CenteralService {
                     }
                 })
             }) else {
-                continue;
+                all_attested=false;continue;
             };
 
-            match resource.kind {
-                ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => {
-                    if let Err(error)=self.sync_core_resource_to_peer(peer,&group_id,&resource,&mut replay_budget).await {
-                        resource_inventory::retain_debt(&mut inventory_debt,error)?;
-                    }
+            let debt_context=self.begin_resource_debt(&group_id,&resource).await;
+            let result=match resource.kind{
+                ResourceKind::KeyValue|ResourceKind::AppendOnlyLog=>self.sync_core_resource_to_peer(peer,&group_id,&resource,&mut replay_budget).await,
+                ResourceKind::Hyperdrive|ResourceKind::BlobStore=>self.sync_file_resource_to_peer(peer,&group_id,&resource).await,
+            };
+            match result{
+                Ok(resource_debt_owner::Coverage::Complete)=>{
+                    if let Some(context)=debt_context.as_ref(){let _=self.clear_verified_resource(context,&group_id,&resource).await;}
                 }
-                ResourceKind::Hyperdrive | ResourceKind::BlobStore => {
+                Ok(resource_debt_owner::Coverage::Empty)=>all_attested=false,
+                Ok(resource_debt_owner::Coverage::Retired)=>{
+                    all_attested=false;
+                    let state=self.state.lock().await;
+                    if !state.pending_resource_deletions.contains(&resource.key)&&state.resources.iter().any(|r|r.key==resource.key)
+                        &&(linked_device_for_account(&state,peer,&public_key)||state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==public_key))){incomplete=true;}
+                }
+                Err(error)=>{
+                    all_attested=false;
+                    if matches!(&error,resource_inventory::ReplayError::Transient(_)|resource_inventory::ReplayError::Retired){
+                        return Err(resource_debt_owner::PassError::scoped(error,debt_context,false))
+                    }
+                    let tracked=if let Some(context)=debt_context.as_ref(){let _=self.record_resource_failure(context,resource_debt_owner::reason(&error)).await;true}else{false};
+                    if inventory_debt.is_none(){inventory_debt=Some(resource_debt_owner::PassError::scoped(error,debt_context,tracked));}
+                }
+            }
+        }
+        if let Some(error)=inventory_debt{return Err(error)}
+        if incomplete {
+            return Err("peer replay could not reconcile every current resource".into());
+        }
+        if let Some(context)=peer_debt.as_ref(){let _=self.clear_verified_peer(context,all_attested).await;}
+        Ok(())
+    }
+
+    async fn sync_file_resource_to_peer(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord)->Result<resource_debt_owner::Coverage,resource_inventory::ReplayError>{
+        let mut resource_incomplete=false;let mut resource_debt=None;let mut proof_seen=false;
+
                     let resource_storage_id = storage_id(&resource.key);
                     let backend_path = self.resource_path(&resource.key);
                     if let Ok(path_count) = self
@@ -13912,10 +13971,10 @@ impl CenteralService {
                                 .await
                             {
                                 Ok(paths) => paths,
-                                Err(_) => { incomplete = true; break; },
+                                Err(_) => { resource_incomplete = true; break; },
                             };
                             if paths.is_empty() {
-                                incomplete = true;
+                                resource_incomplete = true;
                                 break;
                             }
                             let page_len = paths.len();
@@ -13923,15 +13982,15 @@ impl CenteralService {
                             for path in paths {
                                 let path = canonical_file_path(&path)?;
                                 if self.file_path_requires_recovery(&resource_storage_id, &path) {
-                                    incomplete=true; continue;
+                                    resource_incomplete=true; continue;
                                 }
                                 self.check_peer_replay().await?;
                                 if self
-                                    .check_replay_resource(&group_id, &resource)
+                                    .check_replay_resource(group_id, resource)
                                     .await
                                     .is_err()
                                 {
-                                    continue 'resources;
+                                    return Ok(resource_debt_owner::Coverage::Retired);
                                 }
                                 // Incoming mutations now progress during replay. Read the
                                 // content and its revision under the same per-file guard,
@@ -13950,31 +14009,31 @@ impl CenteralService {
                                     .await
                                 {
                                     Ok(FileResult::Value(Some(bytes))) => bytes,
-                                    Ok(FileResult::Value(None)) => { incomplete=true; continue; },
+                                    Ok(FileResult::Value(None)) => { resource_incomplete=true; continue; },
                                     Ok(FileResult::Applied) | Err(_) => {
-                                        incomplete = true;
+                                        resource_incomplete = true;
                                         continue;
                                     }
                                 };
                                 let mutation_id =
-                                    self.file_replay_revision(&resource, &path, &bytes).await;
+                                    self.file_replay_revision(resource, &path, &bytes).await;
                                 drop(file_guard);
                                 drop(lifecycle_guard);
                                 let mutation = ResourceMutation::FilePut { path, bytes };
                                 let rows=[(mutation_id.as_str(),ResourceMutationRef::from(&mutation))];
-                                match self.reconcile_resource_page(peer,&group_id,&resource,&rows,None).await {
-                                    Ok(true)=>{},Ok(false)=>continue 'resources,
-                                    Err(error)=>resource_inventory::retain_debt(&mut inventory_debt,error)?,
+                                match self.reconcile_resource_page(peer,group_id,resource,&rows,None).await {
+                                    Ok(true)=>proof_seen=true,Ok(false)=>return Ok(resource_debt_owner::Coverage::Retired),
+                                    Err(error)=>resource_inventory::retain_debt(&mut resource_debt,error)?,
                                 }
                             }
                             replayed = replayed.saturating_add(page_len);
                             if page_len < page_limit {
-                                incomplete = true;
+                                resource_incomplete = true;
                                 break;
                             }
                         }
                     } else {
-                        incomplete = true;
+                        resource_incomplete = true;
                     }
 
                     // A resource may retain tens of thousands of deletion tombstones.
@@ -13984,11 +14043,11 @@ impl CenteralService {
                     loop {
                         self.check_peer_replay().await?;
                         if self
-                            .check_replay_resource(&group_id, &resource)
+                            .check_replay_resource(group_id, resource)
                             .await
                             .is_err()
                         {
-                            continue 'resources;
+                            return Ok(resource_debt_owner::Coverage::Retired);
                         }
                         let batch = {
                             let state = self.state.lock().await;
@@ -14035,7 +14094,7 @@ impl CenteralService {
                         let batch_len = batch.len();
                         for (path, revision) in batch {
                             if self.file_path_requires_recovery(&resource_storage_id, &path) {
-                                incomplete=true; continue;
+                                resource_incomplete=true; continue;
                             }
                             let mutation_id = revision.unwrap_or_else(|| {
                                 stable_mutation_id_parts(
@@ -14050,23 +14109,18 @@ impl CenteralService {
                             let mutation = ResourceMutation::FileDelete { path };
 
                             let rows=[(mutation_id.as_str(),ResourceMutationRef::from(&mutation))];
-                            match self.reconcile_resource_page(peer,&group_id,&resource,&rows,None).await {
-                                Ok(true)=>{},Ok(false)=>continue 'resources,
-                                Err(error)=>resource_inventory::retain_debt(&mut inventory_debt,error)?,
+                            match self.reconcile_resource_page(peer,group_id,resource,&rows,None).await {
+                                Ok(true)=>proof_seen=true,Ok(false)=>return Ok(resource_debt_owner::Coverage::Retired),
+                                Err(error)=>resource_inventory::retain_debt(&mut resource_debt,error)?,
                             }
                         }
                         if batch_len < RECONNECT_TOMBSTONE_BATCH {
                             break;
                         }
                     }
-                }
-            }
-        }
-        if let Some(error)=inventory_debt{return Err(error)}
-        if incomplete {
-            return Err("peer replay could not reconcile every current resource".into());
-        }
-        Ok(())
+        if let Some(error)=resource_debt{return Err(error)}
+        if resource_incomplete{return Err("file resource inventory incomplete".into())}
+        Ok(if proof_seen{resource_debt_owner::Coverage::Complete}else{resource_debt_owner::Coverage::Empty})
     }
 
     pub async fn set_local_public_key(&self, public_key: String) -> Result<(), String> {
@@ -14434,10 +14488,12 @@ impl CenteralService {
         if !metadata_committed {
             return Err("previous file mutation still requires recovery".into());
         }
-        self.persist(&state)
-            .and_then(|_| sync_service_state_directory(&self.base_path))?;
+        self.persist(&state).and_then(|_|self.confirm_inventory_state_directory_after_commit())?;
         drop(state);
-        clear_file_mutation_intent(&handle)
+        clear_file_mutation_intent(&handle)?;
+        drop(_gate);
+        self.reopen_resource_debt(resource,true).await;
+        Ok(())
     }
 
     async fn write_file_mutation_intent(
@@ -14526,7 +14582,7 @@ impl CenteralService {
             authority.invalidate_before_persist(state);
         }
         let result=persist_state_with_durability(&self.base_path,state,self.state_key.as_ref());
-        if let Ok(confirmed)=result.as_ref(){self.resource_inventory_durability.registry_commit(*confirmed)}
+        if let Ok(confirmed)=result.as_ref(){self.resource_inventory_durability.registry_commit(*confirmed);if *confirmed{self.resource_debt_dirty.store(false,std::sync::atomic::Ordering::Release)}}
         let result=result.map(|_|());
         drop(guard);
         if result.is_ok() {
@@ -14698,7 +14754,9 @@ impl CenteralService {
             .get(&resource_storage_id)
             .copied();
         let id = allocate_resource_mutation_id(&mut state, resource)?;
+        let debt_rollback=self.invalidate_resource_debt_locked(&mut state,&resource_storage_id);
         if let Err(error) = self.persist(&state) {
+            if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
             match previous_sequence {
                 Some(sequence) => {
                     state
@@ -15890,21 +15948,21 @@ impl CenteralService {
         peer: [u8; 32],
         resource: &ResourceRecord,
         budget: &mut u8,
-    ) -> Result<bool, resource_inventory::ReplayError> {
+    ) -> Result<Option<resource_debt_owner::Coverage>, resource_inventory::ReplayError> {
         self.check_peer_replay().await?;
-        if self.check_replay_resource("",resource).await.is_err(){return Ok(true)}
-        let Some((winners,summary))=self.prepare_kv_replay(peer,resource).await?else{return Ok(false)};
+        if self.check_replay_resource("",resource).await.is_err(){return Ok(Some(resource_debt_owner::Coverage::Retired))}
+        let Some((winners,summary))=self.prepare_kv_replay(peer,resource).await?else{return Ok(None)};
         if let Some((scope,summary))=summary
-            &&self.try_resource_summary(peer,"",resource,&scope,summary).await? {return Ok(true)}
+            &&self.try_resource_summary(peer,"",resource,&scope,summary).await? {return Ok(Some(resource_debt_owner::Coverage::Complete))}
         let mut debt=None;
         for page in winners.chunks(resource_inventory::MAX_ENTRIES) {
             let rows=page.iter().map(|(_,id,block)|(id.as_str(),ResourceMutationRef::CoreBlock{block})).collect::<Vec<_>>();
             match self.reconcile_resource_page(peer,"",resource,&rows,Some(&mut *budget)).await {
-                Ok(true)=>{},Ok(false)=>return Ok(true),Err(error)=>resource_inventory::retain_debt(&mut debt,error)?,
+                Ok(true)=>{},Ok(false)=>return Ok(Some(resource_debt_owner::Coverage::Retired)),Err(error)=>resource_inventory::retain_debt(&mut debt,error)?,
             }
         }
         if let Some(error)=debt{return Err(error)}
-        Ok(true)
+        Ok(Some(if winners.is_empty(){resource_debt_owner::Coverage::Empty}else{resource_debt_owner::Coverage::Complete}))
     }
 
     async fn sync_core_resource_to_peer(
@@ -15913,13 +15971,10 @@ impl CenteralService {
         group_id: &str,
         resource: &ResourceRecord,
         budget: &mut u8,
-    ) -> Result<(), resource_inventory::ReplayError> {
-        if group_id.is_empty() && resource.kind == ResourceKind::KeyValue
-            && self.replay_account_map(peer, resource, budget).await?
-        {
-            return Ok(());
-        }
-        if self.try_strict_history_summary(peer,group_id,resource).await?{return Ok(())}
+    ) -> Result<resource_debt_owner::Coverage, resource_inventory::ReplayError> {
+        if group_id.is_empty()&&resource.kind==ResourceKind::KeyValue
+            &&let Some(coverage)=self.replay_account_map(peer,resource,budget).await?{return Ok(coverage)}
+        if self.try_strict_history_summary(peer,group_id,resource).await?{return Ok(resource_debt_owner::Coverage::Complete)}
         let mut start = 0_u64;
         let mut debt=None;
         loop {
@@ -15929,14 +15984,14 @@ impl CenteralService {
                 .await
                 .is_err()
             {
-                return Ok(());
+                return Ok(resource_debt_owner::Coverage::Retired);
             }
             let blocks = self
                 .backends
                 .blocks(self.resource_path(&resource.key), start, resource_inventory::MAX_ENTRIES as u32)
                 .await?;
             if blocks.is_empty() {
-                return debt.map_or(Ok(()),Err);
+                return debt.map_or(Ok(if start==0{resource_debt_owner::Coverage::Empty}else{resource_debt_owner::Coverage::Complete}),Err);
             }
             let count = blocks.len() as u64;
             let page=blocks.into_iter().enumerate().map(|(offset,block)| {
@@ -15945,7 +16000,7 @@ impl CenteralService {
             let rows=page.iter().map(|(id,block)|(id.as_str(),ResourceMutationRef::CoreBlock{block})).collect::<Vec<_>>();
             let pace=if group_id.is_empty(){Some(&mut *budget)}else{None};
             match self.reconcile_resource_page(peer,group_id,resource,&rows,pace).await {
-                Ok(true)=>{},Ok(false)=>return Ok(()),Err(error)=>resource_inventory::retain_debt(&mut debt,error)?,
+                Ok(true)=>{},Ok(false)=>return Ok(resource_debt_owner::Coverage::Retired),Err(error)=>resource_inventory::retain_debt(&mut debt,error)?,
             }
             start = start
                 .checked_add(count)
@@ -16304,14 +16359,17 @@ impl CenteralService {
                 let mut state=self.state.lock().await;
                 let previous_kv=state.kv_revision_sequences.get(&storage).copied();
                 let previous_mutation=state.resource_mutation_sequences.get(&storage).copied();
+                let mut debt_rollback=None;
                 let prepared=(||{
                     let block=encode_kv_operation_locked(&mut state,&resource.key,key,value)?;
                     if block.len()>MAX_RESOURCE_MUTATION_BYTES{return Err("resource mutation exceeds maximum replicated size".to_string())}
                     let mutation_id=allocate_resource_mutation_id(&mut state,&resource.key)?;
+                    debt_rollback=self.invalidate_resource_debt_locked(&mut state,&storage);
                     self.persist(&state)?;
                     Ok::<_,String>((mutation_id,block))
                 })();
                 if prepared.is_err(){
+                    if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
                     match previous_kv{Some(v)=>{state.kv_revision_sequences.insert(storage.clone(),v);},None=>{state.kv_revision_sequences.remove(&storage);}}
                     match previous_mutation{Some(v)=>{state.resource_mutation_sequences.insert(storage.clone(),v);},None=>{state.resource_mutation_sequences.remove(&storage);}}
                 }
@@ -16773,12 +16831,14 @@ impl CenteralService {
                             .entry(resource_storage_id.clone())
                             .or_default()
                             .insert(mutation_path.clone(), mutation_id.clone());
+                        let debt_rollback=self.invalidate_resource_debt_locked(&mut state,&resource_storage_id);
                         match self
                             .persist(&state)
-                            .and_then(|_| sync_service_state_directory(&self.base_path))
+                            .and_then(|_| self.confirm_inventory_state_directory_after_commit())
                         {
                             Ok(()) => true,
                             Err(error) => {
+                                if debt_rollback.is_some(){self.resource_debt_dirty.store(true,std::sync::atomic::Ordering::Release);}
                                 // The intent was fsynced before Hyperdrive changed, so the
                                 // mutation remains crash-recoverable even though the large
                                 // registry rewrite failed. Keep the in-memory metadata and
@@ -28063,7 +28123,7 @@ fn valid_session_route_shape(route: &SessionRoute) -> bool {
 
 fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     if !managed_sync_runtime::valid_cycles(state) || !app_unregister::valid_state(state)
-        || !legacy_folder_reservations::valid_state(state) {
+        || !legacy_folder_reservations::valid_state(state) || !state.resource_recovery_debt.valid() {
         return false;
     }
     if !valid_account_state_shape(

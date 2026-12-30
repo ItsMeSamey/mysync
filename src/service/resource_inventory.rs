@@ -19,7 +19,7 @@ pub(super) struct Scope {
     kind: ResourceKind,
 }
 impl Scope {
-    fn fingerprint(resource:&ResourceRecord)->Result<String,String> {
+    pub(super) fn fingerprint(resource:&ResourceRecord)->Result<String,String> {
         serde_json::to_vec(resource).map(|b|digest(&b)).map_err(|e|e.to_string())
     }
     fn valid(&self)->bool {
@@ -72,11 +72,11 @@ impl SummaryHash {
 pub(super) type KvWinner=(centeral_core::kv::Revision,String,Vec<u8>);
 
 #[derive(Debug)]
-pub(super) enum ReplayError { Retired, Transient(String), Deferred(String), Conflict(String) }
+pub(super) enum ReplayError { Retired, Incompatible, Transient(String), Deferred(String), Conflict(String) }
 impl From<String> for ReplayError {fn from(value:String)->Self{Self::Deferred(value)}}
 impl From<&str> for ReplayError {fn from(value:&str)->Self{Self::Deferred(value.into())}}
 impl std::fmt::Display for ReplayError {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-    match self {Self::Retired=>f.write_str("resource replay scope retired"),Self::Transient(v)=>write!(f,"transient resource replay: {v}"),Self::Deferred(v)=>write!(f,"deferred resource replay: {v}"),Self::Conflict(v)=>write!(f,"conflicting resource replay: {v}")}
+    match self {Self::Retired=>f.write_str("resource replay scope retired"),Self::Incompatible=>f.write_str("peer does not support durable resource inventory"),Self::Transient(v)=>write!(f,"transient resource replay: {v}"),Self::Deferred(v)=>write!(f,"deferred resource replay: {v}"),Self::Conflict(v)=>write!(f,"conflicting resource replay: {v}")}
 }}
 fn valid_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 

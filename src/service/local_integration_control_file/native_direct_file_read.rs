@@ -351,7 +351,7 @@ impl NativeDirectFileRead {
 }
 
 use crate::direct_file_sender::{
-    DirectFileApi, NativeOperationApi, NativeOperationFailure, PublicReceipt, Scope,
+    DirectFileApi, Journal, NativeAdmissionReservation, NativeOperationApi, NativeOperationFailure, PublicReceipt, RetirementDebt, Scope,
 };
 use std::{
     fs::File,
@@ -495,7 +495,43 @@ impl NativeOperationApi for NativeDirectFileApi {
         }
     }
 }
+/// A distinct old-offer cleanup owner exposes only query, exact local close
+/// (the wrapped original_route is None) and retirement. It cannot open or
+/// transmit any session or obtain a source descriptor.
+struct NativeRetirementApi(NativeDirectFileApi);
+impl NativeOperationApi for NativeRetirementApi {
+    async fn current_identity(&self)->Result<(String,String),NativeOperationFailure>{self.0.current_identity().await}
+    async fn admit(&self,_:SessionOperationId,_:Target,_:BTreeMap<String,String>)->Result<SessionRecord,NativeOperationFailure>{
+        Err(operation_failure("Retained cleanup cannot admit a session".into()))
+    }
+    async fn query(&self,operation:SessionOperationId)->Result<Option<SessionRecord>,NativeOperationFailure>{self.0.query(operation).await}
+    async fn close(&self,id:&str)->Result<(),NativeOperationFailure>{self.0.close(id).await}
+    async fn retire(&self,namespace:&str,sequence:u64)->Result<(),NativeOperationFailure>{self.0.retire(namespace,sequence).await}
+}
 impl DirectFileApi for NativeDirectFileApi {
+    async fn recover_terminal_debt(&self,journal:&Journal,current:&Scope,debt:&RetirementDebt)->Result<(),String>{
+        if current.account_id!=self.read.reviewed.account||current.device_id!=self.read.reviewed.local
+            ||current.endpoint_marker!=self.endpoint_marker||debt.scope.account_id!=current.account_id
+            ||debt.scope.device_id!=current.device_id||debt.registration!=self.read.reviewed.registration {
+            return Err("Original native file cleanup owner changed".into());
+        }
+        let review=direct_file_sender::review_id(&self.read.reviewed.owner,&current.account_id,&debt.peer,
+            debt.peer_added_at,&debt.registration)?;
+        let owner=ControlReviewedFileOwner{account:current.account_id.clone(),local:current.device_id.clone(),
+            owner:self.read.reviewed.owner.clone(),peer:debt.peer.clone(),peer_added_at:debt.peer_added_at,
+            registration:debt.registration.clone(),review};
+        {
+            let state=self.read.service.state.lock().await;
+            self.read.same_generation(&state)?;
+            owner.check_original_locked(&self.read.service,&state).map_err(str::to_owned)?;
+        }
+        let cleanup=NativeRetirementApi(NativeDirectFileApi{
+            read:NativeDirectFileRead::new(self.read.service.clone(),owner,debt.offer.clone(),self.read.generation.clone())?,
+            stop:Arc::new(AtomicBool::new(true)),endpoint_marker:current.endpoint_marker.clone(),
+            original_route:StdMutex::new(None),
+        });
+        debt.settle(journal,&cleanup,current).await
+    }
     async fn account_id(&self) -> Result<String, String> {
         Ok(self.read.identity().await?.0)
     }
@@ -576,39 +612,85 @@ pub(in crate::service) async fn run_native_control_file(
     offer: TransferOffer,
     provider_generation: String,
     endpoint_marker: String,
-    private_config: &Path,
+    reservation: NativeAdmissionReservation,
     source: File,
     stop: Arc<AtomicBool>,
     report: Arc<dyn Fn(PublicReceipt) + Send + Sync>,
 ) -> Result<(), String> {
     if !hex(&endpoint_marker, 64) {
+        tokio::task::spawn_blocking(move||reservation.fail_before_worker(centeral_sdk::control_file_exchange::ControlFileFailureReason::OwnerChanged))
+            .await.map_err(|_|"Original nonadmission storage worker unavailable")??;
         return Err("Original Control endpoint generation unavailable".into());
     }
-    let scope = Scope {
-        account_id: reviewed.account.clone(),
-        device_id: reviewed.local.clone(),
-        endpoint_marker: endpoint_marker.clone(),
+    let read=match NativeDirectFileRead::new(service,reviewed,offer,provider_generation){
+        Ok(read)=>read,Err(error)=>{
+            tokio::task::spawn_blocking(move||reservation.fail_before_worker(centeral_sdk::control_file_exchange::ControlFileFailureReason::OwnerChanged))
+                .await.map_err(|_|"Original nonadmission storage worker unavailable")??;return Err(error);
+        }
     };
-    let peer = reviewed.peer.clone();
-    let peer_added_at = reviewed.peer_added_at;
-    let registration = reviewed.registration.clone();
     let api = NativeDirectFileApi {
-        read: NativeDirectFileRead::new(service, reviewed, offer.clone(), provider_generation)?,
+        read,
         stop: stop.clone(),
         endpoint_marker,
         original_route: StdMutex::new(None),
     };
     direct_file_sender::run_native_direct_file(
         api,
-        private_config,
-        scope,
-        peer,
-        peer_added_at,
-        registration,
-        offer,
+        reservation,
         source,
         stop,
         report,
     )
     .await
+}
+
+/// Isolated synthetic service fixture: actual native query/close/retirement
+/// implementation, not a mocked route. No peer client or network is opened.
+#[cfg(test)]
+pub(super) async fn exercise_cleanup_only_native(service:&CenteralService,owner:&ControlReviewedFileOwner){
+    let old=TransferOffer::new("old-owned.bin".into(),4,"e".repeat(64)).unwrap();
+    let other=TransferOffer::new("other-owned.bin".into(),4,"f".repeat(64)).unwrap();
+    let old_op=SessionOperationId{namespace:"1".repeat(32),sequence:1};
+    let other_op=SessionOperationId{namespace:"2".repeat(32),sequence:1};
+    let session=|offer:&TransferOffer,id:String|SessionRecord{id,owner_app:FILE_APP.into(),target:Target::Device{device_id:owner.peer.clone()},
+        protocol:PROTOCOL.into(),transport:SessionTransport::ReliableStream,status:SessionStatus::Requested,metadata:offer.metadata().unwrap(),created_at:1};
+    let old_session=session(&old,"3".repeat(64));let other_session=session(&other,"4".repeat(64));
+    let generation={
+        let mut state=service.state.lock().await;
+        owner.check_original_locked(service,&state).unwrap();
+        let generation=state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation)).unwrap().to_owned();
+        for (operation,row) in [(&old_op,&old_session),(&other_op,&other_session)]{
+            state.sessions.push(row.clone());
+            state.session_routes.insert(row.id.clone(),vec![SessionRoute{controlled:None,account_public_key:owner.account.clone(),
+                device_id:Some(owner.peer.clone()),initiated_by_local:true,status:SessionStatus::Requested}]);
+            state.session_operations.entry(FILE_APP.into()).or_default().insert(operation.namespace.clone(),session_operation::SessionOperationNamespace{
+                retired_through:0,sessions:BTreeMap::from([(operation.sequence,row.id.clone())]),native_owner:Some(session_operation::NativeSessionOwner::ControlFile)});
+        }
+        service.persist(&state).unwrap();generation
+    };
+    let api=NativeRetirementApi(NativeDirectFileApi{read:NativeDirectFileRead::new(service.clone(),owner.clone(),old.clone(),generation).unwrap(),
+        stop:Arc::new(AtomicBool::new(true)),endpoint_marker:"5".repeat(64),original_route:StdMutex::new(None)});
+    assert!(api.admit(old_op.clone(),old_session.target.clone(),old.metadata().unwrap()).await.is_err());
+    assert_eq!(api.query(old_op.clone()).await.unwrap(),Some(old_session.clone()));
+    assert!(api.query(other_op.clone()).await.is_err());
+    api.close(&old_session.id).await.unwrap();
+    assert_eq!(api.query(old_op.clone()).await.unwrap().unwrap().status,SessionStatus::Closed);
+    api.retire(&old_op.namespace,old_op.sequence).await.unwrap();
+    assert_eq!(api.query(old_op.clone()).await.unwrap_err().code.as_deref(),Some("operation_retired"));
+    assert!(api.0.original_route.lock().unwrap().is_none());
+    {
+        let mut state=service.state.lock().await;
+        let namespaces=&state.session_operations[FILE_APP];
+        assert_eq!(namespaces[&old_op.namespace].retired_through,1);
+        assert_eq!(namespaces[&other_op.namespace].sessions[&1],other_session.id);
+        assert_eq!(state.sessions.iter().find(|row|row.id==other_session.id),Some(&other_session));
+        // Leave durable native receipts intact, exactly as normal service history.
+    }
+    // Explicit fixture-only teardown of the unrelated session uses its own
+    // separate immutable cleanup owner, after asserting it was untouched.
+    let other_api=NativeRetirementApi(NativeDirectFileApi{read:NativeDirectFileRead::new(service.clone(),owner.clone(),other,api.0.read.generation.clone()).unwrap(),
+        stop:Arc::new(AtomicBool::new(true)),endpoint_marker:"5".repeat(64),original_route:StdMutex::new(None)});
+    assert_eq!(other_api.query(other_op.clone()).await.unwrap(),Some(other_session.clone()));
+    other_api.close(&other_session.id).await.unwrap();
+    other_api.retire(&other_op.namespace,other_op.sequence).await.unwrap();
 }

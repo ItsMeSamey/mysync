@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::desktop_own_data_identity::{DesktopPeerLease, DesktopSocket};
 use centeral_sdk::{
-    control_file_exchange::{ControlFileAction, ControlFileMetadataCommand},
+    control_file_exchange::{ControlFileAction, ControlFileMetadataCommand,ControlFileFailureReason},
     file_transfer::TransferOffer,
     resource_exchange::{self, Reply},
 };
@@ -80,9 +80,18 @@ impl Registry {
         if slot.as_ref().is_some_and(|entry|entry.worker.is_finished()){
             let entry=slot.take().expect("finished retained entry");
             if let Ok(mut active)=self.active_stop.lock(){*active=None;}
-            if entry.worker.await.is_err(){
-                self.closed.store(true,Ordering::Release);
-                return Err("Original Control file actor join failed".into());
+            match entry.worker.await {
+                Ok(Ok(()))=>{},
+                Ok(Err(_))=>{
+                    // The worker durably records exact nonadmission before
+                    // Prepared, or its normal phase receipt after Prepared.
+                    // Status reads that original record below; if persistence
+                    // itself failed, no false durable result is manufactured.
+                }
+                Err(_)=>{
+                    self.closed.store(true,Ordering::Release);
+                    return Err("Original Control file actor join failed".into());
+                }
             }
         }
         Ok(())
@@ -156,17 +165,34 @@ impl Registry {
         let origin=io.retain_original_peer().map_err(|_|"Original Control file process changed")?;
         let endpoint=io.endpoint_marker().to_owned();
         let retention=io.retain_endpoint();
+        // Persist the exact original reservation before acknowledging the
+        // worker. The history lock is transferred to that worker; no source
+        // bytes or session operation are created by reservation.
+        let reserve_scope=direct_file_sender::Scope{account_id:owner.account.clone(),device_id:owner.local.clone(),endpoint_marker:endpoint.clone()};
+        let reserve_peer=owner.peer.clone();let reserve_incarnation=owner.peer_added_at;
+        let reserve_registration=owner.registration.clone();let reserve_offer=offer.clone();
+        let reservation=tokio::task::spawn_blocking(move||direct_file_sender::NativeAdmissionReservation::reserve(
+            &private_config,reserve_scope,reserve_peer,reserve_incarnation,reserve_registration,reserve_offer))
+            .await.map_err(|_|"Original native admission reservation worker unavailable")??;
         let state=service.state.lock().await;
-        owner.check_original_locked(service,&state)?;
-        if state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation))!=Some(generation.as_str()){
-            return Err("Original Control file provider generation changed".into());
+        let current=owner.check_original_locked(service,&state).is_ok()
+            &&state.session_write_generation.as_ref().and_then(|g|g.current_for(&service.provider_write_generation))==Some(generation.as_str());
+        if !current||control_file_live(io).is_err()||self.check_open().is_err(){
+            drop(state);
+            let reason=if current {ControlFileFailureReason::Cancelled}else{ControlFileFailureReason::OwnerChanged};
+            tokio::task::spawn_blocking(move||reservation.fail_before_worker(reason))
+                .await.map_err(|_|"Original native nonadmission storage worker unavailable")??;
+            return Ok(Reply::Applied); // reservation only; exact status is NotAdmitted
         }
-        control_file_live(io)?;self.check_open()?;
         let stop=Arc::new(AtomicBool::new(false));
-        {
-            let mut active=self.active_stop.lock().map_err(|_|"Original Control actor stop unavailable")?;
-            self.check_open()?;
-            *active=Some(stop.clone());
+        let stop_admitted=match self.active_stop.lock(){
+            Ok(mut active) if self.check_open().is_ok()=>{*active=Some(stop.clone());true},_=>false,
+        };
+        if !stop_admitted{
+            drop(state);
+            tokio::task::spawn_blocking(move||reservation.fail_before_worker(ControlFileFailureReason::Cancelled))
+                .await.map_err(|_|"Original native nonadmission storage worker unavailable")??;
+            return Ok(Reply::Applied);
         }
         let progress=Arc::new(StdMutex::new(Progress::default()));
         let observe=progress.clone();let observed_owner=owner.clone();let observed_offer=offer.clone();
@@ -179,7 +205,7 @@ impl Registry {
         let worker=tokio::spawn(async move {
             let _retention=retention;
             run_native_control_file(worker_service,worker_owner,worker_offer,worker_generation,endpoint,
-                &private_config,source,worker_stop,report).await
+                reservation,source,worker_stop,report).await
         });
         *slot=Some(Entry{owner,offer,origin,generation,stop,progress,worker});
         // Only reservation of the original provider actor. Durable receipt,

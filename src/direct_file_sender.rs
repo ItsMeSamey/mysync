@@ -29,7 +29,9 @@ mod operation_driver;
 macro_rules! transfer_operation_journal_tests { () => {} }
 #[path = "app/features/transfers_operation_journal.rs"]
 mod operation_journal;
-use operation_journal::Journal;
+pub(crate) use operation_journal::Journal;
+use operation_journal::{AdmissionCapacity,Intent};
+use centeral_sdk::control_file_exchange::{ControlFileFailure,ControlFileFailureReason};
 pub(crate) use operation_journal::Scope;
 pub(crate) use operation_driver::{Failure as NativeOperationFailure, SessionApi as NativeOperationApi};
 
@@ -99,6 +101,98 @@ fn history(config_dir: &Path, account: &str) -> Result<(PathBuf, File), String> 
     }
     lock.try_lock().map_err(|_| "Original transfer history owner is busy".to_string())?;
     Ok((root, lock))
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct AdmissionRecord{request:Request,offer:TransferOffer,scope:Scope,registration:AppRegistrationBinding}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailureRecord{reason:u8,pending:u8,exhausted:u8,free:u8}
+#[derive(Clone,Copy)]
+struct PreparationFailure{reason:ControlFileFailureReason,capacity:Option<AdmissionCapacity>}
+impl PreparationFailure{
+    fn new(reason:ControlFileFailureReason)->Self{Self{reason,capacity:None}}
+    fn record(self)->FailureRecord{
+        let (pending,exhausted,free)=self.capacity.map(|v|(v.pending,v.exhausted,v.free)).unwrap_or((255,255,255));
+        FailureRecord{reason:self.reason as u8,pending,exhausted,free}
+    }
+}
+fn append_marker<T:Serialize>(root:&Path,name:&str,value:&T)->Result<(),String>{
+    let bytes=serde_json::to_vec(value).map_err(describe)?;
+    if bytes.len()>32*1024{return Err("Original admission marker exceeds bound".into());}
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(root.join(name)).map_err(describe)?;
+    file.write_all(&bytes).map_err(describe)?;file.sync_all().map_err(describe)?;
+    history_storage::sync_directory(root)
+}
+fn read_marker<T:serde::de::DeserializeOwned>(root:&Path,name:&str)->Result<T,String>{
+    let meta=fs::symlink_metadata(root).map_err(describe)?;
+    let uid=rustix::process::geteuid().as_raw();
+    if !meta.is_dir()||meta.uid()!=uid||meta.mode()&0o077!=0{return Err(UNKNOWN.into());}
+    let file=OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(root.join(name)).map_err(describe)?;
+    let meta=file.metadata().map_err(describe)?;
+    if !meta.is_file()||meta.uid()!=uid||meta.mode()&0o077!=0||meta.nlink()!=1||meta.len()>32*1024{return Err(UNKNOWN.into());}
+    let mut bytes=Vec::new();file.take(32*1024+1).read_to_end(&mut bytes).map_err(describe)?;
+    if bytes.len()>32*1024{return Err(UNKNOWN.into());}
+    serde_json::from_slice(&bytes).map_err(describe)
+}
+/// Positively reserved before acknowledging the native actor. The same
+/// exclusive account history lock is retained through staging and worker
+/// retirement. No source bytes or session operation are created here.
+pub(crate) struct NativeAdmissionReservation{record:AdmissionRecord,root:PathBuf,receipt_root:PathBuf,lock:Arc<File>}
+impl NativeAdmissionReservation{
+    pub(crate) fn reserve(config_dir:&Path,scope:Scope,peer:String,peer_added_at:u64,registration:AppRegistrationBinding,offer:TransferOffer)->Result<Self,String>{
+        let request=Request{offer_id:offer.id.clone(),account:scope.account_id.clone(),device:peer,peer_added_at,
+            name:offer.file_name.clone(),size:offer.size,sha256:offer.sha256.clone()};
+        if !valid_id(&scope.account_id)||!valid_id(&scope.device_id)||!valid_id(&scope.endpoint_marker)
+            ||!valid_id(&request.device)||validated_offer(&request)?!=offer||registration.account_public_key!=scope.account_id{
+            return Err(CHANGED.into());
+        }
+        registration.validate_for(APP_ID).map_err(describe)?;
+        let (root,lock)=history(config_dir,&scope.account_id)?;
+        let receipts=root.join("direct-receipts");create_tree(&receipts)?;
+        let receipt_root=receipts.join(&offer.id);
+        // Exclusive root is the same original-ID fence used by the old broker.
+        fs::DirBuilder::new().mode(0o700).create(&receipt_root).map_err(describe)?;
+        history_storage::sync_directory(&receipts)?;
+        let record=AdmissionRecord{request,offer,scope,registration};
+        append_marker(&receipt_root,"admission.json",&record)?;
+        Ok(Self{record,root,receipt_root,lock:Arc::new(lock)})
+    }
+    fn record_failure(&self,failure:PreparationFailure)->Result<(),String>{
+        // Prepared must be durably appended before admitting any operation.
+        // A present (even incomplete) phase record is not negative evidence.
+        match fs::symlink_metadata(self.receipt_root.join("00000000000000000000.json")){
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(_)=>return Ok(()),
+            Err(error)=>return Err(describe(error)),
+        }
+        append_marker(&self.receipt_root,"failure.json",&failure.record())
+    }
+    pub(crate) fn fail_before_worker(&self,reason:ControlFileFailureReason)->Result<(),String>{
+        self.record_failure(PreparationFailure::new(reason))
+    }
+}
+/// Only after positive registry retirement. The durable negative marker is
+/// distinct from Prepared/Unresolved/remote save receipts.
+pub(crate) fn read_exact_nonadmission(root:&Path,account:&str,peer:&str,peer_added_at:u64,offer_id:&str,local_device:&str)->Result<ControlFileFailure,String>{
+    match fs::symlink_metadata(root.join("00000000000000000000.json")){
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},_=>return Err(UNKNOWN.into()),
+    }
+    let row:AdmissionRecord=read_marker(root,"admission.json")?;
+    if row.request.account!=account||row.request.device!=peer||row.request.peer_added_at!=peer_added_at
+        ||row.request.offer_id!=offer_id||row.offer.id!=offer_id||row.scope.account_id!=account
+        ||row.scope.device_id!=local_device||!valid_id(&row.scope.endpoint_marker)
+        ||validated_offer(&row.request)?!=row.offer||row.registration.account_public_key!=account{
+        return Err(CHANGED.into());
+    }
+    row.registration.validate_for(APP_ID).map_err(describe)?;
+    if !row.registration.app.protocols.iter().any(|p|p==PROTOCOL){return Err(CHANGED.into());}
+    let failure:FailureRecord=read_marker(root,"failure.json")?;
+    let reason=ControlFileFailureReason::parse(failure.reason).map_err(describe)?;
+    Ok(ControlFileFailure{offer_id:offer_id.into(),account:account.into(),device:peer.into(),size:row.offer.size,sha256:row.offer.sha256,
+        reason,pending:failure.pending,exhausted:failure.exhausted,free:failure.free})
 }
 /// Append-only exact phase receipts, one original offer directory, no full source
 /// path or payload. Force each immutable new record before returning.
@@ -211,6 +305,13 @@ pub(crate) trait DirectFileApi: operation_driver::SessionApi {
     fn session_write_context(&self, id: &str) -> impl std::future::Future<Output = Result<SessionWriteContext, String>> + Send;
     fn session_write_if_current(&self, context: SessionWriteContext, payload: Vec<u8>) -> impl std::future::Future<Output = Result<(), String>> + Send;
     fn wait_events(&self, after: u64, limit: u32, timeout: Duration) -> impl std::future::Future<Output = Result<Vec<EventRecord>, String>> + Send;
+    /// Only the native typed provider implements recovery of another exact,
+    /// already terminal old owner. Generic/fixture clients are not granted
+    /// admission or retirement authority for an unrelated immutable offer.
+    fn recover_terminal_debt(&self,_journal:&Journal,_current:&Scope,_debt:&RetirementDebt)
+        -> impl std::future::Future<Output=Result<(),String>>+Send {
+        async { Err("Original native cleanup owner unavailable".into()) }
+    }
     /// Cleanup may use a stricter native original-ledger fence instead of
     /// requiring a still-active peer; existing Client retains exact behavior.
     fn verify_retirement(&self,scope:&Scope,registration:&AppRegistrationBinding,peer:&str,peer_added_at:u64)
@@ -273,8 +374,71 @@ fn validated_offer(request: &Request) -> Result<TransferOffer, String> {
     Ok(offer)
 }
 
+/// Immutable old terminal receipt and matching local operation. No source
+/// descriptor or original transport route can be obtained from this value.
+pub(crate) struct RetirementDebt {
+    pub(crate) offer: TransferOffer,
+    pub(crate) scope: Scope,
+    pub(crate) registration: AppRegistrationBinding,
+    pub(crate) peer: String,
+    pub(crate) peer_added_at: u64,
+    operation: Intent,
+}
+impl RetirementDebt {
+    fn from_exact(row:Receipt,intent:&Intent,current:&Scope,registration:&AppRegistrationBinding)->Result<Self,String>{
+        if !matches!(row.status,State::Unresolved|State::LocalStopped|State::ReceiverSaved)
+            || row.scope!=intent.origin || row.scope.account_id!=current.account_id
+            || row.scope.device_id!=current.device_id || &row.registration!=registration
+            || row.request.offer_id!=intent.transfer_id || row.offer.id!=intent.transfer_id
+            || intent.target!=(Target::Device{device_id:row.request.device.clone()})
+            || row.offer.metadata().map_err(describe)?!=intent.metadata {
+            return Err("Original terminal file debt binding unavailable".into());
+        }
+        Ok(Self{offer:row.offer,scope:row.scope,registration:row.registration,
+            peer:row.request.device,peer_added_at:row.request.peer_added_at,operation:intent.clone()})
+    }
+    /// Uses only the already sealed immutable old operation and journal.
+    /// The API must be a distinct cleanup-only owner for the same old offer.
+    pub(crate) async fn settle(&self,journal:&Journal,api:&impl NativeOperationApi,current:&Scope)->Result<(),String>{
+        if journal.pending_for_transfer(&self.offer.id).await?.as_ref()!=Some(&self.operation){
+            return Err("Original file debt changed before retirement".into());
+        }
+        operation_driver::settle_exact_retained(journal,api,current,&self.operation).await
+    }
+}
+async fn recover_terminal_debts(api:&impl DirectFileApi,journal:&Journal,receipts:&Path,current:&Scope,
+    registration:&AppRegistrationBinding,new_id:&str,stop:&AtomicBool)->Result<(),String>{
+    // Reject same ID before even observing other lanes. At most four retained
+    // intents from the existing bounded journal, never a scan of receipt roots.
+    journal.admission_capacity(current,new_id)?;
+    let pending=journal.pending().await?;
+    if pending.is_empty(){return Ok(());}
+    let devices=api.devices().await.map_err(describe)?;
+    let budget=std::time::Instant::now()+Duration::from_secs(2);
+    for intent in pending {
+        if stop.load(Ordering::Acquire){return Err("Cancelled".into());}
+        // Don't begin another debt once the local recovery budget elapses.
+        // Never cancel an already started durable journal write: that would
+        // permit a new lane to race a persistence worker. Native recovery has
+        // at most three local-only query/close/retire rounds and no peer I/O.
+        if std::time::Instant::now()>=budget{break;}
+        let Target::Device{device_id}= &intent.target else {continue};
+        let mut peers=devices.iter().filter(|row|row.id==*device_id&&!row.current&&!row.revoked);
+        let Some(peer)=peers.next() else{continue};
+        if peers.next().is_some(){continue;}
+        let Ok(row)=read_exact_receipt(&receipts.join(&intent.transfer_id),&current.account_id,
+            device_id,peer.added_at,&intent.transfer_id,&current.device_id) else{continue};
+        let Ok(debt)=RetirementDebt::from_exact(row,&intent,current,registration)else{continue};
+        // An exact retirement failure leaves this lane pending, not a reason to
+        // infer success or repeat its Open. Other already empty lanes remain usable.
+        let _=api.recover_terminal_debt(journal,current,&debt).await;
+        journal.admission_capacity(current,new_id)?; // abort any uncertain storage write
+    }
+    Ok(())
+}
+
 struct Broker<A: DirectFileApi = Client> {
-    _lock: File,
+    _lock: Arc<File>,
     client: A,
     journal: Journal,
     source: Option<File>,
@@ -302,7 +466,7 @@ impl Broker<Client> {
         let client = Client::connect_to_endpoint(APP_ID, context.endpoint.clone()).await.map_err(describe)?;
         let scope = operation_driver::live_scope(&client, &context).await?;
         Self::prepare_verified_with_api(client, &context.config_dir, scope, request, offer, source,
-            expected_registration, stop).await
+            expected_registration, stop,None,&mut PreparationFailure::new(ControlFileFailureReason::OwnerChanged)).await
     }
 }
 impl<A: DirectFileApi> Broker<A> {
@@ -313,7 +477,8 @@ impl<A: DirectFileApi> Broker<A> {
     async fn prepare_verified_with_api(client: A, config_dir: &Path, scope: Scope,
                      request: Request, offer: TransferOffer, source: File,
                      expected_registration: AppRegistrationBinding,
-                     stop: Arc<AtomicBool>) -> Result<Self, String> {
+                     stop: Arc<AtomicBool>, reservation:Option<&NativeAdmissionReservation>, failure:&mut PreparationFailure) -> Result<Self, String> {
+        failure.reason=ControlFileFailureReason::OwnerChanged;
         if !valid_id(&scope.account_id) || !valid_id(&scope.device_id) ||
             !valid_id(&scope.endpoint_marker) || request.account != scope.account_id ||
             !valid_id(&request.device) { return Err(CHANGED.into()); }
@@ -327,25 +492,40 @@ impl<A: DirectFileApi> Broker<A> {
         // Never auto-register or rewrite the existing application or resolve old
         // debts as part of a fresh request.
         require_original(&client, &scope, &registration, &request).await?;
+        failure.reason=ControlFileFailureReason::Cancelled;
         if stop.load(Ordering::Acquire) { return Err("Cancelled".into()); }
-        let (root, lock) = history(config_dir, &scope.account_id)?;
-        let receipts = root.join("direct-receipts");
-        create_tree(&receipts)?;
-        let receipt_root = receipts.join(&offer.id);
-        // Under the same original account history lock, reject a consumed or
-        // unresolved correlation BEFORE opening/reconciling the journal or
-        // staging any bytes. A missing receipt is not permission to retry.
-        match fs::symlink_metadata(&receipt_root) {
-            Ok(_) => return Err("Original transfer attempt already exists; observe its exact status".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(describe(error)),
-        }
+        failure.reason=ControlFileFailureReason::ReservationStorage;
+        let (root,lock,receipt_root)=if let Some(reserved)=reservation{
+            if reserved.record!=(AdmissionRecord{request:request.clone(),offer:offer.clone(),scope:scope.clone(),registration:registration.clone()}){
+                failure.reason=ControlFileFailureReason::OwnerChanged;return Err(CHANGED.into());
+            }
+            (reserved.root.clone(),reserved.lock.clone(),reserved.receipt_root.clone())
+        }else{
+            let (root,lock)=history(config_dir,&scope.account_id)?;
+            let receipts=root.join("direct-receipts");create_tree(&receipts)?;
+            let receipt_root=receipts.join(&offer.id);
+            match fs::symlink_metadata(&receipt_root){
+                Ok(_)=>return Err("Original transfer attempt already exists; observe its exact status".into()),
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},Err(error)=>return Err(describe(error)),
+            }
+            (root,Arc::new(lock),receipt_root)
+        };
+        let receipts=root.join("direct-receipts");
+        failure.reason=ControlFileFailureReason::JournalUnavailable;
         let journal = Journal::open(root.clone(), scope.clone()).await?;
-        if journal.has_pending().await? { return Err(UNKNOWN.into()); }
+        recover_terminal_debts(&client,&journal,&receipts,&scope,&registration,&offer.id,&stop).await?;
+        let capacity=journal.admission_capacity(&scope,&offer.id)?;
+        failure.capacity=Some(capacity);
+        if capacity.free==0 {
+            failure.reason=ControlFileFailureReason::LanesUnavailable;
+            return Err(format!("File-operation lanes unavailable: {} pending, {} exhausted, {} free",capacity.pending,capacity.exhausted,capacity.free));
+        }
         let receipt = Receipt { request, offer, scope, registration, status: State::Prepared, acknowledged: 0 };
-        fs::DirBuilder::new().mode(0o700).create(&receipt_root).map_err(describe)?;
-        history_storage::sync_directory(&receipts)?;
+        failure.reason=ControlFileFailureReason::ReservationStorage;
+        if reservation.is_none(){fs::DirBuilder::new().mode(0o700).create(&receipt_root).map_err(describe)?;history_storage::sync_directory(&receipts)?;}
+        failure.reason=ControlFileFailureReason::SourceInvalid;
         let (source, staged_on_disk) = stage_file(source, receipt_root.clone(), receipt.offer.clone(), stop.clone()).await?;
+        failure.reason=ControlFileFailureReason::ReservationStorage;
         append(&receipt_root, 0, &receipt)?;
         let mut actor = Self { _lock: lock, client, journal, source: Some(source), staged_on_disk, receipt,
             receipt_root, sequence: 0, stop, session: None, guard: None, after: 0,
@@ -690,14 +870,23 @@ pub async fn send_reviewed_descriptor(
 /// and the private config root are supplied by the typed local owner, never
 /// by a client frame. No self-Client or independent worker process.
 pub(crate) async fn run_native_direct_file<A: DirectFileApi>(
-    api:A, private_config:&Path, scope:Scope, peer:String, peer_added_at:u64,
-    registration:AppRegistrationBinding, offer:TransferOffer, source:File,
+    api:A,reservation:NativeAdmissionReservation,source:File,
     stop:Arc<AtomicBool>, report:Arc<dyn Fn(PublicReceipt)+Send+Sync>,
 )->Result<(),String>{
-    let request=Request{offer_id:offer.id.clone(),account:scope.account_id.clone(),device:peer,
-        peer_added_at,name:offer.file_name.clone(),size:offer.size,sha256:offer.sha256.clone()};
-    if validated_offer(&request)?!=offer{return Err(CHANGED.into());}
-    let mut actor=Broker::prepare_verified_with_api(api,private_config,scope,request,offer,source,registration,stop).await?;
+    let record=reservation.record.clone();
+    let mut failure=PreparationFailure::new(ControlFileFailureReason::OwnerChanged);
+    let mut actor=match Broker::prepare_verified_with_api(api,&reservation.root,record.scope,record.request,record.offer,
+        source,record.registration,stop.clone(),Some(&reservation),&mut failure).await{
+        Ok(actor)=>actor,
+        Err(error)=>{
+            if stop.load(Ordering::Acquire){failure.reason=ControlFileFailureReason::Cancelled;}
+            // Keep the same history lock inside the joined storage worker.
+            let marker=tokio::task::spawn_blocking(move||reservation.record_failure(failure)).await.map_err(describe)?;
+            marker.map_err(|marker|format!("{error}; original nonadmission marker: {marker}"))?;
+            return Err(error);
+        }
+    };
+    drop(reservation); // actor retains the same Arc<File> account lock
     actor.observe(report);
     let result=actor.run().await;
     actor.finish_retained(result).await
@@ -771,20 +960,87 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn native_reservation_records_exact_durable_nonadmission_without_prepared() {
+        let root=std::env::temp_dir().join(format!("centeral-nonadmission-test-{:032x}",rand::random::<u128>()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scope=Scope{account_id:"a".repeat(64),device_id:"b".repeat(64),endpoint_marker:"c".repeat(64)};
+        let registration=AppRegistrationBinding{account_public_key:scope.account_id.clone(),provider_instance:"d".repeat(32),
+            app:centeral_sdk::protocol::AppRecord{id:APP_ID.into(),display_name:"Owned fixture".into(),protocols:vec![PROTOCOL.into()]},registration_revision:"owned".into()};
+        let offer=TransferOffer::new("owned.bin".into(),4,"e".repeat(64)).unwrap();let peer="f".repeat(64);
+        registration.validate_for(APP_ID).unwrap();
+        let mut invalid=registration.clone();invalid.provider_instance="d".repeat(64);
+        let rejected=NativeAdmissionReservation::reserve(&root,scope.clone(),peer.clone(),7,invalid,offer.clone())
+            .err().expect("invalid Provider instance must be rejected");
+        assert!(rejected.contains("invalid account or Provider instance identity"));
+        assert!(fs::read_dir(&root).unwrap().next().is_none(),"invalid binding must not create history or receipt");
+        let reservation=NativeAdmissionReservation::reserve(&root,scope.clone(),peer.clone(),7,registration.clone(),offer.clone()).unwrap();
+        let exact=reservation.receipt_root.clone();
+        assert!(read_exact_nonadmission(&exact,&scope.account_id,&peer,7,&offer.id,&scope.device_id).is_err());
+        assert!(NativeAdmissionReservation::reserve(&root,scope.clone(),peer.clone(),7,registration.clone(),offer.clone()).is_err());
+        reservation.record_failure(PreparationFailure{reason:ControlFileFailureReason::LanesUnavailable,
+            capacity:Some(AdmissionCapacity{pending:4,exhausted:0,free:0})}).unwrap();
+        drop(reservation); // a fresh process reads only the exact durable marker
+        let failure=read_exact_nonadmission(&exact,&scope.account_id,&peer,7,&offer.id,&scope.device_id).unwrap();
+        assert_eq!(failure.reason,ControlFileFailureReason::LanesUnavailable);
+        assert_eq!((failure.pending,failure.exhausted,failure.free),(4,0,0));
+        assert_eq!((failure.offer_id,failure.sha256),(offer.id.clone(),offer.sha256.clone()));
+        assert!(read_exact_status(&exact,&scope.account_id,&peer,7,&offer.id,&scope.device_id).is_err());
+        assert!(read_exact_nonadmission(&exact,&scope.account_id,&peer,8,&offer.id,&scope.device_id).is_err());
+        assert!(NativeAdmissionReservation::reserve(&root,scope.clone(),peer.clone(),7,registration,offer.clone()).is_err());
+        // Contradictory partial phase never authorizes nonadmission.
+        fs::write(exact.join("00000000000000000000.json"),b"partial").unwrap();
+        assert!(read_exact_nonadmission(&exact,&scope.account_id,&peer,7,&offer.id,&scope.device_id).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_debt_uses_actual_terminal_record_not_projected_unresolved() {
+        let root=std::env::temp_dir().join(format!("centeral-terminal-debt-test-{:032x}",rand::random::<u128>()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scope=Scope{account_id:"a".repeat(64),device_id:"b".repeat(64),endpoint_marker:"c".repeat(64)};
+        let registration=AppRegistrationBinding{account_public_key:scope.account_id.clone(),provider_instance:"d".repeat(32),
+            app:centeral_sdk::protocol::AppRecord{id:APP_ID.into(),display_name:"Owned fixture".into(),protocols:vec![PROTOCOL.into()]},registration_revision:"owned".into()};
+        let offer=TransferOffer::new("owned.bin".into(),4,"e".repeat(64)).unwrap();let peer="f".repeat(64);
+        let request=Request{offer_id:offer.id.clone(),account:scope.account_id.clone(),device:peer.clone(),peer_added_at:7,
+            name:offer.file_name.clone(),size:offer.size,sha256:offer.sha256.clone()};
+        registration.validate_for(APP_ID).unwrap();
+        let journal=Journal::open(root.clone(),scope.clone()).await.unwrap();
+        let intent=journal.begin(offer.id.clone(),Target::Device{device_id:peer.clone()},offer.metadata().unwrap(),scope.clone()).await.unwrap();
+        let directory=root.join("exact");fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let mut receipt=Receipt{request,offer:offer.clone(),scope:scope.clone(),registration:registration.clone(),status:State::Prepared,acknowledged:0};
+        append(&directory,0,&receipt).unwrap();
+        assert_eq!(read_exact_status(&directory,&scope.account_id,&peer,7,&offer.id,&scope.device_id).unwrap().status,"unresolved");
+        let read=||read_exact_receipt(&directory,&scope.account_id,&peer,7,&offer.id,&scope.device_id).unwrap();
+        assert!(RetirementDebt::from_exact(read(),&intent,&scope,&registration).is_err());
+        receipt.status=State::Unresolved;append(&directory,1,&receipt).unwrap();
+        assert!(RetirementDebt::from_exact(read(),&intent,&scope,&registration).is_ok());
+        let mut wrong=scope.clone();wrong.device_id="0".repeat(64);
+        assert!(RetirementDebt::from_exact(read(),&intent,&wrong,&registration).is_err());
+        let mut wrong_registration=registration.clone();wrong_registration.registration_revision="changed".into();
+        assert!(RetirementDebt::from_exact(read(),&intent,&scope,&wrong_registration).is_err());
+        let mut wrong_intent=intent.clone();wrong_intent.metadata.clear();
+        assert!(RetirementDebt::from_exact(read(),&wrong_intent,&scope,&registration).is_err());
+        assert_eq!(read().status,State::Unresolved);
+        drop(journal);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn review_observation_changes_on_original_owner_or_incarnation_change() {
         let account = "a".repeat(64);
         let device = "b".repeat(64);
         let actual = AppRegistrationBinding { account_public_key: account.clone(),
-            provider_instance: "c".repeat(64),
+            provider_instance: "c".repeat(32),
             app: centeral_sdk::protocol::AppRecord { id: APP_ID.into(),
                 display_name: "Centeral file transfers".into(), protocols: vec![PROTOCOL.into()] },
             registration_revision: "original".into() };
+        actual.validate_for(APP_ID).unwrap();
         let initial = review_id("reviewed-roster", &account, &device, 10, &actual).unwrap();
         assert_ne!(initial, review_id("replacement-roster", &account, &device, 10, &actual).unwrap());
         assert_ne!(initial, review_id("reviewed-roster", &account, &device, 11, &actual).unwrap());
         let mut replacement = actual.clone(); replacement.registration_revision = "changed".into();
         assert_ne!(initial, review_id("reviewed-roster", &account, &device, 10, &replacement).unwrap());
-        replacement = actual.clone(); replacement.provider_instance = "d".repeat(64);
+        replacement = actual.clone(); replacement.provider_instance = "d".repeat(32);
+        replacement.validate_for(APP_ID).unwrap();
         assert_ne!(initial, review_id("reviewed-roster", &account, &device, 10, &replacement).unwrap());
     }
 
@@ -1045,6 +1301,14 @@ pub async fn original_status(
 
 pub(crate) fn read_exact_status(root: &Path, account: &str, peer: &str, peer_added_at: u64,
     offer_id: &str, local_device: &str) -> Result<PublicReceipt, String> {
+    let mut row=read_exact_receipt(root,account,peer,peer_added_at,offer_id,local_device)?;
+    // A projected unresolved status is NOT proof of a terminal worker record.
+    if matches!(row.status, State::Prepared | State::AwaitingAcceptance |
+        State::Sending | State::FinishDispatched) { row.status=State::Unresolved; }
+    Ok(PublicReceipt::from(&row))
+}
+fn read_exact_receipt(root:&Path,account:&str,peer:&str,peer_added_at:u64,offer_id:&str,local_device:&str)
+    ->Result<Receipt,String>{
     let uid = rustix::process::geteuid().as_raw();
     // Reject replaced/disallowed final directory or record. This isn't a
     // protection against a malicious process already running as the same UID.
@@ -1097,12 +1361,5 @@ pub(crate) fn read_exact_status(root: &Path, account: &str, peer: &str, peer_add
         }
         previous = Some(row);
     }
-    let mut row = previous.ok_or(UNKNOWN)?;
-    // A nonterminal durable last observation is not proof of an active actor
-    // or absent side effect. Consumers use live original stdout for progress.
-    if matches!(row.status, State::Prepared | State::AwaitingAcceptance |
-        State::Sending | State::FinishDispatched) {
-        row.status = State::Unresolved;
-    }
-    Ok(PublicReceipt::from(&row))
+    previous.ok_or_else(||UNKNOWN.to_owned())
 }

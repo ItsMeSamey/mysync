@@ -10,6 +10,8 @@ autobins = false
 autoexamples = false
 
 [features]
+# Staged account-owned LAN discovery codec/daemon; no product activation yet.
+lan-discovery = ["dep:mdns-sd", "dep:if-addrs"]
 android-exit-host = ["mesh-core", "dep:centeral-vpn", "dep:getrandom"]
 default = ["desktop", "tui"]
 local-account = ["dep:directories"]
@@ -21,7 +23,7 @@ typed-keyboard-broker = []
 # Shared same-account mesh admission/session/storage; no native backend or automatic activation.
 mesh-core = ["dep:rustix"]
 desktop-stdio-host = ["dep:rustix"]
-desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal"]
+desktop-provider-owner = ["local-account", "mesh-core", "tokio/signal", "lan-discovery"]
 # Exact Linux kernel peer pidfd identity foundation; no listener by itself.
 desktop-owned-data = ["desktop-provider-owner", "dep:nix", "centeral-sdk/owned-resource-unix"]
 # Unactivated until the exact specialized provider/client pair is qualified.
@@ -158,6 +160,10 @@ ed25519-dalek = "3"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"], optional = true }
 crossterm = { version = "0.29", optional = true }
 rfd = { version = "0.15", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+mdns-sd = { version = "=0.22.0", default-features = false, features = ["async"], optional = true }
+if-addrs = { version = "=0.15.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Existing system D-Bus backend avoids another async runtime.

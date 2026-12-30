@@ -5,7 +5,7 @@
 use super::*;
 use centeral_sdk::{
     control_file_exchange::{
-        ControlFileAction, ControlFileMetadataCommand, ControlFileObservation, ControlFileReceipt,
+        ControlFileAction, ControlFileFailure, ControlFileMetadataCommand, ControlFileObservation, ControlFileReceipt,
         ControlFileRoster, ControlFileSelection, SOURCE_FD_MARKER,
     },
     file_transfer::TransferOffer,
@@ -41,6 +41,17 @@ pub struct MysyncControlFileObservation {
     pub cancellation_dispatched: u8,
     pub has_receipt: u8,
     pub receipt: MysyncControlFileReceipt,
+}
+/// Explicitly versioned observation output: v1 layout is untouched.
+#[repr(C)]
+pub struct MysyncControlFileFailure {
+    pub offer_id:[u8;32],pub account:[u8;64],pub device:[u8;64],pub size:u64,pub sha256:[u8;64],
+    pub reason:u8,pub pending:u8,pub exhausted:u8,pub free:u8,
+}
+#[repr(C)]
+pub struct MysyncControlFileObservationV2{
+    pub base:MysyncControlFileObservation,
+    pub failure:MysyncControlFileFailure, // set only if base.kind==3
 }
 #[repr(C)]
 pub struct MysyncControlFileOffer {
@@ -256,6 +267,24 @@ fn observation(
                 receipt,
             })
         }
+        ControlFileObservation::NotAdmitted(_)=>Err(Status::Rejected), // legacy output cannot represent explicit failure
+    }
+}
+fn failure_v2(value:ControlFileFailure,client:&MysyncClient,selection:&ControlFileSelection,offer:&str)
+    ->Result<MysyncControlFileObservationV2,Status>{
+    if value.account!=client.identity.account||value.device!=selection.device||value.offer_id!=offer{return Err(Status::Unknown);}
+    let failure=MysyncControlFileFailure{offer_id:id_fixed(&value.offer_id).map_err(|_|Status::Unknown)?,
+        account:id_fixed(&value.account).map_err(|_|Status::Unknown)?,device:id_fixed(&value.device).map_err(|_|Status::Unknown)?,
+        size:value.size,sha256:id_fixed(&value.sha256).map_err(|_|Status::Unknown)?,
+        reason:value.reason as u8,pending:value.pending,exhausted:value.exhausted,free:value.free};
+    let mut base:MysyncControlFileObservation=unsafe{mem::zeroed()};base.kind=3;base.offer_id=failure.offer_id;
+    Ok(MysyncControlFileObservationV2{base,failure})
+}
+fn observation_v2(value:ControlFileObservation,client:&MysyncClient,selection:&ControlFileSelection,offer:&str)
+    ->Result<MysyncControlFileObservationV2,Status>{
+    match value{
+        ControlFileObservation::NotAdmitted(failure)=>failure_v2(failure,client,selection,offer),
+        other=>Ok(MysyncControlFileObservationV2{base:observation(other,client,selection,offer)?,failure:unsafe{mem::zeroed()}}),
     }
 }
 fn output_slice(value: &str) -> MysyncSlice {
@@ -423,6 +452,48 @@ pub unsafe extern "C" fn mysync_v1_control_file_status(
             ControlFileObservation::decode(&value)
                 .map_err(|_| Status::Unknown)
                 .and_then(|v| observation(v, client, &selection, &offer_id))
+        );
+        unsafe {
+            *out = value;
+        }
+        Status::Ok
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_control_file_status_v2(
+    client: *const MysyncClient,
+    cancel: *mut MysyncCancel,
+    owner: MysyncSlice,
+    device: MysyncSlice,
+    offer: MysyncSlice,
+    out: *mut MysyncControlFileObservationV2,
+) -> i32 {
+    ffi(|| {
+        if out.is_null() {
+            return Status::Invalid;
+        }
+        unsafe {
+            ptr::write_bytes(out, 0, 1);
+        }
+        let client = require_client!(client);
+        let selection = get_or_return!(unsafe { selection(owner, device) });
+        let offer_id = get_or_return!(unsafe { identity_text::<32>(offer) });
+        let call = get_or_return!(Call::new(unsafe { cancel.as_ref() }));
+        let value = get_or_return!(
+            metadata(
+                client,
+                &call,
+                ControlFileMetadataCommand::Status {
+                    selection: selection.clone(),
+                    offer_id: offer_id.clone()
+                }
+            )
+            .and_then(|r| result_value(r, true))
+        );
+        let value = get_or_return!(
+            ControlFileObservation::decode(&value)
+                .map_err(|_| Status::Unknown)
+                .and_then(|v| observation_v2(v, client, &selection, &offer_id))
         );
         unsafe {
             *out = value;
@@ -650,6 +721,22 @@ mod tests {
         server.join().unwrap();
         assert_eq!(original.metadata().unwrap().len(), 4);
     }
+    #[test]
+    fn status_v2_failure_projection_preserves_identity_and_v1_does_not_misreport(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("dummy");fs::write(&path,b"owned").unwrap();
+        let client=MysyncClient{path:path.clone(),generation:File::open(&path).unwrap(),identity:ident()};
+        let failure=ControlFileFailure{offer_id:"e".repeat(32),account:ident().account,device:selected().device,size:4,sha256:"f".repeat(64),
+            reason:centeral_sdk::control_file_exchange::ControlFileFailureReason::LanesUnavailable,pending:4,exhausted:0,free:0};
+        let offer=failure.offer_id.clone();let value=ControlFileObservation::NotAdmitted(failure.clone());
+        assert!(matches!(observation(value.clone(),&client,&selected(),&offer),Err(Status::Rejected)));
+        let valid=observation_v2(value,&client,&selected(),&offer).unwrap();
+        assert_eq!(valid.base.kind,3);assert_eq!(valid.base.has_receipt,0);
+        assert_eq!((valid.failure.reason,valid.failure.pending,valid.failure.exhausted,valid.failure.free),(4,4,0,0));
+        assert_eq!(valid.failure.offer_id,[b'e';32]);assert_eq!(valid.failure.sha256,[b'f';64]);
+        let mut foreign=failure;foreign.device="2".repeat(64);
+        assert!(matches!(observation_v2(ControlFileObservation::NotAdmitted(foreign),&client,&selected(),&offer),Err(Status::Unknown)));
+    }
+
     #[test]
     fn status_refuses_foreign_receipt_even_when_wire_valid() {
         let dir = tempfile::tempdir().unwrap();

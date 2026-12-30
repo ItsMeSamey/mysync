@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -25,7 +25,7 @@ use peeroxide_dht::secret_stream::SecretStreamKeepAlive;
 use crate::connection_set::{ConnectionInfo, ConnectionSet};
 use crate::error::SwarmError;
 use crate::peer_discovery::{DiscoveryEvent, PeerDiscoveryConfig, run_discovery};
-use crate::peer_info::{PeerInfo, Priority};
+use crate::peer_info::{LocalPeerHint, PeerInfo, Priority};
 
 const DEFAULT_MAX_PEERS: usize = 64;
 const DEFAULT_MAX_PARALLEL: usize = 3;
@@ -1090,6 +1090,81 @@ impl SwarmHandle {
         reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
     }
 
+    /// Replace the independent, expiring local route hint for an already
+    /// authenticated device. The caller owns roster/signature/link scope.
+    /// This does not add explicit DHT intent or replace relay addresses.
+    pub async fn update_local_peer_hint(
+        &self,
+        public_key: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+    ) -> Result<(), SwarmError> {
+        self.update_local_peer_hint_inner(public_key, revision, expires, endpoints, None)
+            .await
+    }
+
+    /// Replace an authenticated, expiring local route hint only when the
+    /// actor has processed exactly the caller's actual network notification.
+    /// On mismatch, the returned observed notification is the actor's last
+    /// processed value; the hint is not installed. The caller must
+    /// revalidate its scope before re-admission, retaining the original
+    /// monotonic expiration deadline (not a wall-clock timestamp). This
+    /// does not add ordinary DHT intent or modify relay addresses.
+    pub async fn update_local_peer_hint_at(
+        &self,
+        public_key: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+        notice: u64,
+    ) -> Result<(), SwarmError> {
+        self.update_local_peer_hint_inner(public_key, revision, expires, endpoints, Some(notice))
+            .await
+    }
+
+    async fn update_local_peer_hint_inner(
+        &self,
+        public_key: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+        notice: Option<u64>,
+    ) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::UpdateLocalPeerHint {
+                public_key,
+                revision,
+                expires,
+                endpoints,
+                notice,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Withdraw only the exact current hint revision, never a newer record.
+    /// Healthy admitted connections and ordinary DHT intent remain intact.
+    pub async fn remove_local_peer_hint(
+        &self,
+        public_key: [u8; 32],
+        revision: [u8; 24],
+    ) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::RemoveLocalPeerHint {
+                public_key,
+                revision,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
     /// Stop reconnecting to a peer previously added with [`SwarmHandle::join_peer`].
     pub async fn leave_peer(&self, public_key: [u8; 32]) -> Result<(), SwarmError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1236,6 +1311,19 @@ enum SwarmCommand {
         addresses: Vec<peeroxide_dht::messages::Ipv4Peer>,
         reply_tx: oneshot::Sender<Result<(), SwarmError>>,
     },
+    UpdateLocalPeerHint {
+        public_key: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+        notice: Option<u64>,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    RemoveLocalPeerHint {
+        public_key: [u8; 32],
+        revision: [u8; 24],
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
     LeavePeer {
         public_key: [u8; 32],
         reply_tx: oneshot::Sender<Result<(), SwarmError>>,
@@ -1312,7 +1400,9 @@ struct SwarmActor {
 
     active_connects: usize,
     // A completion owns exactly one reservation, even across network epochs.
-    pending_connects: HashMap<[u8; 32], u64>,
+    pending_connects: HashMap<[u8; 32], (u64, u64)>,
+    next_dial_id: u64,
+    next_local_hint_expiry: Option<Instant>,
     client_connections: usize,
     server_connections: usize,
     stats: SwarmStats,
@@ -1390,6 +1480,9 @@ fn accept_network_notification(generation: u64, observed: &mut u64, dial_epoch: 
 struct ConnectAttemptResult {
     public_key: [u8; 32],
     network_generation: u64,
+    dial_id: u64,
+    local_revision: Option<[u8; 24]>,
+    local_cleanup_failed: bool,
     result: Result<(PeerConnection, UdxRuntime), SwarmError>,
 }
 
@@ -1544,6 +1637,8 @@ async fn spawn_inner(
         listener_task: None,
         active_connects: 0,
         pending_connects: HashMap::new(),
+        next_dial_id: 1,
+        next_local_hint_expiry: None,
         client_connections: 0,
         server_connections: 0,
         stats: SwarmStats::default(),
@@ -1610,7 +1705,17 @@ impl SwarmActor {
         let (connect_result_tx, mut connect_result_rx) =
             mpsc::unbounded_channel::<ConnectAttemptResult>();
         loop {
+            let local_expiry = self.next_local_hint_expiry;
             tokio::select! {
+                _ = async {
+                    match local_expiry {
+                        Some(expiry) => tokio::time::sleep_until(tokio::time::Instant::from_std(expiry)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.expire_local_hints(Instant::now());
+                    self.attempt_connections(&connect_result_tx);
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     if self.handle_command(cmd, &connect_result_tx).await {
@@ -1892,6 +1997,34 @@ impl SwarmActor {
                 let _ = reply_tx.send(result);
                 false
             }
+            SwarmCommand::UpdateLocalPeerHint {
+                public_key,
+                revision,
+                expires,
+                endpoints,
+                notice,
+                reply_tx,
+            } => {
+                let result = self.do_update_local_hint_at(
+                    notice,
+                    public_key,
+                    revision,
+                    expires,
+                    endpoints,
+                    connect_result_tx,
+                );
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::RemoveLocalPeerHint {
+                public_key,
+                revision,
+                reply_tx,
+            } => {
+                self.do_remove_local_hint(public_key, revision);
+                let _ = reply_tx.send(Ok(()));
+                false
+            }
             SwarmCommand::LeavePeer {
                 public_key,
                 reply_tx,
@@ -2067,6 +2200,7 @@ impl SwarmActor {
             return Ok(());
         }
         self.suspended = true;
+        self.clear_local_hints();
         self.network_generation = self.network_generation.wrapping_add(1).max(1);
 
         let topics: Vec<_> = self.topics.keys().copied().collect();
@@ -2133,7 +2267,7 @@ impl SwarmActor {
                 .topics
                 .iter()
                 .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
-            let wanted = info.explicit || discovered;
+            let wanted = info.explicit || discovered || info.local_hint().is_some();
             if discovered {
                 // Suspending is an intentional local lifecycle transition, not
                 // a failed peer attempt. A rapid resume can race the remote
@@ -2144,6 +2278,7 @@ impl SwarmActor {
             }
             if wanted && !info.banned && info.update_priority() {
                 info.queued = true;
+                info.queued_from_local_only = !info.explicit && !discovered;
                 if !self.queue.contains(pk) {
                     self.queue.push(*pk);
                 }
@@ -2192,6 +2327,7 @@ impl SwarmActor {
         // A network-change notification is a refresh, not a full suspend.
         // Existing encrypted connections remain alive while network-dependent
         // dial/cache state is invalidated and discovery gets a fresh pass.
+        self.clear_local_hints();
         self.dht.clear_reusable_routes();
         self.destroy_inflight_holepunches();
 
@@ -2235,12 +2371,14 @@ impl SwarmActor {
                 continue;
             }
             let wanted = info.explicit
+                || info.local_hint().is_some()
                 || info
                     .topics
                     .iter()
                     .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
             if wanted && info.update_priority() {
                 info.queued = true;
+                info.queued_from_local_only = false;
                 if !self.queue.contains(pk) {
                     self.queue.push(*pk);
                 }
@@ -2579,6 +2717,7 @@ impl SwarmActor {
             info.relay_addresses = addresses;
         }
         info.explicit = true;
+        info.queued_from_local_only = false;
         info.reconnecting = true;
         if !self.connections.has(&public_key)
             && !info.connecting
@@ -2594,6 +2733,143 @@ impl SwarmActor {
         Ok(())
     }
 
+    fn refresh_local_hint_expiry(&mut self) {
+        self.next_local_hint_expiry = self
+            .peers
+            .values()
+            .filter_map(|info| info.local_hint.as_ref().map(|hint| hint.expires))
+            .min();
+    }
+
+    fn do_update_local_hint_at(
+        &mut self,
+        notice: Option<u64>,
+        pk: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> Result<(), SwarmError> {
+        if notice.is_some_and(|notice| notice != self.last_network_notification) {
+            return Err(SwarmError::LocalHintNetworkMismatch {
+                observed: self.last_network_notification,
+            });
+        }
+        self.do_update_local_hint(pk, revision, expires, endpoints, connect_result_tx)
+    }
+
+    fn do_update_local_hint(
+        &mut self,
+        pk: [u8; 32],
+        revision: [u8; 24],
+        expires: Instant,
+        endpoints: Vec<SocketAddrV4>,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> Result<(), SwarmError> {
+        let hint = LocalPeerHint::new(revision, expires, endpoints, Instant::now())
+            .ok_or(SwarmError::InvalidLocalPeerHint)?;
+        if self.suspended || pk == self.key_pair.public_key {
+            return Err(SwarmError::InvalidLocalPeerHint);
+        }
+        let info = self
+            .peers
+            .entry(pk)
+            .or_insert_with(|| PeerInfo::new(pk, Vec::new()));
+        if info.local_cleanup_blocked {
+            return Err(SwarmError::LocalPeerCleanupUnresolved);
+        }
+        if info
+            .local_hint
+            .as_ref()
+            .is_some_and(|old| old.revision == hint.revision)
+        {
+            return Ok(());
+        }
+        let different = info
+            .local_hint()
+            .is_none_or(|old| old.endpoints != hint.endpoints);
+        if let Some(old) = info.local_hint.replace(hint) {
+            old.invalidate();
+        }
+        let fresh_after_exhaustion = info.attempts > 3 && !info.is_waiting() && !info.queued;
+        if !self.connections.has(&pk) && !info.connecting && (different || fresh_after_exhaustion) {
+            info.reset();
+            info.set_waiting(false);
+            if info.update_priority() {
+                info.queued = true;
+                info.queued_from_local_only = !(info.explicit
+                    || info
+                        .topics
+                        .iter()
+                        .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client)));
+                if !self.queue.contains(&pk) {
+                    self.queue.push(pk);
+                }
+            }
+        }
+        self.refresh_local_hint_expiry();
+        self.attempt_connections(connect_result_tx);
+        Ok(())
+    }
+
+    fn do_remove_local_hint(&mut self, pk: [u8; 32], revision: [u8; 24]) {
+        if let Some(info) = self.peers.get_mut(&pk) {
+            if info
+                .local_hint
+                .as_ref()
+                .is_none_or(|hint| hint.revision != revision)
+            {
+                return;
+            }
+            if let Some(old) = info.local_hint.take() {
+                old.invalidate();
+            }
+            let ordinary_wanted = info.explicit
+                || info
+                    .topics
+                    .iter()
+                    .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            if ordinary_wanted {
+                info.queued_from_local_only = false;
+            } else {
+                info.queued = false;
+                info.set_waiting(false);
+                self.queue.retain(|key| *key != pk);
+            }
+        }
+        self.refresh_local_hint_expiry();
+        self.gc_peers();
+    }
+
+    fn expire_local_hints(&mut self, now: Instant) {
+        let expired: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(peer, info)| {
+                info.local_hint
+                    .as_ref()
+                    .filter(|hint| hint.expires <= now)
+                    .map(|hint| (*peer, hint.revision))
+            })
+            .collect();
+        for (peer, revision) in expired {
+            self.do_remove_local_hint(peer, revision);
+        }
+        self.refresh_local_hint_expiry();
+    }
+
+    fn clear_local_hints(&mut self) {
+        let entries: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(peer, info)| info.local_hint.as_ref().map(|hint| (*peer, hint.revision)))
+            .collect();
+        for (peer, revision) in entries {
+            self.do_remove_local_hint(peer, revision);
+        }
+        self.refresh_local_hint_expiry();
+    }
+
     fn do_leave_peer(&mut self, public_key: [u8; 32]) {
         if let Some(info) = self.peers.get_mut(&public_key) {
             info.explicit = false;
@@ -2601,7 +2877,7 @@ impl SwarmActor {
                 .topics
                 .iter()
                 .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
-            if !has_active_client_topic && info.queued {
+            if !has_active_client_topic && info.local_hint().is_none() && info.queued {
                 self.queue.retain(|pk| *pk != public_key);
                 info.queued = false;
             }
@@ -2670,6 +2946,7 @@ impl SwarmActor {
                     .or_insert_with(|| PeerInfo::new(public_key, relay_addresses.clone()));
 
                 apply_discovery_peer_update(info, relay_addresses, topic);
+                info.queued_from_local_only = false;
 
                 // Hyperswarm records topic membership even for an already-open
                 // connection, but does not enqueue a duplicate connection.
@@ -2712,15 +2989,18 @@ impl SwarmActor {
                 self.attempt_connections(connect_result_tx);
                 self.check_flush_waiters();
             }
-            DiscoveryEvent::RetryReady { public_key } => {
+            DiscoveryEvent::RetryReady { public_key, token } => {
                 let Some(info) = self.peers.get_mut(&public_key) else {
                     return;
                 };
-                info.set_waiting(false);
+                if !info.accept_retry(token) {
+                    return;
+                }
                 if self.connections.has(&public_key) || info.connecting {
                     return;
                 }
                 let wanted = info.explicit
+                    || info.local_hint().is_some()
                     || info
                         .topics
                         .iter()
@@ -2731,6 +3011,10 @@ impl SwarmActor {
                 }
                 if info.update_priority() {
                     info.queued = true;
+                    info.queued_from_local_only = !(info.explicit
+                        || info.topics.iter().any(|topic| {
+                            self.topics.get(topic).is_some_and(|state| state.is_client)
+                        }));
                     if !self.queue.contains(&public_key) {
                         self.queue.push(public_key);
                     }
@@ -2985,6 +3269,27 @@ impl SwarmActor {
             });
             let Some(index) = candidate else { break };
             let pk = self.queue.remove(index);
+            let expired_local_only = self.peers.get(&pk).is_some_and(|info| {
+                info.queued_from_local_only
+                    && info.local_hint().is_none()
+                    && !info.explicit
+                    && !info
+                        .topics
+                        .iter()
+                        .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client))
+            });
+            if expired_local_only {
+                if let Some(info) = self.peers.get_mut(&pk) {
+                    info.queued = false;
+                    info.queued_from_local_only = false;
+                    if let Some(hint) = info.local_hint.take() {
+                        hint.invalidate();
+                    }
+                }
+                self.refresh_local_hint_expiry();
+                self.gc_peers();
+                continue;
+            }
 
             if self.connections.has(&pk) {
                 if let Some(info) = self.peers.get_mut(&pk) {
@@ -3011,16 +3316,44 @@ impl SwarmActor {
                 continue;
             }
 
-            let (relay_addrs, force_relaying) = if let Some(info) = self.peers.get_mut(&pk) {
-                info.queued = false;
-                info.connecting = true;
-                (info.relay_addresses.clone(), info.force_relaying)
-            } else {
+            let (relay_addrs, force_relaying, local_hint, ordinary_wanted) =
+                if let Some(info) = self.peers.get_mut(&pk) {
+                    info.queued = false;
+                    info.connecting = true;
+                    (
+                        info.relay_addresses.clone(),
+                        info.force_relaying,
+                        info.local_hint().cloned(),
+                        !info.queued_from_local_only
+                            || info.explicit
+                            || info.topics.iter().any(|topic| {
+                                self.topics.get(topic).is_some_and(|state| state.is_client)
+                            }),
+                    )
+                } else {
+                    continue;
+                };
+
+            // Expiry can race the earlier selection check. The exact
+            // snapshot must still have a live local hint or ordinary origin.
+            if !ordinary_wanted && local_hint.is_none() {
+                if let Some(info) = self.peers.get_mut(&pk) {
+                    info.connecting = false;
+                    info.queued_from_local_only = false;
+                    if let Some(hint) = info.local_hint.take() {
+                        hint.invalidate();
+                    }
+                }
+                self.refresh_local_hint_expiry();
+                self.gc_peers();
                 continue;
-            };
+            }
 
             self.active_connects += 1;
-            self.pending_connects.insert(pk, self.network_generation);
+            let dial_id = self.next_dial_id;
+            self.next_dial_id = self.next_dial_id.wrapping_add(1).max(1);
+            self.pending_connects
+                .insert(pk, (self.network_generation, dial_id));
             self.stats.connects.client.attempted =
                 self.stats.connects.client.attempted.saturating_add(1);
             self.stats.updates = self.stats.updates.saturating_add(1);
@@ -3038,35 +3371,69 @@ impl SwarmActor {
 
             tokio::spawn(async move {
                 let conn_runtime = UdxRuntime::shared(rh);
-                let firewall = dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
-                connect_opts.relay_through = select_relay_from_parts(
-                    configured_relay,
-                    &configured_relay_candidates,
-                    configured_relay_policy.as_ref(),
-                    force_relaying,
-                    firewall,
-                    &dht,
-                );
-                tracing::debug!(pk = %short_hex(&pk), "connecting to peer");
-                match dht
-                    .connect_with_options(&key_pair, pk, &relay_addrs, &conn_runtime, connect_opts)
-                    .await
-                {
-                    Ok(conn) => {
-                        let _ = result_tx.send(ConnectAttemptResult {
-                            public_key: pk,
-                            network_generation,
-                            result: Ok((conn, conn_runtime)),
-                        });
+                let mut local_revision = None;
+                let mut local_cleanup_failed = false;
+                let local = match local_hint.as_ref().filter(|hint| hint.is_live()) {
+                    Some(hint) => {
+                        dht.connect_local_candidates(
+                            &key_pair,
+                            pk,
+                            &hint.endpoints,
+                            &conn_runtime,
+                            || hint.is_live(),
+                        )
+                        .await
                     }
-                    Err(e) => {
-                        let _ = result_tx.send(ConnectAttemptResult {
-                            public_key: pk,
-                            network_generation,
-                            result: Err(SwarmError::Dht(e)),
-                        });
+                    None => Ok(None),
+                };
+                let result = match local {
+                    Ok(Some(conn)) => {
+                        local_revision = local_hint.as_ref().map(|hint| hint.revision);
+                        Ok(conn)
+                    }
+                    Ok(None) if ordinary_wanted => {
+                        let firewall = dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
+                        connect_opts.relay_through = select_relay_from_parts(
+                            configured_relay,
+                            &configured_relay_candidates,
+                            configured_relay_policy.as_ref(),
+                            force_relaying,
+                            firewall,
+                            &dht,
+                        );
+                        dht.connect_with_options(
+                            &key_pair,
+                            pk,
+                            &relay_addrs,
+                            &conn_runtime,
+                            connect_opts,
+                        )
+                        .await
+                    }
+                    Ok(None) => {
+                        if let Some(hint) = local_hint.as_ref().filter(|hint| !hint.is_live()) {
+                            local_revision = Some(hint.revision);
+                        }
+                        Err(hyperdht::HyperDhtError::PeerNotFound)
+                    }
+                    Err(error) => {
+                        local_cleanup_failed = matches!(
+                            &error,
+                            hyperdht::HyperDhtError::LocalCandidateCleanupUnresolved(_)
+                        );
+                        Err(error)
                     }
                 }
+                .map(|conn| (conn, conn_runtime))
+                .map_err(SwarmError::Dht);
+                let _ = result_tx.send(ConnectAttemptResult {
+                    public_key: pk,
+                    network_generation,
+                    dial_id,
+                    local_revision,
+                    local_cleanup_failed,
+                    result,
+                });
             });
         }
     }
@@ -3079,7 +3446,9 @@ impl SwarmActor {
         // Suspend clears reservations before a later resume can dial the same
         // peer. A late result must never release that replacement's budget or
         // clear its connecting flag.
-        if self.pending_connects.get(&result.public_key) != Some(&result.network_generation) {
+        if self.pending_connects.get(&result.public_key)
+            != Some(&(result.network_generation, result.dial_id))
+        {
             if let Ok((conn, _runtime)) = result.result {
                 conn.transport_control().destroy();
             }
@@ -3092,7 +3461,37 @@ impl SwarmActor {
             info.connecting = false;
         }
 
-        if result.network_generation != self.network_generation || self.suspended {
+        if result.local_cleanup_failed {
+            if let Some(info) = self.peers.get_mut(&result.public_key) {
+                // Retain only this peer's unresolved LOCAL setup state.
+                // Ordinary DHT discovery remains independent and may later
+                // schedule its own ordinary attempt; this episode never
+                // starts a second route or publishes the old result.
+                info.local_cleanup_blocked = true;
+                if let Some(hint) = info.local_hint.take() {
+                    hint.invalidate();
+                }
+                info.queued = false;
+                info.set_waiting(false);
+                info.disconnected();
+            }
+            self.queue.retain(|peer| *peer != result.public_key);
+            self.refresh_local_hint_expiry();
+            tracing::warn!(
+                "original local candidate cleanup unresolved; local hint admission retained"
+            );
+            self.schedule_retry(result.public_key);
+            self.attempt_connections(connect_result_tx);
+            self.check_flush_waiters();
+            return;
+        }
+        let stale_local = result.local_revision.is_some_and(|revision| {
+            self.peers
+                .get(&result.public_key)
+                .and_then(PeerInfo::local_hint)
+                .is_none_or(|hint| hint.revision != revision)
+        });
+        if result.network_generation != self.network_generation || self.suspended || stale_local {
             if let Ok((conn, _runtime)) = result.result {
                 conn.transport_control().destroy();
             }
@@ -3103,13 +3502,22 @@ impl SwarmActor {
                 && !self.connections.has(&pk)
                 && let Some(info) = self.peers.get_mut(&pk)
             {
+                if stale_local && info.local_hint().is_some() {
+                    info.reset();
+                    info.set_waiting(false);
+                }
                 let wanted = info.explicit
+                    || info.local_hint().is_some()
                     || info
                         .topics
                         .iter()
                         .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
                 if wanted && info.update_priority() {
                     info.queued = true;
+                    info.queued_from_local_only = !(info.explicit
+                        || info.topics.iter().any(|topic| {
+                            self.topics.get(topic).is_some_and(|state| state.is_client)
+                        }));
                     if !self.queue.contains(&pk) {
                         self.queue.push(pk);
                     }
@@ -3293,6 +3701,13 @@ impl SwarmActor {
                     self.stats.connects.server.closed =
                         self.stats.connects.server.closed.saturating_add(1);
                     self.stats.updates = self.stats.updates.saturating_add(1);
+                    if self
+                        .peers
+                        .get(&public_key)
+                        .is_some_and(|info| info.local_hint().is_some())
+                    {
+                        self.schedule_retry(public_key);
+                    }
                 }
                 self.gc_peers();
                 self.attempt_connections(connect_result_tx);
@@ -3306,6 +3721,7 @@ impl SwarmActor {
             return;
         };
         let wanted = info.explicit
+            || info.local_hint().is_some()
             || info
                 .topics
                 .iter()
@@ -3319,12 +3735,15 @@ impl SwarmActor {
             info.set_waiting(false);
             return;
         };
-        info.set_waiting(true);
+        let token = info.begin_retry();
         let event_tx = self.discovery_event_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = event_tx
-                .send(DiscoveryEvent::RetryReady { public_key: pk })
+                .send(DiscoveryEvent::RetryReady {
+                    public_key: pk,
+                    token,
+                })
                 .await;
         });
     }
@@ -4185,6 +4604,8 @@ mod tests {
             listener_task: None,
             active_connects: 0,
             pending_connects: HashMap::new(),
+            next_dial_id: 1,
+            next_local_hint_expiry: None,
             client_connections: 0,
             server_connections: 0,
             stats: SwarmStats::default(),
@@ -4220,6 +4641,183 @@ mod tests {
         dht.destroy().await.unwrap();
         dht_join.await.unwrap().unwrap();
         drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn local_hint_lane_preserves_dht_intent_and_stale_remove_cannot_cancel_newer() {
+        let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        actor.config.max_parallel = 0;
+        let peer = [45; 32];
+        let ordinary = Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port: 20001,
+        };
+        let old = "127.0.0.1:30001".parse().unwrap();
+        let new = "127.0.0.1:30002".parse().unwrap();
+        let now = Instant::now();
+        actor
+            .do_join_peer(peer, vec![ordinary.clone()], &tx)
+            .unwrap();
+        actor
+            .do_update_local_hint(peer, [1; 24], now + Duration::from_secs(40), vec![old], &tx)
+            .unwrap();
+        let previous = actor.peers[&peer].local_hint().unwrap().clone();
+        actor
+            .do_update_local_hint(peer, [2; 24], now + Duration::from_secs(60), vec![new], &tx)
+            .unwrap();
+        assert!(!previous.is_live());
+        actor.do_remove_local_hint(peer, [1; 24]);
+        assert_eq!(
+            actor.peers[&peer].local_hint().unwrap().endpoints,
+            vec![new]
+        );
+        assert_eq!(actor.peers[&peer].relay_addresses, vec![ordinary.clone()]);
+        assert!(actor.peers[&peer].explicit);
+        assert_eq!(actor.queue.iter().filter(|pk| **pk == peer).count(), 1);
+        actor.expire_local_hints(now + Duration::from_secs(61));
+        assert!(actor.peers[&peer].local_hint().is_none());
+        assert_eq!(actor.peers[&peer].relay_addresses, vec![ordinary]);
+        assert!(actor.peers[&peer].explicit);
+        assert!(actor.next_local_hint_expiry.is_none());
+        stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+    }
+
+    #[tokio::test]
+    async fn exact_network_notice_mismatch_cannot_install_hint_or_release_newer_dial() {
+        let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        actor.config.max_parallel = 0;
+        let peer = [50; 32];
+        let expires = Instant::now() + Duration::from_secs(60);
+        let endpoint: SocketAddrV4 = "127.0.0.1:33001".parse().unwrap();
+        actor.do_network_changed(2, &tx).await.unwrap();
+        assert_eq!(actor.last_network_notification, 2);
+        actor
+            .do_update_local_hint_at(Some(2), peer, [2; 24], expires, vec![endpoint], &tx)
+            .unwrap();
+        let generation = actor.network_generation;
+        actor.pending_connects.insert(peer, (generation, 7));
+        actor.active_connects = 1;
+        let info = actor.peers.get_mut(&peer).unwrap();
+        info.queued = false;
+        info.connecting = true;
+        for notice in [1, 3] {
+            let result = actor.do_update_local_hint_at(
+                Some(notice),
+                peer,
+                [9; 24],
+                expires,
+                vec![endpoint],
+                &tx,
+            );
+            assert!(matches!(
+                result,
+                Err(SwarmError::LocalHintNetworkMismatch { observed: 2 })
+            ));
+            assert_eq!(actor.peers[&peer].local_hint().unwrap().revision, [2; 24]);
+            assert_eq!(actor.pending_connects.get(&peer), Some(&(generation, 7)));
+            assert_eq!(actor.active_connects, 1);
+            assert!(actor.peers[&peer].connecting);
+        }
+        // Synthetic reservation is fixture bookkeeping only, not a transport.
+        actor.pending_connects.clear();
+        actor.active_connects = 0;
+        stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+    }
+
+    #[tokio::test]
+    async fn queued_local_only_hint_expiry_never_creates_an_ordinary_dht_dial() {
+        let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        actor.config.max_parallel = 0;
+        let peer = [49; 32];
+        actor
+            .do_update_local_hint(
+                peer,
+                [1; 24],
+                Instant::now() + Duration::from_millis(60),
+                vec!["127.0.0.1:32001".parse().unwrap()],
+                &tx,
+            )
+            .unwrap();
+        assert!(actor.peers[&peer].queued_from_local_only);
+        assert!(actor.queue.contains(&peer));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // The normal actor expiry select branch is intentionally not polled.
+        // Selection itself must enforce the existing hint's expiration.
+        actor.config.max_parallel = 1;
+        actor.attempt_connections(&tx);
+        assert_eq!(actor.active_connects, 0);
+        assert!(actor.pending_connects.is_empty());
+        assert!(!actor.queue.contains(&peer));
+        assert!(rx.try_recv().is_err());
+        assert!(actor.next_local_hint_expiry.is_none());
+        stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
+    }
+
+    #[tokio::test]
+    async fn retired_dial_revision_and_old_result_cannot_release_newer_budget() {
+        let (mut actor, runtime, dht_join, owner) = lifecycle_test_actor().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        actor.config.max_parallel = 0;
+        let peer = [46; 32];
+        let now = Instant::now();
+        actor
+            .do_update_local_hint(
+                peer,
+                [1; 24],
+                now + Duration::from_secs(60),
+                vec!["127.0.0.1:31001".parse().unwrap()],
+                &tx,
+            )
+            .unwrap();
+        // Exercise exact actor reservation bookkeeping, no fabricated success.
+        let generation = actor.network_generation;
+        actor.pending_connects.insert(peer, (generation, 4));
+        actor.active_connects = 1;
+        actor.queue.clear();
+        let info = actor.peers.get_mut(&peer).unwrap();
+        info.queued = false;
+        info.connecting = true;
+        actor
+            .do_update_local_hint(
+                peer,
+                [2; 24],
+                now + Duration::from_secs(60),
+                vec!["127.0.0.1:31002".parse().unwrap()],
+                &tx,
+            )
+            .unwrap();
+        actor.handle_connect_result(
+            ConnectAttemptResult {
+                public_key: peer,
+                network_generation: generation,
+                dial_id: 3,
+                local_revision: Some([1; 24]),
+                local_cleanup_failed: false,
+                result: Err(SwarmError::Destroyed),
+            },
+            &tx,
+        );
+        assert_eq!(actor.active_connects, 1);
+        assert!(actor.peers[&peer].connecting);
+        actor.handle_connect_result(
+            ConnectAttemptResult {
+                public_key: peer,
+                network_generation: generation,
+                dial_id: 4,
+                local_revision: Some([1; 24]),
+                local_cleanup_failed: false,
+                result: Err(SwarmError::Destroyed),
+            },
+            &tx,
+        );
+        assert_eq!(actor.active_connects, 0);
+        assert_eq!(actor.peers[&peer].local_hint().unwrap().revision, [2; 24]);
+        assert!(actor.peers[&peer].queued);
+        assert_eq!(actor.peers[&peer].attempts, 0);
+        stop_lifecycle_test_actor(actor, runtime, dht_join, owner).await;
     }
 
     #[tokio::test]
@@ -4266,6 +4864,9 @@ mod tests {
                 ConnectAttemptResult {
                     public_key: peers[0],
                     network_generation: old_epoch,
+                    dial_id: 0,
+                    local_revision: None,
+                    local_cleanup_failed: false,
                     result: Err(SwarmError::Destroyed),
                 },
                 &tx,

@@ -25,6 +25,7 @@ pub(super) struct FreshRetry {
     pub(super) forwarding: Option<super::forwarding_retirement::ForwardingGuard>,
     enabled: bool,
     blocked: bool,
+    pub(super) local_cleanup_unresolved: bool,
     selected: Option<RetryRoute>,
     forbidden_endpoint: Option<SocketAddr>,
     forbidden_stream: Option<u32>,
@@ -40,6 +41,7 @@ impl FreshRetry {
             forwarding: None,
             enabled,
             blocked: false,
+            local_cleanup_unresolved: false,
             selected: None,
             forbidden_endpoint: None,
             forbidden_stream: None,
@@ -52,6 +54,7 @@ impl FreshRetry {
             forwarding: None,
             enabled: false,
             blocked: false,
+            local_cleanup_unresolved: false,
             selected: None,
             forbidden_endpoint: Some(route.endpoint),
             forbidden_stream: Some(route.stream_id),
@@ -89,6 +92,7 @@ impl FreshRetry {
         stream_id: u32,
         failure: &OwnedSetupFailure,
     ) {
+        self.local_cleanup_unresolved |= failure.cleanup_debt;
         if self.enabled
             && !self.blocked
             && preferred_probe

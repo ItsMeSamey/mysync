@@ -235,18 +235,15 @@ impl ControlFileSnapshot {
             .join("direct-receipts")
             .join(&id);
         control_file_live(io)?;
-        let receipt = tokio::task::spawn_blocking(move || {
-            direct_file_sender::read_exact_status(
-                &root,
-                &account,
-                &peer_id,
-                peer_added_at,
-                &id,
-                &local,
-            )
-        })
-        .await
-        .map_err(|_| "Original Control file receipt unavailable")??;
+        let observation = tokio::task::spawn_blocking(move || {
+            // A positively persisted pre-Prepared worker failure is distinct
+            // from a projected unresolved transfer or absent original.
+            if let Ok(failure)=direct_file_sender::read_exact_nonadmission(&root,&account,&peer_id,peer_added_at,&id,&local){
+                return Ok(ControlFileObservation::NotAdmitted(failure));
+            }
+            direct_file_sender::read_exact_status(&root,&account,&peer_id,peer_added_at,&id,&local)
+                .and_then(typed_control_file_receipt).map(ControlFileObservation::Durable)
+        }).await.map_err(|_| "Original Control file receipt unavailable")??;
         // If the caller's original roster/owner or peer incarnation changed
         // while reading, no old receipt is attributed to the new selection.
         let now = Self::capture(service, &self.account, &self.local, false, io).await?;
@@ -254,7 +251,6 @@ impl ControlFileSnapshot {
             || now.selected(selection)?.added_at != peer_added_at {
             return Err("Original Control file owner changed".into());
         }
-        let observation = ControlFileObservation::Durable(typed_control_file_receipt(receipt)?);
         observation
             .validate()
             .map_err(|_| "Original Control file receipt does not establish retirement")?;
@@ -417,6 +413,7 @@ mod tests {
             let review = snapshot.review(&selected).unwrap();
             assert_eq!(review.peer_added_at, 2);
             registry::exercise_retained_progress(&review);
+            native_direct_file_read::exercise_cleanup_only_native(&service,&review).await;
             assert!(
                 snapshot
                     .review(&ControlFileSelection {

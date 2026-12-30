@@ -84,6 +84,7 @@ pub(crate) enum DiscoveryEvent {
     },
     RetryReady {
         public_key: [u8; 32],
+        token: u64,
     },
 }
 

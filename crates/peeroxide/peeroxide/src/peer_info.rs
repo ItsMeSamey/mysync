@@ -1,4 +1,11 @@
-use std::time::Instant;
+use std::{
+    net::SocketAddrV4,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use peeroxide_dht::messages::Ipv4Peer;
 
@@ -28,6 +35,58 @@ pub enum Priority {
     VeryHigh = 4,
 }
 
+/// Ephemeral authenticated discovery hint; caller verifies account roster,
+/// signature and same-interface scope before submitting it. It is never a
+/// DHT relay address or an explicit account-connection intent.
+#[derive(Clone)]
+pub(crate) struct LocalPeerHint {
+    pub revision: [u8; 24],
+    pub expires: Instant,
+    pub endpoints: Vec<SocketAddrV4>,
+    live: Arc<AtomicBool>,
+}
+
+impl LocalPeerHint {
+    pub fn new(
+        revision: [u8; 24],
+        expires: Instant,
+        mut endpoints: Vec<SocketAddrV4>,
+        now: Instant,
+    ) -> Option<Self> {
+        if expires <= now
+            || expires.duration_since(now) > Duration::from_secs(120)
+            || endpoints.is_empty()
+            || endpoints.len() > 4
+            || endpoints.iter().any(|endpoint| {
+                let ip = endpoint.ip();
+                endpoint.port() == 0
+                    || !(ip.is_private() || ip.is_link_local() || ip.is_loopback())
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+            })
+        {
+            return None;
+        }
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        Some(Self {
+            revision,
+            expires,
+            endpoints,
+            live: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.expires > Instant::now()
+    }
+
+    pub fn invalidate(&self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
 /// Per-peer metadata tracking connection attempts, priority, and topic associations.
 ///
 /// Modelled after `lib/peer-info.js` in the Node.js Hyperswarm.
@@ -38,6 +97,8 @@ pub struct PeerInfo {
     pub public_key: [u8; 32],
     /// Relay addresses learned from DHT discovery.
     pub relay_addresses: Vec<Ipv4Peer>,
+    pub(crate) local_hint: Option<LocalPeerHint>,
+    pub(crate) local_cleanup_blocked: bool,
     /// Whether this peer should be retried after disconnect/failure.
     pub reconnecting: bool,
     /// Whether this peer has ever completed a successful connection.
@@ -50,6 +111,8 @@ pub struct PeerInfo {
     pub client: bool,
     /// Whether this peer is queued for an outgoing connection attempt.
     pub queued: bool,
+    /// A queued hint is not a public DHT/explicit discovery intent.
+    pub(crate) queued_from_local_only: bool,
     /// Whether a connection attempt is currently in progress.
     pub connecting: bool,
     /// Whether this peer was explicitly added (not discovered via DHT).
@@ -66,6 +129,7 @@ pub struct PeerInfo {
     connected_at: Option<Instant>,
     disconnected_at: Option<Instant>,
     waiting: bool,
+    retry_token: u64,
 }
 
 impl PeerInfo {
@@ -74,12 +138,15 @@ impl PeerInfo {
         Self {
             public_key,
             relay_addresses,
+            local_hint: None,
+            local_cleanup_blocked: false,
             reconnecting: true,
             proven: false,
             tried: false,
             banned: false,
             client: false,
             queued: false,
+            queued_from_local_only: false,
             connecting: false,
             explicit: false,
             force_relaying: false,
@@ -89,7 +156,14 @@ impl PeerInfo {
             connected_at: None,
             disconnected_at: None,
             waiting: false,
+            retry_token: 0,
         }
+    }
+
+    pub(crate) fn local_hint(&self) -> Option<&LocalPeerHint> {
+        self.local_hint
+            .as_ref()
+            .filter(|hint| !self.local_cleanup_blocked && hint.is_live())
     }
 
     /// Compute priority using Hyperswarm 4.17's `PeerInfo._getPriority`.
@@ -171,12 +245,31 @@ impl PeerInfo {
     /// 4.17: discovery can rediscover a peer later, while retaining inactive
     /// `PeerInfo` objects would otherwise grow without bound.
     pub fn should_gc(&self) -> bool {
-        !(self.banned || self.queued || self.explicit || self.waiting)
+        !(self.banned
+            || self.queued
+            || self.explicit
+            || self.waiting
+            || self.local_hint().is_some()
+            || self.local_cleanup_blocked)
     }
 
     /// Returns `true` if this peer is in a retry-backoff waiting period.
     pub fn is_waiting(&self) -> bool {
         self.waiting
+    }
+
+    pub(crate) fn begin_retry(&mut self) -> u64 {
+        self.retry_token = self.retry_token.wrapping_add(1).max(1);
+        self.waiting = true;
+        self.retry_token
+    }
+
+    pub(crate) fn accept_retry(&mut self, token: u64) -> bool {
+        if !self.waiting || self.retry_token != token {
+            return false;
+        }
+        self.waiting = false;
+        true
     }
 
     /// Set whether this peer is in a retry-backoff waiting period.
@@ -188,6 +281,38 @@ impl PeerInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_hint_lease_and_retry_token_are_independent_of_relay_and_explicit_intent() {
+        let mut info = PeerInfo::new(
+            [4; 32],
+            vec![Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: 1234,
+            }],
+        );
+        let now = Instant::now();
+        let exact = LocalPeerHint::new(
+            [1; 24],
+            now + Duration::from_secs(60),
+            vec!["127.0.0.1:2345".parse().unwrap()],
+            now,
+        )
+        .unwrap();
+        let snapshot = exact.clone();
+        info.local_hint = Some(exact);
+        assert!(info.local_hint().is_some());
+        assert!(!info.explicit);
+        assert_eq!(info.relay_addresses[0].port, 1234);
+        let previous = info.begin_retry();
+        info.set_waiting(false);
+        let current = info.begin_retry();
+        assert!(!info.accept_retry(previous));
+        assert!(info.accept_retry(current));
+        snapshot.invalidate();
+        assert!(info.local_hint().is_none());
+        assert_eq!(info.relay_addresses[0].port, 1234);
+    }
 
     #[test]
     fn priority_initial() {

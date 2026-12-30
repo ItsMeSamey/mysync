@@ -303,6 +303,30 @@ impl Store {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AdmissionCapacity {
+    pub pending: u8,
+    pub exhausted: u8,
+    pub free: u8,
+}
+impl Store {
+    fn admission_capacity(&self, scope: &Scope, transfer_id: &str) -> Result<AdmissionCapacity,String> {
+        self.ensure_ready()?;
+        if !self.book.owner.matches(scope) {
+            return Err("File-operation admission belongs to another account or device".into());
+        }
+        if self.book.lanes.iter().any(|lane| lane.pending.as_ref().is_some_and(|intent| intent.transfer_id == transfer_id)) {
+            return Err("Resolve the previous operation for this file before opening another".into());
+        }
+        let mut counts=AdmissionCapacity{pending:0,exhausted:0,free:0};
+        for lane in &self.book.lanes {
+            if lane.pending.is_some(){counts.pending+=1;}
+            else if lane.next_sequence==u64::MAX{counts.exhausted+=1;}
+            else{counts.free+=1;}
+        }
+        Ok(counts)
+    }
+}
 #[derive(Clone)]
 pub struct Journal(Arc<Mutex<Store>>);
 impl std::fmt::Debug for Journal {
@@ -426,6 +450,14 @@ impl Journal {
             .find(|intent| intent.transfer_id == transfer_id)
             .cloned())
     }
+    /// A distinct offer may use an idle lane without consuming unrelated debt.
+    /// This read-only preflight shares the exact owner, same-ID and readiness
+    /// checks with begin; the exclusive history lock remains held by the caller.
+    pub fn admission_capacity(&self, scope:&Scope, transfer_id:&str)->Result<AdmissionCapacity,String>{
+        scope.validate()?;
+        if !lower_hex(transfer_id,32){return Err("Invalid file-operation offer identity".into());}
+        self.lock()?.admission_capacity(scope,transfer_id)
+    }
     pub async fn has_pending(&self) -> Result<bool, String> {
         let store = self.lock()?;
         Ok(store.write_uncertain || store.book.lanes.iter().any(|lane| lane.pending.is_some()))
@@ -498,25 +530,10 @@ impl Journal {
         scope.validate()?;
         validate_request(&transfer_id, &target, &metadata)?;
         self.mutate(move |store| {
-            store.ensure_ready()?;
-            if !store.book.owner.matches(&scope) {
-                return Err("File-operation admission belongs to another account or device".into());
-            }
-            if store.book.lanes.iter().any(|lane| {
-                lane.pending
-                    .as_ref()
-                    .is_some_and(|intent| intent.transfer_id == transfer_id)
-            }) {
-                return Err(
-                    "Resolve the previous operation for this file before opening another".into(),
-                );
-            }
-            let index = store
-                .book
-                .lanes
-                .iter()
-                .position(|lane| lane.pending.is_none() && lane.next_sequence < u64::MAX)
-                .ok_or("All file-operation lanes are pending or exhausted; finish cleanup first")?;
+            let capacity=store.admission_capacity(&scope,&transfer_id)?;
+            let index = store.book.lanes.iter()
+                .position(|lane|lane.pending.is_none()&&lane.next_sequence<u64::MAX)
+                .ok_or_else(||format!("File-operation lanes unavailable: {} pending, {} exhausted, {} free",capacity.pending,capacity.exhausted,capacity.free))?;
             let lane = &store.book.lanes[index];
             let intent = Intent {
                 handle: Handle {

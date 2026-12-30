@@ -169,6 +169,7 @@ async fn lost_actor_receipt_is_sticky_and_does_not_skip_other_request_joins() {
     group.close();
     release.send(()).unwrap();
     assert_debt(joined(&group).await, "lost its actor completion receipt");
+    assert!(group.followup_allowed().await.is_err());
     assert!(completed.load(Ordering::SeqCst));
     assert!(other.state.lock().await.task.is_none());
     assert!(lost.state.lock().await.task.is_none());
@@ -224,6 +225,7 @@ async fn terminal_actor_receipts_settle_ownership_but_forbid_followup() {
             .unwrap();
         group.close();
         joined(&group).await.unwrap();
+        assert!(!group.followup_allowed().await.unwrap());
         assert!(matches!(
             entry.response().await,
             Err(HyperDhtError::Dht(

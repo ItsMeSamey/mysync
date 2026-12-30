@@ -481,6 +481,49 @@ impl ControlFileReceipt {
     }
 }
 
+/// A positively recorded original reservation that failed before Prepared
+/// and before any session admission. This is not a transfer receipt and
+/// cannot be interpreted as remote completion or a permission to replay.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub enum ControlFileFailureReason{OwnerChanged=1,Cancelled=2,JournalUnavailable=3,LanesUnavailable=4,SourceInvalid=5,ReservationStorage=6}
+impl ControlFileFailureReason {
+    pub fn parse(value:u8)->Result<Self,&'static str>{Ok(match value{
+        1=>Self::OwnerChanged,2=>Self::Cancelled,3=>Self::JournalUnavailable,
+        4=>Self::LanesUnavailable,5=>Self::SourceInvalid,6=>Self::ReservationStorage,
+        _=>return Err("Control file failure reason invalid"),
+    })}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ControlFileFailure{
+    pub offer_id:String,pub account:String,pub device:String,pub size:u64,pub sha256:String,
+    pub reason:ControlFileFailureReason,
+    /// Exact bounded journal capacity when observed; all 255 means unknown.
+    pub pending:u8,pub exhausted:u8,pub free:u8,
+}
+impl ControlFileFailure{
+    fn validate(&self)->Result<(),&'static str>{
+        let known=self.pending<=4&&self.exhausted<=4&&self.free<=4
+            &&self.pending as u16+self.exhausted as u16+self.free as u16==4;
+        let unknown=self.pending==255&&self.exhausted==255&&self.free==255;
+        if !hex(&self.offer_id,32)||!hex(&self.account,64)||!hex(&self.device,64)||!hex(&self.sha256,64)
+            ||!(known||unknown)||self.reason==ControlFileFailureReason::LanesUnavailable&&(!known||self.free!=0){
+            return Err("Control file nonadmission evidence invalid");
+        }
+        Ok(())
+    }
+    fn encode(&self,out:&mut Vec<u8>){
+        out.extend_from_slice(self.offer_id.as_bytes());out.extend_from_slice(self.account.as_bytes());
+        out.extend_from_slice(self.device.as_bytes());out.extend_from_slice(&self.size.to_be_bytes());
+        out.extend_from_slice(self.sha256.as_bytes());out.extend_from_slice(&[self.reason as u8,self.pending,self.exhausted,self.free]);
+    }
+    fn decode(input:&mut impl Read)->Result<Self,&'static str>{
+        let value=Self{offer_id:fixed::<32>(input)?,account:fixed::<64>(input)?,device:fixed::<64>(input)?,
+            size:u64_field(input)?,sha256:fixed::<64>(input)?,reason:ControlFileFailureReason::parse(byte(input)?)?,
+            pending:byte(input)?,exhausted:byte(input)?,free:byte(input)?};value.validate()?;Ok(value)
+    }
+}
+
 /// Active is an actual retained Provider actor, never a synthetic inference
 /// from a persisted phase. A completed live receipt still has to retire.
 /// Durable is only an exact original retained terminal/local-debt receipt.
@@ -493,6 +536,7 @@ pub enum ControlFileObservation {
         receipt: Option<ControlFileReceipt>,
     },
     Durable(ControlFileReceipt),
+    NotAdmitted(ControlFileFailure),
 }
 impl ControlFileObservation {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -519,6 +563,7 @@ impl ControlFileObservation {
                     return Err("Original Control receipt does not prove actor retirement");
                 }
             }
+            Self::NotAdmitted(failure)=>failure.validate()?,
         }
         Ok(())
     }
@@ -546,6 +591,7 @@ impl ControlFileObservation {
                 out.push(2);
                 receipt.encode(&mut out);
             }
+            Self::NotAdmitted(failure)=>{out.push(3);failure.encode(&mut out);}
         }
         Ok(out)
     }
@@ -573,6 +619,7 @@ impl ControlFileObservation {
                 }
             }
             2 => Self::Durable(ControlFileReceipt::decode(&mut bytes)?),
+            3 => Self::NotAdmitted(ControlFileFailure::decode(&mut bytes)?),
             _ => return Err("Control linked-file observation unavailable"),
         };
         if !bytes.is_empty() {
@@ -586,6 +633,17 @@ impl ControlFileObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_nonadmission_wire_is_distinct_and_validates_lane_counts(){
+        let failure=ControlFileFailure{offer_id:"a".repeat(32),account:"b".repeat(64),device:"c".repeat(64),size:8,sha256:"d".repeat(64),
+            reason:ControlFileFailureReason::LanesUnavailable,pending:4,exhausted:0,free:0};
+        let value=ControlFileObservation::NotAdmitted(failure.clone());let bytes=value.encode().unwrap();
+        assert_eq!(bytes[0],3);assert_eq!(ControlFileObservation::decode(&bytes).unwrap(),value);
+        assert!(ControlFileObservation::decode(&bytes[..bytes.len()-1]).is_err());
+        let mut invalid=failure.clone();invalid.free=1;assert!(ControlFileObservation::NotAdmitted(invalid).encode().is_err());
+        let mut invalid=failure;invalid.pending=255;invalid.exhausted=255;invalid.free=255;
+        assert!(ControlFileObservation::NotAdmitted(invalid).encode().is_err());
+    }
     fn selected() -> ControlFileSelection {
         ControlFileSelection {
             owner: "a".repeat(64),

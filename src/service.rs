@@ -651,6 +651,12 @@ mod device_mesh;
 mod file_payload_wire;
 mod mysync_payload_wire;
 mod late_lan;
+#[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+mod lan_discovery;
+#[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+mod lan_runtime;
+#[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+pub use lan_runtime::{AndroidLanAck, AndroidLanAddress, AndroidLanScope};
 mod managed_sync;
 mod tcp_payload_wire;
 mod tcp_v2;
@@ -4334,6 +4340,8 @@ pub struct CenteralService {
     mysync_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     late_lan_outbound: Arc<Semaphore>,
     late_lan_inbound: Arc<Semaphore>,
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    lan_roster_changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     file_payload_capture: Arc<std::sync::Mutex<Option<file_payload_wire::Capture>>>,
     managed_peer_reports: Arc<managed_peer_reports::Runtime>,
@@ -4679,6 +4687,8 @@ impl CenteralService {
             mysync_payload_sent_hello: Arc::default(),
             late_lan_outbound: Arc::new(Semaphore::new(16)),
             late_lan_inbound: Arc::new(Semaphore::new(16)),
+            #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+            lan_roster_changed: Arc::default(),
             #[cfg(test)]
             file_payload_capture: Arc::default(),
             managed_peer_reports: Arc::default(),
@@ -4787,6 +4797,8 @@ impl CenteralService {
                 if let Some(generation) = &mut state.session_write_generation {
                     generation.advance();
                 }
+                #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+                self.lan_roster_changed.notify_one();
                 Ok(())
             }
             Err(error) => {
@@ -10190,6 +10202,9 @@ impl CenteralService {
             if let Err(error) = self.persist(&state) {
                 state.devices = previous_devices;
                 tracing::error!(%error, "failed to persist device sync; rolled back device metadata");
+            } else {
+                #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+                self.lan_roster_changed.notify_one();
             }
             return;
         }
@@ -10210,6 +10225,8 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist device sync; rolled back revocation side effects");
             return;
         }
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        self.lan_roster_changed.notify_one();
         for device_id in &newly_revoked {
             self.tcp_v2.stop_device(device_id);
             self.persistent_udp.stop_matching(|target| matches!(target, Target::Device { device_id: id } | Target::AccountDevice { device_id: id, .. } if id == device_id));
@@ -13099,6 +13116,8 @@ impl CenteralService {
     }
 
     async fn broadcast_devices(&self) {
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        self.lan_roster_changed.notify_one();
         let (devices, peers) = {
             let state = self.state.lock().await;
             (state.devices.clone(), self.linked_device_peers(&state))
@@ -13870,6 +13889,8 @@ impl CenteralService {
                     reports.reset_account();
                 }
                 self.managed_peer_reports.reset(false);
+                #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+                self.lan_roster_changed.notify_one();
                 Ok(())
             }
             Err(error) => {
@@ -19822,6 +19843,8 @@ impl Handler for CenteralService {
                     }
                     return rejected("storage", &error);
                 }
+                #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+                self.lan_roster_changed.notify_one();
                 self.tcp_v2.stop_device(&device_id);
                 self.persistent_udp.stop_matching(|target| matches!(target, Target::Device { device_id: id } | Target::AccountDevice { device_id: id, .. } if id == &device_id));
                 drop(state);
@@ -21573,6 +21596,34 @@ pub struct ServiceRuntime {
     retirement: Arc<runtime_retirement::Retirement>,
 }
 
+#[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+#[derive(Clone)]
+pub struct AndroidLanHandle {
+    runtime: Arc<lan_runtime::Runtime>,
+    fence: Arc<lan_runtime::PlatformFence>,
+    retirement_id: u64,
+}
+#[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+impl AndroidLanHandle {
+    pub fn retirement_id(&self) -> u64 { self.retirement_id }
+    pub async fn activate(&self, scope: AndroidLanScope) -> Result<AndroidLanAck, String> {
+        self.runtime.activate(scope, self.fence.clone()).await
+    }
+    pub async fn retire(&self, generation: u64) -> Result<AndroidLanAck, String> {
+        self.runtime.retire_platform(generation, self.fence.clone()).await
+    }
+    /// Close the exact original platform generation without awaiting JNI or
+    /// a provider operation. This is not permission to release its lock.
+    pub fn fence(&self, generation: u64) -> bool {
+        self.runtime.fence_platform(&self.fence, generation)
+    }
+    /// Passive original-owner completion, including native authority loss
+    /// without a platform callback. Never polls or acts on a successor.
+    pub async fn wait_retired(&self, generation: u64) -> Result<AndroidLanAck, String> {
+        self.fence.wait_retired(generation).await
+    }
+}
+
 impl Clone for ServiceRuntime {
     fn clone(&self) -> Self {
         self.retirement.add_external();
@@ -21620,6 +21671,8 @@ struct ServiceRuntimeTasks {
     managed_service: Option<CenteralService>,
     binding: retained_bind::OwnedBind<Server<CenteralService>>,
     main: OwnedServiceTasks,
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    lan_discovery: Arc<lan_runtime::Runtime>,
     ipc: OwnedServiceTasks,
     stop_producers: watch::Sender<bool>,
     tcp_v2_shutdown: Mutex<Option<tcp_v2_bridge::BridgeShutdownReport>>,
@@ -21643,6 +21696,8 @@ struct ServiceRuntimeTasks {
 
 impl Drop for ServiceRuntimeTasks {
     fn drop(&mut self) {
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        self.lan_discovery.close_admission();
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
@@ -21759,6 +21814,8 @@ impl ServiceRuntime {
             let tasks = owned.clone();
             let before_stop = before_stop.clone();
             Box::pin(async move {
+                #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+                tasks.lan_discovery.close_admission();
                 if let Some(service) = &tasks.managed_service {
                     service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
@@ -21845,6 +21902,17 @@ impl ServiceRuntime {
         self.port
     }
 
+    /// Narrow original LAN handle; cloning does not add an external
+    /// ServiceRuntime retirement reference or retain a replacement provider.
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub fn android_lan_handle(&self) -> AndroidLanHandle {
+        AndroidLanHandle {
+            runtime: self.tasks.lan_discovery.clone(),
+            fence: Arc::new(lan_runtime::PlatformFence::new()),
+            retirement_id: self.retirement.id(),
+        }
+    }
+
     /// Returns whether this runtime's owned IPC supervisor has finished.
     ///
     /// This is a completion snapshot, not a readiness check. It also becomes true
@@ -21870,6 +21938,8 @@ impl ServiceRuntime {
             windows_local_dns_recovery: Arc::default(),
             binding: retained_bind::OwnedBind::default(),
             main: OwnedServiceTasks::default(),
+            #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+            lan_discovery: Arc::new(lan_runtime::Runtime::new()),
             ipc: OwnedServiceTasks::default(),
             stop_producers,
             tcp_v2_shutdown: Mutex::new(None),
@@ -21913,6 +21983,8 @@ impl ServiceRuntime {
     /// this waiter cannot cancel cleanup. Returns only after genuine completion;
     /// unresolved debt stays visible through retirement_status/runtime_retirements.
     pub async fn shutdown(self) {
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        self.tasks.lan_discovery.close_admission();
         self.retirement.request();
         self.retirement.wait_closed().await;
     }
@@ -21920,6 +21992,8 @@ impl ServiceRuntime {
 
 impl ServiceRuntimeTasks {
     async fn shutdown(&self) -> Result<(), String> {
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        self.lan_discovery.close_admission();
         if let Some(service) = &self.managed_service {
             service.managed_peer_reports.reset(true);
             #[cfg(all(feature = "mesh-core", any(target_os = "linux", target_os = "android")))]
@@ -22002,6 +22076,8 @@ impl ServiceRuntimeTasks {
         self.pairing_invites.close();
         self.stop_producers.send_replace(true);
         self.main.join().await;
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        let lan_failure = self.lan_discovery.retire_after_join(self.managed_service.as_ref()).await.err();
         self.ipc.join().await;
         self.controlled.join().await;
         self.relays.shutdown().await;
@@ -22022,6 +22098,10 @@ impl ServiceRuntimeTasks {
         }
         #[cfg(all(target_os = "linux", feature = "desktop"))]
         if let Some(error) = linux_folder_failure {
+            return Err(error);
+        }
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        if let Some(error) = lan_failure {
             return Err(error);
         }
         if let Some(error) = policy_failure {
@@ -22402,6 +22482,8 @@ async fn bind_service_with_startup_retirement_reserved(
         windows_local_dns_recovery: Arc::default(),
         binding: retained_bind::OwnedBind::default(),
         main: OwnedServiceTasks::default(),
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        lan_discovery: Arc::new(lan_runtime::Runtime::new()),
         ipc: OwnedServiceTasks::default(),
         stop_producers,
         tcp_v2_shutdown: Mutex::new(None),
@@ -22449,6 +22531,8 @@ async fn bind_service_with_startup_retirement_reserved(
     let server = tasks.binding.take().await?;
     runtime.port = server.port().map_err(|error| error.to_string())?;
     if let Some(peer_service) = peer_service {
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        tasks.lan_discovery.start(peer_service.clone(), &tasks.main, stopped.clone())?;
         tasks
             .main
             .spawn(peer_service.run_peer_events_until(wait_runtime_stop(stopped.clone())));

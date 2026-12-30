@@ -166,18 +166,37 @@ impl ForwardingGroup {
     pub(super) async fn finish_for_retry(&self) -> Result<(), HyperDhtError> {
         self.close();
         self.join().await?;
-        let entries = self
-            .state
-            .lock()
-            .map_err(|_| debt("handshake request ownership unavailable"))?
-            .requests
-            .clone();
-        for entry in entries {
-            if !entry.state.lock().await.followup_allowed {
-                return Err(debt("handshake actor rejected further connection work"));
-            }
+        if !self.followup_allowed().await? {
+            return Err(debt("handshake actor rejected further connection work"));
         }
         Ok(())
+    }
+
+    // Called only after closing/joining this exact group. A false answer is
+    // an observed terminal actor refusal, not missing local ownership.
+    pub(super) async fn followup_allowed(&self) -> Result<bool, HyperDhtError> {
+        let entries = {
+            let group = self
+                .state
+                .lock()
+                .map_err(|_| debt("handshake request ownership unavailable"))?;
+            if !group.closed {
+                return Err(debt("handshake request enrollment remains open"));
+            }
+            group.requests.clone()
+        };
+        for entry in entries {
+            let state = entry.state.lock().await;
+            if !state.settled || state.task.is_some() || state.error.is_some() {
+                return Err(debt(
+                    "handshake request has no retained terminal owner receipt",
+                ));
+            }
+            if !state.followup_allowed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

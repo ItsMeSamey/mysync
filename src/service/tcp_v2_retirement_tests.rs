@@ -26,6 +26,8 @@ fn retained_tasks(service: &CenteralService) -> Arc<ServiceRuntimeTasks> {
         managed_service: Some(service.clone()),
         binding: retained_bind::OwnedBind::default(),
         main: OwnedServiceTasks::default(),
+        #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+        lan_discovery: Arc::new(crate::service::lan_runtime::Runtime::new()),
         ipc: OwnedServiceTasks::default(),
         stop_producers,
         tcp_v2_shutdown: Mutex::new(None),

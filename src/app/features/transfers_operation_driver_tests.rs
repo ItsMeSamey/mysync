@@ -1115,3 +1115,57 @@ async fn stop_during_second_identity_poll_retains_durable_intent_without_open_rp
         "cleanup must not re-enable admission"
     );
 }
+
+#[tokio::test]
+async fn distinct_offer_capacity_and_exact_terminal_cleanup_preserve_other_lane() {
+    let root=TempRoot::new(); let owner=scope('1');
+    let journal=open_journal(&root,&owner).await; let api=ScriptApi::new(&owner);
+    let old=offer(); let other=offer(); let fresh=offer();
+    let (old_handle,old_session)=admit_offer(&journal,&api,&owner,&old).await.unwrap();
+    // The pre-existing blanket has_pending check would reject fresh here.
+    assert!(journal.has_pending().await.unwrap());
+    let capacity=journal.admission_capacity(&owner,&fresh.id).unwrap();
+    assert_eq!((capacity.pending,capacity.exhausted,capacity.free),(1,0,3));
+    assert!(journal.admission_capacity(&owner,&old.id).is_err());
+    let (other_handle,other_session)=admit_offer(&journal,&api,&owner,&other).await.unwrap();
+    assert_ne!(old_handle.lane,other_handle.lane);
+    let retained=journal.pending_for_transfer(&old.id).await.unwrap().unwrap();
+    api.clear_calls();
+    settle_exact_retained(&journal,&api,&owner,&retained).await.unwrap();
+    assert_eq!(api.calls(),vec![query(&old_handle),Call::Close(old_session.id),query(&old_handle),retire(&old_handle)]);
+    assert_eq!(api.record(&other_handle),other_session);
+    let capacity=journal.admission_capacity(&owner,&fresh.id).unwrap();
+    assert_eq!((capacity.pending,capacity.exhausted,capacity.free),(1,0,3));
+    let (fresh_handle,_)=admit_offer(&journal,&api,&owner,&fresh).await.unwrap();
+    assert_eq!(fresh_handle.lane,old_handle.lane);
+    assert_eq!(fresh_handle.operation.sequence,old_handle.operation.sequence+1);
+}
+
+#[tokio::test]
+async fn exact_cleanup_missing_history_keeps_its_lane_and_does_not_touch_other() {
+    let root=TempRoot::new(); let owner=scope('1');
+    let journal=open_journal(&root,&owner).await; let api=ScriptApi::new(&owner);
+    let old=offer();let other=offer();let fresh=offer();
+    let (old_handle,_)=admit_offer(&journal,&api,&owner,&old).await.unwrap();
+    let (other_handle,other_session)=admit_offer(&journal,&api,&owner,&other).await.unwrap();
+    let old_intent=journal.pending_for_transfer(&old.id).await.unwrap().unwrap();
+    api.clear_calls();api.edit(|state|state.query_replies.push_back(QueryReply::Missing));
+    assert!(settle_exact_retained(&journal,&api,&scope('2'),&old_intent).await.is_err());
+    assert_eq!(api.calls(),vec![query(&old_handle)]);
+    assert!(journal.pending_for_transfer(&old.id).await.unwrap().is_some());
+    assert_eq!(api.record(&other_handle),other_session);
+    let c=journal.admission_capacity(&owner,&fresh.id).unwrap();assert_eq!((c.pending,c.free),(2,2));
+}
+
+#[tokio::test]
+async fn capacity_is_explicit_and_bounds_all_four_pending_namespaces() {
+    let root=TempRoot::new();let owner=scope('1');let journal=open_journal(&root,&owner).await;
+    let api=ScriptApi::new(&owner);
+    for _ in 0..4{let offered=offer();admit_offer(&journal,&api,&owner,&offered).await.unwrap();}
+    let next=offer();let c=journal.admission_capacity(&owner,&next.id).unwrap();
+    assert_eq!((c.pending,c.exhausted,c.free),(4,0,0));
+    api.clear_calls();
+    let err=admit_offer(&journal,&api,&owner,&next).await.unwrap_err();
+    assert_eq!(err,"File-operation lanes unavailable: 4 pending, 0 exhausted, 0 free");
+    assert!(api.calls().is_empty());
+}

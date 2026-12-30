@@ -173,6 +173,13 @@ typedef struct mysync_control_file_roster mysync_control_file_roster;
 typedef struct { uint8_t id[64]; mysync_slice name,platform; uint8_t local; } mysync_control_file_device;
 typedef struct { uint8_t offer_id[32],account[64],device[64]; uint64_t size; uint8_t sha256[64]; uint64_t acknowledged; uint32_t phase; } mysync_control_file_receipt;
 typedef struct { uint32_t kind; uint8_t offer_id[32],cancellation_requested,cancellation_dispatched,has_receipt; mysync_control_file_receipt receipt; } mysync_control_file_observation;
+/* v2 output keeps the v1 struct unchanged. When base.kind=3, only
+ * failure is valid, and base.has_receipt=0; this is a durable negative
+ * original reservation, not a remote receipt or replay permission. */
+typedef struct { uint8_t offer_id[32],account[64],device[64]; uint64_t size; uint8_t sha256[64],reason,pending,exhausted,free; } mysync_control_file_failure;
+typedef struct { mysync_control_file_observation base; mysync_control_file_failure failure; } mysync_control_file_observation_v2;
+enum { MYSYNC_CONTROL_FILE_NOT_ADMITTED=3 };
+enum { MYSYNC_CONTROL_FILE_FAILURE_OWNER=1,MYSYNC_CONTROL_FILE_FAILURE_CANCELLED=2,MYSYNC_CONTROL_FILE_FAILURE_JOURNAL=3,MYSYNC_CONTROL_FILE_FAILURE_LANES=4,MYSYNC_CONTROL_FILE_FAILURE_SOURCE=5,MYSYNC_CONTROL_FILE_FAILURE_STORAGE=6 };
 typedef struct { mysync_slice id,name; uint64_t size; mysync_slice sha256; } mysync_control_file_offer;
 enum { MYSYNC_CONTROL_FILE_RETAINED=1,MYSYNC_CONTROL_FILE_DURABLE=2 };
 enum { MYSYNC_CONTROL_FILE_PREPARED=0,MYSYNC_CONTROL_FILE_AWAITING_ACCEPTANCE=1,MYSYNC_CONTROL_FILE_SENDING=2,MYSYNC_CONTROL_FILE_FINISH_DISPATCHED=3,MYSYNC_CONTROL_FILE_RECEIVER_SAVED_CLEANUP_PENDING=4,MYSYNC_CONTROL_FILE_COMPLETED=5,MYSYNC_CONTROL_FILE_LOCAL_STOPPED_REMOTE_UNCONFIRMED=6,MYSYNC_CONTROL_FILE_UNRESOLVED=7 };
@@ -183,6 +190,7 @@ mysync_status mysync_v1_control_file_roster_device(const mysync_control_file_ros
 void mysync_v1_control_file_roster_free(mysync_control_file_roster *);
 mysync_status mysync_v1_control_file_review(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,uint8_t (*review)[64]);
 mysync_status mysync_v1_control_file_status(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice offer,mysync_control_file_observation *);
+mysync_status mysync_v1_control_file_status_v2(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice offer,mysync_control_file_observation_v2 *);
 mysync_status mysync_v1_control_file_start(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice review,const mysync_control_file_offer *,int source_fd);
 mysync_status mysync_v1_control_file_cancel(const mysync_client *,mysync_cancel *,mysync_slice owner,mysync_slice device,mysync_slice offer);
 #ifdef __cplusplus

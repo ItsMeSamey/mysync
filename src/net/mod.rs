@@ -1110,6 +1110,40 @@ impl Swarm {
             .map_err(|error| format!("connect peer at invite endpoint: {error}"))
     }
 
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub(crate) async fn lan_listener(&self) -> Result<std::net::SocketAddrV4, String> {
+        let socket = self.handle.dht().listen_socket().await.map_err(|_| "LAN listener unavailable")?
+            .ok_or("LAN listener unavailable")?;
+        match socket.local_addr().await.map_err(|_| "LAN listener address unavailable")? {
+            std::net::SocketAddr::V4(address) if address.port() != 0 => Ok(address),
+            _ => Err("LAN listener is not bound to an IPv4 port".into()),
+        }
+    }
+
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn sign_lan_discovery(&self, message: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::{Signer, SigningKey};
+        let owned = self.handle.key_pair();
+        let seed: [u8; 32] = owned.secret_key[..32].try_into().expect("fixed owned transport seed");
+        SigningKey::from_bytes(&seed).sign(message).to_bytes()
+    }
+
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub(crate) async fn update_lan_hint(&self, peer: [u8; 32], revision: [u8;24],
+        expires: std::time::Instant, endpoints: Vec<std::net::SocketAddrV4>, notice: u64) -> Result<(), peeroxide::SwarmError> {
+        self.handle.update_local_peer_hint_at(peer, revision, expires, endpoints, notice).await
+    }
+
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn lan_network_notice(&self) -> u64 {
+        self.handle.dht().current_network_notification()
+    }
+
+    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
+    pub(crate) async fn remove_lan_hint(&self, peer: [u8;32], revision: [u8;24]) -> Result<(), peeroxide::SwarmError> {
+        self.handle.remove_local_peer_hint(peer, revision).await
+    }
+
     pub async fn local_endpoints(&self) -> Vec<String> {
         let Ok(port) = self.handle.dht().local_port().await else {
             return Vec::new();

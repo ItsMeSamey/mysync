@@ -262,6 +262,12 @@ pub enum HyperDhtError {
     /// No relay nodes were available for the operation.
     #[error("no relay nodes available")]
     NoRelayNodes,
+    /// The original local route attempt could not settle its retained owner.
+    #[error("original local candidate cleanup unresolved: {0}")]
+    LocalCandidateCleanupUnresolved(String),
+    /// Local forwarding owner joined but disallowed another route in this episode.
+    #[error("local candidate followup refused by settled original actor")]
+    LocalCandidateFollowupRefused,
     /// The handshake failed with the given message.
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
@@ -342,6 +348,8 @@ impl HyperDhtError {
             Self::RemoteProtocolError(_) => "SERVER_ERROR",
             Self::ChannelClosed => "STREAM_NOT_CONNECTED",
             Self::NoRelayNodes | Self::Relay(_) => "RELAY_ABORTED",
+            Self::LocalCandidateCleanupUnresolved(_) => "LOCAL_CANDIDATE_CLEANUP_UNRESOLVED",
+            Self::LocalCandidateFollowupRefused => "LOCAL_CANDIDATE_FOLLOWUP_REFUSED",
             Self::Dht(DhtError::Suspended) => "SUSPENDED",
             Self::Dht(_) => "DHT_ERROR",
             Self::Encoding(_) => "ENCODING_ERROR",
@@ -2046,6 +2054,17 @@ fn hyperdht_filter_node(node: &Ipv4Peer) -> bool {
     !((node.port == 49738 && matches!(node.host.as_str(), "134.209.28.98" | "167.99.142.185"))
         || (node.port == 9400 && node.host == "35.233.47.252")
         || node.host == "150.136.142.116")
+}
+
+#[derive(Clone, Copy)]
+struct LocalCandidateScope<'a> {
+    endpoints: &'a [std::net::SocketAddrV4],
+    current: &'a (dyn Fn() -> bool + Sync),
+}
+impl LocalCandidateScope<'_> {
+    fn is_current(self) -> bool {
+        (self.current)()
+    }
 }
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -3940,6 +3959,14 @@ impl HyperDhtHandle {
                 control.destroy();
             }
         }
+    }
+
+    /// Exact latest normalized local notification, including startup with
+    /// no emitted change. A subscribing consumer can reconcile a missed
+    /// broadcast without manufacturing another network change.
+    pub fn current_network_notification(&self) -> u64 {
+        let generation = self.network_generation.load(Ordering::Acquire);
+        if generation == 1 { 0 } else { generation }
     }
 
     /// Subscribe to normalized local network-generation changes.
@@ -6379,6 +6406,7 @@ impl HyperDhtHandle {
                         &opts,
                         relay_through.as_ref(),
                         std::slice::from_ref(&route.address),
+                        None,
                         retry,
                     )
                     .await
@@ -6432,6 +6460,7 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    None,
                     retry,
                 )
                 .await
@@ -6504,6 +6533,7 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    None,
                     retry,
                 )
                 .await
@@ -6574,6 +6604,7 @@ impl HyperDhtHandle {
                     &opts,
                     relay_through.as_ref(),
                     &attempted_relay_hints,
+                    None,
                     retry,
                 )
                 .await
@@ -6624,6 +6655,7 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
         prior_attempted_relays: &[Ipv4Peer],
+        local_only: Option<LocalCandidateScope<'_>>,
         retry: &mut fresh_retry::FreshRetry,
     ) -> Result<PeerConnection, HyperDhtError> {
         const MAX_PARALLEL_ROUTES: usize = 3;
@@ -6650,24 +6682,29 @@ impl HyperDhtHandle {
         let mut attempted_relays = prior_attempted_relays.to_vec();
 
         loop {
+            if local_only.is_some_and(|scope| !scope.is_current()) {
+                return Err(HyperDhtError::PeerNotFound);
+            }
             while finalized.is_none()
                 && routes.len() < MAX_PARALLEL_ROUTES
                 && next < candidates.len()
             {
+                if local_only.is_some_and(|scope| !scope.is_current()) {
+                    return Err(HyperDhtError::PeerNotFound);
+                }
                 let dht = self.clone();
                 let relay = candidates[next].clone();
-                if !attempted_relays.iter().any(|attempted| attempted == &relay) {
+                if local_only.is_none()
+                    && !attempted_relays.iter().any(|attempted| attempted == &relay)
+                {
                     attempted_relays.push(relay.clone());
                 }
                 let value = handshake_value.clone();
                 let socket = request_socket.clone();
                 let forwarding = Arc::clone(&forwarding);
-                tracing::debug!(
-                    relay = %format!("{}:{}", relay.host, relay.port),
-                    active = routes.len() + 1,
-                    local_stream_id,
-                    "forwarding shared HyperDHT connect attempt"
-                );
+                if local_only.is_none() {
+                    tracing::debug!(relay = %format!("{}:{}", relay.host, relay.port), active = routes.len() + 1, local_stream_id, "forwarding shared HyperDHT connect attempt");
+                }
                 routes.spawn(async move {
                     let result = dht
                         .request_handshake_route(&relay, target, value, socket, &forwarding)
@@ -6683,6 +6720,9 @@ impl HyperDhtHandle {
             // completion blocking a route that was only milliseconds behind.
             if let Some(finalized_attempt) = finalized.as_mut() {
                 while let Some((relay, handshake)) = ready.pop_front() {
+                    if local_only.is_some_and(|scope| !scope.is_current()) {
+                        return Err(HyperDhtError::PeerNotFound);
+                    }
                     let Some(candidate) = finalized_attempt.candidate(relay, handshake) else {
                         tracing::debug!(
                             "ignoring route response from a different logical handshake"
@@ -6695,6 +6735,7 @@ impl HyperDhtHandle {
                         opts,
                         local_relay_through,
                         &attempted_relays,
+                        local_only,
                         retry,
                     ));
 
@@ -6735,7 +6776,7 @@ impl HyperDhtHandle {
                         }
                     }
                     drop(completion);
-                    if retry.pending() {
+                    if retry.pending() || (local_only.is_some() && retry.local_cleanup_unresolved) {
                         // Retire this Noise attempt. Do not construct another stream
                         // from its remaining responses, and do not abort queued RPCs.
                         ready.clear();
@@ -6775,6 +6816,113 @@ impl HyperDhtHandle {
         }
 
         Err(last_err)
+    }
+
+    /// Try already-authenticated, locally scoped endpoint candidates using the
+    /// ordinary Noise/UDX/SecretStream machinery without treating them as relay
+    /// candidates or caching them. No application frames are sent. A settled
+    /// miss is None; unresolved original forwarding/setup cleanup is an error
+    /// and the caller must not start a second route in that episode.
+    pub async fn connect_local_candidates(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: [u8; 32],
+        endpoints: &[std::net::SocketAddrV4],
+        runtime: &UdxRuntime,
+        is_current: impl Fn() -> bool + Sync,
+    ) -> Result<Option<PeerConnection>, HyperDhtError> {
+        if !is_current()
+            || endpoints.is_empty()
+            || endpoints.len() > 4
+            || endpoints.iter().any(|endpoint| {
+                let ip = endpoint.ip();
+                endpoint.port() == 0
+                    || !(ip.is_private() || ip.is_link_local() || ip.is_loopback())
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+            })
+        {
+            return Ok(None);
+        }
+        self.ensure_connectable()?;
+        let opts = ConnectOpts::default();
+        let mut retry = fresh_retry::FreshRetry::new(&opts);
+        // A local hint miss goes to ordinary discovery only after this
+        // forwarding owner settles; do not derive an ordinary relay retry
+        // route from the local endpoint.
+        retry.disable();
+        retry.forwarding = Some(self.setup_registry.begin_forwarding()?);
+        let routes: Vec<_> = endpoints
+            .iter()
+            .map(|endpoint| Ipv4Peer {
+                host: endpoint.ip().to_string(),
+                port: endpoint.port(),
+            })
+            .collect();
+        // The existing request timeout bounds handshake probes. The
+        // direct stream's own setup deadline is handled INSIDE its retained
+        // setup guard, so cancellation cannot be mistaken for local cleanup.
+        let result = self
+            .race_connect_candidates(
+                key_pair,
+                &remote_public_key,
+                &routes,
+                runtime,
+                &opts,
+                None,
+                &[],
+                Some(LocalCandidateScope {
+                    endpoints,
+                    current: &is_current,
+                }),
+                &mut retry,
+            )
+            .await;
+        let forwarding = retry.forwarding_group()?;
+        forwarding.close();
+        let settled = forwarding.join().await;
+        if let Err(error) = settled {
+            if let Ok(connection) = result {
+                connection.transport_control().destroy();
+            }
+            return Err(HyperDhtError::LocalCandidateCleanupUnresolved(
+                error.to_string(),
+            ));
+        }
+        if retry.local_cleanup_unresolved {
+            if let Ok(connection) = result {
+                connection.transport_control().destroy();
+            }
+            return Err(HyperDhtError::LocalCandidateCleanupUnresolved(
+                "stream setup".into(),
+            ));
+        }
+        if result.is_err() {
+            match forwarding.followup_allowed().await {
+                Ok(true) => {},
+                Ok(false) => return Err(HyperDhtError::LocalCandidateFollowupRefused),
+                Err(error) => return Err(HyperDhtError::LocalCandidateCleanupUnresolved(error.to_string())),
+            }
+        }
+        match result {
+            Ok(connection) => {
+                if !is_current()
+                    || connection.is_relayed()
+                    || !connection.current_remote_addr().is_some_and(|remote| {
+                        endpoints
+                            .iter()
+                            .any(|candidate| SocketAddr::V4(*candidate) == remote)
+                    })
+                {
+                    connection.transport_control().destroy();
+                    return Ok(None);
+                }
+                self.track_connection(&connection);
+                Ok(Some(connection))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Connect directly to a peer at a known address, bypassing DHT routing.
@@ -6886,6 +7034,7 @@ impl HyperDhtHandle {
             opts,
             local_relay_through,
             std::slice::from_ref(relay),
+            None,
             retry,
         )
         .await
@@ -7098,6 +7247,7 @@ impl HyperDhtHandle {
         opts: &ConnectOpts,
         local_relay_through: Option<&RelayThroughInfo>,
         attempted_relays: &[Ipv4Peer],
+        local_only: Option<LocalCandidateScope<'_>>,
         retry: &mut fresh_retry::FreshRetry,
     ) -> Result<PeerConnection, HyperDhtError> {
         let HandshakeCandidate {
@@ -7114,6 +7264,12 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::StreamEstablishment(
                 "ordinary retry reused the failed local stream identity".into(),
             ));
+        }
+        // An authenticated mDNS endpoint is a direct-only route hint. A
+        // forwarded handshake does not turn it into a DHT relay or a new
+        // Internet connection policy.
+        if local_only.is_some_and(|scope| !scope.is_current() || hs_result.relayed) {
+            return Err(HyperDhtError::PeerNotFound);
         }
         let reusable_agreed = opts.reusable_socket
             && remote_payload
@@ -7165,6 +7321,17 @@ impl HyperDhtHandle {
                     })?,
                 direct.transport.server_address.port,
             );
+            if let Some(allowed) = local_only {
+                if !allowed.is_current()
+                    || direct.transport.is_relayed
+                    || !allowed
+                        .endpoints
+                        .iter()
+                        .any(|candidate| SocketAddr::V4(*candidate) == endpoint)
+                {
+                    return Err(HyperDhtError::PeerNotFound);
+                }
+            }
             if !retry.permits_endpoint(endpoint, direct.transport.is_relayed) {
                 return Err(HyperDhtError::StreamEstablishment(
                     "ordinary retry selected the failed endpoint again".into(),
@@ -7183,6 +7350,9 @@ impl HyperDhtHandle {
                     stream_id: local_stream_id,
                     transcript: direct.transport.noise.handshake_hash,
                 });
+            if local_only.is_some() && shared.is_none() {
+                return Err(HyperDhtError::PeerNotFound);
+            }
             let mut conn = establish_stream_with_retirement(
                 &direct.transport,
                 runtime,
@@ -7190,7 +7360,11 @@ impl HyperDhtHandle {
                 opts.create_secret_stream.as_ref(),
                 self.connection_keep_alive,
                 &self.setup_registry,
-                retry.setup_deadline(direct.preferred_probe),
+                if local_only.is_some() {
+                    Some(tokio::time::Instant::now() + Duration::from_secs(3))
+                } else {
+                    retry.setup_deadline(direct.preferred_probe)
+                },
             )
             .await
             .map_err(|failure| {
@@ -7217,12 +7391,18 @@ impl HyperDhtHandle {
             if reusable_agreed {
                 self.cache_connection_route(&mut conn);
             }
-            self.cache_relay_addresses(
-                nw_result.remote_public_key,
-                remote_payload.relay_addresses.as_ref(),
-                attempted_relays,
-            );
+            if local_only.is_none() {
+                self.cache_relay_addresses(
+                    nw_result.remote_public_key,
+                    remote_payload.relay_addresses.as_ref(),
+                    attempted_relays,
+                );
+            }
             return Ok(conn);
+        }
+
+        if local_only.is_some() {
+            return Err(HyperDhtError::PeerNotFound);
         }
 
         // Relay is a temporary transport, not a terminal route. Establish it
@@ -8574,6 +8754,7 @@ fn connect_episode_timeout() -> HyperDhtError {
 struct OwnedSetupFailure {
     error: HyperDhtError,
     cleanup_confirmed: bool,
+    cleanup_debt: bool,
     transport_interrupted: bool,
 }
 
@@ -8614,6 +8795,7 @@ async fn settle_setup_error(
         Ok(()) => OwnedSetupFailure {
             error,
             cleanup_confirmed: true,
+            cleanup_debt: false,
             transport_interrupted,
         },
         Err(cleanup) => OwnedSetupFailure {
@@ -8621,6 +8803,7 @@ async fn settle_setup_error(
                 "original setup failure: {error}; local cleanup unresolved: {cleanup}"
             )),
             cleanup_confirmed: false,
+            cleanup_debt: true,
             transport_interrupted: false,
         },
     }
@@ -8638,6 +8821,7 @@ async fn establish_stream_with_retirement(
     let untracked = |error| OwnedSetupFailure {
         error,
         cleanup_confirmed: false,
+        cleanup_debt: false,
         transport_interrupted: false,
     };
     // This slice owns stream processors on an existing shared socket only.
@@ -12884,6 +13068,149 @@ mod tests {
         replacement.close().await.expect("replacement close");
         client_dht.destroy().await.expect("destroy client");
         server_dht.destroy().await.expect("destroy server dht");
+    }
+
+    #[tokio::test]
+    async fn local_discovery_direct_route_does_not_pollute_relay_cache() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (server_task, server_dht, _) = spawn(&runtime, local_high_level_server_config())
+            .await
+            .expect("server");
+        let (client_task, client_dht, _) = spawn(&runtime, local_high_level_server_config())
+            .await
+            .expect("client");
+        let identity = KeyPair::from_seed([0x93; 32]);
+        let server = server_dht.create_server(HyperDhtServerOptions::default());
+        server
+            .listen_with_key_pair(identity.clone())
+            .await
+            .expect("listen");
+        let address = server.address().expect("server address");
+        let target: std::net::SocketAddrV4 = format!("127.0.0.1:{}", address.port).parse().unwrap();
+        let ordinary = Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        client_dht.cache_relay_addresses(
+            identity.public_key,
+            None,
+            std::slice::from_ref(&ordinary),
+        );
+        let client_key = client_dht.default_key_pair().clone();
+        let hints = [target];
+        let (client, accepted) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                client_dht.connect_local_candidates(
+                    &client_key,
+                    identity.public_key,
+                    &hints,
+                    &runtime,
+                    || true
+                )
+            ),
+            tokio::time::timeout(Duration::from_secs(15), server.accept()),
+        );
+        let mut client = client
+            .expect("deadline")
+            .expect("owned result")
+            .expect("direct connection");
+        let mut accepted = accepted.expect("accept deadline").expect("accepted");
+        assert_eq!(client.remote_public_key, identity.public_key);
+        assert_eq!(client.current_remote_addr(), Some(SocketAddr::V4(target)));
+        assert!(!client.is_relayed());
+        assert_eq!(
+            client_dht.cached_relay_addresses(&identity.public_key),
+            vec![ordinary]
+        );
+        client.stream.write(b"owned-local-discovery").await.unwrap();
+        assert_eq!(
+            accepted.stream.read().await.unwrap().unwrap(),
+            b"owned-local-discovery"
+        );
+        client.transport_control().destroy();
+        accepted.transport_control().destroy();
+        server.close().await.unwrap();
+        client_dht.destroy().await.unwrap();
+        server_dht.destroy().await.unwrap();
+        client_task.await.unwrap().unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn settled_local_miss_can_use_ordinary_route_without_leaking_hint() {
+        let runtime = UdxRuntime::new().unwrap();
+        let (server_task, server_dht, _) = spawn(&runtime, local_high_level_server_config())
+            .await
+            .unwrap();
+        let (client_task, client_dht, _) = spawn(&runtime, local_high_level_server_config())
+            .await
+            .unwrap();
+        let identity = KeyPair::from_seed([0x94; 32]);
+        let server = server_dht.create_server(HyperDhtServerOptions::default());
+        server.listen_with_key_pair(identity.clone()).await.unwrap();
+        let address = server.address().unwrap();
+        let ordinary = Ipv4Peer {
+            host: address.host,
+            port: address.port,
+        };
+        // Hold a real private loopback UDP socket that never responds to the
+        // original handshake; no external address or fabricated success.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(missing) = silent.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let client_key = client_dht.default_key_pair().clone();
+        let before = client_dht.cached_relay_addresses(&identity.public_key);
+        let miss = tokio::time::timeout(
+            Duration::from_secs(20),
+            client_dht.connect_local_candidates(
+                &client_key,
+                identity.public_key,
+                &[missing],
+                &runtime,
+                || true,
+            ),
+        )
+        .await
+        .expect("local request settlement deadline")
+        .expect("settled miss");
+        assert!(miss.is_none());
+        assert_eq!(
+            client_dht.cached_relay_addresses(&identity.public_key),
+            before
+        );
+        drop(silent);
+        let hints = [ordinary.clone()];
+        let (client, accepted) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                client_dht.connect_with_options(
+                    &client_key,
+                    identity.public_key,
+                    &hints,
+                    &runtime,
+                    ConnectOpts::default()
+                )
+            ),
+            tokio::time::timeout(Duration::from_secs(15), server.accept()),
+        );
+        let client = client.unwrap().unwrap();
+        let accepted = accepted.unwrap().unwrap();
+        assert_eq!(client.remote_public_key, identity.public_key);
+        assert!(
+            !client_dht
+                .cached_relay_addresses(&identity.public_key)
+                .iter()
+                .any(|r| r.port == missing.port())
+        );
+        client.transport_control().destroy();
+        accepted.transport_control().destroy();
+        server.close().await.unwrap();
+        client_dht.destroy().await.unwrap();
+        server_dht.destroy().await.unwrap();
+        client_task.await.unwrap().unwrap();
+        server_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

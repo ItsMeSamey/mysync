@@ -28,6 +28,21 @@ pub enum SwarmError {
     #[error("cannot join with neither client nor server enabled")]
     InvalidJoinOptions,
 
+    /// The ephemeral, already authenticated local route hint is invalid/expired.
+    #[error("invalid or expired local peer hint")]
+    InvalidLocalPeerHint,
+    /// Exact real local network notice has not been processed by this actor,
+    /// or a newer one already superseded it.
+    #[error("local hint network notice differs from actor generation {observed}")]
+    LocalHintNetworkMismatch {
+        /// Last actual local network notification processed by this swarm actor.
+        observed: u64,
+    },
+
+    /// The exact local route setup owner has unresolved cleanup.
+    #[error("original local peer setup cleanup unresolved")]
+    LocalPeerCleanupUnresolved,
+
     /// The referenced discovery session has already been closed.
     #[error("discovery session closed")]
     DiscoverySessionClosed,

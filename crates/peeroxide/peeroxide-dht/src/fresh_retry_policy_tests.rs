@@ -6,6 +6,7 @@ fn interrupted(confirmed: bool) -> OwnedSetupFailure {
     OwnedSetupFailure {
         error: HyperDhtError::SecretStream(SecretStreamError::UnexpectedEof),
         cleanup_confirmed: confirmed,
+        cleanup_debt: !confirmed,
         transport_interrupted: true,
     }
 }
@@ -49,7 +50,18 @@ async fn ordinary_retry_preserves_deadline_and_rejects_prior_endpoint_and_stream
 async fn unconfirmed_cleanup_and_nonpreferred_paths_cannot_authorize_retry() {
     let mut uncertain = FreshRetry::new(&ConnectOpts::default());
     observe(&mut uncertain, true, &interrupted(false));
+    assert!(uncertain.local_cleanup_unresolved);
     assert!(uncertain.take().is_none());
+    let mut preallocation = FreshRetry::new(&ConnectOpts::default());
+    let validation = OwnedSetupFailure {
+        error: HyperDhtError::PeerNotFound,
+        cleanup_confirmed: false,
+        cleanup_debt: false,
+        transport_interrupted: false,
+    };
+    observe(&mut preallocation, true, &validation);
+    assert!(!preallocation.local_cleanup_unresolved);
+    assert!(preallocation.take().is_none());
     let mut ordinary = FreshRetry::new(&ConnectOpts::default());
     observe(&mut ordinary, false, &interrupted(true));
     assert!(ordinary.take().is_none());

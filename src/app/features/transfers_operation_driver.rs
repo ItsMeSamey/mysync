@@ -261,6 +261,16 @@ pub(super) async fn settle_transfer(
     }
     Ok(())
 }
+/// Exact recovery lane only. Unlike the legacy aggregate close-only fallback,
+/// an interrupted journal write cannot cause another pending lane to be
+/// inspected or closed by this old-offer cleanup owner.
+pub(super) async fn settle_exact_retained(journal:&Journal,api:&impl SessionApi,current:&Scope,expected:&Intent)->Result<(),String>{
+    journal.reconcile_write().await?;
+    if journal.pending_for_transfer(&expected.transfer_id).await?.as_ref()!=Some(expected){
+        return Err("Original retained operation changed before retirement".into());
+    }
+    settle(journal,api,current,expected.handle.clone()).await
+}
 pub(super) async fn settle_all(
     journal: &Journal,
     api: &impl SessionApi,

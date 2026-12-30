@@ -180,6 +180,7 @@ impl CenteralService {
             KvMutation::Put{key,value}=>(key,Some(value)),
             KvMutation::Delete{key}=>(key,None),
         };
+        let mut debt_rollback=None;
         let prepared=(||{
             let block=encode_kv_operation_locked(state,&resource.key,key,value)?;
             if block.len()>MAX_RESOURCE_MUTATION_BYTES{return Err("conditional mutation exceeds replicated bound".into());}
@@ -188,10 +189,12 @@ impl CenteralService {
             let plan=if reserve{
                 ConditionalAppendPlan::Reserved(self.backends.try_prepare_completion_append(self.resource_path(&resource.key),stored)?)
             }else{ConditionalAppendPlan::Deferred(stored)};
+            debt_rollback=self.prepare_local_pending_debt_locked(state,resource,&mutation_id,None);
             self.persist(state)?;
             Ok::<_,String>((plan,block,mutation_id))
         })();
         if prepared.is_err(){
+            if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
             match previous_kv{
                 Some(value)=>{state.kv_revision_sequences.insert(storage.into(),value);}
                 None=>{state.kv_revision_sequences.remove(storage);}

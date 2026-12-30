@@ -10,6 +10,7 @@ pub(super) struct Context {
     local:String,target:PeerReplayRequest,
     mutation_clock:Option<u64>,kv_clock:Option<u64>,account_revision:String,group_revision:Option<String>,
 }
+impl Context {pub(super) fn target(&self)->&PeerReplayRequest{&self.target}}
 #[derive(Clone)]
 pub(super) struct PeerContext {peer:Peer,ticket:Option<Ticket>,local:String,target:PeerReplayRequest,inventory_identity:Option<String>}
 #[derive(Debug, Clone,Copy,PartialEq,Eq)]
@@ -128,7 +129,13 @@ impl CenteralService {
         }
     }
     pub(super) async fn clear_verified_resource(&self,context:&Context,group_id:&str,resource:&ResourceRecord)->bool{
-        let Some(ticket)=context.ticket.as_ref()else{return true};
+        self.clear_verified_scope(context,group_id,resource,None).await
+    }
+    pub(super) async fn clear_verified_live(&self,context:&Context,group_id:&str,resource:&ResourceRecord,mutation_id:&str)->bool{
+        self.clear_verified_scope(context,group_id,resource,Some(mutation_id)).await
+    }
+    async fn clear_verified_scope(&self,context:&Context,group_id:&str,resource:&ResourceRecord,live_id:Option<&str>)->bool{
+        let Some(ticket)=context.ticket.as_ref()else{return live_id.is_none()};
         if self.resource_debt_revision_exhausted.load(std::sync::atomic::Ordering::Acquire){return false}
         if self.check_replay_resource(group_id,resource).await.is_err(){return false}
         let storage=storage_id(&resource.key);let _lifecycle=self.resource_lifecycle_lock(&storage).lock_owned().await;
@@ -140,10 +147,35 @@ impl CenteralService {
             ||state.resource_mutation_sequences.get(&storage).copied()!=context.mutation_clock
             ||state.kv_revision_sequences.get(&storage).copied()!=context.kv_clock
             ||!self.network.as_ref().is_some_and(|n|n.is_current_generation(&context.target.peer,context.target.generation))
-            ||!self.resource_inventory_capability.supports(&context.target.peer,context.target.generation){return false}
+            ||!self.resource_inventory_capability.supports(&context.target.peer,context.target.generation)
+            ||(live_id.is_some()&&!self.live_receipt_capability.supports(&context.target.peer,context.target.generation)){return false}
         let old=state.resource_recovery_debt.clone();
-        if !state.resource_recovery_debt.clear_resource(ticket){return false}
+        let cleared=if let Some(id)=live_id{state.resource_recovery_debt.clear_verified_live(ticket,id)}else{state.resource_recovery_debt.clear_resource(ticket)};
+        if !cleared{return false}
         self.persist_debt_change(&mut state,Some(old),true)
+    }
+    pub(super) async fn exclusive_live_current(&self,context:&Context,group_id:&str,resource:&ResourceRecord,mutation_id:&str)->bool{
+        let state=self.state.lock().await;let storage=storage_id(&resource.key);
+        let target=&context.target;
+        let allowed=linked_device_for_account(&state,target.peer,&target.account)&&(!account_only_resource(resource)||self.scope_capable_target(target))
+            ||!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,&target.account,&resource.key));
+        context.ticket.is_some()&&allowed&&self.peer_account_id(target.peer)==target.account&&state.local_public_key==context.local
+            &&scope_for(&state,group_id,resource).as_ref()==Some(&context.scope)
+            &&state.resource_mutation_sequences.get(&storage).copied()==context.mutation_clock
+            &&state.kv_revision_sequences.get(&storage).copied()==context.kv_clock
+            &&state.account_state_revision==context.account_revision&&state.group_revisions.get(group_id)==context.group_revision.as_ref()
+            &&self.network.as_ref().is_some_and(|n|n.is_current_generation(&target.peer,target.generation))
+            &&self.live_receipt_capability.supports(&target.peer,target.generation)
+            &&state.resource_recovery_debt.exclusive_live_ticket(&context.peer,&context.scope,mutation_id)==context.ticket
+    }
+    pub(super) async fn reopen_live_debt_context(&self,context:&Context,group_id:&str,resource:&ResourceRecord){
+        let target=&context.target;let storage=storage_id(&resource.key);
+        let needed={let state=self.state.lock().await;
+            state.local_public_key==context.local&&scope_for(&state,group_id,resource).as_ref()==Some(&context.scope)
+            &&(linked_device_for_account(&state,target.peer,&target.account)&&(!account_only_resource(resource)||self.scope_capable_target(target))
+                ||!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,&target.account,&resource.key)))
+            &&state.resource_recovery_debt.should_reopen(&context.peer,Trigger::RelevantResource(&storage))};
+        if needed{let mut target=target.clone();target.sessions=false;self.reopen_exact_replay(target).await;}
     }
     pub(super) async fn clear_verified_peer(&self,context:&PeerContext,all_attested:bool)->bool{
         let Some(ticket)=context.ticket.as_ref()else{return true};
@@ -191,10 +223,47 @@ impl LiveRoute {
     fn account(&self)->&str{match self{Self::Own(t)=>&t.account,Self::External{account,..}=>account}}
     fn generation(&self)->Option<u64>{match self{Self::Own(t)=>Some(t.generation),Self::External{generation,..}=>*generation}}
 }
-struct LiveRecipient {route:LiveRoute,peer:Option<Peer>,failed:bool,had_debt:bool}
+struct LiveRecipient {route:LiveRoute,peer:Option<Peer>,failed:bool,had_debt:bool,exclusive:Option<Context>,job:Option<resource_live_receipt::JobKey>}
 pub(super) struct LiveReport {local:String,owner:Option<String>,recipients:Vec<LiveRecipient>,attempted:bool}
 
 impl CenteralService {
+    /// Before the existing local mutation registry commit, reserve coalesced
+    /// pending delivery for exact eligible recipients. No per-chunk writes.
+    /// Selected typed owner routes are retained exactly, never expanded.
+    pub(super) fn prepare_local_pending_debt_locked(&self,state:&mut ServiceState,resource:&ResourceRecord,mutation_id:&str,selected:Option<&[PeerReplayRequest]>)->Option<resource_recovery_debt::Ledger>{
+        if !self.debt_registry_available(){return None}
+        let storage=storage_id(&resource.key);let previous=state.resource_recovery_debt.clone();let local=state.local_public_key.clone();
+        if decode_public_key(&local).is_err(){return None}
+        let mut changed=match state.resource_recovery_debt.invalidate_resource(&local,&storage){Ok(v)=>v,Err(_)=>{self.resource_debt_revision_exhausted.store(true,std::sync::atomic::Ordering::Release);false}};
+        let mut recipients=Vec::<(Peer,Scope)>::new();
+        if let Some(scope)=scope_for(state,"",resource){
+            if let Some(selected)=selected{
+                for target in selected.iter().filter(|t|linked_device_for_account(state,t.peer,&t.account)&&(!account_only_resource(resource)||self.scope_capable_target(t))){
+                    if let Some(peer)=peer_for(state,target){recipients.push((peer,scope.clone()));}
+                }
+            }else{
+                // Durable own-account audience includes offline linked devices;
+                // this is a local obligation, not authorization to send to an old route.
+                for peer in Self::linked_device_ids(state){if let Some(peer)=Peer::new(&local,&local,peer,Direction::Outbound){recipients.push((peer,scope.clone()));}}
+            }
+        }
+        if selected.is_none()&&!account_only_resource(resource){
+            for group in state.groups.iter().filter(|g|g.resources.contains(&resource.key)&&local_group_writer(g,&local)){
+                let Some(scope)=scope_for(state,&group.id,resource)else{continue};
+                let accounts=group.members.iter().filter(|m|m.public_key!=local).filter_map(|m|decode_public_key(&m.public_key).ok()).collect::<BTreeSet<_>>();
+                for device in self.resolve_account_transports(accounts){let account=self.peer_account_id(device);
+                    if outbound_group(group,&local,&account,&resource.key)&&trusted_peer_in_state(state,device,&account){
+                        if let Some(peer)=Peer::new(&local,&account,device,Direction::Outbound){recipients.push((peer,scope.clone()));}
+                    }
+                }
+            }
+        }
+        for (peer,scope) in recipients{match state.resource_recovery_debt.record_live_pending(&peer,&scope,mutation_id){
+            Ok(v)=>changed|=v,Err(_)=>self.resource_debt_revision_exhausted.store(true,std::sync::atomic::Ordering::Release),
+        }}
+        changed.then_some(previous)
+    }
+
     pub(super) fn invalidate_resource_debt_locked(&self,state:&mut ServiceState,storage:&str)->Option<resource_recovery_debt::Ledger>{
         if state.resource_recovery_debt.is_empty(){return None}
         let old=state.resource_recovery_debt.clone();let account=state.local_public_key.clone();
@@ -202,7 +271,7 @@ impl CenteralService {
             Ok(true)=>Some(old),Ok(false)=>None,Err(_)=>{self.resource_debt_revision_exhausted.store(true,std::sync::atomic::Ordering::Release);None}
         }
     }
-    pub(super) async fn begin_live_report(&self,external:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,resource:&ResourceRecord)->LiveReport{
+    pub(super) async fn begin_live_report(&self,external:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,resource:&ResourceRecord,mutation_id:&str)->LiveReport{
         let state=self.state.lock().await;let local=state.local_public_key.clone();
         let owner=state.resource_owners.get(&resource_entity_id(&resource.key)).cloned();
         let mut recipients=Vec::with_capacity(external.len()+own.len());let storage=storage_id(&resource.key);
@@ -210,11 +279,33 @@ impl CenteralService {
             peer,account:self.peer_account_id(peer),generation:self.network.as_ref().and_then(|n|n.connection_generation(&peer)),
         })){
             let identity=Peer::new(&local,route.account(),route.peer(),Direction::Outbound);
-            let had_debt=identity.as_ref().is_some_and(|p|state.resource_recovery_debt.should_reopen(p,Trigger::RelevantResource(&storage)));
-            recipients.push(LiveRecipient{route,peer:identity,failed:false,had_debt});
+            let exclusive=route.generation().filter(|g|self.live_receipt_capability.supports(&route.peer(),*g)).and_then(|generation|{
+                let target=PeerReplayRequest{peer:route.peer(),generation,account:route.account().into(),sessions:false};
+                let mut context=self.debt_context(&state,&target,group_id,resource)?;
+                context.ticket=Some(state.resource_recovery_debt.exclusive_live_ticket(&context.peer,&context.scope,mutation_id)?);
+                Some(context)
+            });
+            let had_debt=exclusive.is_none()&&identity.as_ref().is_some_and(|p|state.resource_recovery_debt.should_reopen(p,Trigger::RelevantResource(&storage)));
+            recipients.push(LiveRecipient{route,peer:identity,failed:false,had_debt,exclusive,job:None});
         }
-        let _=group_id;
         LiveReport{local,owner,recipients,attempted:false}
+    }
+    pub(super) fn arm_live_receipt_jobs(&self,report:&mut LiveReport,group_id:&str,resource:&ResourceRecord,mutation_id:&str,mutation:ResourceMutationRef<'_>){
+        if !report.recipients.iter().any(|r|r.exclusive.is_some()){return}
+        let Ok(entry)=resource_inventory::Entry::from_mutation(resource.kind,mutation_id,mutation)else{
+            for r in &mut report.recipients{if r.exclusive.take().is_some(){r.had_debt=true}}
+            return
+        };
+        let resource=Arc::new(resource.clone());let mut start=false;
+        for r in &mut report.recipients{
+            let Some(context)=r.exclusive.take()else{continue};
+            let Some(job)=resource_live_receipt::Job::new(context,group_id,resource.clone(),mutation_id,entry.clone())else{r.had_debt=true;continue};
+            let key=job.key.clone();match self.live_receipt_tracker.insert(job){Ok(spawn)=>{start|=spawn;r.job=Some(key)},Err(())=>r.had_debt=true}
+        }
+        if start&&!self.spawn_live_receipt_worker(){
+            self.live_receipt_tracker.worker_unavailable();
+            for r in &mut report.recipients{if r.job.take().is_some(){r.had_debt=true}}
+        }
     }
     async fn live_send_one(&self,route:&LiveRoute,local:&str,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->bool{
         let peer=route.peer();let account=route.account();
@@ -269,6 +360,9 @@ impl CenteralService {
     pub(super) async fn finish_live_report(&self,mut report:LiveReport,group_id:&str,resource:&ResourceRecord,send_completed:bool){
         if report.recipients.is_empty(){return}
         if !send_completed{for r in &mut report.recipients{r.failed=true;}}
+        for r in &mut report.recipients{
+            if let Some(job)=r.job.take(){if r.failed{self.live_receipt_tracker.cancel(&job)}else if !self.live_receipt_tracker.ready(&job){r.had_debt=true;}}
+        }
         // One local-registry transition for actual known send failures, not a
         // write per recipient/chunk. Successful transport is still not proof.
         if self.debt_registry_available()&&report.recipients.iter().any(|r|r.failed){

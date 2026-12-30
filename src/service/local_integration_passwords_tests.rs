@@ -1044,6 +1044,7 @@ async fn signed_auto_enrollment_does_not_extend_existing_passwords_review() {
         reviewed_read_wake_v1:false,
         resource_inventory_v1:true,
         logical_history_v1:true,
+        live_receipt_v1:true,
             account_public_key: account_id.clone(),
             device_id: device_id.clone(),
             device_name: name.into(),

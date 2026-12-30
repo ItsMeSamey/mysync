@@ -28,6 +28,7 @@ mod resource_inventory;
 mod mixed_history_inventory;
 mod resource_recovery_debt;
 mod resource_debt_owner;
+mod resource_live_receipt;
 #[cfg(test)]
 mod kv_read_metadata_tests;
 mod vpn_host_availability;
@@ -980,6 +981,8 @@ enum PeerFrame {
         resource_inventory_v1: bool,
         #[serde(default,skip_serializing_if="managed_peer_reports::is_false")]
         logical_history_v1: bool,
+        #[serde(default,skip_serializing_if="managed_peer_reports::is_false")]
+        live_receipt_v1: bool,
         account_public_key: String,
         device_id: String,
         device_name: String,
@@ -991,7 +994,7 @@ enum PeerFrame {
     AndroidUploadOnlyDiscoveryQueryV1 {query:centeral_sdk::android_upload_only::DiscoveryQuery},
     AndroidUploadOnlyDiscoveryReplyV1 {reply:centeral_sdk::android_upload_only::DiscoveryReply},
     ReplayWindowV1 { token: u64, reply: bool },
-    ResourceInventoryQueryV1 { token:u64, group_id:String, scope:resource_inventory::Scope, entries:Vec<resource_inventory::Entry> },
+    ResourceInventoryQueryV1 { token:u64, group_id:String, scope:resource_inventory::Scope, entries:Vec<resource_inventory::Entry>, #[serde(default,skip_serializing_if="managed_peer_reports::is_false")] live_receipt:bool },
     ResourceInventorySummaryV1 { token:u64, group_id:String, scope:resource_inventory::Scope, summary:resource_inventory::Summary },
     ResourceInventoryReplyV1 { token:u64, query_digest:String, present:Vec<resource_inventory::Proof> },
     LateLanPrepareV1 {
@@ -3925,7 +3928,7 @@ struct PeerReplayRequest {
 struct HelloReplayKey {
     generation: u64,
     account: String,
-    capabilities: [bool; 20],
+    capabilities: [bool; 21],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HelloReplayPhase { Pending, Active, Completed, Deferred }
@@ -3989,7 +3992,7 @@ impl PeerReplayRequests {
         self.changed.notify_one();
     }
 
-    fn enqueue_hello(&self, mut request: PeerReplayRequest, capabilities: [bool; 20],
+    fn enqueue_hello(&self, mut request: PeerReplayRequest, capabilities: [bool; 21],
                      is_current: impl FnOnce() -> bool) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut hello = self.hello.lock().unwrap_or_else(|e| e.into_inner());
@@ -4491,6 +4494,9 @@ pub struct CenteralService {
     account_scope_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     resource_inventory_capability: Arc<tcp_v2_capabilities::Capabilities>,
     logical_history_capability: Arc<tcp_v2_capabilities::Capabilities>,
+    live_receipt_capability: Arc<tcp_v2_capabilities::Capabilities>,
+    live_core_receipts: Arc<std::sync::Mutex<HashMap<(String,String),(String,u64)>>>,
+    live_receipt_tracker: Arc<resource_live_receipt::Tracker>,
     resource_mixed_cache: Arc<resource_inventory::MixedCache>,
     resource_inventory_health: Arc<std::sync::Mutex<HashMap<[u8;32],resource_inventory::Health>>>,
     resource_inventory_durability: Arc<resource_inventory::Durability>,
@@ -4846,6 +4852,9 @@ impl CenteralService {
             account_scope_received_hello: Arc::default(),
             resource_inventory_capability: Arc::default(),
             logical_history_capability: Arc::default(),
+            live_receipt_capability: Arc::default(),
+            live_core_receipts: Arc::default(),
+            live_receipt_tracker: Arc::default(),
             resource_mixed_cache: Arc::default(),
             resource_inventory_health: Arc::default(),
             resource_inventory_durability: Arc::new(resource_inventory::Durability::new(inventory_durable)),
@@ -5120,6 +5129,7 @@ impl CenteralService {
                     self.account_scope_received_hello.disconnect(peer, previous);
                     self.resource_inventory_capability.disconnect(peer, previous);
                     self.logical_history_capability.disconnect(peer, previous);
+                    self.live_receipt_capability.disconnect(peer, previous);
                     self.retire_inventory_health(*peer, previous);
                     self.enrollment_control.disconnect(peer,previous);
                     self.file_payload_sent_hello.disconnect(peer, previous);
@@ -5142,6 +5152,7 @@ impl CenteralService {
                     self.account_scope_received_hello.disconnect(peer, *generation);
                     self.resource_inventory_capability.disconnect(peer, *generation);
                     self.logical_history_capability.disconnect(peer, *generation);
+                    self.live_receipt_capability.disconnect(peer, *generation);
                     self.retire_inventory_health(*peer, *generation);
                     self.enrollment_control.disconnect(peer,*generation);
                     self.file_payload_sent_hello.disconnect(peer, *generation);
@@ -5283,8 +5294,8 @@ impl CenteralService {
                 self.receive_resource_inventory_summary(peer,token,group_id,scope,summary).await;
                 return;
             }
-            PeerFrame::ResourceInventoryQueryV1 {token,group_id,scope,entries} => {
-                self.receive_resource_inventory_query(peer,token,group_id,scope,entries).await;
+            PeerFrame::ResourceInventoryQueryV1 {token,group_id,scope,entries,live_receipt} => {
+                self.receive_resource_inventory_query(peer,token,group_id,scope,entries,live_receipt).await;
                 return;
             }
             PeerFrame::ResourceInventoryReplyV1 {token,query_digest,present} => {
@@ -5512,6 +5523,7 @@ impl CenteralService {
                 reviewed_read_wake_v1,
                 resource_inventory_v1,
                 logical_history_v1,
+                live_receipt_v1,
             } => {
                 if verify_account_hello(
                     peer,
@@ -5640,7 +5652,8 @@ impl CenteralService {
                         && event_peer == peer
                     {
                         inventory_capability_changed=self.resource_inventory_capability.observed(&peer)!=Some((generation,*resource_inventory_v1))
-                            ||self.logical_history_capability.observed(&peer)!=Some((generation,*resource_inventory_v1&&*logical_history_v1));
+                            ||self.logical_history_capability.observed(&peer)!=Some((generation,*resource_inventory_v1&&*logical_history_v1))
+                            ||self.live_receipt_capability.observed(&peer)!=Some((generation,*resource_inventory_v1&&*live_receipt_v1));
                         self.file_payload_received_hello.record_authenticated(
                             peer,
                             generation,
@@ -5652,6 +5665,7 @@ impl CenteralService {
                         self.account_scope_received_hello.record_authenticated(peer, generation, *account_only_v1);
                         self.resource_inventory_capability.record_authenticated(peer,generation,*resource_inventory_v1);
                         self.logical_history_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*logical_history_v1);
+                        self.live_receipt_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*live_receipt_v1);
                         if let Some(lane) = self
                             .network
                             .as_ref()
@@ -5731,7 +5745,7 @@ impl CenteralService {
                             *enrollment_control_v1, *owned_record_v1, *late_lan_prepare_v1,
                             *late_lan_activate_v1, *late_lan_refresh_v1, *managed_folder_run_v1,
                             *completed_folder_view_v1, *folder_action_report_v1,
-                            *android_upload_discovery_v1, *reviewed_read_wake_v1, *resource_inventory_v1, *logical_history_v1,
+                            *android_upload_discovery_v1, *reviewed_read_wake_v1, *resource_inventory_v1, *logical_history_v1, *live_receipt_v1,
                         ])).await;
                     }
                 }
@@ -9203,6 +9217,7 @@ impl CenteralService {
                 reviewed_read_wake_v1:cfg!(all(feature="reviewed-read-wake",feature="mesh-core",any(target_os="android",target_os="linux"))),
                 resource_inventory_v1:true,
                 logical_history_v1:true,
+                live_receipt_v1:true,
                 android_upload_discovery_v1: {
                     #[cfg(test)]{self.android_upload_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
                     #[cfg(not(test))]{false}
@@ -12559,6 +12574,9 @@ impl CenteralService {
         }
         drop(account_revision_rollback);
         drop(event_rollback);
+        if let Some(length)=appended_core_length&&self.peer_event_generation.is_some_and(|(p,g)|p==peer&&self.live_receipt_capability.supports(&p,g)){
+            self.note_live_core_commit(&canonical_resource,mutation_id,length);
+        }
         if let Some(captured) = resource_wake {
             self.local_integrations.resource_wake.publish(&state, &canonical_resource, captured);
         }
@@ -13393,7 +13411,8 @@ impl CenteralService {
         mutation_id: &str,
         mutation: ResourceMutationRef<'_>,
     ) -> Result<(), String> {
-        let mut report=if self.peer_replay_target.is_none(){Some(self.begin_live_report(peers,own,group_id,resource).await)}else{None};
+        let mut report=if self.peer_replay_target.is_none(){Some(self.begin_live_report(peers,own,group_id,resource,mutation_id).await)}else{None};
+        if let Some(report)=report.as_mut(){self.arm_live_receipt_jobs(report,group_id,resource,mutation_id,mutation);}
         let result=self.send_resource_mutation_frame_inner(peers,own,group_id,resource,mutation_id,mutation,report.as_mut()).await;
         if let Some(report)=report{self.finish_live_report(report,group_id,resource,result.is_ok()).await;}
         result
@@ -13559,7 +13578,7 @@ impl CenteralService {
     }
 
     async fn request_peer_replay_inner(&self, peer: [u8; 32], sessions: bool,
-                                       hello: Option<[bool; 20]>) {
+                                       hello: Option<[bool; 21]>) {
         let Some(network) = &self.network else { return };
         let generation = match self.peer_event_generation {
             Some((event_peer, generation)) if event_peer == peer => Some(generation),
@@ -14785,7 +14804,8 @@ impl CenteralService {
             .get(&resource_storage_id)
             .copied();
         let id = allocate_resource_mutation_id(&mut state, resource)?;
-        let debt_rollback=self.invalidate_resource_debt_locked(&mut state,&resource_storage_id);
+        let registered=state.resources.iter().find(|r|&r.key==resource).cloned();
+        let debt_rollback=registered.as_ref().and_then(|r|self.prepare_local_pending_debt_locked(&mut state,r,&id,None));
         if let Err(error) = self.persist(&state) {
             if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
             match previous_sequence {
@@ -15228,6 +15248,7 @@ impl CenteralService {
         self.core_mutation_indexes.lock().await.remove(&storage);
         self.resource_inventory_order.lock().await.remove(&storage);
         self.resource_mixed_cache.invalidate(&storage);
+        self.live_core_receipts.lock().unwrap_or_else(|e|e.into_inner()).retain(|(id,_),_|id!=&storage);
         self.kv_read_indexes.lock().await.remove(&storage);
         Ok(())
     }
@@ -16397,7 +16418,7 @@ impl CenteralService {
                     let block=encode_kv_operation_locked(&mut state,&resource.key,key,value)?;
                     if block.len()>MAX_RESOURCE_MUTATION_BYTES{return Err("resource mutation exceeds maximum replicated size".to_string())}
                     let mutation_id=allocate_resource_mutation_id(&mut state,&resource.key)?;
-                    debt_rollback=self.invalidate_resource_debt_locked(&mut state,&storage);
+                    debt_rollback=self.prepare_local_pending_debt_locked(&mut state,resource,&mutation_id,None);
                     self.persist(&state)?;
                     Ok::<_,String>((mutation_id,block))
                 })();
@@ -16864,7 +16885,7 @@ impl CenteralService {
                             .entry(resource_storage_id.clone())
                             .or_default()
                             .insert(mutation_path.clone(), mutation_id.clone());
-                        let debt_rollback=self.invalidate_resource_debt_locked(&mut state,&resource_storage_id);
+                        let debt_rollback=self.prepare_local_pending_debt_locked(&mut state,&resource,&mutation_id,None);
                         match self.persist_resource_registry(&state) {
                             Ok(ResourceRegistryCommit::Durable) => true,
                             Ok(ResourceRegistryCommit::VisibleUncertain(error))|Err(error) => {
@@ -33491,6 +33512,7 @@ mod tests {
             reviewed_read_wake_v1:false,
                 resource_inventory_v1:true,
                 logical_history_v1:true,
+                live_receipt_v1:true,
         })
         .unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
@@ -34137,7 +34159,7 @@ mod tests {
         let req = |generation, account: &str| super::PeerReplayRequest {
             peer, generation, account: account.into(), sessions: true,
         };
-        let a = [false; 20];
+        let a = [false; 21];
         let mut b = a; b[7] = true;
         let take = || {
             let mut queue = requests.pending.lock().unwrap();
@@ -55018,6 +55040,7 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
             reviewed_read_wake_v1:false,
                 resource_inventory_v1:true,
                 logical_history_v1:true,
+                live_receipt_v1:true,
         account_public_key: account_id.clone(),
         device_id: device_id.clone(),
         device_name: device_name.into(),

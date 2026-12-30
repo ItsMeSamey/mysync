@@ -1164,6 +1164,7 @@ mod tests {
         reviewed_read_wake_v1:false,
         resource_inventory_v1:true,
         logical_history_v1:true,
+        live_receipt_v1:true,
                     account_public_key: account_id.clone(),
                     device_id: original_root.peer_device.clone(),
                     device_name: "owned cold peer".into(),

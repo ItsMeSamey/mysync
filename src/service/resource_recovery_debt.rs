@@ -14,6 +14,7 @@ pub(super) enum Direction { Outbound, Inbound }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Reason {
+    LivePending,
     CommitUncertain,
     TransportExhausted,
     SemanticDeferred,
@@ -70,6 +71,8 @@ struct Scoped {
     peer: Peer,
     scope: Scope,
     reason: Reason,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pending_mutation:Option<String>,
     revision: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +114,9 @@ impl<'a> Trigger<'a> {
         reason != Reason::Incompatible || matches!(self, Self::NewGeneration | Self::CapabilityChanged | Self::Explicit)
     }
 }
+fn valid_pending_id(scope:&Scope,id:&str)->bool{
+    id.len()==160&&id.bytes().all(|b|b.is_ascii_hexdigit())&&id.get(80..144)==Some(scope.resource.as_str())
+}
 impl Ledger {
     pub(super) fn is_empty(&self) -> bool {
         self.scoped.is_empty() && self.peer_inventory.is_empty() && self.provider_inventory.is_empty()
@@ -123,10 +129,11 @@ impl Ledger {
             && self.peer_inventory.windows(2).all(|w| w[0].peer < w[1].peer)
             && self.provider_inventory.windows(2).all(|w| w[0].direction < w[1].direction)
             && self.scoped.iter().all(|r| r.peer.valid() && r.scope.valid() && r.reason != Reason::InventoryNeeded
+                && (match r.reason{Reason::LivePending=>r.pending_mutation.as_deref().is_some_and(|id|valid_pending_id(&r.scope,id)),_=>r.pending_mutation.is_none()})
                 && self.valid_revision(r.revision) && self.broad_index(&r.peer).is_err()
                 && self.global_index(r.peer.direction).is_err()
                 && self.scoped.iter().filter(|other| other.peer == r.peer).count() <= MAX_SCOPES_PER_PEER)
-            && self.peer_inventory.iter().all(|r| r.peer.valid() && self.valid_revision(r.revision)
+            && self.peer_inventory.iter().all(|r| r.peer.valid() && r.reason!=Reason::LivePending && self.valid_revision(r.revision)
                 && self.global_index(r.peer.direction).is_err())
             && self.provider_inventory.iter().all(|r| self.valid_revision(r.revision))
     }
@@ -149,7 +156,7 @@ impl Ledger {
     /// deliberately a no-op. Integrator commits only when true, atomically with
     /// existing state persistence; rollback this ledger on failed persistence.
     pub(super) fn record(&mut self, peer: &Peer, scope: &Scope, reason: Reason) -> Result<bool, &'static str> {
-        if !peer.valid() || !scope.valid() || reason == Reason::InventoryNeeded { return Err("invalid resource recovery debt"); }
+        if !peer.valid() || !scope.valid() || matches!(reason,Reason::InventoryNeeded|Reason::LivePending) { return Err("invalid resource recovery debt"); }
         if self.global_index(peer.direction).is_ok() { return Ok(false); }
         if let Ok(i) = self.broad_index(peer) {
             if self.peer_inventory[i].reason == Reason::Incompatible && reason != Reason::Incompatible {
@@ -162,6 +169,7 @@ impl Ledger {
                 if self.scoped[i].reason == reason { return Ok(false); }
                 let revision = self.next()?;
                 self.scoped[i].reason = reason;
+                self.scoped[i].pending_mutation=None;
                 self.scoped[i].revision = revision;
             }
             Err(i) => {
@@ -170,16 +178,48 @@ impl Ledger {
                     return self.record_peer_inventory(peer, Reason::InventoryNeeded);
                 } else {
                     let revision = self.next()?;
-                    self.scoped.insert(i, Scoped { peer: peer.clone(), scope: scope.clone(), reason, revision });
+                    self.scoped.insert(i, Scoped { peer: peer.clone(), scope: scope.clone(), reason, pending_mutation:None, revision });
                 }
             }
         }
         Ok(true)
     }
+    /// Coalesced pending obligation reserved in the existing local mutation
+    /// transaction. Only the first no-prior-debt mutation has an exclusive
+    /// ticket; a later mutation folds into full resource inventory.
+    pub(super) fn record_live_pending(&mut self,peer:&Peer,scope:&Scope,mutation_id:&str)->Result<bool,&'static str>{
+        if !peer.valid()||!scope.valid()||!valid_pending_id(scope,mutation_id){return Err("invalid pending live mutation identity")}
+        if self.global_index(peer.direction).is_ok()||self.broad_index(peer).is_ok(){return Ok(false)}
+        match self.scoped_index(peer,scope){
+            Ok(i)=>{
+                if self.scoped[i].reason!=Reason::LivePending||self.scoped[i].pending_mutation.as_deref()==Some(mutation_id){return Ok(false)}
+                let revision=self.next()?;
+                self.scoped[i].reason=Reason::CommitUncertain;self.scoped[i].pending_mutation=None;self.scoped[i].revision=revision;
+            }
+            Err(i)=>{
+                if self.scoped.len()>=MAX_SCOPES||self.scoped.iter().filter(|r|&r.peer==peer).count()>=MAX_SCOPES_PER_PEER{
+                    return self.record_peer_inventory(peer,Reason::InventoryNeeded)
+                }
+                let revision=self.next()?;
+                self.scoped.insert(i,Scoped{peer:peer.clone(),scope:scope.clone(),reason:Reason::LivePending,pending_mutation:Some(mutation_id.into()),revision});
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn exclusive_live_ticket(&self,peer:&Peer,scope:&Scope,mutation_id:&str)->Option<Ticket>{
+        let i=self.scoped_index(peer,scope).ok()?;let row=&self.scoped[i];
+        (row.reason==Reason::LivePending&&row.pending_mutation.as_deref()==Some(mutation_id))
+            .then(||Ticket{scope:TicketScope::Resource(peer.clone(),scope.clone()),revision:row.revision})
+    }
+    pub(super) fn clear_verified_live(&mut self,ticket:&Ticket,mutation_id:&str)->bool{
+        let TicketScope::Resource(peer,scope)=&ticket.scope else{return false};
+        if self.exclusive_live_ticket(peer,scope,mutation_id).as_ref()!=Some(ticket){return false}
+        self.clear_resource(ticket)
+    }
     /// Real peer-level failure before a concrete resource could be selected.
     /// No fake resource key. Broad debt needs full authenticated peer inventory.
     pub(super) fn record_peer_inventory(&mut self, peer: &Peer, reason: Reason) -> Result<bool, &'static str> {
-        if !peer.valid() { return Err("invalid resource recovery peer"); }
+        if !peer.valid()||reason==Reason::LivePending { return Err("invalid resource recovery peer"); }
         if self.global_index(peer.direction).is_ok() { return Ok(false); }
         if let Ok(i) = self.broad_index(peer) {
             if self.peer_inventory[i].reason == reason { return Ok(false); }
@@ -416,4 +456,20 @@ mod tests {
         ledger.scoped[0].revision = 0;
         assert!(!ledger.valid());
     }
+    #[test]
+    fn exclusive_live_ticket_never_clears_folded_newer_or_prior_debt(){
+        let mut ledger=Ledger::default();let p=peer(1,Direction::Outbound);let s=scope(1);
+        let id=|n:u64|format!("{n:016x}{}{}{}","11".repeat(32),s.resource,"ab".repeat(8));
+        let first=id(1);let second=id(2);
+        assert!(ledger.record_live_pending(&p,&s,&first).unwrap());
+        let old=ledger.exclusive_live_ticket(&p,&s,&first).unwrap();
+        assert!(!ledger.record_live_pending(&p,&s,&first).unwrap());
+        assert!(ledger.record_live_pending(&p,&s,&second).unwrap());
+        assert!(!ledger.clear_verified_live(&old,&first));assert!(ledger.exclusive_live_ticket(&p,&s,&second).is_none());
+        let full=ledger.ticket(&p,&s).unwrap();assert!(ledger.clear_resource(&full));
+        assert!(ledger.record_live_pending(&p,&s,&second).unwrap());
+        let exact=ledger.exclusive_live_ticket(&p,&s,&second).unwrap();assert!(ledger.clear_verified_live(&exact,&second));
+        assert!(ledger.is_empty());assert!(ledger.valid());
+    }
+
 }

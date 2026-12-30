@@ -98,7 +98,7 @@ pub(super) enum Entry {
 }
 
 impl Entry {
-    fn from_mutation(kind:ResourceKind,id: &str, mutation: ResourceMutationRef<'_>) -> Result<Self,ReplayError> {
+    pub(super) fn from_mutation(kind:ResourceKind,id: &str, mutation: ResourceMutationRef<'_>) -> Result<Self,ReplayError> {
         Ok(match mutation {
             ResourceMutationRef::CoreBlock {block} => Self::Core {id:id.into(), digest:digest(block),kv:if kind==ResourceKind::KeyValue{Some(KvIdentity::from_payload(block)?)}else{None}},
             ResourceMutationRef::FilePut {path,bytes} => Self::File {id:id.into(),path:path.into(),digest:Some(digest(bytes))},
@@ -280,8 +280,19 @@ impl CenteralService {
         if !valid_entries(&resource.key,resource.kind,&entries) {return Err("invalid resource inventory page".into())}
         let count=entries.len();
         let token=rand::random::<u64>();
-        let frame=PeerFrame::ResourceInventoryQueryV1 {token,group_id:group_id.into(),scope:scope.clone(),entries};
+        let frame=PeerFrame::ResourceInventoryQueryV1 {token,group_id:group_id.into(),scope:scope.clone(),entries,live_receipt:false};
         self.exchange_inventory_frame(peer,group_id,resource,scope,token,frame,count).await
+    }
+    pub(super) async fn query_live_receipt(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord,entry:Entry)->Result<Proof,ReplayError>{
+        let Some(target)=self.peer_replay_target.as_ref()else{return Err(ReplayError::Retired)};
+        if !self.live_receipt_capability.supports(&peer,target.generation){return Err(ReplayError::Incompatible)}
+        let scope=self.query_scope(peer,group_id,resource).await?;
+        if !valid_entries(&resource.key,resource.kind,std::slice::from_ref(&entry)){return Err("invalid live receipt descriptor".into())}
+        let token=rand::random::<u64>();
+        let frame=PeerFrame::ResourceInventoryQueryV1{token,group_id:group_id.into(),scope:scope.clone(),entries:vec![entry],live_receipt:true};
+        let proofs=self.exchange_inventory_frame(peer,group_id,resource,&scope,token,frame,1).await?;
+        if !self.live_receipt_capability.supports(&peer,target.generation){return Err(ReplayError::Retired)}
+        Ok(proofs[0])
     }
     async fn exchange_inventory_frame(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord,scope:&Scope,
         token:u64,frame:PeerFrame,count:usize)->Result<Vec<Proof>,ReplayError>{
@@ -705,12 +716,34 @@ impl CenteralService {
         present
     }
 
+    // Physical delivery proof only for an exact live mutation, never a
+    // whole KV logical winner proof. A recent strict commit records its actual
+    // backend position; still reread exact bytes and durable registry clocks.
+    // Missing/stale hint descends unchanged full inventory conflict proof.
+    async fn recent_live_core_proof(&self,storage:&str,resource:&ResourceRecord,entry:&Entry)->Option<Proof>{
+        let hint={self.live_core_receipts.lock().unwrap_or_else(|e|e.into_inner()).get(&(storage.to_owned(),entry.id().to_owned())).cloned()};
+        let (key,position)=hint?;
+        if key!=resource.public_key||!self.core_identity_present(resource){return None}
+        let Ok(mut blocks)=self.backends.blocks(self.resource_path(&resource.key),position,1).await else{return Some(Proof::Deferred)};
+        let Some(block)=blocks.pop()else{return None};
+        let (id,payload)=decode_core_entry_ref(&resource.key,position,&block);
+        if id.as_ref()!=entry.id(){return None}
+        Some(self.core_row_proof(storage,resource,entry,payload).await)
+    }
+    pub(super) fn note_live_core_commit(&self,resource:&ResourceRecord,mutation_id:&str,physical_length:u64){
+        let Some(position)=physical_length.checked_sub(1)else{return};
+        let mut hints=self.live_core_receipts.lock().unwrap_or_else(|e|e.into_inner());
+        if hints.len()>=1024{hints.clear()}
+        hints.insert((storage_id(&resource.key),mutation_id.into()),(resource.public_key.clone(),position));
+    }
+
     pub(super) async fn receive_resource_inventory_query(&self, peer:[u8;32], token:u64,
-        group_id:String, scope:Scope, entries:Vec<Entry>) {
+        group_id:String, scope:Scope, entries:Vec<Entry>,live_receipt:bool) {
         let Some((event_peer,generation))=self.peer_event_generation else{return};
         if event_peer!=peer||!self.inventory_route(peer,generation).await||group_id.len()>1024
-            ||!scope.valid()||!valid_entries(&scope.key,scope.kind,&entries) {return}
-        let Ok(encoded)=serde_json::to_vec(&PeerFrame::ResourceInventoryQueryV1 {token,group_id:group_id.clone(),scope:scope.clone(),entries:entries.clone()})else{return};
+            ||!scope.valid()||!valid_entries(&scope.key,scope.kind,&entries)
+            ||(live_receipt&&(entries.len()!=1||!self.live_receipt_capability.supports(&peer,generation))) {return}
+        let Ok(encoded)=serde_json::to_vec(&PeerFrame::ResourceInventoryQueryV1 {token,group_id:group_id.clone(),scope:scope.clone(),entries:entries.clone(),live_receipt})else{return};
         if encoded.len()>MAX_QUERY_BYTES{return}
         let query_digest=digest(&encoded); drop(encoded);
         let sender=self.peer_account_id(peer);
@@ -721,7 +754,8 @@ impl CenteralService {
         if let Ok(Some(resource))=eligible.as_ref() {
             if !self.resource_inventory_durability.confirmed()||(account_only_resource(resource)&&!self.scope_capable_incoming(peer)){present.fill(Proof::Deferred)}
             else if matches!(resource.kind,ResourceKind::KeyValue|ResourceKind::AppendOnlyLog) {
-                present=self.core_inventory(peer,generation,&storage,resource,&entries).await;
+                if live_receipt&&let Some(proof)=self.recent_live_core_proof(&storage,resource,&entries[0]).await{present[0]=proof;}
+                else{present=self.core_inventory(peer,generation,&storage,resource,&entries).await;}
             } else {
                 for (i,entry) in entries.iter().enumerate(){
                     let Entry::File{id,path,digest:wanted}=entry else{continue};
@@ -763,7 +797,8 @@ impl CenteralService {
             Ok(Some(ref resource)) if self.resource_inventory_durability.confirmed()&&(!account_only_resource(resource)||self.scope_capable_incoming(peer))=>{},
             Ok(Some(_))=>present.fill(Proof::Deferred),Ok(None)=>present.fill(Proof::Need),Err(reason)=>present.fill(reason),
         }
-        if !self.inventory_route(peer,generation).await||self.peer_account_id(peer)!=sender{return}
+        if !self.inventory_route(peer,generation).await||self.peer_account_id(peer)!=sender
+            ||(live_receipt&&!self.live_receipt_capability.supports(&peer,generation)){return}
         let _=self.send_transport_frame_to(&[peer],PeerFrame::ResourceInventoryReplyV1 {token,query_digest,present}).await;
     }
 }

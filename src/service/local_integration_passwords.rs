@@ -857,6 +857,17 @@ impl PreparedCommit {
                 let mut state = state;
                 let previous_kv = state.kv_revision_sequences.get(&storage).copied();
                 let previous_mutation = state.resource_mutation_sequences.get(&storage).copied();
+                // Snapshot only the original reviewed capable peer routes;
+                // future own-account replay remains Centeral's existing policy.
+                let peers = service
+                    .linked_device_peers(&state)
+                    .into_iter()
+                    .filter(|peer| {
+                        current.roster.active.contains(&hex::encode(peer.peer))
+                            && service.scope_capable_target(peer)
+                    })
+                    .collect::<Vec<_>>();
+                let mut debt_rollback=None;
                 let prepared = (|| {
                     // Recover the observed own-writer floor before allocating.
                     // A retained winner may predate the local sequence index.
@@ -897,12 +908,14 @@ impl PreparedCommit {
                         service.resource_path(&resource.key),
                         stored,
                     )?;
+                    debt_rollback=service.prepare_local_pending_debt_locked(&mut state,&resource,&mutation_id,Some(&peers));
                     service.persist(&state)?;
                     Ok::<_, String>((prepared, block, mutation_id, revision))
                 })();
                 let (prepared, block, mutation_id, revision) = match prepared {
                     Ok(prepared) => prepared,
                     Err(e) => {
+                        if let Some(previous)=debt_rollback{state.resource_recovery_debt=previous;}
                         restore_sequence(&mut state.kv_revision_sequences, &storage, previous_kv);
                         restore_sequence(
                             &mut state.resource_mutation_sequences,
@@ -912,16 +925,6 @@ impl PreparedCommit {
                         return Err(e);
                     }
                 };
-                // Snapshot only the original reviewed capable peer routes;
-                // future own-account replay remains Centeral's existing policy.
-                let peers = service
-                    .linked_device_peers(&state)
-                    .into_iter()
-                    .filter(|peer| {
-                        current.roster.active.contains(&hex::encode(peer.peer))
-                            && service.scope_capable_target(peer)
-                    })
-                    .collect::<Vec<_>>();
                 core_indexes.remove(&storage);
                 kv_indexes.remove(&storage);
                 let ownership: crate::backend::CompletionOwnership =

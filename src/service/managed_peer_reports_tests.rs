@@ -106,6 +106,7 @@ fn hello(supported: bool) -> PeerFrame {
         reviewed_read_wake_v1:false,
         resource_inventory_v1:true,
         logical_history_v1:true,
+        live_receipt_v1:true,
         account_public_key: remote_account(),
         device_id: hex::encode(PEER),
         device_name: "Owned peer".into(),

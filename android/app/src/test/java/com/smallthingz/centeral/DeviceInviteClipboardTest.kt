@@ -109,9 +109,25 @@ class DeviceInviteClipboardTest {
                     assertSame(sheet, settle())
                     assertSame(image, qr(sheet))
                     assertSame(value, live(sheet, "TEST-ONE"))
-                    val remaining = end - System.currentTimeMillis()
+                    val wallBefore = System.currentTimeMillis()
+                    val remaining = end - wallBefore
                     assertTrue(remaining > 0)
+                    val uptimeBefore = android.os.SystemClock.uptimeMillis()
+                    // App and test use real UTC wall time; Robolectric's paused
+                    // main-queue clock advances separately. Wait only for this
+                    // exact fixture invitation deadline, bounded monotonically.
+                    val waitUntil = System.nanoTime() + Duration.ofMillis(remaining + 1500).toNanos()
+                    while (System.currentTimeMillis() < end) {
+                        assertTrue("fixture UTC did not reach invitation expiry: end=$end now=${System.currentTimeMillis()}",
+                            System.nanoTime() < waitUntil)
+                        Thread.sleep(minOf(1000L, end - System.currentTimeMillis()).coerceAtLeast(1L))
+                    }
+                    assertTrue("wall UTC must reach the actual signed deadline", System.currentTimeMillis() >= end)
+                    assertEquals("paused queue must not have advanced during real UTC wait",
+                        uptimeBefore, android.os.SystemClock.uptimeMillis())
                     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(remaining + 1))
+                    assertEquals("deliver the original due uptime tick", uptimeBefore + remaining + 1,
+                        android.os.SystemClock.uptimeMillis())
                     assertTrue(System.currentTimeMillis() >= end)
                     assertSame(sheet, settle())
                     expired(sheet)

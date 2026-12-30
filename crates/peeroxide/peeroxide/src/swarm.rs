@@ -119,9 +119,11 @@ fn announcer_needs_refresh(active: usize, total: usize) -> bool {
     active < total.min(3)
 }
 
-async fn count_live_relays(dht: &HyperDhtHandle) -> usize {
+async fn count_live_relays(dht: &HyperDhtHandle) -> (usize, usize) {
+    let relays = dht.current_relays();
+    let total = relays.len();
     let mut tasks = tokio::task::JoinSet::new();
-    for relay in dht.current_relays() {
+    for relay in relays {
         let dht = dht.clone();
         tasks.spawn(async move { dht.ping_relay(&relay).await });
     }
@@ -132,7 +134,135 @@ async fn count_live_relays(dht: &HyperDhtHandle) -> usize {
             active += 1;
         }
     }
-    active
+    (active, total)
+}
+
+const LISTENER_HEALTH_INTERVAL: Duration = Duration::from_secs(3);
+const LISTENER_MAX_RETRY: Duration = Duration::from_secs(60);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerAction { Health, Announce }
+
+/// Listener refresh is one owner, not an independent retry per relay or
+/// interface event. Normal healthy cadence is unchanged. Failed announce
+/// and failed post-announce relay check share one exponential retry episode.
+struct ListenerSchedule {
+    action: ListenerAction,
+    due: tokio::time::Instant,
+    healthy_rounds: usize,
+    repairing: bool,
+    retry: Duration,
+    network_pending: bool,
+    network_due: Option<tokio::time::Instant>,
+    last_network_attempt: Option<tokio::time::Instant>,
+    early_network_used: bool,
+}
+impl ListenerSchedule {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self { action:ListenerAction::Health, due:now, healthy_rounds:0,
+            repairing:false,retry:LISTENER_HEALTH_INTERVAL,network_pending:false,
+            network_due:None,last_network_attempt:None,early_network_used:false }
+    }
+    fn deadline(&self)->tokio::time::Instant {
+        self.network_due.map_or(self.due, |network|network.min(self.due))
+    }
+    fn network_changed(&mut self,now:tokio::time::Instant) {
+        self.network_pending=true;
+        // One useful early reannounce during a degraded retry interval.
+        // Further events coalesce into that interval's scheduled attempt.
+        if self.repairing && self.early_network_used { return }
+        let earliest=self.last_network_attempt.map_or(now,|last|(last+LISTENER_HEALTH_INTERVAL).max(now));
+        self.network_due=Some(self.network_due.map_or(earliest,|due|due.min(earliest)));
+    }
+    fn take_due(&mut self,now:tokio::time::Instant)->Option<ListenerAction>{
+        // A scheduled due announce is already recovery work; consume any
+        // pending network event here, without starting a separate second one.
+        if self.due<=now && self.action==ListenerAction::Announce {
+            if self.network_pending {
+                self.network_pending=false;self.network_due=None;self.last_network_attempt=Some(now);
+            }
+            self.early_network_used=false;
+            self.repairing=true;
+            return Some(ListenerAction::Announce)
+        }
+        if self.network_due.is_some_and(|due|due<=now) {
+            self.network_pending=false;self.network_due=None;self.last_network_attempt=Some(now);
+            self.early_network_used=true;self.repairing=true;
+            return Some(ListenerAction::Announce)
+        }
+        (self.due<=now).then_some(self.action)
+    }
+    // If an already queued level-trigger races the scheduled timer, this
+    // very announce observes the current route. Consume the queued signal
+    // before starting I/O; a newer signal arriving during I/O remains queued.
+    fn coalesce_before_announce(&mut self,now:tokio::time::Instant) {
+        self.network_pending=false;self.network_due=None;self.last_network_attempt=Some(now);
+    }
+    fn retry_after(&mut self,now:tokio::time::Instant) {
+        self.repairing=true;
+        self.action=ListenerAction::Announce;
+        self.due=now+self.retry;
+        self.retry=self.retry.saturating_mul(2).min(LISTENER_MAX_RETRY);
+        // If an early network attempt used the bypass, a future queued event
+        // must wait for the scheduled retry rather than another early attempt.
+        if self.early_network_used { self.network_due=None; }
+    }
+    fn announced(&mut self,ok:bool,now:tokio::time::Instant){
+        self.healthy_rounds=0;
+        if ok { self.action=ListenerAction::Health;self.due=now; }
+        else { self.retry_after(now); }
+    }
+    fn checked(&mut self,active:usize,total:usize,now:tokio::time::Instant) {
+        // Preserve the existing direct/no-relay 0/0 semantics. Recovery
+        // bounds known forwarding-relay loss and actual announce failures.
+        if announcer_needs_refresh(active,total) {
+            if self.repairing { self.retry_after(now); }
+            else {
+                self.repairing=true;self.action=ListenerAction::Announce;self.due=now;
+            }
+            return
+        }
+        // An announce returning Ok alone is not sufficient to reset backoff;
+        // the actual following relay health check must be healthy.
+        self.repairing=false;self.retry=LISTENER_HEALTH_INTERVAL;self.early_network_used=false;
+        self.healthy_rounds=self.healthy_rounds.saturating_add(1);
+        if self.healthy_rounds>=100 { self.action=ListenerAction::Announce;self.due=now; }
+        else { self.action=ListenerAction::Health;self.due=now+LISTENER_HEALTH_INTERVAL; }
+        if self.network_pending && self.network_due.is_none() {self.network_changed(now);}
+    }
+}
+
+/// One owned worker. Network notifications are a one-slot level trigger:
+/// events during current I/O are consumed once after it finishes, never
+/// cancel/restart the same DHT request. Shutdown can still cancel either I/O.
+async fn run_listener_announcer<A,AF,H,HF>(
+    mut cancel:oneshot::Receiver<()>,mut refresh:mpsc::Receiver<()>,
+    mut announce:A,mut health:H,
+) where A:FnMut()->AF, AF:std::future::Future<Output=bool>,
+        H:FnMut()->HF, HF:std::future::Future<Output=(usize,usize)> {
+    let mut schedule=ListenerSchedule::new(tokio::time::Instant::now());
+    loop {
+        tokio::select! {biased;
+            _=&mut cancel=>break,
+            _=tokio::time::sleep_until(schedule.deadline())=>{},
+            signal=refresh.recv()=>{
+                if signal.is_none(){break}
+                schedule.network_changed(tokio::time::Instant::now());
+                continue
+            }
+        }
+        match schedule.take_due(tokio::time::Instant::now()) {
+            Some(ListenerAction::Announce)=>{
+                if refresh.try_recv().is_ok(){schedule.coalesce_before_announce(tokio::time::Instant::now());}
+                let ok=tokio::select!{biased;_=&mut cancel=>break,ok=announce()=>ok};
+                schedule.announced(ok,tokio::time::Instant::now());
+            }
+            Some(ListenerAction::Health)=>{
+                let (active,total)=tokio::select!{biased;_=&mut cancel=>break,result=health()=>result};
+                schedule.checked(active,total,tokio::time::Instant::now());
+            }
+            None=>{}
+        }
+    }
 }
 
 fn should_use_configured_relay(force: bool, firewall: u64) -> bool {
@@ -1395,7 +1525,7 @@ struct SwarmActor {
     server_registered: bool,
     listen_requested: bool,
     listener_cancel_tx: Option<oneshot::Sender<()>>,
-    listener_refresh_tx: Option<mpsc::UnboundedSender<()>>,
+    listener_refresh_tx: Option<mpsc::Sender<()>>,
     listener_task: Option<JoinHandle<()>>,
 
     active_connects: usize,
@@ -2118,62 +2248,19 @@ impl SwarmActor {
 
         let dht = self.dht.clone();
         let key_pair = self.key_pair.clone();
-        let (cancel_tx, mut cancel_rx) = oneshot::channel();
-        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (refresh_tx, refresh_rx) = mpsc::channel(1);
         self.listener_cancel_tx = Some(cancel_tx);
         self.listener_refresh_tx = Some(refresh_tx);
         self.listener_task = Some(tokio::spawn(async move {
-            let mut healthy_rounds = 0usize;
-            let mut refresh_requested = false;
-            loop {
-                if refresh_requested {
-                    let announce = dht.announce_self(&key_pair);
-                    tokio::pin!(announce);
-                    tokio::select! {
-                        _ = &mut cancel_rx => break,
-                        _ = &mut announce => {}
-                    }
-                    healthy_rounds = 0;
-                    refresh_requested = false;
-                    continue;
-                }
-
-                let relays = dht.current_relays();
-                let live_check = count_live_relays(&dht);
-                tokio::pin!(live_check);
-                let active = tokio::select! {
-                    _ = &mut cancel_rx => break,
-                    refresh = refresh_rx.recv() => {
-                        if refresh.is_none() { break; }
-                        refresh_requested = true;
-                        0
-                    },
-                    active = &mut live_check => active,
-                };
-
-                // Node HyperDHT pings every active forwarding relay every
-                // three seconds, refreshing immediately if any of the first
-                // three expected relays disappears. A network-change signal
-                // also forces a full reannouncement so forwarding relays learn
-                // the transport's new public endpoint.
-                healthy_rounds = healthy_rounds.saturating_add(1);
-                let refresh = refresh_requested
-                    || announcer_needs_refresh(active, relays.len())
-                    || healthy_rounds >= 100;
-                if refresh {
-                    refresh_requested = true;
-                    continue;
-                }
-
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                    _ = &mut cancel_rx => break,
-                    refresh = refresh_rx.recv() => {
-                        if refresh.is_none() { break; }
-                        refresh_requested = true;
-                    },
-                }
-            }
+            let announce_dht=dht.clone();
+            let announce_key=key_pair.clone();
+            let health_dht=dht.clone();
+            run_listener_announcer(cancel_rx,refresh_rx,
+                move || {let dht=announce_dht.clone();let key=announce_key.clone();
+                    async move {dht.announce_self(&key).await.is_ok()}},
+                move || {let dht=health_dht.clone();async move {count_live_relays(&dht).await}},
+            ).await;
             let _ = dht.unannounce(target, &key_pair).await;
         }));
         Ok(())
@@ -2357,7 +2444,9 @@ impl SwarmActor {
         if self.listen_requested
             && let Some(refresh) = self.listener_refresh_tx.as_ref()
         {
-            let _ = refresh.send(());
+            // One queued latest-generation refresh is sufficient: the worker
+            // reads the current DHT route when it starts the next announce.
+            let _ = refresh.try_send(());
         }
 
         let topics: Vec<[u8; 32]> = self.topics.keys().copied().collect();
@@ -5497,6 +5586,244 @@ mod tests {
             matched,
             "explicit runtime identity must survive swarm construction"
         );
+    }
+
+    #[test]
+    fn listener_backoff_failed_announces_and_retained_degraded_relays() {
+        let start=tokio::time::Instant::now();
+        let mut s=ListenerSchedule::new(start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Health));
+        s.checked(0,3,start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Announce));
+        s.announced(false,start);
+        let mut at=start;
+        for delay in [3,6,12,24,48,60,60] {
+            at+=Duration::from_secs(delay);
+            assert_eq!(s.deadline(),at);
+            assert_eq!(s.take_due(at-Duration::from_millis(1)),None);
+            assert_eq!(s.take_due(at),Some(ListenerAction::Announce));
+            s.announced(false,at);
+        }
+        // A successful announce alone does not reset the episode: the
+        // same retained forwarding relay can still fail the real health check.
+        at+=Duration::from_secs(60);
+        assert_eq!(s.take_due(at),Some(ListenerAction::Announce));
+        s.announced(true,at);
+        assert_eq!(s.take_due(at),Some(ListenerAction::Health));
+        s.checked(1,3,at);
+        assert_eq!(s.deadline(),at+Duration::from_secs(60));
+        at+=Duration::from_secs(60);
+        assert_eq!(s.take_due(at),Some(ListenerAction::Announce));
+        s.announced(true,at);
+        assert_eq!(s.take_due(at),Some(ListenerAction::Health));
+        s.checked(3,3,at);
+        assert_eq!(s.deadline(),at+LISTENER_HEALTH_INTERVAL);
+        at+=LISTENER_HEALTH_INTERVAL;
+        assert_eq!(s.take_due(at),Some(ListenerAction::Health));
+        s.checked(2,3,at);
+        assert_eq!(s.take_due(at),Some(ListenerAction::Announce));
+        s.announced(false,at);
+        assert_eq!(s.deadline(),at+LISTENER_HEALTH_INTERVAL);
+    }
+
+    #[test]
+    fn listener_network_event_bypasses_once_and_coalesces_newer_generation() {
+        let start=tokio::time::Instant::now();
+        let mut s=ListenerSchedule::new(start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Health));
+        s.checked(0,3,start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Announce));
+        s.announced(false,start);
+        let changed=start+Duration::from_secs(1);
+        s.network_changed(changed);
+        assert_eq!(s.take_due(changed),Some(ListenerAction::Announce));
+        s.announced(false,changed);
+        let normal=changed+Duration::from_secs(6);
+        for ms in 100..200 {
+            s.network_changed(changed+Duration::from_millis(ms));
+            assert_eq!(s.deadline(),normal);
+        }
+        assert_eq!(s.take_due(normal),Some(ListenerAction::Announce));
+        assert!(!s.network_pending);
+        // A genuinely newer event while this attempt was running is
+        // retained once, not mistaken for the event the attempt consumed.
+        s.announced(false,normal);
+        let latest=normal+Duration::from_secs(1);
+        s.network_changed(latest);
+        assert_eq!(s.deadline(),normal+LISTENER_HEALTH_INTERVAL);
+        assert_eq!(s.take_due(normal+LISTENER_HEALTH_INTERVAL),Some(ListenerAction::Announce));
+        assert!(!s.network_pending);
+    }
+
+    #[test]
+    fn listener_timer_race_coalesces_queued_event_before_actual_attempt() {
+        let start=tokio::time::Instant::now();
+        let mut s=ListenerSchedule::new(start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Health));
+        s.checked(0,3,start);
+        assert_eq!(s.take_due(start),Some(ListenerAction::Announce));
+        // Actual worker drains one pending channel event here before I/O.
+        s.coalesce_before_announce(start);
+        s.announced(false,start);
+        let new=start+Duration::from_secs(1);
+        s.network_changed(new);
+        assert_eq!(s.deadline(),start+LISTENER_HEALTH_INTERVAL);
+        let due=start+LISTENER_HEALTH_INTERVAL;
+        assert_eq!(s.take_due(due),Some(ListenerAction::Announce));
+        assert!(!s.network_pending);
+        s.announced(false,due);
+        // A clearly newer generation is still admitted once after its own
+        // minimum event interval, not erased by the previous drained event.
+        s.network_changed(due+Duration::from_secs(1));
+        assert_eq!(s.deadline(),due+LISTENER_HEALTH_INTERVAL);
+    }
+
+    #[test]
+    fn listener_healthy_cadence_and_direct_no_relay_are_unchanged() {
+        let mut at=tokio::time::Instant::now();
+        let mut s=ListenerSchedule::new(at);
+        for round in 1..=100 {
+            assert_eq!(s.take_due(at),Some(ListenerAction::Health));
+            // Existing direct and normal relay states both stay healthy.
+            if round%2==0 {s.checked(3,3,at)} else {s.checked(0,0,at)}
+            if round<100 {
+                at+=LISTENER_HEALTH_INTERVAL;
+                assert_eq!(s.deadline(),at);
+                assert_eq!(s.take_due(at-Duration::from_millis(1)),None);
+            }
+        }
+        assert_eq!(s.take_due(at),Some(ListenerAction::Announce));
+    }
+
+    /// Real loopback DHT RPC traffic with an explicit test-only fault at
+    /// the operation-result boundary. This does not claim physical packet
+    /// loss: every counted operation invokes actual announce/ping. The
+    /// production network-change test below independently verifies route lookup.
+    #[tokio::test]
+    async fn listener_retry_backoff_bounds_real_dht_calls_and_recovers() {
+        use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+        let bootstrap_runtime=UdxRuntime::new().unwrap();
+        let mut bootstrap_config=HyperDhtConfig::default();
+        bootstrap_config.dht.host="127.0.0.1".into();
+        bootstrap_config.dht.bootstrap.clear();bootstrap_config.dht.nodes.clear();
+        bootstrap_config.dht.firewalled=false;bootstrap_config.dht.ephemeral=Some(false);
+        bootstrap_config.network_watch_interval=None;
+        let (_bootstrap_task,bootstrap,_bootstrap_rx)=hyperdht::spawn(&bootstrap_runtime,bootstrap_config).await.unwrap();
+        let runtime=UdxRuntime::new().unwrap();
+        let mut config=HyperDhtConfig::default();
+        config.dht.host="127.0.0.1".into();
+        config.dht.bootstrap=vec![format!("127.0.0.1:{}",bootstrap.local_port().await.unwrap())];
+        config.dht.nodes.clear();config.dht.port=0;config.dht.ephemeral=Some(true);
+        config.network_watch_interval=None;
+        let (_task,dht,_rx)=hyperdht::spawn(&runtime,config).await.unwrap();
+        let key=KeyPair::generate();
+        dht.bootstrapped().await.unwrap();
+        dht.announce_self(&key).await.unwrap();
+        assert!(!dht.current_relays().is_empty(),"initial real announce must receive a forwarding relay commit");
+        let (active,total)=count_live_relays(&dht).await;
+        assert!(total>0 && !announcer_needs_refresh(active,total),"fixture must establish actual forwarding relays");
+        let before=dht.wire_stats();
+        let fault=Arc::new(AtomicBool::new(true));
+        let attempts=Arc::new(AtomicUsize::new(0));
+        let completed=Arc::new(AtomicUsize::new(0));
+        let actual_successes=Arc::new(AtomicUsize::new(0));
+        let held_drops=Arc::new(AtomicUsize::new(0));
+        let release=Arc::new(tokio::sync::Semaphore::new(0));
+        struct HeldDrop(Arc<AtomicUsize>);
+        impl Drop for HeldDrop {fn drop(&mut self){self.0.fetch_add(1,Ordering::Release);}}
+        let recovered=Arc::new(AtomicBool::new(false));
+        let (cancel_tx,cancel_rx)=oneshot::channel();
+        let (refresh_tx,refresh_rx)=mpsc::channel(1);
+        let worker={
+            let (ad,hd,ak)=(dht.clone(),dht.clone(),key.clone());
+            let (af,hf)=(fault.clone(),fault.clone());
+            let (starts,ends,observed)=(attempts.clone(),completed.clone(),recovered.clone());
+            let (successes,drops,gate)=(actual_successes.clone(),held_drops.clone(),release.clone());
+            tokio::spawn(run_listener_announcer(cancel_rx,refresh_rx,
+                move || {let (d,k,f,a,c)=(ad.clone(),ak.clone(),af.clone(),starts.clone(),ends.clone());
+                    let (successes,drops,gate)=(successes.clone(),drops.clone(),gate.clone());
+                    async move {
+                        a.fetch_add(1,Ordering::Relaxed);
+                        let _owned=HeldDrop(drops);
+                        let actual=d.announce_self(&k).await.is_ok()&&!d.current_relays().is_empty();
+                        if actual {successes.fetch_add(1,Ordering::Release);}
+                        // Capture fault state at actual operation completion, then
+                        // hold its result inside the real worker future. A newer
+                        // refresh must not cancel/restart this outstanding future.
+                        let result=actual&&!f.load(Ordering::Acquire);
+                        c.fetch_add(1,Ordering::Release);
+                        gate.acquire().await.unwrap().forget();
+                        result
+                    }},
+                move || {let (d,f,o)=(hd.clone(),hf.clone(),observed.clone());
+                    async move {
+                        let (active,total)=count_live_relays(&d).await;
+                        if f.load(Ordering::Acquire){(0,total)}
+                        else {
+                            if total>0&&!announcer_needs_refresh(active,total){o.store(true,Ordering::Release);}
+                            (active,total)
+                        }
+                    }},
+            ))
+        };
+        let result:Result<(),&str>=async {
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while completed.load(Ordering::Acquire)==0{tokio::time::sleep(Duration::from_millis(10)).await}
+            }).await.map_err(|_|"actual initial fault-injected announce did not complete")?;
+            let first=attempts.load(Ordering::Relaxed);
+            if first!=1||actual_successes.load(Ordering::Acquire)!=1{return Err("first actual DHT announce must succeed before injecting failure")}
+            let during=dht.wire_stats();
+            if during.0<=before.0||during.1<=before.1{return Err("fixture did not observe real bidirectional DHT bytes")}
+            // Release the first failed result without a network event.
+            // The actual worker must not issue another DHT call in the
+            // first second; after the scheduled retry it holds call two.
+            release.add_permits(1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if attempts.load(Ordering::Relaxed)!=1{return Err("actual subsequent announce occurred before retry interval")}
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while completed.load(Ordering::Acquire)<2{tokio::time::sleep(Duration::from_millis(10)).await}
+            }).await.map_err(|_|"scheduled actual retry did not complete")?;
+            if attempts.load(Ordering::Relaxed)!=2||actual_successes.load(Ordering::Acquire)!=2||held_drops.load(Ordering::Acquire)!=1{return Err("scheduled retry must be one successful actual DHT call before injected failure")}
+            // While the completed real operation is still held in the
+            // worker's outstanding future, admit one newer network event.
+            refresh_tx.try_send(()).map_err(|_|"newer network event admission failed")?;
+            for _ in 0..32 {
+                if !matches!(refresh_tx.try_send(()),Err(mpsc::error::TrySendError::Full(()))){return Err("held refresh queue did not coalesce")}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if attempts.load(Ordering::Relaxed)!=2||held_drops.load(Ordering::Acquire)!=1{return Err("network event cancelled or restarted held announce")}
+            fault.store(false,Ordering::Release);
+            release.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while completed.load(Ordering::Acquire)<3{tokio::time::sleep(Duration::from_millis(10)).await}
+            }).await.map_err(|_|"queued newer event did not cause actual successor announce")?;
+            if attempts.load(Ordering::Relaxed)!=3||actual_successes.load(Ordering::Acquire)!=3||held_drops.load(Ordering::Acquire)!=2{return Err("recovery must be one successful actual successor announce")}
+            release.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while !recovered.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await}
+            }).await.map_err(|_|"actual healthy relay check did not recover")?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if attempts.load(Ordering::Relaxed)!=3{return Err("unexpected successor after recovery")}
+            // One more genuine event, then cancel while its real announce
+            // result is held and another refresh is queued. Shutdown must
+            // drop this exact future and never start its successor.
+            refresh_tx.try_send(()).map_err(|_|"cancellation witness event admission failed")?;
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while completed.load(Ordering::Acquire)<4{tokio::time::sleep(Duration::from_millis(10)).await}
+            }).await.map_err(|_|"cancellation witness actual announce did not complete")?;
+            if attempts.load(Ordering::Relaxed)!=4||actual_successes.load(Ordering::Acquire)!=4||held_drops.load(Ordering::Acquire)!=3{return Err("fourth actual announce not held")}
+            refresh_tx.try_send(()).map_err(|_|"pending refresh before cancel admission failed")?;
+            Ok(())
+        }.await;
+        let _=cancel_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap();
+        let retired=(attempts.load(Ordering::Relaxed),held_drops.load(Ordering::Acquire));
+        let final_wire=dht.wire_stats();
+        dht.unannounce(hash(&key.public_key),&key).await.unwrap();
+        dht.destroy().await.unwrap();bootstrap.destroy().await.unwrap();
+        assert!(result.is_ok(),"listener actual DHT qualification {result:?}");
+        assert_eq!(retired,(4,4),"cancel must drop the held fourth future with no queued successor");
+        eprintln!("LISTENER_REAL_DHT_HELD_REFRESH_CANCEL_PASS calls={} tx={} rx={} (fault and hold at actual result boundary)",attempts.load(Ordering::Relaxed),final_wire.0-before.0,final_wire.1-before.1);
     }
 
     #[test]

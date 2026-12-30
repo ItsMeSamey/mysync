@@ -30,6 +30,17 @@ pub(super) fn reason(kind:&ReplayError)->Reason{match kind{
     ReplayError::Conflict(_)=>Reason::Conflict,ReplayError::Deferred(_)=>Reason::SemanticDeferred,
     ReplayError::Incompatible=>Reason::Incompatible,
 }}
+// Existing shared resource model: an explicitly local owner may write
+// unshared data, but a shared resource requires a unique current write role.
+// For a particular outbound group, the receiver admits the sender only as a
+// writer in that same group; a writable *different* group is not authority.
+pub(super) fn local_group_writer(group:&GroupRecord,local:&str)->bool{
+    unique_group_member_index(group,local).ok().flatten().is_some_and(|i|group.members[i].role.can_write())
+}
+pub(super) fn outbound_group(group:&GroupRecord,local:&str,remote:&str,key:&ResourceKey)->bool{
+    group.resources.contains(key)&&local_group_writer(group,local)
+        &&unique_group_member_index(group,remote).ok().flatten().is_some()
+}
 fn peer_for(state:&ServiceState,target:&PeerReplayRequest)->Option<Peer>{
     Peer::new(&state.local_public_key,&target.account,target.peer,Direction::Outbound)
 }
@@ -122,7 +133,7 @@ impl CenteralService {
         let storage=storage_id(&resource.key);let _lifecycle=self.resource_lifecycle_lock(&storage).lock_owned().await;
         let mut state=self.state.lock().await;
         let own=linked_device_for_account(&state,context.target.peer,&context.target.account)&&(!account_only_resource(resource)||self.scope_capable_target(&context.target));
-        let shared=!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==context.target.account));
+        let shared=!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,&context.target.account,&resource.key));
         if !(own||shared)||self.peer_account_id(context.target.peer)!=context.target.account||state.local_public_key!=context.local||scope_for(&state,group_id,resource).as_ref()!=Some(&context.scope)
             ||state.account_state_revision!=context.account_revision||state.group_revisions.get(group_id)!=context.group_revision.as_ref()
             ||state.resource_mutation_sequences.get(&storage).copied()!=context.mutation_clock
@@ -156,7 +167,7 @@ impl CenteralService {
             let trigger=if backend_ready{Trigger::BackendReady(&storage)}else{Trigger::RelevantResource(&storage)};
             let mut candidates=self.linked_device_peers(&state);
             if !account_only_resource(resource){
-                let accounts=state.groups.iter().filter(|g|g.resources.contains(&resource.key)).flat_map(|g|g.members.iter())
+                let accounts=state.groups.iter().filter(|g|g.resources.contains(&resource.key)&&local_group_writer(g,&state.local_public_key)).flat_map(|g|g.members.iter())
                     .filter(|m|m.public_key!=state.local_public_key).filter_map(|m|decode_public_key(&m.public_key).ok()).collect::<BTreeSet<_>>();
                 for peer in self.resolve_account_transports(accounts){
                     if candidates.iter().any(|t|t.peer==peer){continue}
@@ -217,7 +228,7 @@ impl CenteralService {
             &&state.resource_owners.get(&resource_entity_id(&resource.key)).map(String::as_str)==owner
             &&match route{
                 LiveRoute::Own(target)=>linked_device_for_account(&state,target.peer,&target.account)&&(!requires_scope||self.scope_capable_target(target)),
-                LiveRoute::External{generation:Some(_),..}=>!requires_scope&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==account)),
+                LiveRoute::External{generation:Some(_),..}=>!requires_scope&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,local,account,&resource.key)),
                 LiveRoute::External{generation:None,..}=>false,
             }
         };
@@ -286,10 +297,29 @@ impl CenteralService {
                     &&self.peer_account_id(r.route.peer())==r.route.account(){
                     let permitted={let state=self.state.lock().await;
                         state.resources.iter().any(|x|x==resource)&&!state.pending_resource_deletions.contains(&resource.key)
-                        &&(linked_device_for_account(&state,r.route.peer(),r.route.account())||(!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==r.route.account()))))};
+                        &&(linked_device_for_account(&state,r.route.peer(),r.route.account())||(!account_only_resource(resource)&&state.groups.iter().any(|g|g.id==group_id&&outbound_group(g,&state.local_public_key,r.route.account(),&resource.key))))};
                     if permitted{self.reopen_exact_replay(PeerReplayRequest{peer:r.route.peer(),generation,account:r.route.account().into(),sessions:false}).await;}
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod group_authority_tests{
+    use super::*;
+    #[test]
+    fn outbound_authority_requires_same_group_local_writer_not_remote_writer(){
+        let local="11".repeat(32);let remote="22".repeat(32);
+        let key=ResourceKey{app_id:"synthetic.app".into(),resource_id:"resource".into()};
+        let mut group=GroupRecord{id:"one".into(),name:"Synthetic".into(),created_at:0,resources:vec![key.clone()],members:vec![
+            GroupMember{public_key:local.clone(),role:GroupRole::Member},GroupMember{public_key:remote.clone(),role:GroupRole::Spectator},
+        ]};
+        assert!(outbound_group(&group,&local,&remote,&key));
+        group.members[0].role=GroupRole::Spectator;assert!(!outbound_group(&group,&local,&remote,&key));
+        let mut other=group.clone();other.id="two".into();other.members[0].role=GroupRole::Admin;
+        assert!(outbound_group(&other,&local,&remote,&key));assert!(!outbound_group(&group,&local,&remote,&key));
+        other.members.push(GroupMember{public_key:local.clone(),role:GroupRole::Admin});assert!(!outbound_group(&other,&local,&remote,&key));
+        group.members.remove(0);assert!(!outbound_group(&group,&local,&remote,&key));
     }
 }

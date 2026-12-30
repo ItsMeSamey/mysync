@@ -13486,7 +13486,8 @@ impl CenteralService {
                 .groups
                 .iter()
                 .enumerate()
-                .filter(|(_, group)| !account_only_resource(resource) && group.resources.contains(&resource.key))
+                .filter(|(_, group)| !account_only_resource(resource) && group.resources.contains(&resource.key)
+                    && resource_debt_owner::local_group_writer(group,&state.local_public_key))
                 .map(|(index, group)| (index, group.id.clone()))
                 .collect::<Vec<_>>();
             (groups, self.linked_device_peers(&state))
@@ -13508,6 +13509,7 @@ impl CenteralService {
                     continue;
                 };
                 let local = state.local_public_key.as_str();
+                if !group.resources.contains(&resource.key)||!resource_debt_owner::local_group_writer(group,local){continue}
                 group
                     .members
                     .iter()
@@ -13579,12 +13581,7 @@ impl CenteralService {
         let own_device = linked_device_for_account(&state, target.peer, &target.account)
             && (!account_only_resource(resource) || self.scope_capable_target(target));
         let shared = !account_only_resource(resource) && state.groups.iter().any(|group| {
-            group.id == group_id
-                && group.resources.contains(&resource.key)
-                && group
-                    .members
-                    .iter()
-                    .any(|member| member.public_key == target.account)
+            group.id == group_id&&resource_debt_owner::outbound_group(group,&state.local_public_key,&target.account,&resource.key)
         });
         if state.pending_resource_deletions.contains(&resource.key)
             || !state.resources.iter().any(|current| current == resource)
@@ -13801,7 +13798,7 @@ impl CenteralService {
                         .any(|member| member.public_key == public_key)
                 {
                     group_ids.push(group.id.clone());
-                    if !own_device {
+                    if !own_device&&resource_debt_owner::local_group_writer(group,&state.local_public_key) {
                         shared_resource_keys.extend(group.resources.iter());
                     }
                 }
@@ -13904,11 +13901,7 @@ impl CenteralService {
                             .groups
                             .iter()
                             .find(|group| {
-                                group.resources.contains(&resource.key)
-                                    && group
-                                        .members
-                                        .iter()
-                                        .any(|member| member.public_key == public_key)
+                                resource_debt_owner::outbound_group(group,&state.local_public_key,&public_key,&resource.key)
                             })
                             .map(|group| (resource, group.id.clone()))
                     }
@@ -13931,7 +13924,7 @@ impl CenteralService {
                     all_attested=false;
                     let state=self.state.lock().await;
                     if !state.pending_resource_deletions.contains(&resource.key)&&state.resources.iter().any(|r|r.key==resource.key)
-                        &&(linked_device_for_account(&state,peer,&public_key)||state.groups.iter().any(|g|g.id==group_id&&g.resources.contains(&resource.key)&&g.members.iter().any(|m|m.public_key==public_key))){incomplete=true;}
+                        &&(linked_device_for_account(&state,peer,&public_key)||state.groups.iter().any(|g|g.id==group_id&&resource_debt_owner::outbound_group(g,&state.local_public_key,&public_key,&resource.key))){incomplete=true;}
                 }
                 Err(error)=>{
                     all_attested=false;

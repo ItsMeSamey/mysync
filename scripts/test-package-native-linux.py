@@ -216,6 +216,76 @@ class NativePackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError): native.selected_product_graph(metadata,vendor,tree,stream({**artifact,"features":flags[:-1]}))
                 with self.assertRaises(ValueError): native.selected_product_graph(metadata,vendor,tree,stream({**artifact,"package_id":"path+file:///wrong#0.1.0"}))
 
+    def test_unified_host_native_release_requires_exact_cargo_host_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve()
+            release = target / "release"
+            release.mkdir()
+            executable = release / "mysync"
+            executable.write_bytes(b"owned executable fixture")
+            info = target / ".rustc_info.json"
+            host = {"rustc_fingerprint": 1, "outputs": {"version": {
+                "success": True, "code": 0, "stdout": "rustc test\nhost: " + native.TARGET + "\n"}}}
+            info.write_text(json.dumps(host))
+            row = {"profile": {"opt_level":"3", "debug_assertions":False, "test":False},
+                   "executable":str(executable), "filenames":[str(executable)]}
+            receipt = {"binaries":{"mysync":{"sha256":native.sha(executable)}},
+                       "native_host_info_sha256":native.sha(info)}
+            with patch.object(native, "elf_role") as role:
+                self.assertEqual(native.verify_unified_release_executable(row, receipt, info), executable)
+                role.assert_called_once_with(executable, library=False)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, receipt, None)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, {"binaries":receipt["binaries"]}, None)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, receipt, release / ".rustc_info.json")
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable({**row,"filenames":[]}, receipt, info)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, {**receipt,"native_host_info_sha256":"0"*64}, info)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, {**receipt,"binaries":{"mysync":{"sha256":"0"*64}}}, info)
+                duplicate = copy.deepcopy(host)
+                duplicate["outputs"]["duplicate"] = duplicate["outputs"]["version"]
+                info.write_text(json.dumps(duplicate))
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, {**receipt,"native_host_info_sha256":native.sha(info)}, info)
+                host["outputs"]["version"]["stdout"] = "rustc test\nhost: aarch64-unknown-linux-gnu\n"
+                info.write_text(json.dumps(host))
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(row, {**receipt,"native_host_info_sha256":native.sha(info)}, info)
+                explicit = target / native.TARGET / "release"
+                explicit.mkdir(parents=True)
+                normal = explicit / "mysync"
+                normal.write_bytes(executable.read_bytes())
+                explicit_row = {**row,"executable":str(normal),"filenames":[str(normal)]}
+                self.assertEqual(native.verify_unified_release_executable(explicit_row, {"binaries":receipt["binaries"]}, None),normal)
+                with self.assertRaises(ValueError):
+                    native.verify_unified_release_executable(explicit_row, receipt, info)
+
+    def test_host_native_release_rejects_wrong_elf_machine_even_with_matching_hash(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve()
+            release = target / "release"
+            release.mkdir()
+            executable = release / "mysync"
+            # Synthetic ELF64 LE header, AArch64 machine, impossible for this package.
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HH", header, 16, 3, 183)
+            executable.write_bytes(header)
+            info = target / ".rustc_info.json"
+            info.write_text(json.dumps({"rustc_fingerprint":1,"outputs":{"host":{
+                "success":True,"code":0,"stdout":"rustc test\nhost: "+native.TARGET+"\n"}}}))
+            row = {"profile":{"opt_level":"3","debug_assertions":False,"test":False},
+                   "executable":str(executable),"filenames":[str(executable)]}
+            receipt = {"binaries":{"mysync":{"sha256":native.sha(executable)}},
+                       "native_host_info_sha256":native.sha(info)}
+            with self.assertRaisesRegex(ValueError,"Invalid native ELF program table"):
+                native.verify_unified_release_executable(row,receipt,info)
+
     def test_physical_and_relative_input_fence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

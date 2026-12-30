@@ -36,7 +36,7 @@ RETAINED_FORMATS = (RETAINED_FORMAT, *PRODUCTION_FORMATS)
 PACKAGE = "smallthingz.centeral"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
-UNIFIED_FEATURES = FEATURES | {"desktop-owned-data"}
+UNIFIED_FEATURES = FEATURES | {"desktop-owned-data", "lan-discovery"}
 # Selected desktop-only specialized source features. Keyboard mode4 is part
 # of desktop-owned-data; typed-keyboard-broker is Android-only and forbidden.
 SPECIALIZED_SOURCE_FEATURES = {"desktop-native-control", "desktop-native-folder",
@@ -850,6 +850,47 @@ def elf_role(path: Path, *, library: bool) -> None:
         require(not any("Qt6" in dep for dep in dependencies), "Headless executable links Qt")
 
 
+def verify_unified_release_executable(row: dict, receipt: dict, native_host_info: Path | None) -> Path:
+    """Bind explicit target or actual host-native Cargo release artifact."""
+    profile = row["profile"]
+    require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
+            and profile["test"] is False, "Dispatcher is not normal optimized release")
+    executable = physical(Path(row["executable"]))
+    require(executable.name == "mysync" and executable.parent.name == "release"
+            and str(executable) in row["filenames"]
+            and sha(executable) == receipt["binaries"]["mysync"]["sha256"],
+            "Dispatcher identity differs from Cargo production artifact")
+    host_digest = receipt.get("native_host_info_sha256")
+    require((host_digest is not None) == (native_host_info is not None),
+            "Incomplete host-native Cargo target evidence")
+    if native_host_info is None:
+        require(executable.parent.parent.name == TARGET,
+                "Explicit Cargo target directory differs from package target")
+    else:
+        # Cargo's actual host probe cache is part of the same target tree.
+        # Never infer the host from a relocated ELF or rewrite Cargo's JSON.
+        require(executable.parent.parent.name != TARGET
+                and native_host_info == executable.parent.parent / ".rustc_info.json",
+                "Host-native Cargo evidence must belong to this release target directory")
+        info = json.loads(check(native_host_info, host_digest).read_text())
+        require(isinstance(info, dict) and isinstance(info.get("outputs"), dict)
+                and type(info.get("rustc_fingerprint")) is int, "Invalid Cargo host probe cache")
+        hosts = []
+        for record in info["outputs"].values():
+            require(isinstance(record, dict), "Invalid Cargo host probe result")
+            if record.get("success") is not True or record.get("code") != 0:
+                continue
+            stdout = record.get("stdout")
+            if not isinstance(stdout, str) or not stdout.startswith("rustc "):
+                continue
+            matches = re.findall(r"^host: ([^\s]+)$", stdout, re.MULTILINE)
+            require(len(matches) == 1, "Ambiguous Cargo compiler host probe")
+            hosts.extend(matches)
+        require(hosts == [TARGET], "Cargo host does not match package target")
+    elf_role(executable, library=False)
+    return executable
+
+
 def runtime_recipe_licenses(selected: list[dict]) -> str:
     # First-party MIT plus exact selected declared expressions. A crate with
     # no SPDX expression must already have a collected notice; identify that
@@ -1025,7 +1066,7 @@ def assemble_unified(args, receipt: dict) -> None:
         "production_tree_sha256", "release_artifacts_sha256", "binaries",
         "unit_sha256", "wake_unit_sha256", "ui"}
     optional = {"provider_api_proof_sha256", "consumer_readiness_sha256",
-                "packaging_source_commit", "packaging_source_tree", "selected_features"}
+                "packaging_source_commit", "packaging_source_tree", "selected_features", "native_host_info_sha256"}
     require(required <= receipt.keys() <= required | optional, "Unexpected unified input fields")
     require(receipt["format"] == UNIFIED_FORMAT and receipt["target"] == TARGET,
             "Expected unified native product")
@@ -1058,15 +1099,7 @@ def assemble_unified(args, receipt: dict) -> None:
                 "Wrong binary size")
         elf_role(path, library=name.endswith(".so"))
         paths[name] = path
-    row = binaries["mysync"]
-    profile = row["profile"]
-    require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
-            and profile["test"] is False, "Dispatcher is not normal optimized release")
-    executable = physical(Path(row["executable"]))
-    require(executable.name == "mysync" and executable.parent.name == "release"
-            and executable.parent.parent.name == TARGET and str(executable) in row["filenames"]
-            and sha(executable) == receipt["binaries"]["mysync"]["sha256"],
-            "Dispatcher identity differs from Cargo production artifact")
+    verify_unified_release_executable(binaries["mysync"], receipt, args.native_host_info)
     proof = None
     qualified_consumers=set()
     deferred_consumers=set(KNOWN_CONSUMERS)
@@ -1154,6 +1187,7 @@ def main() -> None:
     parser.add_argument("--retained-package-metadata", type=Path)
     parser.add_argument("--production-tree", type=Path)
     parser.add_argument("--release-artifacts", type=Path)
+    parser.add_argument("--native-host-info", type=Path, help="Exact Cargo .rustc_info.json for host-native release artifact")
     parser.add_argument("--provider-api-proof", type=Path)
     parser.add_argument("--provider-client-library", type=Path)
     parser.add_argument("--consumer-readiness", type=Path)

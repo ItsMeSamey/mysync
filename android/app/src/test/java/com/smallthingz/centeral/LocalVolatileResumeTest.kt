@@ -16,6 +16,40 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28,35], manifest = Config.NONE, application = Application::class)
 class LocalVolatileResumeTest {
+    @Test fun terminalReceiptUsesOneNonblockingSendOnTheExactOriginalFd() {
+        val fd = java.io.FileDescriptor()
+        val receipt = ByteArray(33) { it.toByte() }
+        var calls = 0
+        fun checkSend(actual: java.io.FileDescriptor, bytes: ByteArray, offset: Int,
+                      length: Int, flags: Int, destination: java.net.InetAddress?, port: Int) {
+            calls++
+            assertSame(fd, actual)
+            assertSame(receipt, bytes)
+            assertEquals(0, offset)
+            assertEquals(33, length)
+            assertEquals(0x4040, flags) // NDK MSG_DONTWAIT | MSG_NOSIGNAL
+            assertNull(destination)
+            assertEquals(0, port)
+        }
+        sendLocalResumeReceipt(fd, receipt) { a,b,c,d,e,f,g -> checkSend(a,b,c,d,e,f,g); 33 }
+        assertEquals(1, calls)
+        assertThrows(java.io.IOException::class.java) {
+            sendLocalResumeReceipt(fd, receipt) { a,b,c,d,e,f,g -> checkSend(a,b,c,d,e,f,g); 32 }
+        }
+        assertEquals(2, calls)
+        assertThrows(android.system.ErrnoException::class.java) {
+            sendLocalResumeReceipt(fd, receipt) { a,b,c,d,e,f,g ->
+                checkSend(a,b,c,d,e,f,g)
+                throw android.system.ErrnoException("sendto", android.system.OsConstants.EAGAIN)
+            }
+        }
+        assertEquals(3, calls) // No hidden retries or fallback blocking write.
+        assertThrows(IllegalArgumentException::class.java) {
+            sendLocalResumeReceipt(fd, ByteArray(32)) { _,_,_,_,_,_,_ -> fail("invalid frame must not send"); 0 }
+        }
+        assertEquals(3, calls)
+    }
+
     @Test fun exactVolatileNonceScreenAndOwnerRetirement() {
         val app = RuntimeEnvironment.getApplication()
         if (android.os.Build.VERSION.SDK_INT < 33) {

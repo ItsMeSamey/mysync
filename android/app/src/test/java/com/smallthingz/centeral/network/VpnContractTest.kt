@@ -10,6 +10,25 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
 class VpnContractTest {
+    @Test fun foregroundPromotionRequiresCurrentVpnConsentBeforeAndAfter() {
+        val events = mutableListOf<String>()
+        var allowed = false
+        fun consent(): Boolean { events += "consent"; return allowed }
+        assertThrows(IllegalStateException::class.java) {
+            startConsentBoundVpnForeground(::consent) { events += "promote" }
+        }
+        assertEquals(listOf("consent"), events)
+        events.clear()
+        allowed = true
+        startConsentBoundVpnForeground(::consent) { events += "promote" }
+        assertEquals(listOf("consent", "promote", "consent"), events)
+        events.clear()
+        assertThrows(IllegalStateException::class.java) {
+            startConsentBoundVpnForeground(::consent) { events += "promote"; allowed = false }
+        }
+        assertEquals(listOf("consent", "promote", "consent"), events)
+    }
+
     private val network = VpnNetwork(1280, "100.90.0.2", listOf("192.168.1.1"), VpnDnsService(listOf("192.168.1.1")))
     private val access = VpnAccess.INTERNET_ONLY
     private fun put16(packet: ByteArray, at: Int, value: Int) { packet[at] = (value ushr 8).toByte(); packet[at + 1] = value.toByte() }

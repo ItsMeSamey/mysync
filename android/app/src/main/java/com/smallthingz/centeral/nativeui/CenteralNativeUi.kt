@@ -21,6 +21,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import com.smallthingz.centeral.R
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -70,9 +71,7 @@ internal enum class CenteralTextTone {
 }
 
 // Stock Centeral uses an untextured Material AlertDialog, whose title inherits headlineSmall.
-private object SharingReviewSheet {
-    private val dimAttrs = intArrayOf(android.R.attr.backgroundDimAmount, android.R.attr.windowIsFloating,
-        android.R.attr.backgroundDimEnabled)
+internal object SharingReviewSheet {
 
     fun dimAmount(context: Context): Float {
         // The retained activity uses Theme.Material.NoActionBar in both palette modes. Its
@@ -83,10 +82,13 @@ private object SharingReviewSheet {
         if (theme.resolveAttribute(android.R.attr.dialogTheme, dialogTheme, true) && dialogTheme.resourceId != 0) {
             theme.applyStyle(dialogTheme.resourceId, true)
         }
-        val attrs = theme.obtainStyledAttributes(dimAttrs)
+        val attrs = theme.obtainStyledAttributes(R.styleable.CenteralSharingReviewDim)
         return try {
             // PhoneWindow defaults to dimming floating windows unless the theme overrides it.
-            if (attrs.getBoolean(2, attrs.getBoolean(1, false))) attrs.getFloat(0, 0.5f).coerceIn(0f, 1f) else 0f
+            val floating = attrs.getBoolean(R.styleable.CenteralSharingReviewDim_android_windowIsFloating, false)
+            if (attrs.getBoolean(R.styleable.CenteralSharingReviewDim_android_backgroundDimEnabled, floating))
+                attrs.getFloat(R.styleable.CenteralSharingReviewDim_android_backgroundDimAmount, 0.5f).coerceIn(0f, 1f)
+            else 0f
         } finally {
             attrs.recycle()
         }

@@ -17,10 +17,12 @@ import android.system.OsConstants.SHUT_RDWR
 import androidx.annotation.Keep
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.FileDescriptor
 import java.io.FileNotFoundException
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -28,6 +30,21 @@ import java.util.concurrent.TimeUnit
 
 private const val TIMEOUT_MS = 62_000L
 private const val CHUNK = 16 * 1024
+// Linux/Android NDK sys/socket.h: these per-send flags are not public OsConstants.
+// Os.sendto with null destination uses the already-connected original socket.
+private const val LOCAL_RESUME_SEND_FLAGS = 0x4040 // MSG_DONTWAIT | MSG_NOSIGNAL
+
+internal fun sendLocalResumeReceipt(
+    fd: FileDescriptor, receipt: ByteArray,
+    send: (FileDescriptor, ByteArray, Int, Int, Int, InetAddress?, Int) -> Int =
+        { socket, bytes, offset, length, flags, address, port ->
+            Os.sendto(socket, bytes, offset, length, flags, address, port)
+        },
+) {
+    require(receipt.size == 33)
+    if (send(fd, receipt, 0, receipt.size, LOCAL_RESUME_SEND_FLAGS, null, 0) != receipt.size)
+        throw IOException("Local resume receipt incomplete")
+}
 
 internal sealed interface ResourceExchangeAuthorization {
     val owner: LocalProviderOwner
@@ -424,10 +441,7 @@ class PasswordsSocket internal constructor(
         requireOpen()
         // Terminal response only. No blocking write while holding the actual
         // account/screen owner gate; this is the original socket, not a new FD.
-        val flags = Os.fcntlInt(socket.fileDescriptor, android.system.OsConstants.F_GETFL, 0)
-        Os.fcntlInt(socket.fileDescriptor, android.system.OsConstants.F_SETFL, flags or android.system.OsConstants.O_NONBLOCK)
-        if (Os.write(socket.fileDescriptor, receipt, 0, receipt.size) != receipt.size)
-            throw IOException("Local resume receipt incomplete")
+        sendLocalResumeReceipt(socket.fileDescriptor, receipt)
     }
 
     private fun requireOpen() {

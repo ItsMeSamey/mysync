@@ -60,6 +60,25 @@ import smallthingz.ui.controls.textSurfaceRange
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE, application = Application::class)
 class CenteralNativeUiTest {
+    @Test fun sharingReviewDimUsesTheFrameworkDialogThemeAttributes() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val theme = context.resources.newTheme()
+        theme.applyStyle(android.R.style.Theme_Material_NoActionBar, true)
+        val dialog = android.util.TypedValue()
+        if (theme.resolveAttribute(android.R.attr.dialogTheme, dialog, true) && dialog.resourceId != 0)
+            theme.applyStyle(dialog.resourceId, true)
+        fun boolean(@androidx.annotation.AttrRes attr: Int, default: Boolean): Boolean {
+            val value = android.util.TypedValue()
+            return if (theme.resolveAttribute(attr, value, true)) value.data != 0 else default
+        }
+        val amount = android.util.TypedValue()
+        val expectedAmount = if (theme.resolveAttribute(android.R.attr.backgroundDimAmount, amount, true))
+            amount.float.coerceIn(0f, 1f) else 0.5f
+        val expected = if (boolean(android.R.attr.backgroundDimEnabled,
+                boolean(android.R.attr.windowIsFloating, false))) expectedAmount else 0f
+        assertEquals(expected, SharingReviewSheet.dimAmount(context), 0f)
+    }
+
     // Count calls on the selected column while keeping Android's actual child movement.
     @Implements(ViewGroup::class)
     open class PageRowMoveShadow : ShadowViewGroup() {

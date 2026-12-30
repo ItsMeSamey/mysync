@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- Exact installed peers for account-owned APIs and the signature-bound file host. -->
     <queries>
         <package android:name="${centeralSyncPackage}" />
@@ -46,11 +47,15 @@
             android:name=".CenteralBackgroundService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging|dataSync" />
+        <!-- A configured VPN is independently eligible for systemExempted. Android's
+             lint check models the unrelated exact-alarm eligibility but not VPN consent.
+             CenteralVpnService checks current VpnService.prepare before and after promotion. -->
         <service
             android:name="com.smallthingz.centeral.network.CenteralVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType="systemExempted">
+            android:foregroundServiceType="systemExempted"
+            tools:ignore="ForegroundServicePermission">
             <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
         </service>

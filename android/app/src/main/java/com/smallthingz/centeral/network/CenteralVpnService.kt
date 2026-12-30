@@ -550,6 +550,14 @@ private fun finishLane(slot: VpnSlot) {
     }
 }
 
+/** Only a currently consented VPN can enter its foreground type. Recheck
+ * after promotion so revocation in between cannot launch the original worker. */
+internal fun startConsentBoundVpnForeground(authorized: () -> Boolean, promote: () -> Unit) {
+    check(authorized()) { "Android revoked VPN consent" }
+    promote()
+    check(authorized()) { "Android revoked VPN consent" }
+}
+
 class CenteralVpnService : VpnService() {
     companion object {
         internal const val START = "com.smallthingz.centeral.network.START"
@@ -571,9 +579,11 @@ class CenteralVpnService : VpnService() {
             return START_NOT_STICKY
         }
         try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification(VpnStatus.Connecting), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-            else startForeground(NOTIFICATION, notification(VpnStatus.Connecting))
-            check(prepare(this) == null) { "Android revoked VPN consent" }
+            startConsentBoundVpnForeground(authorized = { prepare(this) == null }) {
+                if (Build.VERSION.SDK_INT >= 34)
+                    startForeground(NOTIFICATION, notification(VpnStatus.Connecting), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                else startForeground(NOTIFICATION, notification(VpnStatus.Connecting))
+            }
             val worker = Thread({
                 try { if (slot.subnet != null) runSubnet(slot) else if (slot.mesh != null) runMesh(slot) else runOwned(slot) }
                 catch (_: Throwable) { slot.failure = "VPN processing failed; owned resources remain available for cleanup" }

@@ -30,7 +30,7 @@ impl Scope {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(super) enum SummaryMode { StrictHistory, KvWinners }
+pub(super) enum SummaryMode { StrictHistory, KvWinners, LogicalHistory }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(super) struct Summary {mode:SummaryMode,count:u64,digest:String}
 impl Summary {
@@ -38,6 +38,7 @@ impl Summary {
         self.count>0&&valid_digest(&self.digest)&&match self.mode {
             SummaryMode::StrictHistory=>kind==ResourceKind::AppendOnlyLog,
             SummaryMode::KvWinners=>kind==ResourceKind::KeyValue&&self.count<=256,
+            SummaryMode::LogicalHistory=>kind==ResourceKind::AppendOnlyLog,
         }
     }
 }
@@ -48,7 +49,7 @@ impl SummaryHash {
         hash.update(b"mysync.resource-inventory.summary.v1\0");
         let scope=serde_json::to_vec(scope).map_err(|e|e.to_string())?;
         hash.update((scope.len() as u64).to_be_bytes());hash.update(&scope);
-        hash.update([match mode{SummaryMode::StrictHistory=>0,SummaryMode::KvWinners=>1}]);
+        hash.update([match mode{SummaryMode::StrictHistory=>0,SummaryMode::KvWinners=>1,SummaryMode::LogicalHistory=>return Err("logical summary uses compact index domain".into())}]);
         Ok(Self{hash,mode,count:0,mutation_clock:0,kv_clock:0})
     }
     fn row(&mut self,kind:ResourceKind,id:&str,payload:&[u8])->Result<(),ReplayError>{
@@ -171,6 +172,37 @@ pub(super) struct OrderedCore {
     physical_length:u64,
 }
 
+// Two full 8 MiB permits bound combined builders + resident indexes, not
+// an entry-count estimate. Each cache entry is solely local immutable evidence.
+struct CachedMixed {backend_key:String,resource_public_key:String,index:mixed_history_inventory::Index,_budget:tokio::sync::OwnedSemaphorePermit,touch:u64}
+#[derive(Default)]
+struct MixedResidents {entries:HashMap<String,CachedMixed>,overflow:HashMap<String,(String,String)>,epoch:u64,touch:u64}
+pub(super) struct MixedCache {residents:std::sync::Mutex<MixedResidents>,budget:Arc<Semaphore>}
+impl Default for MixedCache {
+    fn default()->Self{Self{residents:std::sync::Mutex::new(MixedResidents::default()),budget:Arc::new(Semaphore::new(2*mixed_history_inventory::MAX_INDEX_BYTES))}}
+}
+impl MixedCache {
+    pub(super) fn invalidate(&self,storage:&str){let mut r=self.residents.lock().unwrap_or_else(|e|e.into_inner());r.entries.remove(storage);r.overflow.remove(storage);}
+    fn take(&self,storage:&str,backend_key:&str,resource_public_key:&str,fresh:bool)->Option<CachedMixed>{
+        let mut r=self.residents.lock().unwrap_or_else(|e|e.into_inner());
+        if fresh{r.overflow.remove(storage);r.entries.remove(storage);return None}
+        r.entries.remove(storage).filter(|v|v.backend_key==backend_key&&v.resource_public_key==resource_public_key)
+    }
+    fn overflowed(&self,storage:&str,backend_key:&str,resource_public_key:&str)->bool{self.residents.lock().unwrap_or_else(|e|e.into_inner()).overflow.get(storage).is_some_and(|(local,canonical)|local==backend_key&&canonical==resource_public_key)}
+    fn mark_overflow(&self,storage:&str,backend_key:&str,resource_public_key:&str){let mut r=self.residents.lock().unwrap_or_else(|e|e.into_inner());
+        if r.overflow.len()>=128&&!r.overflow.contains_key(storage){r.overflow.clear()}r.overflow.insert(storage.into(),(backend_key.into(),resource_public_key.into()));}
+    fn admit(&self)->Option<(tokio::sync::OwnedSemaphorePermit,u64)>{
+        let mut r=self.residents.lock().unwrap_or_else(|e|e.into_inner());
+        let permit=match self.budget.clone().try_acquire_many_owned(mixed_history_inventory::MAX_INDEX_BYTES as u32){
+            Ok(p)=>p,Err(_)=>{let key=r.entries.iter().min_by_key(|(_,v)|v.touch).map(|(k,_)|k.clone())?;r.entries.remove(&key);
+                self.budget.clone().try_acquire_many_owned(mixed_history_inventory::MAX_INDEX_BYTES as u32).ok()?}
+        };
+        r.epoch=r.epoch.checked_add(1)?;Some((permit,r.epoch))
+    }
+    fn put(&self,storage:&str,mut value:CachedMixed){let mut r=self.residents.lock().unwrap_or_else(|e|e.into_inner());
+        r.touch=r.touch.saturating_add(1);value.touch=r.touch;r.overflow.remove(storage);r.entries.insert(storage.into(),value);}
+}
+
 // Aggregate unrelated resource/page outcomes without discarding committed rows.
 // An exact transport retirement aborts this replay; ambiguous/storage faults
 // remain deferred, while only explicitly classified transport can be retried.
@@ -273,9 +305,11 @@ impl CenteralService {
     }
     pub(super) async fn try_resource_summary(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord,
         scope:&Scope,summary:Summary)->Result<bool,ReplayError>{
-        let token=rand::random::<u64>();
+        let token=rand::random::<u64>();let mode=summary.mode;
+        if mode==SummaryMode::LogicalHistory&&self.peer_replay_target.as_ref().is_none_or(|t|!self.logical_history_capability.supports(&peer,t.generation)){return Ok(false)}
         let frame=PeerFrame::ResourceInventorySummaryV1{token,group_id:group_id.into(),scope:scope.clone(),summary};
         let present=self.exchange_inventory_frame(peer,group_id,resource,scope,token,frame,1).await?;
+        if mode==SummaryMode::LogicalHistory&&self.peer_replay_target.as_ref().is_none_or(|t|!self.logical_history_capability.supports(&peer,t.generation)){return Ok(false)}
         if present[0]==Proof::Have{
             if let Some(target)=&self.peer_replay_target{self.note_inventory_proof(peer,target.generation,&target.account)}
             Ok(true)
@@ -294,10 +328,14 @@ impl CenteralService {
         if self.check_replay_resource(group_id,resource).await.is_err(){return Ok(false)}
         let scope=self.query_scope(peer,group_id,resource).await?;
         let entries=rows.iter().map(|(id,mutation)|Entry::from_mutation(resource.kind,id,*mutation)).collect::<Result<Vec<_>,_>>()?;
+        // Exact physical duplicates may share one wire page. Reject conflicting
+        // immutable identities before any body, and send identical missing ID once.
+        let mut unique=BTreeMap::<&str,&Entry>::new();
+        for entry in &entries{if unique.insert(entry.id(),entry).is_some_and(|prior|prior!=entry){return Err(ReplayError::Conflict("contradictory immutable mutation in one inventory page".into()))}}
         let mut proofs=self.query_resource_inventory(peer,group_id,resource,&scope,entries.clone()).await?;
-        let mut sent=false;
+        let mut sent=false;let mut sent_ids=BTreeSet::new();
         for ((id,mutation),proof) in rows.iter().zip(&proofs){
-            if *proof!=Proof::Need{continue}
+            if *proof!=Proof::Need||!sent_ids.insert(*id){continue}
             self.scope_still_current(peer,group_id,resource,&scope).await?;
             if let Some(budget)=budget.as_deref_mut(){self.pace_replay(peer,budget).await?;}
             self.scope_still_current(peer,group_id,resource,&scope).await?;
@@ -470,6 +508,7 @@ impl CenteralService {
             Ok(Some(resource)) if self.resource_inventory_durability.confirmed()&&(!account_only_resource(&resource)||self.scope_capable_incoming(peer))=>{
                 let local=match summary.mode{
                     SummaryMode::StrictHistory=>self.strict_history_summary(peer,generation,&resource,&scope).await,
+                    SummaryMode::LogicalHistory=>self.logical_history_summary(peer,generation,&group_id,&resource,&scope).await,
                     SummaryMode::KvWinners=>match self.read_kv_winners(peer,generation,&resource).await{
                         Ok(Some((winners,strict)))=>self.winner_summary(peer,generation,&resource,&scope,&winners,strict).await,
                         Ok(None)=>Ok(None),Err(error)=>Err(error),
@@ -482,9 +521,106 @@ impl CenteralService {
         let current={let state=self.state.lock().await;Self::inventory_scope(&state,&sender,peer,&group_id,&scope)};
         drop(lifecycle);
         let still_current=matches!(current,Ok(Some(ref resource)) if self.resource_inventory_durability.confirmed()&&(!account_only_resource(resource)||self.scope_capable_incoming(peer)));
-        if !still_current&&proof==Proof::Have{proof=Proof::Deferred}
+        if (!still_current||(summary.mode==SummaryMode::LogicalHistory&&!self.logical_history_capability.supports(&peer,generation)))&&proof==Proof::Have{proof=Proof::Deferred}
         if !self.inventory_route(peer,generation).await||self.peer_account_id(peer)!=sender{return}
         let _=self.send_transport_frame_to(&[peer],PeerFrame::ResourceInventoryReplyV1{token,query_digest,present:vec![proof]}).await;
+    }
+
+    async fn build_mixed_index(&self,peer:[u8;32],generation:u64,resource:&ResourceRecord,fresh:bool)->Result<Option<CachedMixed>,ReplayError>{
+        use mixed_history_inventory::{Builder,BuildError,Identity};
+        if resource.kind!=ResourceKind::AppendOnlyLog||!self.core_identity_present(resource){return Ok(None)}
+        let path=self.resource_path(&resource.key);let storage=storage_id(&resource.key);
+        // Existing backend identity open, not a create-on-absent proof. The
+        // core's actual local key (not mirrored remote ResourceRecord key) binds
+        // this incarnation under the lifecycle guard.
+        let backend_key=self.backends.create(path.clone(),resource.kind).await?;
+        let cached=self.resource_mixed_cache.take(&storage,&backend_key,&resource.public_key,fresh);
+        if !fresh&&cached.is_none()&&self.resource_mixed_cache.overflowed(&storage,&backend_key,&resource.public_key){return Ok(None)}
+        let (mut builder,budget,mut start,first)=if let Some(cached)=cached{
+            let length=cached.index.physical_length();
+            // Same local key and backend actor EOF/last actual row prove no
+            // truncation. Accepted detached appends appear in tail probe.
+            if length>0{
+                let mut last=self.backends.blocks(path.clone(),length-1,1).await?;
+                let Some(last)=last.pop()else{self.resource_mixed_cache.invalidate(&storage);return Err("mixed history storage truncated; repair required".into())};
+                let (id,payload)=decode_core_entry_ref(&resource.key,length-1,&last);let body:[u8;32]=Sha256::digest(payload).into();
+                if cached.index.prove(id.as_ref(),&body,Some(payload.len() as u64),u64::MAX,u64::MAX)!=mixed_history_inventory::Proof::Have{
+                    self.resource_mixed_cache.invalidate(&storage);return Err(ReplayError::Conflict("mixed history cached tail boundary changed".into()))
+                }
+            }
+            let tail=self.backends.blocks(path.clone(),length,LOCAL_SCAN_ROWS).await?;
+            if tail.is_empty(){return Ok(Some(cached))}
+            let minimum=length.checked_add(tail.len() as u64).ok_or("mixed history tail overflow")?;
+            let CachedMixed{backend_key:_,resource_public_key:_,index,_budget,touch:_}=cached;
+            let identity=index.identity().clone();
+            let builder=index.begin_tail(&identity,minimum).map_err(|_|"mixed history local tail identity changed")?;
+            (builder,_budget,length,Some(tail))
+        }else{
+            let Some((budget,epoch))=self.resource_mixed_cache.admit()else{return Ok(None)};
+            let identity=Identity::new(&storage,&backend_key,epoch).ok_or("invalid local mixed-history incarnation")?;
+            (Builder::new(identity,mixed_history_inventory::MAX_INDEX_BYTES),budget,0,None)
+        };
+        let mut first=first;
+        loop{
+            if !self.inventory_route(peer,generation).await{return Err(ReplayError::Retired)}
+            let blocks=match first.take(){Some(blocks)=>blocks,None=>self.backends.blocks(path.clone(),start,LOCAL_SCAN_ROWS).await?};
+            if blocks.is_empty(){break}
+            for block in blocks{
+                let (id,payload)=decode_core_entry_ref(&resource.key,start,&block);
+                if !valid_resource_mutation_id(id.as_ref(),&storage){return Err("invalid mixed-history mutation identity".into())}
+                match builder.push(start,id.as_ref(),payload,mutation_sequence(id.as_ref()).unwrap_or(0),0){
+                    Ok(())=>{},Err(BuildError::Budget)=>{self.resource_mixed_cache.mark_overflow(&storage,&backend_key,&resource.public_key);return Ok(None)},
+                    Err(BuildError::Conflict)=>return Err(ReplayError::Conflict("mixed history contains contradictory immutable body".into())),
+                    Err(_)=>return Err("mixed history index incomplete".into()),
+                }
+                start=start.checked_add(1).ok_or("mixed history index overflow")?;
+            }
+        }
+        let index=match builder.finish(start){Ok(index)=>index,Err(BuildError::Conflict)=>return Err(ReplayError::Conflict("mixed history contains contradictory immutable mutation ID".into())),
+            Err(BuildError::Budget)=>{self.resource_mixed_cache.mark_overflow(&storage,&backend_key,&resource.public_key);return Ok(None)},Err(_)=>return Err("mixed history index EOF not proven".into())};
+        Ok(Some(CachedMixed{backend_key,resource_public_key:resource.public_key.clone(),index,_budget:budget,touch:0}))
+    }
+    async fn logical_history_summary(&self,peer:[u8;32],generation:u64,group_id:&str,resource:&ResourceRecord,scope:&Scope)->Result<Option<Summary>,ReplayError>{
+        if !self.logical_history_capability.supports(&peer,generation){return Ok(None)}
+        // Summary is a fresh full authoritative scan, never cached receipt.
+        let Some(cached)=self.build_mixed_index(peer,generation,resource,true).await?else{return Ok(None)};
+        let canonical=serde_json::to_vec(&(group_id,scope)).map_err(|e|e.to_string())?;
+        let summary=self.summary_clocks(resource).await.and_then(|(mutation,kv)|cached.index.summary(&canonical,mutation,kv))
+            .map(|s|Summary{mode:SummaryMode::LogicalHistory,count:s.count,digest:hex::encode(s.digest)});
+        self.resource_mixed_cache.put(&storage_id(&resource.key),cached);Ok(summary)
+    }
+    pub(super) async fn try_logical_history_summary(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord)->Result<bool,ReplayError>{
+        if resource.kind!=ResourceKind::AppendOnlyLog{return Ok(false)}
+        let Some(target)=&self.peer_replay_target else{return Err(ReplayError::Retired)};
+        if !self.logical_history_capability.supports(&peer,target.generation){return Ok(false)}
+        let scope=self.query_scope(peer,group_id,resource).await?;
+        let lifecycle=self.resource_lifecycle_lock(&storage_id(&resource.key)).lock_owned().await;
+        let summary=self.logical_history_summary(peer,target.generation,group_id,resource,&scope).await?;
+        drop(lifecycle);self.scope_still_current(peer,group_id,resource,&scope).await?;
+        match summary{Some(summary)=>self.try_resource_summary(peer,group_id,resource,&scope,summary).await,None=>Ok(false)}
+    }
+    async fn mixed_page_proof(&self,peer:[u8;32],generation:u64,storage:&str,resource:&ResourceRecord,entries:&[Entry])->Result<Option<Vec<Proof>>,ReplayError>{
+        use mixed_history_inventory::Proof as LocalProof;
+        if resource.kind!=ResourceKind::AppendOnlyLog||!self.logical_history_capability.supports(&peer,generation){return Ok(None)}
+        let Some(cached)=self.build_mixed_index(peer,generation,resource,false).await?else{return Ok(None)};
+        let Some((mutation,kv))=self.summary_clocks(resource).await else{return Ok(Some(vec![Proof::Deferred;entries.len()]))};
+        let path=self.resource_path(&resource.key);let mut present=Vec::with_capacity(entries.len());
+        for entry in entries{
+            let Entry::Core{id,digest:wanted,..}=entry else{return Ok(Some(vec![Proof::Deferred;entries.len()]))};
+            let mut expected=[0u8;32];if hex::decode_to_slice(wanted,&mut expected).is_err(){return Ok(Some(vec![Proof::Conflict;entries.len()]))}
+            let proof=match cached.index.prove(id,&expected,None,mutation,kv){
+                LocalProof::Need|LocalProof::MissingClock=>Proof::Need,LocalProof::Conflict=>Proof::Conflict,
+                LocalProof::Have=>{
+                    let Some(position)=cached.index.physical_position(id)else{return Ok(Some(vec![Proof::Deferred;entries.len()]))};
+                    let Ok(mut blocks)=self.backends.blocks(path.clone(),position,1).await else{return Ok(Some(vec![Proof::Deferred;entries.len()]))};
+                    let Some(block)=blocks.pop()else{return Ok(Some(vec![Proof::Deferred;entries.len()]))};
+                    let (actual,payload)=decode_core_entry_ref(&resource.key,position,&block);
+                    if actual.as_ref()!=id.as_str()||!cached.index.matches_observed(id,position,payload){return Ok(Some(vec![Proof::Conflict;entries.len()]))}
+                    self.core_row_proof(storage,resource,entry,payload).await
+                }
+            };present.push(proof);
+        }
+        self.resource_mixed_cache.put(storage,cached);Ok(Some(present))
     }
 
     async fn core_row_proof(&self,storage:&str,resource:&ResourceRecord,entry:&Entry,payload:&[u8])->Proof{
@@ -528,6 +664,13 @@ impl CenteralService {
                     return present
                 }
                 Ok(_)=>{},Err(_)=>{present.fill(Proof::Deferred);return present}
+            }
+        }
+        if resource.kind==ResourceKind::AppendOnlyLog&&self.logical_history_capability.supports(&peer,generation){
+            match self.mixed_page_proof(peer,generation,storage,resource,entries).await{
+                Ok(Some(proofs))=>return proofs,Ok(None)=>{},
+                Err(ReplayError::Conflict(_))=>{present.fill(Proof::Conflict);return present},
+                Err(_)=>{present.fill(Proof::Deferred);return present},
             }
         }
         // Mixed/legacy writer order: one bounded memory scan per page, no

@@ -162,6 +162,7 @@ fn account_signature_covers_identity_not_optional_capability() {
         android_upload_discovery_v1: false,
         reviewed_read_wake_v1:false,
         resource_inventory_v1:true,
+        logical_history_v1:true,
             account_public_key: account.clone(),
             device_id: device.clone(),
             device_name: "owned fixture".into(),

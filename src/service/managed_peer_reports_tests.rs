@@ -105,6 +105,7 @@ fn hello(supported: bool) -> PeerFrame {
         android_upload_discovery_v1: false,
         reviewed_read_wake_v1:false,
         resource_inventory_v1:true,
+        logical_history_v1:true,
         account_public_key: remote_account(),
         device_id: hex::encode(PEER),
         device_name: "Owned peer".into(),

@@ -19881,6 +19881,14 @@ impl Handler for CenteralService {
                         );
                     };
                     let request = state.device_pairing_requests[index].clone();
+                    // Pairing approval authorizes the exact retained request,
+                    // not a newly normalized transport identity. Historical
+                    // noncanonical rows stay intact for separate recovery;
+                    // neither decision can enroll or retire them implicitly.
+                    if request.id.bytes().any(|b| b.is_ascii_uppercase()) {
+                        return rejected("device_identity_conflict",
+                            "retained pairing request has noncanonical transport identity");
+                    }
                     if let Some(review) = &expected {
                         if !exact_pairing_owner(&state, &review.account_public_key, &review.current_device_id) {
                             return rejected("owner_changed", "device pairing owner changed");
@@ -48610,6 +48618,67 @@ mod tests {
         assert!(!state.device_pairing_requests.iter().any(|request| {
             request.id == competing_device && request.code_hash == reserved_hash
         }));
+    }
+
+    #[tokio::test]
+    async fn retained_noncanonical_pairing_request_cannot_enroll_or_mutate_original_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap()
+            .with_pairing_seed(Some([0x42;32]));
+        let now = unix_millis();
+        let (request, unrelated, owner) = {
+            let mut state = service.state.lock().await;
+            state.pairing_owner_generation = "77".repeat(16);
+            let owner = current_pairing_owner(&state).unwrap();
+            let code = "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".to_string();
+            let other_code = "CNT-1111-2222-3333-4444-5555".to_string();
+            let request = StoredDevicePairingRequest {
+                id: "AB".repeat(32), device_name: "Retained".into(), platform: "android".into(),
+                requested_at: now, expires_at: now + 60_000, code_hash: hash_device_invite(&code),
+                review_revision: "44".repeat(16), admission_owner: Some(owner.clone()),
+            };
+            let unrelated = StoredDevicePairingRequest {
+                id: "cd".repeat(32), device_name: "Other".into(), platform: "android".into(),
+                requested_at: now, expires_at: now + 60_000, code_hash: hash_device_invite(&other_code),
+                review_revision: "55".repeat(16), admission_owner: Some(owner.clone()),
+            };
+            assert!(valid_device_pairing_request(&request));
+            assert!(valid_device_pairing_request(&unrelated));
+            assert!(!state.devices.iter().any(|row| row.id.eq_ignore_ascii_case(&request.id)));
+            for (row, code) in [(&request, code), (&unrelated, other_code)] {
+                state.device_invites.push(StoredDeviceInvite {
+                    code_hash: row.code_hash.clone(), expires_at: row.expires_at, code,
+                    admission_owner: Some(owner.clone()),
+                });
+                state.device_pairing_requests.push(row.clone());
+            }
+            service.persist(&state).unwrap();
+            (request, unrelated, owner)
+        };
+        let before = service.state.lock().await.clone();
+        let persisted_before = std::fs::read(state_path(temp.path())).unwrap();
+        // Both legacy and exact decision APIs keep the original raw request
+        // intact. Legacy with no network has otherwise admitted enrollment,
+        // so the explicit early identity rejection is essential.
+        for accept in [true, false] {
+            for decision in [
+                Request::RespondToDevicePairing { request_id: request.id.clone(), accept },
+                Request::RespondToDevicePairingExact { review: request.review(&owner).unwrap(), accept },
+            ] {
+                let response = service.handle("mgmt", decision).await;
+                assert!(matches!(response, Response::Error { ref code, ref message, .. }
+                    if code == "device_identity_conflict"
+                        && message == "retained pairing request has noncanonical transport identity"));
+            }
+        }
+        let after = service.state.lock().await;
+        assert_eq!(after.devices, before.devices);
+        assert!(after.device_pairing_requests == before.device_pairing_requests);
+        assert!(after.device_pairing_requests.contains(&unrelated));
+        assert!(after.device_invites == before.device_invites);
+        assert_eq!(after.pending_pairing_commits, before.pending_pairing_commits);
+        assert_eq!(after.pairing_owner_generation, before.pairing_owner_generation);
+        assert_eq!(std::fs::read(state_path(temp.path())).unwrap(), persisted_before);
     }
 
     #[tokio::test]

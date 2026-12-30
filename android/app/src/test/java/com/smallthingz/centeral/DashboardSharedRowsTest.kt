@@ -9,6 +9,9 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import org.json.JSONObject
+import org.json.JSONArray
+import android.os.SystemClock
+import androidx.core.view.ViewCompat
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +29,8 @@ import smallthingz.ui.reverb.ReverbSettingsTopBar
 import smallthingz.ui.reverb.ReverbTitledTopBarLayout
 import smallthingz.ui.text.view.ParagraphView
 import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
@@ -37,6 +42,199 @@ class DashboardSharedRowsTest {
     private fun View.tree(): Sequence<View> = sequence {
         yield(this@tree)
         if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
+    }
+
+    @Test
+    fun inventoryProjectionCountsActualResourceValidationAndReconciliation() {
+        class CountedResources : JSONArray() {
+            var visits = 0
+            override fun optJSONObject(index: Int): JSONObject? {
+                visits++
+                return super.optJSONObject(index)
+            }
+        }
+        val resources = List(10) { CountedResources().apply {
+            repeat(100) { put(JSONObject().put("display_name", "Resource").put("kind", "key_value")) }
+        } }
+        val raw = JSONObject().put("apps", JSONArray().apply {
+            repeat(10) { put(JSONObject().put("id", "app$it")) }
+        }).put("personal_apps", JSONArray().apply {
+            resources.forEachIndexed { index, value ->
+                put(JSONObject().put("id", "app$index").put("resources", value))
+            }
+        })
+        val refreshes = 20
+        var previousRenders = 0
+        val baselineStart = System.nanoTime()
+        // The pre-change code validated all resources and rendered once per overview bind.
+        repeat(refreshes) {
+            assertTrue(raw.personalAppInventory() is PersonalAppInventory.Available)
+            raw.array("apps").groupingBy { it.optString("id") }.eachCount()
+            previousRenders++
+        }
+        val baselineNanos = System.nanoTime() - baselineStart
+        assertEquals(20_000, resources.sumOf { it.visits })
+        resources.forEach { it.visits = 0 }
+        val candidateStart = System.nanoTime()
+        val projection = raw.dashboardPresentation()
+        val binding = AppInventoryBinding()
+        var renders = 0
+        repeat(refreshes) { binding.update(projection.apps, true) { renders++ } }
+        val candidateNanos = System.nanoTime() - candidateStart
+        assertEquals(1_000, resources.sumOf { it.visits })
+        assertEquals(20, previousRenders)
+        assertEquals(1, renders)
+        val equivalent = raw.dashboardPresentation()
+        binding.update(equivalent.apps, true) { renders++ }
+        assertEquals(1, renders)
+        binding.update(equivalent.apps, false) { renders++ }
+        assertEquals(2, renders)
+        binding.clear()
+        binding.update(equivalent.apps, false) { renders++ }
+        assertEquals(3, renders)
+        println("1000 synthetic resources; 20 binds: resource validations 20000 -> 1000, row reconciliations 20 -> 1, elapsed ns $baselineNanos -> $candidateNanos (informational)")
+    }
+
+    @Test
+    fun inventoryProjectionDistinguishesMalformedEmptyAndDuplicateRegistrations() {
+        fun project(raw: String) = JSONObject(raw).appInventoryPresentation()
+        val malformed = project("""{"personal_apps":[{"id":"x","resources":[null]}]}""")
+        assertTrue(malformed.inventory is PersonalAppInventory.Unavailable)
+        assertTrue(malformed.deletable.isEmpty())
+        val empty = project("""{"personal_apps":[]}""")
+        assertEquals(PersonalAppInventory.Available(emptyList()), empty.inventory)
+        assertNotEquals(empty, malformed)
+        val duplicateApps = project("""{"personal_apps":[{"id":"x","resources":[{"display_name":"A","kind":"key_value"}]},{"id":"x","resources":[{"display_name":"A","kind":"key_value"}]}]}""")
+        assertTrue(duplicateApps.inventory is PersonalAppInventory.Unavailable)
+        val duplicateRegistration = project("""{"apps":[{"id":"x"},{"id":"x"}],"personal_apps":[{"id":"x","resources":[{"display_name":"A","kind":"key_value"}]}]}""")
+        assertEquals(PersonalAppInventory.Available(listOf(PersonalAppInventoryRow("x","x",1))), duplicateRegistration.inventory)
+        assertTrue(duplicateRegistration.deletable.isEmpty())
+        assertTrue(project("""{"apps":[{"id":"x"}],"personal_apps":[{"id":"x","resources":[{"display_name":"A","kind":"key_value"}]}]}""").deletable.contains("x"))
+    }
+
+    @Test
+    fun localeChangesKeepInventoryOrderAndEqualProjection() {
+        val original = Locale.getDefault()
+        try {
+            val raw = JSONObject("""{"personal_apps":[{"id":"z","display_name":"Z","resources":[{"display_name":"A","kind":"key_value"}]},{"id":"i","display_name":"I","resources":[{"display_name":"A","kind":"key_value"}]},{"id":"a","display_name":"A","resources":[{"display_name":"A","kind":"key_value"}]}]}""")
+            Locale.setDefault(Locale.US)
+            val english = raw.appInventoryPresentation()
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            val turkish = raw.appInventoryPresentation()
+            assertEquals(english, turkish)
+            assertEquals(listOf("a", "i", "z"),
+                (turkish.inventory as PersonalAppInventory.Available).rows.map { it.id })
+        } finally { Locale.setDefault(original) }
+    }
+
+    @Test
+    fun equalInventoryCannotReuseAnOlderRequestTicketOrOwner() = runBlocking {
+        val account = "fixture-account"
+        val owner = AccountOperationOwner(bootstrap = { account }, signedOut = "", dispatch = { it() })
+        fun awaitIdle() {
+            val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (owner.snapshot().identity != account || owner.snapshot().operation != null ||
+                owner.snapshot().dashboard.operation != null) {
+                check(System.nanoTime() < limit) { "Synthetic account did not settle" }
+                Thread.sleep(1)
+            }
+        }
+        val oldToken = Any()
+        val replacement = Any()
+        suspend fun read(token: Any, requestId: String) = owner.readDashboardSnapshot(account, token,
+            { value: DashboardPresentation -> value.raw.incomingRequestRows() }) {
+            JSONObject("""{"device_pairing_requests":[{"id":"$requestId"}],"personal_apps":[{"id":"x","resources":[{"display_name":"A","kind":"key_value"}]}]}""").dashboardPresentation()
+        }!!.getOrThrow()
+        try {
+            owner.subscribe {}
+            awaitIdle()
+            owner.attachDashboardUi(oldToken, account, owner.snapshot().accountGeneration)
+            val first = read(oldToken, "old-request")
+            val latest = read(oldToken, "current-request")
+            assertEquals(first.value.apps, latest.value.apps)
+            assertFalse(owner.requestResponsesReady(account, oldToken, first))
+            assertTrue(owner.requestResponsesReady(account, oldToken, latest))
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            assertFalse(owner.submitRequestResponse(account, oldToken, first, IncomingRequestKind.DevicePairing, "old-request") {
+                error("Old immutable content cannot authorize an old request")
+            })
+            assertFalse(owner.submitRequestResponse(account, oldToken, latest, IncomingRequestKind.DevicePairing, "old-request") {
+                error("Equal app content must not restore consumed request ownership")
+            })
+            owner.detachDashboardUi(oldToken)
+            owner.attachDashboardUi(replacement, account, owner.snapshot().accountGeneration)
+            val current = read(replacement, "current-request")
+            assertFalse(owner.requestResponsesReady(account, oldToken, latest))
+            assertFalse(owner.requestResponsesReady(account, replacement, latest))
+            assertEquals(current.value.apps, latest.value.apps)
+            assertTrue(owner.submitRequestResponse(account, replacement, current, IncomingRequestKind.DevicePairing, "current-request") {
+                calls.incrementAndGet()
+                null
+            })
+            awaitIdle()
+            assertEquals(1, calls.get())
+        } finally { owner.close() }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-port-mdpi")
+    fun unchangedProjectionKeepsCurrentCallbackAndLiveDeviceRowsWhilePaletteChanges() {
+        val oldScale = RuntimeEnvironment.getFontScale()
+        RuntimeEnvironment.setFontScale(2f)
+        try {
+            Robolectric.buildActivity(ComponentActivity::class.java).use { ctl ->
+                ctl.create()
+                CenteralNativeUi(ctl.get(), false).use { ui ->
+                    MainRootOverview(ui).use { overview ->
+                        val account = "a".repeat(64)
+                        val raw = JSONObject("""{"local_public_key":"$account","devices":[{"id":"remote","name":"Desktop","platform":"linux"}],"apps":[{"id":"x"}],"personal_apps":[{"id":"x","display_name":"App","resources":[{"display_name":"A","kind":"key_value"}]}]}""")
+                        val projection = raw.dashboardPresentation()
+                        val binding = BuiltInTunnelBinding(account, 1)
+                        val calls = mutableListOf<String>()
+                        fun bind(value: DashboardPresentation, route: DeviceLiveRoute, ready: Boolean, marker: String) {
+                            val live = DeviceLiveStatusState(binding, DeviceLiveSample(binding, "generation", mapOf("remote" to route)),
+                                requestStartedMillis = SystemClock.elapsedRealtime())
+                            overview.bind(value.raw, value.apps, live, true, ready, {}, {}, { _, _ -> }, { calls.add("$marker:$it") })
+                        }
+                        ctl.get().setContentView(ui.scroll(overview.view))
+                        ctl.start().postCreate(null).resume().visible().topActivityResumed(true)
+                        ctl.windowFocusChanged(true)
+                        bind(projection, DeviceLiveRoute.Direct, true, "old")
+                        fun row(name: String) = overview.view.tree().filterIsInstance<DashboardNativeRow>().single { it.titleView.text == name }
+                        fun delete() = overview.view.tree().filterIsInstance<smallthingz.ui.reverb.ReverbStandardIconButtonView>().single { it.visual.glyph.contentDescription == "Delete saved data for App" }
+                        val retained = row("App")
+                        val button = delete()
+                        assertEquals("Connected · Direct", ViewCompat.getStateDescription(row("Desktop").titleView))
+                        bind(raw.dashboardPresentation(), DeviceLiveRoute.Relayed, true, "latest")
+                        assertSame(retained, row("App"))
+                        assertSame(button, delete())
+                        assertEquals("Connected · Via relay", ViewCompat.getStateDescription(row("Desktop").titleView))
+                        assertTrue(button.visual.performClick())
+                        assertEquals(listOf("latest:x"), calls)
+                        val oldInk = ui.environment.palette.onSurface
+                        ui.setDark(true)
+                        assertNotEquals(oldInk, ui.environment.palette.onSurface)
+                        assertSame(button, delete())
+                        assertEquals("Delete saved data for App", button.visual.glyph.contentDescription)
+                        bind(projection, DeviceLiveRoute.Direct, false, "disabled")
+                        assertFalse(button.visual.isEnabled)
+                        button.visual.performClick()
+                        assertEquals(listOf("latest:x"), calls)
+                        val changed = JSONObject(raw.toString())
+                        changed.getJSONArray("personal_apps").getJSONObject(0).getJSONArray("resources")
+                            .put(JSONObject().put("display_name", "B").put("kind", "key_value"))
+                        bind(changed.dashboardPresentation(), DeviceLiveRoute.Direct, true, "changed")
+                        assertSame(retained, row("App"))
+                        assertEquals("2 items", retained.detailView.text.toString())
+                        assertTrue(button.visual.performClick())
+                        assertEquals(listOf("latest:x","changed:x"), calls)
+                        overview.close()
+                        button.visual.performClick()
+                        assertEquals(listOf("latest:x","changed:x"), calls)
+                    }
+                }
+            }
+        } finally { RuntimeEnvironment.setFontScale(oldScale) }
     }
 
     @Test
@@ -103,7 +301,7 @@ class DashboardSharedRowsTest {
                                 "apps":[{"id":"example.keyboard","display_name":"Keyboard"}],
                                 "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
                                       "resources":[{"display_name":"Settings","kind":"key_value"}]}]}""")
-                            fun bind(ready: Boolean = true) = overview.bind(snapshot, DeviceLiveStatusState(), ready, true,
+                            fun bind(ready: Boolean = true) = overview.bind(snapshot, snapshot.appInventoryPresentation(), DeviceLiveStatusState(), ready, true,
                                 { calls += "invite" }, { calls += "device:$it" },
                                 { id, accept -> calls += "pair:$id:$accept" }, { calls += "app:$it" })
                             val scroll = ui.scroll(overview.view)

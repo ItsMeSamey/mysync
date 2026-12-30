@@ -56,13 +56,13 @@ class PhysicalLayoutActivity : ComponentActivity() {
         val page = when (intent.getStringExtra("page")) {
             "dashboard" -> {
                 val overview = MainRootOverview(ui).also { dashboard = it }
-                overview.bind(JSONObject("""{"devices":[
+                val snapshot = JSONObject("""{"devices":[
                     {"name":"Phone","id":"phone","platform":"android","current":true},
                     {"name":"Desktop","id":"desktop","platform":"linux"}],
                     "apps":[{"id":"example.keyboard","display_name":"Keyboard"}],
                     "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
-                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}"""),
-                    DeviceLiveStatusState(), true, true, { guard.blocked("invite") },
+                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}""")
+                overview.bind(snapshot, snapshot.appInventoryPresentation(), DeviceLiveStatusState(), true, true, { guard.blocked("invite") },
                     { guard.blocked("remove device") }, { _, _ -> guard.blocked("respond") },
                     { guard.blocked("remove app") })
                 WorkspaceChrome(ui) { guard.blocked("navigate") }.also { chrome ->
@@ -85,7 +85,7 @@ class PhysicalLayoutActivity : ComponentActivity() {
                 val apps = MainRootSavedApps(ui)
                 apps.bind(JSONObject("""{"apps":[{"id":"example.keyboard","display_name":"Keyboard"}],
                     "personal_apps":[{"id":"example.keyboard","display_name":"Keyboard",
-                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}"""),
+                        "resources":[{"display_name":"Settings","kind":"key_value"}]}]}""").appInventoryPresentation(),
                     true) { guard.blocked("remove") }
                 ui.scroll(apps.view)
             }

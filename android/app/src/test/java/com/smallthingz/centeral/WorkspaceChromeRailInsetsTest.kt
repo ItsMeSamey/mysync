@@ -263,7 +263,7 @@ class WorkspaceChromeRailInsetsTest {
                 "resources":[{"display_name":"Notes","kind":"key_value"}]}]}""")
         var removed: String? = null
         MainRootSavedApps(ui).use { apps ->
-            apps.bind(snapshot, true) { removed = it }
+            apps.bind(snapshot.appInventoryPresentation(), true) { removed = it }
             chrome.page.removeAllViews()
             chrome.page.addView(ui.scroll(apps.view))
             await("Saved app action mounts in the actual page") {
@@ -636,7 +636,7 @@ class WorkspaceChromeRailInsetsTest {
             val scroll = ui.scroll(overview.view)
             chrome.page.addView(scroll)
             fun bind(deviceReady: Boolean = true, appsReady: Boolean = true) =
-                overview.bind(snapshot, DeviceLiveStatusState(), deviceReady, appsReady,
+                overview.bind(snapshot, snapshot.appInventoryPresentation(), DeviceLiveStatusState(), deviceReady, appsReady,
                     { calls += "invite" }, { calls += "device:$it" },
                     { id, accept -> calls += "pair:$id:$accept" }, { calls += "app:$it" })
             bind()
@@ -742,7 +742,7 @@ class WorkspaceChromeRailInsetsTest {
         MainRootSavedApps(ui).use { apps ->
             fun visibleLabels() = apps.view.tree().filterIsInstance<ParagraphView>()
                 .map { it.getText() }.toList()
-            fun bind(snapshot: JSONObject) = apps.bind(snapshot, true) { destructiveInvocations++ }
+            fun bind(snapshot: JSONObject) = apps.bind(snapshot.appInventoryPresentation(), true) { destructiveInvocations++ }
             bind(raw)
             assertTrue("Provider did not supply an app inventory" in visibleLabels())
             assertFalse("No saved app data" in visibleLabels())

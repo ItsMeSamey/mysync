@@ -63,7 +63,7 @@ internal class MainRootDashboardDialogs(
     private val devices = DeviceRevokeConfirmationController(identity.publicId, accountGeneration, dashboardUi)
     private val apps = AppRemoveConfirmationController(identity.publicId, accountGeneration, dashboardUi)
 
-    private var snapshot: DashboardSnapshot<JSONObject>? = null
+    private var snapshot: DashboardSnapshot<DashboardPresentation>? = null
     private var busy = false
     private var refreshError: String? = null
     private var kind: Kind? = null
@@ -135,7 +135,7 @@ internal class MainRootDashboardDialogs(
         })
     }
 
-    fun bind(snapshot: DashboardSnapshot<JSONObject>?, accountState: AccountOperationState<Identity>,
+    fun bind(snapshot: DashboardSnapshot<DashboardPresentation>?, accountState: AccountOperationState<Identity>,
         busy: Boolean, refreshError: String?) {
         if (closed) return
         val owned = accountOwner.snapshot()
@@ -183,14 +183,14 @@ internal class MainRootDashboardDialogs(
 
     fun rename(id: String) {
         if (!mayOpen() || refreshError != null || !accountOwner.requestResponsesReady(identity, dashboardUi, snapshot)) return
-        val target = snapshot?.value?.activeDeviceRenameTarget(identity.publicId, id) ?: return
+        val target = snapshot?.value?.raw?.activeDeviceRenameTarget(identity.publicId, id) ?: return
         renameEditor = Rename(target)
         open(Kind.RENAME)
     }
 
     fun revoke(id: String) {
         if (!mayOpen()) return
-        val target = snapshot?.value?.deviceRevokeTarget(id) ?: return
+        val target = snapshot?.value?.raw?.deviceRevokeTarget(id) ?: return
         if (devices.open(target)) {
             accountOwner.clearDashboardFeedback()
             open(Kind.DEVICE)
@@ -199,7 +199,7 @@ internal class MainRootDashboardDialogs(
 
     fun removeApp(appId: String) {
         if (!mayOpen() || !removalReady) return
-        val target = snapshot?.value?.appRemoveTarget(appId) ?: return
+        val target = snapshot?.value?.raw?.appRemoveTarget(appId) ?: return
         val token = reviewGate.begin() ?: return
         val revision = accountOwner.snapshot().revision
         load = token to target
@@ -220,7 +220,7 @@ internal class MainRootDashboardDialogs(
                 check(idle(owned) && owned.revision == revision) {
                     "The account changed while checking this integration. Close and review it again."
                 }
-                check(snapshot?.value?.appRemoveTarget(appId) != null) {
+                check(snapshot?.value?.raw?.appRemoveTarget(appId) != null) {
                     "This integration is no longer listed. Close and refresh the list."
                 }
                 check(apps.open(AppRemoveTarget(result.appId, result.displayName))) {
@@ -609,7 +609,7 @@ internal class MainRootDashboardDialogs(
 
     private fun bindDevice(confirmation: DeviceRevokeConfirmationState) {
         val target = confirmation.target
-        val latest = snapshot?.value?.deviceRevokeTarget(target.id)
+        val latest = snapshot?.value?.raw?.deviceRevokeTarget(target.id)
         val validation = devices.validationError(confirmation, latest)
         val view = sheet(Kind.DEVICE, "Remove device?", "Device ID\n" + target.id,
             "This device will lose access to the account and its active sessions will close. It must be paired again to regain access.")
@@ -618,7 +618,7 @@ internal class MainRootDashboardDialogs(
             idle() && !confirmation.submitting && validation == null, destructive = true) {
             val owned = accountOwner.snapshot()
             devices.confirm(confirmation, owned.identity?.publicId, owned.accountGeneration, dashboardUi,
-                snapshot?.value?.deviceRevokeTarget(target.id), idle(owned)) { id ->
+                snapshot?.value?.raw?.deviceRevokeTarget(target.id), idle(owned)) { id ->
                 mutate("revoke_device", "device_id", id)
             }
         }
@@ -640,7 +640,7 @@ internal class MainRootDashboardDialogs(
         val target = confirmation.target
         val request = accountOwner.snapshot().dashboard
         val review = reviewed
-        val validation = apps.validationError(confirmation, snapshot?.value?.appRemoveTarget(target.id))
+        val validation = apps.validationError(confirmation, snapshot?.value?.raw?.appRemoveTarget(target.id))
             ?: builtInIntegration(target.id)?.let { "Built-in services cannot be removed." }
             ?: if (!confirmation.submitting && !request.cleanupPending &&
                 (review?.appId != target.id || review.accountId != identity.publicId || review.accountGeneration != accountGeneration)) {
@@ -661,7 +661,7 @@ internal class MainRootDashboardDialogs(
                 idle() && !confirmation.submitting && validation == null, destructive = true) {
                 val owned = accountOwner.snapshot()
                 apps.confirm(confirmation, owned.identity?.publicId, owned.accountGeneration, dashboardUi,
-                    snapshot?.value?.appRemoveTarget(target.id), idle(owned)) { id ->
+                    snapshot?.value?.raw?.appRemoveTarget(target.id), idle(owned)) { id ->
                     val bound = reviewed
                     bound != null && bound === review && bound.appId == id &&
                         removal.submit(accountOwner, identity, accountGeneration, dashboardUi, bound).also { admitted ->

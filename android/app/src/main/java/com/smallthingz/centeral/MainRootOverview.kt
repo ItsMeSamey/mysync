@@ -18,13 +18,16 @@ internal class MainRootOverview(private val ui: CenteralNativeUi) : AutoCloseabl
             horizontal, (NativeScreenSpacing.BOTTOM_DP * density).roundToInt())
     }
 
-    fun bind(snapshot: JSONObject, live: DeviceLiveStatusState,
+    fun bind(snapshot: JSONObject, presentation: AppInventoryPresentation, live: DeviceLiveStatusState,
              deviceReady: Boolean, appsReady: Boolean, invite: () -> Unit,
              revoke: (String) -> Unit, respond: (String, Boolean) -> Unit, remove: (String) -> Unit,
              localNetwork: LocalNetworkDeviceAction? = null) {
         devices.bind(snapshot, live, deviceReady, invite, revoke, respond, localNetwork)
-        apps.bind(snapshot, appsReady, remove)
+        apps.bind(presentation, appsReady, remove)
     }
 
-    override fun close() = ui.release(view)
+    override fun close() {
+        apps.clearBinding()
+        ui.release(view)
+    }
 }

@@ -66,7 +66,7 @@ internal class MainRootDashboard(
     private var closed = false
     private var refreshJob: Job? = null
     private var statusJob: Job? = null
-    private var snapshot: DashboardSnapshot<JSONObject>? = null
+    private var snapshot: DashboardSnapshot<DashboardPresentation>? = null
     private var refreshError: String? = null
     private var responseError: String? = null
 
@@ -116,7 +116,7 @@ internal class MainRootDashboard(
     private fun current(): Boolean = account.snapshot().let { !closed && matches(it.identity, it.accountGeneration, it.sessionGeneration) }
     private fun available(): Boolean = current() && !busy && account.snapshot().let { it.operation == null && it.dashboard.operation == null && !it.dashboard.cleanupPending } &&
         transfers.snapshot().let { it.operation == null && !it.cleanupPending }
-    private fun responses(displayed: DashboardSnapshot<JSONObject>?) =
+    private fun responses(displayed: DashboardSnapshot<DashboardPresentation>?) =
         available() && account.requestResponsesReady(identity, token, displayed)
 
     fun bind(state: AccountOperationState<Identity>, transition: TransferAccountTransition, destination: MobileTab,
@@ -153,8 +153,8 @@ internal class MainRootDashboard(
                 }
                 val ready = responses(displayed)
                 mountScroll(overview.view, tab)
-                overview.bind(displayed.value, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
-                    ready && refreshError == null && displayed.value.optString("local_public_key").equals(identity.publicId, true),
+                overview.bind(displayed.value.raw, displayed.value.apps, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
+                    ready && refreshError == null && displayed.value.raw.optString("local_public_key").equals(identity.publicId, true),
                     ready && dialogs.removalReady, ::addDevice, dialogs::revoke,
                     { id, accept -> respond(displayed, IncomingRequestKind.DevicePairing, id, accept) }, dialogs::removeApp,
                     localNetwork = LocalNetworkDeviceAction(localNetwork.missing, localNetwork.waiting) {
@@ -277,8 +277,8 @@ internal class MainRootDashboard(
     }
 
     private suspend fun refresh() {
-        val result = account.readDashboardSnapshot(identity, token, JSONObject::incomingRequestRows) {
-            JSONObject(RustBridge.nativeSnapshot())
+        val result = account.readDashboardSnapshot(identity, token, { value: DashboardPresentation -> value.raw.incomingRequestRows() }) {
+            JSONObject(RustBridge.nativeSnapshot()).dashboardPresentation()
         } ?: return
         if (!current()) return
         result.onSuccess {
@@ -300,7 +300,7 @@ internal class MainRootDashboard(
         }
     }
 
-    private fun respond(displayed: DashboardSnapshot<JSONObject>, kind: IncomingRequestKind, id: String, accept: Boolean) {
+    private fun respond(displayed: DashboardSnapshot<DashboardPresentation>, kind: IncomingRequestKind, id: String, accept: Boolean) {
         val admitted = available() && account.submitRequestResponse(identity, token, displayed, kind, id) {
             checkedProviderRequest(PROVIDER_APP_ID, JSONObject().put("operation", when (kind) {
                 IncomingRequestKind.DevicePairing -> "respond_to_device_pairing"

@@ -11264,15 +11264,13 @@ pub async fn spawn(
         .map(|watch_interval| {
             let handle = handle.clone();
             tokio::spawn(async move {
-                let mut previous =
-                    local_network_fingerprint(libudx::network_interfaces().unwrap_or_default());
+                let mut previous = network_fingerprint_sample(libudx::network_interfaces());
                 let mut ticker = tokio::time::interval(watch_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let current =
-                        local_network_fingerprint(libudx::network_interfaces().unwrap_or_default());
+                    let current = network_fingerprint_sample(libudx::network_interfaces());
                     if let Err(err) = refresh_network_fingerprint(
                         &mut previous, current, handle.network_changed()
                     ).await {
@@ -11315,17 +11313,28 @@ pub async fn spawn(
 
 type LocalNetworkFingerprint = Vec<(String, IpAddr, IpAddr)>;
 
+// A failed OS enumeration is not an observed empty network. Keep actual
+// empty snapshots distinct from missing evidence, including at startup.
+fn network_fingerprint_sample<E>(
+    interfaces: Result<Vec<libudx::NetworkInterface>, E>,
+) -> Option<LocalNetworkFingerprint> {
+    interfaces.ok().map(local_network_fingerprint)
+}
+
 async fn refresh_network_fingerprint(
-    previous: &mut LocalNetworkFingerprint,
-    current: LocalNetworkFingerprint,
+    previous: &mut Option<LocalNetworkFingerprint>,
+    current: Option<LocalNetworkFingerprint>,
     refresh: impl Future<Output = Result<u64, HyperDhtError>>,
 ) -> Result<(), HyperDhtError> {
-    if *previous != current {
-        // A transient DHT failure leaves the last proved fingerprint intact.
-        // The existing network watch tick may try again; no extra timer.
-        refresh.await?;
-        *previous = current;
-    }
+    let Some(current) = current else { return Ok(()); };
+    if previous.as_ref() == Some(&current) { return Ok(()); }
+    // Startup with a successful OS sample already has a baseline. If the
+    // initial enumeration failed, the first genuine sample must refresh once:
+    // we cannot prove the existing DHT/listener route still matches it.
+    // A transient DHT failure leaves the last proved fingerprint (or unknown)
+    // intact. A later successful existing watch tick may retry.
+    refresh.await?;
+    *previous = Some(current);
     Ok(())
 }
 
@@ -11463,8 +11472,8 @@ mod local_validation_epoch_tests {
 
     #[tokio::test]
     async fn failed_refresh_keeps_original_fingerprint_for_next_existing_tick() {
-        let mut previous = vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.255.0".parse().unwrap())];
-        let current = vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.0.0".parse().unwrap())];
+        let mut previous = Some(vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
+        let current = Some(vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.0.0".parse().unwrap())]);
         let original = previous.clone();
         assert!(refresh_network_fingerprint(&mut previous, current.clone(), async {
             Err(HyperDhtError::HandshakeFailed("synthetic transient refresh".into()))
@@ -11475,6 +11484,73 @@ mod local_validation_epoch_tests {
         refresh_network_fingerprint(&mut previous, current, async {
             panic!("unchanged topology must not refresh again")
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_interface_enumeration_never_fabricates_a_network_change() {
+        let valid = Some(vec![("fixture".into(), "192.0.2.9".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
+        let failure = || network_fingerprint_sample::<std::io::Error>(Err(std::io::Error::other("synthetic getifaddrs failure")));
+        let empty = network_fingerprint_sample::<std::io::Error>(Ok(Vec::new()));
+        assert!(failure().is_none());
+        assert_eq!(empty, Some(Vec::new()));
+
+        let mut previous = failure();
+        refresh_network_fingerprint(&mut previous, failure(), async {
+            panic!("failed initial enumeration is not a network change")
+        }).await.unwrap();
+        assert_eq!(previous, None);
+        let mut refreshes = 0;
+        refresh_network_fingerprint(&mut previous, valid.clone(), async {
+            refreshes += 1;
+            Err(HyperDhtError::HandshakeFailed("synthetic initial recovery refresh".into()))
+        }).await.unwrap_err();
+        assert_eq!(previous, None);
+        refresh_network_fingerprint(&mut previous, failure(), async {
+            panic!("failed sample must not retry initial recovery")
+        }).await.unwrap();
+        refresh_network_fingerprint(&mut previous, valid.clone(), async {
+            refreshes += 1;
+            Ok(2)
+        }).await.unwrap();
+        assert_eq!(previous, valid);
+
+        // The real startup path uses the initial successful observation as
+        // its baseline without a gratuitous refresh.
+        let mut initially_known=valid.clone();
+        refresh_network_fingerprint(&mut initially_known, valid.clone(), async {
+            panic!("unchanged initial valid baseline must not refresh")
+        }).await.unwrap();
+
+        refresh_network_fingerprint(&mut previous, failure(), async {
+            panic!("transient enumeration failure must not refresh")
+        }).await.unwrap();
+        assert_eq!(previous, valid);
+        refresh_network_fingerprint(&mut previous, valid.clone(), async {
+            panic!("same network after transient failure must not refresh")
+        }).await.unwrap();
+
+        refresh_network_fingerprint(&mut previous, empty.clone(), async {
+            refreshes += 1;
+            Err(HyperDhtError::HandshakeFailed("synthetic transient refresh".into()))
+        }).await.unwrap_err();
+        assert_eq!(previous, valid);
+        refresh_network_fingerprint(&mut previous, failure(), async {
+            panic!("failed enumeration must not retry a disappeared network without evidence")
+        }).await.unwrap();
+        refresh_network_fingerprint(&mut previous, empty.clone(), async {
+            refreshes += 1;
+            Ok(2)
+        }).await.unwrap();
+        assert_eq!(previous, empty);
+        refresh_network_fingerprint(&mut previous, empty, async {
+            panic!("unchanged actual empty network must not refresh")
+        }).await.unwrap();
+        refresh_network_fingerprint(&mut previous, valid.clone(), async {
+            refreshes += 1;
+            Ok(3)
+        }).await.unwrap();
+        assert_eq!(previous, valid);
+        assert_eq!(refreshes, 5); // two initial recovery attempts, two real loss attempts, real return
     }
 
     #[tokio::test]

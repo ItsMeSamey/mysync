@@ -433,6 +433,26 @@ pub struct TransportSocketObservation {
     pub route_revision: u64,
 }
 
+/// Local observation of generic resource-inventory reconciliation for one
+/// authenticated own-device connection generation. This is not a claim about
+/// managed transfers, application-specific jobs, or packets reaching a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceInventoryStatus {
+    /// The current peer has not supplied its authenticated capability.
+    WaitingHello,
+    /// The authenticated current peer does not support the inventory protocol.
+    Incompatible,
+    /// The admitted inventory reconciliation has not reached durable coverage.
+    Reconciling,
+    /// The original scoped reconciliation has proved its durable inventory coverage.
+    Current,
+    /// A transient failure is waiting for its original retry deadline.
+    RetryWaiting,
+    /// The current reconciliation is deferred and has no complete coverage proof.
+    Deferred,
+}
+
 /// Current authenticated connection generation. Byte counts are application
 /// frames, not encrypted wire bytes, file throughput, or delivery acknowledgments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +461,10 @@ pub struct ConnectionMetricRecord {
     pub device_id: String,
     pub generation: u64,
     pub route: ConnectionRoute,
+    /// Same-account current-generation inventory observation. Absent means unknown,
+    /// not an incompatible peer or successful reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_inventory_status: Option<ResourceInventoryStatus>,
     pub remote_endpoint: Option<String>,
     /// Absent when selection provenance is unavailable or no longer matches the
     /// current direct transport. Never infer this from a private address range.
@@ -2283,5 +2307,36 @@ mod enrollment_control_v1_codec_tests {
         assert_eq!(serde_json::from_value::<EnrollmentDormantRetirementV1>(encoded.clone()).unwrap(),receipt);
         encoded.as_object_mut().unwrap().remove("original_local_policy_revision");
         assert!(serde_json::from_value::<EnrollmentDormantRetirementV1>(encoded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod resource_inventory_status_codec_tests {
+    use super::*;
+
+    #[test]
+    fn old_metrics_remain_unknown_and_each_new_status_has_exact_wire_tag() {
+        let legacy = serde_json::json!({"account_public_key":"a".repeat(64),
+            "device_id":"b".repeat(64),"generation":7,"route":"direct",
+            "remote_endpoint":null,"sent_frame_bytes":0,"received_frame_bytes":0,
+            "sent_frames":0,"received_frames":0,"connected_elapsed_ms":10});
+        let row: ConnectionMetricRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(row.resource_inventory_status, None);
+        assert_eq!(serde_json::to_value(&row).unwrap(), legacy);
+        for (status, tag) in [(ResourceInventoryStatus::WaitingHello,"waiting_hello"),
+            (ResourceInventoryStatus::Incompatible,"incompatible"),
+            (ResourceInventoryStatus::Reconciling,"reconciling"),
+            (ResourceInventoryStatus::Current,"current"),
+            (ResourceInventoryStatus::RetryWaiting,"retry_waiting"),
+            (ResourceInventoryStatus::Deferred,"deferred")] {
+            let mut exact = legacy.clone();
+            exact["resource_inventory_status"] = tag.into();
+            let decoded: ConnectionMetricRecord = serde_json::from_value(exact.clone()).unwrap();
+            assert_eq!(decoded.resource_inventory_status, Some(status));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), exact);
+        }
+        let mut malformed=legacy;
+        malformed["resource_inventory_status"]="synced".into();
+        assert!(serde_json::from_value::<ConnectionMetricRecord>(malformed).is_err());
     }
 }

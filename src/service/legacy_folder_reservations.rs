@@ -1162,6 +1162,7 @@ mod tests {
                     folder_action_report_v1: false,
             android_upload_discovery_v1:false,
         reviewed_read_wake_v1:false,
+        resource_inventory_v1:true,
                     account_public_key: account_id.clone(),
                     device_id: original_root.peer_device.clone(),
                     device_name: "owned cold peer".into(),

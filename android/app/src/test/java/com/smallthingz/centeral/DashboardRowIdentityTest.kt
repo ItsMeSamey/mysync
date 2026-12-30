@@ -86,6 +86,54 @@ import org.robolectric.util.ReflectionHelpers
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DashboardRowIdentityTest {
     private var mainSyncNaturalFrames = false
+
+    @Test
+    fun authenticatedSettingsStayReachableBeforeAnySuccessfulProviderSnapshot() {
+        val providerError = "Provider unavailable (offline fixture)"
+        withDashboard(snapshot(), snapshotFailure = providerError, awaitInitialDeviceRows = false) { controller, owner ->
+            fun settingsAction() = activityNodes(controller).filterIsInstance<ReverbToolbarActionView>()
+                .singleOrNull { it.isShown && it.accessibilityAction.createAccessibilityNodeInfo()
+                    ?.contentDescription?.toString() == "Settings" }?.accessibilityAction
+            fun backAction() = activityNodes(controller).filterIsInstance<ReverbSettingsTopBar>()
+                .singleOrNull()?.let { bar -> nodes(bar).filterIsInstance<ReverbToolbarActionView>()
+                    .singleOrNull { it.accessibilityAction.tooltipText == "Back" }?.accessibilityAction }
+            awaitFrame(controller, "actual initial provider error and accessible Settings toolbar") {
+                activityNodes(controller).any { hasText(it, providerError) } &&
+                    settingsAction()?.let { it.isShown && it.isEnabled && it.isLaidOut } == true
+            }
+            val original = owner.snapshot()
+            assertTrue(original.identity?.authenticated == true)
+            assertFalse(activityNodes(controller).any { hasText(it, "Devices") })
+            click(checkNotNull(settingsAction()))
+            awaitFrame(controller, "mounted Settings despite the failed first overview snapshot") {
+                activityNodes(controller).filterIsInstance<NativeThemeSelector>().singleOrNull()
+                    ?.let { selector ->
+                        val choices = nodes(selector).filterIsInstance<NativeChip>()
+                        choices.size >= 3 && choices.all { it.isShown && it.isEnabled && it.isLaidOut }
+                    } == true &&
+                    listOf("Copy", "Export recovery key", "Log out").all { label ->
+                        button(activityNodes(controller), label)?.let { it.isEnabled && it.isLaidOut } == true
+                    } &&
+                    backAction()?.let { it.isShown && it.isEnabled && it.isLaidOut } == true
+            }
+            assertEquals(original.identity, owner.snapshot().identity)
+            assertEquals(original.accountGeneration, owner.snapshot().accountGeneration)
+            assertTrue("Opening local Settings must not submit a provider mutation", NoNativeLibrary.requests.isEmpty())
+            // This tests reachability only; do not export, copy, or change account/theme.
+            click(checkNotNull(backAction()))
+            awaitFrame(controller, "return to Overview still showing the real provider failure") {
+                settingsAction()?.let { it.isShown && it.isEnabled } == true &&
+                    activityNodes(controller).any { hasText(it, providerError) } &&
+                    activityNodes(controller).none { it is NativeThemeSelector }
+            }
+            NoNativeLibrary.snapshotFailure.set(null)
+            awaitFrame(controller, "the normal refresh recovers the provider-backed overview") {
+                activityNodes(controller).any { hasText(it, "Devices") } &&
+                    activityNodes(controller).none { hasText(it, providerError) }
+            }
+            assertTrue(NoNativeLibrary.requests.isEmpty())
+        }
+    }
     @Test
     @Config(sdk = [28, 35], qualifiers = "w320dp-h480dp-port-notnight-mdpi",
         shadows = [NoNativeLibrary::class, AppearanceSystemBarsRootInsetsShadow::class])
@@ -952,6 +1000,8 @@ class DashboardRowIdentityTest {
         initial: String,
         initializeSyncScheduler: Boolean = false,
         recoveryScanFailure: String? = null,
+        snapshotFailure: String? = null,
+        awaitInitialDeviceRows: Boolean = true,
         block: (ActivityController<MainActivity>, AccountOperationOwner<Identity>) -> Unit,
     ) {
         val fixtureApplication = org.robolectric.RuntimeEnvironment.getApplication() as CenteralApplication
@@ -962,9 +1012,11 @@ class DashboardRowIdentityTest {
         val pendingReady = ReflectionHelpers.getStaticField<AtomicReference<String?>>(
             CenteralBackgroundService::class.java, "pendingProviderReady")
         check(pendingReady.get() == null) { "Previous fixture still owns a provider-ready notification" }
-        check(NoNativeLibrary.requests.isEmpty() && NoNativeLibrary.snapshot.compareAndSet(null, initial)) {
+        check(NoNativeLibrary.requests.isEmpty() && NoNativeLibrary.snapshotFailure.get() == null &&
+            NoNativeLibrary.snapshot.compareAndSet(null, initial)) {
             "Previous dashboard fixture still owns the JNI response"
         }
+        NoNativeLibrary.snapshotFailure.set(snapshotFailure)
         NoNativeLibrary.bootstrapCalls.set(0)
         var originalTouchMode: Boolean? = null
         var nativeBridgeFixture: AutoCloseable? = null
@@ -1028,7 +1080,8 @@ class DashboardRowIdentityTest {
                 val decor = controller.get().window.decorView
                 decor.isAttachedToWindow && decor.parent != null && decor.windowToken != null &&
                     owner.snapshot().let { it.operation == null && it.identity?.authenticated == true } &&
-                    activityNodes(controller).any { hasText(it, "Devices") }
+                    (if (awaitInitialDeviceRows) activityNodes(controller).any { hasText(it, "Devices") }
+                    else activityNodes(controller).any { it is WorkspaceChrome && it.isShown })
             }
             controller.windowFocusChanged(true)
             originalTouchMode = controller.get().window.decorView.isInTouchMode
@@ -1129,6 +1182,7 @@ class DashboardRowIdentityTest {
                 attempt("Restore the fixture JNI bridge") {
                     nativeBridgeFixture?.close()
                     NoNativeLibrary.snapshot.set(null)
+                    NoNativeLibrary.snapshotFailure.set(null)
                     NoNativeLibrary.requests.clear()
                 }
             }
@@ -1306,7 +1360,10 @@ class DashboardRowIdentityTest {
         }
 
         @Implementation
-        fun nativeSnapshot(): String = checkNotNull(snapshot.get()) { "Snapshot fixture is not installed" }
+        fun nativeSnapshot(): String {
+            snapshotFailure.get()?.let { throw IllegalStateException(it) }
+            return checkNotNull(snapshot.get()) { "Snapshot fixture is not installed" }
+        }
 
         @Implementation
         fun nativeRequestForAccount(appId: String, requestJson: String, expectedAccount: String): String? {
@@ -1401,6 +1458,7 @@ class DashboardRowIdentityTest {
             val syncIdentityCalls = AtomicInteger()
             val bootstrapCalls = AtomicInteger()
             val snapshot = AtomicReference<String?>()
+            val snapshotFailure = AtomicReference<String?>()
             val requests = ConcurrentLinkedQueue<String>()
             @JvmStatic @Implementation fun __staticInitializer__() {
                 ReflectionHelpers.setStaticField(RustBridge::class.java, "INSTANCE",

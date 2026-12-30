@@ -140,16 +140,18 @@ internal class MainRootDashboard(
         })
         bindFeedback(state, transition)
         val displayed = snapshot
-        val spinning = displayed == null && refreshError == null
+        val spinning = tab == MobileTab.Overview && displayed == null && refreshError == null
         spinner.visibility = if (spinning) View.VISIBLE else View.GONE
         spinner.setPresentationActive(started && spinning)
-        if (displayed == null) {
-            mount(loading)
-            return
-        }
-        val ready = responses(displayed)
         when (tab) {
             MobileTab.Overview -> {
+                // Only the provider-backed overview needs a snapshot. The authenticated
+                // account's local settings must remain reachable during loading or failure.
+                if (displayed == null) {
+                    mount(loading)
+                    return
+                }
+                val ready = responses(displayed)
                 mountScroll(overview.view, tab)
                 overview.bind(displayed.value, if (resumed && !busy) live.state.value else DeviceLiveStatusState(),
                     ready && refreshError == null && displayed.value.optString("local_public_key").equals(identity.publicId, true),

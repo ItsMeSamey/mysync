@@ -182,22 +182,49 @@ async fn exercise(pair: &mut OwnedMeshPair) -> std::result::Result<(), String> {
     host.claim_host(&right_owner, &mut host_lease)
         .await
         .map_err(|e| format!("fresh host claim: {e}"))?;
+    // Exercise real authenticated DeviceSync admission before the actual
+    // provider roster: the host key's spelling alias is not a second route,
+    // while a distinct same-name offline identity stays visible in broad roots.
+    let (host_row, mut other) = {
+        let state = left_service.state.lock().await;
+        let host = state.devices.iter().find(|d| d.id == right.device_id).unwrap().clone();
+        (host.clone(), host)
+    };
+    let mut alias = host_row.clone();
+    alias.id.make_ascii_uppercase();
+    assert_ne!(alias.id, host_row.id);
+    other.id = "cd".repeat(32); other.current = false; other.revoked = false;
+    assert_ne!(other.id, left.device_id); assert_ne!(other.id, right.device_id);
+    let peer_key = decode_public_key(&right.device_id)?;
+    left_service.apply_device_sync(peer_key, vec![alias, other.clone()]).await;
+    {
+        let state = left_service.state.lock().await;
+        assert_eq!(state.devices.iter().filter(|d| d.id.eq_ignore_ascii_case(&right.device_id)).count(), 1);
+        assert!(state.devices.contains(&other));
+        assert!(left_service.own_device_route(&state, peer_key).is_some());
+        assert!(left_service.own_device_route(&state, decode_public_key(&other.id)?).is_none());
+    }
     let catalogue = ProviderBackend::new(left_service.clone());
     let roots = catalogue
         .roster(&left_owner, &mut requester_lease)
         .await
         .map_err(|e| format!("fresh catalogue: {e}"))?;
-    if roots.len() != 1 || roots[0]["id"] != format!("{}_{}", left.account_id, right.device_id) {
-        return Err("actual typed linked device roster changed".into());
+    let expected = [format!("{}_{}", left.account_id, right.device_id),
+        format!("{}_{}", left.account_id, other.id)];
+    if roots.len() != 2 || expected.iter().any(|id| roots.iter().filter(|r| r["id"] == *id).count() != 1)
+        || roots.iter().any(|r|r["name"] != host_row.name)
+    {
+        return Err("actual typed linked canonical roster or distinct same-name peer changed".into());
     }
+    eprintln!("ACTUAL_CANONICAL_DEVICE_ROSTER_ONE_LIVE_ALIAS_DISTINCT_OFFLINE");
     drop(catalogue);
     let requester = ProviderBackend::new(left_service.clone());
     let roots = requester
         .roster(&left_owner, &mut requester_lease)
         .await
         .map_err(|e| format!("fresh write roster: {e}"))?;
-    if roots.len() != 1 {
-        return Err("actual write original roster changed".into());
+    if roots.len() != 2 || expected.iter().any(|id| roots.iter().filter(|r| r["id"] == *id).count() != 1) {
+        return Err("actual write original canonical roster changed".into());
     }
     let expected = (0..262144).map(|v| (v * 17) as u8).collect::<Vec<_>>();
     let query = json!({"op":"write","id":"owned_item","offset":0,"hex":hex::encode(&expected)});

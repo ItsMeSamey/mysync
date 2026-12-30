@@ -197,9 +197,28 @@ async fn exercise(pair: &mut OwnedMeshPair) -> R<()> {
         }
         drop(wake_host);
         }else{lease.publish().await?;}
+        // Real paired host alias admission immediately precedes reviewed
+        // catalogue selection; an alias cannot duplicate the live route or
+        // change the selected original root's account/device authority.
+        let mut alias = {
+            let state=service.state.lock().await;
+            state.devices.iter().find(|d|d.id==local.device_id).unwrap().clone()
+        };
+        alias.id.make_ascii_uppercase();
+        assert_ne!(alias.id,local.device_id);
+        service.apply_device_sync(decode_public_key(&local.device_id)?,vec![alias]).await;
         let selected=loop{
-            let (rows,_)=owner.catalog(&service,&mut io).await?;
-            if let Some(row)=rows.into_iter().find(|r|r.selection.resource==resource.key&&r.selection.descriptor.export_id==identity.id){break row.selection;}
+            let (rows,peers)=owner.catalog(&service,&mut io).await?;
+            check(peers.len()==1 && peers[0]["device_id"]==local.device_id,
+                "actual reviewed canonical live peer duplicated or changed")?;
+            if let Some(row)=rows.iter().find(|r|r.selection.resource==resource.key&&r.selection.descriptor.export_id==identity.id){
+                check(rows.iter().filter(|r|r.selection.resource==resource.key&&r.selection.descriptor.export_id==identity.id).count()==1
+                    && row.selection.descriptor.host_device==local.device_id
+                    && row.selection.descriptor.host_account==local.account_id,
+                    "actual reviewed canonical root authority changed")?;
+                eprintln!("ACTUAL_CANONICAL_REVIEWED_PEER_ROOT_AUTHORITY");
+                break row.selection.clone();
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let operation=SessionOperationId{namespace:hex::encode(rand::random::<[u8;16]>()),sequence:1};

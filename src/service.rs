@@ -4945,9 +4945,15 @@ impl CenteralService {
         self
     }
 
-    async fn set_current_device_identity(&self, device_id: String) -> Result<(), String> {
+    async fn set_current_device_identity(&self, mut device_id: String) -> Result<(), String> {
         validate_public_key(&device_id)?;
+        device_id.make_ascii_lowercase();
         let mut state = self.state.lock().await;
+        if !state.devices.iter().any(|d| d.id == device_id)
+            && has_retained_device_alias(&state.devices, &device_id)
+        {
+            return Err("current device identity conflicts with retained noncanonical registry entry".into());
+        }
         if state
             .devices
             .iter()
@@ -5578,7 +5584,10 @@ impl CenteralService {
                                 // The account-key signature authorizes this device. Preserve a
                                 // revoked exact identity, but do not require a second pairing or
                                 // passphrase when the account key is already present.
-                                if state.devices.len() >= MAX_ACCOUNT_DEVICES {
+                                if has_retained_device_alias(&state.devices, device_id) {
+                                    tracing::warn!("account hello device identity conflicts with retained noncanonical registry entry");
+                                    false
+                                } else if state.devices.len() >= MAX_ACCOUNT_DEVICES {
                                     false
                                 } else {
                                     let now = unix_millis();
@@ -6634,6 +6643,12 @@ impl CenteralService {
             return;
         };
         let id = hex::encode(peer);
+        if !state.devices.iter().any(|device| device.id == id)
+            && has_retained_device_alias(&state.devices, &id)
+        {
+            tracing::warn!("pairing device identity conflicts with retained noncanonical registry entry");
+            return;
+        }
         if state
             .devices
             .iter()
@@ -10379,9 +10394,9 @@ impl CenteralService {
     }
 
     async fn apply_device_sync(&self, peer: [u8; 32], devices: Vec<DeviceRecord>) {
-        if !valid_device_records(&devices) {
+        let Some(devices) = canonical_received_device_records(devices) else {
             return;
-        }
+        };
         let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
         if !linked_device_for_account(&state, peer, &sender) {
@@ -10389,6 +10404,7 @@ impl CenteralService {
         }
 
         let previous_devices = state.devices.clone();
+        let retained_has_aliases = device_records_have_aliases(&previous_devices);
         let mut next_devices = previous_devices.clone();
         let mut indexes = next_devices
             .iter()
@@ -10399,6 +10415,12 @@ impl CenteralService {
             if let Some(index) = indexes.get(&incoming.id).copied() {
                 Self::merge_device_record(&mut next_devices[index], incoming);
             } else {
+                // A retained noncanonical spelling is an existing registry
+                // reference recovery issue, not new enrollment.
+                if retained_has_aliases && has_retained_device_alias(&next_devices, &incoming.id) {
+                    tracing::warn!("received device identity conflicts with retained noncanonical registry entry");
+                    continue;
+                }
                 if next_devices.len() >= MAX_ACCOUNT_DEVICES {
                     return;
                 }
@@ -19923,6 +19945,10 @@ impl Handler for CenteralService {
                         }
                         let adding_device =
                             !state.devices.iter().any(|device| device.id == request.id);
+                        if adding_device && has_retained_device_alias(&state.devices, &request.id) {
+                            return rejected("device_identity_conflict",
+                                "device identity conflicts with retained noncanonical registry entry");
+                        }
                         if adding_device && state.devices.len() >= MAX_ACCOUNT_DEVICES {
                             return rejected("device_limit", "linked-device limit reached");
                         }
@@ -23330,6 +23356,22 @@ pub(crate) fn validate_paired_enrollment(
     platform: &str,
     devices: &[DeviceRecord],
 ) -> Result<(), String> {
+    validate_paired_identity_fields(current_device_id, device_name, platform)?;
+    if !valid_device_records(devices) {
+        return Err("paired device list is malformed or exceeds provider limits".into());
+    }
+    let canonical_id = current_device_id.to_ascii_lowercase();
+    if device_records_have_aliases(devices) {
+        let normalized = canonical_received_device_records(devices.to_vec())
+            .ok_or("paired device list is malformed or exceeds provider limits")?;
+        return validate_paired_current_device(&canonical_id, &normalized);
+    }
+    validate_paired_current_device(&canonical_id, devices)
+}
+
+fn validate_paired_identity_fields(
+    current_device_id: &str, device_name: &str, platform: &str,
+) -> Result<(), String> {
     validate_public_key(current_device_id)?;
     let device_name = device_name.trim();
     if device_name.is_empty() || device_name.len() > MAX_DEVICE_NAME_BYTES {
@@ -23339,9 +23381,10 @@ pub(crate) fn validate_paired_enrollment(
     if platform.is_empty() || platform.len() > MAX_DEVICE_PLATFORM_BYTES {
         return Err("device platform is empty or exceeds provider limits".into());
     }
-    if !valid_device_records(devices) {
-        return Err("paired device list is malformed or exceeds provider limits".into());
-    }
+    Ok(())
+}
+
+fn validate_paired_current_device(current_device_id: &str, devices: &[DeviceRecord]) -> Result<(), String> {
     if devices
         .iter()
         .find(|device| device.id == current_device_id)
@@ -23385,7 +23428,11 @@ pub(crate) fn import_paired_devices_with_directory_sync(
     devices: Vec<DeviceRecord>,
     sync_directory: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    validate_paired_enrollment(&current_device_id, &device_name, &platform, &devices)?;
+    validate_paired_identity_fields(&current_device_id, &device_name, &platform)?;
+    let current_device_id = current_device_id.to_ascii_lowercase();
+    let devices = canonical_received_device_records(devices)
+        .ok_or("paired device list is malformed or exceeds provider limits")?;
+    validate_paired_current_device(&current_device_id, &devices)?;
     let device_name = device_name.trim();
     let platform = platform.trim();
 
@@ -23394,6 +23441,7 @@ pub(crate) fn import_paired_devices_with_directory_sync(
     if !valid_device_records(&state.devices) {
         return Err("retained device registry is malformed or exceeds provider limits".into());
     }
+    let retained_has_aliases = device_records_have_aliases(&state.devices);
     let mut merged = state.devices.clone();
     let mut indexes = merged
         .iter()
@@ -23404,6 +23452,9 @@ pub(crate) fn import_paired_devices_with_directory_sync(
         if let Some(index) = indexes.get(&incoming.id).copied() {
             CenteralService::merge_device_record(&mut merged[index], incoming);
         } else {
+            if retained_has_aliases && has_retained_device_alias(&merged, &incoming.id) {
+                return Err("paired device identity conflicts with retained noncanonical registry entry".into());
+            }
             if merged.len() >= MAX_ACCOUNT_DEVICES {
                 return Err("retained and paired device lists exceed provider limits".into());
             }
@@ -23418,6 +23469,9 @@ pub(crate) fn import_paired_devices_with_directory_sync(
         // Local recovery is not a new observation. Preserve merged metadata and
         // clocks so replay cannot rewrite the original enrollment timestamp.
     } else {
+        if retained_has_aliases && has_retained_device_alias(&merged, &current_device_id) {
+            return Err("paired current device identity conflicts with retained noncanonical registry entry".into());
+        }
         if merged.len() >= MAX_ACCOUNT_DEVICES {
             return Err(
                 "retained and paired device lists have no capacity for the current device".into(),
@@ -27565,6 +27619,39 @@ fn valid_device_records(devices: &[DeviceRecord]) -> bool {
     }
     let mut ids = HashSet::with_capacity(devices.len());
     devices.iter().all(|device| ids.insert(device.id.as_str()))
+}
+
+// The decoded transport key is identity, never its display metadata or
+// hexadecimal spelling. Preserve the existing malformed/raw-duplicate batch
+// rejection, then canonicalize valid incoming device records. Ordinary
+// canonical lists require no additional allocation.
+fn device_records_have_aliases(devices: &[DeviceRecord]) -> bool {
+    devices.iter().any(|d| d.id.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
+fn has_retained_device_alias(devices: &[DeviceRecord], canonical_id: &str) -> bool {
+    devices.iter().any(|d| d.id != canonical_id && d.id.eq_ignore_ascii_case(canonical_id))
+}
+
+fn canonical_received_device_records(devices: Vec<DeviceRecord>) -> Option<Vec<DeviceRecord>> {
+    if !valid_device_records(&devices) {
+        return None;
+    }
+    if !device_records_have_aliases(&devices) {
+        return Some(devices);
+    }
+    let mut indexes = HashMap::<String, usize>::with_capacity(devices.len());
+    let mut canonical: Vec<DeviceRecord> = Vec::with_capacity(devices.len());
+    for mut row in devices {
+        row.id.make_ascii_lowercase();
+        if let Some(index) = indexes.get(&row.id).copied() {
+            CenteralService::merge_device_record(&mut canonical[index], row);
+        } else {
+            indexes.insert(row.id.clone(), canonical.len());
+            canonical.push(row);
+        }
+    }
+    Some(canonical)
 }
 
 fn valid_pairing_admission_owner(owner: &PairingAdmissionOwner) -> bool {
@@ -52448,6 +52535,151 @@ mod tests {
             std::fs::read(state_path(temp.path())).unwrap(),
             b"malformed retained registry"
         );
+    }
+
+    fn alias_fixture_device(id: String, name: &str, seen: u64) -> DeviceRecord {
+        DeviceRecord { id, name: name.into(), platform: "android".into(),
+            added_at: 1, last_seen_at: seen, current: false, revoked: false }
+    }
+
+    #[test]
+    fn received_device_aliases_merge_deterministically_without_weakening_raw_shape() {
+        let lower = alias_fixture_device("ab".repeat(32), "Alpha", 20);
+        let mut upper = alias_fixture_device("AB".repeat(32), "Zulu", 20);
+        upper.revoked = true;
+        let other = alias_fixture_device("cd".repeat(32), "Zulu", 20);
+        assert_eq!(decode_public_key(&lower.id).unwrap(), decode_public_key(&upper.id).unwrap());
+        assert!(valid_device_records(&[lower.clone(), upper.clone(), other.clone()]));
+        assert!(canonical_received_device_records(vec![lower.clone(), lower.clone()]).is_none());
+        let mut malformed = lower.clone(); malformed.id = "bad".into();
+        assert!(canonical_received_device_records(vec![malformed, other.clone()]).is_none());
+        for input in [vec![lower.clone(), upper.clone(), other.clone()],
+                      vec![upper.clone(), lower.clone(), other.clone()]] {
+            let canonical = canonical_received_device_records(input).unwrap();
+            assert_eq!(canonical.len(), 2);
+            assert_eq!(canonical[0].id, lower.id);
+            assert_eq!(canonical[0].name, "Zulu");
+            assert!(canonical[0].revoked);
+            assert_eq!(canonical[1], other);
+        }
+        let canonical = vec![lower, other];
+        assert_eq!(canonical_received_device_records(canonical.clone()), Some(canonical));
+    }
+
+    #[tokio::test]
+    async fn device_sync_canonical_alias_preserves_distinct_same_name_and_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let sender = [0x11; 32];
+        let target = alias_fixture_device("ab".repeat(32), "CM400", 20);
+        let other = alias_fixture_device("cd".repeat(32), "CM400", 21);
+        let current = {
+            let mut state = service.state.lock().await;
+            state.devices.push(alias_fixture_device(hex::encode(sender), "Sender", 1));
+            state.devices.push(target.clone());
+            service.persist(&state).unwrap();
+            state.current_device_id.clone()
+        };
+        bind_fixture_own_device(&service, sender).await;
+        let mut alias = alias_fixture_device("AB".repeat(32), "Stale", 5);
+        alias.revoked = true; alias.current = true;
+        service.apply_device_sync(sender, vec![alias, other.clone()]).await;
+        let final_devices = {
+            let state = service.state.lock().await;
+            assert_eq!(state.devices.iter().filter(|d| d.id.eq_ignore_ascii_case(&target.id)).count(), 1);
+            let row = state.devices.iter().find(|d| d.id == target.id).unwrap();
+            assert_eq!(row.name, target.name);
+            assert_eq!(row.last_seen_at, target.last_seen_at);
+            assert!(row.revoked && !row.current);
+            assert!(state.devices.contains(&other));
+            assert_eq!(state.current_device_id, current);
+            assert_eq!(state.devices.iter().filter(|d| d.current).count(), 1);
+            assert!(!linked_device_for_account(&state, [0xab;32], &state.local_public_key));
+            assert!(linked_device_for_account(&state, [0xcd;32], &state.local_public_key));
+            state.devices.clone()
+        };
+        // A newer alias of another genuine same-name key updates only that
+        // canonical key. Revocation cannot be cleared by a later alias.
+        let mut fresh = alias_fixture_device("aB".repeat(32), "New name", 30);
+        fresh.current = true;
+        service.apply_device_sync(sender, vec![fresh]).await;
+        let state = service.state.lock().await;
+        assert_eq!(state.devices.len(), final_devices.len());
+        let row = state.devices.iter().find(|d| d.id == target.id).unwrap();
+        assert_eq!(row.name, "New name"); assert!(row.revoked && !row.current);
+        assert!(state.devices.contains(&other));
+        let persisted = load_state(temp.path(), None).unwrap();
+        assert_eq!(persisted.devices, state.devices);
+        assert!(!device_records_have_aliases(&persisted.devices));
+    }
+
+    #[tokio::test]
+    async fn device_sync_retained_alias_conflict_preserves_original_and_unrelated_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let sender = [0x12;32];
+        let mut retained = alias_fixture_device("EF".repeat(32), "Retained", 8);
+        retained.revoked = true;
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(alias_fixture_device(hex::encode(sender), "Sender", 1));
+            state.devices.push(retained.clone());
+            service.persist(&state).unwrap();
+        }
+        bind_fixture_own_device(&service, sender).await;
+        let unrelated = alias_fixture_device("cd".repeat(32), "Different", 20);
+        service.apply_device_sync(sender, vec![
+            alias_fixture_device("ef".repeat(32), "New spelling", 20), unrelated.clone()
+        ]).await;
+        let state = service.state.lock().await;
+        assert_eq!(state.devices.iter().filter(|d| d.id.eq_ignore_ascii_case(&retained.id)).count(), 1);
+        assert!(state.devices.contains(&retained));
+        assert!(state.devices.contains(&unrelated));
+        assert!(!linked_device_for_account(&state, [0xef;32], &state.local_public_key));
+    }
+
+    #[tokio::test]
+    async fn explicit_current_device_alias_is_normalized_without_rewriting_retained_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        service.set_current_device_identity("AB".repeat(32)).await.unwrap();
+        {
+            let mut state = service.state.lock().await;
+            assert_eq!(state.current_device_id, "ab".repeat(32));
+            assert_eq!(state.devices.iter().filter(|d|d.current).count(), 1);
+            state.devices.push(alias_fixture_device("EF".repeat(32), "Retained alias", 1));
+            service.persist(&state).unwrap();
+        }
+        let before = service.state.lock().await.devices.clone();
+        let error = service.set_current_device_identity("ef".repeat(32)).await.unwrap_err();
+        assert_eq!(error, "current device identity conflicts with retained noncanonical registry entry");
+        let state = service.state.lock().await;
+        assert_eq!(state.current_device_id, "ab".repeat(32));
+        assert_eq!(state.devices, before);
+    }
+
+    #[test]
+    fn approved_pairing_canonicalizes_valid_device_aliases_and_checks_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let lower = alias_fixture_device("ab".repeat(32), "Alpha", 1);
+        let mut upper = alias_fixture_device("AB".repeat(32), "CM400", 2);
+        let other = alias_fixture_device("cd".repeat(32), "CM400", 2);
+        upper.revoked = true;
+        assert!(validate_paired_enrollment(&lower.id, "Phone", "android",
+            &[lower.clone(), upper.clone(), other.clone()]).is_err());
+        upper.revoked = false;
+        assert!(validate_paired_enrollment(&upper.id, "Phone", "android",
+            &[lower.clone(), upper.clone(), other.clone()]).is_ok());
+        let seed = [0x42;32];
+        import_paired_devices(temp.path(), &seed, upper.id.clone(), "Phone".into(), "android".into(),
+            vec![lower.clone(), upper.clone(), other.clone()]).unwrap();
+        let state = load_state(temp.path(), Some(&derive_state_key(&seed))).unwrap();
+        assert_eq!(state.current_device_id, lower.id);
+        assert_eq!(state.devices.len(), 2);
+        assert_eq!(state.devices.iter().filter(|d| d.current).count(), 1);
+        assert_eq!(state.devices[0].name, "CM400"); assert!(state.devices[0].current);
+        assert!(state.devices.contains(&other));
+        assert!(!device_records_have_aliases(&state.devices));
     }
 
     #[tokio::test]

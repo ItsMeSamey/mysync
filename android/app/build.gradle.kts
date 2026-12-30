@@ -43,7 +43,7 @@ android {
         buildConfigField("String", "BUILTIN_TUNNELS_APP_ID", "\"com.smallthingz.centeral.tunnels\"")
         minSdk = 28
         targetSdk = 37
-        versionCode = 21
+        versionCode = 22
         versionName = "0.1.0"
         ndk {
             abiFilters += centeralAndroidAbi.get()

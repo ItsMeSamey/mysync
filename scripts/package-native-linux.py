@@ -975,6 +975,167 @@ def verify_postlink_v2_original(root: Path, entries: dict, receipt: dict, raw: P
     postlink_v2_source_identity(root/"source-tracked-tree",root/"source-commit-object",receipt)
 
 
+# Successful warm producer; v1/v2 continue to verify their original receipts.
+POSTLINK_V3_RESULTS = {"final-inputs.log","memory-after","memory-before","mounted-before.txt",
+    "normal-metadata.json","normal-release-artifacts.jsonl","normal-release.stderr","peak-after",
+    "pswpout-after","pswpout-before","raw-dynamic.txt","raw-loader.txt","raw-release.json",
+    "raw-sections.txt","raw-version-info.txt","rustc-root-centeral.json","rustc-root-mysync.json",
+    "rustc-wrapper.jsonl","terminal"}
+POSTLINK_V3_PLAN = {"PLAN.md","prior-pins.sha256","retained-artifacts.json","root-commands.json",
+    "normal-wrapper.py","mount.sh","run.sh","verify-mounted.py","verify-retained-host.py",
+    "verify-build.py","verify-archives.py","expected-archives.json","archive-expanded.txt","graph.txt",
+    "graph.stderr","expected-artifacts.json","verify-closure.py","client-exports.txt"}
+POSTLINK_V3_GUARD = {"child-after.json","child-before.json","child-identity.json","child-terminal",
+    "host-samples.jsonl","outer-result.json","unit.log"}
+POSTLINK_RAW_FILES_V3 = POSTLINK_V3_RESULTS | {
+    "producer-actual.sha256","prior-producer-artifacts.jsonl","prior-producer-raw.sha256","source-tracked-tree","source-commit-object",
+    "producer-plan/strict.sha256","source-plan.sha256","guard-plan.sha256","guard-ro.sha256",
+    "prior-focused-actual.sha256","prior-old-strip-actual.sha256"
+} | {"producer-plan/"+n for n in POSTLINK_V3_PLAN} | {"guardian-actual/"+n for n in POSTLINK_V3_GUARD}
+
+
+V3_PRODUCER_PATH="../../resource-compact-normal-warm-status-held.fnrgk6h5"
+V3_ORIGINAL_ROLES={
+    V3_PRODUCER_PATH+"/strict.sha256":("producer-plan/strict.sha256","50b26938ec782124e0cc16ef36aa73ad0b5ac0234af78de75e2b84b7bf64ef89"),
+    "../../resource-compact-normal-release-source-held.7o4m922z/source.sha256":("source-plan.sha256","3ab337184ba6756583d66aa5975e83502b880622d0198d59bf8e16d26d6ee539"),
+    "../../resource-compact-legal-fresh-psi-guardian-held.0f25vt5x/actual-build/actual.sha256":("prior-focused-actual.sha256","6475332ca6ea4120deb5bff6a0624b58a6f663b334c2830ab09a7f806b648be1"),
+    "../../canonical-device-normal-postlink-relocation-held.LhYQtWJp/actual/actual.sha256":("prior-old-strip-actual.sha256","212b0e09557f59e8ef32252da8dc976337813acdd48e83e541f6180e1a8a6bae")
+}
+
+def warm_v3_original_mapping(original: dict) -> dict:
+    """Map only original receipt path classes, never arbitrary same-hash files."""
+    out={};producer_dirs=set()
+    for name,digest in original.items():
+        p=PurePosixPath(name);parts=p.parts
+        require(not p.is_absolute(),"V3 original manifest path form differs")
+        if name=="../strict.sha256":mapped="guard-plan.sha256"
+        elif name=="../actual-preflight/strict.sha256":mapped="guard-ro.sha256"
+        elif name in V3_ORIGINAL_ROLES:
+            mapped,expected_digest=V3_ORIGINAL_ROLES[name]
+            require(digest==expected_digest,"V3 exact original role digest differs")
+            if mapped=="producer-plan/strict.sha256":producer_dirs.add(parts[2])
+        elif len(parts)==5 and parts[4] in POSTLINK_V3_RESULTS and name==V3_PRODUCER_PATH+"/actual/"+parts[4]:
+            mapped=parts[4];producer_dirs.add(parts[2])
+        elif name==V3_PRODUCER_PATH+"/target-upper/release/mysync":
+            mapped="@raw";producer_dirs.add(parts[2])
+        elif len(parts)==1 and parts[0] in POSTLINK_V3_GUARD and name=="./"+parts[0]:mapped="guardian-actual/"+parts[0]
+        else:raise ValueError("V3 unrecognized original receipt row")
+        require(mapped not in out,"V3 duplicate original evidence mapping")
+        out[mapped]=digest
+    expected=POSTLINK_V3_RESULTS | {"producer-plan/strict.sha256","source-plan.sha256","guard-plan.sha256",
+        "guard-ro.sha256","prior-focused-actual.sha256","prior-old-strip-actual.sha256","@raw"} | {
+        "guardian-actual/"+n for n in POSTLINK_V3_GUARD}
+    require(set(out)==expected and len(producer_dirs)==1,"V3 original receipt inventory or producer root differs")
+    return out
+
+
+def verify_postlink_v3_warm(root: Path, entries: dict, receipt: dict, release: dict,
+                            raw: Path, host: Path, row: dict) -> None:
+    check(root/"producer-actual.sha256","c476689b72babdf95ca1420ceadd37fe9ca3dca1d705b5557696272edbd8c302")
+    original=warm_v3_original_mapping(postlink_manifest_rows(root/"producer-actual.sha256"))
+    require(all(v==(sha(raw) if k=="@raw" else entries[k]) for k,v in original.items()),
+            "V3 actual original receipt bytes differ")
+    plan=postlink_manifest_rows(root/"producer-plan/strict.sha256")
+    require(set(plan)==POSTLINK_V3_PLAN and all(plan[n]==entries["producer-plan/"+n] for n in plan),
+            "V3 warm producer plan differs")
+    source_plan=postlink_manifest_rows(root/"source-plan.sha256")
+    require(source_plan.get("tracked-tree")==entries["source-tracked-tree"],"V3 original source tracked-tree evidence differs")
+    original_prior=postlink_manifest_rows(root/"prior-producer-raw.sha256")
+    prior_pins=postlink_manifest_rows(root/"producer-plan/prior-pins.sha256")
+    prior_rows=[v for k,v in prior_pins.items() if PurePosixPath(k).name=="raw.sha256"]
+    require(prior_rows==[entries["prior-producer-raw.sha256"]] and
+        original_prior.get("results/normal-release-artifacts.jsonl")==entries["prior-producer-artifacts.jsonl"],
+        "V3 previous actual dependency producer evidence differs")
+    postlink_v2_source_identity(root/"source-tracked-tree",root/"source-commit-object",receipt)
+    actual=json.loads((root/"raw-release.json").read_text())
+    require(actual["source_commit"]==receipt["source_commit"] and actual["source_tree"]==receipt["source_tree"]
+        and actual["sha256"]==sha(raw) and actual["bytes"]==raw.stat().st_size
+        and actual["actual_artifacts"]==186 and actual["actual_dependency_fresh"]==184
+        and actual["root_nonfresh"]==2 and actual["test_hook_markers_absent"] is True,
+        "V3 actual successful raw release differs")
+    require((root/"terminal").read_text()=="0\n" and (root/"memory-before").read_bytes()==(root/"memory-after").read_bytes()
+        and (root/"peak-after").read_text().splitlines()[1:]==["0","0"],"V3 actual terminal or resource proof differs")
+    guard=json.loads((root/"guardian-actual/outer-result.json").read_text())
+    ident=json.loads((root/"guardian-actual/child-identity.json").read_text())
+    require(guard["transport_status"]==0 and guard["guard_stop"] is None and guard["resource_status"]=="pass"
+        and guard["owner"]==ident and (root/"guardian-actual/child-terminal").read_text()=="0\n"
+        and all(guard[k]=={"LoadState":"not-found","ActiveState":"inactive","InvocationID":"","ControlGroup":""} for k in ("retire0","retire1")),
+        "V3 actual owned guard/retirement differs")
+    require(int((root/"pswpout-after").read_text())-int((root/"pswpout-before").read_text())==80,"V3 actual host swap delta differs")
+    state=ident["state"]
+    group="/user.slice/user-1000.slice/user@1000.service/app.slice/mysync-compact-normal-ztqpyy_4.scope"
+    require(ident["unit"]=="mysync-compact-normal-ztqpyy_4.scope" and ident["pid"]>0
+        and state["ControlGroup"]==group and state["LoadState"]=="loaded" and state["ActiveState"]=="active"
+        and re.fullmatch(r"[0-9a-f]{32}",state["InvocationID"]) is not None and int(state["InvocationID"],16)>0
+        and ident["limits"]=={"RuntimeMaxUSec":1800000000,"TimeoutStopUSec":15000000,"RuntimeRandomizedExtraUSec":0},
+        "V3 actual invocation identity or deadline differs")
+    before=json.loads((root/"guardian-actual/child-before.json").read_text());after=json.loads((root/"guardian-actual/child-after.json").read_text())
+    same=("pid","unit","cgroup","process_cgroup","cpu_affinity","no_new_privs","memory_max","memory_swap_max","cpu_max","pids_max","memory_events")
+    require(all(before[k]==after[k] for k in same) and before["pid"]==ident["pid"] and
+        before["process_cgroup"]=="0::"+ident["state"]["ControlGroup"] and before["cpu_affinity"]=="8" and before["no_new_privs"]=="1"
+        and before["memory_max"]==6*1024**3 and before["memory_swap_max"]==0 and before["cpu_max"]=="100000 100000"
+        and before["unit"]==ident["unit"] and before["cgroup"]=="/sys/fs/cgroup"+group
+        and before["pids_max"]=="512" and set(before["memory_events"])=={"low","high","max","oom","oom_kill","oom_group_kill","sock_throttled"}
+        and all(v==0 for v in before["memory_events"].values()) and before["swap_current"]==before["swap_peak"]==after["swap_current"]==after["swap_peak"]==0
+        and 0<before["memory_peak"]<=after["memory_peak"]<=before["memory_max"],"V3 actual owned before/after resources differ")
+
+    commands=json.loads((root/"producer-plan/root-commands.json").read_text())
+    require(set(commands)=={"centeral","mysync"} and commands==actual["root_commands"],"V3 actual root command identity differs")
+    import shlex
+    tick=chr(96)
+    logs=[shlex.split(l.split(tick,2)[1]) for l in (root/"normal-release.stderr").read_text().splitlines()
+          if "Running "+tick in l and "/toolchain/bin/rustc " in l]
+    require(len(logs)==2 and {tuple(x) for x in logs}=={tuple(["/proof/normal-wrapper.py"]+x) for x in commands.values()},
+        "V3 actual root wrapper commands differ")
+    wrapper=[json.loads(l) for l in (root/"rustc-wrapper.jsonl").read_text().splitlines()]
+    root_logs=[x for x in wrapper if x["kind"]=="normal-root"]
+    require(len(root_logs)==2 and {x["crate"] for x in root_logs}==set(commands) and all(x["argv"]==commands[x["crate"]] for x in root_logs)
+        and len(wrapper)==5
+        and [x["argv"] for x in wrapper if x["kind"]=="metadata-version"]==[["/toolchain/bin/rustc","-vV"]]*2
+        and [x["argv"] for x in wrapper if x["kind"]=="metadata-target"]==[["/toolchain/bin/rustc","-","--crate-name","___","--print=file-names","--crate-type","bin","--crate-type","rlib","--crate-type","dylib","--crate-type","cdylib","--crate-type","staticlib","--crate-type","proc-macro","--print=sysroot","--print=split-debuginfo","--print=crate-name","--print=cfg","-Wwarnings"]],
+        "V3 actual wrapper compiler inventory differs")
+    for n,c in commands.items():
+        require(json.loads((root/("rustc-root-"+n+".json")).read_text())=={"crate":n,"argv":c}
+            and "--test" not in c and "opt-level=3" in c and "codegen-units=8" in c and "strip=debuginfo" in c,
+            "V3 actual effective root command differs")
+    flags={n:["-C "+c[i+1] for i in range(len(c)-1) if c[i]=="-C" and re.fullmatch(r"(?:opt-level=\S+|codegen-units=\S+|(?:linker-plugin-)?lto(?:=\S+)?|strip=\S+|link-arg=-Wl,-z,pack-relative-relocs)",c[i+1])] for n,c in commands.items()}
+    require(flags==release.get("root_rustc_flags") and release.get("cached_dependency_artifacts")==184,"V3 actual root flags or cached count differs")
+    def load_artifacts(path):
+        records=[json.loads(l) for l in path.read_text().splitlines() if l.startswith("{")]
+        require([x.get("success") for x in records if x.get("reason")=="build-finished"]==[True],"V3 Cargo failure")
+        rs=[x for x in records if x.get("reason")=="compiler-artifact"]
+        result={}
+        for x in rs:
+            k=json.dumps([x["package_id"],x["target"]["name"],x["target"]["kind"],x["profile"],sorted(x["features"])],sort_keys=True)
+            require(k not in result and x["filenames"] and len(x["filenames"])==len(set(x["filenames"])),"V3 duplicate Cargo artifact identity")
+            result[k]=x
+        return result
+    new=load_artifacts(root/"normal-release-artifacts.jsonl");old=load_artifacts(root/"prior-producer-artifacts.jsonl")
+    require(len(new)==len(old)==186 and new.keys()==old.keys() and sum(x["fresh"] is True for x in new.values())==184,"V3 exact warm artifact inventory differs")
+    roots=[x for x in new.values() if x["package_id"]=="path+file:///work/centeral#0.1.0" and x["target"]["name"] in ("centeral","mysync")]
+    require(len(roots)==2 and {x["target"]["name"] for x in roots}=={"centeral","mysync"} and row in roots and row["target"]["name"]=="mysync","V3 actual selected root differs")
+    for k,x in new.items():
+        require(x["filenames"]==old[k]["filenames"] and x.get("executable")==old[k].get("executable") and x["fresh"] is (x not in roots),
+                "V3 actual ordered Fresh dependency paths differ")
+    retained=json.loads((root/"producer-plan/retained-artifacts.json").read_text())
+    expected={f.removeprefix("/build/") for x in old.values() for f in x["filenames"]}
+    require(len(retained)==len(expected)==340 and {x["path"] for x in retained}==expected and sum(x["root"] for x in retained)==3
+        and all(HEX.fullmatch(x["sha256"]) is not None for x in retained),"V3 retained artifact hashes differ")
+    require(entries["normal-metadata.json"]==receipt["metadata_sha256"] and entries["producer-plan/graph.txt"]==receipt["production_tree_sha256"]
+        and entries["normal-release-artifacts.jsonl"]==receipt["release_artifacts_sha256"]
+        and entries["raw-loader.txt"]==release.get("raw_loader_sha256") and sha(host)==receipt["native_host_info_sha256"],
+        "V3 source/graph/host receipt differs")
+
+
+def postlink_inventory_schema(relative: set, release_format: str) -> str:
+    if release_format=="mysync.normal-cgu8-final.v3":
+        require(relative==POSTLINK_RAW_FILES_V3,"V3 raw paths/release schema differ")
+        return "v3"
+    require(release_format=="mysync.normal-cgu8-final.v1","Raw compiler release schema differs")
+    require(relative in (POSTLINK_RAW_FILES,POSTLINK_RAW_FILES_V2),"Raw compiler manifest paths differ")
+    return "v2" if relative==POSTLINK_RAW_FILES_V2 else "v1"
+
+
 def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt: dict, row: dict,
                                native_host_info: Path | None) -> None:
     """Bind actual raw compiler manifest without rewriting producer paths."""
@@ -986,7 +1147,21 @@ def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt
     entries=postlink_manifest_rows(manifest)
     relative={name for name in entries if not PurePosixPath(name).is_absolute()}
     absolute=set(entries)-relative
-    v2=relative==POSTLINK_RAW_FILES_V2
+    schema=postlink_inventory_schema(relative,release.get("format"))
+    v2=schema=="v2"
+    v3=schema=="v3"
+    if v3:
+        require(len(absolute)==2 and release.get("format")=="mysync.normal-cgu8-final.v3","V3 raw paths/release schema differ")
+        for name in relative:check(relative_pin(manifest.parent,name),entries[name])
+        rp=[PurePosixPath(n) for n in absolute if PurePosixPath(n).name=="mysync"]
+        hp=[PurePosixPath(n) for n in absolute if PurePosixPath(n).name==".rustc_info.json"]
+        require(len(rp)==len(hp)==1 and ".." not in rp[0].parts and ".." not in hp[0].parts
+            and rp[0].parent.name=="release" and rp[0].parent.parent==hp[0].parent and raw.parent.parent==native_host_info.parent,
+            "V3 raw target path differs")
+        check(raw,entries[str(rp[0])]);check(native_host_info,entries[str(hp[0])])
+        require(entries[str(rp[0])]==release.get("raw_sha256") and entries[str(hp[0])]==receipt["native_host_info_sha256"],"V3 raw/host identity differs")
+        verify_postlink_v3_warm(manifest.parent,entries,receipt,release,raw,native_host_info,row)
+        return
     require((relative==POSTLINK_RAW_FILES or v2) and len(absolute)==2,"Raw compiler manifest paths differ")
     for name in relative:
         check(relative_pin(manifest.parent,name),entries[name])
@@ -1065,7 +1240,7 @@ def verify_postlink_strip(raw: Path, final: Path, proof: dict, release: dict, re
             and proof["raw_sha256"]!=proof["final_sha256"] and proof["raw_bytes"]>proof["final_bytes"]>64
             and receipt["binaries"]["mysync"]=={"sha256":proof["final_sha256"],"bytes":proof["final_bytes"]},
             "Raw/final distinct actual artifact binding differs")
-    require(release.get("format")=="mysync.normal-cgu8-final.v1"
+    require(release.get("format") in ("mysync.normal-cgu8-final.v1","mysync.normal-cgu8-final.v3")
             and release.get("source_commit")==receipt["source_commit"] and release.get("source_tree")==receipt["source_tree"]
             and release.get("raw_executable")==row["executable"] and release.get("raw_sha256")==proof["raw_sha256"]
             and release.get("raw_bytes")==proof["raw_bytes"] and release.get("final_sha256")==proof["final_sha256"]
@@ -1074,7 +1249,7 @@ def verify_postlink_strip(raw: Path, final: Path, proof: dict, release: dict, re
             and release.get("host_info_sha256")==receipt.get("native_host_info_sha256")
             and release.get("features")==receipt.get("selected_features")
             and release.get("actual_cargo_success") is True and release.get("cargo_fresh") is False
-            and release.get("original_wrapper_terminal")==1 and release.get("final_symbols_stripped") is True
+            and release.get("original_wrapper_terminal")== (0 if release.get("format")=="mysync.normal-cgu8-final.v3" else 1) and release.get("final_symbols_stripped") is True
             and release.get("runtime_loadable_bytes_equal") is True
             and isinstance(release.get("raw_manifest_sha256"),str) and HEX.fullmatch(release["raw_manifest_sha256"]) is not None,
             "Actual final profile/source/Cargo receipt differs")

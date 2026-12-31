@@ -223,6 +223,10 @@ strip = "symbols"
 [profile.release.package.centeral-android-bridge]
 codegen-units = 8
 
+# Keep optimized provider codegen bounded, including Android JNI dependencies.
+[profile.release.package.centeral]
+codegen-units = 8
+
 # hypercore_schema only uses pretty-hash for Node display. The published 0.4.1
 # crate depends on the unsound, unmaintained failure crate even though formatting
 # itself is infallible, so keep that tiny surface local instead.

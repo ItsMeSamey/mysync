@@ -298,7 +298,11 @@ pub(super) fn exercise_retained_progress(owner:&ControlReviewedFileOwner){
     progress.observe(receipt("prepared",0),owner,&offer);
     assert!(progress.cancellable());
     progress.observe(receipt("awaiting_acceptance",0),owner,&offer);
+    progress.observe(receipt("sending",0),owner,&offer);
+    progress.observe(receipt("sending",1),owner,&offer);
     progress.observe(receipt("sending",2),owner,&offer);
+    assert_eq!(progress.receipt.as_ref().unwrap().acknowledged,2);
+    assert!(!progress.poisoned);
     assert!(progress.cancellable());
     progress.cancelled=true;
     assert!(!progress.cancellable());

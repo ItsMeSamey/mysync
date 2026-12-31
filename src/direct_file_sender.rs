@@ -670,6 +670,7 @@ impl<A: DirectFileApi> Broker<A> {
         }
         self.record(State::Sending)?;
         let mut digest = TransferDigest::default();
+        let mut last_progress_report: Option<std::time::Instant> = None;
         while digest.bytes() < self.receipt.offer.size {
             let offset = digest.bytes();
             let n = (self.receipt.offer.size - offset).min(PREFERRED_CHUNK_BYTES as u64) as usize;
@@ -688,6 +689,17 @@ impl<A: DirectFileApi> Broker<A> {
                 return Err("Unexpected durable checkpoint".into());
             }
             self.receipt.acknowledged = digest.bytes();
+            // The receiver has already durably checkpointed these bytes. Publish
+            // live progress to the retained observer, not another disk phase.
+            // First ACK is immediate; high-rate transfers need at most 5
+            // intermediate observations per second. Final phases still persist.
+            if let Some(report) = &self.report {
+                let now = std::time::Instant::now();
+                if progress_report_due(last_progress_report, now) {
+                    report(PublicReceipt::from(&self.receipt));
+                    last_progress_report = Some(now);
+                }
+            }
         }
         digest.verify(&self.receipt.offer).map_err(describe)?;
         self.record(State::FinishDispatched)?;
@@ -744,6 +756,12 @@ impl<A: DirectFileApi> Broker<A> {
             }
         }
     }
+}
+
+/// In-memory intermediate observations are independent of durable phase writes.
+/// First checkpoint is always visible; subsequent updates have a 200 ms floor.
+fn progress_report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200))
 }
 
 /// Only local owner status metadata; no endpoint token, source location or
@@ -896,6 +914,20 @@ pub(crate) async fn run_native_direct_file<A: DirectFileApi>(
 pub(crate) mod tests {
     use super::*;
     use centeral_sdk::{file_transfer::TransferBinding, file_transfer_storage::FileReceiver};
+
+    #[test]
+    fn retained_progress_cadence_is_immediate_then_rate_limited_without_sleep() {
+        let start = std::time::Instant::now();
+        let elapsed = |ms| start + Duration::from_millis(ms);
+        assert!(progress_report_due(None, start));
+        assert!(!progress_report_due(Some(start), elapsed(0)));
+        assert!(!progress_report_due(Some(start), elapsed(199)));
+        assert!(progress_report_due(Some(start), elapsed(200)));
+        assert!(!progress_report_due(Some(elapsed(200)), elapsed(399)));
+        assert!(progress_report_due(Some(elapsed(200)), elapsed(400)));
+        assert!(progress_report_due(Some(elapsed(400)), elapsed(1200)));
+    }
+
     use crate::service::loopback_goodput::{GoodputSide, OwnedGoodputPair};
 
     pub(crate) async fn receive_one(client: &Client, root: PathBuf, account: String,
@@ -1142,6 +1174,9 @@ pub(crate) mod tests {
             let original = actor.status();
             assert_eq!(read_exact_status(&actor.receipt_root, &request.account, &request.device,
                 request.peer_added_at, &original.offer.id, &original.scope.device_id)?.status, "unresolved");
+            let observed = Arc::new(std::sync::Mutex::new(Vec::<PublicReceipt>::new()));
+            let captured = observed.clone();
+            actor.observe(Arc::new(move |receipt| captured.lock().unwrap().push(receipt)));
             let (sender, receiver) = tokio::join!(
                 actor.run(),
                 async {
@@ -1153,6 +1188,15 @@ pub(crate) mod tests {
                 }
             );
             sender?; receiver?;
+            {
+                let reports = observed.lock().unwrap();
+                let first = reports.iter().find(|r| r.status == "sending" && r.acknowledged > 0)
+                    .expect("first durable receiver ACK must be observable before completion");
+                assert_eq!(first.acknowledged, PREFERRED_CHUNK_BYTES as u64);
+                assert!(reports.windows(2).all(|rows| rows[0].acknowledged <= rows[1].acknowledged));
+                let last = reports.last().unwrap();
+                assert_eq!((last.status, last.acknowledged), ("completed", 70_001));
+            }
             assert_eq!(actor.status().status, State::Completed);
             assert!(!actor.journal.has_pending().await?);
             assert!(actor.run().await.is_err());
@@ -1165,6 +1209,7 @@ pub(crate) mod tests {
             let journal_path = context.config_dir.join("file-transfers").join(&request.account).join("operations/state.json");
             let original_journal = fs::read(&journal_path).map_err(describe)?;
             let original_entries = fs::read_dir(&original_root).map_err(describe)?.count();
+            assert_eq!(original_entries, 6, "progress must not add durable phase records");
             drop(actor);
             assert_eq!(request.offer_id, original.offer.id);
             let duplicate = Broker::prepare(context.clone(),request.clone(),

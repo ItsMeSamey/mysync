@@ -601,7 +601,7 @@ mod tests {
             incoming.handle_peer_frame(remote, frame(1,500,&peer_key,sealed.clone())).await;
             incoming.handle_peer_frame(remote, frame(2,499,&peer_key,stale)).await;
             incoming.handle_peer_frame(remote, frame(3,501,&blob_key,blob)).await;
-            assert!(!heads.subscription.take_current(&service.state.lock().await));
+            assert!(!heads.subscription.take_current(&*service.state.lock().await));
             assert_eq!(actor.control_read(&target,blob_key,&mut living()).await.unwrap(),Reply::Value(b"chunk".to_vec()));
             // Two actual newer durable heads before the next receipt
             // coalesce, while the subsequent snapshot sees the latest data.
@@ -610,7 +610,7 @@ mod tests {
                 incoming.handle_peer_frame(remote,frame(sequence,counter,&peer_key,sealed)).await;
             }
             assert_eq!(actor.wait_control_heads(&target,&mut living(),&mut heads).await.unwrap(),ControlHeadEvent::Changed);
-            assert!(!heads.subscription.take_current(&service.state.lock().await));
+            assert!(!heads.subscription.take_current(&*service.state.lock().await));
             assert_eq!(actor.control_read(&target,peer_key.clone(),&mut living()).await.unwrap(),Reply::Value(b"latest".to_vec()));
             assert_eq!(
                 actor

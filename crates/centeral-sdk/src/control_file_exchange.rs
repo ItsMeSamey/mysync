@@ -469,7 +469,9 @@ impl ControlFileReceipt {
                 (before.phase, self.phase),
                 (Prepared, AwaitingAcceptance | Unresolved)
                     | (AwaitingAcceptance, Sending | Unresolved)
-                    | (Sending, FinishDispatched | Unresolved)
+                    // Live intermediate acknowledgements are monotonic observations,
+                    // not additional durable phase records.
+                    | (Sending, Sending | FinishDispatched | Unresolved)
                     | (FinishDispatched, ReceiverSavedCleanupPending | Unresolved)
                     | (ReceiverSavedCleanupPending, Completed)
                     | (Unresolved, LocalStoppedRemoteUnconfirmed)
@@ -747,6 +749,42 @@ mod tests {
         let mut duplicate = roster.clone();
         duplicate.devices.push(duplicate.devices[1].clone());
         assert!(duplicate.encode(&local).is_err());
+    }
+
+    #[test]
+    fn live_sending_progress_is_monotonic_and_same_original_only() {
+        let offer = offered();
+        let sending = ControlFileReceipt {
+            offer_id: offer.id.clone(),
+            account: "a".repeat(64),
+            device: "b".repeat(64),
+            size: offer.size,
+            sha256: offer.sha256,
+            acknowledged: 0,
+            phase: ControlFilePhase::Sending,
+        };
+        assert!(sending.size > 1);
+        let progress = ControlFileReceipt { acknowledged: 1, ..sending.clone() };
+        assert!(progress.validate_next(&sending).is_ok());
+        assert!(progress.validate_next(&progress).is_ok());
+        assert!(sending.validate_next(&progress).is_err());
+        let invalid = [
+            ControlFileReceipt { offer_id: "e".repeat(32), ..progress.clone() },
+            ControlFileReceipt { account: "c".repeat(64), ..progress.clone() },
+            ControlFileReceipt { device: "c".repeat(64), ..progress.clone() },
+            ControlFileReceipt { sha256: "c".repeat(64), ..progress.clone() },
+            ControlFileReceipt { size: progress.size + 1, ..progress.clone() },
+            ControlFileReceipt { acknowledged: progress.size + 1, ..progress.clone() },
+            ControlFileReceipt { phase: ControlFilePhase::Completed, acknowledged: progress.size, ..progress.clone() },
+        ];
+        assert!(invalid.iter().all(|next| next.validate_next(&sending).is_err()));
+        let finish = ControlFileReceipt {
+            phase: ControlFilePhase::FinishDispatched,
+            acknowledged: sending.size,
+            ..sending.clone()
+        };
+        assert!(finish.validate_next(&progress).is_ok());
+        assert!(progress.validate_next(&finish).is_err());
     }
 
     #[test]

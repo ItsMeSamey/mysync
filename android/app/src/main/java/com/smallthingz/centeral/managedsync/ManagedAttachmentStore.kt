@@ -111,6 +111,16 @@ internal class ManagedAttachmentStore private constructor(
         return Collections.unmodifiableList(rows)
     }
 
+    @Synchronized fun find(attachmentId: String): ManagedAttachment? {
+        requireOwner()
+        database.rawQuery("SELECT body FROM attachments WHERE attachment_id=?", arrayOf(attachmentId)).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            val row = ManagedAttachment.fromJson(JSONObject(cursor.getString(0)))
+            check(row.attachmentId == attachmentId) { "Application folder identity changed" }
+            return row
+        }
+    }
+
     /** Persist before native approve. A failed/unknown approval keeps this exact reservation. */
     @Synchronized fun reserve(row: ManagedAttachment) {
         require(row.version == 1L && row.phase == ManagedLocalPhase.ApprovalPending &&
@@ -142,7 +152,7 @@ internal class ManagedAttachmentStore private constructor(
         require(expected.request.attachmentId == null || next.request.attachmentId == expected.request.attachmentId)
         require(expected.request.selectedMode == null || next.request.selectedMode == expected.request.selectedMode)
         transaction {
-            check(snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected) {
+            check(find(expected.attachmentId) == expected) {
                 "The application folder changed; refresh before continuing"
             }
             database.execSQL("UPDATE attachments SET body=? WHERE attachment_id=?",
@@ -170,7 +180,7 @@ internal class ManagedAttachmentStore private constructor(
             receipt.operationId == expected.request.operationId && receipt.account == expected.request.intent.expectedAccount &&
             receipt.approvalRevision <= expected.request.revision && receipt.selectedMode == expected.mode)
         transaction {
-            check(snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected)
+            check(find(expected.attachmentId) == expected)
             check(pendingAcknowledgement(expected.attachmentId) == null) { "The previous completion acknowledgement is unresolved" }
             val previous = cycle(expected.attachmentId)
             check(previous == null || previous == receipt) { "A previous folder cycle still needs recovery" }
@@ -212,7 +222,7 @@ internal class ManagedAttachmentStore private constructor(
     @Synchronized fun removeStopped(expected: ManagedAttachment) {
         require(expected.request.status == ManagedSyncStatus.Stopped || expected.request.isUnapprovedTerminal())
         transaction {
-            check(snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected)
+            check(find(expected.attachmentId) == expected)
             check(cycle(expected.attachmentId) == null && pendingAcknowledgement(expected.attachmentId) == null) {
                 "Folder cycle cleanup is not acknowledged"
             }

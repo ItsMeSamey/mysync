@@ -49,6 +49,18 @@ class ManagedAttachmentStoreTest {
         override val syncProviderTransport = SyncProviderTransport { _, _ -> error("No Provider request belongs in root storage") }
     }
 
+    @Test fun lookupChecksTheRequestedIdentity() = fixture { f ->
+        val row = pending()
+        f.store.reserve(row)
+        assertEquals(row, f.store.find(row.attachmentId))
+        val other = "e".repeat(32)
+        assertNull(f.store.find(other))
+        f.database(SQLiteDatabase.OPEN_READWRITE) { db ->
+            db.execSQL("UPDATE attachments SET attachment_id=?", arrayOf(other))
+        }
+        assertThrows(IllegalStateException::class.java) { f.store.find(other) }
+    }
+
     @Test fun reservationPersistsFullRequestAndCannotBeDuplicatedOrRebound() = fixture { f ->
         val row = pending()
         f.store.reserve(row)

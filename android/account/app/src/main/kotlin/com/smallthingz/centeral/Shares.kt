@@ -58,6 +58,14 @@ private class Documents(app: Context) : SQLiteOpenHelper(app, "folder-ids.db", n
     }
 }
 
+private fun SQLiteDatabase.remember(root: String, handle: String, doc: String, parent: String? = null) {
+    execSQL("""
+        INSERT INTO ids(root,handle,doc,parent) VALUES(?,?,?,?)
+        ON CONFLICT(handle) DO UPDATE SET root=excluded.root, doc=excluded.doc, parent=excluded.parent
+        WHERE root IS NOT excluded.root OR doc IS NOT excluded.doc OR parent IS NOT excluded.parent
+    """, arrayOf(root, handle, doc, parent))
+}
+
 internal class Shares(app: Context, private val account: String) {
     private val context = app.applicationContext
     private val resolver = app.contentResolver
@@ -220,7 +228,7 @@ internal class Shares(app: Context, private val account: String) {
             db.beginTransaction()
             try {
                 discovered.forEach { (id, child) ->
-                    db.execSQL("INSERT OR REPLACE INTO ids VALUES(?,?,?,?)", arrayOf(root, id, child, doc))
+                    db.remember(root, id, child, doc)
                 }
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
@@ -329,7 +337,7 @@ internal class Shares(app: Context, private val account: String) {
         require(next != Docs.getTreeDocumentId(tree))
         val handle = handle(root, next)
         if (op != "create" && handle != id) db.delete("ids", "handle=?", arrayOf(id))
-        db.execSQL("INSERT OR REPLACE INTO ids VALUES(?,?,?,?)", arrayOf(root, handle, next, parent))
+        db.remember(root, handle, next, parent)
         return query(tree, root, next, false).getJSONObject(0)
     }
 
@@ -424,7 +432,7 @@ internal class Shares(app: Context, private val account: String) {
                 item.remove("digestVersion")
             if (canTrash && item.optBoolean("delete")) item.put("trash", true)
             val child = handle(root, path)
-            db.execSQL("INSERT OR REPLACE INTO ids(root,handle,doc) VALUES(?,?,?)", arrayOf(root, child, path))
+            db.remember(root, child, path)
             if (item.getString("mime") != Doc.MIME_TYPE_DIR) {
                 val ext = item.getString("name").substringAfterLast('.', "").lowercase()
                 android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { item.put("mime", it) }

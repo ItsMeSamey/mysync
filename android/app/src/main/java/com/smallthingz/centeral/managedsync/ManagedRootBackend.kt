@@ -95,7 +95,7 @@ internal class ManagedRootBackend(context: Context) : SyncRootReservationBackend
     @Synchronized fun stageJoinedRemoval(row: ManagedAttachment) {
         check((row.request.status == ManagedSyncStatus.Stopped || row.request.isUnapprovedTerminal()) &&
             ready().cycle(row.attachmentId) == null && ready().pendingAcknowledgement(row.attachmentId) == null)
-        check(ready().snapshot().singleOrNull { it.attachmentId == row.attachmentId } == row)
+        check(ready().find(row.attachmentId) == row)
         val previous = settled.putIfAbsent(row.attachmentId, row)
         check(previous == null || previous == row) { "A different joined removal is already staged" }
     }

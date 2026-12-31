@@ -92,7 +92,7 @@ internal class ManagedSyncRuntime internal constructor(
             expected.request.intent.expectedAccount == binding.account &&
             expected.request.status == ManagedSyncStatus.Approved && expected.phase == ManagedLocalPhase.Active &&
             expected.request.attachmentId == expected.attachmentId && expected.request.selectedMode == expected.mode &&
-            store.snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected) {
+            store.find(expected.attachmentId) == expected) {
             "The approved folder or its owner changed. Refresh before checking a device."
         }
     }
@@ -240,7 +240,7 @@ internal class ManagedSyncRuntime internal constructor(
         control.withLock { withContext(Dispatchers.IO) {
             admission(expected.request.appId)
             check(managedFolderAccessEligible(binding, expected) &&
-                store.snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected) {
+                store.find(expected.attachmentId) == expected) {
                 "The saved folder changed. Refresh before reviewing access."
             }
             check(running?.second?.isCompleted != false) { "Wait for the current folder operation before changing access." }
@@ -250,7 +250,7 @@ internal class ManagedSyncRuntime internal constructor(
         control.withLock { withContext(Dispatchers.IO) {
             admission(expected.request.appId)
             check(expected.request.intent.expectedAccount == binding.account &&
-                store.snapshot().singleOrNull { it.attachmentId == expected.attachmentId } == expected) {
+                store.find(expected.attachmentId) == expected) {
                 "The saved folder changed. Refresh before reviewing preserved copies."
             }
             check(running?.second?.isCompleted != false) { "Wait for the current folder operation before reviewing copies." }
@@ -296,7 +296,7 @@ internal class ManagedSyncRuntime internal constructor(
                 // native Finish/ACK and foreground release have actually returned.
                 joinRunning(saved.attachmentId)
                 admission(saved.request.appId)
-                val row = store.snapshot().single { it.attachmentId == saved.attachmentId }
+                val row = checkNotNull(store.find(saved.attachmentId))
                 require(row.request.intent == saved.request.intent && row.request.appId == saved.request.appId &&
                     row.request.operationId == saved.request.operationId)
                 check(unfinished == null && store.cycle(row.attachmentId) == null &&
@@ -324,7 +324,7 @@ internal class ManagedSyncRuntime internal constructor(
                 }
                 withContext(NonCancellable) {
                     try {
-                        val row = store.snapshot().single { it.attachmentId == saved.attachmentId }
+                        val row = checkNotNull(store.find(saved.attachmentId))
                         check(row.request.intent == saved.request.intent && row.request.appId == saved.request.appId &&
                             row.request.operationId == saved.request.operationId)
                         store.update(row, row.copy(phase = ManagedLocalPhase.NeedsReview, version = row.version + 1,
@@ -370,7 +370,7 @@ internal class ManagedSyncRuntime internal constructor(
             // A completed task has finished its store commit. Never snapshot its row while
             // it is still running and then admit that stale snapshot just after it completes.
             if (running?.second?.isCompleted == false) return@withContext ManagedInitialSync.DeferredBusy
-            val row = store.snapshot().singleOrNull { it.attachmentId == expected.attachmentId }
+            val row = store.find(expected.attachmentId)
                 ?: return@withContext ManagedInitialSync.ObservedChanged
             if (row != expected) return@withContext ManagedInitialSync.ObservedChanged
             if (startCycle(row, explicitRetry = false, deferIfBusy = true) == null)
@@ -393,13 +393,13 @@ internal class ManagedSyncRuntime internal constructor(
                 admission()
                 if (running?.second?.isCompleted == false) {
                     // This snapshot is only an ownership check and is never used to start work.
-                    val blockedRow = store.snapshot().single { it.attachmentId == id }
+                    val blockedRow = checkNotNull(store.find(id))
                     admission(blockedRow.request.appId)
                     check(blockedRow.request.intent.expectedAccount == binding.account)
                     if (scheduled) return@withContext null
                     error("Another application folder is still running")
                 }
-                val row = store.snapshot().single { it.attachmentId == id }
+                val row = checkNotNull(store.find(id))
                 admission(row.request.appId)
                 if (scheduled && (row.phase != ManagedLocalPhase.Active || row.request.status != ManagedSyncStatus.Approved))
                     return@withContext null
@@ -443,7 +443,7 @@ internal class ManagedSyncRuntime internal constructor(
                 fault = failure
                 withContext(NonCancellable + Dispatchers.IO) {
                     try {
-                        val current = store.snapshot().single { it.attachmentId == row.attachmentId }
+                        val current = checkNotNull(store.find(row.attachmentId))
                         store.update(current, current.copy(version = current.version + 1,
                             phase = ManagedLocalPhase.NeedsReview, lastSyncError = failure.diagnostic()))
                     } catch (saveFailure: Throwable) { failure.addDistinct(saveFailure) }
@@ -489,7 +489,7 @@ internal class ManagedSyncRuntime internal constructor(
         var retained = false
         try {
             admission(row.request.appId)
-            check(store.snapshot().singleOrNull { it.attachmentId == row.attachmentId } == row)
+            check(store.find(row.attachmentId) == row)
             // Blocking completion is on IO. Cancellation cannot discard an in-flight promotion token.
             foregroundLease = foreground.acquireDataSync().get()
             currentCoroutineContext().ensureActive()
@@ -538,7 +538,7 @@ internal class ManagedSyncRuntime internal constructor(
                 if (cleanupFailure == null) cleanupFailure = failure else cleanupFailure.addDistinct(failure)
             }
             try {
-                val current = store.snapshot().single { it.attachmentId == row.attachmentId }
+                val current = checkNotNull(store.find(row.attachmentId))
                 check(current == row)
                 val error = syncFailure?.diagnostic() ?: cleanupFailure?.diagnostic()
                 // Only a fully closed cycle records success; resume/recovery and later errors
@@ -562,7 +562,7 @@ internal class ManagedSyncRuntime internal constructor(
         cancelPeerCheck()
         admission()
         joinRunning(id)
-        val row = store.snapshot().single { it.attachmentId == id }
+        val row = checkNotNull(store.find(id))
         check(store.cycle(id) == null && store.pendingAcknowledgement(id) == null) {
             "Finish the actual folder cycle cleanup before pausing"
         }
@@ -573,7 +573,7 @@ internal class ManagedSyncRuntime internal constructor(
 
     suspend fun resume(id: String): ManagedAttachment = control.withLock { withContext(Dispatchers.IO) {
         cancelPeerCheck()
-        val row = store.snapshot().single { it.attachmentId == id }
+        val row = checkNotNull(store.find(id))
         admission(row.request.appId)
         check(row.request.status == ManagedSyncStatus.Paused && store.cycle(id) == null && store.pendingAcknowledgement(id) == null)
         val resumed = native.resume(row.request, row.mode)
@@ -589,7 +589,7 @@ internal class ManagedSyncRuntime internal constructor(
         cancelPeerCheck()
         joinRunning()
         check(cleanupForeground.isActive()) { "The Provider foreground service is unavailable" }
-        var row = store.snapshot().single { it.attachmentId == id }
+        var row = checkNotNull(store.find(id))
         check(row.request.intent.expectedAccount == binding.account)
         var lease: TransferDataSyncLease? = null
         try {
@@ -756,7 +756,7 @@ internal class ManagedSyncRuntime internal constructor(
         cancelPeerCheck()
         joinRunning(id)
         check(!native.hasUncertainCommand()) { "Reconcile the original native command before removing this folder" }
-        var row = store.snapshot().single { it.attachmentId == id }
+        var row = checkNotNull(store.find(id))
         check(row.request.intent.expectedAccount == binding.account && store.cycle(id) == null &&
             store.pendingAcknowledgement(id) == null) {
             "Folder cleanup requires its original account and acknowledged cycle"

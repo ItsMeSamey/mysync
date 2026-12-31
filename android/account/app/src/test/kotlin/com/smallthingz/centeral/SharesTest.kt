@@ -58,6 +58,26 @@ class SharesTest {
         assertEquals("trash", roots().getJSONObject(0).getString("id"))
     }
 
+    @Test fun listingKeepsUnchangedMappingsAndRepairsMissingParents() {
+        provider.attachInfo(app, ProviderInfo().apply { authority = "local.fixture" })
+        ShadowContentResolver.registerProviderInternal("local.fixture", provider)
+        val shares = Shares(app, account)
+        shares.add(local)
+        val root = (shares.answer(JSONObject().put("op", "roots")) as JSONArray).getJSONObject(0).getString("id")
+        fun listFiles() = shares.answer(JSONObject().put("op", "list").put("id", root))
+        listFiles()
+        app.openOrCreateDatabase("folder-ids.db", Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("CREATE TRIGGER no_insert AFTER INSERT ON ids BEGIN SELECT RAISE(ABORT,'replacement'); END")
+            db.execSQL("CREATE TRIGGER no_update AFTER UPDATE ON ids BEGIN SELECT RAISE(ABORT,'rewrite'); END")
+            listFiles()
+            db.execSQL("DROP TRIGGER no_update")
+            db.execSQL("DROP TRIGGER no_insert")
+            db.execSQL("UPDATE ids SET parent=NULL")
+            listFiles()
+            assertEquals("root", db.compileStatement("SELECT parent FROM ids").use { it.simpleQueryForString() })
+        }
+    }
+
     @Test fun thumbnailMetadataReadOnlyAndStaleReceipt() {
         provider.attachInfo(app,ProviderInfo().apply { authority="local.fixture" })
         ShadowContentResolver.registerProviderInternal("local.fixture",provider)

@@ -1156,5 +1156,19 @@ class WarmV3OriginalMappingTests(unittest.TestCase):
         with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
 
 
+class WarmV4CurrentMappingTests(unittest.TestCase):
+    def test_exact_current_ordinary_guard_manifest_roles(self):
+        rows={k:"a"*64 for k in native.POSTLINK_V4_RESULTS|{"../guardian.sha256","target-upper/release/mysync"}}
+        out=native.warm_v4_original_mapping(rows)
+        self.assertEqual(out["producer-plan/guardian.sha256"],"a"*64)
+        self.assertEqual(out["@raw"],"a"*64)
+        self.assertEqual(set(out),native.POSTLINK_V4_RESULTS|{"producer-plan/guardian.sha256","@raw"})
+        self.assertEqual(native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V4,"mysync.normal-cgu8-final.v4"),"v4")
+        for changed in ({**rows,"../alternate":"a"*64},{k:v for k,v in rows.items() if k!="raw-release.json"},
+                        {**{k:v for k,v in rows.items() if k!="../guardian.sha256"},"guardian.sha256":"a"*64}):
+            with self.assertRaises(ValueError):native.warm_v4_original_mapping(changed)
+        with self.assertRaises(ValueError):
+            native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V3,"mysync.normal-cgu8-final.v4")
+
 if __name__ == "__main__":
     unittest.main()

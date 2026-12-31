@@ -58,6 +58,33 @@ class SharesTest {
         assertEquals("trash", roots().getJSONObject(0).getString("id"))
     }
 
+    @Test fun legacyHandleResolvesBeforeRelistingAndRemovalOnlyClearsItsRoot() {
+        provider.attachInfo(app, ProviderInfo().apply { authority = "local.fixture" })
+        ShadowContentResolver.registerProviderInternal("local.fixture", provider)
+        val shares = Shares(app, account)
+        shares.add(local)
+        val root = shares.local().getJSONObject(0).getString("id")
+        val suffix = "7bRlYkKR5AU8bF6kt-syDex3PhClfSa5Xc8FZPjjEPg" // SHA-256 of "note"
+        val id = "${root}_$suffix"
+        app.openOrCreateDatabase("folder-ids.db", Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("CREATE TABLE ids (root TEXT, handle TEXT PRIMARY KEY, doc TEXT NOT NULL, parent TEXT)")
+            db.execSQL("INSERT INTO ids VALUES(?,?,'note','root'),('other',?,'note',NULL)", arrayOf(root, id, "other_$suffix"))
+            db.version = 2
+        }
+        val stat = shares.answer(JSONObject().put("op", "stat").put("id", id)) as JSONObject
+        assertEquals(id, stat.getString("id"))
+        shares.remove(root)
+        app.openOrCreateDatabase("folder-ids.db", Context.MODE_PRIVATE, null).use { db ->
+            assertEquals(3, db.version)
+            db.rawQuery("SELECT root,suffix FROM ids", null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals("other", it.getString(0))
+                assertEquals(suffix, it.getString(1))
+                assertFalse(it.moveToNext())
+            }
+        }
+    }
+
     @Test fun listingKeepsUnchangedMappingsAndRepairsMissingParents() {
         provider.attachInfo(app, ProviderInfo().apply { authority = "local.fixture" })
         ShadowContentResolver.registerProviderInternal("local.fixture", provider)

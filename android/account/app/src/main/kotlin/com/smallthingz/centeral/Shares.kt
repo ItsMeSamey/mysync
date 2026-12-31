@@ -49,21 +49,41 @@ private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, D
 
 // Android document grants may outlive the provider process. Keep the mapping
 // private, scoped to the random share ID and erase it when the grant is removed.
-private class Documents(app: Context) : SQLiteOpenHelper(app, "folder-ids.db", null, 2) {
+private class Documents(app: Context) : SQLiteOpenHelper(app, "folder-ids.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE ids (root TEXT, handle TEXT PRIMARY KEY, doc TEXT NOT NULL, parent TEXT)")
+        db.execSQL("""
+            CREATE TABLE ids (root TEXT NOT NULL, suffix TEXT NOT NULL, doc TEXT NOT NULL, parent TEXT,
+                PRIMARY KEY(root,suffix)) WITHOUT ROWID
+        """)
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
         if (old < 2) db.execSQL("ALTER TABLE ids ADD COLUMN parent TEXT")
+        db.execSQL("ALTER TABLE ids RENAME TO old_ids")
+        onCreate(db)
+        // A mismatched prefix yields NULL and rolls back the entire SQLiteOpenHelper upgrade.
+        db.execSQL("""
+            INSERT INTO ids(root,suffix,doc,parent)
+            SELECT root, CASE WHEN substr(handle,1,length(root)+1) = root || '_'
+                THEN substr(handle,length(root)+2) END, doc, parent FROM old_ids
+        """)
+        db.execSQL("DROP TABLE old_ids")
     }
 }
 
-private fun SQLiteDatabase.remember(root: String, handle: String, doc: String, parent: String? = null) {
+private fun suffix(root: String, id: String): String {
+    require(id.startsWith(root) && id.getOrNull(root.length) == '_')
+    return id.substring(root.length + 1)
+}
+
+private fun SQLiteDatabase.forget(root: String, id: String) =
+    delete("ids", "root=? AND suffix=?", arrayOf(root, suffix(root, id)))
+
+private fun SQLiteDatabase.remember(root: String, suffix: String, doc: String, parent: String? = null) {
     execSQL("""
-        INSERT INTO ids(root,handle,doc,parent) VALUES(?,?,?,?)
-        ON CONFLICT(handle) DO UPDATE SET root=excluded.root, doc=excluded.doc, parent=excluded.parent
-        WHERE root IS NOT excluded.root OR doc IS NOT excluded.doc OR parent IS NOT excluded.parent
-    """, arrayOf(root, handle, doc, parent))
+        INSERT INTO ids(root,suffix,doc,parent) VALUES(?,?,?,?)
+        ON CONFLICT(root,suffix) DO UPDATE SET doc=excluded.doc, parent=excluded.parent
+        WHERE doc IS NOT excluded.doc OR parent IS NOT excluded.parent
+    """, arrayOf(root, suffix, doc, parent))
 }
 
 internal class Shares(app: Context, private val account: String) {
@@ -184,9 +204,9 @@ internal class Shares(app: Context, private val account: String) {
     }
 
     // Only IDs returned by the selected tree's provider enter the lookup table.
-    private fun handle(root: String, doc: String): String {
+    private fun digestId(doc: String): String {
         val hash = MessageDigest.getInstance("SHA-256").digest(doc.toByteArray())
-        return root + "_" + Base64.encodeToString(hash, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        return Base64.encodeToString(hash, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     }
 
     private fun query(tree: Uri, root: String, doc: String, list: Boolean): JSONArray {
@@ -196,6 +216,7 @@ internal class Shares(app: Context, private val account: String) {
         val editable = JSONObject(grant).optBoolean("writable")
         val result = JSONArray()
         val discovered = mutableMapOf<String, String>()
+        val treeRoot = Docs.getTreeDocumentId(tree)
         resolver.query(uri, columns, null, null, null)!!.use { rows ->
             check(!rows.extras.getBoolean(Docs.EXTRA_LOADING))
             val modified=rows.getColumnIndex(Doc.COLUMN_LAST_MODIFIED)
@@ -203,8 +224,11 @@ internal class Shares(app: Context, private val account: String) {
                 check(result.length() < 1024)
                 val child = rows.getString(0)
                 require(list || child == doc)
-                val id = if (child == Docs.getTreeDocumentId(tree)) root else handle(root, child)
-                if (list && id != root) discovered[id] = child
+                val id = if (child == treeRoot) root else {
+                    val suffix = digestId(child)
+                    if (list) discovered[suffix] = child
+                    "${root}_$suffix"
+                }
                 val item = JSONObject().put("id", id).put("name", rows.getString(1))
                     .put("mime", rows.getString(2) ?: "application/octet-stream")
                 val flags = rows.getInt(4)
@@ -227,8 +251,8 @@ internal class Shares(app: Context, private val account: String) {
             val db = documents.writableDatabase
             db.beginTransaction()
             try {
-                discovered.forEach { (id, child) ->
-                    db.remember(root, id, child, doc)
+                discovered.forEach { (suffix, child) ->
+                    db.remember(root, suffix, child, doc)
                 }
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
@@ -279,7 +303,7 @@ internal class Shares(app: Context, private val account: String) {
 
     private fun resolve(root: String, id: String, tree: Uri): Pair<String, String?> {
         if (id == root) return Docs.getTreeDocumentId(tree) to null
-        return documents.readableDatabase.rawQuery("SELECT doc,parent FROM ids WHERE root=? AND handle=?", arrayOf(root, id))
+        return documents.readableDatabase.rawQuery("SELECT doc,parent FROM ids WHERE root=? AND suffix=?", arrayOf(root, suffix(root, id)))
             .use { require(it.moveToFirst()); it.getString(0) to it.getString(1) }
     }
 
@@ -323,7 +347,7 @@ internal class Shares(app: Context, private val account: String) {
             "delete" -> {
                 require(item.getBoolean("delete"))
                 check(Docs.deleteDocument(resolver, uri))
-                db.delete("ids", "handle=?", arrayOf(id))
+                db.forget(root, id)
                 return JSONObject().put("ok", true)
             }
             "truncate", "write" -> {
@@ -335,9 +359,9 @@ internal class Shares(app: Context, private val account: String) {
         require(updated != null && updated.authority == tree.authority)
         val next = Docs.getDocumentId(updated)
         require(next != Docs.getTreeDocumentId(tree))
-        val handle = handle(root, next)
-        if (op != "create" && handle != id) db.delete("ids", "handle=?", arrayOf(id))
-        db.remember(root, handle, next, parent)
+        val suffix = digestId(next)
+        if (op != "create" && "${root}_$suffix" != id) db.forget(root, id)
+        db.remember(root, suffix, next, parent)
         return query(tree, root, next, false).getJSONObject(0)
     }
 
@@ -360,7 +384,7 @@ internal class Shares(app: Context, private val account: String) {
         val db = documents.writableDatabase
         fun node(id: String): String {
             if (id == root) return "$binding/"
-            return db.rawQuery("SELECT doc FROM ids WHERE root=? AND handle=?", arrayOf(root, id))
+            return db.rawQuery("SELECT doc FROM ids WHERE root=? AND suffix=?", arrayOf(root, suffix(root, id)))
                 .use { require(it.moveToFirst()); it.getString(0) }
         }
         val id = request.getString("id")
@@ -382,7 +406,7 @@ internal class Shares(app: Context, private val account: String) {
             val stat = android.system.Os.lstat(file.path)
             check("${stat.st_dev}:${stat.st_ino}" == path.substringBefore('/'))
             SharedTrash.trash(context, file)
-            db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
+            db.forget(root, id)
             return@synchronized JSONObject().put("ok", true)
         }
         if(request.getString("op")=="digest") {
@@ -431,13 +455,13 @@ internal class Shares(app: Context, private val account: String) {
                 !java.io.File(context.applicationInfo.nativeLibraryDir,"libcenteral-folders.so").canExecute())
                 item.remove("digestVersion")
             if (canTrash && item.optBoolean("delete")) item.put("trash", true)
-            val child = handle(root, path)
+            val child = digestId(path)
             db.remember(root, child, path)
             if (item.getString("mime") != Doc.MIME_TYPE_DIR) {
                 val ext = item.getString("name").substringAfterLast('.', "").lowercase()
                 android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { item.put("mime", it) }
             }
-            return item.put("id", child)
+            return item.put("id", "${root}_$child")
         }
         val op = request.getString("op")
         if (op == "list") {
@@ -450,7 +474,7 @@ internal class Shares(app: Context, private val account: String) {
             entries
         } else {
             val item = JSONObject(wire)
-            if (op == "delete" || op == "rename") db.delete("ids", "root=? AND handle=?", arrayOf(root, id))
+            if (op == "delete" || op == "rename") db.forget(root, id)
             if (item.has("node")) export(item) else item
         }
     }
@@ -523,7 +547,7 @@ internal class Shares(app: Context, private val account: String) {
                 val check = JSONObject().put("binding",grant.getString("binding")).put("trashPaths",paths)
                 val allowed = runCatching { JSONArray(context.publicVolume(key,true,check,true)) }.getOrNull() ?: continue
                 batch.forEachIndexed { index, item ->
-                    if (allowed.optBoolean(index)) entries[handle("trash", root + item.id)] = item
+                    if (allowed.optBoolean(index)) entries["trash_${digestId(root + item.id)}"] = item
                 }
             }
         }

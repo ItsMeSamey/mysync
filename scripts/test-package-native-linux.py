@@ -360,7 +360,7 @@ class NativePackageTests(unittest.TestCase):
                          "metadata_sha256":native.sha(record/"normal-metadata.json"),
                          "production_tree_sha256":native.sha(record/"normal-feature-tree.txt"),
                          "release_artifacts_sha256":native.sha(record/"normal-release-artifacts.jsonl")}
-                release={"raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
+                release={"format":"mysync.normal-cgu8-final.v1","raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
                          "final_build_id":"a"*40,"profile_override":actual["profile_override"],"root_rustc_flags":flags,
                          "cached_dependency_artifacts":184}
                 return receipt,release
@@ -437,7 +437,7 @@ class NativePackageTests(unittest.TestCase):
                          "post_link_raw_manifest_sha256":native.sha(manifest),"native_host_info_sha256":native.sha(host),
                          "metadata_sha256":native.sha(record/"normal-metadata.json"),"production_tree_sha256":native.sha(record/"normal-feature-tree.txt"),
                          "release_artifacts_sha256":native.sha(record/"normal-release-artifacts.jsonl")}
-                release={"raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
+                release={"format":"mysync.normal-cgu8-final.v1","raw_manifest_sha256":native.sha(manifest),"raw_sha256":native.sha(raw),"raw_bytes":raw.stat().st_size,
                          "final_build_id":"a"*40,"profile_override":actual["profile_override"],"root_rustc_flags":flags,"cached_dependency_artifacts":0}
                 return receipt,release
             def verify(receipt,release):
@@ -1083,6 +1083,55 @@ class AccountUiRetainedTests(unittest.TestCase):
             data=json.loads(oldfile.read_text());data["pkgrel"]=7;oldfile.write_text(json.dumps(data))
             wrong=copy.deepcopy(receipt);wrong["retained_package"]["manifest_sha256"]=native.sha(oldfile)
             with self.assertRaises(ValueError):native.retained_notice_proof(root,wrong)
+
+
+class WarmV3OriginalMappingTests(unittest.TestCase):
+    def fixture(self):
+        digest="ab"*32;root=native.V3_PRODUCER_PATH
+        rows={"../strict.sha256":digest,"../actual-preflight/strict.sha256":digest,
+            **{k:v[1] for k,v in native.V3_ORIGINAL_ROLES.items()},
+            root+"/target-upper/release/mysync":digest}
+        rows.update({root+"/actual/"+x:digest for x in native.POSTLINK_V3_RESULTS})
+        rows.update({("./"+x):digest for x in native.POSTLINK_V3_GUARD})
+        return rows
+    def test_exact_original_warm_mapping(self):
+        rows=self.fixture();mapped=native.warm_v3_original_mapping(rows)
+        self.assertEqual(mapped["@raw"],"ab"*32)
+        self.assertEqual(len(mapped),33)
+    def test_missing_and_extra_original_rows_refused(self):
+        rows=self.fixture()
+        for key in (native.V3_PRODUCER_PATH+"/actual/terminal","../strict.sha256"):
+            bad=rows.copy();del bad[key]
+            with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+        bad=rows.copy();bad[native.V3_PRODUCER_PATH+"/actual/extra.log"]="ab"*32
+        with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+    def test_duplicate_role_and_cross_producer_refused(self):
+        rows=self.fixture();bad=rows.copy();bad["../../other/strict.sha256"]="ab"*32
+        with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+        bad=rows.copy();del bad[native.V3_PRODUCER_PATH+"/actual/terminal"];bad["../../other/actual/terminal"]="ab"*32
+        with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+    def test_original_role_path_aliases_refused(self):
+        rows=self.fixture();root=native.V3_PRODUCER_PATH
+        for normal,alias in ((root+"/actual/terminal",root+"/actual//terminal"),
+            (root+"/actual/terminal",root+"/actual/./terminal"),("./child-terminal","child-terminal")):
+            bad=rows.copy();bad[alias]=bad.pop(normal)
+            with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+    def test_exact_role_digest_and_cross_schema_refused(self):
+        rows=self.fixture()
+        for key in native.V3_ORIGINAL_ROLES:
+            bad=rows.copy();bad[key]="00"*32
+            with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+        old="mysync.normal-cgu8-final.v1";new="mysync.normal-cgu8-final.v3"
+        for inventory,expected in ((native.POSTLINK_RAW_FILES,"v1"),(native.POSTLINK_RAW_FILES_V2,"v2")):
+            self.assertEqual(native.postlink_inventory_schema(inventory,old),expected)
+            with self.assertRaises(ValueError):native.postlink_inventory_schema(inventory,new)
+        self.assertEqual(native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V3,new),"v3")
+        with self.assertRaises(ValueError):native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V3,old)
+    def test_absolute_and_unknown_prior_role_refused(self):
+        rows=self.fixture();bad=rows.copy();bad["/tmp/raw"]="ab"*32
+        with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
+        bad=rows.copy();del bad[next(k for k,v in native.V3_ORIGINAL_ROLES.items() if v[0]=="prior-focused-actual.sha256")];bad["../../prior-focused/unknown/actual.sha256"]="ab"*32
+        with self.assertRaises(ValueError):native.warm_v3_original_mapping(bad)
 
 
 if __name__ == "__main__":

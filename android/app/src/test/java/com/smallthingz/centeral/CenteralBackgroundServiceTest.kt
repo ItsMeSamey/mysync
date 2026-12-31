@@ -323,6 +323,47 @@ class CenteralBackgroundServiceTest {
         assertFalse(service.sessions.single().isActive())
     }
 
+    @Test fun localIntegrationsFollowExactServiceOwnerAndGeneration() {
+        val controller = createService()
+        val service = controller.get()
+        assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 1))
+        assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 2))
+        assertEquals(listOf(ProviderLocalIntegrationKind.Keyboard, ProviderLocalIntegrationKind.Passwords,
+            ProviderLocalIntegrationKind.ResourceWake, ProviderLocalIntegrationKind.MyFmUpload,
+            ProviderLocalIntegrationKind.TypedResources, ProviderLocalIntegrationKind.MyFmDemand), service.localStarts)
+        val owners = listOf("Keyboard", "Passwords", "ResourceWake", "MyFmUpload",
+            "typed-fm", "typed-control", "typed-mail", "typed-keyboard", "MyFmDemand")
+        assertEquals(owners, service.localOwners)
+        service.emitState(authenticated())
+        service.emitState(authenticated().copy(accountGeneration = 5, revision = 3))
+        service.emitState(AccountOperationState(identity = Identity(false), accountGeneration = 6, revision = 4))
+        val expected = listOf(ACCOUNT to 4L, ACCOUNT to 5L, null to 6L).flatMap { (id, generation) ->
+            owners.map { Triple(it, id, generation) }
+        }
+        assertEquals(expected, service.localAccountChanges)
+        assertTrue(service.localCloses.isEmpty())
+        controller.destroy(); controllers.remove(controller)
+        assertEquals(listOf("Keyboard", "ResourceWake", "MyFmDemand", "typed-keyboard", "typed-mail",
+            "typed-control", "typed-fm", "Passwords", "MyFmUpload"), service.localCloses)
+        service.emitState(authenticated(), observer = 0) // retired service callback cannot publish again
+        assertEquals(expected, service.localAccountChanges)
+    }
+
+    @Test fun partialLocalIntegrationStartupClosesAdmittedOwnersExactlyOnce() {
+        val controller = createService()
+        val service = controller.get()
+        service.rejectLocalStart = ProviderLocalIntegrationKind.MyFmUpload
+        assertEquals(Service.START_NOT_STICKY, service.onStartCommand(null, 0, 1))
+        assertEquals(listOf(ProviderLocalIntegrationKind.Keyboard, ProviderLocalIntegrationKind.Passwords,
+            ProviderLocalIntegrationKind.ResourceWake, ProviderLocalIntegrationKind.MyFmUpload), service.localStarts)
+        assertEquals(listOf("Keyboard", "Passwords", "ResourceWake"), service.localOwners)
+        assertTrue(service.observerRequests.isEmpty())
+        assertTrue(service.localAccountChanges.isEmpty())
+        assertEquals(listOf("Keyboard", "ResourceWake", "Passwords"), service.localCloses)
+        controller.destroy(); controllers.remove(controller)
+        assertEquals(listOf("Keyboard", "ResourceWake", "Passwords"), service.localCloses)
+    }
+
     private fun authenticated() = AccountOperationState(identity = Identity(true, ACCOUNT), accountGeneration = 4, revision = 2)
     private fun failedBootstrap() = AccountOperationState(identity = Identity(false), error = "endpoint write failed",
         bootstrapError = "endpoint write failed", accountGeneration = 1, revision = 2)
@@ -358,6 +399,11 @@ class CenteralBackgroundServiceTest {
         var lanReadyCalls=0
         val lanAccounts=mutableListOf<Pair<String?,Long>>()
         var afterInitialization: (() -> Unit)? = null
+        internal val localStarts = mutableListOf<ProviderLocalIntegrationKind>()
+        internal val localOwners = mutableListOf<String>()
+        internal val localAccountChanges = mutableListOf<Triple<String, String?, Long>>()
+        internal val localCloses = mutableListOf<String>()
+        internal var rejectLocalStart: ProviderLocalIntegrationKind? = null
         internal val sessions = mutableListOf<TransferForegroundSession>()
         internal val retiredSessions = mutableListOf<TransferForegroundSession>()
         val listenCalls = mutableListOf<Pair<String, Long>>()
@@ -370,6 +416,24 @@ class CenteralBackgroundServiceTest {
                 override fun accountChanged(account:String?,generation:Long){lanAccounts+=account to generation}
                 override fun providerReady(){lanReadyCalls++}
                 override fun close(){lanCloses++}
+            }
+        }
+        internal override fun startLocalIntegration(kind: ProviderLocalIntegrationKind): List<ProviderLocalIntegrationSession> {
+            localStarts += kind
+            check(kind != rejectLocalStart) { "Synthetic local integration startup failed" }
+            val labels = if (kind == ProviderLocalIntegrationKind.TypedResources)
+                listOf("typed-fm", "typed-control", "typed-mail", "typed-keyboard") else listOf(kind.name)
+            return labels.map { label ->
+                localOwners += label
+                var closed = false
+                ProviderLocalIntegrationSession({ account, generation ->
+                    check(!closed) { "Account published after local owner retirement" }
+                    localAccountChanges += Triple(label, account, generation)
+                }, {
+                    check(!closed) { "Local owner retired twice" }
+                    closed = true
+                    localCloses += label
+                })
             }
         }
         internal override fun observeTransferAccount(reconcile: Boolean,

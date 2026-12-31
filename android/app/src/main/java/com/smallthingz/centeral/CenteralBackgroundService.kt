@@ -19,6 +19,17 @@ import com.smallthingz.centeral.transfer.TransferForegroundSession
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
+/** Account-scoped local integration owners are independent of the Service lifecycle. */
+internal enum class ProviderLocalIntegrationKind { Keyboard, Passwords, ResourceWake, MyFmUpload, TypedResources, MyFmDemand }
+
+internal class ProviderLocalIntegrationSession(
+    private val publishAccount: (String?, Long) -> Unit,
+    private val retireOwner: () -> Unit,
+) : AutoCloseable {
+    fun accountChanged(id: String?, generation: Long) = publishAccount(id, generation)
+    override fun close() = retireOwner()
+}
+
 open class CenteralBackgroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var startupAttempt: Any? = null
@@ -26,12 +37,12 @@ open class CenteralBackgroundService : Service() {
     private var transferForeground: TransferForegroundSession? = null
     private var accountObserver: AutoCloseable? = null
     private var lanOwner: LanAccountSession? = null
-    private var keyboardBroker: KeyboardBrokerSession? = null
-    private var passwordsBroker: PasswordsBrokerRuntime.Session? = null
-    private var resourceWake: ResourceWakeRuntime.Session? = null
-    private var myFmUploadOwner:MyFmUploadHostSession?=null
-    private var typedResourceOwners:List<ResourceTypedRuntime.Session> = emptyList()
-    private var myFmDemandOwner:MyFmDemandRuntime?=null
+    private var keyboardBroker: ProviderLocalIntegrationSession? = null
+    private var passwordsBroker: ProviderLocalIntegrationSession? = null
+    private var resourceWake: ProviderLocalIntegrationSession? = null
+    private var myFmUploadOwner: ProviderLocalIntegrationSession? = null
+    private var typedResourceOwners: List<ProviderLocalIntegrationSession> = emptyList()
+    private var myFmDemandOwner: ProviderLocalIntegrationSession? = null
     private var listenIdentity: Pair<String, Long>? = null
     private val transfers by lazy { FileTransferRuntime.get(applicationContext) }
 
@@ -60,12 +71,12 @@ open class CenteralBackgroundService : Service() {
             try {
                 initializeProvider()
                 lanOwner = startLanDiscovery()
-                keyboardBroker = KeyboardBrokerRuntime.start(applicationContext)
-                passwordsBroker = PasswordsBrokerRuntime.start(applicationContext)
-                resourceWake = ResourceWakeRuntime.start(applicationContext)
-                myFmUploadOwner=MyFmUploadHostRuntime.start(applicationContext)
-                typedResourceOwners=ResourceTypedRuntime.startAll(applicationContext,listOf(MyFmFolderResourceRuntime.runtime,ControlPortableResourceRuntime.runtime,MailOwnerResourceRuntime.runtime,KeyboardTypedResourceOwner.runtime))
-                myFmDemandOwner=MyFmDemandRuntime.start(applicationContext)
+                keyboardBroker = startLocalIntegration(ProviderLocalIntegrationKind.Keyboard).singleOrNull()
+                passwordsBroker = startLocalIntegration(ProviderLocalIntegrationKind.Passwords).single()
+                resourceWake = startLocalIntegration(ProviderLocalIntegrationKind.ResourceWake).single()
+                myFmUploadOwner = startLocalIntegration(ProviderLocalIntegrationKind.MyFmUpload).single()
+                typedResourceOwners = startLocalIntegration(ProviderLocalIntegrationKind.TypedResources)
+                myFmDemandOwner = startLocalIntegration(ProviderLocalIntegrationKind.MyFmDemand).single()
                 transferForegroundReady()
                 // subscribe() drives Bootstrap through the one account worker. Do not also run
                 // the old independent nativeBootstrap thread, which would duplicate startup.
@@ -156,6 +167,34 @@ open class CenteralBackgroundService : Service() {
     } catch(_:RuntimeException){
         android.util.Log.w("MySync","Wi-Fi discovery startup unavailable")
         null // optional LAN never stops the existing Internet-capable provider
+    }
+
+    /** The ordinary production boundary starts each existing native-backed owner exactly once.
+     * Account publication and retirement remain owned by this Service, including partial startup. */
+    internal open fun startLocalIntegration(kind: ProviderLocalIntegrationKind): List<ProviderLocalIntegrationSession> {
+        val app = applicationContext
+        return when (kind) {
+            ProviderLocalIntegrationKind.Keyboard -> listOfNotNull(KeyboardBrokerRuntime.start(app)?.let { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            })
+            ProviderLocalIntegrationKind.Passwords -> listOf(PasswordsBrokerRuntime.start(app).let { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            })
+            ProviderLocalIntegrationKind.ResourceWake -> listOf(ResourceWakeRuntime.start(app).let { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            })
+            ProviderLocalIntegrationKind.MyFmUpload -> listOf(MyFmUploadHostRuntime.start(app).let { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            })
+            ProviderLocalIntegrationKind.TypedResources -> ResourceTypedRuntime.startAll(app,
+                listOf(MyFmFolderResourceRuntime.runtime, ControlPortableResourceRuntime.runtime,
+                    MailOwnerResourceRuntime.runtime, KeyboardTypedResourceOwner.runtime)).map { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            }
+            ProviderLocalIntegrationKind.MyFmDemand -> listOf(MyFmDemandRuntime.start(app).let { owner ->
+                ProviderLocalIntegrationSession({ id, generation -> owner.accountChanged(id, generation) }, owner::close)
+            })
+        }
     }
 
     internal open fun observeTransferAccount(reconcile: Boolean,

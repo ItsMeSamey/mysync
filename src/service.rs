@@ -664,6 +664,7 @@ mod lan_runtime;
 pub use lan_runtime::{AndroidLanAck, AndroidLanAddress, AndroidLanScope};
 mod managed_sync;
 mod tcp_payload_wire;
+mod resource_compact_wire;
 mod tcp_v2;
 mod tcp_v2_bridge;
 mod tcp_v2_capabilities;
@@ -983,6 +984,8 @@ enum PeerFrame {
         logical_history_v1: bool,
         #[serde(default,skip_serializing_if="managed_peer_reports::is_false")]
         live_receipt_v1: bool,
+        #[serde(default,skip_serializing_if="managed_peer_reports::is_false")]
+        resource_compact_v1: bool,
         account_public_key: String,
         device_id: String,
         device_name: String,
@@ -3912,7 +3915,7 @@ type FileMutationLockMap = HashMap<(String, String), std::sync::Weak<Mutex<()>>>
 #[derive(Clone, Copy)]
 enum OpenSessionWire { Json, File, MySync, Vpn }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RawSessionPayload { Json, File, MySync }
+enum RawSessionPayload { Json, File, MySync, ResourceCompact }
 
 #[derive(Clone)]
 struct PeerReplayRequest {
@@ -4508,6 +4511,12 @@ pub struct CenteralService {
     file_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     mysync_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     mysync_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    resource_compact_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    resource_compact_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    #[cfg(test)]
+    resource_compact_test_advertise: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    resource_compact_test_chunk_gate: Arc<std::sync::Mutex<Option<resource_compact_wire::ChunkGate>>>,
     late_lan_outbound: Arc<Semaphore>,
     late_lan_inbound: Arc<Semaphore>,
     #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
@@ -4866,6 +4875,12 @@ impl CenteralService {
             file_payload_sent_hello: Arc::default(),
             mysync_payload_received_hello: Arc::default(),
             mysync_payload_sent_hello: Arc::default(),
+            resource_compact_received_hello: Arc::default(),
+            resource_compact_sent_hello: Arc::default(),
+            #[cfg(test)]
+            resource_compact_test_advertise: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            #[cfg(test)]
+            resource_compact_test_chunk_gate: Arc::default(),
             late_lan_outbound: Arc::new(Semaphore::new(16)),
             late_lan_inbound: Arc::new(Semaphore::new(16)),
             #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
@@ -5142,6 +5157,8 @@ impl CenteralService {
                     self.file_payload_sent_hello.disconnect(peer, previous);
                     self.mysync_payload_received_hello.disconnect(peer, previous);
                     self.mysync_payload_sent_hello.disconnect(peer, previous);
+                    self.resource_compact_received_hello.disconnect(peer, previous);
+                    self.resource_compact_sent_hello.disconnect(peer, previous);
                     self.managed_peer_reports.disconnect(*peer, previous);
                 }
                 self.handle_peer_disconnected(*peer).await;
@@ -5166,6 +5183,8 @@ impl CenteralService {
                     self.file_payload_sent_hello.disconnect(peer, *generation);
                     self.mysync_payload_received_hello.disconnect(peer, *generation);
                     self.mysync_payload_sent_hello.disconnect(peer, *generation);
+                    self.resource_compact_received_hello.disconnect(peer, *generation);
+                    self.resource_compact_sent_hello.disconnect(peer, *generation);
                     self.managed_peer_reports.disconnect(*peer, *generation);
                     generations.remove(peer);
                     replays.cancel(&self.peer_replays, *peer);
@@ -5200,6 +5219,18 @@ impl CenteralService {
                     tracing::debug!(peer = %hex::encode(peer), size = bytes.len(),
                         "ignored oversized peer frame");
                     return;
+                }
+                if resource_compact_wire::recognized(&bytes) {
+                    // The ordered event consumer owns the admitted generation;
+                    // an earlier accepted frame may drain after socket closure.
+                    if self.resource_compact_receive_allowed(peer,generation).await
+                        && let Ok(frame)=resource_compact_wire::decode(&bytes)
+                    {
+                        let mut event_service=self.clone();
+                        event_service.peer_event_generation=Some((peer,generation));
+                        event_service.handle_peer_frame_encoding(peer,frame,None,RawSessionPayload::ResourceCompact).await;
+                    }
+                    return; // recognized malformed/unauthorized binary never falls back to JSON
                 }
                 if mysync_payload_wire::recognized(&bytes) {
                     if self.mysync_payload_negotiated(&peer, generation)
@@ -5291,6 +5322,12 @@ impl CenteralService {
         folder_ads: Option<folder_read_advertisement::Incoming>,
         raw_payload: RawSessionPayload,
     ) {
+        if raw_payload == RawSessionPayload::ResourceCompact
+            && !matches!(&frame, PeerFrame::ResourceMutation {group_id,..}
+                | PeerFrame::ResourceMutationChunk {group_id,..} if group_id.is_empty())
+        {
+            return;
+        }
         if raw_payload == RawSessionPayload::MySync
             && !matches!(&frame, PeerFrame::SessionPayload { app_id, datagram: false, .. }
                 if app_id == mysync_payload_wire::APP)
@@ -5532,6 +5569,7 @@ impl CenteralService {
                 resource_inventory_v1,
                 logical_history_v1,
                 live_receipt_v1,
+                resource_compact_v1,
             } => {
                 if verify_account_hello(
                     peer,
@@ -5677,6 +5715,8 @@ impl CenteralService {
                         self.resource_inventory_capability.record_authenticated(peer,generation,*resource_inventory_v1);
                         self.logical_history_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*logical_history_v1);
                         self.live_receipt_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*live_receipt_v1);
+                        // Optional representation only; never enrol or trigger replay from this bit.
+                        self.resource_compact_received_hello.record_authenticated(peer,generation,*resource_compact_v1&&trusted&&same_account);
                         if let Some(lane) = self
                             .network
                             .as_ref()
@@ -9213,6 +9253,10 @@ impl CenteralService {
             let refresh_lan = lan
                 .as_ref()
                 .is_some_and(|lane| lane.transport.refresh_supported());
+            let compact_advertised = {
+                #[cfg(test)]{self.resource_compact_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
+                #[cfg(not(test))]{true}
+            };
             let frame = PeerFrame::AccountHello {
                 stream_control_v1: true,
                 // The typed socket bridge and exact-generation dispatch are installed.
@@ -9235,6 +9279,7 @@ impl CenteralService {
                 resource_inventory_v1:true,
                 logical_history_v1:true,
                 live_receipt_v1:true,
+                resource_compact_v1:compact_advertised,
                 android_upload_discovery_v1: {
                     #[cfg(test)]{self.android_upload_test_advertise.load(std::sync::atomic::Ordering::Acquire)}
                     #[cfg(not(test))]{false}
@@ -9253,6 +9298,7 @@ impl CenteralService {
                 self.file_payload_sent_hello
                     .record_authenticated(peer, generation, true);
                 self.mysync_payload_sent_hello.record_authenticated(peer, generation, true);
+                self.resource_compact_sent_hello.record_authenticated(peer,generation,compact_advertised);
                 if let Some(lane) = lan {
                     lane.hello(true, legacy_lan, legacy_lan, refresh_lan);
                 }
@@ -13441,6 +13487,60 @@ impl CenteralService {
         if let Some(report)=report{self.finish_live_report(report,group_id,resource,result.is_ok()).await;}
         result
     }
+    // One fixed compact replay choice for the entire original mutation.
+    // Legacy unscoped replay uses the external singleton helper even for an
+    // own device; only exact authenticated own target/empty group can choose
+    // compact. No external, group or multi-target route is recategorized.
+    async fn compact_resource_replay_target(&self,peers:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,resource:&ResourceRecord)
+        ->Option<(PeerReplayRequest,Option<String>)>{
+        let target=self.peer_replay_target.as_ref()?;
+        let exact=if peers==[target.peer]&&own.is_empty(){true}else{
+            peers.is_empty()&&matches!(own,[only] if only.peer==target.peer&&only.generation==target.generation&&only.account==target.account)
+        };
+        if !exact||!group_id.is_empty()||!self.resource_compact_negotiated(&target.peer,target.generation){return None}
+        let state=self.state.lock().await;
+        let accounts=self.peer_accounts.read().unwrap_or_else(|e|e.into_inner());
+        if !own_device_generation_authorized(&state,target,accounts.get(&target.peer),self.file_payload_received_hello.observed(&target.peer)){return None}
+        Some((target.clone(),state.resource_owners.get(&resource_entity_id(&resource.key)).cloned()))
+    }
+
+    async fn send_resource_wire_value(
+        &self,peers:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,resource:&ResourceRecord,
+        json_value:&impl Serialize,compact:Option<resource_compact_wire::FrameRef<'_>>,
+        report:Option<&mut resource_debt_owner::LiveReport>,replay_compact:Option<&(PeerReplayRequest,Option<String>)>,
+        requires_scope:bool,too_large:&'static str,
+    )->Result<(),String>{
+        let compact_kind=compact.is_some();
+        let (want_json,want_compact)=if compact_kind{
+            if let Some(r)=report.as_deref(){r.wire_needs()}else{(replay_compact.is_none(),replay_compact.is_some())}
+        }else{(true,false)};
+        if !want_json&&!want_compact{return Err("replication transport is unavailable".into())}
+        // No format-switch fallback. Combined single budget reservation
+        // avoids nested permit deadlock; one Arc per representation.
+        let (json,raw,_serialization_permit)=if want_compact{
+            let raw=compact.ok_or("missing compact mutation")?;
+            let layout=raw.layout()?;
+            let json_size=if want_json{serialized_size_with_limit(json_value,crate::net::MAX_PEER_FRAME_SIZE).map_err(|_|too_large.to_owned())?}else{0};
+            let total=layout.total.checked_add(json_size).ok_or("resource serialization size overflow")?;
+            if total>MAX_PEER_FRAME_SERIALIZATION_BYTES{return Err("resource serialization exceeds total byte budget".into())}
+            let permit=self.reserve_peer_frame_serialization(total).await?;
+            let json=if want_json{Some(Arc::<[u8]>::from(serialize_with_limit(json_value,crate::net::MAX_PEER_FRAME_SIZE).map_err(|_|too_large.to_owned())?))}else{None};
+            let encoded=Arc::<[u8]>::from(raw.encode(layout)?);
+            (json,Some(encoded),permit)
+        }else{
+            let (json,permit)=self.serialize_peer_value(json_value,too_large).await?;
+            (Some(json),None,permit)
+        };
+        self.check_replay_resource(group_id,resource).await?;
+        if let Some(report)=report{
+            self.send_live_resource_chunk(report,group_id,resource,json,raw,compact_kind,requires_scope).await
+        }else if compact_kind&&let Some((target,owner))=replay_compact{
+            self.send_compact_resource_bytes(target,resource,owner.as_deref(),raw.ok_or("missing selected compact representation")?,requires_scope).await
+        }else{
+            self.send_replication_bytes(peers,own,json.ok_or("missing selected JSON representation")?,false,requires_scope).await
+        }
+    }
+
     async fn send_resource_mutation_frame_inner(&self,peers:&[[u8;32]],own:&[PeerReplayRequest],group_id:&str,
         resource:&ResourceRecord,mutation_id:&str,mutation:ResourceMutationRef<'_>,mut report:Option<&mut resource_debt_owner::LiveReport>)->Result<(),String>{
         self.check_replay_resource(group_id, resource).await?;
@@ -13460,6 +13560,9 @@ impl CenteralService {
             },
             other => other,
         };
+        let replay_compact=if report.is_none()&&!matches!(mutation,ResourceMutationRef::FileDelete{..}){
+            self.compact_resource_replay_target(peers,own,group_id,resource).await
+        }else{None};
         let (kind, payload) = match mutation {
             ResourceMutationRef::CoreBlock { block }
                 if block.len() > MAX_RELIABLE_PAYLOAD_CHUNK =>
@@ -13479,21 +13582,15 @@ impl CenteralService {
             _ => (None, None),
         };
         let (Some(kind), Some(payload)) = (kind, payload) else {
-            let (bytes, _serialization_permit) = self
-                .serialize_peer_value(
-                    &ResourceMutationFrameRef {
-                        frame: "resource_mutation",
-                        group_id,
-                        resource,
-                        mutation_id,
-                        mutation,
-                    },
-                    "resource mutation exceeds the peer-frame limit",
-                )
-                .await?;
-            self.check_replay_resource(group_id, resource).await?;
-            return if let Some(report)=report.as_deref_mut(){self.send_live_resource_chunk(report,group_id,resource,bytes,requires_scope).await}
-            else{self.send_replication_bytes(peers,own,bytes,false,requires_scope).await};
+            let raw=match mutation{
+                ResourceMutationRef::CoreBlock{block}=>Some(resource_compact_wire::FrameRef{group_id,resource,mutation_id,kind:resource_compact_wire::KindRef::CoreBlock,payload:block}),
+                ResourceMutationRef::FilePut{path,bytes}=>Some(resource_compact_wire::FrameRef{group_id,resource,mutation_id,kind:resource_compact_wire::KindRef::FilePut{path},payload:bytes}),
+                ResourceMutationRef::FileDelete{..}=>None,
+            };
+            return self.send_resource_wire_value(peers,own,group_id,resource,
+                &ResourceMutationFrameRef{frame:"resource_mutation",group_id,resource,mutation_id,mutation},
+                raw,report.as_deref_mut(),replay_compact.as_ref(),requires_scope,
+                "resource mutation exceeds the peer-frame limit").await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -13503,24 +13600,17 @@ impl CenteralService {
         for index in 0..total {
             let start = index as usize * MAX_RELIABLE_PAYLOAD_CHUNK;
             let end = (start + MAX_RELIABLE_PAYLOAD_CHUNK).min(payload.len());
-            let (bytes, _serialization_permit) = self
-                .serialize_peer_value(
-                    &ResourceMutationChunkFrameRef {
-                        frame: "resource_mutation_chunk",
-                        group_id,
-                        resource,
-                        mutation_id,
-                        kind: &kind,
-                        index,
-                        total,
-                        bytes: &payload[start..end],
-                    },
-                    "resource mutation chunk exceeds the peer-frame limit",
-                )
-                .await?;
-            self.check_replay_resource(group_id, resource).await?;
-            if let Some(report)=report.as_deref_mut(){self.send_live_resource_chunk(report,group_id,resource,bytes,requires_scope).await?;}
-            else{self.send_replication_bytes(peers,own,bytes,false,requires_scope).await?;}
+            let raw_kind=match &kind{
+                ResourceMutationChunkKind::CoreBlock=>resource_compact_wire::KindRef::CoreChunk{index,total},
+                ResourceMutationChunkKind::FilePut{path}=>resource_compact_wire::KindRef::FileChunk{path,index,total},
+            };
+            self.send_resource_wire_value(peers,own,group_id,resource,
+                &ResourceMutationChunkFrameRef{frame:"resource_mutation_chunk",group_id,resource,mutation_id,kind:&kind,index,total,bytes:&payload[start..end]},
+                Some(resource_compact_wire::FrameRef{group_id,resource,mutation_id,kind:raw_kind,payload:&payload[start..end]}),
+                report.as_deref_mut(),replay_compact.as_ref(),requires_scope,
+                "resource mutation chunk exceeds the peer-frame limit").await?;
+            #[cfg(test)]
+            self.compact_after_first_chunk_test(resource,mutation_id,index,total).await?;
         }
         Ok(())
     }
@@ -29898,6 +29988,8 @@ mod tests {
         }
     }
 
+    include!("service/resource_compact_pair_tests.rs");
+
     struct SharingHistoryPair {
         temp: tempfile::TempDir,
         // Bootstrap, owner, then reader. The bootstrap has no application service.
@@ -29905,6 +29997,7 @@ mod tests {
         nodes: Vec<SharingHistoryNode>,
         fixed_generations: Option<[u64; 2]>,
         discovery_observations: Option<[SharingHistoryObservations; 2]>,
+        compact_wire_stats: Option<[CompactWireStats;2]>,
         barrier: u64,
         swarm_settings: Vec<([u8; 32], u16)>,
         retirements: tokio::task::JoinSet<Result<(), String>>,
@@ -29918,6 +30011,7 @@ mod tests {
                 nodes: Vec::new(),
                 fixed_generations: None,
                 discovery_observations: None,
+                compact_wire_stats: None,
                 barrier: 0,
                 swarm_settings: Vec::new(),
                 retirements: tokio::task::JoinSet::new(),
@@ -30185,6 +30279,7 @@ mod tests {
             tokio::select! {
                 incoming = self.swarms[1].receive_admitted() => {
                     let incoming = incoming.ok_or("owner network event channel closed")?;
+                    if let Some(stats)=&mut self.compact_wire_stats {stats[0].observe(&incoming.event)?;}
                     let peer = incoming.event.peer();
                     let observed_hello = self.discovery_observations.as_mut()
                         .is_some_and(|counts| counts[0].observe(&incoming.event));
@@ -30202,6 +30297,7 @@ mod tests {
                 }
                 incoming = self.swarms[2].receive_admitted() => {
                     let incoming = incoming.ok_or("reader network event channel closed")?;
+                    if let Some(stats)=&mut self.compact_wire_stats {stats[1].observe(&incoming.event)?;}
                     let peer = incoming.event.peer();
                     let observed_hello = self.discovery_observations.as_mut()
                         .is_some_and(|counts| counts[1].observe(&incoming.event));
@@ -33610,6 +33706,7 @@ mod tests {
                 resource_inventory_v1:true,
                 logical_history_v1:true,
                 live_receipt_v1:true,
+                resource_compact_v1:false,
         })
         .unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
@@ -55344,6 +55441,7 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
                 resource_inventory_v1:true,
                 logical_history_v1:true,
                 live_receipt_v1:true,
+                resource_compact_v1:false,
         account_public_key: account_id.clone(),
         device_id: device_id.clone(),
         device_name: device_name.into(),

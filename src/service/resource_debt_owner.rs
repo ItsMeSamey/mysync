@@ -245,8 +245,16 @@ impl LiveRoute {
     fn account(&self)->&str{match self{Self::Own(t)=>&t.account,Self::External{account,..}=>account}}
     fn generation(&self)->Option<u64>{match self{Self::Own(t)=>Some(t.generation),Self::External{generation,..}=>*generation}}
 }
-struct LiveRecipient {route:LiveRoute,peer:Option<Peer>,failed:bool,had_debt:bool,exclusive:Option<Context>,job:Option<resource_live_receipt::JobKey>}
+struct LiveRecipient {route:LiveRoute,peer:Option<Peer>,failed:bool,had_debt:bool,exclusive:Option<Context>,job:Option<resource_live_receipt::JobKey>,compact:bool}
 pub(super) struct LiveReport {local:String,owner:Option<String>,recipients:Vec<LiveRecipient>,attempted:bool}
+impl LiveReport {
+    pub(super) fn wire_needs(&self)->(bool,bool){
+        // Empty report retained legacy encoding semantics. Once initial
+        // recipient representation is selected it never changes per chunk.
+        if self.recipients.is_empty(){return (true,false)}
+        (self.recipients.iter().any(|r|!r.failed&&!r.compact),self.recipients.iter().any(|r|!r.failed&&r.compact))
+    }
+}
 
 impl CenteralService {
     /// Before the existing local mutation registry commit, reserve coalesced
@@ -308,7 +316,9 @@ impl CenteralService {
                 Some(context)
             });
             let had_debt=exclusive.is_none()&&identity.as_ref().is_some_and(|p|state.resource_recovery_debt.should_reopen(p,Trigger::RelevantResource(&storage)));
-            recipients.push(LiveRecipient{route,peer:identity,failed:false,had_debt,exclusive,job:None});
+            let compact=group_id.is_empty()&&matches!(&route,LiveRoute::Own(target)
+                if self.resource_compact_negotiated(&target.peer,target.generation));
+            recipients.push(LiveRecipient{route,peer:identity,failed:false,had_debt,exclusive,job:None,compact});
         }
         LiveReport{local,owner,recipients,attempted:false}
     }
@@ -329,7 +339,7 @@ impl CenteralService {
             for r in &mut report.recipients{if r.job.take().is_some(){r.had_debt=true}}
         }
     }
-    async fn live_send_one(&self,route:&LiveRoute,local:&str,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->bool{
+    async fn live_send_one(&self,route:&LiveRoute,local:&str,owner:Option<&str>,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool,compact:bool)->bool{
         let peer=route.peer();let account=route.account();
         if self.pairing_seed.is_some()&&!self.peer_has_account_proof(peer){return false}
         // One exact authority snapshot: original local account, current resource
@@ -348,6 +358,7 @@ impl CenteralService {
         };
         if !allowed{return false}
         match route{
+            LiveRoute::Own(target) if compact=>self.send_compact_resource_bytes(target,resource,owner,bytes,requires_scope).await.is_ok(),
             LiveRoute::Own(target)=>self.send_own_device_bytes(target,bytes,requires_scope).await.is_ok(),
             LiveRoute::External{peer,generation:Some(generation),..}=>{
                 if let Some(network)=self.network.as_ref(){network.send_shared_on_generation(*peer,*generation,bytes).await.is_ok()}else{false}
@@ -355,16 +366,18 @@ impl CenteralService {
             LiveRoute::External{generation:None,..}=>false,
         }
     }
-    pub(super) async fn send_live_resource_chunk(&self,report:&mut LiveReport,group_id:&str,resource:&ResourceRecord,bytes:Arc<[u8]>,requires_scope:bool)->Result<(),String>{
+    pub(super) async fn send_live_resource_chunk(&self,report:&mut LiveReport,group_id:&str,resource:&ResourceRecord,json:Option<Arc<[u8]>>,compact_bytes:Option<Arc<[u8]>>,compact_kind:bool,requires_scope:bool)->Result<(),String>{
         if report.recipients.is_empty(){return Ok(())}
         report.attempted=true;let mut sent=false;
         let indices=report.recipients.iter().enumerate().filter_map(|(i,r)|(!r.failed).then_some(i)).collect::<Vec<_>>();
         for batch in indices.chunks(MAX_CONCURRENT_PEER_SENDS){
             let mut pending=batch.iter().copied().collect::<BTreeSet<_>>();let mut sends=tokio::task::JoinSet::new();
             let resource=Arc::new((*resource).clone());let group_id:Arc<str>=Arc::from(group_id);
-            for &i in batch{let route=report.recipients[i].route.clone();let service=self.clone();let bytes=bytes.clone();
+            for &i in batch{let route=report.recipients[i].route.clone();let service=self.clone();
+                let compact=compact_kind&&report.recipients[i].compact;
+                let bytes=if compact{compact_bytes.clone()}else{json.clone()};
                 let group_id=group_id.clone();let resource=resource.clone();let owner=report.owner.clone();let local=report.local.clone();
-                sends.spawn(async move{(i,service.live_send_one(&route,&local,owner.as_deref(),&group_id,&resource,bytes,requires_scope).await)});
+                sends.spawn(async move{(i,if let Some(bytes)=bytes{service.live_send_one(&route,&local,owner.as_deref(),&group_id,&resource,bytes,requires_scope,compact).await}else{false})});
             }
             while let Some(result)=sends.join_next().await{
                 if let Ok((i,ok))=result{pending.remove(&i);report.recipients[i].failed|=!ok;sent|=ok;}

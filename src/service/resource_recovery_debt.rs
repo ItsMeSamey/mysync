@@ -118,6 +118,26 @@ fn valid_pending_id(scope:&Scope,id:&str)->bool{
     id.len()==160&&id.bytes().all(|b|b.is_ascii_hexdigit())&&id.get(80..144)==Some(scope.resource.as_str())
 }
 impl Ledger {
+    #[cfg(test)]
+    pub(super) fn owned_compact_pending_hash(&self)->Option<String>{
+        let [row]=self.scoped.as_slice() else{return None};
+        if row.reason!=Reason::LivePending{return None}
+        row.pending_mutation.as_ref().map(|id|hex::encode(Sha256::digest(id.as_bytes())))
+    }
+    #[cfg(test)]
+    pub(super) fn owned_compact_one_uncertain(&self,device:[u8;32],resource:&str)->bool{
+        matches!(self.scoped.as_slice(),[row] if row.peer.device==hex::encode(device)
+            &&row.scope.resource==resource&&row.reason==Reason::CommitUncertain&&row.pending_mutation.is_none())
+            &&self.peer_inventory.is_empty()&&self.provider_inventory.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn owned_compact_revision(&self)->u64{self.revision}
+    #[cfg(test)]
+    pub(super) fn owned_compact_counts(&self)->(usize,usize,usize,usize){
+        (self.scoped.len(),self.peer_inventory.len(),self.provider_inventory.len(),
+         self.scoped.iter().filter(|r|r.pending_mutation.is_some()&&r.reason==Reason::LivePending).count())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.scoped.is_empty() && self.peer_inventory.is_empty() && self.provider_inventory.is_empty()
     }

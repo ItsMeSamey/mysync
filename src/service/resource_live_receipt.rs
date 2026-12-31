@@ -70,6 +70,12 @@ impl Drop for WorkerGuard<'_>{fn drop(&mut self){if !self.finished{
 }}}
 enum Work {Receipt(Job,Arc<Notify>),Folded(Folded),Wait(Option<tokio::time::Instant>),Done}
 impl Tracker {
+    #[cfg(test)]
+    pub(super) fn owned_compact_counts(&self)->(usize,usize,usize,usize,bool){
+        let s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        (s.jobs.len(),s.active.len(),s.folded.len(),s.bytes,s.running)
+    }
+
     /// Returns whether the caller must start the one owned coordinator. Overflow
     /// preserves existing durable scope debt and falls back to full inventory.
     pub(super) fn insert(&self,job:Job)->Result<bool,()> {

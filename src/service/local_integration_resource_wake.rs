@@ -4,11 +4,32 @@ use super::*;
 use std::sync::Weak;
 
 const MAX_INTERESTS: usize = 128;
+#[derive(Clone, Copy)]
+enum WakeFilter { Any, WriterSlot, ControlHead }
+
+fn control_head_resource(resource: &ResourceRecord) -> bool {
+    resource.key.app_id == "app.smallthingz.control"
+        && resource.key.resource_id == "account-only-v1:control.browser-sync.v1"
+        && resource.kind == ResourceKind::KeyValue
+}
+fn control_head_key(resource: &ResourceRecord, key: &str, writer: &str) -> bool {
+    control_head_resource(resource)
+        && key.strip_prefix("writer/").and_then(|k| k.strip_suffix("/index")) == Some(writer)
+}
+/// Preserve candidate across the lifecycle lock even when no subscriber
+/// exists at decode time: the first snapshot subscription may win that lock.
+pub(in crate::service) fn control_head_candidate(resource: &ResourceRecord, op: &centeral_core::kv::KvOp) -> bool {
+    control_head_resource(resource)
+        && control_head_key(resource, &op.key, &hex::encode(op.revision.writer))
+}
 struct Interest {
     account: String,
     local: String,
     resource: ResourceRecord,
-    writer_slot_only: bool,
+    filter: WakeFilter,
+    // Only typed Control watches need a direct in-process event. The
+    // ordinary FGS collector still shares its existing generic watch.
+    control_signal: Option<Box<tokio::sync::Notify>>,
     pending: AtomicBool,
     active: AtomicBool,
 }
@@ -66,6 +87,12 @@ impl Drop for ResourceWakeSubscription {
     }
 }
 impl ResourceWakeSubscription {
+    pub(in crate::service) async fn wait_control_head(&self) -> Result<(), &'static str> {
+        let signal = self.interest.control_signal.as_ref().ok_or("Control head wake unavailable")?;
+        signal.notified().await;
+        if !self.interest.active.load(Ordering::Acquire) { return Err("Original Control head wake retired"); }
+        Ok(())
+    }
     pub(in crate::service) fn take_current(&self, state: &ServiceState) -> bool {
         if !self.interest.matches(state, &self.interest.resource) {
             self.interest.active.store(false, Ordering::Release);
@@ -91,11 +118,23 @@ impl Registry {
     pub(in crate::service) fn subscribe(
         &self, state: &ServiceState, resource: ResourceRecord, writer_slot_only: bool,
     ) -> Result<ResourceWakeSubscription, &'static str> {
+        self.subscribe_filtered(state, resource, if writer_slot_only { WakeFilter::WriterSlot } else { WakeFilter::Any })
+    }
+    pub(in crate::service) fn subscribe_control_heads(
+        &self, state: &ServiceState, resource: ResourceRecord,
+    ) -> Result<ResourceWakeSubscription, &'static str> {
+        if !control_head_resource(&resource) { return Err("Control head resource invalid"); }
+        self.subscribe_filtered(state, resource, WakeFilter::ControlHead)
+    }
+    fn subscribe_filtered(
+        &self, state: &ServiceState, resource: ResourceRecord, filter: WakeFilter,
+    ) -> Result<ResourceWakeSubscription, &'static str> {
         let interest = Arc::new(Interest {
             account: state.local_public_key.clone(),
             local: state.current_device_id.clone(),
             resource,
-            writer_slot_only,
+            filter,
+            control_signal: matches!(filter, WakeFilter::ControlHead).then(|| Box::new(tokio::sync::Notify::new())),
             pending: AtomicBool::new(false),
             active: AtomicBool::new(true),
         });
@@ -116,6 +155,7 @@ impl Registry {
         if let Ok(mut interests) = self.interests.lock() {
             for interest in interests.drain(..).filter_map(|i| i.upgrade()) {
                 interest.active.store(false, Ordering::Release);
+                if let Some(signal) = &interest.control_signal { signal.notify_one(); }
             }
         }
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -135,14 +175,18 @@ impl Registry {
         }
         let Ok(interests) = self.interests.lock() else { return Captured(Vec::new(), writer); };
         Captured(interests.iter().filter_map(Weak::upgrade)
-            .filter(|i| i.matches(state, resource) && (!i.writer_slot_only || key == writer)).map(|i| Arc::downgrade(&i)).collect(), writer)
+            .filter(|i| i.matches(state, resource) && match i.filter { WakeFilter::Any => true, WakeFilter::WriterSlot => key == writer, WakeFilter::ControlHead => control_head_key(resource, key, &writer) }).map(|i| Arc::downgrade(&i)).collect(), writer)
     }
     pub(in crate::service) fn publish(&self, state: &ServiceState, resource: &ResourceRecord, captured: Captured) {
         if self.closed.load(Ordering::Acquire) || !current_remote_writer(state, &captured.1) { return; }
         let mut signalled = false;
         for interest in captured.0.into_iter().filter_map(|i| i.upgrade()) {
             if interest.matches(state, resource) && !interest.pending.swap(true, Ordering::AcqRel) {
-                signalled = true;
+                if let Some(signal) = &interest.control_signal {
+                    signal.notify_one();
+                } else {
+                    signalled = true;
+                }
             }
         }
         if signalled {
@@ -214,6 +258,57 @@ mod tests {
         registry.close();
         assert!(!successor.take_current(&state));
         assert!(registry.subscribe(&state, resource, false).is_err());
+    }
+    #[tokio::test]
+    async fn control_heads_only_exact_remote_writer_index_and_coalesce() {
+        let local = "a".repeat(64);
+        let peer = [2u8; 32];
+        let writer = hex::encode(peer);
+        let resource = ResourceRecord {
+            key: ResourceKey { app_id: "app.smallthingz.control".into(), resource_id: "account-only-v1:control.browser-sync.v1".into() },
+            display_name: "Control".into(), kind: ResourceKind::KeyValue, public_key: "c".repeat(64),
+            metadata: BTreeMap::from([(centeral_sdk::protocol::ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(), centeral_sdk::protocol::ACCOUNT_ONLY_RESOURCE_SCOPE_V1.into())]),
+        };
+        let mut state = ServiceState {
+            local_public_key: "d".repeat(64), current_device_id: local.clone(), resources: vec![resource.clone()],
+            devices: vec![
+                DeviceRecord { id: local.clone(), name: "local".into(), platform: "test".into(), added_at: 1,last_seen_at: 1,current: true,revoked: false },
+                DeviceRecord { id: writer.clone(), name: "peer".into(), platform: "test".into(), added_at: 1,last_seen_at: 1,current: false,revoked: false },
+            ], ..Default::default()
+        };
+        state.resource_owners.insert(resource_entity_id(&resource.key), state.local_public_key.clone());
+        let registry = Registry::new();
+        let head = format!("writer/{writer}/index");
+        let op = KvOp { key: head.clone(), value: Some(vec![5]), revision: Revision { counter: 1, writer: peer } };
+        assert!(control_head_candidate(&resource, &op));
+        assert!(!registry.has_interest(&resource.key));
+        let sub = registry.subscribe_control_heads(&state, resource.clone()).unwrap();
+        let mut generic_rx = registry.change_receiver();
+        for bad in [format!("writer/{writer}/blob/test/0"), format!("writer/{local}/index"), format!("{head}/")] {
+            assert!(registry.capture(&state, &resource, peer, &bad).is_empty());
+        }
+        for _ in 0..2 {
+            registry.publish(&state, &resource, registry.capture(&state, &resource, peer, &head));
+        }
+        // A typed-only receipt must not wake the generic Android FGS
+        // collector; notify is retained even if the waiter arrives later.
+        assert!(!generic_rx.has_changed().unwrap());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),sub.wait_control_head()).await.unwrap().is_ok());
+        assert!(sub.take_current(&state));
+        assert!(!sub.take_current(&state));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1),sub.wait_control_head()).await.is_err());
+        // Existing generic consumers still get their original global pulse.
+        let generic=registry.subscribe(&state,resource.clone(),false).unwrap();
+        registry.publish(&state,&resource,registry.capture(&state,&resource,peer,&head));
+        assert!(generic_rx.has_changed().unwrap());
+        generic_rx.borrow_and_update();
+        assert!(generic.take_current(&state));
+        assert!(sub.wait_control_head().await.is_ok());
+        assert!(sub.take_current(&state));
+        state.devices[1].revoked = true;
+        assert!(registry.capture(&state, &resource, peer, &head).is_empty());
+        registry.close();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),sub.wait_control_head()).await.unwrap().is_err());
     }
     #[test]
     fn accepted_new_winner_only_opaque_content_change() {

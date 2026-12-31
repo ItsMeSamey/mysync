@@ -23,6 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "vault.rs"]
+mod vault;
+pub use vault::{mysync_v1_vault_exchange, mysync_v1_vault_identity};
+
 const ABI_VERSION: u32 = 1;
 const MAX_ENDPOINT_BYTES: u64 = 4096;
 const DEADLINE: Duration = Duration::from_secs(30);

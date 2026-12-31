@@ -18,6 +18,15 @@ pub(super) enum Coverage { Complete, Empty, Retired }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum DebtRecording { Durable, Dirty, Unavailable }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ReopenCadence { Immediate, Folded }
+impl ReopenCadence {
+    fn accepted_replica(already_applied: bool) -> Self {
+        // A previously appended body with missing registry proof is an
+        // actual recovered journal, not a successful new delivery burst.
+        if already_applied { Self::Immediate } else { Self::Folded }
+    }
+}
 pub(super) struct PassError {pub(super) kind:ReplayError,context:Option<Context>,recorded:Option<DebtRecording>}
 impl From<ReplayError> for PassError {fn from(kind:ReplayError)->Self{Self{kind,context:None,recorded:None}}}
 impl From<String> for PassError {fn from(value:String)->Self{ReplayError::from(value).into()}}
@@ -214,11 +223,20 @@ impl CenteralService {
     pub(super) async fn has_resource_debt(&self,peer:&PeerContext)->bool{
         let state=self.state.lock().await;state.local_public_key==peer.local&&(state.resource_recovery_debt.has_peer_debt(&peer.peer)||self.resource_debt_dirty.load(std::sync::atomic::Ordering::Acquire))
     }
-    // Exact existing authenticated routes only. No polling; called after a real
-    // committed local/incoming mutation or explicitly recovered backend.
+    // Exact existing authenticated routes only. No polling. Explicit
+    // backend recovery is immediately eligible as before.
     pub(super) async fn reopen_resource_debt(&self,resource:&ResourceRecord,backend_ready:bool){
+        self.reopen_resource_debt_with_cadence(resource,backend_ready,ReopenCadence::Immediate).await;
+    }
+    // Newly accepted replicated content has already reached its real
+    // destination. Only the *additional* recovery inventory pass is folded
+    // using the existing peer owner (2s quiet, 15s hard maximum).
+    pub(super) async fn reopen_replica_resource_debt(&self,resource:&ResourceRecord,backend_ready:bool,already_applied:bool){
+        self.reopen_resource_debt_with_cadence(resource,backend_ready,ReopenCadence::accepted_replica(already_applied)).await;
+    }
+    async fn reopen_resource_debt_with_cadence(&self,resource:&ResourceRecord,backend_ready:bool,cadence:ReopenCadence){
         let storage=storage_id(&resource.key);
-        let targets={let state=self.state.lock().await;if state.resource_recovery_debt.is_empty()||!state.resources.iter().any(|r|r==resource){return}
+        let (local,targets)={let state=self.state.lock().await;if state.resource_recovery_debt.is_empty()||!state.resources.iter().any(|r|r==resource){return}
             let trigger=if backend_ready{Trigger::BackendReady(&storage)}else{Trigger::RelevantResource(&storage)};
             let mut candidates=self.linked_device_peers(&state);
             if !account_only_resource(resource){
@@ -231,10 +249,16 @@ impl CenteralService {
                     }
                 }
             }
-            candidates.into_iter().filter(|target|self.resource_inventory_capability.supports(&target.peer,target.generation)
+            let targets=candidates.into_iter().filter(|target|self.resource_inventory_capability.supports(&target.peer,target.generation)
                 &&(!account_only_resource(resource)||self.scope_capable_target(target))
-                &&peer_for(&state,target).is_some_and(|peer|state.resource_recovery_debt.should_reopen(&peer,trigger))).collect::<Vec<_>>()};
-        for target in targets{self.reopen_exact_replay(target).await;}
+                &&peer_for(&state,target).is_some_and(|peer|state.resource_recovery_debt.should_reopen(&peer,trigger))).collect::<Vec<_>>();
+            (state.local_public_key.clone(),targets)};
+        for target in targets{
+            match cadence {
+                ReopenCadence::Immediate=>self.reopen_exact_replay(target).await,
+                ReopenCadence::Folded=>self.schedule_folded_live_debt(target,&local).await,
+            }
+        }
     }
 }
 
@@ -442,6 +466,11 @@ impl CenteralService {
 #[cfg(test)]
 mod group_authority_tests{
     use super::*;
+    #[test]
+    fn accepted_replica_burst_folds_but_actual_repair_is_immediate() {
+        assert_eq!(ReopenCadence::accepted_replica(false),ReopenCadence::Folded);
+        assert_eq!(ReopenCadence::accepted_replica(true),ReopenCadence::Immediate);
+    }
     #[test]
     fn outbound_authority_requires_same_group_local_writer_not_remote_writer(){
         let local="11".repeat(32);let remote="22".repeat(32);

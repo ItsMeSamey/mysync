@@ -9,7 +9,7 @@ no app-to-app subprocess, duplicate IPC encoder, TCP fallback or caller
 identity override.
 
 **Scope:** generic ORE1 mode-2 own resources and roster, plus the reviewed
-keyboard offer (mode 4). Specialized file, vault and other application
+keyboard offer (mode 4) and the typed MyPass vault exchange. Specialized file and other application
 interfaces require their explicit matching provider contracts. The daemon
 decides authentic caller permissions.
 
@@ -51,6 +51,21 @@ notice tree; the small `LOCAL-NOTICES.json` refers to its immutable record.
 An unset external directory retains required compressed notices in the package.
 This option does not remove installed-system files and is not for redistribution.
 
-The Linux package uses the existing `libmysync` identity (no second alias), and the provider remains `smallthingz.centeral`. For qualified specialized provider/client pairs, require exact matching capabilities: `mysync-ore1-keyboard=1` + `mysync-client-keyboard=1` (mode 4), `mysync-ore1-control-portable=1` + `mysync-client-control-portable=1` (mode 5), or `mysync-ore1-folder=1` + `mysync-client-folder=1` (modes 8/9/10). None of these declares modes 6/7 or wake v2. Generic ABI1 alone does not guarantee specialized symbols or a matching provider.
+The Linux package uses the existing `libmysync` identity (no second alias), and the provider remains `smallthingz.centeral`. For qualified specialized provider/client pairs, require exact matching capabilities: `mysync-ore1-keyboard=1` + `mysync-client-keyboard=1` (mode 4), `mysync-ore1-control-portable=1` + `mysync-client-control-portable=1` (mode 5), or `mysync-ore1-folder=1` + `mysync-client-folder=1` (modes 8/9/10). None of these declares modes 6/7 or wake v2. Generic ABI1 alone does not guarantee specialized symbols or a matching provider. The optional mode-5 head wait requires **both** `mysync-ore1-control-head-watch=1` and `mysync-client-control-head-watch=1`, in addition to its base mode-5 capabilities. Use a separate local retained handle, handle Initial by taking a complete writer-index snapshot, reconcile on Changed or ReconcileTimeout, and cancel/retire the original handle before rebind. No additional peer transport is introduced.
 
 Additional qualified pairs use `mysync-ore1-control-file=1` / `mysync-client-control-file=1`, `mysync-ore1-folder-wake=1` / `mysync-client-folder-wake=1` (plus folder v1), or `mysync-ore1-mail-owned=1` / `mysync-client-mail-owned=1` for ordinary mode11 including atomic seed. Symbols alone do not activate these capabilities; real provider proof is required. Dormant enrollment exports are not an ordinary mode11 capability.
+
+## MyPass vault
+
+Call `mysync_v1_vault_identity` on a worker thread, then pass the bound account
+and one end of a dedicated Unix stream pair to `mysync_v1_vault_exchange`.
+The library owns the transferred endpoint. The other end must be serviced
+concurrently. The exchange uses the SDK's account-only KV registration, writer
+lock, provider generation, active roster and conditional publication checks.
+It never opens an arbitrary caller-selected resource.
+
+Use fields=1 for MPFLD3. Validate the local writer, active roster and bounded
+encrypted snapshots before sending one framed candidate and shutting down
+the write side. Wait for both the acknowledgment byte and successful API
+return. A read-only check half-closes without sending a candidate and expects
+MYSYNC_CANCELLED. Reconcile any unknown write outcome before retrying.

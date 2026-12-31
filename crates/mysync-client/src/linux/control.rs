@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use centeral_sdk::control_portable_exchange::{
-    CONTROL_CHUNK_BYTES, ControlPortableCommandRef as Command, decode_control_roster, writer_for,
+    CONTROL_CHUNK_BYTES, CONTROL_HEAD_WAIT_SECS, ControlHeadEvent, ControlPortableCommandRef as Command, decode_control_roster, writer_for,
 };
 const CONTROL_DEADLINE: Duration = Duration::from_secs(40);
 pub struct MysyncControlPortable(RetainedSession);
@@ -106,9 +106,10 @@ fn command(
     cancel: Option<&MysyncCancel>,
     command: Command<'_>,
 ) -> Result<Reply, Status> {
+    let deadline = if matches!(command, Command::WaitHeads) { CONTROL_DEADLINE + Duration::from_secs(CONTROL_HEAD_WAIT_SECS) } else { CONTROL_DEADLINE };
     session
         .0
-        .with_command(cancel, Some(CONTROL_DEADLINE), |stream, call| {
+        .with_command(cancel, Some(deadline), |stream, call| {
             if call.check().is_err() {
                 return (Err(Status::Cancelled), false);
             }
@@ -125,6 +126,7 @@ fn command(
                 return (Err(Status::Unknown), false);
             }
             let valid = match (&command, &reply) {
+                (Command::WaitHeads, Reply::Value(v)) => ControlHeadEvent::decode(v).is_ok(),
                 (Command::Read { .. }, Reply::Value(v)) => v.len() <= CONTROL_CHUNK_BYTES,
                 (Command::Read { .. }, Reply::Absent)
                 | (Command::Write { .. } | Command::Close, Reply::Applied) => true,
@@ -195,6 +197,24 @@ pub unsafe extern "C" fn mysync_v1_control_portable_write(
             Command::Write { key, bytes },
         ) {
             Ok(reply) => mutation_result(reply),
+            Err(s) => s,
+        }
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_control_portable_wait_heads(
+    session: *const MysyncControlPortable, cancel: *mut MysyncCancel, out: *mut u8,
+) -> i32 {
+    ffi(|| {
+        if out.is_null() { return Status::Invalid; }
+        unsafe { *out = 0; }
+        let Some(session) = (unsafe { session.as_ref() }) else { return Status::Invalid; };
+        match command(session, unsafe { cancel.as_ref() }, Command::WaitHeads) {
+            Ok(Reply::Value(v)) => match ControlHeadEvent::decode(&v) {
+                Ok(event) => { unsafe { *out = event as u8; } Status::Ok }
+                Err(_) => Status::Unknown,
+            },
+            Ok(_) => Status::Unknown,
             Err(s) => s,
         }
     })
@@ -353,6 +373,54 @@ mod tests {
         );
         assert_eq!(command(&h, None, Command::Close), Ok(Reply::Applied));
         assert_eq!(command(&h, None, Command::Close), Err(Status::Unavailable));
+        actor.join().unwrap();
+    }
+    #[test]
+    fn head_wait_exact_receipts_and_malformed_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let l = listener(&path);
+        let actor = thread::spawn(move || {
+            let mut s = setup(&l);
+            for value in [vec![1], vec![2], vec![3], vec![1,2]] {
+                assert_eq!(read_control_command(&mut s).unwrap(), ControlPortableCommand::WaitHeads);
+                wire::write_reply(&mut s, &Reply::Value(value)).unwrap();
+            }
+        });
+        let h = open(path);
+        for expected in [1,2,3] {
+            let mut out = 0;
+            assert_eq!(unsafe { mysync_v1_control_portable_wait_heads(&h, ptr::null_mut(), &mut out) }, Status::Ok as i32);
+            assert_eq!(out, expected);
+        }
+        let mut out = 255;
+        assert_eq!(unsafe { mysync_v1_control_portable_wait_heads(&h, ptr::null_mut(), &mut out) }, Status::Unknown as i32);
+        assert_eq!(out, 0);
+        assert_eq!(command(&h,None,Command::WaitHeads), Err(Status::Unavailable));
+        actor.join().unwrap();
+    }
+    #[test]
+    fn cancel_head_wait_retires_exact_original_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let l = listener(&path);
+        let (tx, rx) = mpsc::channel();
+        let actor = thread::spawn(move || {
+            let mut s = setup(&l);
+            assert_eq!(read_control_command(&mut s).unwrap(), ControlPortableCommand::WaitHeads);
+            tx.send(()).unwrap();
+            let mut byte = [0];
+            assert_eq!(s.read(&mut byte).unwrap(), 0);
+        });
+        let h = Arc::new(open(path));
+        let cancel = Arc::new(MysyncCancel::new());
+        let child=h.clone(); let token=cancel.clone();
+        let worker=thread::spawn(move || command(&child,Some(&token),Command::WaitHeads));
+        rx.recv().unwrap();
+        assert_eq!(command(&h,None,Command::WaitHeads),Err(Status::Busy));
+        cancel.request();
+        assert_eq!(worker.join().unwrap(),Err(Status::Unknown));
+        assert_eq!(command(&h,None,Command::WaitHeads),Err(Status::Unavailable));
         actor.join().unwrap();
     }
     #[test]

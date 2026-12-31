@@ -134,6 +134,7 @@ impl centeral::service::LocalFolderTransport for TypedResourceFd<'_,'_>{
 impl centeral::service::ControlRetainedTransport for TypedResourceFd<'_,'_>{
     fn start_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(Some(Instant::now()+std::time::Duration::from_secs(40)))}
     fn finish_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(None)}
+    fn control_retirement_signal(&self)->io::Result<impl std::future::Future<Output=io::Result<()>>+'_>{TypedResourceFd::retirement_signal(self)}
 }
 #[cfg(feature="android-native-specialized")]
 impl centeral::service::MobileSpecializedTransport for TypedResourceFd<'_,'_>{

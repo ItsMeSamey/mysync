@@ -1294,6 +1294,32 @@ async fn historical_account_only_replay_is_independent_of_local_passwords_review
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // After historical replay, ordinary same-account live opaque
+        // writer slots must travel in both directions without local review
+        // on the receiving provider. This is provider transport evidence,
+        // not a decrypted vault or installed MyPass client test.
+        let recipient_writer=recipient.state.lock().await.current_device_id.clone();
+        assert_ne!(recipient_writer,writer);
+        if !matches!(recipient.handle(WIRE_APP,Request::RegisterApp(AppRegistration{
+            display_name:"MyPass historical fixture".into(),protocols:vec![]
+        })).await,Response::App(_)){return Err("live recipient ordinary app registration failed".into());}
+        let probe=|key:&str,value:&[u8]| Request::KvPut{resource_id:RESOURCE.into(),key:key.into(),value:value.to_vec()};
+        if recipient.handle(WIRE_APP,probe(&recipient_writer,b"owned Android-like writer")) .await!=Response::Applied{
+            return Err("live recipient writer append failed".into());
+        }
+        loop {
+            if sender.handle(WIRE_APP,Request::KvGet{resource_id:RESOURCE.into(),key:recipient_writer.clone()}).await
+                ==Response::Value(Some(b"owned Android-like writer".to_vec())){break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if sender.handle(WIRE_APP,probe(&writer,b"owned desktop-like writer")).await!=Response::Applied{
+            return Err("live original writer append failed".into());
+        }
+        loop{
+            if recipient.handle(WIRE_APP,Request::KvGet{resource_id:RESOURCE.into(),key:writer.clone()}).await
+                ==Response::Value(Some(b"owned desktop-like writer".to_vec())){break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Ok(())
     }
     let result = {

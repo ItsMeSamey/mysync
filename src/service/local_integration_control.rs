@@ -7,7 +7,7 @@
 //! No app ID, resource selector, credentials or peer grant enters here.
 use super::*;
 use centeral_sdk::control_portable_exchange::{
-    CONTROL_CHUNK_BYTES, ControlPortableCommand, encode_control_roster, read_control_command,
+    CONTROL_CHUNK_BYTES, CONTROL_HEAD_WAIT_SECS, ControlHeadEvent, ControlPortableCommand, encode_control_roster, read_control_command,
     writer_for,
 };
 use centeral_sdk::resource_exchange::{self, Reply};
@@ -15,6 +15,10 @@ use centeral_sdk::resource_exchange::{self, Reply};
 const CONTROL_APP: &str = "app.smallthingz.control";
 const CONTROL_RESOURCE: &str = "account-only-v1:control.browser-sync.v1";
 const CONTROL_LABEL: &str = "Control settings and scripts";
+
+struct ControlHeadWake {
+    subscription: resource_wake::ResourceWakeSubscription,
+}
 // Existing desktop CCS1 envelope plus the account/resource seal overhead.
 const MAX_SEALED: usize = CONTROL_CHUNK_BYTES + 512;
 
@@ -312,6 +316,42 @@ impl OwnDataExchange {
         }
     }
 
+    async fn bind_control_heads(&self, target: &KvMutationTarget, io: &mut impl ControlRetainedTransport) -> Result<ControlHeadWake, String> {
+        // Serialize with the ordinary replica actor's capture/commit/publish.
+        // The first receipt is always a full snapshot request to the client.
+        let _lifecycle = tokio::time::timeout(std::time::Duration::from_secs(35),
+            self.service.resource_lifecycle_lock(&storage_id(&target.resource.key)).lock_owned()).await
+            .map_err(|_| "Control head subscription unavailable")?;
+        let state = self.service.state.lock().await;
+        self.check_control_target(&state, target, io)?;
+        let registry = &self.service.local_integrations.resource_wake;
+        let subscription = registry.subscribe_control_heads(&state, target.resource.clone())?;
+        Ok(ControlHeadWake { subscription })
+    }
+
+    async fn wait_control_heads(&self, target: &KvMutationTarget, io: &mut impl ControlRetainedTransport,
+        wake: &mut ControlHeadWake) -> Result<ControlHeadEvent, String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(CONTROL_HEAD_WAIT_SECS);
+        loop {
+            let revalidate = self.service.event_notify.notified();
+            tokio::pin!(revalidate);
+            revalidate.as_mut().enable();
+            {
+                let state = self.service.state.lock().await;
+                self.check_control_target(&state, target, io)?;
+                if wake.subscription.take_current(&state) { return Ok(ControlHeadEvent::Changed); }
+            }
+            if tokio::time::Instant::now() >= deadline { return Ok(ControlHeadEvent::ReconcileTimeout); }
+            let retired = io.control_retirement_signal().map_err(|_| "Original Control wait unavailable")?;
+            tokio::select! {
+                _ = retired => return Err("Original Control wait retired".into()),
+                _ = revalidate => {},
+                changed = wake.subscription.wait_control_head() => { changed?; },
+                _ = tokio::time::sleep_until(deadline) => {},
+            }
+        }
+    }
+
     /// Once the shared verified dispatcher confirmed ORE1 mode 5, bind one
     /// immutable original target and return active roster, then process
     /// bounded sequential commands on that retained original transport.
@@ -328,6 +368,7 @@ impl OwnDataExchange {
         self.verify_control_target(&target, io).await?;
         resource_exchange::write_reply(io, &Reply::Value(roster))?;
         io.finish_control_frame().map_err(|_|"Original Control frame unavailable")?;
+        let mut head_wake: Option<ControlHeadWake> = None;
         loop {
             live(io)?;
             let command = read_control_command(io)?;
@@ -336,6 +377,20 @@ impl OwnDataExchange {
                 ControlPortableCommand::Read { key } => self.control_read(&target, key, io).await,
                 ControlPortableCommand::Write { key, bytes } => {
                     self.control_write(&target, key, bytes, io).await
+                }
+                ControlPortableCommand::WaitHeads => {
+                    let event = if let Some(wake) = head_wake.as_mut() {
+                        // A genuine local idle wait owns no 40s frame timer.
+                        // Re-arm the ordinary frame timer before any reply.
+                        io.finish_control_frame().map_err(|_| "Original Control wait unavailable")?;
+                        let result = self.wait_control_heads(&target, io, wake).await;
+                        io.start_control_frame().map_err(|_| "Original Control frame unavailable")?;
+                        result?
+                    } else {
+                        head_wake = Some(self.bind_control_heads(&target, io).await?);
+                        ControlHeadEvent::Initial
+                    };
+                    Ok(Reply::Value(vec![event as u8]))
                 }
                 ControlPortableCommand::Close => {
                     resource_exchange::write_reply(io, &Reply::Applied)?;
@@ -413,6 +468,13 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+    }
+    impl ControlRetainedTransport for Live {
+        fn start_control_frame(&mut self) -> std::io::Result<()> { self.check_live() }
+        fn finish_control_frame(&mut self) -> std::io::Result<()> { self.check_live() }
+        fn control_retirement_signal(&self) -> std::io::Result<impl std::future::Future<Output=std::io::Result<()>>+'_> {
+            Ok(std::future::pending())
         }
     }
     fn living() -> Live {
@@ -494,6 +556,62 @@ mod tests {
             let local_key = format!("writer/{local}/index");
             let peer_key = format!("writer/{peer}/index");
             let revoked_key = format!("writer/{}/index", "d".repeat(64));
+            // Synthetic authorized linked peer, actual existing peer-frame
+            // dispatcher, backend append, encrypted registry and typed actor.
+            // No direct publish or bypass of account scope/generation checks.
+            let remote = [0xcc;32];
+            service.peer_accounts.write().unwrap().insert(remote, account.clone());
+            service.account_scope_received_hello.record_authenticated(remote, 17, true);
+            let mut incoming = service.clone();
+            incoming.peer_event_generation = Some((remote, 17));
+            assert!(incoming.peer_is_trusted(remote).await);
+            assert!(incoming.scope_capable_incoming(remote));
+            let frame = |sequence: u64, counter: u64, key: &str, value: Vec<u8>| {
+                let block = centeral_core::kv::KvOp::put(key, value, centeral_core::kv::Revision { counter, writer: remote })
+                    .unwrap().encode().unwrap();
+                PeerFrame::ResourceMutation {
+                    group_id: String::new(), resource: target.resource.clone(),
+                    mutation_id: format!("{sequence:016x}{}{}{}", peer, storage_id(&target.resource.key), "00".repeat(8)),
+                    mutation: ResourceMutation::CoreBlock { block },
+                }
+            };
+            let sealed = actor.control_crypt(&target, control_envelope(&peer_key,b"remote head".to_vec()).unwrap(), true, &mut living()).await.unwrap();
+            // First bind deliberately queues ahead of the actual mutation
+            // while no subscription exists. The decode-before-lock path must
+            // retain this candidate, or the accepted head is silently lost.
+            let lifecycle = service.resource_lifecycle_lock(&storage_id(&target.resource.key)).lock_owned().await;
+            let mut live_bind = living();
+            let binding = actor.bind_control_heads(&target, &mut live_bind);
+            tokio::pin!(binding);
+            assert!(futures::poll!(binding.as_mut()).is_pending());
+            let delivery = incoming.handle_peer_frame(remote, frame(1, 500, &peer_key, sealed.clone()));
+            tokio::pin!(delivery);
+            assert!(futures::poll!(delivery.as_mut()).is_pending());
+            drop(lifecycle);
+            let (heads, ()) = tokio::join!(binding, delivery);
+            let mut heads = heads.unwrap();
+            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1),
+                actor.wait_control_heads(&target, &mut living(), &mut heads)).await.unwrap().unwrap(), ControlHeadEvent::Changed);
+            assert_eq!(actor.control_read(&target,peer_key.clone(),&mut living()).await.unwrap(),Reply::Value(b"remote head".to_vec()));
+            // Exact replay, a lower winner, and a remote blob are not a
+            // logical head change even though the latter is a real mutation.
+            let stale = actor.control_crypt(&target, control_envelope(&peer_key,b"old head".to_vec()).unwrap(), true, &mut living()).await.unwrap();
+            let blob_key = format!("writer/{peer}/blob/{}/0","e".repeat(64));
+            let blob = actor.control_crypt(&target, control_envelope(&blob_key,b"chunk".to_vec()).unwrap(), true, &mut living()).await.unwrap();
+            incoming.handle_peer_frame(remote, frame(1,500,&peer_key,sealed.clone())).await;
+            incoming.handle_peer_frame(remote, frame(2,499,&peer_key,stale)).await;
+            incoming.handle_peer_frame(remote, frame(3,501,&blob_key,blob)).await;
+            assert!(!heads.subscription.take_current(&service.state.lock().await));
+            assert_eq!(actor.control_read(&target,blob_key,&mut living()).await.unwrap(),Reply::Value(b"chunk".to_vec()));
+            // Two actual newer durable heads before the next receipt
+            // coalesce, while the subsequent snapshot sees the latest data.
+            for (sequence, counter, value) in [(4,502,b"next".to_vec()),(5,503,b"latest".to_vec())] {
+                let sealed = actor.control_crypt(&target,control_envelope(&peer_key,value).unwrap(),true,&mut living()).await.unwrap();
+                incoming.handle_peer_frame(remote,frame(sequence,counter,&peer_key,sealed)).await;
+            }
+            assert_eq!(actor.wait_control_heads(&target,&mut living(),&mut heads).await.unwrap(),ControlHeadEvent::Changed);
+            assert!(!heads.subscription.take_current(&service.state.lock().await));
+            assert_eq!(actor.control_read(&target,peer_key.clone(),&mut living()).await.unwrap(),Reply::Value(b"latest".to_vec()));
             assert_eq!(
                 actor
                     .control_read(&target, local_key.clone(), &mut living())
@@ -506,7 +624,7 @@ mod tests {
                     .control_read(&target, peer_key.clone(), &mut living())
                     .await
                     .unwrap(),
-                Reply::Absent
+                Reply::Value(b"latest".to_vec())
             );
             assert!(
                 actor
@@ -657,6 +775,7 @@ mod tests {
                     .is_err()
             );
             assert!(actor.finish_control_snapshot(&target,&local_key,stale_snapshot,&mut living()).await.is_err());
+            assert!(actor.wait_control_heads(&target, &mut living(), &mut heads).await.is_err());
             let changed = actor
                 .control_write(&target, local_key.clone(), b"stale".to_vec(), &mut living())
                 .await;

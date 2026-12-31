@@ -319,6 +319,7 @@ fn active_roster<'a>(state:&'a ServiceState,local:&str)->Result<BTreeSet<&'a str
 pub trait ControlRetainedTransport:PasswordsTransport{
     fn start_control_frame(&mut self)->std::io::Result<()>;
     fn finish_control_frame(&mut self)->std::io::Result<()>;
+    fn control_retirement_signal(&self)->std::io::Result<impl std::future::Future<Output=std::io::Result<()>>+'_>;
 }
 
 /// Exact process-local lease; neither its descriptor nor a retirement handle

@@ -4,6 +4,26 @@
 use std::io::{Read, Write};
 
 pub const CONTROL_CHUNK_BYTES: usize = 49_152;
+/// Only the typed local head wait may exceed the ordinary frame deadline.
+pub const CONTROL_HEAD_WAIT_SECS: u64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlHeadEvent {
+    Initial = 1,
+    Changed = 2,
+    ReconcileTimeout = 3,
+}
+impl ControlHeadEvent {
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        match bytes {
+            [1] => Ok(Self::Initial),
+            [2] => Ok(Self::Changed),
+            [3] => Ok(Self::ReconcileTimeout),
+            _ => Err("Control head event invalid"),
+        }
+    }
+}
 const MAX_KEY_BYTES: usize = 152;
 const MAX_FRAME_BYTES: usize = 1 + 4 + MAX_KEY_BYTES + 4 + CONTROL_CHUNK_BYTES;
 const MAX_ROSTER: usize = 128;
@@ -45,6 +65,7 @@ pub enum ControlPortableCommand {
     Read { key: String },
     Write { key: String, bytes: Vec<u8> },
     Close,
+    WaitHeads,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +73,7 @@ pub enum ControlPortableCommandRef<'a> {
     Read { key: &'a str },
     Write { key: &'a str, bytes: &'a [u8] },
     Close,
+    WaitHeads,
 }
 
 fn take_bytes(input: &mut impl Read, max: usize, nonempty: bool) -> Result<Vec<u8>, &'static str> {
@@ -79,7 +101,7 @@ fn key(input: &mut impl Read) -> Result<String, &'static str> {
 
 /// One bounded exact command frame: big-endian u32 byte length, op byte,
 /// key as u32 length + UTF-8 bytes, optionally raw chunk as u32 length + bytes.
-/// Close has no fields. Neither extra bytes declared in a frame nor invalid
+/// Close and WaitHeads have no fields. Neither extra bytes declared in a frame nor invalid
 /// key/size/operation can be passed into a service mutation.
 pub fn read_control_command(input: &mut impl Read) -> Result<ControlPortableCommand, &'static str> {
     let mut length = [0; 4];
@@ -105,6 +127,7 @@ pub fn read_control_command(input: &mut impl Read) -> Result<ControlPortableComm
             bytes: take_bytes(&mut frame, CONTROL_CHUNK_BYTES, false)?,
         },
         3 => ControlPortableCommand::Close,
+        4 => ControlPortableCommand::WaitHeads,
         _ => return Err("Control portable operation unavailable"),
     };
     if frame.limit() != 0 {
@@ -128,6 +151,7 @@ impl ControlPortableCommandRef<'_> {
             Self::Read { key } => (1, Some(key), None),
             Self::Write { key, bytes } => (2, Some(key), Some(bytes)),
             Self::Close => (3, None, None),
+            Self::WaitHeads => (4, None, None),
         };
         if let Some(key) = key {
             if key.len() > MAX_KEY_BYTES {
@@ -278,6 +302,7 @@ mod tests {
                 ControlPortableCommandRef::Close,
                 ControlPortableCommand::Close,
             ),
+            (ControlPortableCommandRef::WaitHeads, ControlPortableCommand::WaitHeads),
         ] {
             let mut wire = Vec::new();
             borrowed.write(&mut wire).unwrap();
@@ -293,6 +318,16 @@ mod tests {
             assert!(read_control_command(&mut &wire[..wire.len() - 1]).is_err());
         }
         assert!(read_control_command(&mut &[0, 0, 0, 1, 99][..]).is_err());
+    }
+
+    #[test]
+    fn control_head_events_exact_one_byte() {
+        for event in [ControlHeadEvent::Initial, ControlHeadEvent::Changed, ControlHeadEvent::ReconcileTimeout] {
+            assert_eq!(ControlHeadEvent::decode(&[event as u8]), Ok(event));
+        }
+        for bad in [&[][..], &[0], &[4], &[1, 2]] {
+            assert!(ControlHeadEvent::decode(bad).is_err());
+        }
     }
 
     #[test]

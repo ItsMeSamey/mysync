@@ -19,6 +19,16 @@ enum {
  MYSYNC_ACCOUNT_CHANGED=7, MYSYNC_BUSY=8, MYSYNC_INTERNAL=9
 };
 uint32_t mysync_v1_abi_version(void);
+/* MyPass only. Uses the authenticated provider SDK with fixed application,
+ * resource and own-account scope. Identity is read-only, timeout 5 seconds. */
+mysync_status mysync_v1_vault_identity(mysync_identity *);
+/* Takes ownership of a connected, dedicated Unix stream fd even on error.
+ * account is 64 lowercase hex bytes. fields=0 live, fields=1 MPFLD3.
+ * Receive the full roster/snapshot stream before sending one framed value
+ * and half-closing the write side. EOF before the first length byte after
+ * the terminator returns CANCELLED (discovery). Deadline 60 seconds.
+ * UNKNOWN may have committed. Never replay without reconciling first. */
+mysync_status mysync_v1_vault_exchange(mysync_slice account, int fd, uint32_t fields);
 mysync_cancel *mysync_v1_cancel_new(void);
 void mysync_v1_cancel_request(mysync_cancel *);
 void mysync_v1_cancel_free(mysync_cancel *);
@@ -78,6 +88,11 @@ typedef struct mysync_control_portable mysync_control_portable;
 mysync_status mysync_v1_control_portable_open(const mysync_client *, mysync_cancel *, mysync_slice expected_account, mysync_control_portable **, mysync_roster **);
 mysync_status mysync_v1_control_portable_read(const mysync_control_portable *, mysync_cancel *, mysync_slice key, mysync_buffer **);
 mysync_status mysync_v1_control_portable_write(const mysync_control_portable *, mysync_cancel *, mysync_slice key, mysync_slice value);
+/* First event requires a full snapshot; Changed coalesces accepted remote
+ * writer indexes; ReconcileTimeout requests the bounded safety snapshot.
+ * Keep a separate local mode-5 handle for this wait, cancel it before free. */
+enum { MYSYNC_CONTROL_HEAD_INITIAL=1, MYSYNC_CONTROL_HEAD_CHANGED=2, MYSYNC_CONTROL_HEAD_RECONCILE_TIMEOUT=3 };
+mysync_status mysync_v1_control_portable_wait_heads(const mysync_control_portable *, mysync_cancel *, uint8_t *event);
 mysync_status mysync_v1_control_portable_close(const mysync_control_portable *, mysync_cancel *);
 void mysync_v1_control_portable_free(mysync_control_portable *);
 /* MyFM fixed linked-folder operations. No public role/app/endpoint or generic

@@ -85,6 +85,16 @@ class NativePackageTests(unittest.TestCase):
                 native.verify_provider_api_proof(
                     {**proof, "checks": {k: v for k,v in proof["checks"].items() if k != check}}, receipt)
 
+    def test_vault_link_dependency_needs_both_symbols_and_actual_same_generation_checks(self):
+        symbols = ["vault_identity", "vault_exchange"]
+        checks = dict.fromkeys(native.VAULT_RUNTIME_CHECKS, True)
+        for exports in ([], symbols[:1], symbols[1:], symbols):
+            for evidence in ({}, checks, {**checks, "actual_vault_fields1_bidirectional":False}):
+                caps = native.client_capabilities({"format":"mysync.native-provider-api-proof.v2",
+                    "client_exports": exports, "vault_checks":evidence})
+                self.assertEqual("mysync-client-vault=1" in caps, exports == symbols and evidence==checks)
+        self.assertNotIn("mysync-client-vault=1",native.client_capabilities({"client_exports":symbols}))
+
     def test_specialized_capability_requires_exact_feature_export_and_real_checks(self):
         receipt = {"source_commit": "1"*40, "source_tree": "2"*40,
                    "binaries": {"mysync":{"sha256":"3"*64}},
@@ -100,6 +110,13 @@ class NativePackageTests(unittest.TestCase):
                "checks":dict.fromkeys(native.COMMON_RUNTIME_CHECKS|{"actual_owned_listener_startup","single_runtime_executable"},True),
                "modes":modes}
         native.verify_provider_api_proof(proof,receipt)
+        vault={**proof,"client_exports":sorted(set(exports)|native.VAULT_EXPORTS),
+               "vault_checks":dict.fromkeys(native.VAULT_RUNTIME_CHECKS,True)}
+        native.verify_provider_api_proof(vault,receipt)
+        self.assertIn("mysync-client-vault=1",native.client_capabilities(vault))
+        for check in native.VAULT_RUNTIME_CHECKS:
+            altered=copy.deepcopy(vault);altered["vault_checks"][check]=False
+            with self.assertRaises(ValueError):native.verify_provider_api_proof(altered,receipt)
         self.assertEqual(set(native.provider_capabilities(proof)), {
             native.PROVIDER_CAPABILITY, *(p["provider"] for p in native.MODE_POLICY.values())})
         self.assertEqual(set(native.client_capabilities(proof)), {
@@ -150,9 +167,12 @@ class NativePackageTests(unittest.TestCase):
     def test_consumer_readiness_rejects_stale_or_partial_actual_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            proof = {"source_commit": "1"*40, "source_tree": "2"*40,
-                     "dispatcher_sha256": "3"*64, "client_sha256": "4"*64}
-            readiness = {"format": "mysync.native-consumer-readiness.v1", **proof, "consumers": {}}
+            identity = {"source_commit": "1"*40, "source_tree": "2"*40,
+                        "dispatcher_sha256": "3"*64, "client_sha256": "4"*64}
+            proof = {**identity,"format":"mysync.native-provider-api-proof.v2",
+                      "client_exports":sorted(native.VAULT_EXPORTS),
+                      "vault_checks":dict.fromkeys(native.VAULT_RUNTIME_CHECKS,True)}
+            readiness = {"format": "mysync.native-consumer-readiness.v1", **identity, "consumers": {}}
             for name in native.KNOWN_CONSUMERS:
                 package, test = root / (name + ".pkg"), root / (name + ".test")
                 package.write_bytes(b"synthetic package")
@@ -163,7 +183,9 @@ class NativePackageTests(unittest.TestCase):
                     "checks":dict.fromkeys(("direct_api", "retired_cli_absent", "actual_native_qualification",
                                             "coherent_transaction"), True)}
             native.verify_consumer_readiness(readiness, proof, root)
-            for field in proof:
+            with self.assertRaises(ValueError):
+                native.verify_consumer_readiness(readiness,{**proof,"vault_checks":{}},root)
+            for field in identity:
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     native.verify_consumer_readiness({**readiness, field:"f"*len(proof[field])}, proof, root)
             changed = copy.deepcopy(readiness); del changed["consumers"]["mypass"]

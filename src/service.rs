@@ -3976,6 +3976,10 @@ impl PeerReplayRequests {
         }
         if let Some(previous) = pending.get(&request.peer) {
             if previous.generation == request.generation && previous.account == request.account {
+                // The identical pending operation already owns its wake.
+                // Preserve once-queued work and session upgrades; only a
+                // genuinely changed request needs another actor notification.
+                if previous.sessions || !request.sessions { return; }
                 request.sessions |= previous.sessions;
             }
         } else if pending.len() >= MAX_PEER_ACCOUNT_MAPPINGS {
@@ -12074,7 +12078,8 @@ impl CenteralService {
                     return;
                 }
                 let counter = operation.revision.counter;
-                if self.local_integrations.resource_wake.has_interest(&resource.key) {
+                if self.local_integrations.resource_wake.has_interest(&resource.key)
+                    || local_integration::resource_wake::control_head_candidate(&resource, &operation) {
                     incoming_wake_op = Some(operation);
                 }
                 Some(counter)
@@ -12659,7 +12664,7 @@ impl CenteralService {
         if account_changed {
             self.broadcast_current_account_state().await;
         }
-        if !core_already_applied||is_file_mutation||account_changed||!clocks_current{self.reopen_resource_debt(&canonical_resource,!clocks_current).await;}
+        if !core_already_applied||is_file_mutation||account_changed||!clocks_current{self.reopen_replica_resource_debt(&canonical_resource,!clocks_current,core_already_applied).await;}
     }
 
     // A mapping may outlive native socket retirement until its ordered disconnect
@@ -34344,6 +34349,24 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[&[1; 32]].generation, 2);
         assert!(!pending[&[1; 32]].sessions);
+    }
+
+    #[tokio::test]
+    async fn same_pending_replay_does_not_rewake_but_upgrade_or_dequeue_does() {
+        let requests=super::PeerReplayRequests::default();
+        let peer=[1;32];
+        let req=|sessions|super::PeerReplayRequest{peer,generation:1,account:"account".into(),sessions};
+        requests.enqueue(req(false),||true);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),requests.changed.notified()).await.is_ok());
+        for _ in 0..1000 { requests.enqueue(req(false),||true); }
+        assert_eq!(requests.pending.lock().unwrap().len(),1);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1),requests.changed.notified()).await.is_err());
+        requests.enqueue(req(true),||true);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),requests.changed.notified()).await.is_ok());
+        assert!(requests.pending.lock().unwrap().remove(&peer).unwrap().sessions);
+        requests.enqueue(req(false),||true);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),requests.changed.notified()).await.is_ok());
+        assert!(!requests.pending.lock().unwrap()[&peer].sessions);
     }
 
     #[test]

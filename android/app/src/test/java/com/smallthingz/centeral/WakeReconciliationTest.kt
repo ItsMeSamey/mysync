@@ -17,6 +17,23 @@ class WakeReconciliationTest {
         assertFalse(gate.finish(latest, owner, 1000))
     }
 
+    @Test fun interruptionIsExactOnceEvenBeforeNativeRegistration() {
+        val gate = WakeReconciliation<Any>()
+        val owner=Any()
+        val original=requireNotNull(gate.begin(owner,1))
+        assertNull(gate.retireIfChanged(owner,1))
+        assertEquals(original.token,gate.retireIfChanged(owner,2))
+        repeat(1000){assertNull(gate.retireIfChanged(owner,3))}
+        assertNull(gate.begin(owner,3)) // interrupt is not completion
+        assertTrue(gate.finish(original,owner,3))
+        val successor=requireNotNull(gate.begin(owner,3))
+        assertNotEquals(original.token,successor.token)
+        assertFalse(gate.finish(original,owner,3))
+        assertNull(gate.retireIfChanged(owner,3))
+        assertEquals(successor.token,gate.retireIfChanged(null,null))
+        assertNull(gate.retireIfChanged(null,null))
+        assertFalse(gate.finish(successor,null,null))
+    }
     @Test fun oldSessionCannotRetireSuccessorAndCloseDoesNotRestart() {
         val gate = WakeReconciliation<Any>()
         val first = Any()

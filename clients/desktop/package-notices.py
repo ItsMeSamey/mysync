@@ -36,6 +36,12 @@ def main(output: Path):
             raise ValueError(f"Unknown locked client package: {row}")
         expected.add(match.groups()[:2])
 
+    # Workspace metadata unifies optional features from unrelated binaries.
+    # Keep only edges in the native client's locked normal/build graph.
+    included = {p["id"] for p in metadata["packages"] if (p["name"], p["version"]) in expected}
+    for node in metadata["resolve"]["nodes"]:
+        node["deps"] = [dep for dep in node["deps"] if dep["pkg"] in included]
+        node["dependencies"] = [dep for dep in node["dependencies"] if dep in included]
     collector = dependency_notice_collector()
     local_package = os.environ.get("MY_LOCAL_PACKAGE") == "1"
     collector.package_dependency_notices(metadata, output, root_packages=("mysync-client",),

@@ -784,3 +784,216 @@ async fn actual_control_file_mode6_7_public_abi_paired() {
         Err(_) => panic!("actual Control file fixture deadline"),
     }
 }
+
+// Actual private loopback encrypted account pairing plus exact public C ABI.
+// No injected pairing rows, user endpoints, host status or synthetic publish.
+#[cfg(feature = "desktop-native-control")]
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="requires exact owned C probe, DSO and native peer pair"]
+async fn actual_control_head_watch_native_paired_debt_burst() {
+    use crate::service::loopback_goodput::paired_fixture::OwnedMeshPair;
+    use std::os::unix::fs::MetadataExt;
+    const APP:&str="app.smallthingz.control";
+    const RESOURCE:&str="account-only-v1:control.browser-sync.v1";
+    struct Probe {
+        child:Child,
+        input:std::process::ChildStdin,
+        replies:std::sync::mpsc::Receiver<String>,
+        reader:Option<std::thread::JoinHandle<()>>,
+    }
+    impl Probe {
+        fn start(role:&str,runtime:&Path,library:&Path,loaded:&Path,account:&str,local:&str,peer:&str)->Result<Self,String>{
+            let mut child=Command::new("/usr/bin/control").env_clear()
+                .env("XDG_RUNTIME_DIR",runtime).env("LD_LIBRARY_PATH",library)
+                .env("MYSYNC_EXPECTED_LIBRARY",loaded).env("MYSYNC_EXPECTED_ACCOUNT",account)
+                .env("MYSYNC_EXPECTED_LOCAL",local).env("MYSYNC_EXPECTED_OTHER",peer)
+                .env("MYSYNC_HEAD_PROBE_MODE",role).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+                .spawn().map_err(|e|e.to_string())?;
+            let result=std::fs::read_link(format!("/proc/{}/exe",child.id()));
+            if !result.is_ok_and(|actual|actual==PathBuf::from("/usr/bin/control")){
+                let _=child.kill();let _=child.wait();return Err("actual native Control principal differs".into())
+            }
+            let input=child.stdin.take().expect("piped original child");
+            let stdout=child.stdout.take().expect("piped original child");
+            let (tx,replies)=std::sync::mpsc::channel();
+            let reader=std::thread::spawn(move||{
+                for row in BufReader::new(stdout).lines(){
+                    let Ok(row)=row else{break};if tx.send(row).is_err(){break}
+                }
+            });
+            Ok(Self{child,input,replies,reader:Some(reader)})
+        }
+        fn send(&mut self,command:&str)->Result<(),String>{
+            writeln!(self.input,"{command}").and_then(|_|self.input.flush()).map_err(|e|e.to_string())
+        }
+        fn expect(&self,expected:&str)->Result<(),String>{
+            let row=tokio::task::block_in_place(||self.replies.recv_timeout(Duration::from_secs(12))).map_err(|e|format!("native {expected} unavailable: {e}"))?;
+            if row!=expected{return Err(format!("native expected {expected}, got {row}"))}Ok(())
+        }
+        fn silent(&self)->Result<(),String>{
+            match tokio::task::block_in_place(||self.replies.recv_timeout(Duration::from_millis(500))){
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>Ok(()),
+                Ok(row)=>Err(format!("unexpected native head receipt: {row}")),
+                Err(_)=>Err("original native probe exited during idle wait".into()),
+            }
+        }
+        fn finish(&mut self)->Result<(),String>{
+            self.send("q")?;self.expect("done")?;
+            let status=tokio::task::block_in_place(||self.child.wait()).map_err(|e|e.to_string())?;
+            if !status.success(){return Err("original native probe failed".into())}
+            if let Some(reader)=self.reader.take(){reader.join().map_err(|_|"native probe reader panicked")?;}
+            Ok(())
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self){
+            let _=self.child.kill();let _=self.child.wait();
+            if let Some(reader)=self.reader.take(){let _=reader.join();}
+        }
+    }
+    async fn resource(service:&CenteralService)->Result<ResourceRecord,String>{
+        tokio::time::timeout(Duration::from_secs(15),async{
+            loop{
+                let found={let state=service.state.lock().await;state.resources.iter()
+                    .find(|r|r.key.app_id==APP&&r.key.resource_id==RESOURCE&&scoped_local_owner(&state,r)).cloned()};
+                if let Some(resource)=found{return resource}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.map_err(|_|"real replicated Control resource unavailable".into())
+    }
+    async fn winner(sender:&CenteralService,resource:&ResourceRecord,key:&str)->Result<(centeral_core::kv::KvOp,String,Vec<u8>),String>{
+        let op=sender.materialize_kv_entry_with_backend(resource,key,&sender.backends).await
+            .map_err(|_|"actual original backend winner failed")?.ok_or("actual original winner absent")?;
+        let blocks=sender.backends.blocks(sender.resource_path(&resource.key),0,32).await?;
+        for (index,block) in blocks.into_iter().enumerate(){
+            let(id,payload)=decode_core_entry_ref(&resource.key,index as u64,&block);
+            if centeral_core::kv::KvOp::decode(payload).ok().as_ref()==Some(&op){return Ok((op,id.into_owned(),payload.to_vec()))}
+        }
+        Err("exact original core body absent".into())
+    }
+    async fn durable(receiver:&CenteralService,resource:&ResourceRecord,op:&centeral_core::kv::KvOp,id:&str)->Result<(),String>{
+        let storage=storage_id(&resource.key);
+        tokio::time::timeout(Duration::from_secs(15),async{
+            loop{
+                {
+                    let _lifecycle=receiver.resource_lifecycle_lock(&storage).lock_owned().await;
+                    let current=receiver.materialize_kv_entry_with_backend(resource,&op.key,&receiver.backends).await.ok().flatten();
+                    let state=receiver.state.lock().await;
+                    if current.as_ref()==Some(op)&&receiver.resource_inventory_durability.covers(&state,&storage,mutation_sequence(id),Some(op.revision.counter)){return;}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.map_err(|_|"actual encrypted replica durability/bytes unavailable".into())
+    }
+    async fn exercise(pair:&mut OwnedMeshPair)->Result<(),String>{
+        pair.setup().await?;
+        let sender=pair.service(0)?;let receiver=pair.service(1)?;
+        let(account,sender_id)={let state=sender.state.lock().await;(state.local_public_key.clone(),state.current_device_id.clone())};
+        let receiver_id={let state=receiver.state.lock().await;assert_eq!(state.local_public_key,account);state.current_device_id.clone()};
+        assert_ne!(sender_id,receiver_id);
+        let sender_key=decode_public_key(&sender_id)?;
+        let receiver_key=decode_public_key(&receiver_id)?;
+        let root=tempfile::tempdir().map_err(|e|e.to_string())?;
+        let runtime=root.path().join("writer");let peer_runtime=root.path().join("watcher");
+        std::fs::create_dir(&runtime).map_err(|e|e.to_string())?;
+        std::fs::create_dir(&peer_runtime).map_err(|e|e.to_string())?;
+        for path in ["/","/usr","/usr/bin","/usr/bin/control"]{
+            let metadata=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+            assert_eq!(metadata.uid(),0);assert_eq!(metadata.mode()&0o022,0);assert!(!metadata.file_type().is_symlink());
+        }
+        assert_eq!(hex::encode(Sha256::digest(std::fs::read("/usr/bin/control").unwrap())),std::env::var("MYSYNC_CONTROL_HEAD_PROBE_SHA").unwrap());
+        let library=PathBuf::from(std::env::var_os("MYSYNC_ABI_LIBRARY_DIR").unwrap());
+        let loaded=std::fs::canonicalize(library.join("libmysync.so.1")).unwrap();
+        assert!(loaded.starts_with(std::fs::canonicalize(&library).unwrap()));
+        assert_eq!(hex::encode(Sha256::digest(std::fs::read(&loaded).unwrap())),std::env::var("MYSYNC_ABI_LIBRARY_SHA").unwrap());
+        let a=centeral_sdk::Server::bind(&runtime.join("centeral/endpoint.json"),sender.clone()).await.map_err(|e|e.to_string())?;
+        let b=centeral_sdk::Server::bind(&peer_runtime.join("centeral/endpoint.json"),receiver.clone()).await.map_err(|e|e.to_string())?;
+        let (stop_a,stopped_a)=tokio::sync::oneshot::channel::<()>();
+        let (stop_b,stopped_b)=tokio::sync::oneshot::channel::<()>();
+        let a=tokio::spawn(a.run_until(async{let _=stopped_a.await;}));
+        let b=tokio::spawn(b.run_until(async{let _=stopped_b.await;}));
+        let mut stop_b=Some(stop_b);let mut b=Some(b);
+        let checked=AssertUnwindSafe(async{
+            let mut writer=Probe::start("writer",&runtime,&library,&loaded,&account,&sender_id,&receiver_id)?;
+            writer.expect("writer-ready")?;
+            let source=resource(&sender).await?;let remote=resource(&receiver).await?;assert_eq!(source,remote);
+            let head=format!("writer/{sender_id}/index");let blob=format!("writer/{sender_id}/blob/{}/0","e".repeat(64));
+            let(initial,id,block)=winner(&sender,&source,&head).await?;
+            durable(&receiver,&remote,&initial,&id).await?;
+            let mut watch=Probe::start("watcher",&peer_runtime,&library,&loaded,&account,&receiver_id,&sender_id)?;
+            watch.expect("initial-head0")?;
+            watch.send("w")?;watch.expect("waiting")?;
+            // Send the exact already stored body via the existing authenticated
+            // replay path. The following real blob establishes ordered receipt,
+            // not merely a local send success. Neither may wake a head waiter.
+            let target={let state=sender.state.lock().await;sender.own_device_route(&state,receiver_key).ok_or("actual replay route unavailable")?};
+            let mut replay=sender.clone();replay.peer_replay_target=Some(target);
+            replay.send_resource_mutation_frame(&[receiver_key],&[],"",&source,&id,ResourceMutationRef::CoreBlock{block:&block}).await?;
+            writer.send("b")?;writer.expect("blob-written")?;
+            let(op,blob_id,_)=winner(&sender,&source,&blob).await?;
+            durable(&receiver,&remote,&op,&blob_id).await?;
+            watch.silent()?;
+            writer.send("1")?;writer.expect("head-written")?;
+            let(op,id,_)=winner(&sender,&source,&head).await?;
+            durable(&receiver,&remote,&op,&id).await?;
+            watch.expect("event 0 2")?;
+            watch.send("r1")?;watch.expect("head-read")?;
+            watch.send("b")?;watch.expect("blob-read")?;
+            // Let legitimate initial receipt/reconciliation retire before
+            // introducing one deliberate fixture recovery debt. No authority
+            // is fabricated, and this is the actual encrypted peer's route.
+            tokio::time::timeout(Duration::from_secs(20),async{
+                loop{let c=receiver.live_receipt_tracker.owned_compact_counts();if c.0==0&&c.1==0&&c.2==0&&!c.4{return;}tokio::time::sleep(Duration::from_millis(20)).await;}
+            }).await.map_err(|_|"prior receipt work did not retire")?;
+            let debt=resource_recovery_debt::Peer::new(&account,&account,sender_key,resource_recovery_debt::Direction::Outbound).unwrap();
+            {
+                let mut state=receiver.state.lock().await;
+                assert!(receiver.own_device_route(&state,sender_key).is_some());
+                state.resource_recovery_debt.record_peer_inventory(&debt,resource_recovery_debt::Reason::InventoryNeeded)?;
+                receiver.persist(&state)?;
+            }
+            let before=receiver.live_receipt_tracker.owned_folded_counters();
+            for digit in ["2","3","4"]{writer.send(digit)?;writer.expect("head-written")?;}
+            let(op,id,_)=winner(&sender,&source,&head).await?;
+            durable(&receiver,&remote,&op,&id).await?;
+            let after=receiver.live_receipt_tracker.owned_folded_counters();
+            assert_eq!(after.0-before.0,3,"three actual accepted incoming bodies");
+            assert_eq!(after.1,before.1,"no premature additional inventory pass");
+            assert_eq!(receiver.live_receipt_tracker.owned_compact_counts().2,1,"one exact pending peer recovery");
+            watch.send("w")?;watch.expect("waiting")?;watch.expect("event 0 2")?;
+            watch.send("r4")?;watch.expect("head-read")?;
+            watch.send("a")?;watch.expect("cancel-waiting")?;watch.silent()?;
+            watch.send("x")?;watch.expect("cancel-retired")?;
+            tokio::time::timeout(Duration::from_secs(15),async{
+                loop{if receiver.live_receipt_tracker.owned_folded_counters().1>before.1{return;}tokio::time::sleep(Duration::from_millis(20)).await;}
+            }).await.map_err(|_|"folded recovery did not become eligible")?;
+            assert_eq!(receiver.live_receipt_tracker.owned_folded_counters().1,before.1+1,"one real inventory pass admitted");
+            watch.send("n")?;watch.expect("rebind-initial")?;
+            watch.send("r4")?;watch.expect("head-read")?;
+            watch.send("w")?;watch.expect("waiting")?;watch.silent()?;
+            stop_b.take().ok_or("original peer server already stopped")?.send(()).map_err(|_|"peer stop unavailable")?;
+            let peer_server=b.take().ok_or("peer server absent")?;
+            tokio::time::timeout(Duration::from_secs(10),peer_server).await.map_err(|_|"peer server not joined")?.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+            watch.expect("event 3 0")?;
+            watch.send("w")?;watch.expect("waiting")?;watch.expect("event 4 0")?;
+            watch.finish()?;writer.finish()?;
+            println!("actual paired Control head: initial, duplicate+blob silent, durable changed, three-to-one debt, coalesced final, canceled, rebind, provider retired");
+            Ok::<(),String>(())
+        }).catch_unwind().await;
+        if let Some(stop)=stop_b{let _=stop.send(());}
+        if let Some(peer_server)=b{
+            tokio::time::timeout(Duration::from_secs(10),peer_server).await.map_err(|_|"peer server cleanup not joined")?.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+        }
+        let _=stop_a.send(());
+        tokio::time::timeout(Duration::from_secs(10),a).await.map_err(|_|"writer server cleanup not joined")?.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+        match checked{Ok(result)=>result,Err(error)=>std::panic::resume_unwind(error)}
+    }
+    let mut pair=OwnedMeshPair::new().expect("owned fixture");
+    let result=tokio::time::timeout(Duration::from_secs(180),AssertUnwindSafe(exercise(&mut pair)).catch_unwind()).await;
+    let cleanup=tokio::time::timeout(Duration::from_secs(60),pair.cleanup()).await;
+    assert!(matches!(cleanup,Ok(Ok(())))&&pair.owned_remaining().is_empty(),"owned head peer cleanup incomplete");
+    match result{
+        Ok(Ok(Ok(())))=>{},Ok(Ok(Err(error)))=>panic!("Control head pair: {error}"),
+        Ok(Err(error))=>std::panic::resume_unwind(error),Err(_)=>panic!("Control head pair deadline")
+    }
+}

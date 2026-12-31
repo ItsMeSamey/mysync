@@ -428,6 +428,7 @@ impl super::desktop_folder_rw::FolderTransport for DesktopSocket{
 impl super::local_integration::own_data::ControlRetainedTransport for DesktopSocket{
     fn start_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(Some(Instant::now()+std::time::Duration::from_secs(40)))}
     fn finish_control_frame(&mut self)->io::Result<()>{self.set_frame_deadline(None)}
+    fn control_retirement_signal(&self)->io::Result<impl std::future::Future<Output=io::Result<()>>+'_>{DesktopSocket::retirement_signal(self)}
 }
 
 /// Shared specialized desktop identity; no ordinary resource or active

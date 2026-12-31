@@ -115,7 +115,7 @@ internal fun <T> dispatchLocalIntegrationCaller(
     internalRequest: () -> T,
     externalRequest: (LocalPackagePrincipal) -> T,
 ): T {
-    val packageName = callingPackage ?: throw SecurityException("Centeral requires an identifiable Android package")
+    val packageName = callingPackage ?: throw SecurityException("MySync requires an identifiable Android package")
     if (packageName != claimedAppId) throw SecurityException("app_id must match the calling Android package")
     if (callerUid == providerUid && packageName == providerPackage) return internalRequest()
     enforceDangerousPermission()

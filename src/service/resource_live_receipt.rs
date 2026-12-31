@@ -61,7 +61,10 @@ struct State {
     folded:HashMap<FoldKey,Folded>,
 }
 #[derive(Default)]
-pub(super) struct Tracker {state:std::sync::Mutex<State>,changed:Notify}
+pub(super) struct Tracker {state:std::sync::Mutex<State>,changed:Notify,
+    #[cfg(test)] owned_fold_admissions:std::sync::atomic::AtomicU64,
+    #[cfg(test)] owned_fold_dispatches:std::sync::atomic::AtomicU64,
+}
 struct WorkerGuard<'a>{tracker:&'a Tracker,finished:bool}
 impl Drop for WorkerGuard<'_>{fn drop(&mut self){if !self.finished{
     // Abort/panic cannot strand the volatile worker slot. Durable pending
@@ -74,6 +77,12 @@ impl Tracker {
     pub(super) fn owned_compact_counts(&self)->(usize,usize,usize,usize,bool){
         let s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         (s.jobs.len(),s.active.len(),s.folded.len(),s.bytes,s.running)
+    }
+
+    #[cfg(test)]
+    pub(super) fn owned_folded_counters(&self)->(u64,u64){
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.owned_fold_admissions.load(Relaxed),self.owned_fold_dispatches.load(Relaxed))
     }
 
     /// Returns whether the caller must start the one owned coordinator. Overflow
@@ -91,14 +100,21 @@ impl Tracker {
         if local.len()!=64||target.account.len()!=64{return Err(())}
         let key=FoldKey{peer:target.peer,generation:target.generation};let now=tokio::time::Instant::now();
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(job)=s.folded.get_mut(&key){
-            if job.local==local&&job.target.account==target.account{job.touch(now);}
-            else{*job=Folded::new(target,local,now);}
+        let new_owner=if let Some(job)=s.folded.get_mut(&key){
+            if job.local==local&&job.target.account==target.account{
+                // An existing quiet deadline only moves later (up to the
+                // hard cap). Its already scheduled wake will reconcile the
+                // new deadline; no extra task wake for each accepted body.
+                job.touch(now);false
+            }else{*job=Folded::new(target,local,now);true}
         }else{
             if s.folded.len()>=MAX_FOLDED{return Err(())}
-            s.folded.insert(key,Folded::new(target,local,now));
-        }
-        let start=!s.running;s.running=true;drop(s);self.changed.notify_one();Ok(start)
+            s.folded.insert(key,Folded::new(target,local,now));true
+        };
+        let start=!s.running;s.running=true;drop(s);
+        #[cfg(test)] self.owned_fold_admissions.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        if start||new_owner{self.changed.notify_one();}
+        Ok(start)
     }
     pub(super) fn ready(&self,key:&JobKey)->bool{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());let Some(job)=s.jobs.get_mut(key)else{return false};job.due=tokio::time::Instant::now();
@@ -117,7 +133,10 @@ impl Tracker {
     fn next(&self,now:tokio::time::Instant)->Work{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         let folded=s.folded.iter().min_by_key(|(_,job)|job.due).map(|(k,j)|(k.clone(),j.due));
-        if let Some((key,due))=&folded{if *due<=now{return Work::Folded(s.folded.remove(key).expect("owned debounce"))}}
+        if let Some((key,due))=&folded{if *due<=now{
+            #[cfg(test)] self.owned_fold_dispatches.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            return Work::Folded(s.folded.remove(key).expect("owned debounce"))
+        }}
         let receipt=next_receipt(&s.active,s.jobs.iter().map(|(key,job)|(key,job.due)));
         if let Some((key,due))=&receipt{if *due<=now{
             let job=s.jobs.remove(key).expect("owned pending receipt");
@@ -163,7 +182,11 @@ impl Tracker {
 }
 impl CenteralService {
     pub(super) fn spawn_live_receipt_worker(&self)->bool{
-        let tracker=self.live_receipt_tracker.clone();let service=self.clone();
+        let tracker=self.live_receipt_tracker.clone();let mut service=self.clone();
+        // One shared background owner may be started from an incoming
+        // replica, local write, or prior replay. Never inherit that transient
+        // connection generation; each queued job binds its own exact target.
+        service.peer_event_generation=None;service.peer_replay_target=None;
         self.relay_tasks.spawn(async move{tracker.run(service).await})
     }
     async fn process_live_receipt(&self,job:Job){
@@ -211,7 +234,7 @@ mod tests{
     fn actual_events_fold_one_peer_and_hard_deadline_never_slides(){
         let t=Tracker::default();let local="22".repeat(32);
         assert_eq!(t.fold(target(1,7),local.clone()),Ok(true));
-        assert_eq!(t.fold(target(1,7),local.clone()),Ok(false));
+        for _ in 0..1000 { assert_eq!(t.fold(target(1,7),local.clone()),Ok(false)); }
         let mut s=t.state.lock().unwrap();assert_eq!(s.folded.len(),1);
         let job=s.folded.values_mut().next().unwrap();
         let first=job.first;
@@ -219,6 +242,18 @@ mod tests{
         assert_eq!(job.due,first+MAX_FOLD);drop(s);
         assert!(matches!(t.next(first+MAX_FOLD),Work::Folded(_)));
         assert!(matches!(t.next(first+MAX_FOLD),Work::Done));
+    }
+    #[tokio::test]
+    async fn folded_burst_does_not_wake_worker_per_touch_but_new_route_does(){
+        let t=Tracker::default();let local="22".repeat(32);
+        assert_eq!(t.fold(target(1,7),local.clone()),Ok(true));
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),t.changed.notified()).await.is_ok());
+        for _ in 0..1000{assert_eq!(t.fold(target(1,7),local.clone()),Ok(false));}
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1),t.changed.notified()).await.is_err());
+        assert_eq!(t.fold(target(2,7),local.clone()),Ok(false));
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1),t.changed.notified()).await.is_ok());
+        // Two exact pending obligations, still no unbounded queue or wake.
+        assert_eq!(t.state.lock().unwrap().folded.len(),2);
     }
     #[test]
     fn blocked_peer_never_takes_all_proof_slots(){

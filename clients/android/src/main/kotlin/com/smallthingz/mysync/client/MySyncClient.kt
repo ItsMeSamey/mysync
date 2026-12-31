@@ -40,8 +40,10 @@ internal class Pending<T>(val signal: CancellationSignal?) {
     /** Replace an exact pending operation's phase deadline using the one
      * existing scheduler. A predecessor timer already in flight cannot
      * retire this operation after a successful replacement. */
-    fun armTimeout(timeoutMillis:Long):Boolean=synchronized(lock) {
-        require(timeoutMillis in 1..60_000)
+    fun armTimeout(timeoutMillis:Long):Boolean=armTimeoutBounded(timeoutMillis,60_000)
+    fun armControlHeadTimeout():Boolean=armTimeoutBounded(CONTROL_HEAD_CLIENT_TIMEOUT_MS,CONTROL_HEAD_CLIENT_TIMEOUT_MS)
+    private fun armTimeoutBounded(timeoutMillis:Long, max:Long):Boolean=synchronized(lock) {
+        require(timeoutMillis in 1..max)
         if(terminal)false else{
             timeout?.cancel(false)
             val owner=Any()
@@ -104,10 +106,10 @@ internal class Duplex(private val descriptor: ParcelFileDescriptor) : Closeable 
 private val exchange by lazy { Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1") }
 private val authority by lazy { Uri.parse("content://com.smallthingz.centeral.ipc") }
 
-internal fun <T> submit(timeoutMillis: Long?, run: (Pending<T>) -> Result<T>): Call<T> {
-    require(timeoutMillis == null || timeoutMillis in 1..60_000)
+internal fun <T> submit(timeoutMillis: Long?, controlHeadWait:Boolean=false, run: (Pending<T>) -> Result<T>): Call<T> {
+    require(if(controlHeadWait) timeoutMillis==CONTROL_HEAD_CLIENT_TIMEOUT_MS else timeoutMillis == null || timeoutMillis in 1..60_000)
     val pending = Pending<T>(CancellationSignal())
-    timeoutMillis?.let { pending.armTimeout(it) }
+    if(controlHeadWait) pending.armControlHeadTimeout() else timeoutMillis?.let { pending.armTimeout(it) }
     try {
         workers.execute {
             if (pending.active()) {
@@ -255,8 +257,8 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
 internal class RetainedResourceSession(private val io:Duplex):Closeable {
     private val busy=AtomicBoolean(false)
     private val retired=AtomicBoolean(false)
-    internal fun <T> command(timeoutMillis:Long?,run:(Duplex,Pending<T>)->Pair<Result<T>,Boolean>):Call<T> =
-        submit(timeoutMillis) { pending ->
+    internal fun <T> command(timeoutMillis:Long?,controlHeadWait:Boolean=false,run:(Duplex,Pending<T>)->Pair<Result<T>,Boolean>):Call<T> =
+        submit(timeoutMillis,controlHeadWait) { pending ->
             if(retired.get()||io.isClosed()||!busy.compareAndSet(false,true))return@submit Result.Unavailable
             try {
                 if(!pending.install(io,retired))return@submit Result.Cancelled
@@ -306,7 +308,7 @@ class ControlPortableSession private constructor(
                 { roster,retained -> ControlPortableSession(expected,roster.toList(),retained) })
     }
     private fun <T> command(op:ControlOp,key:String?,bytes:ByteArray?,timeout:Long,decode:(ByteArray)->T):Call<T> =
-        retained.command(timeout){io,pending->
+        retained.command(timeout,op==ControlOp.WAIT_HEADS){io,pending->
             val reply=exchangeControl(io.input,io.output,op,key,bytes,pending::effect)
             Pair(reply.map(decode),op!=ControlOp.CLOSE && (reply is Result.Ok || reply==Result.Absent))
         }
@@ -319,6 +321,10 @@ class ControlPortableSession private constructor(
         require(controlWriter(key)==identity.local && value.size<=CHUNK_BYTES)
         return command(ControlOp.WRITE,key,value,timeoutMillis){}
     }
+    /** Use a separate local session from reads/writes; first event requires
+     * a complete snapshot, subsequent events coalesce durable remote heads.
+     * Cancel/close on owner change, then open a fresh session and snapshot. */
+    fun waitHeads():Call<ControlHeadEvent> = command(ControlOp.WAIT_HEADS,null,null,CONTROL_HEAD_CLIENT_TIMEOUT_MS){ControlHeadEvent.decode(it)}
     fun finish(timeoutMillis:Long=40_000):Call<Unit> = command(ControlOp.CLOSE,null,null,timeoutMillis){}
     override fun close()=retained.close()
 }

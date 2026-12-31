@@ -55,6 +55,22 @@ class ControlPortableWireTest {
         assertThrows(IOException::class.java){exchangeControl(input(byteArrayOf(1,1)),dest,ControlOp.CLOSE,null,null){true}}
         assertThrows(IOException::class.java){exchangeControl(input(byteArrayOf(2,0,0,0,0)),dest,ControlOp.WRITE,key,byteArrayOf()){true}}
     }
+    @Test fun headWaitNoFieldsExactReceiptsAndPreCancel() {
+        for ((byte,event) in listOf(1 to ControlHeadEvent.INITIAL, 2 to ControlHeadEvent.CHANGED, 3 to ControlHeadEvent.RECONCILE_TIMEOUT)) {
+            val out=ByteArrayOutputStream()
+            val receipt=exchangeControl(input(byteArrayOf(2,0,0,0,1,byte.toByte())),DataOutputStream(out),ControlOp.WAIT_HEADS,null,null){true} as Result.Ok
+            assertEquals(event,ControlHeadEvent.decode(receipt.value))
+            assertArrayEquals(byteArrayOf(0,0,0,1,4),out.toByteArray())
+        }
+        for (bad in listOf(byteArrayOf(1),byteArrayOf(3),byteArrayOf(2,0,0,0,2,1,2),byteArrayOf(2,0,0,0,1,4))) {
+            assertThrows(IOException::class.java){exchangeControl(input(bad),DataOutputStream(ByteArrayOutputStream()),ControlOp.WAIT_HEADS,null,null){true}}
+        }
+        val cancelled=ByteArrayOutputStream()
+        assertEquals(Result.Cancelled,exchangeControl(input(byteArrayOf()),DataOutputStream(cancelled),ControlOp.WAIT_HEADS,null,null){false})
+        assertEquals(0,cancelled.size())
+        assertThrows(IllegalArgumentException::class.java){exchangeControl(input(byteArrayOf()),DataOutputStream(cancelled),ControlOp.WAIT_HEADS,key,null){true}}
+        assertEquals(0,cancelled.size())
+    }
     @Test fun commonTypedConfirmationUsesExactEpochAndRefusesUnassignedModes() {
         for(mode in listOf(2,4,5,8,9,10,11)){
             val out=ByteArrayOutputStream()

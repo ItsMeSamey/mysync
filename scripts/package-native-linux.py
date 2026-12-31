@@ -47,6 +47,9 @@ MODE_POLICY = {
     "control-portable": {"feature": "desktop-native-control", "provider": "mysync-ore1-control-portable=1", "client": "mysync-client-control-portable=1",
                          "exports": {"control_portable_open", "control_portable_read", "control_portable_write", "control_portable_close", "control_portable_free"},
                          "checks": {"actual_control_principal", "actual_retained_roster_chunk", "absent_empty_distinct", "foreign_writer_refusal", "cancel_without_replay", "provider_generation_refusal", "actual_peer_replication"}},
+    "control-head-watch": {"feature": "desktop-native-control", "provider": "mysync-ore1-control-head-watch=1", "client": "mysync-client-control-head-watch=1",
+                        "exports": {"control_portable_wait_heads"}, "requires_modes": {"control-portable"},
+                        "checks": {"actual_control_head_initial_snapshot", "actual_durable_remote_head", "actual_head_coalescing", "actual_nonhead_and_replay_no_pulse", "actual_head_wait_cancel_retirement", "actual_head_owner_retirement"}},
     "folder": {"feature": "desktop-native-folder", "provider": "mysync-ore1-folder=1", "client": "mysync-client-folder=1",
                "exports": {"folder_browse_ack", "folder_browse_catalog_next", "folder_browse_close", "folder_browse_free", "folder_browse_open", "folder_browse_refresh", "folder_browse_request", "folder_browse_select", "folder_frame_free", "folder_frame_header", "folder_frame_raw", "folder_host_free", "folder_host_next", "folder_host_open", "folder_host_reply", "folder_request"},
                "checks": {"actual_folder_mode8", "actual_folder_mode9", "actual_folder_mode10", "original_owner_refusal", "cancel_without_replay", "actual_folder_roundtrip"}},
@@ -65,6 +68,20 @@ MODE_POLICY = {
 }
 CANONICAL_ROUTE_CHECKS = {"wikidict": {"actual_canonical_principal", "actual_own_resource_roundtrip", "foreign_scope_refusal"}}
 COMMON_RUNTIME_CHECKS = {"actual_kernel_peer_identity", "actual_ordinary_resource", "actual_roster", "cancel_without_replay", "provider_generation_refusal"}
+VAULT_EXPORTS = {"vault_identity", "vault_exchange"}
+VAULT_RUNTIME_CHECKS = {"actual_vault_mode0_roundtrip", "actual_vault_fields1_bidirectional",
+                        "actual_vault_read_only_cancel", "actual_vault_wrong_account_fd_drop",
+                        "actual_vault_generation_refusal", "actual_vault_peer_opaque_parity"}
+
+def vault_qualified(proof):
+    if not isinstance(proof,dict) or proof.get("format")!="mysync.native-provider-api-proof.v2":
+        return False
+    exports=proof.get("client_exports")
+    evidence=proof.get("vault_checks")
+    return (isinstance(exports,list) and all(isinstance(e,str) for e in exports)
+            and VAULT_EXPORTS <= set(exports) and isinstance(evidence,dict)
+            and set(evidence)==VAULT_RUNTIME_CHECKS and all(v is True for v in evidence.values()))
+
 
 def unified_features(value=None):
     if value is None:
@@ -83,7 +100,10 @@ def provider_capabilities(proof=None):
     return [PROVIDER_CAPABILITY,*[MODE_POLICY[m]["provider"] for m in sorted(qualified_modes(proof))]]
 
 def client_capabilities(proof):
-    return ["libmysync.so=1-64", "mysync-client-abi=1", *[MODE_POLICY[m]["client"] for m in sorted(qualified_modes(proof))]]
+    caps = ["libmysync.so=1-64", "mysync-client-abi=1", *[MODE_POLICY[m]["client"] for m in sorted(qualified_modes(proof))]]
+    if vault_qualified(proof):
+        caps.append("mysync-client-vault=1")
+    return caps
 # Provider and ui-host are owned by smallthingz.central-runtime. The
 # account package owns the folder helper used by system file managers.
 BINARIES = ("centeral-folders", "mysync", "centeral-account", "centeral-passwords")
@@ -1351,7 +1371,8 @@ def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
     is_specialized=proof.get("format")=="mysync.native-provider-api-proof.v2"
     if is_specialized:
         exact_keys(proof, common|{"selected_features","client_header_sha256","client_exports","modes"}|
-                   ({"canonical_routes"} if "canonical_routes" in proof else set()),"provider API qualification")
+                   ({"canonical_routes"} if "canonical_routes" in proof else set()) |
+                   ({"vault_checks"} if "vault_checks" in proof else set()),"provider API qualification")
     else:
         exact_keys(proof,common|{"capability"},"provider API qualification")
     require(proof["format"] in {"mysync.native-provider-api-proof.v1","mysync.native-provider-api-proof.v2"}
@@ -1370,6 +1391,9 @@ def verify_provider_api_proof(proof: dict, receipt: dict) -> None:
         require(isinstance(exports,list) and all(isinstance(e,str) and re.fullmatch(r"[a-z0-9_]+",e) is not None for e in exports)
                 and exports==sorted(set(exports)),"Invalid actual ABI export list")
         require(CLIENT_ABI_EXPORTS <= set(exports),"Actual ABI base export missing")
+        if "vault_checks" in proof:
+            require(vault_qualified(proof),"Original vault provider/client runtime proof incomplete")
+
         modes=proof["modes"]
         require(isinstance(modes,dict) and modes.keys()<=MODE_POLICY.keys(),"Unknown specialized capability proof")
         for mode,evidence in modes.items():
@@ -1442,6 +1466,8 @@ def verify_consumer_readiness(readiness: dict, proof: dict, artifact_root: Path)
     require(all(name in KNOWN_CONSUMERS and isinstance(reason,str) and 1<=len(reason)<=240
                 and all(ord(c)>=32 for c in reason) for name,reason in deferred.items()),
             "Invalid explicitly deferred consumer reason")
+    if "mypass" in consumers:
+        require(vault_qualified(proof),"MyPass consumer requires actual original vault ABI proof")
     root = directory(artifact_root)
     used_paths = set()
     for name, record in consumers.items():

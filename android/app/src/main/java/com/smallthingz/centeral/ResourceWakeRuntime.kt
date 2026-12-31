@@ -135,7 +135,13 @@ internal object ResourceWakeRuntime {
         internal fun version() = sequence.get()
         internal fun ensureLocked() {
             if (active !== this) return
-            val route = account ?: return
+            val route = account
+            // Wake the exact existing collector on changed local owner
+            // metadata; the original completion still owns its join barrier.
+            reconcile.retireIfChanged(this, if (route != null) sequence.get() else null)?.let {
+                RustBridge.nativeRetireResourceWake(it)
+            }
+            if (route == null) return
             val work = reconcile.begin(this, sequence.get()) ?: return
             val token = work.epoch
             worker.execute {
@@ -159,7 +165,7 @@ internal object ResourceWakeRuntime {
                     if (current.isEmpty() || !live()) return@execute
                     val encoded = JSONArray().apply { current.forEach { put(it.json()) } }.toString()
                     val callback = ResourceWakeCallback(app, current, ::live)
-                    RustBridge.nativeResourceWakeLoop(owner.accountId, owner.providerGeneration, encoded, callback)
+                    RustBridge.nativeResourceWakeLoop(owner.accountId, owner.providerGeneration, encoded, callback, work.token)
                 } catch (_: Exception) {
                     // Live data still reconciles on actual app open; an
                     // unavailable hint is not a successful delivery receipt.
@@ -174,6 +180,7 @@ internal object ResourceWakeRuntime {
         override fun close() = synchronized(monitor) {
             if (active === this) {
                 active = null
+                reconcile.retireIfChanged(null, null)?.let { RustBridge.nativeRetireResourceWake(it) }
                 account = null
                 reviewedPolicy = null
                 reviewedAllowed = false

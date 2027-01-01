@@ -1170,5 +1170,47 @@ class WarmV4CurrentMappingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V3,"mysync.normal-cgu8-final.v4")
 
+class WarmV5CurrentMappingTests(unittest.TestCase):
+    def closure_fixture(self):
+        deps={"peeroxide_dht":[], "peeroxide":["peeroxide_dht"], "centeral_core":["peeroxide"],
+              "hyperbee":["peeroxide"],"hyperdrive_rs":["peeroxide","hyperbee"],"centeral_sdk":[],
+              "centeral":["centeral_sdk","centeral_core","hyperdrive_rs"],"mysync":["centeral"],
+              "hypercore":[], "unrelated":["hypercore"]}
+        rows=[{"target":{"name":n,"kind":["lib"]},"package_id":"path+file:///work/centeral/"+n} for n in deps]
+        dirty=native.V5_DIRTY
+        closure={"seeds":sorted(native.V5_SEEDS),"dirty":sorted(dirty),
+                 "fingerprints":{n:[{"path":"release/build/"+n+"/id/fingerprint/lib-"+n+".json","sha256":"a"*64,"deps":ds[:]}] for n,ds in deps.items()},
+                 "edges":{n:sorted(set(deps[n])&dirty) for n in dirty}}
+        return closure,rows
+    def test_exact_v5_role_inventory_is_distinct_from_v4(self):
+        changed=[{"path":"release/mysync","sha256":"a"*64}]+[
+            {"path":f"release/build/owned/unit{i}/out/artifact","sha256":"a"*64} for i in range(14)]
+        rows={k:"a"*64 for k in native.POSTLINK_V5_RESULTS|{"../guardian.sha256"}|{"target-upper/"+r["path"] for r in changed}}
+        out=native.warm_v5_original_mapping(rows,changed)
+        with self.assertRaises(ValueError):native.warm_v5_original_mapping(rows,changed[:-1])
+        bad=copy.deepcopy(changed);bad[1]["sha256"]="b"*64
+        with self.assertRaises(ValueError):native.warm_v5_original_mapping(rows,bad)
+        with self.assertRaises(ValueError):native.warm_v5_original_mapping({**rows,"target-upper/release/unexpected":"a"*64},changed)
+        self.assertEqual(set(out),native.POSTLINK_V5_RESULTS|{"producer-plan/guardian.sha256","@raw"})
+        self.assertEqual(native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V5,"mysync.normal-cgu8-final.v5"),"v5")
+        for f in ("rustc-root-peeroxide_dht.json","mounted-after.log"):
+            with self.assertRaises(ValueError):native.warm_v5_original_mapping({k:v for k,v in rows.items() if k!=f},changed)
+        with self.assertRaises(ValueError):native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V4,"mysync.normal-cgu8-final.v5")
+        with self.assertRaises(ValueError):native.postlink_inventory_schema(native.POSTLINK_RAW_FILES_V5,"mysync.normal-cgu8-final.v4")
+    def test_v5_transitive_actual_dependency_closure_not_root_count(self):
+        c,rows=self.closure_fixture()
+        self.assertEqual(native.declared_v5_dirty(c,rows),native.V5_DIRTY)
+        for mutate in (
+            lambda c:c["fingerprints"]["peeroxide"][0]["deps"].clear(),
+            lambda c:c["fingerprints"]["unrelated"][0]["deps"].append("peeroxide_dht"),
+            lambda c:c["fingerprints"]["peeroxide_dht"][0].update(path="../private"),
+            lambda c:c["dirty"].remove("hyperdrive_rs"),
+            lambda c:c["edges"]["centeral"].clear(),
+            lambda c:c["fingerprints"].pop("hypercore"),
+            lambda c:c["seeds"].remove("peeroxide_dht")):
+            bad=copy.deepcopy(c);mutate(bad)
+            with self.assertRaises(ValueError):native.declared_v5_dirty(bad,rows)
+        with self.assertRaises(ValueError):native.declared_v5_dirty(c,rows+[{"target":{"name":"build-script-build","kind":["custom-build"]},"package_id":"path+file:///work/centeral/new"}])
+
 if __name__ == "__main__":
     unittest.main()

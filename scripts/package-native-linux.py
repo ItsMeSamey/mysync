@@ -1165,21 +1165,88 @@ POSTLINK_RAW_FILES_V4=POSTLINK_V4_RESULTS|{"producer-actual.sha256","producer-pl
     "prior-producer-artifacts.jsonl","source-commit-object","strip-actual.sha256","strip-plan/strict.sha256",
     "strip-plan/prior-pins.sha256"}|{"producer-plan/"+name for name in POSTLINK_V4_PLAN}
 
+# V5 keeps the exact normal producer contract with a separately qualified
+# changed dependency closure; V4 remains strict to its prior three units.
+V5_DIRTY={"centeral","centeral_core","centeral_sdk","hyperbee","hyperdrive_rs","mysync","peeroxide","peeroxide_dht"}
+V5_SEEDS={"centeral","centeral_sdk","mysync","peeroxide_dht"}
+POSTLINK_V5_RESULTS=POSTLINK_V4_RESULTS|{"rustc-root-"+n+".json" for n in V5_DIRTY}|{"archive-expanded-actual.txt","namespace-terminal"}
+POSTLINK_V5_PLAN=POSTLINK_V4_PLAN|{"PLAN.md","dirty-closure.json","mount-readonly-proof.sh","prior-artifacts.jsonl","readonly-mounted.log","verify-prior.py","inside.sh"}
+POSTLINK_RAW_FILES_V5=POSTLINK_V5_RESULTS|{"producer-actual.sha256","producer-plan/guardian.sha256","prior-producer-artifacts.jsonl",
+    "prior-producer-plan.sha256","prior-producer-actual.sha256","prior-producer-retained.json","source-commit-object",
+    "strip-actual.sha256","strip-plan/strict.sha256","strip-plan/prior-pins.sha256"}|{"producer-plan/"+name for name in POSTLINK_V5_PLAN}
+def declared_v5_dirty(closure:dict,old:list[dict])->set[str]:
+    from collections import Counter
+    exact_keys(closure,{"seeds","dirty","fingerprints","edges"},"V5 declared closure")
+    require(set(closure["seeds"])==V5_SEEDS and len(closure["seeds"])==len(V5_SEEDS),"V5 exact changed source seeds differ")
+    counts=Counter(x["target"]["name"] for x in old if x["target"]["kind"]!=["custom-build"])
+    require(not any(x["target"]["kind"]==["custom-build"] and x["package_id"].startswith("path+") for x in old),"V5 unqualified path build script")
+    rows=closure["fingerprints"]
+    require(set(rows)==set(counts) and all(len(rs)==counts[n] for n,rs in rows.items()),"V5 prior fingerprint unit inventory differs")
+    paths=set()
+    for refs in rows.values():
+        for r in refs:
+            exact_keys(r,{"path","sha256","deps"},"V5 prior fingerprint")
+            p=PurePosixPath(r["path"])
+            require(not p.is_absolute() and ".." not in p.parts and p.parts[:2]==("release","build")
+                and p.parent.name=="fingerprint" and p.suffix==".json" and p not in paths
+                and HEX.fullmatch(r["sha256"]) is not None and isinstance(r["deps"],list)
+                and all(isinstance(d,str) for d in r["deps"]),"V5 prior fingerprint identity differs")
+            paths.add(p)
+    dirty=set(V5_SEEDS)
+    while True:
+        more=dirty|{n for n,refs in rows.items() if any(set(r["deps"])&dirty for r in refs)}
+        if more==dirty:break
+        dirty=more
+    require(dirty==V5_DIRTY and sorted(dirty)==closure["dirty"] and all(counts[n]==1 for n in dirty)
+        and closure["edges"]=={n:sorted(set(rows[n][0]["deps"])&dirty) for n in dirty},"V5 transitive dirty closure differs")
+    return dirty
+def warm_v5_original_mapping(original:dict,dirty_outputs:list[dict])->dict:
+    changed={}
+    for row in dirty_outputs:
+        p=PurePosixPath(row["path"]);name="target-upper/"+str(p)
+        require(not p.is_absolute() and ".." not in p.parts and
+                (p.parts[:2]==("release","build") or str(p)=="release/mysync")
+                and name not in changed and HEX.fullmatch(row["sha256"]) is not None,
+                "V5 original dirty output path differs")
+        changed[name]=row["sha256"]
+    require(len(dirty_outputs)==len(changed)==15 and "target-upper/release/mysync" in changed
+        and set(original)==POSTLINK_V5_RESULTS|{"../guardian.sha256"}|set(changed)
+        and all(original[k]==v for k,v in changed.items()),"V5 original actual dirty output seal differs")
+    # The raw executable is packaged; other original changed artifacts are
+    # independently hashed in the producer receipt, not copied into a package.
+    return {("producer-plan/guardian.sha256" if k=="../guardian.sha256" else "@raw" if k=="target-upper/release/mysync" else k):v
+            for k,v in original.items() if k not in changed or k=="target-upper/release/mysync"}
+
 def warm_v4_original_mapping(original:dict)->dict:
     require(set(original)==POSTLINK_V4_RESULTS|{"../guardian.sha256","target-upper/release/mysync"},
             "V4 original successful guardian paths differ")
     return {("producer-plan/guardian.sha256" if k=="../guardian.sha256" else "@raw" if k=="target-upper/release/mysync" else k):v
             for k,v in original.items()}
 
-def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,raw:Path,host:Path,row:dict)->None:
+def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,raw:Path,host:Path,row:dict,*,v5:bool=False)->None:
     import shlex
-    original=warm_v4_original_mapping(postlink_manifest_rows(root/"producer-actual.sha256"))
+    original_rows=postlink_manifest_rows(root/"producer-actual.sha256")
+    original=(warm_v5_original_mapping(original_rows,json.loads((root/"raw-release.json").read_text())["dirty_outputs"])
+              if v5 else warm_v4_original_mapping(original_rows))
     require(all(v==(sha(raw) if k=="@raw" else entries[k]) for k,v in original.items()),"V4 actual original receipt bytes differ")
     plan=postlink_manifest_rows(root/"producer-plan/guardian.sha256")
-    require(set(plan)==POSTLINK_V4_PLAN and all(plan[k]==entries["producer-plan/"+k] for k in plan),"V4 exact guardian plan differs")
+    require(set(plan)==(POSTLINK_V5_PLAN if v5 else POSTLINK_V4_PLAN) and all(plan[k]==entries["producer-plan/"+k] for k in plan),"V4 exact guardian plan differs")
     pins=postlink_manifest_rows(root/"producer-plan/prior-pins.sha256")
-    prior=[v for k,v in pins.items() if PurePosixPath(k).is_absolute() and k.endswith("/results/normal-release-artifacts.jsonl")]
+    prior=[v for k,v in pins.items() if PurePosixPath(k).is_absolute() and k.endswith("/actual-build-centeral-release/normal-release-artifacts.jsonl" if v5 else "/results/normal-release-artifacts.jsonl")]
     require(prior==[entries["prior-producer-artifacts.jsonl"]],"V4 exact old real Cargo donor differs")
+    if v5:
+        prior_guard=postlink_manifest_rows(root/"prior-producer-plan.sha256")
+        prior_actual=postlink_manifest_rows(root/"prior-producer-actual.sha256")
+        require(entries["producer-plan/prior-artifacts.jsonl"]==entries["prior-producer-artifacts.jsonl"]
+            and [v for k,v in pins.items() if PurePosixPath(k).is_absolute() and k.endswith("/production-provider-release-guard-v2-held/guardian.sha256")]==[entries["prior-producer-plan.sha256"]]
+            and [v for k,v in pins.items() if PurePosixPath(k).is_absolute() and k.endswith("/production-provider-release-guard-v2-held/actual-build-centeral-release/strict.sha256")]==[entries["prior-producer-actual.sha256"]]
+            and prior_actual.get("../guardian.sha256")==entries["prior-producer-plan.sha256"]
+            and prior_actual.get("normal-release-artifacts.jsonl")==entries["prior-producer-artifacts.jsonl"]
+            and prior_guard.get("retained-artifacts.json")==entries["prior-producer-retained.json"],
+            "V5 exact prior release guardian/actual/Fresh artifact provenance differs")
+        require((root/"namespace-terminal").read_text().strip()=="0"
+            and entries["archive-expanded-actual.txt"]==entries["producer-plan/archive-expanded.txt"],
+            "V5 single owned namespace/archive proof differs")
     # Native host probe is sealed by the actual ordinary strip plan's prior
     # input manifest; never accept a same-name probe from another target.
     strip_actual=postlink_manifest_rows(root/"strip-actual.sha256")
@@ -1212,21 +1279,21 @@ def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,
         and after["swap_current"]==after["swap_peak"]==0 and all(x==0 for x in after["memory_events"].values()),
         "V4 actual ownership/resource/retirement proof differs")
     commands=json.loads((root/"producer-plan/root-commands.json").read_text())
-    require(set(commands)=={"centeral_sdk","centeral","mysync"} and actual["root_commands"]==commands,
+    require(set(commands)==(V5_DIRTY if v5 else {"centeral_sdk","centeral","mysync"}) and actual["root_commands"]==commands,
         "V4 actual normal SDK/root command identity differs")
     wrapper=[json.loads(l) for l in (root/"rustc-wrapper.jsonl").read_text().splitlines()]
     compiled=[x for x in wrapper if x["kind"]=="normal-root"]
-    require(len(compiled)==3 and {x["crate"] for x in compiled}==set(commands) and all(x["argv"]==commands[x["crate"]] for x in compiled)
-        and len(wrapper)==6 and all(x["kind"] in ("normal-root","metadata-version","metadata-target") for x in wrapper),
+    require(len(compiled)==len(commands) and {x["crate"] for x in compiled}==set(commands) and all(x["argv"]==commands[x["crate"]] for x in compiled)
+        and len(wrapper)==len(commands)+3 and all(x["kind"] in ("normal-root","metadata-version","metadata-target") for x in wrapper),
         "V4 actual wrapper command inventory differs")
     logs=[shlex.split(l.split(chr(96),2)[1]) for l in (root/"normal-release.stderr").read_text().splitlines()
           if "Running "+chr(96) in l and "/toolchain/bin/rustc " in l]
-    require(len(logs)==3 and {tuple(x) for x in logs}=={tuple(["/proof/normal-wrapper.py"]+x) for x in commands.values()},
+    require(len(logs)==len(commands) and {tuple(x) for x in logs}=={tuple(["/proof/normal-wrapper.py"]+x) for x in commands.values()},
         "V4 actual verbose compiler commands differ")
     for name,command in commands.items():
         require(json.loads((root/("rustc-root-"+name+".json")).read_text())=={"crate":name,"argv":command}
             and "--test" not in command and "opt-level=3" in command
-            and (("codegen-units=1" in command and "strip=symbols" in command and "linker-plugin-lto" in command) if name=="centeral_sdk"
+            and (("codegen-units=1" in command and "strip=symbols" in command and "linker-plugin-lto" in command) if name=="centeral_sdk" or (v5 and name not in {"centeral","mysync"})
                  else ("codegen-units=8" in command and "strip=debuginfo" in command)),
             "V4 actual normal effective SDK/root profile differs")
     flags={n:["-C "+c[i+1] for i in range(len(c)-1) if c[i]=="-C" and re.fullmatch(r"(?:opt-level=\S+|codegen-units=\S+|(?:linker-plugin-)?lto(?:=\S+)?|strip=\S+|link-arg=-Wl,-z,pack-relative-relocs)",c[i+1])] for n,c in commands.items()}
@@ -1241,15 +1308,22 @@ def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,
             result[k]=x
         return result
     new=load_artifacts(root/"normal-release-artifacts.jsonl");old=load_artifacts(root/"prior-producer-artifacts.jsonl")
-    roots=[x for x in new.values() if (x["package_id"]=="path+file:///work/centeral#0.1.0" and x["target"]["name"] in ("centeral","mysync"))
-        or (x["package_id"]=="path+file:///work/centeral/crates/centeral-sdk#0.1.0" and x["target"]["name"]=="centeral_sdk")]
+    if v5:
+        dirty=declared_v5_dirty(json.loads((root/"producer-plan/dirty-closure.json").read_text()),list(old.values()))
+        roots=[x for x in new.values() if x["target"]["name"] in dirty]
+        require(all(x["package_id"].startswith("path+file:///work/centeral") and x["profile"]["test"] is False
+            and x["profile"]["opt_level"]=="3" and not x["profile"]["debug_assertions"] for x in roots),
+            "V5 fresh dirty root profile/source differs")
+    else:
+        roots=[x for x in new.values() if (x["package_id"]=="path+file:///work/centeral#0.1.0" and x["target"]["name"] in ("centeral","mysync"))
+            or (x["package_id"]=="path+file:///work/centeral/crates/centeral-sdk#0.1.0" and x["target"]["name"]=="centeral_sdk")]
     fresh=sum(x["fresh"] is True for x in new.values())
-    require(new.keys()==old.keys() and len(roots)==3 and {x["target"]["name"] for x in roots}==set(commands)
+    require(new.keys()==old.keys() and len(roots)==len(commands) and {x["target"]["name"] for x in roots}==set(commands)
         and row in roots and row["target"]["name"]=="mysync" and row["fresh"] is False
         and sorted(row["features"])==receipt["selected_features"] and row["profile"]["test"] is False
-        and row["profile"]["opt_level"]=="3" and fresh==len(new)-3
+        and row["profile"]["opt_level"]=="3" and fresh==len(new)-len(roots)
         and actual["actual_artifacts"]==len(new) and actual["actual_dependency_fresh"]==fresh
-        and actual["root_nonfresh"]==3 and release["cached_dependency_artifacts"]==fresh,
+        and actual["root_nonfresh"]==len(roots) and release["cached_dependency_artifacts"]==fresh,
         "V4 actual normal warm graph/SDK-root count differs")
     for k,x in new.items():
         require(x["filenames"]==old[k]["filenames"] and x.get("executable")==old[k].get("executable") and x["fresh"] is (x not in roots),
@@ -1262,6 +1336,20 @@ def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,
         and (root/"mounted-before.log").read_text().strip()==f"EXACT_MOUNTED_CURRENT_NORMAL_{tracked}_RETAINED_{len(expected)}"
         and (root/"mounted-after.log").read_text().strip()==f"EXACT_MOUNTED_CURRENT_NORMAL_{tracked}_RETAINED_{len(expected)-len(replaced)}",
         "V4 actual immutable warm output closure differs")
+    if v5:
+        old_retained=json.loads((root/"prior-producer-retained.json").read_text())
+        old_by_path={x["path"]:x for x in old_retained}
+        names={f.removeprefix("/build/"):x["target"]["name"] for x in new.values() for f in x["filenames"]}
+        require(len(old_retained)==len(old_by_path)==len(expected) and set(old_by_path)==expected
+            and all(x["root"] is (x["path"] in replaced) and x["name"]==names[x["path"]] and
+                    (x["path"] in replaced or all(x[k]==old_by_path[x["path"]][k] for k in ("size","mode","sha256")))
+                    for x in retained),"V5 exact genuine prior Fresh artifact file identity differs")
+        outputs=actual["dirty_outputs"];by_path={x["path"]:x for x in outputs}
+        require(len(outputs)==len(by_path)==len(replaced) and set(by_path)==replaced
+            and all(x["fresh"] is False and x["name"]==names[x["path"]] and HEX.fullmatch(x["sha256"]) is not None
+                    and isinstance(x["bytes"],int) and x["bytes"]>0 for x in outputs)
+            and by_path["release/mysync"]=={"path":"release/mysync","name":"mysync","sha256":sha(raw),"bytes":raw.stat().st_size,"fresh":False},
+            "V5 genuine fresh dirty upper output identity differs")
     require(entries["normal-metadata.json"]==receipt["metadata_sha256"] and entries["graph.txt"]==entries["producer-plan/graph.txt"]==receipt["production_tree_sha256"]
         and entries["normal-release-artifacts.jsonl"]==receipt["release_artifacts_sha256"]
         and entries["raw-loader.txt"]==release["raw_loader_sha256"] and sha(host)==receipt["native_host_info_sha256"],
@@ -1269,6 +1357,9 @@ def verify_postlink_v4_current(root:Path,entries:dict,receipt:dict,release:dict,
 
 
 def postlink_inventory_schema(relative: set, release_format: str) -> str:
+    if release_format=="mysync.normal-cgu8-final.v5":
+        require(relative==POSTLINK_RAW_FILES_V5,"V5 actual raw path inventory differs")
+        return "v5"
     if release_format=="mysync.normal-cgu8-final.v4":
         require(relative==POSTLINK_RAW_FILES_V4,"V4 actual raw path inventory differs")
         return "v4"
@@ -1295,7 +1386,8 @@ def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt
     v2=schema=="v2"
     v3=schema=="v3"
     v4=schema=="v4"
-    if v3 or v4:
+    v5=schema=="v5"
+    if v3 or v4 or v5:
         require(len(absolute)==2 and release.get("format")=="mysync.normal-cgu8-final."+schema,"Warm raw paths/release schema differ")
         for name in relative:check(relative_pin(manifest.parent,name),entries[name])
         rp=[PurePosixPath(n) for n in absolute if PurePosixPath(n).name=="mysync"]
@@ -1305,7 +1397,7 @@ def verify_postlink_provenance(raw: Path, manifest: Path, release: dict, receipt
             "V3 raw target path differs")
         check(raw,entries[str(rp[0])]);check(native_host_info,entries[str(hp[0])])
         require(entries[str(rp[0])]==release.get("raw_sha256") and entries[str(hp[0])]==receipt["native_host_info_sha256"],"V3 raw/host identity differs")
-        if v4:verify_postlink_v4_current(manifest.parent,entries,receipt,release,raw,native_host_info,row)
+        if v4 or v5:verify_postlink_v4_current(manifest.parent,entries,receipt,release,raw,native_host_info,row,v5=v5)
         else:verify_postlink_v3_warm(manifest.parent,entries,receipt,release,raw,native_host_info,row)
         return
     require((relative==POSTLINK_RAW_FILES or v2) and len(absolute)==2,"Raw compiler manifest paths differ")
@@ -1386,7 +1478,7 @@ def verify_postlink_strip(raw: Path, final: Path, proof: dict, release: dict, re
             and proof["raw_sha256"]!=proof["final_sha256"] and proof["raw_bytes"]>proof["final_bytes"]>64
             and receipt["binaries"]["mysync"]=={"sha256":proof["final_sha256"],"bytes":proof["final_bytes"]},
             "Raw/final distinct actual artifact binding differs")
-    require(release.get("format") in ("mysync.normal-cgu8-final.v1","mysync.normal-cgu8-final.v3","mysync.normal-cgu8-final.v4")
+    require(release.get("format") in ("mysync.normal-cgu8-final.v1","mysync.normal-cgu8-final.v3","mysync.normal-cgu8-final.v4","mysync.normal-cgu8-final.v5")
             and release.get("source_commit")==receipt["source_commit"] and release.get("source_tree")==receipt["source_tree"]
             and release.get("raw_executable")==row["executable"] and release.get("raw_sha256")==proof["raw_sha256"]
             and release.get("raw_bytes")==proof["raw_bytes"] and release.get("final_sha256")==proof["final_sha256"]
@@ -1395,15 +1487,15 @@ def verify_postlink_strip(raw: Path, final: Path, proof: dict, release: dict, re
             and release.get("host_info_sha256")==receipt.get("native_host_info_sha256")
             and release.get("features")==receipt.get("selected_features")
             and release.get("actual_cargo_success") is True and release.get("cargo_fresh") is False
-            and release.get("original_wrapper_terminal")== (0 if release.get("format") in ("mysync.normal-cgu8-final.v3","mysync.normal-cgu8-final.v4") else 1) and release.get("final_symbols_stripped") is True
+            and release.get("original_wrapper_terminal")== (0 if release.get("format") in ("mysync.normal-cgu8-final.v3","mysync.normal-cgu8-final.v4","mysync.normal-cgu8-final.v5") else 1) and release.get("final_symbols_stripped") is True
             and release.get("runtime_loadable_bytes_equal") is True
             and isinstance(release.get("raw_manifest_sha256"),str) and HEX.fullmatch(release["raw_manifest_sha256"]) is not None,
             "Actual final profile/source/Cargo receipt differs")
     flags=release.get("root_rustc_flags")
     require(release.get("profile_override")=="profile.release.package.centeral.codegen-units=8"
-            and isinstance(flags,dict) and set(flags)==({"centeral_sdk","centeral","mysync"} if release.get("format")=="mysync.normal-cgu8-final.v4" else {"centeral","mysync"})
+            and isinstance(flags,dict) and set(flags)==(V5_DIRTY if release.get("format")=="mysync.normal-cgu8-final.v5" else {"centeral_sdk","centeral","mysync"} if release.get("format")=="mysync.normal-cgu8-final.v4" else {"centeral","mysync"})
             and all(isinstance(v,list) and all(isinstance(flag,str) for flag in v) and
-                ({"-C opt-level=3","-C codegen-units=1","-C strip=symbols","-C linker-plugin-lto"} if n=="centeral_sdk"
+                ({"-C opt-level=3","-C codegen-units=1","-C strip=symbols","-C linker-plugin-lto"} if n=="centeral_sdk" or (release.get("format")=="mysync.normal-cgu8-final.v5" and n not in {"centeral","mysync"})
                  else {"-C opt-level=3","-C codegen-units=8","-C strip=debuginfo"})<=set(v) for n,v in flags.items())
             and "-C linker-plugin-lto" in flags["centeral"]
             and {"-C lto=thin","-C link-arg=-Wl,-z,pack-relative-relocs"}<=set(flags["mysync"]),

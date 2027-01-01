@@ -18,7 +18,7 @@ object LinkedHostBinding {
     const val START=1
     const val STOP=2
     const val RESULT=3
-    val component=ComponentName("dev.myfm","dev.myfm.centeral.LinkedFolderHostService")
+    val component=ComponentName("app.itsmesamey.myfm","dev.myfm.centeral.LinkedFolderHostService")
     fun intent()=Intent().setComponent(component)
     data class Demand(val token:String,val owner:Identity) {
         init { require(token.length==32&&token.all{it in 'a'..'f'||it in '0'..'9'}) }

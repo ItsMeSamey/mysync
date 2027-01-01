@@ -27,6 +27,8 @@ pub enum ResourceKind {
     AppendOnlyLog,
     Hyperdrive,
     BlobStore,
+    // Dedicated routing metadata; no KV/log/file backend.
+    OwnedOperationFeed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,9 @@ pub const ACCOUNT_ONLY_RESOURCE_SCOPE_KEY: &str = "centeral.access_scope";
 pub const ACCOUNT_ONLY_RESOURCE_SCOPE_V1: &str = "account_only_v1";
 /// Reserved resource ID namespace. Keeps tombstone identity private without an extra index.
 pub const ACCOUNT_ONLY_RESOURCE_ID_PREFIX: &str = "account-only-v1:";
+/// Separate typed provider route, never a generic register/KV/log resource.
+pub const OWNED_OPERATION_RESOURCE_ID_PREFIX: &str = "account-only-v1:mysync-owned-operations-v1:";
+pub const OWNED_OPERATION_RESOURCE_SCOPE_V1: &str = "owned_operation_feed_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRegistration {

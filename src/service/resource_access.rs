@@ -21,6 +21,9 @@ impl CenteralService {
                 "application resource is not registered or shared",
             );
         };
+        if resource.kind==ResourceKind::OwnedOperationFeed {
+            return rejected("resource_scope","dedicated owned operation route required");
+        }
         if state.pending_resource_deletions.contains(&resource.key) {
             return rejected("not_found", "application resource is awaiting deletion");
         }
@@ -43,6 +46,9 @@ pub(super) fn current_access(
     state: &ServiceState,
     resource: &ResourceRecord,
 ) -> ResourceAccessRecord {
+    if resource.kind==ResourceKind::OwnedOperationFeed{
+        return ResourceAccessRecord{key:resource.key.clone(),public_key:resource.public_key.clone(),can_read:false,can_write:false,grants:Vec::new()};
+    }
     if account_only_resource(resource) {
         let local = scoped_local_owner(state, resource);
         return ResourceAccessRecord {

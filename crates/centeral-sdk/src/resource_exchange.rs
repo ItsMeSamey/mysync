@@ -21,6 +21,9 @@ pub const FOLDER_HOST:u8=9;
 pub const REVIEWED_FOLDER:u8=10;
 // Specialized verified BetterMail owner; no implicit descriptor admission.
 pub const MAIL_OWNER:u8=11;
+// App-owned opaque operation/catalog source. Server selects this mode only
+// after its exact reviewed OS principal and current owner scope admission.
+pub const APP_OWNED_OPERATIONS:u8=12;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Identity {pub account:String,pub local_device:String}
 fn exact_id(id:&str)->bool{id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -72,7 +75,7 @@ pub fn write_android_confirmation(output:&mut impl Write,mode:u8,expected:Option
 fn write_confirmation_fields(output:&mut impl Write,mode:u8,expected:Option<&str>,epoch:Option<&str>)->Result<(),&'static str>{
     match (mode,expected,epoch){
         (IDENTITY_ONLY,None,None)=>output.write_all(&[mode]).map_err(|_|"Resource exchange closed")?,
-        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER,Some(account),epoch)if exact_id(account)=>{
+        (REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER|APP_OWNED_OPERATIONS,Some(account),epoch)if exact_id(account)=>{
             output.write_all(&[mode]).and_then(|_|output.write_all(account.as_bytes())).map_err(|_|"Resource exchange closed")?;
             if let Some(epoch)=epoch{output.write_all(epoch.as_bytes()).map_err(|_|"Resource exchange closed")?;}
         }
@@ -95,7 +98,7 @@ pub fn read_confirmation_checked<R:Read>(input:&mut R,allowed:u8,account:&str,ch
     Ok(read_confirmation_mode_checked(input,&[allowed],account,check)?!=IDENTITY_ONLY)
 }
 pub fn read_confirmation_mode_checked<R:Read>(input:&mut R,allowed:&[u8],account:&str,mut check:impl FnMut(&mut R)->Result<(), &'static str>)->Result<u8,&'static str>{
-    if allowed.is_empty()||allowed.iter().any(|mode|!matches!(*mode,REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER))||!exact_id(account){return Err("Resource exchange unavailable");}
+    if allowed.is_empty()||allowed.iter().any(|mode|!matches!(*mode,REVIEWED_WRITER_EXCHANGE|ORDINARY_OWN_DATA|LOCAL_UNLOCKED_RESUME|KEYBOARD_OFFER|CONTROL_PORTABLE|CONTROL_FILE_METADATA|CONTROL_FILE_ACTOR|FOLDER_REQUEST|FOLDER_HOST|REVIEWED_FOLDER|MAIL_OWNER|APP_OWNED_OPERATIONS))||!exact_id(account){return Err("Resource exchange unavailable");}
     let mut mode=[0];
     input.read_exact(&mut mode).map_err(|_|"Resource exchange closed")?;
     check(input)?;

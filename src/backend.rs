@@ -243,6 +243,7 @@ struct BackendPool {
 
 impl BackendPool {
     async fn ensure(&mut self, path: PathBuf, kind: ResourceKind) -> Result<&mut Backend, String> {
+        if kind==ResourceKind::OwnedOperationFeed{return Err("owned operation feed has no storage backend".into());}
         self.access_clock = self.access_clock.saturating_add(1);
         let access_clock = self.access_clock;
 
@@ -321,6 +322,7 @@ impl BackendPool {
 
 async fn open_backend(path: &Path, kind: ResourceKind) -> Result<Backend, String> {
     match kind {
+        ResourceKind::OwnedOperationFeed=>Err("owned operation feed has no storage backend".into()),
         ResourceKind::Hyperdrive | ResourceKind::BlobStore => Ok(Backend::Drive(Box::new(
             Hyperdrive::create(path.join("drive"))
                 .await

@@ -94,6 +94,7 @@ fn hello(supported: bool) -> PeerFrame {
         file_payload_v1: false,
             mysync_payload_v1: false,
         account_only_v1: false,
+        owned_operations_v1: false,
         enrollment_control_v1:false,
         owned_record_v1:false,
         late_lan_prepare_v1: false,

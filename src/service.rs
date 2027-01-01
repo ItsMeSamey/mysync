@@ -35,6 +35,26 @@ mod mixed_history_inventory;
 mod resource_recovery_debt;
 mod resource_debt_owner;
 mod resource_live_receipt;
+mod owned_body_heads;
+mod owned_body_scope;
+#[cfg(test)]
+mod owned_body_commit;
+#[cfg(all(test,unix,feature="mesh-core"))]
+mod owned_body_source_fd;
+#[cfg(all(test,unix,feature="mesh-core"))]
+mod owned_body_active_leases;
+#[cfg(test)]
+mod owned_body_peer_wire;
+#[cfg(test)]
+mod owned_body_scope_peer;
+#[cfg(test)]
+mod owned_body_scope_wire;
+#[cfg(test)]
+mod owned_body_demand;
+#[cfg(test)]
+mod owned_body_wake_debt;
+#[cfg(test)]
+mod state_invalidation;
 #[cfg(test)]
 mod kv_read_metadata_tests;
 mod vpn_host_availability;
@@ -774,12 +794,13 @@ const ENCRYPTED_REGISTRY_V2_MAGIC: &[u8; 6] = b"CTRAL2";
 // authenticated domains prevent relabeling the fenced registry as CTRAL2.
 const SCOPED_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL3";
 const ANDROID_UPLOAD_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL4";
+const OWNED_BODY_REGISTRY_MAGIC: &[u8; 6] = b"CTRAL5";
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum RegistryFormat { V2, ScopedV3, AndroidUploadV4 }
+enum RegistryFormat { V2, ScopedV3, AndroidUploadV4, OwnedBodyV5 }
 impl RegistryFormat {
-    fn magic(self)->&'static [u8;6]{match self {Self::V2=>ENCRYPTED_REGISTRY_V2_MAGIC,Self::ScopedV3=>SCOPED_REGISTRY_MAGIC,Self::AndroidUploadV4=>ANDROID_UPLOAD_REGISTRY_MAGIC}}
-    fn data_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-data",Self::ScopedV3=>b"centeral-registry-v3-scoped-data",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-data"}}
-    fn final_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-final",Self::ScopedV3=>b"centeral-registry-v3-scoped-final",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-final"}}
+    fn magic(self)->&'static [u8;6]{match self {Self::V2=>ENCRYPTED_REGISTRY_V2_MAGIC,Self::ScopedV3=>SCOPED_REGISTRY_MAGIC,Self::AndroidUploadV4=>ANDROID_UPLOAD_REGISTRY_MAGIC,Self::OwnedBodyV5=>OWNED_BODY_REGISTRY_MAGIC}}
+    fn data_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-data",Self::ScopedV3=>b"centeral-registry-v3-scoped-data",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-data",Self::OwnedBodyV5=>b"centeral-registry-v5-owned-body-data"}}
+    fn final_domain(self)->&'static [u8]{match self {Self::V2=>b"centeral-registry-v2-final",Self::ScopedV3=>b"centeral-registry-v3-scoped-final",Self::AndroidUploadV4=>b"centeral-registry-v4-android-upload-final",Self::OwnedBodyV5=>b"centeral-registry-v5-owned-body-final"}}
 }
 const ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES: usize = 16;
 const ENCRYPTED_REGISTRY_V2_CHUNK_BYTES: usize = 1024 * 1024;
@@ -964,6 +985,8 @@ enum PeerFrame {
         mysync_payload_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         account_only_v1: bool,
+        #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
+        owned_operations_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
         enrollment_control_v1: bool,
         #[serde(default, skip_serializing_if = "managed_peer_reports::is_false")]
@@ -1164,10 +1187,12 @@ enum PeerFrame {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AccountScopeProjection<'a> {
     state: &'a ServiceState,
     include_private: bool,
+    include_owned_operations: bool,
+    owned_keys: Option<Arc<HashSet<(&'a str,&'a str)>>>,
     // The reserved prefix identifies all new IDs and tombstones without a map.
     // A legacy malformed marker-only record must also fail closed while retained.
     has_legacy_private: bool,
@@ -1175,10 +1200,30 @@ struct AccountScopeProjection<'a> {
 
 impl<'a> AccountScopeProjection<'a> {
     fn new(state: &'a ServiceState, include_private: bool) -> Self {
-        Self { state, include_private, has_legacy_private: !include_private && state.resources.iter()
+        Self::with_owned_operations(state,include_private,false)
+    }
+    fn with_owned_operations(state:&'a ServiceState,include_private:bool,include_owned_operations:bool)->Self{
+        // Fail closed even for an impossible partially activated state.
+        let keys:HashSet<_>=state.resources.iter().filter(|r|r.kind==ResourceKind::OwnedOperationFeed)
+            .map(|r|(r.key.app_id.as_str(),r.key.resource_id.as_str())).collect();
+        let owned_keys=(!keys.is_empty()).then(||Arc::new(keys));
+        Self { state, include_private,include_owned_operations:include_private&&include_owned_operations,owned_keys,
+            has_legacy_private: !include_private && state.resources.iter()
             .any(|resource| account_only_resource(resource) && !account_only_key(&resource.key)) }
     }
+    fn full(&self)->bool{self.include_private&&(self.include_owned_operations||
+        (self.owned_keys.is_none()&&self.state.owned_operation_tombstones.is_empty()))}
+    fn allows_resource(&self,r:&ResourceRecord)->bool{
+        if r.kind==ResourceKind::OwnedOperationFeed{return self.include_owned_operations;}
+        self.include_private||!account_only_resource(r)
+    }
     fn allows_entity(&self, entity: &str) -> bool {
+        if !self.include_owned_operations{
+            if self.state.owned_operation_tombstones.contains_key(entity){return false;}
+            if let Some(keys)=self.owned_keys.as_ref(){
+                if resource_entity_parts(entity).is_some_and(|key|keys.contains(&key)){return false;}
+            }
+        }
         if self.include_private { return true; }
         let Some((app_id, resource_id)) = resource_entity_parts(entity) else { return false };
         !resource_id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)
@@ -1191,8 +1236,8 @@ impl<'a> AccountScopeProjection<'a> {
 struct AccountResourceRefs<'a>(AccountScopeProjection<'a>);
 impl Serialize for AccountResourceRefs<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.include_private { return self.0.state.resources.serialize(serializer); }
-        let allowed = |resource: &&ResourceRecord| !account_only_resource(resource);
+        if self.0.full() { return self.0.state.resources.serialize(serializer); }
+        let allowed = |resource: &&ResourceRecord| self.0.allows_resource(resource);
         let mut seq = serializer.serialize_seq(Some(self.0.state.resources.iter().filter(allowed).count()))?;
         for resource in self.0.state.resources.iter().filter(allowed) { seq.serialize_element(resource)?; }
         seq.end()
@@ -1205,7 +1250,7 @@ struct AccountResourceEntityMap<'a> {
 }
 impl Serialize for AccountResourceEntityMap<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.projection.include_private { return self.map.serialize(serializer); }
+        if self.projection.full() { return self.map.serialize(serializer); }
         let mut map = serializer.serialize_map(Some(self.map.keys().filter(|key| self.projection.allows_entity(key)).count()))?;
         for (key, value) in self.map.iter().filter(|(key, _)| self.projection.allows_entity(key)) {
             map.serialize_entry(key, value)?;
@@ -1218,12 +1263,12 @@ struct AccountEntityRevisionsRef<'a>(AccountScopeProjection<'a>);
 impl Serialize for AccountEntityRevisionsRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let entities = &self.0.state.account_entity_revisions;
-        if self.0.include_private { return entities.serialize(serializer); }
+        if self.0.full() { return entities.serialize(serializer); }
         let mut frame = serializer.serialize_struct("AccountEntityRevisions", 14)?;
         frame.serialize_field("apps", &entities.apps)?;
         frame.serialize_field("app_tombstones", &entities.app_tombstones)?;
-        frame.serialize_field("resources", &AccountResourceEntityMap { projection: self.0, map: &entities.resources })?;
-        frame.serialize_field("resource_tombstones", &AccountResourceEntityMap { projection: self.0, map: &entities.resource_tombstones })?;
+        frame.serialize_field("resources", &AccountResourceEntityMap { projection: self.0.clone(), map: &entities.resources })?;
+        frame.serialize_field("resource_tombstones", &AccountResourceEntityMap { projection: self.0.clone(), map: &entities.resource_tombstones })?;
         frame.serialize_field("people", &entities.people)?;
         frame.serialize_field("people_tombstones", &entities.people_tombstones)?;
         frame.serialize_field("connection_requests", &entities.connection_requests)?;
@@ -1276,15 +1321,24 @@ impl<'a> AccountStateFrameRef<'a> {
 
     fn for_peer(state: &'a ServiceState, include_private: bool,
         folder_keys: Option<&'a HashSet<(&'a str, &'a str)>>) -> Self {
-        let projection = AccountScopeProjection::new(state, include_private);
+        Self::for_projection(state,AccountScopeProjection::new(state,include_private),folder_keys)
+    }
+    // Held only; real send must use the existing queue-commit exact
+    // capability/owner/durable registry gate before sending.
+    fn for_owned_operations_peer(state:&'a ServiceState,
+        folder_keys:Option<&'a HashSet<(&'a str,&'a str)>>)->Self{
+        Self::for_projection(state,AccountScopeProjection::with_owned_operations(state,true,true),folder_keys)
+    }
+    fn for_projection(state:&'a ServiceState,projection:AccountScopeProjection<'a>,
+        folder_keys:Option<&'a HashSet<(&'a str,&'a str)>>)->Self{
         Self {
             frame: "account_state_sync",
             revision: &state.account_state_revision,
             revisions: &state.account_state_revisions,
-            entities: AccountEntityRevisionsRef(projection),
+            entities: AccountEntityRevisionsRef(projection.clone()),
             connection_policy: &state.connection_policy,
             apps: &state.apps,
-            resources: AccountResourceRefs(projection),
+            resources: AccountResourceRefs(projection.clone()),
             resource_owners: AccountResourceEntityMap { projection, map: &state.resource_owners },
             folder_advertisements: (!state.folder_advertisements.is_empty())
                 .then_some(folder_read_advertisement::AdvertisementsView { state, keys: folder_keys }),
@@ -3468,6 +3522,15 @@ struct ServiceState {
     resource_owners: BTreeMap<String, String>,
     #[serde(default,skip_serializing_if="resource_recovery_debt::Ledger::is_empty")]
     resource_recovery_debt: resource_recovery_debt::Ledger,
+    #[serde(default,skip_serializing_if="owned_body_heads::Ledger::is_empty")]
+    owned_body_heads: owned_body_heads::Ledger,
+    // One exact marker per retired stable typed scope, not per operation.
+    // Generic historical namespace collisions remain distinct; recreate of
+    // same scope must clear its marker atomically with newer resource revision.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    owned_operation_tombstones:BTreeMap<String,String>,
+    #[serde(default,skip_serializing_if="owned_body_heads::inactive_format")]
+    owned_body_format_activated:bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folder_advertisements: folder_read_advertisement::AdvertisementsMap,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3940,7 +4003,7 @@ struct PeerReplayRequest {
 struct HelloReplayKey {
     generation: u64,
     account: String,
-    capabilities: [bool; 21],
+    capabilities: [bool; 22],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HelloReplayPhase { Pending, Active, Completed, Deferred }
@@ -4008,7 +4071,7 @@ impl PeerReplayRequests {
         self.changed.notify_one();
     }
 
-    fn enqueue_hello(&self, mut request: PeerReplayRequest, capabilities: [bool; 21],
+    fn enqueue_hello(&self, mut request: PeerReplayRequest, capabilities: [bool; 22],
                      is_current: impl FnOnce() -> bool) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut hello = self.hello.lock().unwrap_or_else(|e| e.into_inner());
@@ -4333,11 +4396,18 @@ fn account_only_key(key: &ResourceKey) -> bool {
 }
 
 fn account_only_resource(resource: &ResourceRecord) -> bool {
-    account_only_key(&resource.key) || resource.metadata.contains_key(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
+    resource.kind==ResourceKind::OwnedOperationFeed || account_only_key(&resource.key) || resource.metadata.contains_key(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY)
 }
 
 fn supported_resource_scope(resource_id: &str, metadata: &BTreeMap<String, String>, kind: ResourceKind) -> bool {
     let reserved = resource_id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX);
+    if kind==ResourceKind::OwnedOperationFeed {
+        use centeral_sdk::protocol::{OWNED_OPERATION_RESOURCE_ID_PREFIX,OWNED_OPERATION_RESOURCE_SCOPE_V1};
+        return resource_id.starts_with(OWNED_OPERATION_RESOURCE_ID_PREFIX)
+            &&resource_id.len()>OWNED_OPERATION_RESOURCE_ID_PREFIX.len()&&metadata.len()==2
+            &&metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).is_some_and(|s|s==OWNED_OPERATION_RESOURCE_SCOPE_V1)
+            &&owned_body_scope::predecessor(metadata).is_some();
+    }
     match metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY) {
         None => !reserved,
         Some(scope) => reserved && resource_id.len() > ACCOUNT_ONLY_RESOURCE_ID_PREFIX.len()
@@ -4524,6 +4594,8 @@ pub struct CenteralService {
     file_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     mysync_payload_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     mysync_payload_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    owned_operations_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
+    owned_operations_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     resource_compact_received_hello: Arc<tcp_v2_capabilities::Capabilities>,
     resource_compact_sent_hello: Arc<tcp_v2_capabilities::Capabilities>,
     #[cfg(test)]
@@ -4886,6 +4958,8 @@ impl CenteralService {
             file_payload_sent_hello: Arc::default(),
             mysync_payload_received_hello: Arc::default(),
             mysync_payload_sent_hello: Arc::default(),
+            owned_operations_received_hello: Arc::default(),
+            owned_operations_sent_hello: Arc::default(),
             resource_compact_received_hello: Arc::default(),
             resource_compact_sent_hello: Arc::default(),
             #[cfg(test)]
@@ -5168,6 +5242,8 @@ impl CenteralService {
                     self.file_payload_sent_hello.disconnect(peer, previous);
                     self.mysync_payload_received_hello.disconnect(peer, previous);
                     self.mysync_payload_sent_hello.disconnect(peer, previous);
+                    self.owned_operations_received_hello.disconnect(peer, previous);
+                    self.owned_operations_sent_hello.disconnect(peer, previous);
                     self.resource_compact_received_hello.disconnect(peer, previous);
                     self.resource_compact_sent_hello.disconnect(peer, previous);
                     self.managed_peer_reports.disconnect(*peer, previous);
@@ -5194,6 +5270,8 @@ impl CenteralService {
                     self.file_payload_sent_hello.disconnect(peer, *generation);
                     self.mysync_payload_received_hello.disconnect(peer, *generation);
                     self.mysync_payload_sent_hello.disconnect(peer, *generation);
+                    self.owned_operations_received_hello.disconnect(peer, *generation);
+                    self.owned_operations_sent_hello.disconnect(peer, *generation);
                     self.resource_compact_received_hello.disconnect(peer, *generation);
                     self.resource_compact_sent_hello.disconnect(peer, *generation);
                     self.managed_peer_reports.disconnect(*peer, *generation);
@@ -5567,6 +5645,7 @@ impl CenteralService {
                 file_payload_v1,
                 mysync_payload_v1,
                 account_only_v1,
+                owned_operations_v1,
                 enrollment_control_v1,
                 owned_record_v1,
                 late_lan_prepare_v1,
@@ -5723,6 +5802,8 @@ impl CenteralService {
                             peer, generation, *mysync_payload_v1,
                         );
                         self.account_scope_received_hello.record_authenticated(peer, generation, *account_only_v1);
+                        self.owned_operations_received_hello.record_authenticated(peer,generation,
+                            *owned_operations_v1&&*account_only_v1&&trusted&&same_account);
                         self.resource_inventory_capability.record_authenticated(peer,generation,*resource_inventory_v1);
                         self.logical_history_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*logical_history_v1);
                         self.live_receipt_capability.record_authenticated(peer,generation,*resource_inventory_v1&&*live_receipt_v1);
@@ -5808,6 +5889,7 @@ impl CenteralService {
                             *late_lan_activate_v1, *late_lan_refresh_v1, *managed_folder_run_v1,
                             *completed_folder_view_v1, *folder_action_report_v1,
                             *android_upload_discovery_v1, *reviewed_read_wake_v1, *resource_inventory_v1, *logical_history_v1, *live_receipt_v1,
+                            *owned_operations_v1,
                         ])).await;
                     }
                 }
@@ -9278,6 +9360,9 @@ impl CenteralService {
                 file_payload_v1: true,
                 mysync_payload_v1: true,
                 account_only_v1: true,
+                // Held capability: advertise only when actual typed local/peer
+                // actor and storage-free route are installed and qualified.
+                owned_operations_v1: false,
                 enrollment_control_v1:self.enrollment_control.enabled(),
                 owned_record_v1:self.enrollment_control.records_enabled(),
                 late_lan_prepare_v1: legacy_lan,
@@ -9310,6 +9395,7 @@ impl CenteralService {
                     .record_authenticated(peer, generation, true);
                 self.mysync_payload_sent_hello.record_authenticated(peer, generation, true);
                 self.resource_compact_sent_hello.record_authenticated(peer,generation,compact_advertised);
+                self.owned_operations_sent_hello.record_authenticated(peer,generation,false);
                 if let Some(lane) = lan {
                     lane.hello(true, legacy_lan, legacy_lan, refresh_lan);
                 }
@@ -10649,6 +10735,15 @@ impl CenteralService {
             return;
         }
         let local_account = &state.local_public_key;
+        // New typed scope lifecycle is deliberately not active yet.
+        // A generic frame cannot create, replace or remove an exact typed
+        // current scope/receipt even by sending only an entity tombstone.
+        let owned_projection=AccountScopeProjection::new(&state,true);
+        if resources.iter().any(|r|r.kind==ResourceKind::OwnedOperationFeed||
+                !owned_projection.allows_entity(&resource_entity_id(&r.key)))
+            ||entities.resources.keys().chain(entities.resource_tombstones.keys())
+                .chain(resource_owners.keys()).any(|key|!owned_projection.allows_entity(key)){return;}
+        drop(owned_projection);
         if !self.scope_capable_incoming(peer) && (resources.iter().any(account_only_resource)
             || entities.resources.keys().chain(entities.resource_tombstones.keys()).any(|entity| {
                 resource_entity_parts(entity).is_some_and(|(_, id)| id.starts_with(ACCOUNT_ONLY_RESOURCE_ID_PREFIX))
@@ -12688,6 +12783,22 @@ impl CenteralService {
         self.account_scope_received_hello.supports(&target.peer, target.generation)
     }
 
+    // Capability is representation/route admission only, not an app grant.
+    // Both Hellos must actually have been accepted/sent for this exact
+    // original peer generation; callers still check enrolled account and
+    // current OS app owner/resource incarnation before any body request.
+    fn owned_operations_capable_target(&self,target:&PeerReplayRequest)->bool{
+        self.scope_capable_target(target)
+            &&self.owned_operations_received_hello.supports(&target.peer,target.generation)
+            &&self.owned_operations_sent_hello.supports(&target.peer,target.generation)
+    }
+    fn owned_operations_capable_incoming(&self,peer:[u8;32])->bool{
+        self.peer_event_generation.is_some_and(|(event_peer,generation)|event_peer==peer
+            &&self.account_scope_received_hello.supports(&peer,generation)
+            &&self.owned_operations_received_hello.supports(&peer,generation)
+            &&self.owned_operations_sent_hello.supports(&peer,generation))
+    }
+
     fn scope_capable_incoming(&self, peer: [u8; 32]) -> bool {
         self.peer_event_generation.is_some_and(|(event_peer, generation)| {
             event_peer == peer && self.account_scope_received_hello.supports(&peer, generation)
@@ -13711,7 +13822,7 @@ impl CenteralService {
     }
 
     async fn request_peer_replay_inner(&self, peer: [u8; 32], sessions: bool,
-                                       hello: Option<[bool; 21]>) {
+                                       hello: Option<[bool; 22]>) {
         let Some(network) = &self.network else { return };
         let generation = match self.peer_event_generation {
             Some((event_peer, generation)) if event_peer == peer => Some(generation),
@@ -13987,6 +14098,7 @@ impl CenteralService {
                 state
                     .resources
                     .iter()
+                    .filter(|resource|resource.kind!=ResourceKind::OwnedOperationFeed)
                     .map(|resource| resource.key.clone())
                     .collect()
             } else {
@@ -14090,8 +14202,10 @@ impl CenteralService {
                 all_attested=false;continue;
             };
 
+            if resource.kind==ResourceKind::OwnedOperationFeed{continue;}
             let debt_context=self.begin_resource_debt(&group_id,&resource).await;
             let result=match resource.kind{
+                ResourceKind::OwnedOperationFeed=>Err(resource_inventory::ReplayError::Retired),
                 ResourceKind::KeyValue|ResourceKind::AppendOnlyLog=>self.sync_core_resource_to_peer(peer,&group_id,&resource,&mut replay_budget).await,
                 ResourceKind::Hyperdrive|ResourceKind::BlobStore=>self.sync_file_resource_to_peer(peer,&group_id,&resource).await,
             };
@@ -15073,6 +15187,9 @@ impl CenteralService {
         draft: Option<&android_upload_drafts::DraftRegistrationPermit>,
         mut live: impl FnMut() -> bool,
     ) -> Response {
+        if registration.kind==ResourceKind::OwnedOperationFeed {
+            return rejected("resource_scope","dedicated owned operation route required");
+        }
         if android_upload_drafts::reserved_resource(app_id,&registration.id) != draft.is_some() {
             return rejected("android_upload_draft", "Dedicated upload metadata requires original private review");
         }
@@ -18948,6 +19065,10 @@ impl Handler for CenteralService {
                 // Capture task generations before State; never acquire this async mutex under State.
                 let old_forwards = self.capture_unregister_forwards(app_id).await;
                 let mut state = self.state.lock().await;
+                // No generic physical backend deletion for metadata-only scope.
+                if state.resources.iter().any(|r|r.key.app_id==app_id&&r.kind==ResourceKind::OwnedOperationFeed){
+                    return rejected("resource_scope","dedicated owned operation retirement required");
+                }
                 let unregister_record = if let Some((operation, expected)) = &unregister_intent {
                     match self.preflight_unregister(&mut state, app_id, operation, expected) {
                         Ok(app_unregister::Decision::Replay(record)) => {
@@ -19217,6 +19338,7 @@ impl Handler for CenteralService {
                         .resources
                         .iter()
                         .filter(|resource| resource.key.app_id == app_id
+                            && resource.kind!=ResourceKind::OwnedOperationFeed
                             && (!account_only_resource(resource) || scoped_local_owner(&state, resource))),
                     "resource list",
                 ) {
@@ -23062,7 +23184,7 @@ fn read_authenticated_mobile_migration_registry(base_path: &Path, account_seed: 
     let mut file = std::fs::File::open(&path).map_err(|_| "original registry unavailable")?;
     let mut prefix = [0; 6];
     file.read_exact(&mut prefix).map_err(|_| "original registry header unavailable")?;
-    if ![b"CTRAL1", ENCRYPTED_REGISTRY_V2_MAGIC, SCOPED_REGISTRY_MAGIC, ANDROID_UPLOAD_REGISTRY_MAGIC].contains(&&prefix) {
+    if ![b"CTRAL1", ENCRYPTED_REGISTRY_V2_MAGIC, SCOPED_REGISTRY_MAGIC, ANDROID_UPLOAD_REGISTRY_MAGIC, OWNED_BODY_REGISTRY_MAGIC].contains(&&prefix) {
         return Err("original registry is not authenticated".into());
     }
     file.seek(SeekFrom::Start(0)).map_err(|_| "original registry unavailable")?;
@@ -28414,6 +28536,27 @@ fn persisted_state_shape_error(state: &ServiceState) -> Result<(), String> {
     if !legacy_folder_reservations::valid_state(state) {
         return Err("legacy-folder-reservations".into());
     }
+    if (!state.owned_body_heads.is_empty()||!state.owned_operation_tombstones.is_empty()||state.resources.iter().any(|r|r.kind==ResourceKind::OwnedOperationFeed))
+        &&!state.owned_body_format_activated{return Err("owned-body-format-activation".into());}
+    if state.owned_operation_tombstones.iter().any(|(entity,incarnation)|{
+        !state.account_entity_revisions.resource_tombstones.contains_key(entity)
+            ||!resource_entity_parts(entity).is_some_and(|(app,id)|validate_app_id(app)&&validate_resource_id(id)
+                &&id.starts_with(centeral_sdk::protocol::OWNED_OPERATION_RESOURCE_ID_PREFIX)
+                &&id.len()>centeral_sdk::protocol::OWNED_OPERATION_RESOURCE_ID_PREFIX.len()
+                &&decode_public_key(&state.local_public_key).is_ok_and(|account|
+                    owned_body_scope::retired_scope(account,&ResourceKey{app_id:app.into(),resource_id:id.into()},incarnation).is_some()))
+            ||state.resources.iter().any(|r|resource_entity_id(&r.key)==*entity)
+    }){return Err("owned-operation-tombstone".into());}
+
+    if state.resources.iter().filter(|r|r.kind==ResourceKind::OwnedOperationFeed).any(|r|{
+        !scoped_local_owner(state,r)||!decode_public_key(&state.local_public_key).is_ok_and(|a|owned_body_scope::record_scope(a,r).is_some())
+    }){return Err("owned-operation-incarnation".into());}
+    // Historical head metadata may outlive a retired resource/writer.
+    // Structural persistence never grants current live authorization.
+    if !state.owned_body_heads.is_empty() && !state.owned_body_heads.valid(|scope|
+        decode_public_key(&state.local_public_key).is_ok_and(|account|account==scope.account)) {
+        return Err("owned-body-heads".into());
+    }
     if !state.resource_recovery_debt.valid() {
         return Err("resource-recovery-debt".into());
     }
@@ -28812,7 +28955,10 @@ fn valid_resource_record_shape(resource: &ResourceRecord) -> bool {
         return false;
     }
 
-    validate_app_id(&resource.key.app_id)
+    (resource.kind!=ResourceKind::OwnedOperationFeed ||
+        (supported_resource_scope(&resource.key.resource_id,&resource.metadata,resource.kind)
+            &&decode_public_key(&resource.public_key).is_ok_and(|id|id!=[0;32]&&hex::encode(id)==resource.public_key)))
+        && validate_app_id(&resource.key.app_id)
         && validate_resource_id(&resource.key.resource_id)
         && !resource.display_name.trim().is_empty()
         && resource.display_name.len() <= MAX_DISPLAY_NAME_BYTES
@@ -29405,12 +29551,28 @@ impl<'de> Deserialize<'de> for GuardedServiceState {
     }
 }
 
+impl ServiceState {
+    // Exact typed broker owns the state lock and supplies already authenticated
+    // account/resource/writer/roster. First publication and permanent framing
+    // activation occur in the same state mutation, before durable commit.
+    fn publish_owned_body_head(&mut self,scope:centeral_sdk::owned_body::BodyScope,
+        writer:centeral_sdk::owned_body::Id,roster:&BTreeSet<centeral_sdk::owned_body::Id>,head:centeral_sdk::owned_body::BodyHead)
+        ->Result<owned_body_heads::Publish,&'static str>{
+        if !decode_public_key(&self.local_public_key).is_ok_and(|account|account==scope.account){return Err("body-owner");}
+        if !self.owned_body_heads.is_empty()&&!self.owned_body_format_activated{return Err("owned-body-format-activation");}
+        let result=self.owned_body_heads.publish(scope,writer,roster,head)?;
+        self.owned_body_format_activated=true;Ok(result)
+    }
+}
 fn required_registry_format(state:&ServiceState)->RegistryFormat{
-    if android_upload_reservations::requires_guarded_format(state){RegistryFormat::AndroidUploadV4}
+    if state.owned_body_format_activated || !state.owned_body_heads.is_empty(){RegistryFormat::OwnedBodyV5}
+    else if android_upload_reservations::requires_guarded_format(state){RegistryFormat::AndroidUploadV4}
     else if legacy_folder_reservations::requires_guarded_format(state){RegistryFormat::ScopedV3}
     else{RegistryFormat::V2}
 }
 fn registry_scope_matches_format(state:ServiceState,format:RegistryFormat)->Result<ServiceState,String>{
+    if (!state.owned_body_heads.is_empty()||!state.owned_operation_tombstones.is_empty()||state.resources.iter().any(|r|r.kind==ResourceKind::OwnedOperationFeed))
+        &&!state.owned_body_format_activated{return Err("owned-body-format-activation".into());}
     if required_registry_format(&state)!=format {
         return Err("service registry scope requires its authenticated guarded format".into())
     }
@@ -29442,8 +29604,8 @@ fn decode_registry_file(
         }
         prefix_len += read;
     }
-    if prefix_len == prefix.len() && (&prefix == ENCRYPTED_REGISTRY_V2_MAGIC || &prefix==SCOPED_REGISTRY_MAGIC || &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC) {
-        let format=if &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC {RegistryFormat::AndroidUploadV4}else if &prefix==SCOPED_REGISTRY_MAGIC {RegistryFormat::ScopedV3}else{RegistryFormat::V2};
+    if prefix_len == prefix.len() && (&prefix == ENCRYPTED_REGISTRY_V2_MAGIC || &prefix==SCOPED_REGISTRY_MAGIC || &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC || &prefix==OWNED_BODY_REGISTRY_MAGIC) {
+        let format=if &prefix==OWNED_BODY_REGISTRY_MAGIC {RegistryFormat::OwnedBodyV5}else if &prefix==ANDROID_UPLOAD_REGISTRY_MAGIC {RegistryFormat::AndroidUploadV4}else if &prefix==SCOPED_REGISTRY_MAGIC {RegistryFormat::ScopedV3}else{RegistryFormat::V2};
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         let mut nonce_prefix = [0_u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES];
         file.read_exact(&mut nonce_prefix).map_err(|error| {
@@ -29516,6 +29678,8 @@ fn persist_state(
     persist_state_with_durability(base_path,state,key).map(|_|())
 }
 fn persist_state_with_durability(base_path:&Path,state:&ServiceState,key:Option<&[u8;32]>)->Result<bool,String>{
+    if (!state.owned_body_heads.is_empty()||!state.owned_operation_tombstones.is_empty()||state.resources.iter().any(|r|r.kind==ResourceKind::OwnedOperationFeed))
+        &&!state.owned_body_format_activated{return Err("owned-body-format-activation".into());}
     let format=required_registry_format(state);
     if format!=RegistryFormat::V2 && key.is_none(){return Err("scoped service registry requires authenticated state key".into())}
     let path = state_path(base_path);
@@ -33892,6 +34056,7 @@ mod tests {
             file_payload_v1: false,
             mysync_payload_v1: false,
             account_only_v1: false,
+            owned_operations_v1: false,
             enrollment_control_v1: false,
             owned_record_v1: false,
             late_lan_prepare_v1: false,
@@ -34570,7 +34735,7 @@ mod tests {
         let req = |generation, account: &str| super::PeerReplayRequest {
             peer, generation, account: account.into(), sessions: true,
         };
-        let a = [false; 21];
+        let a = [false; 22];
         let mut b = a; b[7] = true;
         let take = || {
             let mut queue = requests.pending.lock().unwrap();
@@ -42400,6 +42565,42 @@ mod tests {
         assert!(state.events.get(app).unwrap().iter().any(|e| matches!(e.event.as_ref(), Event::Message { payload, .. } if payload.as_slice() == b"private-device")));
     }
 
+    #[test]
+    fn owned_operation_metadata_projection_never_exposes_old_peer_rows_or_backend_access(){
+        use centeral_sdk::protocol::{OWNED_OPERATION_RESOURCE_ID_PREFIX,OWNED_OPERATION_RESOURCE_SCOPE_V1};
+        let mut state=ServiceState::default();
+        state.local_public_key=hex::encode([1;32]);state.owned_body_format_activated=true;
+        let key=ResourceKey{app_id:"synthetic.owner".into(),resource_id:format!("{OWNED_OPERATION_RESOURCE_ID_PREFIX}operations")};
+        let record=ResourceRecord{key:key.clone(),display_name:"Operations".into(),kind:ResourceKind::OwnedOperationFeed,
+            public_key:hex::encode(owned_body_scope::incarnation([1;32],&key,[0;32])),metadata:BTreeMap::from([(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(),OWNED_OPERATION_RESOURCE_SCOPE_V1.into()),(owned_body_scope::PREDECESSOR_KEY.into(),hex::encode([0;32]))])};
+        assert!(valid_resource_record_shape(&record));
+        assert!(!supported_resource_scope(&key.resource_id,&record.metadata,ResourceKind::KeyValue));
+        let entity=resource_entity_id(&key);state.resources.push(record.clone());
+        state.resource_owners.insert(entity.clone(),state.local_public_key.clone());
+        state.account_entity_revisions.resources.insert(entity.clone(),"synthetic-revision".into());
+        let dead_key=ResourceKey{app_id:key.app_id.clone(),resource_id:format!("{OWNED_OPERATION_RESOURCE_ID_PREFIX}retired")};
+        let dead=resource_entity_id(&dead_key);
+        state.account_entity_revisions.resource_tombstones.insert(dead.clone(),"synthetic-retired".into());
+        state.owned_operation_tombstones.insert(dead.clone(),owned_body_scope::retired_marker(
+            centeral_sdk::owned_body::BodyScope{account:[1;32],resource_incarnation:owned_body_scope::incarnation([1;32],&dead_key,[0;32])},[0;32]));
+        for private in [false,true]{
+            let row=serde_json::to_value(AccountStateFrameRef::for_peer(&state,private,None)).unwrap();
+            assert_eq!(row["resources"],serde_json::json!([]));
+            assert!(row["resource_owners"].get(&entity).is_none());
+            assert!(row["entities"]["resources"].get(&entity).is_none());
+            assert!(row["entities"]["resource_tombstones"].get(&dead).is_none());
+        }
+        let row=serde_json::to_value(AccountStateFrameRef::for_owned_operations_peer(&state,None)).unwrap();
+        assert_eq!(row["resources"],serde_json::json!([record.clone()]));
+        assert_eq!(row["resource_owners"].get(entity.as_str()),Some(&serde_json::json!(state.local_public_key)));
+        assert_eq!(row["entities"]["resources"].get(entity.as_str()).and_then(|v|v.as_str()),Some("synthetic-revision"));
+        assert_eq!(row["entities"]["resource_tombstones"].get(dead.as_str()).and_then(|v|v.as_str()),Some("synthetic-retired"));
+        let access=resource_access::current_access(&state,&record);assert!(!access.can_read&&!access.can_write&&access.grants.is_empty());
+        state.owned_body_format_activated=false;
+        let row=serde_json::to_value(AccountStateFrameRef::for_peer(&state,true,None)).unwrap();
+        assert_eq!(row["resources"],serde_json::json!([]));assert!(row["resource_owners"].get(&entity).is_none());
+    }
+
     #[tokio::test]
     async fn account_only_scope_blocks_legacy_group_grants_and_wire_replication() {
         let temp = tempfile::tempdir().unwrap();
@@ -42490,6 +42691,21 @@ mod tests {
         assert!(service.pending_resource_mutations.lock().await.is_empty());
         service.account_scope_received_hello.record_authenticated(peer, 11, true);
         assert!(own_event.scope_capable_incoming(peer));
+        let owned_target=PeerReplayRequest{peer,generation:11,account:local.clone(),sessions:false};
+        assert!(!own_event.owned_operations_capable_incoming(peer));
+        assert!(!service.owned_operations_capable_target(&owned_target));
+        service.owned_operations_received_hello.record_authenticated(peer,11,true);
+        assert!(!own_event.owned_operations_capable_incoming(peer));
+        service.owned_operations_sent_hello.record_authenticated(peer,10,true);
+        assert!(!service.owned_operations_capable_target(&owned_target));
+        service.owned_operations_sent_hello.record_authenticated(peer,11,true);
+        assert!(own_event.owned_operations_capable_incoming(peer));
+        assert!(service.owned_operations_capable_target(&owned_target));
+        assert!(!service.owned_operations_capable_target(&PeerReplayRequest{generation:12,..owned_target.clone()}));
+        assert!(!own_event.owned_operations_capable_incoming(foreign));
+        service.owned_operations_received_hello.disconnect(&peer,11);
+        assert!(!own_event.owned_operations_capable_incoming(peer));
+        assert!(!service.owned_operations_capable_target(&owned_target));
         own_event.handle_resource_mutation_chunk(peer, "".into(), protected.clone(), private_chunk.clone(),
             ResourceMutationChunkKind::CoreBlock, 0, 2, b"chunk".to_vec()).await;
         assert!(service.pending_resource_mutations.lock().await.remove(&(peer, private_chunk)).is_some());
@@ -55645,6 +55861,7 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
         file_payload_v1: false,
         mysync_payload_v1: false,
         account_only_v1: false,
+        owned_operations_v1: false,
         enrollment_control_v1: false,
         owned_record_v1: false,
         late_lan_prepare_v1: false,
@@ -55691,3 +55908,65 @@ async fn signed_unknown_same_account_transport_is_auto_enrolled() {
 #[cfg(all(test, target_os = "linux", feature = "linux-vpn"))]
 #[path = "service/vpn_host_delivery_tests.rs"]
 mod vpn_host_delivery_tests;
+
+#[cfg(test)]
+mod owned_body_registry_tests {
+    use super::*;
+    use centeral_sdk::owned_body::{BodyHead,BodyScope};
+    #[test]
+    fn actual_owned_body_registry_authenticated_restart_no_body_and_no_downgrade(){
+        let base=tempfile::tempdir().unwrap();let key=[9;32];let scope=BodyScope{account:[1;32],resource_incarnation:[2;32]};
+        let mut state=ServiceState{local_public_key:hex::encode(scope.account),..Default::default()};
+        assert!(persist_state_with_durability(base.path(),&state,Some(&key)).unwrap());
+        let baseline=std::fs::metadata(state_path(base.path())).unwrap().len();
+        let roster=BTreeSet::from([[3;32],[4;32]]);let mut head=BodyHead{scope,writer:[3;32],revision:1,digest:[4;32],length:20*1024*1024+64};
+        for rev in 1..10001 {head.revision=rev;state.publish_owned_body_head(scope,head.writer,&roster,head).unwrap();}
+        assert!(state.owned_body_heads.valid(|s|s.account==scope.account));
+        assert!(state.owned_body_format_activated);
+        let mut malformed=state.clone();malformed.owned_body_format_activated=false;
+        assert_eq!(persisted_state_shape_error(&malformed),Err("owned-body-format-activation".into()));
+        assert!(persist_state_with_durability(base.path(),&malformed,Some(&key)).is_err());
+        assert!(registry_scope_matches_format(malformed,RegistryFormat::OwnedBodyV5).is_err());
+        assert!(persist_state_with_durability(base.path(),&state,Some(&key)).unwrap());
+        let path=state_path(base.path());let bytes=std::fs::read(&path).unwrap();assert_eq!(&bytes[..6],OWNED_BODY_REGISTRY_MAGIC);
+        assert!(bytes.len() as u64-baseline<256);assert!(std::fs::read_dir(path.parent().unwrap()).unwrap().count()==1);
+        let reopened=load_state(base.path(),Some(&key)).unwrap();assert_eq!(reopened.owned_body_heads,state.owned_body_heads);
+        let mut wrong_account=reopened.clone();wrong_account.local_public_key=hex::encode([8;32]);
+        assert_eq!(persisted_state_shape_error(&wrong_account),Err("owned-body-heads".into()));
+        assert_eq!(reopened.owned_body_heads.current(scope,[4;32],head.writer,&roster),Ok(Some(head)));
+        assert!(load_state(base.path(),Some(&[8;32])).is_err());assert!(load_state(base.path(),None).is_err());
+        let mut relabel=bytes.clone();relabel[..6].copy_from_slice(ENCRYPTED_REGISTRY_V2_MAGIC);std::fs::write(&path,relabel).unwrap();assert!(load_state(base.path(),Some(&key)).is_err());
+        std::fs::write(&path,serde_json::to_vec(&state).unwrap()).unwrap();assert!(load_state(base.path(),Some(&key)).is_err());
+        assert!(persist_state_with_durability(base.path(),&state,None).is_err());
+        std::fs::write(&path,bytes).unwrap();assert_eq!(load_state(base.path(),Some(&key)).unwrap().owned_body_heads,state.owned_body_heads);
+        // Two independent axes: fixed revision/peer count but body byte sizes;
+        // then constant logical body and revision churn. No provider body files.
+        let mut sizes=Vec::new();
+        for len in [64,1024*1024,20*1024*1024+64] {
+            let mut artificial=ServiceState{local_public_key:hex::encode(scope.account),owned_body_format_activated:true,..Default::default()};
+            artificial.publish_owned_body_head(scope,head.writer,&roster,BodyHead{revision:1,length:len,..head}).unwrap();
+            assert!(persist_state_with_durability(base.path(),&artificial,Some(&key)).unwrap());
+            sizes.push(std::fs::metadata(&path).unwrap().len());
+        }
+        assert!(sizes.windows(2).all(|w|w[0]==w[1]));
+        println!("OWNED_HEAD_STORAGE_BODY_AXIS body_sizes=64,1048576,20971584 registry_bytes={},{},{} baseline={baseline}",sizes[0],sizes[1],sizes[2]);
+        for rev in [10001,10100,20000] {
+            head.revision=rev;state.publish_owned_body_head(scope,head.writer,&roster,head).unwrap();
+            assert!(persist_state_with_durability(base.path(),&state,Some(&key)).unwrap());
+            assert_eq!(std::fs::metadata(&path).unwrap().len(),sizes[0]);
+            assert_eq!(state.publish_owned_body_head(scope,head.writer,&roster,head),Ok(owned_body_heads::Publish::Unchanged));
+        }
+        println!("OWNED_HEAD_STORAGE_REVISION_AXIS body_size=20971584 revisions=1,10000,10001,10100,20000 settled_registry_bytes={} no_duplicate_mutation=true",sizes[0]);
+        let removed=state.owned_body_heads.retire_revoked_writer(scope.account,head.writer);
+        assert_eq!(removed,vec![head]);assert!(state.owned_body_heads.is_empty());
+        assert!(persist_state_with_durability(base.path(),&state,Some(&key)).unwrap());
+        let empty=load_state(base.path(),Some(&key)).unwrap();assert!(empty.owned_body_format_activated&&empty.owned_body_heads.is_empty());
+        assert_eq!(&std::fs::read(&path).unwrap()[..6],OWNED_BODY_REGISTRY_MAGIC);
+        // Existing more narrowly guarded state remains authenticated in the
+        // combined V5 framing. Removing head rows cannot remove prior scope.
+        android_upload_reservations::reserve_outgoing_format(&mut state);
+        assert!(persist_state_with_durability(base.path(),&state,Some(&key)).unwrap());
+        let combined=load_state(base.path(),Some(&key)).unwrap();assert!(combined.owned_body_format_activated&&android_upload_reservations::requires_guarded_format(&combined));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+    }
+}

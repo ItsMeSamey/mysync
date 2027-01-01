@@ -13,6 +13,16 @@ fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Original Cont
 /// The caller waits on the original pidfd/socket/deadline before this
 /// nonblocking receive and requires the separate terminal EOF before effect.
 pub(super) fn receive_one(socket:&UnixStream,expected_size:u64)->io::Result<File>{
+    receive_one_inner(socket,expected_size,false)
+}
+/// Dedicated typed owned-body source only. Reuse the established ancillary
+/// parser; stricter immutable owner descriptor policy must not change the
+/// existing reviewed Control upload contract. The original verified mode12
+/// socket, token/selector/current generation and EOF remain caller gates.
+pub(super) fn receive_owned_source(socket:&UnixStream,expected_size:u64)->io::Result<File>{
+    receive_one_inner(socket,expected_size,true)
+}
+fn receive_one_inner(socket:&UnixStream,expected_size:u64,require_readonly:bool)->io::Result<File>{
     let mut marker=[0u8;1];
     let mut iov=[IoSliceMut::new(&mut marker)];
     // Include extra descriptors to reject them explicitly. Any truncated
@@ -37,7 +47,8 @@ pub(super) fn receive_one(socket:&UnixStream,expected_size:u64)->io::Result<File
     let fd=original.ok_or_else(invalid)?;
     if !fcntl_getfd(&fd)?.contains(FdFlags::CLOEXEC){return Err(invalid());}
     let flags=fcntl_getfl(&fd)?;
-    if flags.contains(OFlags::PATH)||flags.intersection(OFlags::ACCMODE)==OFlags::WRONLY{return Err(invalid());}
+    let access=flags.intersection(OFlags::ACCMODE);
+    if flags.contains(OFlags::PATH)||access==OFlags::WRONLY||(require_readonly&&access!=OFlags::RDONLY){return Err(invalid());}
     let file=File::from(fd);
     let meta=file.metadata()?;
     if !meta.is_file()||meta.len()!=expected_size{return Err(invalid());}
@@ -73,6 +84,23 @@ mod tests{
         require_eof(&mut server).unwrap();
         let mut bytes=Vec::new();received.read_to_end(&mut bytes).unwrap();assert_eq!(bytes,b"owned");
         assert!(fcntl_getfd(&received).unwrap().contains(FdFlags::CLOEXEC));
+    }
+    #[test]
+    fn owned_body_strict_readonly_does_not_change_control_readwrite(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("opaque");
+        File::create(&path).unwrap().write_all(b"cipher").unwrap();
+        let rw=std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let ro=File::open(&path).unwrap();
+        let (client,server)=UnixStream::pair().unwrap();send(&client,SOURCE_FD_MARKER,&[&rw]);
+        assert!(receive_one(&server,6).is_ok());
+        let (client,server)=UnixStream::pair().unwrap();send(&client,SOURCE_FD_MARKER,&[&rw]);
+        assert!(receive_owned_source(&server,6).is_err());
+        let (client,mut server)=UnixStream::pair().unwrap();send(&client,SOURCE_FD_MARKER,&[&ro]);
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut f=receive_owned_source(&server,6).unwrap();require_eof(&mut server).unwrap();
+        let mut bytes=Vec::new();f.read_to_end(&mut bytes).unwrap();assert_eq!(bytes,b"cipher");
+        let (client,server)=UnixStream::pair().unwrap();send(&client,SOURCE_FD_MARKER,&[&ro,&ro]);
+        assert!(receive_owned_source(&server,6).is_err());
     }
     #[test]
     fn rejects_wrong_marker_size_multiple_truncated_and_nonregular(){

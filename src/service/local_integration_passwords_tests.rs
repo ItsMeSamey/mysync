@@ -1040,6 +1040,7 @@ async fn signed_auto_enrollment_does_not_extend_existing_passwords_review() {
             file_payload_v1: false,
             mysync_payload_v1: false,
             account_only_v1: true,
+            owned_operations_v1: false,
             enrollment_control_v1: false,
             owned_record_v1: false,
             late_lan_prepare_v1: false,
@@ -1808,4 +1809,39 @@ async fn local_resume_and_identity_do_not_require_peer_resource_but_mode_one_sti
     }).catch_unwind().await;
     close(service).await;
     if let Err(error)=checked{std::panic::resume_unwind(error);}
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "synthetic opaque provider legacy snapshot amplification; no real vault"]
+async fn legacy_password_snapshot_append_storage_growth_opaque_500_login_scale(){
+    use std::os::unix::fs::MetadataExt;
+    fn measure(path:&std::path::Path)->(u64,u64,u64){
+        let mut out=(0u64,0u64,0u64);
+        for entry in std::fs::read_dir(path).unwrap(){let p=entry.unwrap().path();let m=std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir(){let q=measure(&p);out.0+=q.0;out.1+=q.1;out.2+=q.2;}
+            else{assert!(m.is_file()&&!m.file_type().is_symlink());out.0+=m.len();out.1+=m.blocks()*512;out.2+=1;}}
+        out
+    }
+    let directory=tempfile::tempdir().unwrap();let service=CenteralService::open(directory.path().to_path_buf()).unwrap();
+    let checked=AssertUnwindSafe(async{
+        let p=fixture(&service).await;let scoped_service=scoped(&service,&p).await;
+        let resource={let state=service.state.lock().await;CenteralService::owned_resource_locked(&state,WIRE_APP,RESOURCE,&[ResourceKind::KeyValue]).unwrap()};
+        let path=service.resource_path(&resource.key);let baseline=measure(&path);let mut previous=baseline;
+        // Exact synthetic opaque size representative of user-supplied aggregate
+        // vault bytes, not a decrypted vault or real credential. Real native
+        // owner-side 500-login authenticated fixture is separately qualified.
+        const SIZE:usize=1_188_909;let mut value=vec![0u8;SIZE];let mut seed=0x654329ab9d1f2a37u64;
+        for revision in 1..=8u64{
+            for byte in &mut value{seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;*byte=seed as u8;}
+            let start=std::time::Instant::now();let prepared=prepare(&scoped_service,&value).await;assert_eq!(prepared.commit(&scoped_service).await,CommitOutcome::Applied);
+            assert_eq!(actual_writer(&service,&"b".repeat(64)).await.value.as_deref(),Some(value.as_slice()));
+            let current=measure(&path);assert!(current.0>previous.0);assert!(current.0-baseline.0>=revision*SIZE as u64);
+            println!("LEGACY_OPAQUE_PROVIDER_GROWTH revision={revision} body_bytes={SIZE} file_bytes={} allocated_bytes={} file_count={} elapsed_ms={}",current.0,current.1,current.2,start.elapsed().as_millis());previous=current;
+            let before=clocks(&service).await;let duplicate=prepare(&scoped_service,&value).await;assert_eq!(duplicate.commit(&scoped_service).await,CommitOutcome::Unchanged);assert_eq!(clocks(&service).await,before);let after=measure(&path);println!("LEGACY_OPAQUE_PROVIDER_DUPLICATE revision={revision} file_bytes={} allocated_bytes={} file_count={} unchanged_physical={}",after.0,after.1,after.2,after==current);
+        }
+        println!("LEGACY_OPAQUE_PROVIDER_BASE file_bytes={} allocated_bytes={} file_count={}",baseline.0,baseline.1,baseline.2);
+    }).catch_unwind().await;
+    close(service).await;if let Err(error)=checked{std::panic::resume_unwind(error);}
 }

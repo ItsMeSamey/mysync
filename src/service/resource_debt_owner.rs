@@ -55,6 +55,7 @@ fn peer_for(state:&ServiceState,target:&PeerReplayRequest)->Option<Peer>{
     Peer::new(&state.local_public_key,&target.account,target.peer,Direction::Outbound)
 }
 fn scope_for(state:&ServiceState,group_id:&str,resource:&ResourceRecord)->Option<Scope>{
+    if resource.kind==ResourceKind::OwnedOperationFeed{return None}
     if !state.resources.iter().any(|r|r==resource)||state.pending_resource_deletions.contains(&resource.key){return None}
     let owner=state.resource_owners.get(&resource_entity_id(&resource.key))?;
     Scope::new(&storage_id(&resource.key),owner,&InventoryScope::fingerprint(resource).ok()?,group_id)
@@ -235,6 +236,7 @@ impl CenteralService {
         self.reopen_resource_debt_with_cadence(resource,backend_ready,ReopenCadence::accepted_replica(already_applied)).await;
     }
     async fn reopen_resource_debt_with_cadence(&self,resource:&ResourceRecord,backend_ready:bool,cadence:ReopenCadence){
+        if resource.kind==ResourceKind::OwnedOperationFeed{return}
         let storage=storage_id(&resource.key);
         let (local,targets)={let state=self.state.lock().await;if state.resource_recovery_debt.is_empty()||!state.resources.iter().any(|r|r==resource){return}
             let trigger=if backend_ready{Trigger::BackendReady(&storage)}else{Trigger::RelevantResource(&storage)};

@@ -32,6 +32,8 @@ pub mod protocol;
 pub mod publication_lease;
 pub mod resource_exchange;
 pub use mysync_operation_codec as owned_body;
+pub mod owned_body_local;
+pub mod owned_body_reply;
 pub mod resource_deadline;
 pub mod mail_owner_exchange;
 pub mod subnet;

@@ -23,7 +23,7 @@ impl Scope {
         serde_json::to_vec(resource).map(|b|digest(&b)).map_err(|e|e.to_string())
     }
     fn valid(&self)->bool {
-        validate_app_id(&self.key.app_id)&&validate_resource_id(&self.key.resource_id)
+        self.kind!=ResourceKind::OwnedOperationFeed&&validate_app_id(&self.key.app_id)&&validate_resource_id(&self.key.resource_id)
             &&validate_public_key(&self.owner).is_ok()&&valid_digest(&self.fingerprint)
     }
 }
@@ -262,6 +262,7 @@ impl CenteralService {
     }
 
     async fn query_scope(&self,peer:[u8;32],group_id:&str,resource:&ResourceRecord)->Result<Scope,ReplayError>{
+        if resource.kind==ResourceKind::OwnedOperationFeed{return Err(ReplayError::Retired)}
         let Some(target)=self.peer_replay_target.as_ref()else{return Err(ReplayError::Retired)};
         if target.peer!=peer||self.check_peer_replay().await.is_err(){return Err(ReplayError::Retired)}
         if !self.inventory_route(peer,target.generation).await{return Err("resource inventory unavailable: authenticated peer upgrade required".into())}
@@ -379,6 +380,7 @@ impl CenteralService {
     // is Need only where ordinary application can bootstrap/repair it.
     fn inventory_scope(state:&ServiceState,sender:&str,peer:[u8;32],group_id:&str,scope:&Scope)
         ->Result<Option<ResourceRecord>,Proof> {
+        if scope.kind==ResourceKind::OwnedOperationFeed{return Err(Proof::Deferred)}
         let own=linked_device_for_account(state,peer,sender);
         let role=state.groups.iter().find(|g|g.id==group_id&&g.resources.contains(&scope.key))
             .and_then(|g|g.members.iter().find(|m|m.public_key==sender)).map(|m|m.role);

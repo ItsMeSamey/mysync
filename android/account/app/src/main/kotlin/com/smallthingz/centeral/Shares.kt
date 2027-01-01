@@ -444,10 +444,10 @@ internal class Shares(app: Context, private val account: String) {
             val path = item.remove("node") as String
             if (path == "$binding/") return item.apply { remove("digestVersion") }.put("id", root).put("name", grant.getString("name"))
             val extension=item.getString("name").substringAfterLast('.',"").lowercase()
-            val thumbMime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-            if (!grant.getString("tree").startsWith("volume:") ||
+            val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            if (item.has("thumbnailVersion") && (!grant.getString("tree").startsWith("volume:") ||
                 !java.io.File(context.applicationInfo.nativeLibraryDir,"libcenteral-folders.so").canExecute() ||
-                thumbMime==null || !(thumbMime.startsWith("image/") || thumbMime.startsWith("video/") || thumbMime=="application/pdf"))
+                mime == null || !(mime.startsWith("image/") || mime.startsWith("video/") || mime == "application/pdf")))
                 item.remove("thumbnailVersion")
             // The elevated root-provider path is not qualified for this
             // receipt; SAF document rows never advertise it either.
@@ -457,10 +457,7 @@ internal class Shares(app: Context, private val account: String) {
             if (canTrash && item.optBoolean("delete")) item.put("trash", true)
             val child = digestId(path)
             db.remember(root, child, path)
-            if (item.getString("mime") != Doc.MIME_TYPE_DIR) {
-                val ext = item.getString("name").substringAfterLast('.', "").lowercase()
-                android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { item.put("mime", it) }
-            }
+            if (item.getString("mime") != Doc.MIME_TYPE_DIR && mime != null) item.put("mime", mime)
             return item.put("id", "${root}_$child")
         }
         val op = request.getString("op")

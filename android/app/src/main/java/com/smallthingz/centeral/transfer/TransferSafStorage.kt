@@ -744,12 +744,20 @@ internal class SafTransferStorage(context: Context,
                     category = "destination-hash"
                     check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
                     category = "destination-stat-after-read"
-                    check(sameSavedIdentity(before, Os.fstat(fd)))
+                    val readMask = savedIdentityMismatchMask(before, Os.fstat(fd))
+                    if (readMask != 0) {
+                        category += " fields=" + savedIdentityMismatchFields(readMask)
+                        error("Saved destination identity changed")
+                    }
                     category = "destination-fsync"
                     syncProviderDescriptor(fd)
                     category = "destination-stat-after-fsync"
                     val after = Os.fstat(fd)
-                    check(sameSavedIdentity(before, after))
+                    val syncMask = savedIdentityMismatchMask(before, after)
+                    if (syncMask != 0) {
+                        category += " fields=" + savedIdentityMismatchFields(syncMask)
+                        error("Saved destination identity changed")
+                    }
                     category = "owner-retired"
                     checkCancellation(stop)
                     return after
@@ -786,7 +794,11 @@ internal class SafTransferStorage(context: Context,
                         io.track(resolver.openFileDescriptor(uri, "r", io.signal)
                             ?: throw IOException("Saved document unavailable")).use { current ->
                             category = "destination-uri-identity"
-                            check(sameSavedIdentity(exact, Os.fstat(current.fileDescriptor)))
+                            val uriMask = savedIdentityMismatchMask(exact, Os.fstat(current.fileDescriptor))
+                            if (uriMask != 0) {
+                                category += " fields=" + savedIdentityMismatchFields(uriMask)
+                                error("Saved destination identity changed")
+                            }
                         }
                     }
                 }
@@ -1007,10 +1019,30 @@ private fun privateDirectory(directory: File) {
     syncPrivateDirectory(directory)
         directory.parentFile?.let { syncPrivateDirectory(it) }
 }
+// Exact same original predicate. Only failed static field categories are
+// reported to diagnose provider-specific fstat behavior, never stat values.
+internal fun savedIdentityMismatchMask(a: android.system.StructStat, b: android.system.StructStat): Int {
+    var mask = 0
+    if (a.st_dev != b.st_dev) mask = mask or 1
+    if (a.st_ino != b.st_ino) mask = mask or 2
+    if (a.st_mode != b.st_mode) mask = mask or 4
+    if (a.st_size != b.st_size) mask = mask or 8
+    if (a.st_nlink <= 0 || b.st_nlink <= 0) mask = mask or 16
+    if (a.st_mtim != b.st_mtim) mask = mask or 32
+    if (a.st_ctim != b.st_ctim) mask = mask or 64
+    return mask
+}
+internal fun savedIdentityMismatchFields(mask: Int): String = buildList {
+    if ((mask and 1) != 0) add("dev")
+    if ((mask and 2) != 0) add("ino")
+    if ((mask and 4) != 0) add("mode")
+    if ((mask and 8) != 0) add("size")
+    if ((mask and 16) != 0) add("nlink_nonpositive")
+    if ((mask and 32) != 0) add("mtime")
+    if ((mask and 64) != 0) add("ctime")
+}.joinToString("+")
 private fun sameSavedIdentity(a: android.system.StructStat, b: android.system.StructStat): Boolean =
-    a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode &&
-        a.st_size == b.st_size && a.st_nlink > 0 && b.st_nlink > 0 &&
-        a.st_mtim == b.st_mtim && a.st_ctim == b.st_ctim
+    savedIdentityMismatchMask(a, b) == 0
 
 // The owned transfer lock is held by the caller. The private stage
 // has no external writer; refuse any unexpected substitution anyway.

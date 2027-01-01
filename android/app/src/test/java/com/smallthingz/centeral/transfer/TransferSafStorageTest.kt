@@ -769,6 +769,30 @@ class TransferSafStorageTest {
         assertTrue(diagnostic.hasCommittedReceipt(b)); assertFalse(media.pending)
     }
 
+    @Test fun savedIdentityDiagnosticNamesOnlyExactChangedFieldsAndIgnoresAtime() {
+        fun ts(nano: Long) = android.system.StructTimespec(10L, nano)
+        fun stat(dev: Long = 1, ino: Long = 2, mode: Int = 0x81a4, size: Long = 69,
+            links: Long = 1, atime: Long = 1, mtime: Long = 2, ctime: Long = 3) =
+            android.system.StructStat(dev, ino, mode, links, 1000, 1000, 0L, size,
+                ts(atime), ts(mtime), ts(ctime), 4096L, 1L)
+        val original = stat()
+        fun fields(other: android.system.StructStat) =
+            savedIdentityMismatchFields(savedIdentityMismatchMask(original, other))
+        assertEquals("", fields(stat(atime = 99)))
+        assertEquals("", fields(stat(links = 2))) // original required positive, not equal
+        assertEquals("dev", fields(stat(dev = 10)))
+        assertEquals("ino", fields(stat(ino = 11)))
+        assertEquals("mode", fields(stat(mode = 0x8180)))
+        assertEquals("size", fields(stat(size = 70)))
+        assertEquals("nlink_nonpositive", fields(stat(links = 0)))
+        assertEquals("mtime", fields(stat(mtime = 4)))
+        // Same size, same mtime, different ctime nanosecond remains unsafe.
+        assertEquals("ctime", fields(stat(ctime = 4)))
+        assertEquals("dev+ino+mode+size+nlink_nonpositive+mtime+ctime",
+            fields(stat(dev = 10, ino = 11, mode = 0x8180, size = 70, links = 0, mtime = 4, ctime = 5)))
+        assertEquals("nlink_nonpositive", savedIdentityMismatchFields(savedIdentityMismatchMask(stat(links = 0), original)))
+    }
+
     private fun automaticMedia(): AutomaticMedia {
         val media = AutomaticMedia(File(owned, "media-row"), context.packageName)
         media.attachInfo(context, ProviderInfo().apply { authority = "media" })

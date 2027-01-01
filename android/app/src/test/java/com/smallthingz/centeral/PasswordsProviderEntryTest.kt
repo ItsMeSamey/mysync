@@ -30,14 +30,14 @@ import java.security.cert.CertificateFactory
 /** Actual provider entry methods with owned package/Binder facts, no
  * fake native library or account. Do not use production manifest here. */
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, packageName = "com.smallthingz.centeral",
+@Config(manifest = Config.NONE, packageName = "app.itsmesamey.mysync",
     sdk = [28, 35], application = Application::class)
 class PasswordsProviderEntryTest {
     private val app: Application get() = RuntimeEnvironment.getApplication()
     private val uid get() = (Process.myUid() / 100_000) * 100_000 + 12345
     private val pid get() = Process.myPid() + 1
     private val account = "a".repeat(64)
-    private val providerPackage = "com.smallthingz.centeral"
+    private val providerPackage = "app.itsmesamey.mysync"
     private lateinit var provider: Passwords
     private val certificate by lazy {
         val stream = checkNotNull(javaClass.getResourceAsStream("/centeral-release-public-cert.pem"))

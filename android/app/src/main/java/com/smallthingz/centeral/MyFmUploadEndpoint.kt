@@ -12,15 +12,15 @@ import android.os.UserHandle
 import android.os.UserManager
 import java.security.MessageDigest
 
-internal const val MYFM_UPLOAD_PACKAGE = "dev.myfm"
-internal const val MYFM_UPLOAD_AUTHORITY = "dev.myfm.linked-upload"
-internal const val MYFM_UPLOAD_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
+internal const val MYFM_UPLOAD_PACKAGE = "app.itsmesamey.myfm"
+internal const val MYFM_UPLOAD_AUTHORITY = "app.itsmesamey.myfm.linked-upload"
+internal const val MYFM_UPLOAD_PERMISSION = "app.itsmesamey.mysync.permission.SYNC"
 internal const val MYFM_UPLOAD_PROTOCOL = "centeral.live-folder.upload.v1"
 // Exact public cert of retained signed MyFM11 (and prior10), not a permission
 // to approve a root, a peer, an account, or a native operation automatically.
 internal const val MYFM_UPLOAD_SIGNER_SHA256 =
     "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
-private const val CENTERAL_UPLOAD_PACKAGE = "com.smallthingz.centeral"
+private const val CENTERAL_UPLOAD_PACKAGE = "app.itsmesamey.mysync"
 private const val MYFM_UPLOAD_CLASS = "dev.myfm.centeral.LinkedUploadProvider"
 private val uploadUri = Uri.parse("content://$MYFM_UPLOAD_AUTHORITY")
 

@@ -12,8 +12,8 @@
     <permission android:name="${applicationId}.permission.KEYBOARD_EVENTS"
         android:protectionLevel="signature|knownSigner" android:knownCerts="${keyboardSigner}"/>
     <queries>
-        <package android:name="dev.mykb"/>
-        <package android:name="dev.myfm"/>
+        <package android:name="app.itsmesamey.mykb"/>
+        <package android:name="app.itsmesamey.myfm"/>
         <intent><action android:name="${applicationId}.SYNC_REQUESTED"/></intent>
         <package android:name="${myPassClient}"/>
     </queries>
@@ -21,7 +21,7 @@
         android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/no_transfer"
         android:theme="@style/ReverbHostTheme" android:usesCleartextTraffic="false">
-        <activity android:name="${applicationId}.MainActivity" android:exported="true"
+        <activity android:name="com.smallthingz.centeral.MainActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

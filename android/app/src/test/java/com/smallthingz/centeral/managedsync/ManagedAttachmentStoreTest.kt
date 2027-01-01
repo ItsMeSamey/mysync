@@ -38,7 +38,7 @@ import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = ManagedAttachmentStoreTest.Host::class,
-    manifest = Config.NONE, packageName = "com.smallthingz.centeral.qa",
+    manifest = Config.NONE, packageName = "app.itsmesamey.mysync.qa",
     shadows = [ManagedStoreDirectoryShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class ManagedAttachmentStoreTest {
     class Host : Application(), SyncFeatureHost {

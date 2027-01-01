@@ -556,7 +556,7 @@ class LocalIntegrationAccessTest {
         var dispatched = false
         assertThrows(SecurityException::class.java) {
             dispatchLocalIntegrationCaller(principal.packageName, principal.packageName, principal.uid,
-                10000, "com.smallthingz.centeral", {}, { _, _ -> resolve(signers = emptySet()) },
+                10000, "app.itsmesamey.mysync", {}, { _, _ -> resolve(signers = emptySet()) },
                 { dispatched = true }, { dispatched = true })
         }
         assertFalse(dispatched)
@@ -565,7 +565,7 @@ class LocalIntegrationAccessTest {
     @Test fun dangerousPermissionAndActualBinderPrincipalPrecedeExternalDispatch() {
         var checks = 0; var dispatches = 0; var granted = false
         fun call(uid: Int = principal.uid, name: String = principal.packageName, claimed: String = name) = dispatchLocalIntegrationCaller(
-            name, claimed, uid, 10000, "com.smallthingz.centeral", {
+            name, claimed, uid, 10000, "app.itsmesamey.mysync", {
                 checks++; if (!granted) throw SecurityException("permission denied")
             }, { pkg, actualUid -> principal.copy(packageName = pkg, uid = actualUid) },
             { "internal" }, { dispatches++; "external" },
@@ -573,9 +573,9 @@ class LocalIntegrationAccessTest {
         assertThrows(SecurityException::class.java) { call() }
         granted = true; assertEquals("external", call())
         granted = false; assertThrows(SecurityException::class.java) { call() }
-        assertThrows(SecurityException::class.java) { call(claimed = "com.smallthingz.centeral") }
+        assertThrows(SecurityException::class.java) { call(claimed = "app.itsmesamey.mysync") }
         assertThrows(SecurityException::class.java) { call(uid = 10000) }
         assertEquals(1, dispatches); assertEquals(4, checks)
-        assertEquals("internal", call(uid = 10000, name = "com.smallthingz.centeral"))
+        assertEquals("internal", call(uid = 10000, name = "app.itsmesamey.mysync"))
     }
 }

@@ -48,7 +48,7 @@ import org.robolectric.annotation.LooperMode
 /** Real process actor, SQLite ledger, typed facade and foreground handler; fake JNI and engine only. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = ManagedSyncRuntimeTest.Host::class,
-    manifest = Config.NONE, packageName = "com.smallthingz.centeral.qa",
+    manifest = Config.NONE, packageName = "app.itsmesamey.mysync.qa",
     shadows = [ManagedStoreDirectoryShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class ManagedSyncRuntimeTest {

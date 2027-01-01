@@ -31,16 +31,16 @@ class NativePackageTests(unittest.TestCase):
         self.assertIn("Name=MySync", entry)
         self.assertIn("Exec=/usr/bin/mysync", entry)
         self.assertIn("mysync", native.BINARIES)
-        self.assertEqual(native.PACKAGE, "smallthingz.centeral")
+        self.assertEqual(native.PACKAGE, "itsmesamey.mysync")
 
     def test_unified_package_has_one_executable_and_atomic_dependency(self):
         recipe = (native.SOURCE / "native-unified.PKGBUILD.in").read_text()
-        self.assertIn("pkgname=smallthingz.centeral", recipe)
+        self.assertIn("pkgname=itsmesamey.mysync", recipe)
         self.assertNotIn("pkgname=(", recipe)
         self.assertIn('cp -a --no-preserve=ownership "$srcdir/payload/usr/."', recipe)
-        self.assertIn("provides=(@PROVIDER_CAPABILITIES@)", recipe)
-        self.assertIn("conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
-        self.assertIn("replaces=('smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
+        self.assertIn("provides=('smallthingz.centeral' @PROVIDER_CAPABILITIES@)", recipe)
+        self.assertIn("conflicts=('smallthingz.centeral' 'smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
+        self.assertIn("replaces=('smallthingz.centeral' 'smallthingz.central-runtime' 'smallthingz.central-status')", recipe)
         self.assertNotIn("smallthingz.central-runtime=$pkgver-$pkgrel", recipe)
 
     def test_unified_license_metadata_uses_selected_declarations(self):
@@ -633,7 +633,7 @@ class NativePackageTests(unittest.TestCase):
             old_archive = root / "old-notice-payload.tar.gz"
             native.make_payload_archive(legacy, old_archive)
             payload = root / "payload"
-            licenses = payload / "usr/share/licenses/smallthingz.centeral"
+            licenses = payload / "usr/share/licenses/itsmesamey.mysync"
             native.relocate_notices(dedup, licenses, content_addressed=True)
             new_allocated = allocated(payload)
             self.assertLess(new_allocated, old_allocated)
@@ -644,8 +644,8 @@ class NativePackageTests(unittest.TestCase):
             expanded.mkdir()
             with tarfile.open(archive, "r:gz") as stream:
                 stream.extractall(expanded, filter="data")
-            out = expanded / "payload/usr/share/licenses/smallthingz.centeral"
-            if not out.exists(): out = expanded / "usr/share/licenses/smallthingz.centeral"
+            out = expanded / "payload/usr/share/licenses/itsmesamey.mysync"
+            if not out.exists(): out = expanded / "usr/share/licenses/itsmesamey.mysync"
             for record in updated:
                 for ref in record["files"]:
                     self.assertEqual(ref["original_filename"], Path(ref["original_path"]).name.split("-",1)[1])
@@ -709,7 +709,7 @@ class NativePackageTests(unittest.TestCase):
     def test_local_app_external_store_only_when_explicit(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
             root=Path(tmp); output=root/"package-output"; payload=output/"payload"
-            notices=payload/"usr/share/licenses/smallthingz.centeral"; notices.mkdir(parents=True)
+            notices=payload/"usr/share/licenses/itsmesamey.mysync"; notices.mkdir(parents=True)
             f=notices/"APACHE"; f.write_bytes(b"Exact imported grant")
             store=root/"durable-store"
             self.assertIsNone(native.externalize_local_notices(False,payload,notices,str(store),output))
@@ -718,7 +718,7 @@ class NativePackageTests(unittest.TestCase):
             record=native.externalize_local_notices(True,payload,notices,str(store),output)
             self.assertFalse(notices.exists())
             row=json.loads((store/record).read_text())["files"][0]
-            self.assertEqual(row["path"],"usr/share/licenses/smallthingz.centeral/APACHE")
+            self.assertEqual(row["path"],"usr/share/licenses/itsmesamey.mysync/APACHE")
             self.assertEqual(gzip.decompress((store/row["object"]).read_bytes()),b"Exact imported grant")
 
     def test_unified_local_notice_receipt_public_after_private_umask(self):
@@ -728,7 +728,7 @@ class NativePackageTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
                 root = Path(tmp); output = root / "package-output"; payload = output / "payload"
-                notices = payload / "usr/share/licenses/smallthingz.centeral"
+                notices = payload / "usr/share/licenses/itsmesamey.mysync"
                 notices.mkdir(parents=True)
                 (notices / "APACHE").write_bytes(b"Exact imported grant")
                 store = root / "durable-store"
@@ -743,7 +743,7 @@ class NativePackageTests(unittest.TestCase):
                 with tarfile.open(archive) as packed:
                     for row in packed.getmembers():
                         if row.isdir(): self.assertEqual(row.mode, 0o755, row.name)
-                    member = packed.getmember("payload/usr/share/licenses/smallthingz.centeral/payload-manifest.json")
+                    member = packed.getmember("payload/usr/share/licenses/itsmesamey.mysync/payload-manifest.json")
                     self.assertEqual(member.mode, 0o644)
                     self.assertEqual(packed.extractfile(member).read(), b"exact public receipt")
                 row = json.loads((store / record).read_text())["files"][0]
@@ -816,7 +816,7 @@ class NativePackageTests(unittest.TestCase):
     def test_retained_binary_provenance_and_exact_mtree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            (root / "desc").write_text("%NAME%\nsmallthingz.centeral\n\n%VERSION%\n0.1.0-3\n")
+            (root / "desc").write_text("%NAME%\nitsmesamey.mysync\n\n%VERSION%\n0.1.0-3\n")
             entries = ["./usr/bin/" + n + " size=128 sha256digest=" + "a" * 64
                        for n in native.BINARIES if n != "centeral-folders"]
             (root / "mtree").write_bytes(gzip.compress(("\n".join(entries) + "\n").encode()))
@@ -1023,7 +1023,7 @@ class AccountUiRetainedTests(unittest.TestCase):
     def fixture(self,root,pkgrel=6,payload_format="centeral.native-desktop-payload.v4"):
         prefix=f"usr/share/licenses/{native.PACKAGE}/"
         version=f"0.1.0-{pkgrel}"
-        (root/"desc").write_text(f"%NAME%\nsmallthingz.centeral\n\n%VERSION%\n{version}\n")
+        (root/"desc").write_text(f"%NAME%\nitsmesamey.mysync\n\n%VERSION%\n{version}\n")
         notice=root/"dependency-notices.json"
         rows=[{"name":"fixture","version":"1.0.0","source":None,"license_expression":"MIT",
                "files":[{"path":"share/dependency-notices/old-id/00-LICENSE","sha256":"c"*64}]}]

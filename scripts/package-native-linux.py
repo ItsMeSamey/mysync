@@ -33,7 +33,7 @@ UNIFIED_FORMAT = "centeral.native-desktop-prebuilt.v9"
 PROVIDER_CAPABILITY = "mysync-ore1-resource=1"
 PRODUCTION_FORMATS = (PRODUCTION_FORMAT, ACCOUNT_UI_FORMAT, CLIENT_HELPERS_FORMAT)
 RETAINED_FORMATS = (RETAINED_FORMAT, *PRODUCTION_FORMATS)
-PACKAGE = "smallthingz.centeral"
+PACKAGE = "itsmesamey.mysync"
 TARGET = "x86_64-unknown-linux-gnu"
 FEATURES = {"desktop-provider-owner", "local-account", "mesh-core"}
 UNIFIED_FEATURES = FEATURES | {"desktop-owned-data", "lan-discovery"}
@@ -1730,7 +1730,7 @@ def externalize_local_notices(local_package: bool, payload: Path, notices: Path,
     store = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(store)
     return store.local_notice_export(payload, notices, Path(external),
-                                     "smallthingz.centeral", disposable_roots=(output,))
+                                     "itsmesamey.mysync", disposable_roots=(output,))
 
 def normalize_unified_payload_directories(payload: Path) -> None:
     # Local notice export retires the entire license subtree. Recreate the
@@ -1831,7 +1831,7 @@ def assemble_unified(args, receipt: dict) -> None:
     collector.package_project_notices(notices, local_package=local_package)
     collector.package_selected_dependency_notices(selected, notices, content_addressed=True,
                                                   local_package=local_package)
-    runtime_licenses = payload / "usr/share/licenses/smallthingz.centeral"
+    runtime_licenses = payload / "usr/share/licenses/itsmesamey.mysync"
     relocate_notices(notices, runtime_licenses, content_addressed=True)
     desktop_licenses = runtime_licenses / "share/ui"
     for index, (relative, digest) in enumerate(sorted(ui["notice_files"].items())):
@@ -1844,7 +1844,7 @@ def assemble_unified(args, receipt: dict) -> None:
             "sha256": sha(path), "bytes": path.stat().st_size, "mode": stat.S_IMODE(path.stat().st_mode)}
             for path in sorted(payload.rglob("*")) if path.is_file()}
     manifest = {**receipt, "format": receipt["format"].replace("-prebuilt.", "-payload."),
-                "package": "smallthingz.centeral", "files": files,
+                "package": "itsmesamey.mysync", "files": files,
                 "qualification": {"provider_runtime": provider_proof, "consumer_transaction": consumer_proof and not deferred_consumers,
                                   "qualified_consumers":sorted(qualified_consumers),"deferred_consumers":sorted(deferred_consumers)},
                 "provider_capabilities": provider_capabilities(proof),

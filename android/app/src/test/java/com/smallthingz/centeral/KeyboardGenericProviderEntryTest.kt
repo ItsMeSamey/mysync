@@ -14,7 +14,7 @@ import org.robolectric.annotation.Config
 /** Exercise the generic entry itself; its denial must precede context, bootstrap
  * and native dispatch. No provider attachment/account/native mock is needed. */
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, packageName = "com.smallthingz.centeral",
+@Config(manifest = Config.NONE, packageName = "app.itsmesamey.mysync",
     sdk = [28, 35], application = Application::class)
 class KeyboardGenericProviderEntryTest {
     private fun envelope(appId: String) = Bundle().apply {

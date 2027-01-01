@@ -31,8 +31,8 @@ class ProviderVariantContractTest {
 
     private val expectedPackage: String
         get() = when (BuildConfig.BUILD_TYPE) {
-            "debug", "release" -> "com.smallthingz.centeral"
-            "qa" -> "com.smallthingz.centeral.qa"
+            "debug", "release" -> "app.itsmesamey.mysync"
+            "qa" -> "app.itsmesamey.mysync.qa"
             else -> error("Unqualified Provider variant: " + BuildConfig.BUILD_TYPE)
         }
 

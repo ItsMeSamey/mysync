@@ -4,12 +4,13 @@
     <!-- Exact installed peers for account-owned APIs and the signature-bound file host. -->
     <queries>
         <package android:name="${centeralSyncPackage}" />
-        <package android:name="dev.mykb" />
-        <package android:name="dev.mypass" />
+        <package android:name="app.itsmesamey.mykb" />
+        <package android:name="app.itsmesamey.mypass" />
         <package android:name="app.itsmesamey.mycal" />
-        <package android:name="dev.myfm" />
+        <package android:name="app.itsmesamey.mygallery" />
+        <package android:name="app.itsmesamey.myfm" />
         <package android:name="app.smallthingz.control" />
-        <package android:name="app.smallthingz.bettermail" />
+        <package android:name="app.itsmesamey.mymail" />
     </queries>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

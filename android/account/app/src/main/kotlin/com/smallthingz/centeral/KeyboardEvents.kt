@@ -8,7 +8,7 @@ import org.json.*
 import java.io.*
 import java.net.*
 
-private const val CLIENT="dev.mykb"
+private const val CLIENT="app.itsmesamey.mykb"
 private const val TOPIC="mykb.sync"
 
 // The provider endpoint stays inside Central. Callers cannot choose the app,

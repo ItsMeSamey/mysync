@@ -7,8 +7,8 @@
                 <gradient android:startX="45" android:startY="45" android:endX="75" android:endY="75" android:type="linear">
                     <item android:offset="0" android:color="#FFFFFFFF" />
                     <item android:offset="0.5" android:color="#FFFFFFFF" />
-                    <item android:offset="0.5" android:color="@color/reverb_brand_surface_accent" />
-                    <item android:offset="1" android:color="@color/reverb_brand_surface_accent" />
+                    <item android:offset="0.5" android:color="@color/suite_launcher_accent" />
+                    <item android:offset="1" android:color="@color/suite_launcher_accent" />
                 </gradient>
             </aapt:attr>
         </path>

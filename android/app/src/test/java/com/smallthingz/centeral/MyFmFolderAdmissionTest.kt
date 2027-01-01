@@ -59,7 +59,7 @@ class MyFmFolderAdmissionTest {
         shadowOf(app.packageManager).setPackagesForUid(actualUid, MYFM_UPLOAD_PACKAGE)
     }
     @Before fun setUp() {
-        val central = "com.smallthingz.centeral"
+        val central = "app.itsmesamey.mysync"
         shadowOf(runtime.packageManager).installPackage(info(central,Process.myUid(),arrayOf(same), emptyArray()))
         app = runtime.createPackageContext(central,0)
         shadowOf(app.getSystemService(UserManager::class.java)!!).setUserUnlocked(true)
@@ -142,14 +142,14 @@ class MyFmFolderAdmissionTest {
         // even when there is no valid app permission or active FGS owner.
         assertThrows(FileNotFoundException::class.java){
             openResourceExchange(app,MAIL_OWNER_PACKAGE,mailUid,
-                Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1?wrong=1"),"rw")
+                Uri.parse("content://app.itsmesamey.mysync.ipc/resource-exchange/v1?wrong=1"),"rw")
         }
     }
 
     @Test fun malformedRouteNeverReachesNativeOrSocket() {
-        val base="content://com.smallthingz.centeral.ipc/resource-exchange/v1"
+        val base="content://app.itsmesamey.mysync.ipc/resource-exchange/v1"
         for (uri in listOf(base+"?x=1",base+"/", "content://com.smallthingz.centeral.folders/request",
-            "content://com.smallthingz.centeral.ipc/resource-exchange/%76%31")) {
+            "content://app.itsmesamey.mysync.ipc/resource-exchange/%76%31")) {
             assertThrows(FileNotFoundException::class.java) {
                 MyFmFolderResourceRuntime.open(app,MYFM_UPLOAD_PACKAGE,uid,Uri.parse(uri),"rw")
             }

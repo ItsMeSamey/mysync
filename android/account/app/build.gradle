@@ -13,7 +13,7 @@ android {
     compileSdk = 37
     testOptions { unitTests.includeAndroidResources = true }
     defaultConfig {
-        applicationId = 'com.smallthingz.centeral'
+        applicationId = 'app.itsmesamey.mysync'
         minSdk = 34
         targetSdk = 37
         versionCode = 12
@@ -30,7 +30,7 @@ android {
         }
         release { signingConfig = null }
         configureEach {
-            def client = 'dev.mypass' + (applicationIdSuffix ?: '')
+            def client = 'app.itsmesamey.mypass' + (applicationIdSuffix ?: '')
             manifestPlaceholders['myPassClient'] = client
             buildConfigField 'String', 'MYPASS_CLIENT', '"' + client + '"'
         }
@@ -62,3 +62,5 @@ dependencies {
 }
 
 apply from: project(':native-ui').file('gradle/native-screen.gradle')
+
+apply from: rootProject.file('../release-signing.gradle')

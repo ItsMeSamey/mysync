@@ -93,7 +93,7 @@ internal class SafExportStore private constructor(private val app: Context, priv
         fun open(context: Context): SafExportStore = synchronized(monitor) {
             val app = checkNotNull(context.applicationContext)
             // This is the main app's internal feature, not an exported app-ID constructor.
-            require(app.packageName in setOf("com.smallthingz.centeral", "com.smallthingz.centeral.qa"))
+            require(app.packageName in setOf("app.itsmesamey.mysync", "app.itsmesamey.mysync.qa"))
             val parent = app.noBackupFilesDir
             directory(parent)
             val root = File(parent, DIRECTORY)

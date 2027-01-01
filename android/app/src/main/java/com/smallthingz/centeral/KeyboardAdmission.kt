@@ -11,12 +11,12 @@ import android.os.UserManager
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 
-internal const val KEYBOARD_PACKAGE = "dev.mykb"
-internal const val KEYBOARD_PERMISSION = "com.smallthingz.centeral.permission.KEYBOARD_EVENTS"
-internal const val KEYBOARD_PROVIDER_PACKAGE = "com.smallthingz.centeral"
+internal const val KEYBOARD_PACKAGE = "app.itsmesamey.mykb"
+internal const val KEYBOARD_PERMISSION = "app.itsmesamey.mysync.permission.KEYBOARD_EVENTS"
+internal const val KEYBOARD_PROVIDER_PACKAGE = "app.itsmesamey.mysync"
 // One reviewed public MyKB signer, distinct from Centeral's APK signer.
 // Gradle derives the manifest knownCerts from this exact constant.
-internal const val KEYBOARD_SIGNER_SHA256 = "8f5ae8eba6876572b86c6838f395e74402e1b79d1ff2fbef4cc279fa28455825"
+internal const val KEYBOARD_SIGNER_SHA256 = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
 
 internal fun isPinnedKeyboardPrincipal(principal: LocalPackagePrincipal, signer: String): Boolean =
     principal.packageName == KEYBOARD_PACKAGE && localPermissionHex(signer, 64) &&

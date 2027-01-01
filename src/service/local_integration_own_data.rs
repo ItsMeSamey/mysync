@@ -1154,7 +1154,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mycal_android_and_linux_actors_share_one_private_store() {
-        use crate::service::desktop_own_data_identity::mycal_identity_fixture;
+        use crate::service::desktop_own_data_identity::desktop_identity_fixture;
         use futures::FutureExt;
         use live::Live;
         use std::panic::AssertUnwindSafe;
@@ -1183,13 +1183,13 @@ mod tests {
             let mut app = principal(MYCAL_PACKAGE, b'a', 12345);
             app.signer_sha256 = vec![MYCAL_SIGNER.into()];
             let phone = open(service.clone(), account, app).await.unwrap();
-            let installed = mycal_identity_fixture("/usr/bin/MyCal", 0);
+            let installed = desktop_identity_fixture("/usr/bin/MyCal", 0);
             let describe = || OwnDataOperation::Describe { id: MYCAL_RESOURCE.into() };
             let mut expected = b"ODR1\x01\0\0\0\x01\0\x14app.itsmesamey.mycal\0\x4downed-app-v1:".to_vec();
             expected.extend_from_slice(b"083911f338119dad5ea76e1d7969f438aa461eebe50b4526c507f8d57829a38d\x01");
             expected.extend_from_slice(&hex::decode("368b60d04bde291060365f5639d13450aba7ff0d9bd4a728e85c03ded415df3f").unwrap());
             expected.extend_from_slice(b"\x08mycal-v1\0");
-            let copy = open_desktop(service.clone(), &mycal_identity_fixture("/opt/MyCal", 0)).await.unwrap();
+            let copy = open_desktop(service.clone(), &desktop_identity_fixture("/opt/MyCal", 0)).await.unwrap();
             assert!(copy.execute(describe(), &mut Live).await.is_err());
             let wrong = OwnDataOperation::Describe { id: "account-only-v1:other".into() };
             assert!(phone.execute(wrong, &mut Live).await.is_err());

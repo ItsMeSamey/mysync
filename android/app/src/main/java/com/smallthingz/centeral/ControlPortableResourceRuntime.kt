@@ -18,7 +18,7 @@ internal fun pinnedControlPortableInstallation(installation:LocalPackageInstalla
         installation.principal.signerSha256==setOf(CONTROL_SIGNER_SHA256)
 internal fun verifiedControlPortableInstallation(app: Context, caller: String?, uid: Int): LocalPackageInstallation? = try {
     val pm = app.packageManager
-    if (app.packageName != "com.smallthingz.centeral" || caller != CONTROL_PACKAGE ||
+    if (app.packageName != "app.itsmesamey.mysync" || caller != CONTROL_PACKAGE ||
         uid < 0 || uid == Process.myUid() ||
         UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
         app.getSystemService(UserManager::class.java)?.isUserUnlocked != true ||

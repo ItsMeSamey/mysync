@@ -26,7 +26,7 @@ import java.security.cert.CertificateFactory
  * Activity result or proof Android preserves caller facts across rotation. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[28,35],manifest=Config.NONE,application=Application::class,
-    packageName="com.smallthingz.centeral")
+    packageName="app.itsmesamey.mysync")
 class MyFmUploadReviewActivityCallerTest {
     private val app:Application get()=RuntimeEnvironment.getApplication()
     private val uid get()=(Process.myUid()/100_000)*100_000+12345
@@ -51,7 +51,7 @@ class MyFmUploadReviewActivityCallerTest {
         signingInfo=SigningInfo().also{shadowOf(it).setSignatures(arrayOf(signer))}
     }
     @Before fun packages(){
-        assertEquals("com.smallthingz.centeral",app.packageName)
+        assertEquals("app.itsmesamey.mysync",app.packageName)
         shadowOf(app.packageManager).installPackage(info(app.packageName,Process.myUid()))
         installMyFm()
         shadowOf(app.getSystemService(UserManager::class.java)!!).setUserUnlocked(true)
@@ -82,7 +82,7 @@ class MyFmUploadReviewActivityCallerTest {
     @Test fun actualFrameworkCallerMustHaveBothExactPackageAndActivity(){
         val owner=Robolectric.buildActivity(Activity::class.java).setup()
         val activity=owner.get()
-        assertEquals("com.smallthingz.centeral",activity.packageName)
+        assertEquals("app.itsmesamey.mysync",activity.packageName)
         caller(activity)
         val original=requireNotNull(MyFmUploadReviewCaller.activity(activity))
         assertEquals(uid,original.principal.uid)

@@ -29,7 +29,7 @@ class PasswordsOsPolicyTest {
     private val runtimeApp: Application get() = RuntimeEnvironment.getApplication()
     private lateinit var app: Context
     private val uid get() = (Process.myUid() / 100_000) * 100_000 + 12345
-    private val provider = "com.smallthingz.centeral"
+    private val provider = "app.itsmesamey.mysync"
     private val sameSignature by lazy {
         val stream = requireNotNull(javaClass.getResourceAsStream("/centeral-release-public-cert.pem"))
         Signature(stream.use { CertificateFactory.getInstance("X.509").generateCertificate(it).encoded })
@@ -138,7 +138,7 @@ class PasswordsOsPolicyTest {
         installOrdinary(200)
         assertEquals(PackageManager.PERMISSION_GRANTED, app.packageManager.checkPermission(OWN_DATA_PERMISSION, name))
         assertEquals(PackageManager.PERMISSION_DENIED, app.packageManager.checkPermission(PASSWORDS_PERMISSION, name))
-        assertEquals(PackageManager.PERMISSION_DENIED, app.packageManager.checkPermission("com.smallthingz.centeral.permission.USE_PROVIDER", name))
+        assertEquals(PackageManager.PERMISSION_DENIED, app.packageManager.checkPermission("app.itsmesamey.mysync.permission.USE_PROVIDER", name))
         val original = requireNotNull(verifiedOrdinaryInstallation(app, name, ordinaryUid))
         assertEquals(name, original.principal.packageName)
         assertEquals(ordinaryUid, original.principal.uid)

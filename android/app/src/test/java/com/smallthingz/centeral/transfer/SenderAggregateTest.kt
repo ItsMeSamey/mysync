@@ -124,8 +124,8 @@ class SenderAggregateTest {
         aggregate.emitCompleted(TransferTimingSummary(7, 1, 0))
         aggregate.emitCompleted(TransferTimingSummary(7, 1, 0))
         assertEquals(1, calls)
-        assertTrue(SenderAggregate.enabled(true, "com.smallthingz.centeral.qa"))
-        assertFalse(SenderAggregate.enabled(false, "com.smallthingz.centeral.qa"))
-        assertFalse(SenderAggregate.enabled(true, "com.smallthingz.centeral"))
+        assertTrue(SenderAggregate.enabled(true, "app.itsmesamey.mysync.qa"))
+        assertFalse(SenderAggregate.enabled(false, "app.itsmesamey.mysync.qa"))
+        assertFalse(SenderAggregate.enabled(true, "app.itsmesamey.mysync"))
     }
 }

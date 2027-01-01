@@ -9,9 +9,9 @@ import android.os.UserManager
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal const val PASSWORDS_PACKAGE = "dev.mypass"
-internal const val OWN_DATA_PERMISSION = "com.smallthingz.centeral.permission.OWN_DATA"
-internal const val PASSWORDS_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
+internal const val PASSWORDS_PACKAGE = "app.itsmesamey.mypass"
+internal const val OWN_DATA_PERMISSION = "app.itsmesamey.mysync.permission.OWN_DATA"
+internal const val PASSWORDS_PERMISSION = "app.itsmesamey.mysync.permission.SYNC"
 internal const val PASSWORDS_RESOURCE = "account-only-v1:mypass.logins.v1"
 internal const val PASSWORDS_REVIEW = "mypass.logins.v1"
 // Public signing-certificate SHA-256, from retained signed MyPass Android3 APK.
@@ -19,7 +19,7 @@ internal const val PASSWORDS_REVIEW = "mypass.logins.v1"
 internal const val PASSWORDS_SIGNER_SHA256 = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
 internal fun isPinnedPasswordsPrincipal(principal: LocalPackagePrincipal): Boolean =
     principal.packageName == PASSWORDS_PACKAGE && principal.signerSha256 == setOf(PASSWORDS_SIGNER_SHA256)
-private const val PASSWORDS_PROVIDER = "com.smallthingz.centeral"
+private const val PASSWORDS_PROVIDER = "app.itsmesamey.mysync"
 
 internal fun isExactPasswordsGrant(grant: LocalIntegrationGrant): Boolean {
     if (grant.principal.packageName != PASSWORDS_PACKAGE || grant.revoked ||

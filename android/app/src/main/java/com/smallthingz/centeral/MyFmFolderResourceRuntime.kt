@@ -14,7 +14,7 @@ import androidx.annotation.Keep
  * caller-supplied package, URI grant, profile, path or account is authority. */
 internal fun verifiedMyFmFolderInstallation(app: Context, caller: String?, uid: Int): LocalPackageInstallation? = try {
     val pm = app.packageManager
-    if (app.packageName != "com.smallthingz.centeral" || caller != MYFM_UPLOAD_PACKAGE ||
+    if (app.packageName != "app.itsmesamey.mysync" || caller != MYFM_UPLOAD_PACKAGE ||
         uid < 0 || uid == Process.myUid() ||
         UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
         app.getSystemService(UserManager::class.java)?.isUserUnlocked != true ||

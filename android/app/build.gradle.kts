@@ -27,7 +27,7 @@ android {
     ndkVersion = centeralNdkVersion
 
     defaultConfig {
-        applicationId = "com.smallthingz.centeral"
+        applicationId = "app.itsmesamey.mysync"
         // Same explicitly approved MyKB release signer as the prior account
         // variant, not a new generated or generic dangerous permission.
         // The production admission source is the single reviewed pin.
@@ -142,7 +142,7 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("release
             val artifacts = loader.load(directory)
                 ?: throw GradleException("Expected exactly one current release APK")
             if (artifacts.variantName != "release" ||
-                artifacts.applicationId != "com.smallthingz.centeral" ||
+                artifacts.applicationId != "app.itsmesamey.mysync" ||
                 artifacts.elements.size != 1)
                 throw GradleException("Expected exactly one current release APK")
             val apk = file(artifacts.elements.single().outputFile).canonicalFile
@@ -184,3 +184,5 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.15.1")
 }
+
+apply(from = rootProject.file("release-signing.gradle"))

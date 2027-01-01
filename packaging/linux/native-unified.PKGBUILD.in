@@ -1,5 +1,5 @@
 # The one MySync app package and separate client ABI package must qualify together.
-pkgname=smallthingz.centeral
+pkgname=itsmesamey.mysync
 pkgver=0.1.0
 pkgrel=@PKGREL@
 arch=('x86_64')
@@ -9,9 +9,9 @@ pkgdesc='MySync background provider and native Qt desktop app'
 license=(@RUNTIME_LICENSES@)
 depends=('glibc>=2.36' 'dbus' 'libgcc' 'libstdc++' 'qt6-base>=6.12.1' 'qt6-svg>=6.12.1' 'systemd')
 # Capability describes the compiled resource feature; deployment is separately qualified.
-provides=(@PROVIDER_CAPABILITIES@)
-conflicts=('smallthingz.central-runtime' 'smallthingz.central-status')
-replaces=('smallthingz.central-runtime' 'smallthingz.central-status')
+provides=('smallthingz.centeral' @PROVIDER_CAPABILITIES@)
+conflicts=('smallthingz.centeral' 'smallthingz.central-runtime' 'smallthingz.central-status')
+replaces=('smallthingz.centeral' 'smallthingz.central-runtime' 'smallthingz.central-status')
 options=('!strip' '!debug' '!lto' '!buildflags' '!makeflags' '!zipman')
 source=('mysync-native-prebuilt.tar.gz')
 sha256sums=('@PAYLOAD_SHA256@')

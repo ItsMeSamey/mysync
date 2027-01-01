@@ -37,7 +37,7 @@ import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = SafExportTransactionTest.Host::class, manifest = Config.NONE,
-    packageName = "com.smallthingz.centeral.qa",
+    packageName = "app.itsmesamey.mysync.qa",
     shadows = [ManagedStoreDirectoryShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class SafExportTransactionTest {
     class Host : CenteralApplication() {

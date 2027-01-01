@@ -5,7 +5,7 @@ import android.content.Context
 import android.os.Process
 import androidx.annotation.Keep
 
-internal const val MAIL_OWNER_PACKAGE = "app.smallthingz.bettermail"
+internal const val MAIL_OWNER_PACKAGE = "app.itsmesamey.mymail"
 // Actual installed MyMail12 APK v3 current leaf independently identified
 // against PackageManager's current signer (not historical signing lineage).
 internal const val MAIL_OWNER_SIGNER_SHA256 = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"

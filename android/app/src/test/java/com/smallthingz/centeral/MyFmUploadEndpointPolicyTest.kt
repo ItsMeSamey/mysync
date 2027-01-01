@@ -29,7 +29,7 @@ class MyFmUploadEndpointPolicyTest {
     private val runtimeApp: Application get() = RuntimeEnvironment.getApplication()
     private lateinit var app: Context
     private val uid get() = (Process.myUid() / 100_000) * 100_000 + 12345
-    private val central = "com.smallthingz.centeral"
+    private val central = "app.itsmesamey.mysync"
     private val sameSignature by lazy {
         val stream = requireNotNull(javaClass.getResourceAsStream("/centeral-release-public-cert.pem"))
         Signature(stream.use { CertificateFactory.getInstance("X.509").generateCertificate(it).encoded })
@@ -119,7 +119,7 @@ class MyFmUploadEndpointPolicyTest {
     }
 
     @Test fun genericPermissionAliasesAndUriGrantsNeverQualify() {
-        installMyFm { readPermission = "com.smallthingz.centeral.permission.USE_PROVIDER" }
+        installMyFm { readPermission = "app.itsmesamey.mysync.permission.USE_PROVIDER" }
         assertNull(verifiedMyFmUploadEndpoint(app))
         installMyFm { writePermission = null }
         assertNull(verifiedMyFmUploadEndpoint(app))

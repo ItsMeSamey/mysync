@@ -29,7 +29,7 @@ import java.security.cert.CertificateFactory
  * installed MyFM metadata and refusing fixture service. No native pending
  * event, host claim, or user service is mocked as successful. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35],manifest=Config.NONE,packageName="com.smallthingz.centeral",application=Application::class)
+@Config(sdk=[35],manifest=Config.NONE,packageName="app.itsmesamey.mysync",application=Application::class)
 class MyFmDemandBindingTest {
     private val app get()=RuntimeEnvironment.getApplication() as Application
     private val uid get()=(Process.myUid()/100_000)*100_000+12345
@@ -68,8 +68,8 @@ class MyFmDemandBindingTest {
     @Before fun start(){
         // Explicit canonical provider identity, independent of the non-production
         // layout fixture's applicationIdSuffix. The production pin is unchanged.
-        assertEquals("com.smallthingz.centeral",app.packageName)
-        shadowOf(app.packageManager).installPackage(info("com.smallthingz.centeral",Process.myUid(),2000,arrayOf(cert)))
+        assertEquals("app.itsmesamey.mysync",app.packageName)
+        shadowOf(app.packageManager).installPackage(info("app.itsmesamey.mysync",Process.myUid(),2000,arrayOf(cert)))
         shadowOf(app.getSystemService(UserManager::class.java)!!).setUserUnlocked(true)
         install()
         assertNotNull("Actual modeled installation must satisfy production account-owner admission",

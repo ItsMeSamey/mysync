@@ -30,6 +30,7 @@ mod control;
 #[cfg(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))]
 #[path="local_integration_mail.rs"]
 mod mail;
+const MAIL_PACKAGE: &str = "app.itsmesamey.mymail";
 const MAIL_NAMESPACE:&str="app.smallthingz.bettermail";
 const MAIL_CREDENTIALS:&str="account-only-v1:bettermail-credentials";
 const MAIL_SETTINGS:&str="account-only-v1:bettermail-settings";
@@ -99,11 +100,16 @@ fn ordinary_package(package: &str) -> bool {
         }
     }
     count >= 2
-        && !(cfg!(feature="android-native-specialized")&&package==MAIL_NAMESPACE)
+        && !(cfg!(feature="android-native-specialized")&&matches!(package, MAIL_NAMESPACE | MAIL_PACKAGE))
         && !matches!(
             package,
             "dev.mypass"
                 | "org.smallthingz.mypass"
+                | "app.itsmesamey.mypass"
+                | "app.itsmesamey.mykb"
+                | "app.itsmesamey.mysync"
+                | "app.itsmesamey.mysync.qa"
+                | "app.itsmesamey.mysync.ownedwakeqa"
                 | "dev.mykb"
                 | "app.smallthingz.control"
                 | "com.smallthingz.centeral"
@@ -585,7 +591,7 @@ pub(in crate::service) async fn open_mail_desktop(service:CenteralService,identi
 pub(super) async fn open_mail_android(service:CenteralService,principal:&LocalPackagePrincipal,account:String,mobile_epoch:String)->Result<OwnDataExchange,String>{
     // Exact current installed leaf independently verified; no past lineage
     // or caller-supplied namespace grants historical credential access.
-    if !principal.valid()||principal.package_name!=MAIL_NAMESPACE||principal.signer_sha256.as_slice()!=[WIKIDICT_SIGNER]{
+    if !principal.valid()||principal.package_name!=MAIL_PACKAGE||principal.signer_sha256.as_slice()!=[WIKIDICT_SIGNER]{
         return Err("Original MyMail installed application identity changed".into());
     }
     open_descriptor(service,account,OwnDataDescriptor::mail(),Some(mobile_epoch)).await
@@ -1030,7 +1036,7 @@ mod tests {
     #[cfg(feature = "gallery-owner-review")]
     #[test]
     fn gallery_is_pinned_to_exact_archive() {
-        let mut phone = principal("dev.aicore.gallery", b'a', 12345);
+        let mut phone = principal("app.itsmesamey.mygallery", b'a', 12345);
         assert!(OwnDataDescriptor::from_principal(&phone).is_err());
         phone.signer_sha256 = vec!["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into()];
         let descriptor = OwnDataDescriptor::from_principal(&phone).unwrap();
@@ -1329,6 +1335,9 @@ mod tests {
         for reserved in [
             "dev.mypass",
             "dev.mykb",
+            "app.itsmesamey.mykb",
+            "app.itsmesamey.mypass",
+            "app.itsmesamey.mysync",
             "org.smallthingz.mypass",
             "com.smallthingz.centeral.files",
             "owned-app-v1:x",
@@ -1776,7 +1785,7 @@ pub(in crate::service) async fn gallery_fixture(
     }
     let exchange = if phone {
         open(service, account.into(), LocalPackagePrincipal {
-            package_name: "dev.aicore.gallery".into(),
+            package_name: "app.itsmesamey.mygallery".into(),
             uid: 12345,
             signer_sha256: vec!["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into()],
         }).await?

@@ -35,7 +35,7 @@ impl LocalIntegrationController {
         account: String,
         principal: LocalPackagePrincipal,
     ) -> Result<serde_json::Value, String> {
-        if principal.package_name != "dev.mypass" || !principal.valid() {
+        if !passwords::valid_principal(&principal) {
             return Err("Passwords principal unavailable".into());
         }
         let service = self
@@ -68,7 +68,7 @@ impl LocalIntegrationController {
         &self, account: String, authorization: LocalPackageAuthorization,
     ) -> Result<passwords::PasswordsResourceWake, String> {
         let mut service = self.service(false).map_err(|_| "Original Provider unavailable")?.clone();
-        if authorization.principal.package_name != "dev.mypass" || !authorization.principal.valid() {
+        if !passwords::valid_principal(&authorization.principal) {
             return Err("Original package owner unavailable".into());
         }
         let owner = service.local_integrations.admission(&account, &authorization)
@@ -98,7 +98,7 @@ pub struct PasswordsLocalDialogue {
 }
 impl LocalIntegrationController {
     pub async fn open_passwords_local_dialogue(&self,account:String,authorization:LocalPackageAuthorization,mobile_epoch:String)->Result<PasswordsLocalDialogue,String>{
-        if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
+        if !passwords::valid_principal(&authorization.principal) {
             return Err("Local resource identity unavailable".into());
         }
         let service=self.service(false).map_err(|_|"Original Provider unavailable")?.clone();
@@ -107,7 +107,7 @@ impl LocalIntegrationController {
 }
 pub(super) async fn open_local_dialogue(service:CenteralService,account:String,authorization:LocalPackageAuthorization,mobile_epoch:String)->Result<PasswordsLocalDialogue,String>{
     if !hex(&mobile_epoch,64){return Err("Original mobile Provider owner invalid".into());}
-    if authorization.principal.package_name!="dev.mypass"||!authorization.principal.valid(){
+    if !passwords::valid_principal(&authorization.principal) {
         return Err("Local resource identity unavailable".into());
     }
     let local={
@@ -169,7 +169,7 @@ pub(super) async fn open_exchange(
     account: String,
     authorization: LocalPackageAuthorization,
 ) -> Result<PasswordsExchange, String> {
-    if authorization.principal.package_name != "dev.mypass" {
+    if !passwords::valid_principal(&authorization.principal) {
         return Err("Passwords principal unavailable".into());
     }
     let owner = service

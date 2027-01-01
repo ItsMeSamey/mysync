@@ -276,9 +276,9 @@ mod tests {
                 local_device: "c".repeat(64),
                 provider_generation: Arc::from("owned-provider"),
                 principal: LocalPackagePrincipal {
-                    package_name: APP.into(),
+                    package_name: super::super::PACKAGE.into(),
                     uid: 12345,
-                    signer_sha256: vec!["d".repeat(64)],
+                    signer_sha256: vec![super::super::SIGNER.into()],
                 },
                 revision: 1,
                 selected_lease: 2,

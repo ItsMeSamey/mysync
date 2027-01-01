@@ -7,7 +7,7 @@ use centeral_sdk::{app_unregister::AppRegistrationBinding, live_folder_upload as
 use serde::de::{self, Visitor};
 use std::fmt;
 const APP: &str = "centeral.shared-folders";
-const MYFM_PACKAGE: &str = "dev.myfm";
+const MYFM_PACKAGE: &str = "app.itsmesamey.myfm";
 const MYFM_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const ROOTS: usize = centeral_sdk::live_folder::MAX_EXPORTS;
 const SESSIONS: usize = MAX_DURABLE_SESSIONS;

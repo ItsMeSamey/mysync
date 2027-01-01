@@ -10,7 +10,7 @@ use centeral_sdk::{app_unregister::AppRegistrationBinding, live_folder_upload::U
 
 const APP: &str = "centeral.shared-folders";
 const PREFIX: &str = "account-only-v1:android-upload:";
-const MYFM_PACKAGE: &str = "dev.myfm";
+const MYFM_PACKAGE: &str = "app.itsmesamey.myfm";
 const MYFM_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 pub(super) const MAX_DRAFTS: usize = centeral_sdk::live_folder::MAX_EXPORTS;
 type Result<T> = std::result::Result<T, String>;

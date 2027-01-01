@@ -72,7 +72,7 @@ const MAX_POLICY: usize = 128 * 1024;
 // Public certificate digest from actual retained signed MyPass Android3.
 const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 pub(super) fn check_principal(principal: &LocalPackagePrincipal) -> Result<(), String> {
-    if principal.package_name != "dev.mypass"
+    if principal.package_name != "app.itsmesamey.mypass"
         || principal.signer_sha256.len() != 1
         || !principal
             .signer_sha256

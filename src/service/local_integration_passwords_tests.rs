@@ -8,7 +8,7 @@ fn principal() -> LocalPackagePrincipal {
     LocalPackagePrincipal {
         package_name: PACKAGE.into(),
         uid: 10082,
-        signer_sha256: vec!["d".repeat(64)],
+        signer_sha256: vec![SIGNER.into()],
     }
 }
 fn policy(resource_key: &str, revision: u64) -> LocalIntegrationPolicy {
@@ -72,6 +72,14 @@ fn dedicated_policy_cannot_be_a_generic_connection_or_resource_grant() {
     let key = "e".repeat(64);
     let original = policy(&key, 1);
     assert!(valid_policy(&original));
+    let mut legacy = original.clone();
+    legacy.package_name = "dev.mypass".into();
+    assert!(!valid_policy(&legacy));
+    assert!(requires_typed_package(&legacy.package_name));
+    let mut wrong_signer = original.clone();
+    wrong_signer.signer_sha256 = vec!["d".repeat(64)];
+    assert!(!valid_policy(&wrong_signer));
+    assert!(!valid_principal(&wrong_signer.principal()));
     assert!(original.validate().is_ok());
     for raw in [
         Request::RegisterApp(AppRegistration {

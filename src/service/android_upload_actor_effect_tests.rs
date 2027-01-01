@@ -19,7 +19,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
 };
 const PC_SHA: &str = "0aaa8e38698d1f02647f9191989a9c9aa34a37501d9ef0eba5604690ca1229e0";
-const PACKAGE: &str = "dev.myfm";
+const PACKAGE: &str = "app.itsmesamey.myfm";
 const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 
 fn private_dir(path: &Path) -> Result<()> {

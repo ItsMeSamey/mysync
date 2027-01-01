@@ -9,7 +9,8 @@ use centeral_sdk::protocol::{ACCOUNT_ONLY_RESOURCE_SCOPE_KEY, ACCOUNT_ONLY_RESOU
 use std::io::{Read, Write};
 use std::sync::Weak;
 
-const PACKAGE: &str = "dev.mypass";
+const PACKAGE: &str = "app.itsmesamey.mypass";
+const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const WIRE_APP: &str = "org.smallthingz.mypass";
 const RESOURCE: &str = "account-only-v1:mypass.logins.v1";
 // In an exclusive typed grant this marks reviewed roster membership, not
@@ -17,6 +18,10 @@ const RESOURCE: &str = "account-only-v1:mypass.logins.v1";
 const REVIEW_PROTOCOL: &str = "mypass.logins.v1";
 const MAX_DEVICES: usize = 128;
 const MAX_SNAPSHOT: usize = 32 * 1024 * 1024;
+
+pub(super) fn valid_principal(p: &LocalPackagePrincipal) -> bool {
+    p.valid() && p.package_name == PACKAGE && p.signer_sha256.as_slice() == [SIGNER]
+}
 
 pub(super) fn scoped(policy: &LocalIntegrationPolicy) -> bool {
     policy
@@ -38,7 +43,7 @@ pub(super) fn reserved_wire_namespace(package: &str) -> bool {
 /// The dedicated principal must not reach raw .ipc resource/session/bootstrap
 /// operations, including the account-private fast path before policy dispatch.
 pub(super) fn requires_typed_package(package: &str) -> bool {
-    package == PACKAGE || reserved_wire_namespace(package)
+    matches!(package, PACKAGE | "dev.mypass") || reserved_wire_namespace(package)
 }
 
 pub(super) fn has_review_marker(policy: &LocalIntegrationPolicy) -> bool {
@@ -77,6 +82,7 @@ pub(super) fn valid_policy(policy: &LocalIntegrationPolicy) -> bool {
     if policy.schema_version != 3
         || policy.status != LocalPolicyStatus::Active
         || policy.package_name != PACKAGE
+        || policy.signer_sha256.as_slice() != [SIGNER]
         || !scoped(policy)
         || policy
             .scopes
@@ -179,7 +185,7 @@ fn with_owner<T>(
     let principal = service
         .local_package_principal
         .as_ref()
-        .filter(|p| p.package_name == PACKAGE && p.valid())
+        .filter(|p| valid_principal(p))
         .ok_or("passwords package owner unavailable")?;
     let owner = service
         .local_package_owner

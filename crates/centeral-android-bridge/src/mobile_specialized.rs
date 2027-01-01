@@ -252,7 +252,7 @@ mod tests{
     fn exact_kotlin_typed_authorization_wrapper_no_policy(){
         let raw=include_str!("../../../tests/protocol/android-typed-authorization.json");
         let actual=typed_principal(raw).unwrap();
-        assert_eq!(actual.package_name,"dev.myfm");
+        assert_eq!(actual.package_name,"app.itsmesamey.myfm");
         assert_eq!(actual.uid,12345);
         assert_eq!(actual.signer_sha256,["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"]);
         let mut object:serde_json::Value=serde_json::from_str(raw).unwrap();

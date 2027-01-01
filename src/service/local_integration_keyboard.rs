@@ -3,7 +3,10 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+// Retain the protocol ID across Android package changes.
 const APP: &str = "dev.mykb";
+const PACKAGE: &str = "app.itsmesamey.mykb";
+const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const PROTOCOL: &str = "mykb.sync";
 const TUNNELS: [&str; 2] = ["mykb", "mykb-wake"];
 const OFFER_TTL: Duration = Duration::from_secs(60);
@@ -13,7 +16,8 @@ mod forward;
 
 pub(super) fn valid_policy(policy: &LocalIntegrationPolicy) -> bool {
     policy.schema_version == 3
-        && policy.package_name == APP
+        && policy.package_name == PACKAGE
+        && policy.signer_sha256.as_slice() == [SIGNER]
         && policy.status == LocalPolicyStatus::Active
         && policy.scopes == BTreeSet::from([LocalIntegrationScope::KeyboardSync])
         && policy.resources.is_empty()
@@ -36,7 +40,8 @@ fn verify_peer(
     peer_generation: u64,
     selected_lease: u64,
 ) -> Result<(), String> {
-    if principal.package_name != APP
+    if principal.package_name != PACKAGE
+        || principal.signer_sha256.as_slice() != [SIGNER]
         || selected_lease == 0
         || peer_generation == 0
         || !hex(&state.current_device_id, 64)
@@ -409,7 +414,8 @@ impl KeyboardForwardOwner {
         device: &str,
     ) -> bool {
         self.principal.valid()
-            && self.principal.package_name == APP
+            && self.principal.package_name == PACKAGE
+            && self.principal.signer_sha256.as_slice() == [SIGNER]
             && hex(&self.account, 64)
             && hex(&self.local_device, 64)
             && self.revision > 0
@@ -1014,9 +1020,9 @@ pub(in crate::service) async fn test_select_keyboard_forward(
     let account = service.state.lock().await.local_public_key.clone();
     let policy = LocalIntegrationPolicy {
         schema_version: 3,
-        package_name: APP.into(),
+        package_name: PACKAGE.into(),
         uid: 11069,
-        signer_sha256: vec!["d".repeat(64)],
+        signer_sha256: vec![SIGNER.into()],
         account_id: account,
         revision: 1,
         status: LocalPolicyStatus::Active,
@@ -1080,7 +1086,7 @@ pub(in crate::service) async fn test_revoke_keyboard_forward(
             .lock()
             .map_err(|_| "owned test policy unavailable")?;
         slots
-            .get(&(account, APP.into()))
+            .get(&(account, PACKAGE.into()))
             .ok_or("owned test policy missing")?
             .applied
             .policy
@@ -1218,9 +1224,9 @@ mod tests {
     fn policy() -> LocalIntegrationPolicy {
         LocalIntegrationPolicy {
             schema_version: 3,
-            package_name: APP.into(),
+            package_name: PACKAGE.into(),
             uid: 11069,
-            signer_sha256: vec!["d".repeat(64)],
+            signer_sha256: vec![SIGNER.into()],
             account_id: "a".repeat(64),
             revision: 1,
             status: LocalPolicyStatus::Active,
@@ -1266,6 +1272,8 @@ mod tests {
         for mutate in [
             (|p: &mut LocalIntegrationPolicy| p.schema_version = 2)
                 as fn(&mut LocalIntegrationPolicy),
+            |p| p.package_name = APP.into(),
+            |p| p.signer_sha256 = vec!["d".repeat(64)],
             |p| p.package_name = "other".into(),
             |p| {
                 p.scopes.insert(LocalIntegrationScope::UseConnections);
@@ -1498,9 +1506,9 @@ mod paired_ingress_tests {
         };
         let mut p = LocalIntegrationPolicy {
             schema_version: 3,
-            package_name: APP.into(),
+            package_name: PACKAGE.into(),
             uid: 11069,
-            signer_sha256: vec!["d".repeat(64)],
+            signer_sha256: vec![SIGNER.into()],
             account_id: to.account_id,
             revision: 1,
             status: LocalPolicyStatus::Active,
@@ -1631,7 +1639,7 @@ mod paired_ingress_tests {
         let original_peer=decode_public_key(&from.device_id)?;
         let target=Target::Device{device_id:to.device_id.clone()};
         let policy=LocalIntegrationPolicy{
-            schema_version:3,package_name:APP.into(),uid:11069,signer_sha256:vec!["d".repeat(64)],
+            schema_version:3,package_name:PACKAGE.into(),uid:11069,signer_sha256:vec![SIGNER.into()],
             account_id:to.account_id.clone(),revision:1,status:LocalPolicyStatus::Active,
             scopes:BTreeSet::from([LocalIntegrationScope::KeyboardSync]),resources:vec![],
             connection_rules:vec![LocalConnectionRule{

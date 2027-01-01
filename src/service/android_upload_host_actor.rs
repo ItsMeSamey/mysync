@@ -126,7 +126,7 @@ impl AndroidUploadHostActor {
             || actual.root_identity != expected.root_identity
             || actual.uid != owner.myfm_uid
             || actual.install_epoch != owner.myfm_install_epoch
-            || actual.package != "dev.myfm"
+            || actual.package != "app.itsmesamey.myfm"
             || actual.signer != "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
         {
             return Err(denied());
@@ -200,7 +200,7 @@ impl AndroidUploadHostActor {
         let owner = self.review.original_owner();
         if actual.uid != owner.myfm_uid
             || actual.install_epoch != owner.myfm_install_epoch
-            || actual.package != "dev.myfm"
+            || actual.package != "app.itsmesamey.myfm"
             || actual.signer != "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
         {
             return Err(denied());
@@ -527,7 +527,7 @@ impl AndroidUploadHostActor {
             let registry = self.endpoint.roots(&owner)?;
             let observation = CurrentRootObservation {
                 owner: owner.clone(),
-                package: "dev.myfm".into(),
+                package: "app.itsmesamey.myfm".into(),
                 signer: "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into(),
                 grant: grant.into(),
                 root_identity: root_identity.into(),

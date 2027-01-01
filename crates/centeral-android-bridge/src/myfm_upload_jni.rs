@@ -449,7 +449,7 @@ impl ObservedGrant {
             raw_hex(value)?;
         }
         self.approval.validate().map_err(|_| denied())?;
-        if self.package != "dev.myfm"
+        if self.package != "app.itsmesamey.myfm"
             || self.signer != "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
             || self.uid == 0
             || self.draft == self.grant

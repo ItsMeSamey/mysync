@@ -1,7 +1,7 @@
 //! Pinned local application identities. Identity alone cannot authorize a record.
 //! A typed exchange still needs an approved pair and verified original writers.
 pub(super) const NAMESPACE: &str = "mygallery";
-const PACKAGE: &str = "dev.aicore.gallery";
+const PACKAGE: &str = "app.itsmesamey.mygallery";
 const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +83,7 @@ mod tests {
         assert_eq!(phone.resource, "account-only-v1:mygallery-images-v1");
         assert_eq!(phone.label, "MyGallery");
         assert_eq!(
-            android("dev.aicore.gallery.debug", &[SIGNER.into()]),
+            android("app.itsmesamey.mygallery.debug", &[SIGNER.into()]),
             Ok(None)
         );
         for signers in [

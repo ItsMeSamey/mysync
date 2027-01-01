@@ -148,7 +148,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeResourceWa
                 for (index, entry) in bound.iter().enumerate() {
                     let (changed, package) = match entry {
                         Bound::Ordinary(wake, principal) => (context.runtime.block_on(controller.take_own_resource_wake(wake, principal)), principal.package_name.as_str()),
-                        Bound::Reviewed(wake) => (context.runtime.block_on(wake.take_current()), "dev.mypass"),
+                        Bound::Reviewed(wake) => (context.runtime.block_on(wake.take_current()), "app.itsmesamey.mypass"),
                         Bound::Unavailable => continue,
                     };
                     if !context.resource_epoch_is_live(){return Ok(String::new());}

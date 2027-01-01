@@ -157,7 +157,7 @@ impl OriginalMobileUploadOwner {
             .cast_local::<JString>(package)
             .map_err(|_| unavailable())?;
         if super::rust_string(env, &package).map_err(|_| unavailable())?
-            != "com.smallthingz.centeral"
+            != "app.itsmesamey.mysync"
         {
             return Err(unavailable());
         }

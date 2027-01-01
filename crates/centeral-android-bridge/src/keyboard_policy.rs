@@ -7,6 +7,8 @@ use jni::sys::{jlong, jstring};
 use jni::{Env, EnvUnowned};
 use serde_json::json;
 
+const PACKAGE: &str = "app.itsmesamey.mykb";
+const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const MAX_PRINCIPAL: usize = 4096;
 const MAX_KEYBOARD_POLICY: usize = 16 * 1024;
 
@@ -18,7 +20,7 @@ fn positive(value: jlong) -> Result<u64, String> {
 }
 fn principal(raw: &str) -> Result<LocalPackagePrincipal, String> {
     let p: LocalPackagePrincipal = super::package_policy::parse(raw, MAX_PRINCIPAL)?;
-    if p.package_name != "dev.mykb" {
+    if p.package_name != PACKAGE || p.signer_sha256.as_slice() != [SIGNER] {
         return Err("Invalid keyboard principal".into());
     }
     Ok(p)
@@ -26,7 +28,7 @@ fn principal(raw: &str) -> Result<LocalPackagePrincipal, String> {
 fn select(account: &str, generation: &str, raw: &str, attempt: jlong) -> Result<String, String> {
     let attempt = positive(attempt)?;
     let auth: LocalPackageAuthorization = super::package_policy::parse(raw, MAX_KEYBOARD_POLICY)?;
-    if auth.principal.package_name != "dev.mykb" {
+    if auth.principal.package_name != PACKAGE || auth.principal.signer_sha256.as_slice() != [SIGNER] {
         return Err("Invalid keyboard principal".into());
     }
     let (context, controller) = super::package_policy::owner(account, generation)?;
@@ -258,10 +260,11 @@ mod tests {
     use super::*;
     #[test]
     fn narrow_principal_and_lease_reject_untrusted_shapes() {
-        let good = json!({"package_name":"dev.mykb","uid":11069,"signer_sha256":["d".repeat(64)]})
+        let good = json!({"package_name":PACKAGE,"uid":11069,"signer_sha256":[SIGNER]})
             .to_string();
         assert!(principal(&good).is_ok());
-        assert!(principal(&good.replace("dev.mykb", "other")).is_err());
+        assert!(principal(&good.replace(PACKAGE, "dev.mykb")).is_err());
+        assert!(principal(&good.replace(SIGNER, &"d".repeat(64))).is_err());
         assert!(principal(&format!("{}x", good)).is_err());
         assert!(positive(0).is_err());
         assert!(positive(-1).is_err());

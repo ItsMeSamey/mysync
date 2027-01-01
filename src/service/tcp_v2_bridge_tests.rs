@@ -222,7 +222,8 @@ async fn keyboard_local_record_is_not_a_wire_or_generic_admission() {
     typed["keyboard_owner"]=serde_json::json!({
         "account":fixture.account.clone(),"local_device":"c".repeat(64),
         "provider_generation":"owned-provider","principal":{
-            "package_name":"dev.mykb","uid":12345,"signer_sha256":["d".repeat(64)]
+            "package_name":"app.itsmesamey.mykb","uid":12345,
+            "signer_sha256":["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"]
         },"revision":1,"selected_lease":1,"peer":fixture.peer,
         "peer_generation":fixture.binding().generation,"tunnel":"mykb"
     });

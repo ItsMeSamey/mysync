@@ -60,7 +60,7 @@ fn apply(account: &str, generation: &str, raw: &str) -> Result<String, String> {
     let policy: LocalIntegrationPolicy = parse(raw, MAX_POLICY_BYTES)?;
     // Old revoked policies remain revocable, but no active legacy/broad
     // alias grant or unsupported local resume may enter this mobile path.
-    if matches!(policy.package_name.as_str(), "dev.mypass" | "org.smallthingz.mypass")
+    if matches!(policy.package_name.as_str(), "app.itsmesamey.mypass" | "dev.mypass" | "org.smallthingz.mypass")
         && !policy.scopes.is_empty()
     {
         super::passwords_policy::check_principal(&policy.principal())?;
@@ -85,7 +85,7 @@ fn request(
 ) -> Result<String, String> {
     let request = parse_request(raw)?;
     let authorization: LocalPackageAuthorization = parse(authorization, MAX_POLICY_BYTES)?;
-    if matches!(authorization.principal.package_name.as_str(), "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") {
+    if matches!(authorization.principal.package_name.as_str(), "app.itsmesamey.mykb" | "dev.mykb" | "app.itsmesamey.mypass" | "dev.mypass" | "org.smallthingz.mypass") {
         return Err("Application requires its dedicated broker".into());
     }
     let (context, controller) = owner(account, generation)?;
@@ -112,7 +112,7 @@ fn bootstrap(
     account: Option<&str>,
     generation: Option<&str>,
 ) -> Result<String, String> {
-    if matches!(package, "dev.mykb" | "dev.mypass" | "org.smallthingz.mypass") || package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
+    if matches!(package, "app.itsmesamey.mykb" | "dev.mykb" | "app.itsmesamey.mypass" | "dev.mypass" | "org.smallthingz.mypass") || package.is_empty() || package.len() > 255 || package.chars().any(char::is_control) {
         return Err("Invalid verified package".into());
     }
     let request = parse_request(raw)?;

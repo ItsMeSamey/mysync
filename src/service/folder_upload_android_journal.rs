@@ -15,7 +15,7 @@ const MAX_FRAME: usize = 16384;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const ROOT: &str = "linked-upload-host-v1";
 const FILE: &str = "receipt.frames";
-const PACKAGE: &str = "dev.myfm";
+const PACKAGE: &str = "app.itsmesamey.myfm";
 const SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 
 fn refused() -> io::Error {

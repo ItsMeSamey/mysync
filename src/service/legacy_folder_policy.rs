@@ -21,7 +21,8 @@ use std::collections::BTreeSet;
 
 const APP: &str = "dev.itsmesamey.mysync";
 const PROTOCOL: &str = "mysync.files.v1";
-const LOCAL_PACKAGE: &str = "dev.myfm";
+const LOCAL_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
+const LOCAL_PACKAGE: &str = "app.itsmesamey.myfm";
 
 fn lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
@@ -178,6 +179,7 @@ impl CallerBinding {
     fn valid(&self) -> bool {
         self.principal.valid()
             && self.principal.package_name == LOCAL_PACKAGE
+            && self.principal.signer_sha256.as_slice() == [LOCAL_SIGNER]
             && self.first_install_millis > 0
             && self.single_package_uid
             && self.no_shared_user
@@ -573,7 +575,7 @@ mod tests {
             principal: LocalPackagePrincipal {
                 package_name: LOCAL_PACKAGE.into(),
                 uid: 10123,
-                signer_sha256: vec![h('4', 64)],
+                signer_sha256: vec![LOCAL_SIGNER.into()],
             },
             first_install_millis: 123,
             single_package_uid: true,

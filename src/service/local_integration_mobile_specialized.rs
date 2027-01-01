@@ -12,9 +12,9 @@ impl MobileSpecializedKind{
             return Err("Original installed application identity unavailable".into());
         }
         match principal.package_name.as_str(){
-            "dev.myfm"=>Ok(Self::MyFm),
+            "app.itsmesamey.myfm"=>Ok(Self::MyFm),
             "app.smallthingz.control"=>Ok(Self::Control),
-            "app.smallthingz.bettermail"=>Ok(Self::Mail),
+            "app.itsmesamey.mymail"=>Ok(Self::Mail),
             _=>Err("Original installed specialized application unavailable".into()),
         }
     }
@@ -108,13 +108,19 @@ mod tests{
     use super::*;
     #[test]
     fn exact_installed_mail_owner_distinct_from_generic_and_other_roles(){
-        let mut principal=LocalPackagePrincipal{package_name:"app.smallthingz.bettermail".into(),uid:10388,signer_sha256:vec![SUITE_SIGNER.into()]};
+        let mut principal=LocalPackagePrincipal{package_name:"app.itsmesamey.mymail".into(),uid:10388,signer_sha256:vec![SUITE_SIGNER.into()]};
         assert_eq!(MobileSpecializedKind::checked(&principal).unwrap(),MobileSpecializedKind::Mail);
         assert!(own_data::OwnDataDescriptor::from_principal(&principal).is_err());
         principal.uid=0;assert!(MobileSpecializedKind::checked(&principal).is_err());principal.uid=10388;
         principal.signer_sha256=vec!["a".repeat(64)];
         assert!(MobileSpecializedKind::checked(&principal).is_err());
         principal.signer_sha256=vec![SUITE_SIGNER.into()];
+        principal.package_name="app.smallthingz.bettermail".into();
+        assert!(MobileSpecializedKind::checked(&principal).is_err());
+        principal.package_name="app.itsmesamey.myfm".into();
+        assert_eq!(MobileSpecializedKind::checked(&principal).unwrap(),MobileSpecializedKind::MyFm);
+        principal.package_name="dev.myfm".into();
+        assert!(MobileSpecializedKind::checked(&principal).is_err());
         principal.package_name="app.smallthingz.control".into();
         assert_eq!(MobileSpecializedKind::checked(&principal).unwrap(),MobileSpecializedKind::Control);
         principal.package_name="app.smallthingz.foreign".into();
@@ -139,7 +145,7 @@ pub struct MobileKeyboardExchange{
 impl LocalIntegrationController{
     pub async fn open_mobile_keyboard(&self,account:String,principal:LocalPackagePrincipal,mobile_epoch:String,
         revision:u64,lease:u64,selection_epoch:u64)->Result<MobileKeyboardExchange,String>{
-        if !principal.valid()||principal.uid==0||principal.package_name!="dev.mykb"
+        if !principal.valid()||principal.uid==0||principal.package_name!="app.itsmesamey.mykb"
             ||principal.signer_sha256.as_slice()!=[SUITE_SIGNER]||!exact_id(&account)||!exact_id(&mobile_epoch)
             ||revision==0||lease==0||selection_epoch==0{
             return Err("Original installed keyboard owner changed".into());

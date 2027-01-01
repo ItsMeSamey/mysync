@@ -750,6 +750,25 @@ class TransferSafStorageTest {
         assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(0, media.updates)
     }
 
+
+    @Test fun automaticMediaFinalFsyncFailureReportsExactCategoryAndRetainsStage() {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia()
+        val bytes = "isolated automatic final durability diagnostic".toByteArray(); val b = ownBinding(bytes)
+        val categories = mutableListOf<String>(); var syncs = 0
+        val diagnostic = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) }) { fd ->
+            if (++syncs == 2) throw ErrnoException("synthetic final fsync", OsConstants.EBADF)
+            android.system.Os.fsync(fd)
+        }
+        diagnostic.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "diagnostic", localDevice) { false }
+            stage.append(0, bytes); assertNotNull(stage.finish().uri); assertTrue(stage.committed)
+        }
+        assertEquals(2, syncs); assertEquals(listOf("destination-fsync errno=${OsConstants.EBADF}"), categories)
+        assertArrayEquals(bytes, privateStage(b).readBytes()); assertArrayEquals(bytes, media.file.readBytes())
+        assertTrue(diagnostic.hasCommittedReceipt(b)); assertFalse(media.pending)
+    }
+
     private fun automaticMedia(): AutomaticMedia {
         val media = AutomaticMedia(File(owned, "media-row"), context.packageName)
         media.attachInfo(context, ProviderInfo().apply { authority = "media" })

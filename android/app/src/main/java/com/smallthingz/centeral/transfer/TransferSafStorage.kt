@@ -71,6 +71,7 @@ internal class PendingDocumentCommitException(val documentUri: String, cause: Th
 
 /** All destination paths remain opaque SAF URIs. Only private staging uses java.io.File. */
 internal class SafTransferStorage(context: Context,
+    private val retirementDiagnostic: (String) -> Unit = { android.util.Log.w("MySyncTransfer", "stage-retirement deferred: $it") },
     private val syncProviderDescriptor: (FileDescriptor) -> Unit = { Os.fsync(it) }) {
     private val context = context.applicationContext
     private val resolver = this.context.contentResolver
@@ -79,6 +80,10 @@ internal class SafTransferStorage(context: Context,
     private var activeIo: OwnedIo? = null
 
     init { privateDirectory(root) }
+
+    private fun noteRetirement(category: String) {
+        try { retirementDiagnostic(category) } catch (_: Exception) { /* Diagnostics never change save outcome. */ }
+    }
 
     /** Cancels only this adapter's current provider calls. The owner must still await the worker. */
     fun cancelPendingIo() {
@@ -489,6 +494,7 @@ internal class SafTransferStorage(context: Context,
             check(nextOffset == binding.offer.size) { "Transfer is incomplete" }
             check(hashFile(stage, binding.offer.size, stop).second == binding.offer.sha256) { "Received file checksum differs" }
             var destinationSynced = false
+            var notSyncedReason = "generic-recovered-commit"
             if (!pendingCommit) {
                 requireEmptyDocument(uri, io)
                 checkCancellation(stop)
@@ -501,6 +507,7 @@ internal class SafTransferStorage(context: Context,
                     io.track(ParcelFileDescriptor.AutoCloseOutputStream(descriptor)).use { output ->
                         val stat = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
                         val regular = stat != null && OsConstants.S_ISREG(stat.st_mode)
+                        notSyncedReason = if (regular) "generic-initial-fsync" else "generic-initial-nonregular-or-stat"
                         if (regular) check(stat.st_size == 0L) { "Destination is no longer empty" }
                         FileInputStream(stage).use { input ->
                             val buffer = ByteArray(MAX_TRANSFER_CHUNK)
@@ -520,6 +527,7 @@ internal class SafTransferStorage(context: Context,
                             }
                             catch (error: ErrnoException) {
                                 if (error.errno !in setOf(OsConstants.EINVAL, OsConstants.ENOSYS, OsConstants.EOPNOTSUPP)) throw error
+                                notSyncedReason = "generic-initial-fsync errno=${error.errno}"
                             }
                         }
                     }
@@ -540,6 +548,7 @@ internal class SafTransferStorage(context: Context,
                 // Generic SAF may be a pipe or decline fsync. Readback alone
                 // does not prove durable storage; retain the private copy.
                 if (destinationSynced) retireSavedStage(uri, io, stop)
+                else noteRetirement(notSyncedReason)
                 return@ioOperation SavedDocument(uri.toString(), name)
             } catch (failure: Throwable) {
                 throw PendingDocumentCommitException(uri.toString(), failure)
@@ -724,61 +733,84 @@ internal class SafTransferStorage(context: Context,
         // The extra retirement proof is separate from the established save
         // readback. A failure here retains the stage, not a failed/replayed save.
         // Hash, actual fsync, and pre/post identity MUST name one regular FD.
-        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean = try {
-            fun verify(fd: FileDescriptor, input: java.io.InputStream): android.system.StructStat {
-                val before = Os.fstat(fd)
-                check(OsConstants.S_ISREG(before.st_mode) && before.st_size == binding.offer.size)
-                check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
-                check(sameSavedIdentity(before, Os.fstat(fd)))
-                syncProviderDescriptor(fd)
-                val after = Os.fstat(fd)
-                check(sameSavedIdentity(before, after))
-                checkCancellation(stop)
-                return after
-            }
-            if (uri.scheme == "file") {
-                val file = File(checkNotNull(uri.path))
-                val original = legacyStat(file)
-                val auto = automaticRecord()
-                check(original.st_dev == auto.transferLong("temp_dev") &&
-                    original.st_ino == auto.transferLong("temp_ino"))
-                val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or PRIVATE_OPEN_CLOEXEC, 0)
-                io.track(FileInputStream(fd)).use { input ->
-                    check(sameSavedIdentity(original, Os.fstat(input.fd)))
-                    val exact = verify(input.fd, input)
-                    syncPrivateDirectory(checkNotNull(file.parentFile))
-                    check(sameSavedIdentity(exact, legacyStat(file)))
+        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
+            var category = "destination-initial"
+            try {
+                fun verify(fd: FileDescriptor, input: java.io.InputStream): android.system.StructStat {
+                    category = "destination-fstat-before"
+                    val before = Os.fstat(fd)
+                    category = "destination-file-shape"
+                    check(OsConstants.S_ISREG(before.st_mode) && before.st_size == binding.offer.size)
+                    category = "destination-hash"
+                    check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
+                    category = "destination-stat-after-read"
+                    check(sameSavedIdentity(before, Os.fstat(fd)))
+                    category = "destination-fsync"
+                    syncProviderDescriptor(fd)
+                    category = "destination-stat-after-fsync"
+                    val after = Os.fstat(fd)
+                    check(sameSavedIdentity(before, after))
+                    category = "owner-retired"
+                    checkCancellation(stop)
+                    return after
                 }
-            } else {
-                val descriptor = io.track(resolver.openFileDescriptor(uri, "r", io.signal)
-                    ?: throw IOException("Saved document unavailable"))
-                io.track(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
-                    val exact = verify(descriptor.fileDescriptor, input)
-                    // Provider URI may have been remapped during fsync. A fresh
-                    // read-only descriptor must still identify that same inode.
-                    // No external provider compare-and-unlink is atomic; never
-                    // claim a guarantee against later independent user edits.
-                    io.track(resolver.openFileDescriptor(uri, "r", io.signal)
-                        ?: throw IOException("Saved document unavailable")).use { current ->
-                        check(sameSavedIdentity(exact, Os.fstat(current.fileDescriptor)))
+                if (uri.scheme == "file") {
+                    val file = File(checkNotNull(uri.path))
+                    category = "legacy-destination-identity"
+                    val original = legacyStat(file)
+                    val auto = automaticRecord()
+                    check(original.st_dev == auto.transferLong("temp_dev") &&
+                        original.st_ino == auto.transferLong("temp_ino"))
+                    category = "legacy-destination-open"
+                    val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or PRIVATE_OPEN_CLOEXEC, 0)
+                    io.track(FileInputStream(fd)).use { input ->
+                        category = "legacy-destination-open-identity"
+                        check(sameSavedIdentity(original, Os.fstat(input.fd)))
+                        val exact = verify(input.fd, input)
+                        category = "legacy-directory-fsync"
+                        syncPrivateDirectory(checkNotNull(file.parentFile))
+                        category = "legacy-destination-recheck"
+                        check(sameSavedIdentity(exact, legacyStat(file)))
+                    }
+                } else {
+                    category = "destination-open-readonly"
+                    val descriptor = io.track(resolver.openFileDescriptor(uri, "r", io.signal)
+                        ?: throw IOException("Saved document unavailable"))
+                    io.track(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
+                        val exact = verify(descriptor.fileDescriptor, input)
+                        // Provider URI may have been remapped during fsync. A fresh
+                        // read-only descriptor must still identify that same inode.
+                        // No external provider compare-and-unlink is atomic; never
+                        // claim a guarantee against later independent user edits.
+                        category = "destination-reopen-readonly"
+                        io.track(resolver.openFileDescriptor(uri, "r", io.signal)
+                            ?: throw IOException("Saved document unavailable")).use { current ->
+                            category = "destination-uri-identity"
+                            check(sameSavedIdentity(exact, Os.fstat(current.fileDescriptor)))
+                        }
                     }
                 }
+                return true
+            } catch (failure: Exception) {
+                noteRetirement(retirementCategory(category, failure))
+                return false
             }
-            true
-        } catch (_: Exception) { false }
+        }
 
         private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
             check(committed && nextOffset == binding.offer.size &&
                 journal.transferString("prefix_sha256") == binding.offer.sha256)
+            var category = "private-stage-initial"
             try {
                 if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
-                if (!retireExactPrivateStage(stage, binding.offer, stop) {
+                if (!retireExactPrivateStage(stage, binding.offer, stop, { category = it }) {
                     verifyAndSyncSavedDestination(uri, io, stop)
                 }) return false
+                category = "private-stage-directory-fsync"
                 syncPrivateDirectory(directory)
                 return true
-            } catch (_: Exception) {
-                android.util.Log.w("MySyncTransfer", "Verified transfer stage cleanup deferred")
+            } catch (failure: Exception) {
+                noteRetirement(retirementCategory(category, failure))
                 return false
             }
         }
@@ -982,24 +1014,38 @@ private fun sameSavedIdentity(a: android.system.StructStat, b: android.system.St
 
 // The owned transfer lock is held by the caller. The private stage
 // has no external writer; refuse any unexpected substitution anyway.
+// Static technical category plus numeric errno only; no exception messages, URI, path,
+// filename, account, device, payload or per-transfer identifier in diagnostic output.
+private fun retirementCategory(category: String, failure: Exception): String = when (failure) {
+    is CancellationException -> "owner-retired"
+    is ErrnoException -> "$category errno=${failure.errno}"
+    else -> category
+}
 private fun retireExactPrivateStage(file: File, offer: TransferOffer, stop: () -> Boolean,
-    authorize: () -> Boolean): Boolean {
+    category: (String) -> Unit = {}, authorize: () -> Boolean): Boolean {
+    category("private-stage-file-shape")
     requirePrivateFile(file)
     val original = Os.lstat(file.path)
     check(OsConstants.S_ISREG(original.st_mode) && original.st_size == offer.size)
+    category("private-stage-open")
     val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
         OsConstants.O_NONBLOCK or PRIVATE_OPEN_CLOEXEC, 0)
     FileInputStream(fd).use { input ->
+        category("private-stage-open-identity")
         check(sameSavedIdentity(original, Os.fstat(input.fd)))
+        category("private-stage-hash")
         check(hashStream(input, offer.size, stop).second == offer.sha256)
+        category("private-stage-stat-after-read")
         check(sameSavedIdentity(original, Os.fstat(input.fd)))
         checkCancellation(stop)
         // Hold the actual verified private FD across the final destination
         // proof/owner fence; no long stage hash occurs after that proof.
         if (!authorize()) return false
+        category("private-stage-final-identity")
         check(sameSavedIdentity(original, Os.fstat(input.fd)))
         check(sameSavedIdentity(original, Os.lstat(file.path)))
         checkCancellation(stop)
+        category("private-stage-unlink")
         Files.delete(file.toPath())
         return true
     }

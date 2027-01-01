@@ -413,9 +413,24 @@ impl KeyboardForwardOwner {
         account: &str,
         device: &str,
     ) -> bool {
-        self.principal.valid()
-            && self.principal.package_name == PACKAGE
+        self.principal.package_name == PACKAGE
             && self.principal.signer_sha256.as_slice() == [SIGNER]
+            && self.matches_durable_record(session, account, device)
+    }
+
+    // A cold record is authenticated registry metadata describing a previous
+    // local owner, not an authorization to open or resume a keyboard socket.
+    // Package/signer metadata may legitimately change over time. Preserve
+    // settlement debt without interpreting that metadata as current caller
+    // authority; the stable protocol/session identity is checked below and
+    // current operations still require matches_record.
+    pub(in crate::service) fn matches_durable_record(
+        &self,
+        session: &SessionRecord,
+        account: &str,
+        device: &str,
+    ) -> bool {
+        self.principal.valid()
             && hex(&self.account, 64)
             && hex(&self.local_device, 64)
             && self.revision > 0

@@ -205,6 +205,101 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn keyboard_historical_principal_cold_encrypted_registry_preserves_debt() {
+    bounded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let key = derive_state_key(&[0x35; 32]);
+        let service = CenteralService::open_with_state_key(dir.path().to_path_buf(), Some(key)).unwrap();
+        let peer = [0x42; 32];
+        let (account, local, provider_generation) = {
+            let state = service.state.lock().await;
+            (state.local_public_key.clone(), state.current_device_id.clone(),
+             service.provider_write_generation.to_string())
+        };
+        let make = |id: &str, package: &str, signer: &str| -> serde_json::Value {
+            serde_json::json!({
+                "session":{"id":id,"owner_app":"dev.mykb",
+                    "target":{"type":"device","device_id":hex::encode(peer)},
+                    "protocol":PROTOCOL,"transport":"reliable_stream","status":"requested",
+                    "metadata":{"tunnel_id":"mykb"},"created_at":1},
+                "generation":"owned-old-socket-generation","forward_id":null,
+                "account":account,"device":hex::encode(peer),"initiated_here":true,
+                "keyboard_owner":{"account":account,"local_device":local,
+                    "provider_generation":provider_generation,
+                    "principal":{"package_name":package,"uid":12345,"signer_sha256":[signer]},
+                    "revision":1,"selected_lease":1,"peer":peer,"peer_generation":7,"tunnel":"mykb"},
+                "remote_may_own_socket":true,"peer_received_local_join":false,
+                "listener_released":false,"local":null,"remote":null
+            })
+        };
+        let old = make("old-keyboard", "dev.mykb", &"d".repeat(64));
+        let current = make("current-keyboard", "app.itsmesamey.mykb",
+            "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe");
+        let mut old_record: Stored = serde_json::from_value(old.clone()).unwrap();
+        old_record.local = Some(actual_local_join().await);
+        let current_record: Stored = serde_json::from_value(current.clone()).unwrap();
+        let old_owner = old_record.keyboard_owner.as_ref().unwrap();
+        assert!(old_owner.matches_durable_record(&old_record.session, &account, &old_record.device));
+        assert!(!old_owner.matches_record(&old_record.session, &account, &old_record.device));
+        assert!(current_record.keyboard_owner.as_ref().unwrap().matches_record(
+            &current_record.session, &account, &current_record.device));
+        let records = BTreeMap::from([
+            ("old-keyboard".into(), old_record), ("current-keyboard".into(), current_record)
+        ]);
+        assert!(valid_stored_records(&records));
+        let expected = serde_json::to_value(&records).unwrap();
+        {
+            let mut state = service.state.lock().await;
+            state.tcp_v2_sessions = records;
+            service.persist(&state).unwrap();
+        }
+        assert_eq!(&std::fs::read(state_path(dir.path())).unwrap()[..6], b"CTRAL2");
+        service.backends.shutdown().await.unwrap();
+        drop(service);
+        for _ in 0..2 {
+            let reopened = CenteralService::open_with_state_key(dir.path().to_path_buf(), Some(key)).unwrap();
+            assert_ne!(reopened.provider_write_generation.as_ref(), provider_generation.as_str());
+            assert!(reopened.tcp_v2.owners().is_empty());
+            assert_eq!(reopened.tcp_v2.restored_pending.lock().unwrap().len(), 2);
+            {
+                let state = reopened.state.lock().await;
+                assert_eq!(state.local_public_key, account);
+                assert_eq!(state.current_device_id, local);
+                assert_eq!(serde_json::to_value(&state.tcp_v2_sessions).unwrap(), expected);
+            }
+            reopened.backends.shutdown().await.unwrap();
+        }
+        let mut state = load_state(dir.path(), Some(&key)).unwrap();
+        for (path, value) in [
+            ("/keyboard_owner/principal/package_name", serde_json::json!("")),
+            ("/session/owner_app", serde_json::json!("unrelated.protocol")),
+            ("/session/target/device_id", serde_json::json!("e".repeat(64))),
+            ("/keyboard_owner/principal/signer_sha256", serde_json::json!(["malformed"])),
+            ("/keyboard_owner/account", serde_json::json!("e".repeat(64))),
+            ("/keyboard_owner/local_device", serde_json::json!(hex::encode(peer))),
+            ("/keyboard_owner/tunnel", serde_json::json!("other")),
+            ("/keyboard_owner/revision", serde_json::json!(0)),
+            ("/keyboard_owner/selected_lease", serde_json::json!(0)),
+            ("/keyboard_owner/peer_generation", serde_json::json!(0)),
+            ("/initiated_here", serde_json::json!(false)),
+            ("/forward_id", serde_json::json!("generic-child")),
+            ("/session/metadata/tunnel_id", serde_json::json!("other")),
+        ] {
+            let mut malformed = old.clone();
+            *malformed.pointer_mut(path).unwrap() = value;
+            state.tcp_v2_sessions.insert("old-keyboard".into(), serde_json::from_value(malformed).unwrap());
+            assert!(!valid_stored_records(&state.tcp_v2_sessions), "{path}");
+            persist_state(dir.path(), &state, Some(&key)).unwrap();
+            let error = match CenteralService::open_with_state_key(dir.path().to_path_buf(), Some(key)) {
+                Ok(_) => panic!("accepted malformed durable record: {path}"),
+                Err(error) => error,
+            };
+            assert_eq!(error, "persisted service registry is malformed or exceeds provider limits: tcp-v2-sessions");
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn keyboard_local_record_is_not_a_wire_or_generic_admission() {
     let fixture=Fixture::new().await;
     let legacy=serde_json::to_value(fixture.record()).unwrap();

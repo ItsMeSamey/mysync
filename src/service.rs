@@ -4639,11 +4639,9 @@ impl CenteralService {
         if !valid_device_records(&state.devices) {
             return Err("persisted device registry is malformed or exceeds provider limits".into());
         }
-        if !valid_persisted_state_shape(&state) {
-            return Err(
-                "persisted service registry is malformed or exceeds provider limits".into(),
-            );
-        }
+        persisted_state_shape_error(&state).map_err(|category|
+            format!("persisted service registry is malformed or exceeds provider limits: {category}")
+        )?;
         if !state.current_device_id.is_empty()
             && state
                 .devices
@@ -28186,17 +28184,28 @@ fn valid_account_state_shape(
     pending_disconnects: &BTreeMap<String, String>,
     tunnels: &[TunnelRecord],
 ) -> bool {
-    if apps.len() > MAX_ACCOUNT_APPS
-        || resources.len() > MAX_ACCOUNT_RESOURCES
-        || resource_owners.len() > MAX_ACCOUNT_RESOURCES
-        || people.len() > MAX_ACCOUNT_PEOPLE
-        || connection_requests.len() > MAX_PENDING_CONNECTION_REQUESTS
-        || pending_connection_decisions.len() > MAX_PENDING_CONNECTION_REQUESTS
-        || pending_disconnects.len() > MAX_PENDING_CONNECTION_REQUESTS
-        || tunnels.len() > MAX_ACCOUNT_TUNNELS
-    {
-        return false;
-    }
+    account_state_shape_error(apps, resources, resource_owners, people, connection_requests,
+        pending_connection_decisions, pending_disconnects, tunnels).is_ok()
+}
+
+fn account_state_shape_error(
+    apps: &[AppRecord],
+    resources: &[ResourceRecord],
+    resource_owners: &BTreeMap<String, String>,
+    people: &[AccountRecord],
+    connection_requests: &[ConnectionRequestRecord],
+    pending_connection_decisions: &BTreeMap<String, bool>,
+    pending_disconnects: &BTreeMap<String, String>,
+    tunnels: &[TunnelRecord],
+) -> Result<(), String> {
+    if apps.len() > MAX_ACCOUNT_APPS { return Err(format!("account-apps-count (count={}, limit={})", apps.len(), MAX_ACCOUNT_APPS)); }
+    if resources.len() > MAX_ACCOUNT_RESOURCES { return Err(format!("account-resources-count (count={}, limit={})", resources.len(), MAX_ACCOUNT_RESOURCES)); }
+    if resource_owners.len() > MAX_ACCOUNT_RESOURCES { return Err(format!("account-resource_owners-count (count={}, limit={})", resource_owners.len(), MAX_ACCOUNT_RESOURCES)); }
+    if people.len() > MAX_ACCOUNT_PEOPLE { return Err(format!("account-people-count (count={}, limit={})", people.len(), MAX_ACCOUNT_PEOPLE)); }
+    if connection_requests.len() > MAX_PENDING_CONNECTION_REQUESTS { return Err(format!("account-connection_requests-count (count={}, limit={})", connection_requests.len(), MAX_PENDING_CONNECTION_REQUESTS)); }
+    if pending_connection_decisions.len() > MAX_PENDING_CONNECTION_REQUESTS { return Err(format!("account-pending_connection_decisions-count (count={}, limit={})", pending_connection_decisions.len(), MAX_PENDING_CONNECTION_REQUESTS)); }
+    if pending_disconnects.len() > MAX_PENDING_CONNECTION_REQUESTS { return Err(format!("account-pending_disconnects-count (count={}, limit={})", pending_disconnects.len(), MAX_PENDING_CONNECTION_REQUESTS)); }
+    if tunnels.len() > MAX_ACCOUNT_TUNNELS { return Err(format!("account-tunnels-count (count={}, limit={})", tunnels.len(), MAX_ACCOUNT_TUNNELS)); }
 
     // Validate one section at a time so uniqueness indexes do not accumulate
     // across the whole account during every persisted-state or sync preflight.
@@ -28206,7 +28215,7 @@ fn valid_account_state_shape(
             .iter()
             .any(|app| !valid_app_record_shape(app) || !ids.insert(app.id.as_str()))
         {
-            return false;
+            return Err("account-app-records".into());
         }
     }
     {
@@ -28215,7 +28224,7 @@ fn valid_account_state_shape(
             .iter()
             .any(|resource| !valid_resource_record_shape(resource) || !keys.insert(&resource.key))
         {
-            return false;
+            return Err("account-resource-records".into());
         }
     }
     {
@@ -28223,7 +28232,7 @@ fn valid_account_state_shape(
         if people.iter().any(|account| {
             !valid_account_record_shape(account) || !ids.insert(account.public_key.as_str())
         }) {
-            return false;
+            return Err("account-people-records".into());
         }
     }
     {
@@ -28232,7 +28241,7 @@ fn valid_account_state_shape(
             !valid_connection_request_record_shape(request)
                 || !ids.insert((request.incoming, request.public_key.as_str()))
         }) {
-            return false;
+            return Err("account-connection-request-records".into());
         }
     }
     if !pending_connection_decisions
@@ -28242,22 +28251,25 @@ fn valid_account_state_shape(
             validate_public_key(key).is_ok() && !token.is_empty() && token.len() <= 256
         })
     {
-        return false;
+        return Err("account-pending-decisions-or-disconnects".into());
     }
 
     let resource_entities = borrowed_resource_entities(resources);
     if !resource_owners.iter().all(|(entity, owner)| {
         resource_entity_is_live(entity, &resource_entities) && validate_public_key(owner).is_ok()
     }) {
-        return false;
+        return Err("account-resource-owners".into());
     }
     drop(resource_entities);
 
     let mut tunnel_ids = HashSet::with_capacity(tunnels.len());
-    !tunnels.iter().any(|tunnel| {
+    if tunnels.iter().any(|tunnel| {
         !valid_tunnel_record_shape(tunnel)
             || !tunnel_ids.insert((tunnel.owner_app.as_str(), tunnel.id.as_str()))
-    })
+    }) {
+        return Err("account-tunnel-records".into());
+    }
+    Ok(())
 }
 
 fn valid_fingerprint_map(map: &BTreeMap<String, String>, max_entries: usize) -> bool {
@@ -28346,26 +28358,38 @@ fn retire_file_path_aliases(state: &mut ServiceState, storage: &str, canonical: 
     }
 }
 
-fn valid_file_revision_state(
+fn file_revision_state_error(
     revisions: &BTreeMap<String, BTreeMap<String, String>>,
     tombstones: &BTreeMap<String, BTreeSet<String>>,
     allowed_storage_ids: &HashSet<[u8; 32]>,
-) -> bool {
+) -> Result<(), String> {
     let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
-    if revisions.len() > max_scoped_resources || tombstones.len() > max_scoped_resources {
-        return false;
+    if revisions.len() > max_scoped_resources {
+        return Err(format!("file-revision-resource-count (count={}, limit={})", revisions.len(), max_scoped_resources));
     }
-    revisions.iter().all(|(storage_id, paths)| {
-        allowed_storage_id(storage_id, allowed_storage_ids)
-            && paths.len() <= MAX_RESOURCE_FILE_PATHS
-            && paths.iter().all(|(path, revision)| {
-                valid_stored_file_path(path) && valid_resource_mutation_id(revision, storage_id)
-            })
-    }) && tombstones.iter().all(|(storage_id, paths)| {
-        allowed_storage_id(storage_id, allowed_storage_ids)
-            && paths.len() <= MAX_RESOURCE_FILE_PATHS
-            && paths.iter().all(|path| valid_stored_file_path(path))
-    })
+    if tombstones.len() > max_scoped_resources {
+        return Err(format!("file-tombstone-resource-count (count={}, limit={})", tombstones.len(), max_scoped_resources));
+    }
+    for (storage_id, paths) in revisions {
+        if !allowed_storage_id(storage_id, allowed_storage_ids) {
+            return Err("file-revision-resource-scope".into());
+        }
+        if paths.len() > MAX_RESOURCE_FILE_PATHS {
+            return Err(format!("file-revision-path-count (count={}, limit={})", paths.len(), MAX_RESOURCE_FILE_PATHS));
+        }
+        for (path, revision) in paths {
+            if !valid_stored_file_path(path) { return Err("file-revision-path".into()); }
+            if !valid_resource_mutation_id(revision, storage_id) { return Err("file-revision-mutation-id".into()); }
+        }
+    }
+    for (storage_id, paths) in tombstones {
+        if !allowed_storage_id(storage_id, allowed_storage_ids) { return Err("file-tombstone-resource-scope".into()); }
+        if paths.len() > MAX_RESOURCE_FILE_PATHS {
+            return Err(format!("file-tombstone-path-count (count={}, limit={})", paths.len(), MAX_RESOURCE_FILE_PATHS));
+        }
+        if paths.iter().any(|path| !valid_stored_file_path(path)) { return Err("file-tombstone-path".into()); }
+    }
+    Ok(())
 }
 
 fn valid_session_route_shape(route: &SessionRoute) -> bool {
@@ -28380,12 +28404,20 @@ fn valid_session_route_shape(route: &SessionRoute) -> bool {
             .is_none_or(|device_id| validate_public_key(device_id).is_ok())
 }
 
-fn valid_persisted_state_shape(state: &ServiceState) -> bool {
-    if !managed_sync_runtime::valid_cycles(state) || !app_unregister::valid_state(state)
-        || !legacy_folder_reservations::valid_state(state) || !state.resource_recovery_debt.valid() {
-        return false;
+fn persisted_state_shape_error(state: &ServiceState) -> Result<(), String> {
+    if !managed_sync_runtime::valid_cycles(state) {
+        return Err("managed-sync-cycles".into());
     }
-    if !valid_account_state_shape(
+    if !app_unregister::valid_state(state) {
+        return Err("app-unregister".into());
+    }
+    if !legacy_folder_reservations::valid_state(state) {
+        return Err("legacy-folder-reservations".into());
+    }
+    if !state.resource_recovery_debt.valid() {
+        return Err("resource-recovery-debt".into());
+    }
+    account_state_shape_error(
         &state.apps,
         &state.resources,
         &state.resource_owners,
@@ -28394,48 +28426,84 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         &state.pending_connection_decisions,
         &state.pending_disconnects,
         &state.tunnels,
-    ) || !valid_connection_attempt_metadata(
+    )?;
+    if !valid_connection_attempt_metadata(
         &state.connection_requests,
         &state.connection_request_attempts,
         &state.pending_connection_decisions,
         &state.pending_connection_decision_attempts,
-    ) || !valid_retired_incoming_connection_attempts(&state.retired_incoming_connection_attempts)
-        || !valid_connection_intents(&state.connection_intents)
-        || state
+    ) {
+        return Err("connection-attempt-metadata".into());
+    }
+    if !valid_retired_incoming_connection_attempts(&state.retired_incoming_connection_attempts) {
+        return Err("retired-incoming-connection-attempts".into());
+    }
+    if !valid_connection_intents(&state.connection_intents) {
+        return Err("connection-intents".into());
+    }
+    if state
             .connection_intents
-            .contains_key(&state.local_public_key)
-        || state
+            .contains_key(&state.local_public_key) {
+        return Err("connection-intent-self".into());
+    }
+    if state
             .retired_incoming_connection_attempts
-            .contains_key(&state.local_public_key)
-        || !valid_account_revision_shape(
+            .contains_key(&state.local_public_key) {
+        return Err("retired-incoming-attempt-self".into());
+    }
+    if !valid_account_revision_shape(
             &state.account_state_revision,
             &state.account_state_revisions,
             &state.account_entity_revisions,
-        )
-        || state.groups.len() > MAX_ACCOUNT_GROUPS
-        || state.sessions.len() > MAX_DURABLE_SESSIONS
-        || state.session_routes.len() > MAX_DURABLE_SESSIONS
-        || !state.session_routes.reserved_shape_valid()
-        || !tcp_v2_bridge::valid_stored_records(&state.tcp_v2_sessions)
-        || !session_operation::valid_operation_state(state)
-        || !persistent_operations::valid_operation_state(state)
-        || !managed_sync::valid_state(state)
-        || !state.local_package_bindings.valid()
-        || state.device_invites.len() > MAX_ACTIVE_DEVICE_INVITES
-        || state.device_pairing_requests.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS
-        || state.pending_pairing_commits.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS
-        || !pending_resource_deletions_within_limit(&state.pending_resource_deletions, &[])
-    {
-        return false;
+        ) {
+        return Err("account-revisions".into());
+    }
+    if state.groups.len() > MAX_ACCOUNT_GROUPS {
+        return Err(format!("group-count (count={}, limit={})", state.groups.len(), MAX_ACCOUNT_GROUPS));
+    }
+    if state.sessions.len() > MAX_DURABLE_SESSIONS {
+        return Err(format!("session-count (count={}, limit={})", state.sessions.len(), MAX_DURABLE_SESSIONS));
+    }
+    if state.session_routes.len() > MAX_DURABLE_SESSIONS {
+        return Err(format!("session-route-count (count={}, limit={})", state.session_routes.len(), MAX_DURABLE_SESSIONS));
+    }
+    if !state.session_routes.reserved_shape_valid() {
+        return Err("reserved-session-routes".into());
+    }
+    if !tcp_v2_bridge::valid_stored_records(&state.tcp_v2_sessions) {
+        return Err("tcp-v2-sessions".into());
+    }
+    if !session_operation::valid_operation_state(state) {
+        return Err("session-operations".into());
+    }
+    if !persistent_operations::valid_operation_state(state) {
+        return Err("persistent-operations".into());
+    }
+    if !managed_sync::valid_state(state) {
+        return Err("managed-sync".into());
+    }
+    if !state.local_package_bindings.valid() {
+        return Err("local-package-bindings".into());
+    }
+    if state.device_invites.len() > MAX_ACTIVE_DEVICE_INVITES {
+        return Err(format!("device-invite-count (count={}, limit={})", state.device_invites.len(), MAX_ACTIVE_DEVICE_INVITES));
+    }
+    if state.device_pairing_requests.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS {
+        return Err(format!("device-pairing-request-count (count={}, limit={})", state.device_pairing_requests.len(), MAX_PENDING_DEVICE_PAIRING_REQUESTS));
+    }
+    if state.pending_pairing_commits.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS {
+        return Err(format!("pending-pairing-commit-count (count={}, limit={})", state.pending_pairing_commits.len(), MAX_PENDING_DEVICE_PAIRING_REQUESTS));
+    }
+    if !pending_resource_deletions_within_limit(&state.pending_resource_deletions, &[]) {
+        return Err("resource-deletion-limit".into());
     }
 
     let mut group_ids = HashSet::with_capacity(state.groups.len());
     if state
         .groups
         .iter()
-        .any(|group| !valid_group_record_shape(group) || !group_ids.insert(group.id.as_str()))
-    {
-        return false;
+        .any(|group| !valid_group_record_shape(group) || !group_ids.insert(group.id.as_str())) {
+        return Err("group-records".into());
     }
     drop(group_ids);
 
@@ -28444,7 +28512,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         !valid_session_record_shape(&session.owner_app, session)
             || !session_ids.insert(session.id.as_str())
     }) {
-        return false;
+        return Err("session-records".into());
     }
     if state.session_routes.iter().any(|(session_id, routes)| {
         !session_ids.contains(session_id.as_str())
@@ -28453,7 +28521,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
             || routes.len() > MAX_SESSION_ROUTES
             || routes.iter().any(|route| !valid_session_route_shape(route))
     }) {
-        return false;
+        return Err("session-route-records".into());
     }
     drop(session_ids);
 
@@ -28463,63 +28531,99 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
             || !validate_resource_id(&key.resource_id)
             || !deletion_keys.insert(key)
     }) {
-        return false;
+        return Err("resource-deletion-records".into());
     }
     drop(deletion_keys);
 
-    if (!state.pairing_owner_generation.is_empty() && !valid_pairing_generation(&state.pairing_owner_generation))
-        || state.device_invites.iter().any(|invite| invite.admission_owner.as_ref().is_some_and(|owner| !valid_pairing_admission_owner(owner)))
-        || !state.device_pairing_requests.iter().all(valid_device_pairing_request)
-        || !state
+    if (!state.pairing_owner_generation.is_empty() && !valid_pairing_generation(&state.pairing_owner_generation)) {
+        return Err("pairing-owner-generation".into());
+    }
+    if state.device_invites.iter().any(|invite| invite.admission_owner.as_ref().is_some_and(|owner| !valid_pairing_admission_owner(owner))) {
+        return Err("device-invite-admission-owner".into());
+    }
+    if !state.device_pairing_requests.iter().all(valid_device_pairing_request) {
+        return Err("device-pairing-requests".into());
+    }
+    if !state
             .pending_pairing_commits
             .iter()
             .all(|(device_id, code_hash)| {
                 validate_public_key(device_id).is_ok()
                     && code_hash.len() == 64
                     && code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        || state.group_revisions.len() > MAX_ACCOUNT_GROUPS
-        || state.group_tombstones.len() > MAX_REPLICATION_TOMBSTONES
-        || !valid_group_member_removals(&state.group_member_removals)
-        || state.group_revision_sequences.len() > MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES
-        || state.group_revisions.iter().any(|(group_id, revision)| {
+            }) {
+        return Err("pending-pairing-commits".into());
+    }
+    if state.group_revisions.len() > MAX_ACCOUNT_GROUPS {
+        return Err(format!("group-revision-count (count={}, limit={})", state.group_revisions.len(), MAX_ACCOUNT_GROUPS));
+    }
+    if state.group_tombstones.len() > MAX_REPLICATION_TOMBSTONES {
+        return Err(format!("group-tombstone-count (count={}, limit={})", state.group_tombstones.len(), MAX_REPLICATION_TOMBSTONES));
+    }
+    if !valid_group_member_removals(&state.group_member_removals) {
+        return Err("group-member-removals".into());
+    }
+    if state.group_revision_sequences.len() > MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES {
+        return Err(format!("group-revision-sequence-count (count={}, limit={})", state.group_revision_sequences.len(), MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES));
+    }
+    if state.group_revisions.iter().any(|(group_id, revision)| {
             group_id.is_empty() || group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
-        })
-        || state.group_tombstones.iter().any(|(group_id, revision)| {
+        }) {
+        return Err("group-revisions".into());
+    }
+    if state.group_tombstones.iter().any(|(group_id, revision)| {
             group_id.is_empty() || group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
-        })
-        || state
+        }) {
+        return Err("group-tombstones".into());
+    }
+    if state
             .group_revision_sequences
             .keys()
-            .any(|group_id| group_id.is_empty() || group_id.len() > 1024)
-        || !valid_fingerprint_map(&state.account_entity_fingerprints.apps, MAX_ACCOUNT_APPS)
-        || !valid_fingerprint_map(
+            .any(|group_id| group_id.is_empty() || group_id.len() > 1024) {
+        return Err("group-revision-sequences".into());
+    }
+    if !valid_fingerprint_map(&state.account_entity_fingerprints.apps, MAX_ACCOUNT_APPS) {
+        return Err("app-entity-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state.account_entity_fingerprints.resources,
             MAX_ACCOUNT_RESOURCES,
-        )
-        || !valid_fingerprint_map(
+        ) {
+        return Err("resource-entity-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state.account_entity_fingerprints.people,
             MAX_ACCOUNT_PEOPLE,
-        )
-        || !valid_fingerprint_map(
+        ) {
+        return Err("people-entity-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state.account_entity_fingerprints.connection_requests,
             MAX_PENDING_CONNECTION_REQUESTS,
-        )
-        || !valid_fingerprint_map(
+        ) {
+        return Err("connection-request-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state
                 .account_entity_fingerprints
                 .pending_connection_decisions,
             MAX_PENDING_CONNECTION_REQUESTS,
-        )
-        || !valid_fingerprint_map(
+        ) {
+        return Err("connection-decision-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state.account_entity_fingerprints.pending_disconnects,
             MAX_PENDING_CONNECTION_REQUESTS,
-        )
-        || !valid_fingerprint_map(
+        ) {
+        return Err("pending-disconnect-fingerprints".into());
+    }
+    if !valid_fingerprint_map(
             &state.account_entity_fingerprints.tunnels,
             MAX_ACCOUNT_TUNNELS,
-        )
-        || [
+        ) {
+        return Err("tunnel-entity-fingerprints".into());
+    }
+    if [
             &state.account_state_fingerprints.connection_policy,
             &state.account_state_fingerprints.apps,
             &state.account_state_fingerprints.resources,
@@ -28532,9 +28636,8 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
             &state.account_state_fingerprints.tunnels,
         ]
         .into_iter()
-        .any(|fingerprint| fingerprint.len() > 64)
-    {
-        return false;
+        .any(|fingerprint| fingerprint.len() > 64) {
+        return Err("account-state-fingerprints".into());
     }
 
     let allowed_storage_ids = state
@@ -28555,13 +28658,23 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
                 .keys()
                 .all(|storage_id| allowed_storage_id(storage_id, &allowed_storage_ids))
     };
-    valid_clock_map(&state.resource_mutation_sequences)
-        && valid_clock_map(&state.kv_revision_sequences)
-        && valid_file_revision_state(
-            &state.file_revisions,
-            &state.file_tombstones,
-            &allowed_storage_ids,
-        )
+    if !valid_clock_map(&state.resource_mutation_sequences) {
+        return Err("resource-mutation-sequences".into());
+    }
+    if !valid_clock_map(&state.kv_revision_sequences) {
+        return Err("kv-revision-sequences".into());
+    }
+    file_revision_state_error(
+        &state.file_revisions,
+        &state.file_tombstones,
+        &allowed_storage_ids,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn valid_persisted_state_shape(state: &ServiceState) -> bool {
+    persisted_state_shape_error(state).is_ok()
 }
 
 fn unique_group_member_index(
@@ -32496,6 +32609,65 @@ mod tests {
             ));
         }
         service.backends.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn persisted_registry_shape_diagnostics_are_safe_and_large_ctral2_is_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x6a; 32];
+        let mut state = ServiceState::default();
+        assert!(persisted_state_shape_error(&state).is_ok());
+
+        // More bytes than the reported operating registry, but legal
+        // cardinalities, real CTRAL2 encryption and the actual load path.
+        let removed = ResourceKey {
+            app_id: "owned.fixture".into(),
+            resource_id: "removed-fixture".into(),
+        };
+        let storage = storage_id(&removed);
+        state.pending_resource_deletions.push(removed);
+        state.file_revisions.insert(storage.clone(), (0..50_000)
+            .map(|i| (format!("synthetic-{i:05}-{}.txt", "x".repeat(64)), "a".repeat(64)))
+            .collect());
+        assert!(persisted_state_shape_error(&state).is_ok());
+        persist_state(dir.path(), &state, Some(&key)).unwrap();
+        let bytes = std::fs::read(state_path(dir.path())).unwrap();
+        assert!(bytes.starts_with(ENCRYPTED_REGISTRY_V2_MAGIC));
+        assert!(bytes.len() > 6_901_909);
+        let restored = load_state(dir.path(), Some(&key)).unwrap();
+        assert_eq!(restored.file_revisions, state.file_revisions);
+        assert!(persisted_state_shape_error(&restored).is_ok());
+
+        let mut invalid = restored.clone();
+        invalid.resource_mutation_sequences.insert("private-marker".into(), 1);
+        assert_eq!(persisted_state_shape_error(&invalid).unwrap_err(),
+            "resource-mutation-sequences");
+        let mut invalid = restored.clone();
+        invalid.kv_revision_sequences.insert("private-marker".into(), 1);
+        assert_eq!(persisted_state_shape_error(&invalid).unwrap_err(),
+            "kv-revision-sequences");
+        let mut invalid = restored.clone();
+        invalid.file_revisions.get_mut(&storage).unwrap().insert(
+            "private-marker".into(), "not-a-revision".into());
+        assert_eq!(persisted_state_shape_error(&invalid).unwrap_err(),
+            "file-revision-mutation-id");
+        // Authenticated invalid state still fails startup, with category only.
+        persist_state(dir.path(), &invalid, Some(&key)).unwrap();
+        let error = match CenteralService::open_with_state_key(dir.path().to_path_buf(), Some(key)) {
+            Ok(_) => panic!("invalid registry accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error,
+            "persisted service registry is malformed or exceeds provider limits: file-revision-mutation-id");
+        assert!(!error.contains("private-marker"));
+
+        let mut invalid = ServiceState::default();
+        invalid.groups = (0..=MAX_ACCOUNT_GROUPS).map(|_| GroupRecord {
+            id: "private-marker".into(), name: "private-marker".into(),
+            members: Vec::new(), resources: Vec::new(), created_at: 1,
+        }).collect();
+        assert_eq!(persisted_state_shape_error(&invalid).unwrap_err(),
+            format!("group-count (count={}, limit={})", MAX_ACCOUNT_GROUPS+1, MAX_ACCOUNT_GROUPS));
     }
 
     #[tokio::test(flavor = "current_thread")]

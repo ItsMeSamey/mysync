@@ -128,7 +128,7 @@ pub(super) fn valid_stored_records(records: &BTreeMap<String, Stored>) -> bool {
                 && validate_public_key(&stored.device).is_ok()
                 && stored.keyboard_owner.as_ref().is_none_or(|typed|
                     stored.initiated_here && stored.forward_id.is_none()
-                        && typed.matches_record(&stored.session,&stored.account,&stored.device))
+                        && typed.matches_durable_record(&stored.session,&stored.account,&stored.device))
                 && stored
                     .forward_id
                     .as_ref()

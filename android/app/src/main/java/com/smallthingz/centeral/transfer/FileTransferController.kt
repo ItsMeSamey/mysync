@@ -57,6 +57,7 @@ internal class FileTransferController(
     },
     private val diagnosticFactory: () -> SenderAggregate? = SenderAggregate::createQa,
     private val automaticReceives: Boolean = false,
+    private val startupSavedReclaim: Boolean = false,
     private val providerFactory: (Context, String, Long) -> TransferTransport = FileTransferProvider::capture,
 ) {
     private val app = context.applicationContext
@@ -92,6 +93,12 @@ internal class FileTransferController(
     private var publishedDocumentClosing = false
     private var retirement: CompletableFuture<TransferRetirement>? = null
     private var pendingCancellation: CompletableFuture<List<String>>? = null
+    // Only the original worker touches the cursor. Actual user/transfer work
+    // may interrupt hashing immediately; resume only on real idle publication.
+    private val startupReclaimInterrupt = AtomicBoolean(false)
+    private var startupReclaimCursor: SafTransferStorage.SavedReclaimCursor? = null
+    private var startupReclaimQueued = false
+    private var startupReclaimFinished = false
 
     private class Row(
         val id: String, val incoming: Boolean, val recipient: TransferRecipient,
@@ -374,7 +381,9 @@ internal class FileTransferController(
     fun reclaimSavedDuplicates(expected: TransferOwner): CompletableFuture<SavedStageReclaimResult> = submit {
         check(wire().owner == expected && current.owner == expected && current.canStartTransfer &&
             !operationStorageBlocked && !cancelIo.get() && incomingCleanup.isEmpty())
-        storage.reclaimSavedDuplicates(expected, wire().appId) {
+        startupReclaimFinished = true
+        startupReclaimCursor?.close(); startupReclaimCursor = null
+        storage.reclaimSavedDuplicates(expected, wire().appId, finalOwner = { wire().verifyCurrentOwner() }) {
             !retiring.get() && !cancelIo.get() && wire().owner == expected
         }
     }
@@ -419,6 +428,8 @@ internal class FileTransferController(
         worker.execute {
             val errors = mutableListOf<String>()
             try {
+            runCatching { startupReclaimCursor?.close() }.onFailure { errors += "Saved-copy maintenance cleanup unresolved" }
+            startupReclaimCursor = null
             incomingCleanup.toList().forEach { session ->
                 try { provider?.close(session) ?: error("Provider unavailable"); incomingCleanup.remove(session) }
                 catch (failure: Exception) { errors += "Unaccepted session cleanup: ${message(failure)}" }
@@ -1109,6 +1120,61 @@ internal class FileTransferController(
     }
     private fun wire(): TransferTransport = checkNotNull(provider) { "The transfer Provider is not ready" }
     private fun cancelled(row: Row): Boolean = retiring.get() || cancelIo.get() || row.cancelled.get()
+    private fun startupReclaimIdle(): Boolean =
+        !retiring.get() && !cancelIo.get() && !startupReclaimInterrupt.get() &&
+            provider != null && current.owner == provider?.owner && current.canStartTransfer &&
+            !operationStorageBlocked && incomingCleanup.isEmpty() &&
+            current.entries.none { it.incoming && it.incomingSessionOpen }
+
+    /** A single event-driven continuation at a time, only on original idle
+     * worker. No timer or per-start completed-directory scan. Real incoming
+     * or UI work queued before continuation wins the serial worker. */
+    private fun maybeScheduleStartupReclaim() {
+        if (!startupSavedReclaim || startupReclaimFinished || startupReclaimQueued || !startupReclaimIdle()) return
+        startupReclaimQueued = true
+        try {
+            worker.execute {
+                startupReclaimQueued = false
+                if (startupReclaimFinished || !startupReclaimIdle()) return@execute
+                val original = wire().owner
+                var ownerLost = false
+                val currentOwner = { !ownerLost && startupReclaimIdle() && wire().owner == original }
+                val finalOwner = {
+                    val valid = currentOwner() && wire().verifyCurrentOwner()
+                    if (!valid && currentOwner()) ownerLost = true
+                    valid
+                }
+                try {
+                    if (startupReclaimCursor == null) {
+                        if (!finalOwner()) {
+                            if (ownerLost) startupReclaimFinished = true
+                            return@execute
+                        }
+                        startupReclaimCursor = storage.beginSavedReclaim(original, wire().appId,
+                            wire().localDeviceId(), currentOwner)
+                        if (startupReclaimCursor == null) { startupReclaimFinished = true; return@execute }
+                    }
+                    when (val step = checkNotNull(startupReclaimCursor).step(currentOwner, finalOwner)) {
+                        SavedReclaimStep.More -> maybeScheduleStartupReclaim()
+                        SavedReclaimStep.Paused -> if (ownerLost) {
+                            startupReclaimCursor?.close(); startupReclaimCursor = null; startupReclaimFinished = true
+                        }
+                        is SavedReclaimStep.Complete -> {
+                            startupReclaimCursor = null; startupReclaimFinished = true
+                            val r = step.result
+                            android.util.Log.i("MySyncTransfer", "saved-copy maintenance completed retired=${r.verifiedCopiesRetired} bytes=${r.retiredBytes} retained=${r.retained} uncertain=${r.uncertain}")
+                        }
+                    }
+                } catch (_: Exception) {
+                    runCatching { startupReclaimCursor?.close() }
+                    startupReclaimCursor = null
+                    startupReclaimFinished = true
+                    android.util.Log.w("MySyncTransfer", "saved-copy maintenance deferred")
+                }
+            }
+        } catch (_: RejectedExecutionException) { startupReclaimQueued = false }
+    }
+
     private fun publish() {
         val isRetiring = retiring.get()
         val documentClosing = cancelIo.get()
@@ -1143,12 +1209,15 @@ internal class FileTransferController(
         if (publicationQueued.compareAndSet(false, true) && !main.post(deliverLatest)) {
             publicationQueued.set(false)
         }
+        maybeScheduleStartupReclaim()
     }
     private fun <T> submit(action: () -> T): CompletableFuture<T> {
         val result = CompletableFuture<T>()
         if (retiring.get()) return result.apply { completeExceptionally(IllegalStateException("Transfer worker is closing")) }
+        if (startupSavedReclaim) startupReclaimInterrupt.set(true)
         try {
             worker.execute {
+                startupReclaimInterrupt.set(false)
                 try {
                     check(!retiring.get())
                     val value = action()

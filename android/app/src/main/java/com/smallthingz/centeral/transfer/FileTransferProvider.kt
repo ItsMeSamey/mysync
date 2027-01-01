@@ -68,6 +68,8 @@ internal interface TransferTransport {
     fun open(recipient: TransferRecipient, offer: TransferOffer): String
     // Defaults fail closed for older test doubles; production never falls back to OpenSession.
     fun localDeviceId(): String = error("The Provider cannot identify the current transfer device")
+    // Genuine generation-bound authority for final one-shot local cleanup.
+    fun verifyCurrentOwner(): Boolean = false
     fun openOperation(intent: TransferOperationIntent): JSONObject = error("Durable file-session admission is unavailable")
     fun sessionOperation(operation: TransferOperationId): JSONObject? = error("Durable file-session lookup is unavailable")
     fun retireOperations(namespace: String, through: Long): Unit = error("Durable file-session retirement is unavailable")
@@ -189,6 +191,12 @@ internal class FileTransferProvider private constructor(private val context: Con
     override fun open(recipient: TransferRecipient, offer: TransferOffer): String {
         error("Legacy file-session admission is disabled")
     }
+
+    override fun verifyCurrentOwner(): Boolean = try {
+        val response = expect(request(JSONObject().put("operation", "get_identity")), "identity")
+        response.getJSONObject("data").transferString("public_key") == owner.accountId &&
+            response.transferString("provider_generation") == owner.providerGeneration
+    } catch (_: Exception) { false }
 
     override fun localDeviceId(): String {
         val devices = expect(request(JSONObject().put("operation", "list_devices")), "devices").getJSONArray("data")

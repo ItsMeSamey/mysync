@@ -33,6 +33,24 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class, shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class FileTransferControllerTest {
+    @Test fun startupSavedReclaimCompletesOnceOnRealIdleAndDoesNotRunOnEmptyPolls() {
+        lateinit var privateRoot: File
+        val scheduler = RecordingScheduler()
+        Fixture(automatic = true, startupReclaim = true, scheduler = scheduler,
+            prepareContext = { privateRoot = File(transferPrivateRoot(it), "file-transfers-v1") }).use { fixture ->
+            await("one-shot maintenance marker") {
+                privateRoot.listFiles()?.any { it.name.startsWith("saved-reclaim-v1-") && File(it, "journal.json").isFile } == true
+            }
+            fixture.awaitActorIdle()
+            val checks = fixture.wire.ownerCheckCalls.get()
+            assertEquals(2, checks)
+            val polls = fixture.wire.pollCalls.get()
+            await("ordinary empty waits without maintenance") { fixture.wire.pollCalls.get() >= polls + 3 }
+            assertEquals(checks, fixture.wire.ownerCheckCalls.get())
+            assertEquals(0, fixture.wire.openCalls.get())
+        }
+    }
+
     @Test fun progressContinuesAtQueueTailWhileEmptyAndFailedPollsBackOff() {
         val scheduler = RecordingScheduler()
         Fixture(blockPoll = true, scheduler = scheduler).use { fixture ->
@@ -1009,6 +1027,7 @@ class FileTransferControllerTest {
         scheduler: RecordingScheduler = RecordingScheduler(),
         generation: Long = 7,
         automatic: Boolean = false,
+        startupReclaim: Boolean = false,
     ) : Closeable {
         private val directory = Files.createTempDirectory("centeral-transfer-actor-test-").toFile()
         private val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
@@ -1022,7 +1041,7 @@ class FileTransferControllerTest {
             if (initialSelections.isNotEmpty()) TransferQueueStore(context).write(initialSelections)
             prepareContext(context)
         }
-        val controller = FileTransferController(context, ACCOUNT, generation, cancelDocumentIo, workerFactory = { scheduler }, automaticReceives = automatic) { _, account, capturedGeneration ->
+        val controller = FileTransferController(context, ACCOUNT, generation, cancelDocumentIo, workerFactory = { scheduler }, automaticReceives = automatic, startupSavedReclaim = startupReclaim) { _, account, capturedGeneration ->
             assertEquals(ACCOUNT, account)
             assertEquals(generation, capturedGeneration)
             factoryCalls.incrementAndGet()
@@ -1048,6 +1067,7 @@ class FileTransferControllerTest {
         override val appId = "com.smallthingz.centeral.files.qa"
         val openCalls = AtomicInteger()
         val recoveryCalls = AtomicInteger()
+        val ownerCheckCalls = AtomicInteger()
         val pollCalls = AtomicInteger()
         val recipientPollCounts = CopyOnWriteArrayList<Int>()
         val failNextPoll = AtomicBoolean(false)
@@ -1067,6 +1087,7 @@ class FileTransferControllerTest {
         @Volatile var beforePeer: ((String) -> Unit)? = null
         override fun register() = Unit
         override fun localDeviceId(): String = "44".repeat(32)
+        override fun verifyCurrentOwner(): Boolean { ownerCheckCalls.incrementAndGet(); return true }
         override fun openOperation(intent: TransferOperationIntent): JSONObject {
             openCalls.incrementAndGet()
             error("These incoming and lifecycle cases must not admit an outgoing session")

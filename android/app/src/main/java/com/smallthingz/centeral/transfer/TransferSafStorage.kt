@@ -66,6 +66,11 @@ internal data class AutomaticReceiveAttempt(val session: String, val provider: S
 internal data class AutomaticRecoveryResult(val saved: Int, val retained: Int)
 internal data class SavedStageReclaimResult(val verifiedCopiesRetired: Int, val retiredBytes: Long,
     val retained: Int, val uncertain: Int)
+internal sealed interface SavedReclaimStep {
+    data object More : SavedReclaimStep
+    data object Paused : SavedReclaimStep
+    data class Complete(val result: SavedStageReclaimResult) : SavedReclaimStep
+}
 internal class PendingDocumentCommitException(val documentUri: String, cause: Throwable? = null) :
     IOException("The document save is not confirmed. It will only be checked, never automatically written again.", cause)
 
@@ -229,42 +234,128 @@ internal class SafTransferStorage(context: Context,
      * The result contains aggregate technical counts, never URI/path/name.
      */
     fun reclaimSavedDuplicates(owner: TransferOwner, appId: String,
-        stillCurrent: () -> Boolean): SavedStageReclaimResult {
-        var retired = 0
-        var bytes = 0L
-        var retained = 0
-        var uncertain = 0
+        finalOwner: () -> Boolean = { true }, stillCurrent: () -> Boolean): SavedStageReclaimResult {
+        var total = SavedStageReclaimResult(0, 0, 0, 0)
         Files.newDirectoryStream(root.toPath(), "in-*").use { directories ->
             for (entry in directories) {
                 if (!stillCurrent()) break
-                if (!entry.fileName.toString().matches(Regex("in-[0-9a-f]{64}")) ||
-                    !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
-                val privateStage = entry.resolve("stage.bin")
-                if (!Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) continue
-                try {
-                    val saved = readJournal(entry.resolve("journal.json").toFile())
-                    val identity = saved.getJSONObject("binding")
-                    if (identity.transferString("local_account") != owner.accountId ||
-                        identity.transferString("app_id") != appId) continue
-                    if (saved.transferString("state") != "saved") { retained++; continue }
-                    check(Files.isRegularFile(privateStage, LinkOption.NOFOLLOW_LINKS))
-                    val binding = TransferBinding.fromJson(identity)
-                    check(entry.fileName.toString() == "in-${binding.storageKey()}")
-                    ReceiveStage(binding, recoveryOnly = true).use { stage ->
-                        val size = Files.size(privateStage)
-                        if (stillCurrent() && stage.retireHistoricalSavedDuplicate(stillCurrent)) {
-                            retired++
-                            bytes = Math.addExact(bytes, size)
-                        } else if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) retained++
-                        else uncertain++
-                    }
-                } catch (_: Exception) {
-                    if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) retained++
-                    else uncertain++
-                }
+                total = total.plus(reclaimOne(entry, owner, appId, stillCurrent, finalOwner))
             }
         }
-        return SavedStageReclaimResult(retired, bytes, retained, uncertain)
+        return total
+    }
+
+    private fun SavedStageReclaimResult.plus(other: SavedStageReclaimResult) =
+        SavedStageReclaimResult(Math.addExact(verifiedCopiesRetired, other.verifiedCopiesRetired),
+            Math.addExact(retiredBytes, other.retiredBytes), Math.addExact(retained, other.retained),
+            Math.addExact(uncertain, other.uncertain))
+
+    private fun reclaimOne(entry: java.nio.file.Path, owner: TransferOwner, appId: String,
+        stillCurrent: () -> Boolean, finalOwner: () -> Boolean): SavedStageReclaimResult {
+        val none = SavedStageReclaimResult(0, 0, 0, 0)
+        if (!stillCurrent() || !entry.fileName.toString().matches(Regex("in-[0-9a-f]{64}")) ||
+            !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) return none
+        val privateStage = entry.resolve("stage.bin")
+        if (!Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) return none
+        return try {
+            val saved = readJournal(entry.resolve("journal.json").toFile())
+            val identity = saved.getJSONObject("binding")
+            if (identity.transferString("local_account") != owner.accountId ||
+                identity.transferString("app_id") != appId) return none
+            if (saved.transferString("state") != "saved") return none.copy(retained = 1)
+            check(Files.isRegularFile(privateStage, LinkOption.NOFOLLOW_LINKS))
+            val binding = TransferBinding.fromJson(identity)
+            check(entry.fileName.toString() == "in-${binding.storageKey()}")
+            ReceiveStage(binding, recoveryOnly = true, savedMaintenanceOnly = true).use { stage ->
+                val size = Files.size(privateStage)
+                if (stillCurrent() && stage.retireHistoricalSavedDuplicate(finalOwner, stillCurrent))
+                    SavedStageReclaimResult(1, size, 0, 0)
+                else if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) none.copy(retained = 1)
+                else none.copy(uncertain = 1)
+            }
+        } catch (_: Exception) {
+            if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) none.copy(retained = 1)
+            else none.copy(uncertain = 1)
+        }
+    }
+
+    /** One explicit policy-version pass after verified original app/account/device
+     * idle activation. Marker is tiny, private and durable; a completed marker
+     * never opens the directory stream again. Unfinished process loss safely
+     * restarts the single pass; already retired receipts have no body to hash.
+     */
+    fun beginSavedReclaim(owner: TransferOwner, appId: String, localDevice: String,
+        stillCurrent: () -> Boolean): SavedReclaimCursor? {
+        check(stillCurrent() && Regex("[0-9a-f]{64}").matches(owner.accountId) &&
+            Regex("[0-9a-f]{64}").matches(localDevice))
+        require(appId in setOf("com.smallthingz.centeral.files", "com.smallthingz.centeral.files.qa"))
+        val key = transferSha256(listOf(appId, owner.accountId, localDevice).joinToString("\n").toByteArray(Charsets.UTF_8))
+        val markerDir = File(root, "saved-reclaim-v1-$key").also(::privateDirectory)
+        val lock = PrivateLock(markerDir)
+        try {
+            val marker = File(markerDir, "journal.json")
+            if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val saved = readJournal(marker)
+                check(saved.keys().asSequence().toSet() == setOf("schema","account","device","app","retired","bytes","retained","uncertain") &&
+                    saved.get("schema") == 1 && saved.transferString("account") == owner.accountId &&
+                    saved.transferString("device") == localDevice && saved.transferString("app") == appId &&
+                    listOf("retired","bytes","retained","uncertain").all { saved.transferLong(it) >= 0 })
+                lock.close()
+                return null
+            }
+            check(stillCurrent())
+            val directories = Files.newDirectoryStream(root.toPath(), "in-*")
+            return try { SavedReclaimCursor(owner, appId, localDevice, markerDir, lock, directories) }
+            catch (failure: Throwable) { directories.close(); throw failure }
+        } catch (failure: Throwable) { lock.close(); throw failure }
+    }
+
+    inner class SavedReclaimCursor internal constructor(private val owner: TransferOwner,
+        private val appId: String, private val localDevice: String, private val marker: File,
+        private val lock: Closeable, private val directories: java.nio.file.DirectoryStream<java.nio.file.Path>) : Closeable {
+        private val iterator = directories.iterator()
+        private var pending: java.nio.file.Path? = null
+        private var total = SavedStageReclaimResult(0, 0, 0, 0)
+        private var closed = false
+
+        fun step(stillCurrent: () -> Boolean, finalOwner: () -> Boolean): SavedReclaimStep {
+            check(!closed)
+            if (!stillCurrent()) return SavedReclaimStep.Paused
+            // Skip receipt-only entries without opening any journal; only
+            // one actual staged body is verified per worker task.
+            while (pending == null && iterator.hasNext()) {
+                val next = iterator.next()
+                if (next.fileName.toString().matches(Regex("in-[0-9a-f]{64}")) &&
+                    Files.isDirectory(next, LinkOption.NOFOLLOW_LINKS) &&
+                    Files.exists(next.resolve("stage.bin"), LinkOption.NOFOLLOW_LINKS)) pending = next
+                if (!stillCurrent()) return SavedReclaimStep.Paused
+            }
+            val entry = pending
+            if (entry != null) {
+                val result = reclaimOne(entry, owner, appId, stillCurrent, finalOwner)
+                if (!stillCurrent() && result.verifiedCopiesRetired == 0 && result.uncertain == 0 &&
+                    Files.exists(entry.resolve("stage.bin"), LinkOption.NOFOLLOW_LINKS)) return SavedReclaimStep.Paused
+                total = total.plus(result); pending = null
+                return SavedReclaimStep.More
+            }
+            if (!stillCurrent() || !finalOwner() || !stillCurrent()) return SavedReclaimStep.Paused
+            // No completed marker until full iteration and final exact owner
+            // recheck. Unsupported/changed/pending rows remain untouched and
+            // are counted; later manual owner retry is always available.
+            writeJournal(marker, JSONObject().put("schema", 1).put("account", owner.accountId)
+                .put("device", localDevice).put("app", appId).put("retired", total.verifiedCopiesRetired)
+                .put("bytes", total.retiredBytes).put("retained", total.retained).put("uncertain", total.uncertain))
+            if (!stillCurrent()) {
+                Files.delete(File(marker, "journal.json").toPath()); syncPrivateDirectory(marker)
+                return SavedReclaimStep.Paused
+            }
+            return SavedReclaimStep.Complete(total).also { close() }
+        }
+        override fun close() {
+            if (closed) return
+            closed = true
+            try { directories.close() } finally { lock.close() }
+        }
     }
 
     /** Historical receipt only: never creates a stage or rereads the user's document. */
@@ -297,7 +388,7 @@ internal class SafTransferStorage(context: Context,
     }
 
     inner class ReceiveStage internal constructor(private val binding: TransferBinding,
-        recoveryOnly: Boolean = false) : Closeable {
+        recoveryOnly: Boolean = false, savedMaintenanceOnly: Boolean = false) : Closeable {
         private val directory = File(root, "in-${binding.storageKey()}").also {
             if (recoveryOnly) check(Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS))
             else privateDirectory(it)
@@ -335,7 +426,15 @@ internal class SafTransferStorage(context: Context,
                 check(state in setOf("receiving", "destination_selected", "commit_pending", "saved"))
                 check((state == "receiving") == (destinationUri == null))
                 if (destinationUri != null) requireReceiveDestination(Uri.parse(destinationUri), automatic, journal.optionalString("destination_name"))
-                if (state == "saved" && !Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (savedMaintenanceOnly) {
+                    // Maintenance never appends or resumes bytes. Its final
+                    // exact held-FD retirement proof hashes the body once;
+                    // do not reread the same immutable stage just to open it.
+                    check(recoveryOnly && state == "saved" && nextOffset == binding.offer.size &&
+                        journal.transferString("prefix_sha256") == binding.offer.sha256)
+                    requirePrivateFile(stage); check(stage.length() == nextOffset)
+                    prefix = MessageDigest.getInstance("SHA-256")
+                } else if (state == "saved" && !Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     // A saved receipt is the terminal authority. Resume/duplicate
                     // acknowledgment needs no private payload, and never recreates it.
                     check(nextOffset == binding.offer.size &&
@@ -735,7 +834,7 @@ internal class SafTransferStorage(context: Context,
         // The extra retirement proof is separate from the established save
         // readback. A failure here retains the stage, not a failed/replayed save.
         // Hash, actual fsync, and pre/post identity MUST name one regular FD.
-        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
+        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean, finalOwner: () -> Boolean): Boolean {
             var category = "destination-initial"
             try {
                 fun verify(fd: FileDescriptor, input: FileInputStream): SavedDestinationProof {
@@ -803,6 +902,8 @@ internal class SafTransferStorage(context: Context,
                         val exact = verify(input.fd, input)
                         category = "legacy-directory-fsync"
                         syncPrivateDirectory(checkNotNull(file.parentFile))
+                        category = "destination-owner-recheck"
+                        check(finalOwner()); checkCancellation(stop)
                         category = "legacy-destination-recheck"
                         check(sameSavedIdentity(exact.stat, legacyStat(file)))
                     }
@@ -819,6 +920,8 @@ internal class SafTransferStorage(context: Context,
                         category = "destination-reopen-readonly"
                         io.track(resolver.openFileDescriptor(uri, "r", io.signal)
                             ?: throw IOException("Saved document unavailable")).use { current ->
+                            category = "destination-owner-recheck"
+                            check(finalOwner()); checkCancellation(stop)
                             category = "destination-uri-identity"
                             val uriMask = savedIdentityMismatchMask(exact.stat, savedDestinationStat(current.fileDescriptor))
                             if (uriMask != 0) {
@@ -880,14 +983,14 @@ internal class SafTransferStorage(context: Context,
             return witness
         }
 
-        private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
+        private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean, finalOwner: () -> Boolean = { true }): Boolean {
             check(committed && nextOffset == binding.offer.size &&
                 journal.transferString("prefix_sha256") == binding.offer.sha256)
             var category = "private-stage-initial"
             try {
                 if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
                 if (!retireExactPrivateStage(stage, binding.offer, stop, { category = it }) {
-                    verifyAndSyncSavedDestination(uri, io, stop)
+                    verifyAndSyncSavedDestination(uri, io, stop, finalOwner)
                 }) return false
                 category = "private-stage-directory-fsync"
                 syncPrivateDirectory(directory)
@@ -901,14 +1004,14 @@ internal class SafTransferStorage(context: Context,
         // Explicit maintenance only. Historical receipt checks remain pure
         // metadata and never trigger a document re-open or a write. This
         // reads only the exact original destination under ordinary app grants.
-        internal fun retireHistoricalSavedDuplicate(stillCurrent: () -> Boolean): Boolean = ioOperation { io ->
+        internal fun retireHistoricalSavedDuplicate(finalOwner: () -> Boolean = { true }, stillCurrent: () -> Boolean): Boolean = ioOperation { io ->
             checkOpen()
             if (!committed || !stillCurrent()) return@ioOperation false
             if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return@ioOperation true
             requirePrivateFile(stage)
             val stop = { io.cancelled.get() || !stillCurrent() }
             val uri = Uri.parse(checkNotNull(destinationUri))
-            retireSavedStage(uri, io, stop)
+            retireSavedStage(uri, io, stop, finalOwner)
         }
 
         private fun checkReadback(input: java.io.InputStream, stop: () -> Boolean) {

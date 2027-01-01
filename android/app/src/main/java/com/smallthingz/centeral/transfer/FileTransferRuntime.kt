@@ -167,7 +167,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
             // Both capture and construction can touch disk/Binder; neither runs on main/account worker.
             val captured = FileTransferProvider.capture(app, accountId, accountGeneration)
             check(!admissionClosed.get() && foreground === service && service.isActive()) { "Transfer owner changed" }
-            val controller = FileTransferController(app, accountId, accountGeneration, providerFactory = { _, _, _ -> captured }, automaticReceives = true)
+            val controller = FileTransferController(app, accountId, accountGeneration, providerFactory = { _, _, _ -> captured }, automaticReceives = true, startupSavedReclaim = true)
             val installed = Slot(controller, captured.owner, service)
             slot = installed
             installed.observer = controller.subscribe {

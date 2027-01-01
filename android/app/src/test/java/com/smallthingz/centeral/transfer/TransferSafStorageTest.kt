@@ -769,6 +769,57 @@ class TransferSafStorageTest {
         assertTrue(diagnostic.hasCommittedReceipt(b)); assertFalse(media.pending)
     }
 
+    @Test fun oneShotSavedReclaimResumesAfterOwnerRetirementAndNeverRescansAfterCompletion() {
+        val bytes = "verified duplicate bytes".toByteArray()
+        val first = binding(bytes)
+        val second = first.copy(offer = first.offer.copy(id = "3".repeat(32)))
+        val pending = first.copy(offer = first.offer.copy(id = "4".repeat(32)))
+        val unsupported = SafTransferStorage(context) { throw ErrnoException("fsync", OsConstants.EINVAL) }
+        listOf(first, second).forEachIndexed { index, b ->
+            val uri = provider.document("maintenance-$index", "received.txt", ByteArray(0))
+            unsupported.receive(b).use { stage ->
+                stage.chooseNewDestination(uri, flags); stage.append(0, bytes); assertNotNull(stage.finish())
+            }
+            assertTrue(privateStage(b).exists())
+        }
+        unsupported.receive(pending).use { it.append(0, bytes) }
+        val owner = autoOwner(); var current = true
+        val tested = SafTransferStorage(context)
+        tested.beginSavedReclaim(owner, first.appId, localDevice) { current }!!.use { cursor ->
+            // Final owner retires during the exact proof. No stage removed,
+            // no completion marker, and no old owner reactivation.
+            var steps = 0
+            while (current) {
+                cursor.step({ current }, { current = false; false })
+                check(++steps <= 3)
+            }
+            assertTrue(privateStage(first).exists()); assertTrue(privateStage(second).exists())
+        }
+        current = true
+        tested.beginSavedReclaim(owner, first.appId, localDevice) { current }!!.use { cursor ->
+            var done: SavedStageReclaimResult? = null; var steps = 0
+            while (done == null) {
+                when (val step = cursor.step({ current }, { true })) {
+                    SavedReclaimStep.More -> Unit
+                    is SavedReclaimStep.Complete -> done = step.result
+                    SavedReclaimStep.Paused -> fail("Unexpected pause")
+                }
+                check(++steps <= 4)
+            }
+            assertEquals(SavedStageReclaimResult(2, bytes.size.toLong() * 2, 1, 0), done)
+        }
+        assertFalse(privateStage(first).exists()); assertFalse(privateStage(second).exists())
+        assertArrayEquals(bytes, privateStage(pending).readBytes())
+        // Completed exact device/policy marker refuses a new directory scan,
+        // even if a future unresolved stage appears; explicit owner retry remains.
+        val later = first.copy(offer = first.offer.copy(id = "5".repeat(32)))
+        val uri = provider.document("maintenance-later", "received.txt", ByteArray(0))
+        unsupported.receive(later).use { it.chooseNewDestination(uri, flags);it.append(0, bytes);it.finish() }
+        assertTrue(privateStage(later).exists())
+        assertNull(SafTransferStorage(context).beginSavedReclaim(owner, first.appId, localDevice) { true })
+        assertArrayEquals(bytes, privateStage(later).readBytes())
+    }
+
     private fun ctimeShifted(value: android.system.StructStat): android.system.StructStat {
         val original = value.st_ctim
         val changed = android.system.StructTimespec(original.tv_sec,

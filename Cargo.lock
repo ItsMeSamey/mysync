@@ -855,6 +855,7 @@ dependencies = [
  "file-id",
  "fs2",
  "getrandom 0.4.3",
+ "mysync-operation-codec",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3414,6 +3415,13 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "mysync-operation-codec"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]

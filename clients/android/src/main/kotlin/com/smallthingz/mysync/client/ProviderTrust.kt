@@ -12,14 +12,14 @@ import java.security.MessageDigest
 /** Trusted current release signer pin from the app/installer, never from the IPC or wake. */
 class ProviderTrust(val packageName: String, val certificateSha256: String) {
     init {
-        require(packageName == "com.smallthingz.centeral")
+        require(packageName == "app.itsmesamey.mysync")
         require(canonical(certificateSha256))
     }
 
     internal fun verifyProvider(context: Context): Int? = try {
         val pm = context.packageManager
         @Suppress("DEPRECATION")
-        val provider = pm.resolveContentProvider("com.smallthingz.centeral.ipc", 0)
+        val provider = pm.resolveContentProvider("app.itsmesamey.mysync.ipc", 0)
         if (provider == null || provider.packageName != packageName) null else {
             @Suppress("DEPRECATION")
             val pkg = pm.getPackageInfo(packageName,

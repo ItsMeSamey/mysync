@@ -53,7 +53,7 @@ class KeyboardClient private constructor(
     private fun current()=KeyboardProviderTrust(installation.trust).capture(app)
 
     companion object {
-        const val KEYBOARD_PERMISSION="com.smallthingz.centeral.permission.KEYBOARD_EVENTS"
+        const val KEYBOARD_PERMISSION="app.itsmesamey.mysync.permission.KEYBOARD_EVENTS"
         @JvmStatic fun bind(context:Context,owner:KeyboardInstallationOwner,
                             timeoutMillis:Long=5000):Call<KeyboardClient> =
             submit(timeoutMillis) { pending ->

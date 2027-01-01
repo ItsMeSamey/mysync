@@ -103,8 +103,8 @@ internal class Duplex(private val descriptor: ParcelFileDescriptor) : Closeable 
         try { sink.close() } catch (_: IOException) { }
     }
 }
-private val exchange by lazy { Uri.parse("content://com.smallthingz.centeral.ipc/resource-exchange/v1") }
-private val authority by lazy { Uri.parse("content://com.smallthingz.centeral.ipc") }
+private val exchange by lazy { Uri.parse("content://app.itsmesamey.mysync.ipc/resource-exchange/v1") }
+private val authority by lazy { Uri.parse("content://app.itsmesamey.mysync.ipc") }
 
 internal fun <T> submit(timeoutMillis: Long?, controlHeadWait:Boolean=false, run: (Pending<T>) -> Result<T>): Call<T> {
     require(if(controlHeadWait) timeoutMillis==CONTROL_HEAD_CLIENT_TIMEOUT_MS else timeoutMillis == null || timeoutMillis in 1..60_000)
@@ -143,8 +143,8 @@ private fun probe(connection: Duplex): Identity = inspectWire(connection.input, 
 class MySyncClient(context: Context, val identity: Identity, private val trust: ProviderTrust) {
     private val app = context.applicationContext
     companion object {
-        const val OWN_DATA_PERMISSION = "com.smallthingz.centeral.permission.OWN_DATA"
-        const val WAKE_PERMISSION = "com.smallthingz.centeral.permission.SYNC"
+        const val OWN_DATA_PERMISSION = "app.itsmesamey.mysync.permission.OWN_DATA"
+        const val WAKE_PERMISSION = "app.itsmesamey.mysync.permission.SYNC"
         const val WAKE_ACTION = "com.smallthingz.centeral.RESOURCE_CHANGED"
         @JvmStatic fun available(context:Context,trust:ProviderTrust):Boolean =
             context.checkSelfPermission(OWN_DATA_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED && trust.verifyProvider(context)!=null

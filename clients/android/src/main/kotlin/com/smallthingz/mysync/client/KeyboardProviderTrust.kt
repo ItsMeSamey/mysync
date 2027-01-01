@@ -20,12 +20,12 @@ import java.security.MessageDigest
  * caller and active keyboard lease; these facts never authorize a peer. */
 internal class KeyboardProviderTrust(private val trust:ProviderTrust) {
     companion object {
-        private const val KEYBOARD="dev.mykb"
+        private const val KEYBOARD="app.itsmesamey.mykb"
         private const val IME="dev.mykb.Keyboard"
-        private const val KEYBOARD_SIGNER="8f5ae8eba6876572b86c6838f395e74402e1b79d1ff2fbef4cc279fa28455825"
-        private const val PROVIDER="com.smallthingz.centeral"
+        private const val KEYBOARD_SIGNER="3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe"
+        private const val PROVIDER="app.itsmesamey.mysync"
         private const val AUTHORITY="$PROVIDER.ipc"
-        private const val COMPONENT="$PROVIDER.CenteralProvider"
+        private const val COMPONENT="com.smallthingz.centeral.CenteralProvider"
         private const val PERMISSION="$PROVIDER.permission.KEYBOARD_EVENTS"
         private const val GENERIC_PERMISSION="$PROVIDER.permission.USE_PROVIDER"
         private const val PATH_PERMISSION="$PROVIDER.permission.OWN_DATA"

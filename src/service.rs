@@ -30003,6 +30003,7 @@ mod tests {
         fixed_generations: Option<[u64; 2]>,
         discovery_observations: Option<[SharingHistoryObservations; 2]>,
         compact_wire_stats: Option<[CompactWireStats;2]>,
+        idle_fixture_watch_interfaces: bool,
         barrier: u64,
         swarm_settings: Vec<([u8; 32], u16)>,
         retirements: tokio::task::JoinSet<Result<(), String>>,
@@ -30017,6 +30018,7 @@ mod tests {
                 fixed_generations: None,
                 discovery_observations: None,
                 compact_wire_stats: None,
+                idle_fixture_watch_interfaces: false,
                 barrier: 0,
                 swarm_settings: Vec::new(),
                 retirements: tokio::task::JoinSet::new(),
@@ -31262,7 +31264,9 @@ mod tests {
         config.dht.dht.filter_node = None;
         config.dht.dht.ephemeral = Some(false);
         config.dht.dht.firewalled = false;
-        config.dht.network_watch_interval = None;
+        if !fixture.idle_fixture_watch_interfaces {
+            config.dht.network_watch_interval = None;
+        }
         config.local_connection = false;
         let (swarm, port) =
             crate::net::start_owned_loopback_for_test(config, account_public).await?;

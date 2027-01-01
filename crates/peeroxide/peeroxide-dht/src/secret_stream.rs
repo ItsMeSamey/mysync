@@ -334,6 +334,24 @@ impl UdxOrderedWriter {
         last_write: &Arc<Mutex<tokio::time::Instant>>,
         interval: Duration,
     ) -> Result<(), SecretStreamError> {
+        self.keep_alive_if_due_with(encrypt, last_write, interval, |frame| async move {
+            self.control.write_ordered(&frame).await
+        }).await
+    }
+
+    // The same ordered gate and cancellation guard enclose submission.
+    // Accepting an entire encrypted frame may wait on UDX send capacity.
+    async fn keep_alive_if_due_with<F, Fut>(
+        &self,
+        encrypt: &Arc<Mutex<secretstream::Push>>,
+        last_write: &Arc<Mutex<tokio::time::Instant>>,
+        interval: Duration,
+        submit: F,
+    ) -> Result<(), SecretStreamError>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<(), libudx::UdxError>>,
+    {
         let mut gate = self.gate.lock().await;
         if !*gate {
             return Err(Self::closed_error());
@@ -353,10 +371,13 @@ impl UdxOrderedWriter {
         };
         let encrypted = encrypt.lock().unwrap_or_else(|e| e.into_inner()).next(&[]);
         let frame = encode_frame(&encrypted)?;
-        self.control.write_ordered(&frame).await?;
+        submit(frame).await?;
         pending.complete = true;
         self.activity.fetch_or(ACTIVITY_WRITTEN, Ordering::Relaxed);
-        *last_write.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        // Anchor the next idle deadline to complete queue acceptance, not
+        // the earlier due check. A backpressured keepalive can take longer
+        // than the interval and must not immediately schedule a duplicate.
+        *last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         Ok(())
     }
 }
@@ -1472,6 +1493,48 @@ mod tests {
             .expect("server read")
             .expect("expected application message");
         assert_eq!(message, b"after immediate keepalive");
+    }
+
+    #[tokio::test]
+    async fn delayed_keepalive_acceptance_does_not_schedule_an_immediate_second_frame() {
+        let (_runtime, _socket_a, _socket_b, mut client, mut server) =
+            ordered_udx_test_pair().await;
+        let handle = client.keep_alive_handle();
+        let interval = Duration::from_secs(5);
+        // Real encrypted stream and queue, deterministic local clock. Delay
+        // only the acceptance future while the exact original gate is held.
+        tokio::time::pause();
+        *handle.last_write.lock().unwrap() = tokio::time::Instant::now() - interval;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let control = handle.writer.control.clone();
+        let mut pending = Box::pin(handle.writer.keep_alive_if_due_with(
+            &handle.encrypt, &handle.last_write, interval, move |frame| async move {
+                wait.await.unwrap();
+                control.write_ordered(&frame).await
+            },
+        ));
+        assert!(std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(pending.as_mut(), cx))
+        }).await.is_pending(), "submission must still be waiting for acceptance");
+        tokio::time::advance(interval * 3).await;
+        let released = tokio::time::Instant::now();
+        release.send(()).unwrap();
+        pending.await.unwrap();
+        assert!(*handle.last_write.lock().unwrap() >= released,
+            "the next deadline starts after complete queue acceptance");
+        handle.writer.keep_alive_if_due_with(
+            &handle.encrypt, &handle.last_write, interval, |_| async {
+                panic!("an immediately repeated keepalive must not be submitted")
+            },
+        ).await.unwrap();
+        tokio::time::resume();
+        // The sent encrypted keepalive remains ordered and invisible to the
+        // application, and the following real frame decrypts normally.
+        client.write(b"after delayed keepalive").await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), server.read()).await.unwrap().unwrap().unwrap(),
+            b"after delayed keepalive",
+        );
     }
 
     #[tokio::test]

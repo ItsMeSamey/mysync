@@ -11347,6 +11347,9 @@ fn local_network_fingerprint(
         .map(|interface| (interface.name, interface.address, interface.netmask))
         .collect::<Vec<_>>();
     fingerprint.sort_unstable();
+    // Discovery topology is a set; duplicate identical OS rows do not
+    // change an address, route prefix, or interface name.
+    fingerprint.dedup();
     fingerprint
 }
 
@@ -15503,6 +15506,31 @@ mod local_mask_selection_tests {
             ..ipv6
         };
         assert_ne!(before, local_network_fingerprint(vec![ipv4, narrower]));
+    }
+
+    #[tokio::test]
+    async fn duplicate_interface_rows_do_not_refresh_unchanged_topology() {
+        let a = interface("192.168.8.10", "255.255.255.0");
+        let b = libudx::NetworkInterface { name: "owned-second-fixture".into(),
+            ..interface("192.168.9.10", "255.255.255.0") };
+        let mut previous = Some(local_network_fingerprint(vec![a.clone(), b.clone()]));
+        let duplicate = Some(local_network_fingerprint(vec![b.clone(), a.clone(), b.clone(), a.clone()]));
+        refresh_network_fingerprint(&mut previous, duplicate, async {
+            panic!("duplicate observations must not reannounce unchanged topology")
+        }).await.unwrap();
+        let narrower = libudx::NetworkInterface {
+            netmask: "255.255.255.128".parse().unwrap(), ..a
+        };
+        let changed = Some(local_network_fingerprint(vec![narrower.clone(), b.clone(), narrower]));
+        let mut refreshes = 0;
+        refresh_network_fingerprint(&mut previous, changed.clone(), async {
+            refreshes += 1;
+            Ok(2)
+        }).await.unwrap();
+        assert_eq!(refreshes, 1);
+        refresh_network_fingerprint(&mut previous, changed, async {
+            panic!("unchanged new prefix must not refresh again")
+        }).await.unwrap();
     }
 
     #[test]

@@ -336,6 +336,132 @@ mod resource_compact_pair {
         assert!(matches!(cleanup,Ok(Ok(()))),"owned compact cleanup {cleanup:?}; test {result:?}");
         assert!(matches!(result,Ok(Ok(()))),"owned compact wire real linked test {result:?}");
     }
+    // Explicit runtime qualification only: a genuinely enrolled, stable
+    // synthetic pair over a private loopback namespace, not a phone sample.
+    #[tokio::test(flavor="current_thread")]
+    #[ignore = "owned encrypted idle wire qualification; run in isolated loopback namespace"]
+    async fn actual_linked_idle_wire65_fixed_generation_and_no_change_inventory(){
+        let mut f=SharingHistoryPair::new();
+        f.idle_fixture_watch_interfaces=true; // same default as production
+        let seed=[0x5a;32];let account=hex::encode(peeroxide::KeyPair::from_seed(seed).public_key);
+        let result=tokio::time::timeout(std::time::Duration::from_secs(240),async{
+            linked_device_setup(&mut f,seed).await?;
+            settle(&mut f,&account).await?;let gens=pin(&mut f)?;
+            require_capability_halves(&f,[true,true])?;fifo(&mut f,&account).await?;
+            let mut registration=resource(MAP,ResourceKind::KeyValue);
+            registration.metadata.insert(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY.into(),ACCOUNT_ONLY_RESOURCE_SCOPE_V1.into());
+            if !matches!(f.nodes[0].service.handle(SHARING_HISTORY_APP,Request::RegisterResource(registration)).await,Response::Resource(_)){
+                return Err("register owned idle fixture resource".into());
+            }
+            fifo(&mut f,&account).await?;drain_debt(&mut f,&account).await?;
+            let value=opaque(0,32);reset(&mut f);write(&f,0,"owned-idle",&value).await?;
+            let pending=require_pending(&f,0).await?;
+            fifo(&mut f,&account).await?;drain_debt(&mut f,&account).await?;require_causal(&f,0,&pending)?;
+            let rows=[("owned-idle".to_owned(),value)];verify(&f,&rows).await?;
+            let resource0=selected_resource(&f.nodes[0].service).await?;
+            let resource1=selected_resource(&f.nodes[1].service).await?;
+            let before_resource=[
+                snapshot_resource(&f.nodes[0].service,&resource0).await?,
+                snapshot_resource(&f.nodes[1].service,&resource1).await?,
+            ];
+            let before_debt=debt_counts(&f,true).await?;
+            if before_debt!=[(0,0,0,0,0,0,0,0,false);2]||!ready(&f,&account).await{
+                return Err("idle baseline not converged".into());
+            }
+            let mut controls=Vec::new();
+            let mut network_changes=Vec::new();
+            for i in 0..2{
+                let swarm=&f.swarms[i+1];let peer=f.peer(i);
+                let connections=swarm.owned_fixture_handle().connections().snapshot().await.map_err(|e|e.to_string())?;
+                if connections.len()!=1||connections[0].public_key!=peer||!connections[0].connected(){
+                    return Err("idle fixture does not own exactly one live peer connection".into());
+                }
+                controls.push(connections[0].transport_control());
+                network_changes.push(swarm.network_changes());
+            }
+            let stream_stats=|i:usize|{
+                let s=controls[i].stats();
+                [s.bytes_transmitted,s.packets_transmitted,s.bytes_received,s.packets_received,
+                 s.retransmits,s.raw_bytes_written,s.raw_bytes_read]
+            };
+            let before_stream=[stream_stats(0),stream_stats(1)];
+            let before_udp=raw(&f);
+            let before_bootstrap={
+                let dht=f.swarms[0].owned_fixture_handle().dht();
+                let s=dht.shared_runtime().stats();let (tx,rx)=dht.wire_stats();
+                [s.bytes_transmitted,s.packets_transmitted,s.bytes_received,s.packets_received,tx,rx]
+            };
+            reset(&mut f);let started=std::time::Instant::now();
+            let until=tokio::time::Instant::now()+std::time::Duration::from_secs(65);
+            // Existing receive pump handles all real provider frames; no app
+            // writes, FIFO probes, reconnects, or test network changes here.
+            while tokio::time::Instant::now()<until {f.drive().await?;}
+            let elapsed=started.elapsed();
+            let after_udp=raw(&f);
+            let after_stream=[stream_stats(0),stream_stats(1)];
+            let after_bootstrap={
+                let dht=f.swarms[0].owned_fixture_handle().dht();
+                let s=dht.shared_runtime().stats();let (tx,rx)=dht.wire_stats();
+                [s.bytes_transmitted,s.packets_transmitted,s.bytes_received,s.packets_received,tx,rx]
+            };
+            if elapsed<std::time::Duration::from_secs(65){return Err("idle wall clock measurement too short".into());}
+            // Preserve the exact measured counter boundary. A final admitted
+            // frame may still be queued at the event pump; the real paired FIFO
+            // fence is deliberately OUTSIDE the 65s byte/packet counters.
+            // Keep the observer active across this bounded drain and reject
+            // resource traffic conservatively even if observed only afterward.
+            let measured_tags={
+                let rows=f.compact_wire_stats.as_ref().ok_or("idle observations missing")?;
+                [rows[0].tags.clone(),rows[1].tags.clone()]
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(15),fifo(&mut f,&account))
+                .await.map_err(|_|"post-window actual paired FIFO deadline")??;
+            let observed=f.compact_wire_stats.take().ok_or("idle observations missing after fence")?;
+            let delta=|before:&[u64],after:&[u64]|->Result<Vec<u64>,String>{
+                before.iter().zip(after).map(|(a,b)|b.checked_sub(*a).ok_or_else(||"idle wire counter reset".into())).collect()
+            };
+            eprintln!("IDLE_WIRE65 bootstrap_runtime_udp_tx_bytes_tx_packets_rx_bytes_rx_packets_dht_tx_rx={:?}",delta(&before_bootstrap,&after_bootstrap)?);
+            for i in 0..2{
+                let mut changes=0usize;
+                loop{match network_changes[i].try_recv(){
+                    Ok(_)=>changes+=1,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)=>break,
+                    Err(err)=>return Err(format!("idle network generation observation lost: {err}")),
+                }}
+                let row=&observed[i];
+                let inventory_tag=row.tags.keys().any(|(_,tag)|tag.starts_with("resource_inventory_"));
+                eprintln!("IDLE_WIRE65 peer={i} elapsed_ms={} runtime_udp_tx_bytes_tx_packets_rx_bytes_rx_packets_dht_tx_rx={:?} stream_udx_tx_bytes_tx_packets_rx_bytes_rx_packets_retransmits_ordered_tx_rx={:?} network_generations_window_and_post_fence={changes} app_tags_at_boundary={:?} app_tags_through_post_fence={:?} live_queries={} recovery_queries={} inventory_replies={} unique_bodies={} duplicate_frames={}",
+                    elapsed.as_millis(),delta(&before_udp[i],&after_udp[i])?,delta(&before_stream[i],&after_stream[i])?,measured_tags[i],row.tags,
+                    row.live_queries.len(),row.recovery_queries.len(),row.inventory_replies.len(),row.body_ids.len(),row.duplicate_count());
+                if changes!=0||!controls[i].is_connected()||!row.body_ids.is_empty()||row.duplicate_count()!=0||inventory_tag
+                    ||!row.live_queries.is_empty()||!row.recovery_queries.is_empty()||!row.inventory_replies.is_empty(){
+                    return Err(format!("unexpected idle network change or resource traffic on peer {i}"));
+                }
+            }
+            f.check_generations()?;require_capability_halves(&f,[true,true])?;
+            if !ready(&f,&account).await||debt_counts(&f,true).await?!=before_debt{
+                return Err("idle relay/recovery state changed".into());
+            }
+            let after_resource=[
+                snapshot_resource(&f.nodes[0].service,&resource0).await?,
+                snapshot_resource(&f.nodes[1].service,&resource1).await?,
+            ];
+            if before_resource!=after_resource{return Err("idle durable resource inventory changed".into());}
+            verify(&f,&rows).await?;
+            eprintln!("IDLE_WIRE65 stable_generations={} unchanged_resources=2 debt_empty=1 no_inventory_or_body=1",gens.len());
+            Ok::<(),String>(())
+        }).await;
+        let cleanup=tokio::time::timeout(std::time::Duration::from_secs(30),async{
+            let mut errors=Vec::new();for node in &mut f.nodes{
+                node.service.pairing_invite_tasks.shutdown().await;node.service.relay_tasks.shutdown().await;node.replays.tasks.shutdown().await;node.replays.active.clear();
+                if let Err(e)=node.service.backends.shutdown().await{errors.push(e);}
+            }if let Err(e)=f.shutdown().await{errors.push(e);}
+            if errors.is_empty(){Ok(())}else{Err(errors.join("; "))}
+        }).await;
+        assert!(matches!(cleanup,Ok(Ok(()))),"owned idle cleanup {cleanup:?}; test {result:?}");
+        assert!(matches!(result,Ok(Ok(()))),"owned idle wire qualification {result:?}");
+    }
+
     async fn selected_resource(service:&CenteralService)->Result<ResourceRecord,String>{
         let s=service.state.lock().await;
         s.resources.iter().find(|r|r.key.app_id==SHARING_HISTORY_APP&&r.key.resource_id==MAP).cloned().ok_or("owned compact test resource absent".into())

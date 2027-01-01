@@ -769,6 +769,107 @@ class TransferSafStorageTest {
         assertTrue(diagnostic.hasCommittedReceipt(b)); assertFalse(media.pending)
     }
 
+    private fun ctimeShifted(value: android.system.StructStat): android.system.StructStat {
+        val original = value.st_ctim
+        val changed = android.system.StructTimespec(original.tv_sec,
+            (original.tv_nsec + 1L) % 1_000_000_000L)
+        return android.system.StructStat(value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+            value.st_uid, value.st_gid, value.st_rdev, value.st_size, value.st_atim,
+            value.st_mtim, changed, value.st_blksize, value.st_blocks)
+    }
+
+    private enum class CtimeCase { Stable, Settles, ContentChanged, CtimeContinues, RowChanged, InodeReplaced, VolumeChanged, NullPending, Trashed }
+    private fun mediaCtimeCase(case: CtimeCase) {
+        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
+        val media = automaticMedia()
+        val bytes = "exact staged opaque content".toByteArray(); val b = ownBinding(bytes)
+        val categories = mutableListOf<String>(); var stats = 0; var versionCalls = 0; var syncs = 0
+        var original: android.system.StructStat? = null
+        media.onWitnessQuery = {
+            if (case == CtimeCase.RowChanged && media.witnessQueries == 2) media.generationModified++
+            if (case == CtimeCase.NullPending) media.nullPendingWitness = true
+            if (case == CtimeCase.Trashed) media.trashedWitness = true
+            if (case == CtimeCase.InodeReplaced && media.witnessQueries == 1) {
+                assertTrue(media.file.renameTo(File(media.file.parentFile, "original-media-inode")))
+                media.file.writeBytes(bytes)
+            }
+        }
+        val tested = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) },
+            savedDestinationStat = { fd ->
+                val actual = android.system.Os.fstat(fd); stats++
+                when {
+                    stats == 1 && case != CtimeCase.Stable -> {
+                        original = actual
+                        ctimeShifted(actual)
+                    }
+                    stats == 2 && case == CtimeCase.ContentChanged -> {
+                        // Real equal-length different bytes, with the exact
+                        // ctime-only observation modeled before re-read.
+                        media.file.writeBytes(bytes.map { (it.toInt() xor 1).toByte() }.toByteArray())
+                        checkNotNull(original)
+                    }
+                    stats == 3 && case == CtimeCase.CtimeContinues -> ctimeShifted(actual)
+                    else -> actual
+                }
+            }, savedMediaVersion = {
+                versionCalls++
+                if (case == CtimeCase.VolumeChanged && versionCalls >= 3) "new-fixture-volume" else "fixture-volume"
+            }) { fd -> syncs++; android.system.Os.fsync(fd) }
+        tested.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "ctime-fixture", localDevice) { false }
+            stage.append(0, bytes); assertNotNull(stage.finish().uri); assertTrue(stage.committed)
+        }
+        assertTrue(tested.hasCommittedReceipt(b)); assertFalse(media.pending)
+        if (case == CtimeCase.Stable || case == CtimeCase.Settles) {
+            assertFalse(privateStage(b).exists()); assertTrue(categories.isEmpty())
+            assertEquals(2, syncs); assertArrayEquals(bytes, media.file.readBytes())
+            if (case == CtimeCase.Stable) {
+                assertEquals(4, stats); assertEquals(0, versionCalls); assertEquals(0, media.witnessQueries)
+            } else {
+                assertEquals(7, stats); assertEquals(4, versionCalls); assertEquals(2, media.witnessQueries)
+            }
+        } else {
+            assertArrayEquals(bytes, privateStage(b).readBytes())
+            assertEquals(1, categories.size)
+            when(case) {
+                CtimeCase.ContentChanged -> assertEquals("destination-ctime-revalidation-hash", categories.single())
+                CtimeCase.CtimeContinues -> assertEquals("destination-ctime-revalidation-stat fields=ctime", categories.single())
+                CtimeCase.RowChanged, CtimeCase.VolumeChanged -> assertEquals("destination-ctime-row-after", categories.single())
+                CtimeCase.NullPending, CtimeCase.Trashed -> assertEquals("destination-ctime-row-before", categories.single())
+                CtimeCase.InodeReplaced -> assertTrue(categories.single().startsWith("destination-ctime-revalidation-stat"))
+                else -> error("unexpected fixture case")
+            }
+        }
+        assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
+    }
+
+    @Test fun mediaStableRetirementDoesNotRequeryOrRehash() = mediaCtimeCase(CtimeCase.Stable)
+    @Test fun ownedPublishedMediaCtimeOnlySettlesWithOneExactRevalidation() = mediaCtimeCase(CtimeCase.Settles)
+    @Test fun ownedPublishedMediaCtimeOnlySameSizeContentChangeRetainsStage() = mediaCtimeCase(CtimeCase.ContentChanged)
+    @Test fun ownedPublishedMediaContinuedCtimeChangeRetainsStage() = mediaCtimeCase(CtimeCase.CtimeContinues)
+    @Test fun ownedPublishedMediaGenerationChangeRetainsStage() = mediaCtimeCase(CtimeCase.RowChanged)
+    @Test fun ownedPublishedMediaReplacedInodeRetainsStage() = mediaCtimeCase(CtimeCase.InodeReplaced)
+    @Test fun ownedPublishedMediaVolumeVersionChangeRetainsStage() = mediaCtimeCase(CtimeCase.VolumeChanged)
+    @Test fun ownedPublishedMediaNullPendingWitnessRetainsStage() = mediaCtimeCase(CtimeCase.NullPending)
+    @Test fun ownedPublishedMediaTrashedWitnessRetainsStage() = mediaCtimeCase(CtimeCase.Trashed)
+
+    @Test fun genericSafCtimeOnlyDoesNotUseOwnedMediaRevalidation() {
+        val bytes = "generic exact content".toByteArray(); val b = binding(bytes)
+        val uri = provider.document("generic-ctime", "received.txt", ByteArray(0))
+        var stats = 0; val categories = mutableListOf<String>()
+        val tested = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) },
+            savedDestinationStat = { fd ->
+                val actual = android.system.Os.fstat(fd)
+                if (++stats == 1) ctimeShifted(actual) else actual
+            }, savedMediaVersion = { error("Generic SAF must never query MediaStore") })
+        tested.receive(b).use { stage ->
+            stage.chooseNewDestination(uri, flags); stage.append(0, bytes)
+            assertEquals(uri.toString(), stage.finish().uri); assertTrue(stage.committed)
+        }
+        assertEquals(2, stats); assertEquals(listOf("destination-stat-after-read fields=ctime"), categories)
+        assertArrayEquals(bytes, privateStage(b).readBytes()); assertArrayEquals(bytes, provider.file(uri).readBytes())
+    }
+
     @Test fun savedIdentityDiagnosticNamesOnlyExactChangedFieldsAndIgnoresAtime() {
         fun ts(nano: Long) = android.system.StructTimespec(10L, nano)
         fun stat(dev: Long = 1, ino: Long = 2, mode: Int = 0x81a4, size: Long = 69,
@@ -809,16 +910,20 @@ class TransferSafStorageTest {
         var failAfterInsert = false
         var failAfterMaterialize = false
         var existingBytes: ByteArray? = null
+        var generationModified = 2L; var witnessQueries = 0; var onWitnessQuery: () -> Unit = {}
+        var nullPendingWitness = false; var trashedWitness = false
         private val regularDescriptors = mutableListOf<ParcelFileDescriptor>()
         fun closeDescriptors() { regularDescriptors.forEach { it.close() } }
         override fun onCreate() = true
         override fun getType(uri: Uri) = "application/octet-stream"
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
             val columns = checkNotNull(projection)
+            if ("generation_modified" in columns) { witnessQueries++; onWitnessQuery() }
             return MatrixCursor(columns).apply {
                 if (inserts != 0 && (selectionArgs == null || (pending && selectionArgs.first() == name))) addRow(Array<Any?>(columns.size) { index ->
-                    when (columns[index]) { "_id" -> 12L; "_display_name" -> name; "is_pending" -> if (pending) 1 else 0;
-                        "owner_package_name" -> owner; "relative_path" -> "Download/MySync/"; else -> error("unexpected projection") }
+                    when (columns[index]) { "_id" -> 12L; "_display_name" -> name; "is_pending" -> if (nullPendingWitness && "generation_modified" in columns) null else if (pending) 1 else 0;
+                        "owner_package_name" -> owner; "relative_path" -> "Download/MySync/"; "generation_added" -> 1L;
+                        "generation_modified" -> generationModified; "is_trashed" -> if (trashedWitness) 1 else 0; else -> error("unexpected projection") }
                 })
             }
         }

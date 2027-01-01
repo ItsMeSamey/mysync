@@ -72,6 +72,8 @@ internal class PendingDocumentCommitException(val documentUri: String, cause: Th
 /** All destination paths remain opaque SAF URIs. Only private staging uses java.io.File. */
 internal class SafTransferStorage(context: Context,
     private val retirementDiagnostic: (String) -> Unit = { android.util.Log.w("MySyncTransfer", "stage-retirement deferred: $it") },
+    private val savedDestinationStat: (FileDescriptor) -> android.system.StructStat = { Os.fstat(it) },
+    private val savedMediaVersion: (() -> String)? = null,
     private val syncProviderDescriptor: (FileDescriptor) -> Unit = { Os.fsync(it) }) {
     private val context = context.applicationContext
     private val resolver = this.context.contentResolver
@@ -736,31 +738,55 @@ internal class SafTransferStorage(context: Context,
         private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
             var category = "destination-initial"
             try {
-                fun verify(fd: FileDescriptor, input: java.io.InputStream): android.system.StructStat {
+                fun verify(fd: FileDescriptor, input: FileInputStream): SavedDestinationProof {
                     category = "destination-fstat-before"
-                    val before = Os.fstat(fd)
+                    var before = savedDestinationStat(fd)
                     category = "destination-file-shape"
                     check(OsConstants.S_ISREG(before.st_mode) && before.st_size == binding.offer.size)
                     category = "destination-hash"
                     check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
                     category = "destination-stat-after-read"
-                    val readMask = savedIdentityMismatchMask(before, Os.fstat(fd))
+                    val firstRead = savedDestinationStat(fd)
+                    val readMask = savedIdentityMismatchMask(before, firstRead)
+                    var witness: PublishedMediaWitness? = null
                     if (readMask != 0) {
                         category += " fields=" + savedIdentityMismatchFields(readMask)
-                        error("Saved destination identity changed")
+                        // The native MediaStore/FUSE read can observe a delayed
+                        // metadata ctime change after publication. ctime alone
+                        // is not proof of harmlessness: require a new exact
+                        // stable content proof on this same opened FD, once.
+                        // Only our durable owned published Downloads row on a
+                        // platform exposing row generation/version may use it.
+                        val auto = checkedAutomatic(journal)
+                        if (android.os.Build.VERSION.SDK_INT < 30 || readMask != SAVED_IDENTITY_CTIME ||
+                            auto == null || auto.transferString("kind") != "media" ||
+                            auto.transferString("phase") != "published") error("Saved destination identity changed")
+                        category = "destination-ctime-row-before"
+                        witness = ownedPublishedMediaWitness(uri, io)
+                        checkCancellation(stop)
+                        category = "destination-ctime-revalidation-seek"
+                        check(input.channel.position(0).position() == 0L)
+                        category = "destination-ctime-revalidation-hash"
+                        check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
+                        category = "destination-ctime-revalidation-stat"
+                        val retryMask = savedIdentityMismatchMask(firstRead, savedDestinationStat(fd))
+                        if (retryMask != 0) {
+                            category += " fields=" + savedIdentityMismatchFields(retryMask)
+                            error("Saved destination identity changed")
+                        }
+                        before = firstRead
                     }
                     category = "destination-fsync"
                     syncProviderDescriptor(fd)
                     category = "destination-stat-after-fsync"
-                    val after = Os.fstat(fd)
+                    val after = savedDestinationStat(fd)
                     val syncMask = savedIdentityMismatchMask(before, after)
                     if (syncMask != 0) {
                         category += " fields=" + savedIdentityMismatchFields(syncMask)
                         error("Saved destination identity changed")
                     }
-                    category = "owner-retired"
                     checkCancellation(stop)
-                    return after
+                    return SavedDestinationProof(after, witness)
                 }
                 if (uri.scheme == "file") {
                     val file = File(checkNotNull(uri.path))
@@ -778,7 +804,7 @@ internal class SafTransferStorage(context: Context,
                         category = "legacy-directory-fsync"
                         syncPrivateDirectory(checkNotNull(file.parentFile))
                         category = "legacy-destination-recheck"
-                        check(sameSavedIdentity(exact, legacyStat(file)))
+                        check(sameSavedIdentity(exact.stat, legacyStat(file)))
                     }
                 } else {
                     category = "destination-open-readonly"
@@ -794,10 +820,22 @@ internal class SafTransferStorage(context: Context,
                         io.track(resolver.openFileDescriptor(uri, "r", io.signal)
                             ?: throw IOException("Saved document unavailable")).use { current ->
                             category = "destination-uri-identity"
-                            val uriMask = savedIdentityMismatchMask(exact, Os.fstat(current.fileDescriptor))
+                            val uriMask = savedIdentityMismatchMask(exact.stat, savedDestinationStat(current.fileDescriptor))
                             if (uriMask != 0) {
                                 category += " fields=" + savedIdentityMismatchFields(uriMask)
                                 error("Saved destination identity changed")
+                            }
+                            if (exact.media != null) {
+                                // A changed MediaStore row/version, changed
+                                // inode or later metadata change is not a
+                                // durable proof even after the second hash.
+                                category = "destination-ctime-row-after"
+                                if (android.os.Build.VERSION.SDK_INT < 30) error("Saved destination identity changed")
+                                check(ownedPublishedMediaWitness(uri, io) == exact.media)
+                                category = "destination-ctime-final-fd"
+                                check(sameSavedIdentity(exact.stat, savedDestinationStat(descriptor.fileDescriptor)) &&
+                                    sameSavedIdentity(exact.stat, savedDestinationStat(current.fileDescriptor)))
+                                checkCancellation(stop)
                             }
                         }
                     }
@@ -807,6 +845,39 @@ internal class SafTransferStorage(context: Context,
                 noteRetirement(retirementCategory(category, failure))
                 return false
             }
+        }
+
+        @androidx.annotation.RequiresApi(30)
+        private fun ownedPublishedMediaWitness(uri: Uri, io: OwnedIo): PublishedMediaWitness {
+            val auto = checkNotNull(checkedAutomatic(journal))
+            check(committed && auto.transferString("kind") == "media" &&
+                auto.transferString("phase") == "published" && destinationUri == uri.toString())
+            val expectedName = checkNotNull(journal.optionalString("destination_name"))
+            check(validTransferFileName(expectedName))
+            val id = ContentUris.parseId(uri)
+            check(id > 0 && uri == ContentUris.withAppendedId(mediaCollection(), id))
+            // Android docs require matching volume version before comparing
+            // generation numbers. Query the original row only, not a path.
+            fun version() = (savedMediaVersion?.invoke() ?: MediaStore.getVersion(context,
+                MediaStore.VOLUME_EXTERNAL_PRIMARY)).also { check(it.isNotBlank()) }
+            val before = version()
+            val witness = resolver.query(MediaStore.setIncludePending(uri), arrayOf(
+                android.provider.BaseColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.OWNER_PACKAGE_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.GENERATION_ADDED,
+                MediaStore.MediaColumns.GENERATION_MODIFIED, MediaStore.MediaColumns.IS_TRASHED), null, null, null, io.signal)
+                ?.let(io::track)?.use { cursor ->
+                    check(cursor.moveToFirst() &&
+                        listOf(0, 2, 5, 6, 7).all { cursor.getType(it) == android.database.Cursor.FIELD_TYPE_INTEGER } &&
+                        cursor.getLong(0) == id && cursor.getString(1) == expectedName &&
+                        cursor.getInt(2) == 0 && cursor.getString(3) == context.packageName &&
+                        cursor.getString(4) == DOWNLOAD_PATH && cursor.getInt(7) == 0)
+                    val added = cursor.getLong(5); val modified = cursor.getLong(6)
+                    check(added >= 0 && modified >= added && !cursor.moveToNext())
+                    PublishedMediaWitness(before, added, modified)
+                } ?: error("The original owned Downloads row is unavailable")
+            check(version() == before)
+            return witness
         }
 
         private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
@@ -855,6 +926,8 @@ internal class SafTransferStorage(context: Context,
     }
 
     private data class MediaRow(val name: String, val pending: Boolean)
+    private data class PublishedMediaWitness(val volumeVersion: String, val added: Long, val modified: Long)
+    private data class SavedDestinationProof(val stat: android.system.StructStat, val media: PublishedMediaWitness?)
     @androidx.annotation.RequiresApi(29)
     private fun mediaCollection(): Uri = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     @androidx.annotation.RequiresApi(29)
@@ -1021,6 +1094,7 @@ private fun privateDirectory(directory: File) {
 }
 // Exact same original predicate. Only failed static field categories are
 // reported to diagnose provider-specific fstat behavior, never stat values.
+private const val SAVED_IDENTITY_CTIME = 64
 internal fun savedIdentityMismatchMask(a: android.system.StructStat, b: android.system.StructStat): Int {
     var mask = 0
     if (a.st_dev != b.st_dev) mask = mask or 1
@@ -1029,7 +1103,7 @@ internal fun savedIdentityMismatchMask(a: android.system.StructStat, b: android.
     if (a.st_size != b.st_size) mask = mask or 8
     if (a.st_nlink <= 0 || b.st_nlink <= 0) mask = mask or 16
     if (a.st_mtim != b.st_mtim) mask = mask or 32
-    if (a.st_ctim != b.st_ctim) mask = mask or 64
+    if (a.st_ctim != b.st_ctim) mask = mask or SAVED_IDENTITY_CTIME
     return mask
 }
 internal fun savedIdentityMismatchFields(mask: Int): String = buildList {
